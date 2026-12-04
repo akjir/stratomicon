@@ -1,0 +1,9 @@
+/build
+/dist
+/target
+/plugins/**/wasm/target
+/crates/stratomicon-app/gen
+Cargo.lock
+*.swp
+*.swo
+.DS_Store

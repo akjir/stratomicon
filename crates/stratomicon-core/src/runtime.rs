@@ -1,0 +1,831 @@
+//! Pure runtime state, descriptor types, and lexical path validation.
+
+use crate::error::CoreError;
+
+/// Canonical application name reported by the core runtime.
+pub const APPLICATION_NAME: &str = "Stratomicon";
+
+/// Crate version reported by the core runtime.
+pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Subdirectory inside `.stratomicon/` storing vault-local external plugins.
+pub const EXTERNAL_PLUGINS_SUBDIRECTORY: &str = "plugins";
+
+/// Reserved vault-local metadata directory storing the disposable `SQLite` index.
+pub const INTERNAL_METADATA_DIRECTORY: &str = ".stratomicon";
+
+/// Maximum permitted byte length for a relative `.nom` file path inside a vault.
+pub const MAX_RELATIVE_PATH_BYTES: usize = 1024;
+
+/// Maximum permitted byte length for a raw vault path input.
+pub const MAX_VAULT_PATH_BYTES: usize = 4096;
+
+/// Required file extension for canonical Stratomicon documents.
+pub const NOM_EXTENSION: &str = ".nom";
+
+/// Pure in-memory session state machine coordinating Stratomicon core metadata and single-vault lifecycle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoreSession {
+    descriptor: RuntimeDescriptor,
+    vault_epoch: u64,
+    vault_path: Option<VaultPath>,
+    vault_phase: CoreVaultPhase,
+}
+
+impl CoreSession {
+    /// Creates a new core session in the specified runtime mode with no active vault.
+    #[must_use]
+    pub const fn new(mode: RuntimeMode) -> Self {
+        Self {
+            descriptor: RuntimeDescriptor::new(mode),
+            vault_epoch: 0,
+            vault_path: None,
+            vault_phase: CoreVaultPhase::Closed,
+        }
+    }
+
+    /// Clears a configured (unopened) vault path and returns to [`CoreVaultPhase::Closed`].
+    pub fn clear_vault_path(&mut self) {
+        self.vault_path = None;
+        self.vault_phase = CoreVaultPhase::Closed;
+    }
+
+    /// Validates and stores a local vault path for the active session without opening disk resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the input fails path-safety or length checks.
+    pub fn configure_vault_path(&mut self, raw_path: &str) -> Result<&VaultPath, CoreError> {
+        let validated = VaultPath::parse(raw_path)?;
+        let matches_open = self.vault_phase == CoreVaultPhase::Open
+            && self.vault_path.as_ref() == Some(&validated);
+        if !matches_open {
+            self.vault_phase = CoreVaultPhase::PathConfigured;
+        }
+        Ok(self.vault_path.insert(validated))
+    }
+
+    /// Returns static metadata describing the active core runtime.
+    #[must_use]
+    pub const fn descriptor(&self) -> &RuntimeDescriptor {
+        &self.descriptor
+    }
+
+    /// Returns the current health state of the core session.
+    #[must_use]
+    pub const fn health() -> RuntimeHealth {
+        RuntimeHealth::Ready
+    }
+
+    /// Transitions an open vault to [`CoreVaultPhase::Closed`] and advances `vault_epoch`.
+    pub fn mark_vault_closed(&mut self) {
+        self.vault_path = None;
+        self.vault_phase = CoreVaultPhase::Closed;
+        self.vault_epoch = self.vault_epoch.saturating_add(1);
+    }
+
+    /// Transitions the session to [`CoreVaultPhase::Open`] for `vault_path` and advances `vault_epoch`.
+    pub fn mark_vault_open(&mut self, vault_path: VaultPath) {
+        self.vault_path = Some(vault_path);
+        self.vault_phase = CoreVaultPhase::Open;
+        self.vault_epoch = self.vault_epoch.saturating_add(1);
+    }
+
+    /// Returns the monotonic vault lifecycle epoch counter.
+    #[must_use]
+    pub const fn vault_epoch(&self) -> u64 {
+        self.vault_epoch
+    }
+
+    /// Returns the configured or active vault path when present.
+    #[must_use]
+    pub const fn vault_path(&self) -> Option<&VaultPath> {
+        self.vault_path.as_ref()
+    }
+
+    /// Returns the explicit lifecycle phase of the single-vault state machine.
+    #[must_use]
+    pub const fn vault_phase(&self) -> CoreVaultPhase {
+        self.vault_phase
+    }
+}
+
+/// Represents the explicit vault lifecycle phase inside `stratomicon-core`'s single-vault state machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoreVaultPhase {
+    /// No vault is open and no target vault path is configured.
+    Closed,
+    /// One active vault is open together with its `SQLite` index and external plugins.
+    Open,
+    /// A target vault path was validated and stored without opening disk resources yet.
+    PathConfigured,
+}
+
+impl CoreVaultPhase {
+    /// Returns the canonical lowercase state identifier for transport serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::PathConfigured => "path_configured",
+        }
+    }
+}
+
+/// Validated, normalized relative path pointing to a folder inside a vault.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RelativeFolderPath {
+    normalized: String,
+}
+
+impl RelativeFolderPath {
+    /// Validates and normalizes a relative vault folder path without performing filesystem I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeFolderPath`] when the path is empty, absolute,
+    /// contains traversal or hidden segments, or exceeds [`MAX_RELATIVE_PATH_BYTES`].
+    pub fn parse(raw_path: &str) -> Result<Self, CoreError> {
+        if raw_path.len() > MAX_RELATIVE_PATH_BYTES || raw_path.as_bytes().contains(&0) {
+            return Err(CoreError::InvalidRelativeFolderPath);
+        }
+
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.contains(':')
+        {
+            return Err(CoreError::InvalidRelativeFolderPath);
+        }
+
+        let normalized = normalize_relative_folder_segments(trimmed)?;
+        Ok(Self { normalized })
+    }
+
+    /// Returns the normalized relative folder path using forward slashes.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.normalized.as_str()
+    }
+}
+
+/// Validated, normalized relative path pointing to a `.nom` file inside a vault.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RelativeNomPath {
+    normalized: String,
+}
+
+impl RelativeNomPath {
+    /// Validates and normalizes a relative `.nom` path without performing filesystem I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeNomPath`] when the path is empty, absolute,
+    /// contains traversal or hidden metadata segments, exceeds [`MAX_RELATIVE_PATH_BYTES`],
+    /// or does not end with `.nom`.
+    pub fn parse(raw_path: &str) -> Result<Self, CoreError> {
+        if raw_path.len() > MAX_RELATIVE_PATH_BYTES || raw_path.as_bytes().contains(&0) {
+            return Err(CoreError::InvalidRelativeNomPath);
+        }
+
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.ends_with('/')
+            || trimmed.ends_with('\\')
+            || trimmed.contains(':')
+        {
+            return Err(CoreError::InvalidRelativeNomPath);
+        }
+
+        let normalized = normalize_relative_nom_segments(trimmed)?;
+        Ok(Self { normalized })
+    }
+
+    /// Returns the normalized relative path string using forward slashes.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.normalized.as_str()
+    }
+
+    /// Returns the document title derived from the `.nom` filename stem (segment after final `/`, minus `.nom`).
+    #[must_use]
+    pub fn title(&self) -> &str {
+        let file_name = self
+            .normalized
+            .rsplit('/')
+            .next()
+            .unwrap_or(self.normalized.as_str());
+        file_name.strip_suffix(NOM_EXTENSION).unwrap_or(file_name)
+    }
+}
+
+/// Validated, normalized relative path pointing to any non-hidden file inside a vault.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RelativeVaultPath {
+    normalized: String,
+}
+
+impl RelativeVaultPath {
+    /// Validates and normalizes a relative vault file path without performing filesystem I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeVaultPath`] when the path is empty, absolute,
+    /// contains traversal or hidden segments, or exceeds [`MAX_RELATIVE_PATH_BYTES`].
+    pub fn parse(raw_path: &str) -> Result<Self, CoreError> {
+        if raw_path.len() > MAX_RELATIVE_PATH_BYTES || raw_path.as_bytes().contains(&0) {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.ends_with('/')
+            || trimmed.ends_with('\\')
+            || trimmed.contains(':')
+        {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+
+        let normalized = normalize_relative_vault_segments(trimmed)?;
+        Ok(Self { normalized })
+    }
+
+    /// Returns the normalized relative file path using forward slashes.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.normalized.as_str()
+    }
+}
+
+/// Describes static identity and operating mode of the core engine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RuntimeDescriptor {
+    application_name: &'static str,
+    core_version: &'static str,
+    mode: RuntimeMode,
+}
+
+impl RuntimeDescriptor {
+    /// Creates a descriptor for the given runtime mode.
+    #[must_use]
+    pub const fn new(mode: RuntimeMode) -> Self {
+        Self {
+            application_name: APPLICATION_NAME,
+            core_version: CORE_VERSION,
+            mode,
+        }
+    }
+
+    /// Returns the canonical application name.
+    #[must_use]
+    pub const fn application_name(&self) -> &'static str {
+        self.application_name
+    }
+
+    /// Returns the core crate version string.
+    #[must_use]
+    pub const fn core_version(&self) -> &'static str {
+        self.core_version
+    }
+
+    /// Returns the runtime execution mode.
+    #[must_use]
+    pub const fn mode(&self) -> RuntimeMode {
+        self.mode
+    }
+}
+
+/// Represents the health state reported by `stratomicon-core`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeHealth {
+    /// Core runtime is initialized and ready to handle requests.
+    Ready,
+}
+
+impl RuntimeHealth {
+    /// Returns the canonical lowercase status identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+        }
+    }
+}
+
+/// Identifies the active runtime profile of the core engine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeMode {
+    /// Local-first vault runtime hosting `.nom` files and the disposable `SQLite` index.
+    LocalVault,
+}
+
+impl RuntimeMode {
+    /// Returns the canonical lowercase mode identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalVault => "local_vault",
+        }
+    }
+}
+
+/// Validated, normalized vault path with traversal and control-character checks applied.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultPath {
+    normalized: String,
+}
+
+impl VaultPath {
+    /// Validates and normalizes a raw vault path string without performing filesystem I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the input is empty, exceeds [`MAX_VAULT_PATH_BYTES`],
+    /// contains null bytes, or contains forbidden path segments.
+    pub fn parse(raw_path: &str) -> Result<Self, CoreError> {
+        if raw_path.len() > MAX_VAULT_PATH_BYTES {
+            return Err(CoreError::VaultPathTooLong {
+                length: raw_path.len(),
+                max_length: MAX_VAULT_PATH_BYTES,
+            });
+        }
+        if raw_path.as_bytes().contains(&0) {
+            return Err(CoreError::NullByteInVaultPath);
+        }
+
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::EmptyVaultPath);
+        }
+
+        let normalized = normalize_validated_path(trimmed)?;
+        Ok(Self { normalized })
+    }
+
+    /// Returns the normalized path string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.normalized.as_str()
+    }
+}
+
+/// Normalizes and validates segments of a relative folder path inside a vault.
+fn normalize_relative_folder_segments(trimmed: &str) -> Result<String, CoreError> {
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut segment_count: usize = 0;
+
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() {
+            continue;
+        }
+        if validate_relative_segment(segment).is_err() {
+            return Err(CoreError::InvalidRelativeFolderPath);
+        }
+        if segment_count > 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+        segment_count += 1;
+    }
+
+    if segment_count == 0 {
+        return Err(CoreError::InvalidRelativeFolderPath);
+    }
+
+    Ok(normalized)
+}
+
+/// Normalizes and validates segments of a relative `.nom` path.
+fn normalize_relative_nom_segments(trimmed: &str) -> Result<String, CoreError> {
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut last_segment: Option<&str> = None;
+
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() {
+            continue;
+        }
+        validate_relative_segment(segment)?;
+        if last_segment.is_some() {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+        last_segment = Some(segment);
+    }
+
+    let Some(file_name) = last_segment else {
+        return Err(CoreError::InvalidRelativeNomPath);
+    };
+
+    let Some(stem) = file_name.strip_suffix(NOM_EXTENSION) else {
+        return Err(CoreError::InvalidRelativeNomPath);
+    };
+    if stem.trim().is_empty() {
+        return Err(CoreError::InvalidRelativeNomPath);
+    }
+
+    Ok(normalized)
+}
+
+/// Normalizes and validates segments of any relative file path inside a vault.
+fn normalize_relative_vault_segments(trimmed: &str) -> Result<String, CoreError> {
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut segment_count: usize = 0;
+
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() {
+            continue;
+        }
+        if validate_relative_segment(segment).is_err() {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        if segment_count > 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+        segment_count += 1;
+    }
+
+    if segment_count == 0 {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+
+    Ok(normalized)
+}
+
+/// Normalizes a trimmed path string while rejecting traversal and control-byte segments.
+fn normalize_validated_path(trimmed: &str) -> Result<String, CoreError> {
+    let has_posix_root = trimmed.starts_with('/');
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut segment_count: usize = 0;
+
+    if has_posix_root {
+        normalized.push('/');
+    }
+
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() {
+            continue;
+        }
+        validate_segment(segment)?;
+        if segment_count > 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+        segment_count += 1;
+    }
+
+    if segment_count == 0 {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+
+    Ok(normalized)
+}
+
+/// Validates a single segment of a relative vault path against traversal, hidden prefixes,
+/// control bytes, and cross-platform unsafe filename characters.
+fn validate_relative_segment(segment: &str) -> Result<(), CoreError> {
+    if segment == INTERNAL_METADATA_DIRECTORY
+        || !stratomicon_library::is_valid_relative_path_segment(segment)
+    {
+        return Err(CoreError::InvalidRelativeNomPath);
+    }
+
+    Ok(())
+}
+
+/// Validates a single non-empty path segment against traversal and ASCII control characters.
+fn validate_segment(segment: &str) -> Result<(), CoreError> {
+    if segment == "." || segment == ".." {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+
+    let has_control = segment.bytes().any(|byte| byte < 0x20 || byte == 0x7F);
+    if has_control {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_descriptor_and_enums_expose_expected_metadata() {
+        let session = CoreSession::new(RuntimeMode::LocalVault);
+        let descriptor = session.descriptor();
+
+        assert_eq!(descriptor.application_name(), "Stratomicon");
+        assert_eq!(descriptor.core_version(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(descriptor.mode(), RuntimeMode::LocalVault);
+        assert_eq!(descriptor.mode().as_str(), "local_vault");
+        assert_eq!(CoreSession::health(), RuntimeHealth::Ready);
+        assert_eq!(CoreSession::health().as_str(), "ready");
+        assert!(session.vault_path().is_none());
+    }
+
+    #[test]
+    fn vault_path_accepts_posix_and_windows_paths_and_normalizes_separators() {
+        let cases = [
+            ("/home/stefan/vault", "/home/stefan/vault"),
+            ("  /home/stefan/vault/  ", "/home/stefan/vault"),
+            ("/home//stefan///notes/", "/home/stefan/notes"),
+            ("vaults/personal", "vaults/personal"),
+            ("C:\\Users\\Stefan\\Vault\\", "C:/Users/Stefan/Vault"),
+            (
+                "C:\\Users\\\\Stefan\\Sub\\Vault",
+                "C:/Users/Stefan/Sub/Vault",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let parsed = VaultPath::parse(input);
+            assert_eq!(
+                parsed.as_ref().map(VaultPath::as_str).ok(),
+                Some(expected),
+                "expected valid normalization for `{input}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_path_rejects_empty_and_whitespace_inputs() {
+        let cases = ["", " ", "\t\r\n", "   "];
+        for input in cases {
+            assert!(
+                matches!(VaultPath::parse(input), Err(CoreError::EmptyVaultPath)),
+                "expected EmptyVaultPath for `{input:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_path_rejects_traversal_root_only_null_and_control_bytes() {
+        let invalid_segments = [
+            ".",
+            "..",
+            "/home/./vault",
+            "/home/../etc",
+            "vault/..",
+            "vault\\..\\secret",
+            "/",
+            "///",
+            "\\",
+            "\\\\",
+            "/home/stefan/bad\nname",
+            "/home/stefan/bad\tname",
+            "/home/stefan/bad\x7fname",
+        ];
+
+        for input in invalid_segments {
+            assert!(
+                matches!(
+                    VaultPath::parse(input),
+                    Err(CoreError::InvalidVaultPathSegment)
+                ),
+                "expected InvalidVaultPathSegment for `{input:?}`"
+            );
+        }
+
+        let null_inputs = ["\0", "/home/stefan/\0vault", "vault\0"];
+        for input in null_inputs {
+            assert!(
+                matches!(VaultPath::parse(input), Err(CoreError::NullByteInVaultPath)),
+                "expected NullByteInVaultPath for `{input:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_path_enforces_exact_length_bounds() {
+        let prefix = "/";
+        let body_minus_one = "a".repeat(MAX_VAULT_PATH_BYTES - 2);
+        let body_exact = "a".repeat(MAX_VAULT_PATH_BYTES - 1);
+        let body_plus_one = "a".repeat(MAX_VAULT_PATH_BYTES);
+
+        let path_n_minus_one = format!("{prefix}{body_minus_one}");
+        let path_n = format!("{prefix}{body_exact}");
+        let path_n_plus_one = format!("{prefix}{body_plus_one}");
+
+        assert!(
+            VaultPath::parse(&path_n_minus_one).is_ok(),
+            "N-1 length path must succeed"
+        );
+        assert!(
+            VaultPath::parse(&path_n).is_ok(),
+            "N length path must succeed"
+        );
+        assert!(
+            matches!(
+                VaultPath::parse(&path_n_plus_one),
+                Err(CoreError::VaultPathTooLong {
+                    length,
+                    max_length
+                }) if length == MAX_VAULT_PATH_BYTES + 1 && max_length == MAX_VAULT_PATH_BYTES
+            ),
+            "N+1 length path must fail before allocation"
+        );
+    }
+
+    #[test]
+    fn core_session_updates_and_preserves_vault_path_on_error() {
+        let mut session = CoreSession::new(RuntimeMode::LocalVault);
+
+        let first = session.configure_vault_path("/home/stefan/notes/");
+        assert_eq!(
+            first.map(VaultPath::as_str).ok(),
+            Some("/home/stefan/notes"),
+            "valid path must configure session"
+        );
+
+        let rejected = session.configure_vault_path("/home/../secrets");
+        assert!(
+            matches!(rejected, Err(CoreError::InvalidVaultPathSegment)),
+            "invalid update must fail"
+        );
+        assert_eq!(
+            session.vault_path().map(VaultPath::as_str),
+            Some("/home/stefan/notes"),
+            "failed update must preserve previous valid vault path"
+        );
+    }
+
+    #[test]
+    fn relative_nom_path_accepts_safe_paths_and_rejects_unsafe_variants() {
+        let valid_cases = [
+            ("welcome.nom", "welcome.nom", "welcome"),
+            (
+                "Welcome to Stratomicon.nom",
+                "Welcome to Stratomicon.nom",
+                "Welcome to Stratomicon",
+            ),
+            (
+                "projects/Meeting (Q4).nom",
+                "projects/Meeting (Q4).nom",
+                "Meeting (Q4)",
+            ),
+            (
+                "projects/Übersicht & Notes [2026].nom",
+                "projects/Übersicht & Notes [2026].nom",
+                "Übersicht & Notes [2026]",
+            ),
+            ("projects/alpha.nom", "projects/alpha.nom", "alpha"),
+            (
+                "tasks\\nested\\item-1.nom",
+                "tasks/nested/item-1.nom",
+                "item-1",
+            ),
+            ("  notes//daily.nom  ", "notes/daily.nom", "daily"),
+        ];
+        for (input, expected, expected_title) in valid_cases {
+            let parsed = RelativeNomPath::parse(input);
+            assert_eq!(
+                parsed.as_ref().map(RelativeNomPath::as_str).ok(),
+                Some(expected),
+                "expected valid relative path for `{input}`"
+            );
+            assert_eq!(
+                parsed.as_ref().map(RelativeNomPath::title).ok(),
+                Some(expected_title),
+                "expected derived title stem for `{input}`"
+            );
+        }
+
+        let invalid_cases = [
+            "",
+            "   ",
+            ".nom",
+            "   .nom",
+            "notes/.nom",
+            "notes/   .nom",
+            "notes/   /file.nom",
+            "readme.md",
+            "/etc/passwd.nom",
+            "\\windows\\note.nom",
+            "C:/vault/note.nom",
+            "../escape.nom",
+            "notes/../escape.nom",
+            "notes/./same.nom",
+            ".stratomicon/index.nom",
+            ".hidden/note.nom",
+            "notes/bad\0name.nom",
+            "notes/bad\nname.nom",
+            "notes/trailing.nom/",
+            "bad*star.nom",
+            "bad?question.nom",
+            "bad\"quote.nom",
+            "bad<lt.nom",
+            "bad>gt.nom",
+            "bad|pipe.nom",
+            "dir*bad/note.nom",
+        ];
+        for input in invalid_cases {
+            assert!(
+                matches!(
+                    RelativeNomPath::parse(input),
+                    Err(CoreError::InvalidRelativeNomPath)
+                ),
+                "expected InvalidRelativeNomPath for `{input:?}`"
+            );
+        }
+
+        let exact_body = format!("{}.nom", "a".repeat(MAX_RELATIVE_PATH_BYTES - 4));
+        let over_body = format!("{}.nom", "a".repeat(MAX_RELATIVE_PATH_BYTES - 3));
+        assert!(RelativeNomPath::parse(&exact_body).is_ok());
+        assert!(matches!(
+            RelativeNomPath::parse(&over_body),
+            Err(CoreError::InvalidRelativeNomPath)
+        ));
+    }
+
+    #[test]
+    fn relative_folder_path_accepts_safe_paths_and_rejects_unsafe_variants() {
+        let valid_cases = [
+            ("inbox", "inbox"),
+            ("projects/q4", "projects/q4"),
+            ("Meeting Notes (Q4)", "Meeting Notes (Q4)"),
+            ("tasks\\nested\\sprint-1", "tasks/nested/sprint-1"),
+            ("  notes//daily/  ", "notes/daily"),
+        ];
+        for (input, expected) in valid_cases {
+            let parsed = RelativeFolderPath::parse(input);
+            assert_eq!(
+                parsed.as_ref().map(RelativeFolderPath::as_str).ok(),
+                Some(expected),
+                "expected valid folder path for `{input}`"
+            );
+        }
+
+        let invalid_cases = [
+            "",
+            "   ",
+            "/",
+            "\\",
+            "/etc/folder",
+            "\\windows\\folder",
+            "C:/vault/folder",
+            "..",
+            ".",
+            "../escape",
+            "notes/../escape",
+            "notes/./same",
+            ".stratomicon",
+            ".stratomicon/sub",
+            ".hidden",
+            "notes/.hidden",
+            "notes/   /sub",
+            "notes/bad\0folder",
+            "notes/bad\nfolder",
+            "bad*folder",
+            "bad?folder",
+            "bad\"folder",
+            "bad<folder",
+            "bad>folder",
+            "bad|folder",
+        ];
+        for input in invalid_cases {
+            assert!(
+                matches!(
+                    RelativeFolderPath::parse(input),
+                    Err(CoreError::InvalidRelativeFolderPath)
+                ),
+                "expected InvalidRelativeFolderPath for `{input:?}`"
+            );
+        }
+
+        for unsafe_vault_path in [
+            "docs/bad*file.txt",
+            "docs/bad?file.txt",
+            "docs/bad\"file.txt",
+            "docs/bad<file.txt",
+            "docs/bad>file.txt",
+            "docs/bad|file.txt",
+            "docs/   /file.txt",
+        ] {
+            assert!(
+                matches!(
+                    RelativeVaultPath::parse(unsafe_vault_path),
+                    Err(CoreError::InvalidRelativeVaultPath)
+                ),
+                "expected InvalidRelativeVaultPath for `{unsafe_vault_path:?}`"
+            );
+        }
+
+        let path_n_minus_one = "a".repeat(MAX_RELATIVE_PATH_BYTES - 1);
+        let path_n = "a".repeat(MAX_RELATIVE_PATH_BYTES);
+        let path_n_plus_one = "a".repeat(MAX_RELATIVE_PATH_BYTES + 1);
+        assert!(RelativeFolderPath::parse(&path_n_minus_one).is_ok());
+        assert!(RelativeFolderPath::parse(&path_n).is_ok());
+        assert!(matches!(
+            RelativeFolderPath::parse(&path_n_plus_one),
+            Err(CoreError::InvalidRelativeFolderPath)
+        ));
+    }
+}

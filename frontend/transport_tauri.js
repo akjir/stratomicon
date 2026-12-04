@@ -1,0 +1,537 @@
+/**
+ * Tauri v2 IPC and event-channel transport adapter for desktop and mobile WebView runtimes.
+ */
+
+import {
+    TransportError,
+    buildPluginProtocolOrigin,
+    dispatchTransportCall,
+    encodeRelativePathSegments,
+    normalizeConfigSnapshot,
+    normalizeCoreEventEnvelope,
+    normalizeDocumentDetail,
+    normalizeDocumentList,
+    normalizeFileHandlerList,
+    normalizeFolderList,
+    normalizeIndexStats,
+    normalizeLogRecordResponse,
+    normalizeLogSnapshot,
+    normalizeMovedVaultFile,
+    normalizeOpenedVaultFile,
+    normalizeOptionalTrimmedString,
+    normalizePickedPath,
+    normalizePickedPathList,
+    normalizePlatformCapabilities,
+    normalizePluginDescriptor,
+    normalizePluginList,
+    normalizeRawTextFileDetail,
+    normalizeRenamedFolder,
+    normalizeRuntimeStatus,
+    normalizeServerStatus,
+    normalizeSyncRules,
+    normalizeTransportError,
+    normalizeVaultBinaryFile,
+    normalizeVaultFileList,
+    normalizeVaultMutationResult,
+    normalizeVaultRegistrySnapshot,
+    normalizeVaultSnapshot,
+    normalizeWindowState,
+    sanitizeFilePickerOptions,
+} from "./transport_normalizers.js";
+
+const CORE_EVENT_CHANNEL = "stratomicon://core-event";
+
+/**
+ * Creates a Tauri IPC transport adapter bound to the provided Tauri runtime object.
+ * @param {TauriGlobal | undefined} tauriGlobal Global Tauri bridge object exposing `core.invoke`.
+ * @param {StratomiconGlobalObject} [globalObject] Window or global scope for protocol origin formatting.
+ * @returns {StratomiconTransport}
+ */
+export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
+    const invokeFunction = resolveTauriInvoker(tauriGlobal);
+    if (invokeFunction === null) {
+        throw new TransportError(
+            "tauri_ipc_unavailable",
+            "Tauri IPC bridge is unavailable.",
+            "tauri"
+        );
+    }
+
+    const invokeCommand = async (command, argumentsObject) => {
+        try {
+            return await invokeFunction(command, argumentsObject);
+        } catch (error) {
+            throw normalizeTransportError(error, "tauri");
+        }
+    };
+
+    const protocolOrigin = buildPluginProtocolOrigin(globalObject);
+
+    /** @type {StratomiconTransport} */
+    const adapter = {
+        call(command, argumentsObject = {}) {
+            return dispatchTransportCall(adapter, command, argumentsObject, "tauri");
+        },
+        kind: "tauri",
+        async clearLogs() {
+            const payload = await invokeCommand("clear_logs");
+            return normalizeLogSnapshot(payload, "tauri");
+        },
+        async closeVault() {
+            const payload = await invokeCommand("close_vault");
+            return normalizeRuntimeStatus(payload, "tauri");
+        },
+        async closeWindow() {
+            await invokeCommand("window_close");
+            return null;
+        },
+        async createDocument(request) {
+            const payload = await invokeCommand("create_document", { request });
+            return normalizeDocumentDetail(payload, "tauri");
+        },
+        async createFolder(relativePath) {
+            const payload = await invokeCommand("create_folder", { relativePath });
+            return normalizeFolderList(payload, "tauri");
+        },
+        async createVault(parentPath, vaultName, seedIfEmpty = false) {
+            const payload = await invokeCommand("create_vault", {
+                parentPath,
+                seedIfEmpty: Boolean(seedIfEmpty),
+                vaultName,
+            });
+            return normalizeVaultMutationResult(payload, "tauri");
+        },
+        async deleteDocument(documentId) {
+            const payload = await invokeCommand("delete_document", { documentId });
+            return normalizeIndexStats(payload, "tauri");
+        },
+        async getConfig() {
+            const payload = await invokeCommand("get_config");
+            return normalizeConfigSnapshot(payload, "tauri");
+        },
+        async getDocument(documentId) {
+            const payload = await invokeCommand("get_document", { documentId });
+            return normalizeDocumentDetail(payload, "tauri");
+        },
+        async getLogs() {
+            const payload = await invokeCommand("get_logs");
+            return normalizeLogSnapshot(payload, "tauri");
+        },
+        async getPlatformCapabilities() {
+            const payload = await invokeCommand("get_platform_capabilities");
+            return normalizePlatformCapabilities(payload, "tauri");
+        },
+        async getRuntimeStatus() {
+            const payload = await invokeCommand("get_runtime_status");
+            return normalizeRuntimeStatus(payload, "tauri");
+        },
+        async getServerStatus() {
+            const payload = await invokeCommand("get_server_status");
+            return normalizeServerStatus(payload, "tauri");
+        },
+        async getSyncRulesFor(relativePath) {
+            const payload = await invokeCommand("get_sync_rules_for", { relativePath });
+            return normalizeSyncRules(payload, "tauri");
+        },
+        async getWindowState() {
+            const payload = await invokeCommand("window_get_state");
+            return normalizeWindowState(payload, "tauri");
+        },
+        async invokePluginCommand(pluginId, command, payload = {}) {
+            return invokeCommand("invoke_plugin_command", {
+                command,
+                payload,
+                pluginId,
+            });
+        },
+        async listDocuments(filter = {}) {
+            const payload = await invokeCommand("list_documents", { filter });
+            return normalizeDocumentList(payload, "tauri");
+        },
+        async listFileHandlers() {
+            const payload = await invokeCommand("list_file_handlers");
+            return normalizeFileHandlerList(payload, "tauri");
+        },
+        async listFolders() {
+            const payload = await invokeCommand("list_folders");
+            return normalizeFolderList(payload, "tauri");
+        },
+        async listPlugins() {
+            const payload = await invokeCommand("list_plugins");
+            return normalizePluginList(payload, "tauri");
+        },
+        async listVaultFiles() {
+            const payload = await invokeCommand("list_vault_files");
+            return normalizeVaultFileList(payload, "tauri");
+        },
+        async listVaults() {
+            const payload = await invokeCommand("list_vaults");
+            return normalizeVaultRegistrySnapshot(payload, "tauri");
+        },
+        async logEvent(level, subsystem, event, fields = {}, message = null) {
+            const payload = await invokeCommand("log_event", {
+                event,
+                fields,
+                level,
+                message,
+                subsystem,
+            });
+            return normalizeLogRecordResponse(payload, "tauri");
+        },
+        async minimizeWindow() {
+            await invokeCommand("window_minimize");
+            return null;
+        },
+        async moveDocument(documentId, newRelativePath) {
+            const payload = await invokeCommand("move_document", {
+                documentId,
+                newRelativePath,
+            });
+            return normalizeDocumentDetail(payload, "tauri");
+        },
+        async moveVault(vaultId, newParentPath) {
+            const payload = await invokeCommand("move_vault", {
+                newParentPath,
+                vaultId,
+            });
+            return normalizeVaultMutationResult(payload, "tauri");
+        },
+        async moveVaultFile(oldRelativePath, newRelativePath) {
+            const payload = await invokeCommand("move_vault_file", {
+                newRelativePath,
+                oldRelativePath,
+            });
+            return normalizeMovedVaultFile(payload, "tauri");
+        },
+        async openFileExternally(relativePath) {
+            await invokeCommand("open_file_externally", { relativePath });
+            return null;
+        },
+        async openVault(rawPath = null, seedIfEmpty = true, mustExist = false) {
+            const payload = await invokeCommand("open_vault", {
+                mustExist: Boolean(mustExist),
+                rawPath,
+                seedIfEmpty,
+            });
+            return normalizeVaultSnapshot(payload, "tauri");
+        },
+        async openVaultFile(relativePath, mimeType = null) {
+            const payload = await invokeCommand("open_vault_file", {
+                mimeType,
+                relativePath,
+            });
+            return normalizeOpenedVaultFile(payload, "tauri");
+        },
+        async pickFile(options = {}) {
+            const payload = await invokeCommand("pick_file", {
+                options: sanitizeFilePickerOptions(options),
+            });
+            return normalizePickedPath(payload);
+        },
+        async pickFiles(options = {}) {
+            const payload = await invokeCommand("pick_files", {
+                options: sanitizeFilePickerOptions(options),
+            });
+            return normalizePickedPathList(payload, "tauri");
+        },
+        async pickFolder(initialPath = null, title = null) {
+            const payload = await invokeCommand("pick_folder", {
+                initialPath: normalizeOptionalTrimmedString(initialPath),
+                title: normalizeOptionalTrimmedString(title),
+            });
+            return normalizePickedPath(payload);
+        },
+        async pluginClearLogs(pluginId) {
+            const payload = await invokeCommand("plugin_clear_logs", { pluginId });
+            return normalizeLogSnapshot(payload, "tauri");
+        },
+        async pluginGetConfig(pluginId, scope, key = null) {
+            return invokeCommand("plugin_get_config", {
+                key,
+                pluginId,
+                scope,
+            });
+        },
+        async pluginGetLogs(pluginId) {
+            const payload = await invokeCommand("plugin_get_logs", { pluginId });
+            return normalizeLogSnapshot(payload, "tauri");
+        },
+        async pluginLogEvent(pluginId, level, event, fields = {}, message = null) {
+            const payload = await invokeCommand("plugin_log_event", {
+                event,
+                fields,
+                level,
+                message,
+                pluginId,
+            });
+            return normalizeLogRecordResponse(payload, "tauri");
+        },
+        async pluginMoveVaultFile(pluginId, oldRelativePath, newRelativePath) {
+            const payload = await invokeCommand("plugin_move_vault_file", {
+                newRelativePath,
+                oldRelativePath,
+                pluginId,
+            });
+            return normalizeMovedVaultFile(payload, "tauri");
+        },
+        async pluginRemoveConfigOption(pluginId, key) {
+            return invokeCommand("plugin_remove_config_option", {
+                key,
+                pluginId,
+            });
+        },
+        async pluginRenameFolder(pluginId, oldRelativePath, newName) {
+            const payload = await invokeCommand("plugin_rename_folder", {
+                newName,
+                oldRelativePath,
+                pluginId,
+            });
+            return normalizeRenamedFolder(payload, "tauri");
+        },
+        async pluginSetConfigOption(pluginId, key, value, scope = null) {
+            return invokeCommand("plugin_set_config_option", {
+                key,
+                pluginId,
+                scope,
+                value,
+            });
+        },
+        async readVaultFileBase64(relativePath) {
+            const payload = await invokeCommand("read_vault_file_base64", { relativePath });
+            return normalizeVaultBinaryFile(payload, "tauri");
+        },
+        async rebuildIndex() {
+            const payload = await invokeCommand("rebuild_index");
+            return normalizeIndexStats(payload, "tauri");
+        },
+        async removeConfigOption(scope, key) {
+            const payload = await invokeCommand("remove_config_option", {
+                key,
+                scope,
+            });
+            return normalizeConfigSnapshot(payload, "tauri");
+        },
+        async removeVaultFromList(vaultId) {
+            const payload = await invokeCommand("remove_vault_from_list", { vaultId });
+            return normalizeVaultRegistrySnapshot(payload, "tauri");
+        },
+        async renameFolder(oldRelativePath, newName) {
+            const payload = await invokeCommand("rename_folder", {
+                newName,
+                oldRelativePath,
+            });
+            return normalizeRenamedFolder(payload, "tauri");
+        },
+        async renameVault(vaultId, newName) {
+            const payload = await invokeCommand("rename_vault", {
+                newName,
+                vaultId,
+            });
+            return normalizeVaultMutationResult(payload, "tauri");
+        },
+        async revealFileInExplorer(relativePath) {
+            await invokeCommand("reveal_file_in_explorer", { relativePath });
+            return null;
+        },
+        async revealVaultInExplorer(vaultId) {
+            await invokeCommand("reveal_vault_in_explorer", { vaultId });
+            return null;
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            const safePluginId = encodeURIComponent(String(pluginId ?? ""));
+            const encodedAsset = encodeRelativePathSegments(assetPath);
+            if (!safePluginId || !encodedAsset) {
+                return null;
+            }
+            return `${protocolOrigin}/plugins/${safePluginId}/${encodedAsset}`;
+        },
+        resolveVaultFileUrl(relativePath) {
+            const encodedPath = encodeRelativePathSegments(relativePath);
+            if (!encodedPath) {
+                return null;
+            }
+            return `${protocolOrigin}/vault/${encodedPath}`;
+        },
+        async saveDocument(document) {
+            const payload = await invokeCommand("save_document", { document });
+            return normalizeDocumentDetail(payload, "tauri");
+        },
+        async saveFile(options = {}) {
+            const payload = await invokeCommand("save_file", {
+                options: sanitizeFilePickerOptions(options),
+            });
+            return normalizePickedPath(payload);
+        },
+        async saveRawConfigNom(rawSource) {
+            const payload = await invokeCommand("save_raw_config_nom", { rawSource });
+            return normalizeConfigSnapshot(payload, "tauri");
+        },
+        async saveRawNom(documentId, rawSource) {
+            const payload = await invokeCommand("save_raw_nom", {
+                documentId,
+                rawSource,
+            });
+            return normalizeDocumentDetail(payload, "tauri");
+        },
+        async saveRawTextFile(relativePath, content) {
+            const payload = await invokeCommand("save_raw_text_file", {
+                content,
+                relativePath,
+            });
+            return normalizeRawTextFileDetail(payload, "tauri");
+        },
+        async setAllowExternalPlugins(allowed) {
+            const payload = await invokeCommand("set_allow_external_plugins", {
+                allowed: Boolean(allowed),
+            });
+            return normalizePluginList(payload, "tauri");
+        },
+        async setConfigOption(scope, key, value) {
+            const payload = await invokeCommand("set_config_option", {
+                key,
+                scope,
+                value,
+            });
+            return normalizeConfigSnapshot(payload, "tauri");
+        },
+        async setFileHandler(extension, handler) {
+            const payload = await invokeCommand("set_file_handler", {
+                extension,
+                handler,
+            });
+            return normalizeFileHandlerList(payload, "tauri");
+        },
+        async setGlobalWasmEnabled(enabled) {
+            const payload = await invokeCommand("set_global_wasm_enabled", {
+                enabled: Boolean(enabled),
+            });
+            return normalizePluginList(payload, "tauri");
+        },
+        async setPluginEnabled(pluginId, enabled) {
+            const payload = await invokeCommand("set_plugin_enabled", {
+                enabled: Boolean(enabled),
+                pluginId,
+            });
+            return normalizePluginDescriptor(payload, "tauri");
+        },
+        async setPluginWasmApproval(pluginId, approved) {
+            const payload = await invokeCommand("set_plugin_wasm_approval", {
+                approved: Boolean(approved),
+                pluginId,
+            });
+            return normalizePluginDescriptor(payload, "tauri");
+        },
+        async setVaultPath(rawPath) {
+            const payload = await invokeCommand("set_vault_path", { rawPath });
+            return normalizeRuntimeStatus(payload, "tauri");
+        },
+        async startServer() {
+            const payload = await invokeCommand("start_server");
+            return normalizeServerStatus(payload, "tauri");
+        },
+        async startWindowDragging() {
+            await invokeCommand("window_start_dragging");
+            return null;
+        },
+        async stopServer() {
+            const payload = await invokeCommand("stop_server");
+            return normalizeServerStatus(payload, "tauri");
+        },
+        subscribeEvents(handler) {
+            return subscribeTauriCoreEvents(tauriGlobal, handler);
+        },
+        async toggleMaximizeWindow() {
+            const payload = await invokeCommand("window_toggle_maximize");
+            return normalizeWindowState(payload, "tauri");
+        },
+    };
+
+    return Object.freeze(adapter);
+}
+
+/**
+ * Extracts a callable Tauri IPC `invoke` function when available.
+ * @param {unknown} tauriGlobal Candidate Tauri runtime object.
+ * @returns {((command: string, payload?: object) => Promise<unknown>) | null}
+ */
+export function resolveTauriInvoker(tauriGlobal) {
+    if (typeof tauriGlobal !== "object" || tauriGlobal === null) {
+        return null;
+    }
+    const core = /** @type {Record<string, unknown>} */ (tauriGlobal).core;
+    if (typeof core !== "object" || core === null) {
+        return null;
+    }
+    const invoke = /** @type {Record<string, unknown>} */ (core).invoke;
+    return typeof invoke === "function" ? invoke.bind(core) : null;
+}
+
+/**
+ * Extracts a callable Tauri IPC `event.listen` function when available.
+ * @param {unknown} tauriGlobal Candidate Tauri runtime object.
+ * @returns {((channel: string, handler: (event: unknown) => void) => Promise<() => void>) | null}
+ */
+function resolveTauriEventListener(tauriGlobal) {
+    if (typeof tauriGlobal !== "object" || tauriGlobal === null) {
+        return null;
+    }
+    const eventBridge = /** @type {Record<string, unknown>} */ (tauriGlobal).event;
+    if (typeof eventBridge !== "object" || eventBridge === null) {
+        return null;
+    }
+    const listen = /** @type {Record<string, unknown>} */ (eventBridge).listen;
+    return typeof listen === "function" ? listen.bind(eventBridge) : null;
+}
+
+/**
+ * Subscribes to Tauri IPC `stratomicon://core-event` notifications and normalizes envelopes.
+ * @param {unknown} tauriGlobal Global Tauri bridge object.
+ * @param {(envelope: CoreEventEnvelope) => void} handler Reactive event callback.
+ * @returns {() => void}
+ */
+function subscribeTauriCoreEvents(tauriGlobal, handler) {
+    const listenFunction = resolveTauriEventListener(tauriGlobal);
+    if (listenFunction === null || typeof handler !== "function") {
+        return () => {};
+    }
+
+    let disposed = false;
+    let unlistenFunction = null;
+
+    Promise.resolve(
+        listenFunction(CORE_EVENT_CHANNEL, (tauriEvent) => {
+            if (disposed) {
+                return;
+            }
+            const rawPayload =
+                typeof tauriEvent === "object" && tauriEvent !== null && "payload" in tauriEvent
+                    ? /** @type {Record<string, unknown>} */ (tauriEvent).payload
+                    : tauriEvent;
+            try {
+                const envelope = normalizeCoreEventEnvelope(rawPayload, "tauri");
+                handler(envelope);
+            } catch {
+                // Ignore malformed payloads so IPC event handling stays resilient.
+            }
+        })
+    )
+        .then((unlisten) => {
+            if (disposed) {
+                if (typeof unlisten === "function") {
+                    unlisten();
+                }
+            } else if (typeof unlisten === "function") {
+                unlistenFunction = unlisten;
+            }
+        })
+        .catch(() => {});
+
+    return () => {
+        disposed = true;
+        if (typeof unlistenFunction === "function") {
+            const disposeHandle = unlistenFunction;
+            unlistenFunction = null;
+            disposeHandle();
+        }
+    };
+}

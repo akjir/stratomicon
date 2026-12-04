@@ -1,0 +1,890 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const APP_BASE_CSS_URL = new URL("../../plugins/core/app-base/ui/app-base.css", import.meta.url);
+const APP_BASE_DOM_URL = new URL("../../plugins/core/app-base/ui/workspace_dom.js", import.meta.url);
+const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
+const STYLES_CSS_URL = new URL("../../frontend/styles.css", import.meta.url);
+
+const BLOCK_CARD_RULE_PATTERN = /(?:^|\n)\.block-card\s*\{([^}]*)\}/;
+const BLOCK_DRAG_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-drag-gutter\s*\{([^}]*)\}/;
+const BLOCK_REORDER_HANDLE_RULE_PATTERN = /(?:^|\n)\.block-reorder-handle\s*\{([^}]*)\}/;
+const ERROR_BANNER_RULE_PATTERN = /(?:^|\n)\.error-banner\s*\{([^}]*)\}/;
+const HOVER_NONE_MEDIA_PATTERN = /@media\s*\(hover:\s*none\)\s*\{([\s\S]*?\n)\}/;
+const LIGHT_THEME_BLOCK_PATTERN = /html\[data-theme="light"\]\s*\{([^}]*)\}/;
+const MAX_WIDTH_900_MEDIA_PATTERN = /@media\s*\(max-width:\s*900px\)\s*\{([\s\S]*?\n)\}/;
+const MAX_WIDTH_PX_PATTERN = /max-width:\s*(\d+)px;/;
+const MIN_HEIGHT_PX_PATTERN = /min-height:\s*(\d+)px;/;
+const PADDING_THREE_VALUE_PATTERN = /padding:\s*(\d+)px\s+(\d+)px\s+(\d+)px;/;
+const RAW_NOM_EDITOR_RULE_PATTERN = /(?:^|\n\n)\.raw-nom-editor\s*\{([^}]*)\}/;
+const RAW_TEXT_HEADER_RULE_PATTERN = /(?:^|\n)\.raw-text-header\s*\{([^}]*)\}/;
+const RAW_TOOLBAR_RULE_PATTERN = /(?:^|\n)\.raw-toolbar\s*\{([^}]*)\}/;
+const ROOT_BLOCK_PATTERN = /:root\s*\{([^}]*)\}/;
+const SELECT_INPUT_CLASS_PATTERN = /\bclass="[^"]*\bselect-input\b[^"]*"/;
+const SELECT_OPTION_BLOCK_PATTERN =
+    /\.select-input\s+option\s*,\s*\.select-input\s+optgroup\s*\{([^}]*)\}/;
+const SELECT_RULE_BLOCK_PATTERN = /(?:^|\n)\.select-input\s*\{([^}]*)\}/;
+const SELECT_TAG_PATTERN = /<select\b([^>]*)>/g;
+const WORKSPACE_CANVAS_RULE_PATTERN = /(?:^|\n)\.workspace-canvas\s*\{([^}]*)\}/;
+const WORKSPACE_SCROLL_FILL_BODY_RULE_PATTERN =
+    /(?:^|\n)\.workspace-scroll-fill\s*>\s*\.workspace-body\s*\{([^}]*)\}/;
+const WORKSPACE_SCROLL_FILL_CANVAS_RULE_PATTERN =
+    /(?:^|\n)\.workspace-scroll-fill\s+\.workspace-canvas\s*\{([^}]*)\}/;
+const WORKSPACE_SCROLL_FILL_PANES_RULE_PATTERN =
+    /(?:^|\n)\.workspace-scroll-fill\s+#raw-pane\s*,\s*\n\.workspace-scroll-fill\s+#raw-text-file-pane\s*,\s*\n\.workspace-scroll-fill\s+\.raw-text-view\s*\{([^}]*)\}/;
+const WORKSPACE_SCROLL_FILL_RULE_PATTERN = /(?:^|\n)\.workspace-scroll-fill\s*\{([^}]*)\}/;
+const WORKSPACE_SCROLL_RULE_PATTERN = /(?:^|\n)\.workspace-scroll\s*\{([^}]*)\}/;
+
+/**
+ * Extracts the declaration body of a CSS rule matching the supplied pattern.
+ *
+ * @param {string} stylesheet
+ * @param {RegExp} pattern
+ * @param {string} description
+ * @returns {string}
+ */
+function extractRuleBody(stylesheet, pattern, description) {
+    const match = stylesheet.match(pattern);
+    assert.ok(match !== null, `expected CSS rule for ${description}`);
+    return match[1];
+}
+
+test("theme roots declare color-scheme and themed select chevron tokens for dark and light modes", () => {
+    const stylesheet = readFileSync(STYLES_CSS_URL, "utf8");
+
+    const darkRootBody = extractRuleBody(stylesheet, ROOT_BLOCK_PATTERN, ":root dark theme");
+    assert.ok(
+        darkRootBody.includes("color-scheme: dark;"),
+        ":root must declare color-scheme: dark for native controls and scrollbars"
+    );
+    assert.ok(
+        darkRootBody.includes('--select-chevron: url("data:image/svg+xml,'),
+        ":root must define --select-chevron data URI for dark theme"
+    );
+
+    const lightThemeBody = extractRuleBody(
+        stylesheet,
+        LIGHT_THEME_BLOCK_PATTERN,
+        'html[data-theme="light"]'
+    );
+    assert.ok(
+        lightThemeBody.includes("color-scheme: light;"),
+        'html[data-theme="light"] must declare color-scheme: light'
+    );
+    assert.ok(
+        lightThemeBody.includes('--select-chevron: url("data:image/svg+xml,'),
+        'html[data-theme="light"] must override --select-chevron for light theme'
+    );
+});
+
+test("select controls opt out of WebKitGTK native menulist painting and theme dropdown options", () => {
+    const stylesheet = readFileSync(STYLES_CSS_URL, "utf8");
+
+    const selectBody = extractRuleBody(stylesheet, SELECT_RULE_BLOCK_PATTERN, ".select-input");
+    assert.ok(
+        selectBody.includes("-webkit-appearance: none;"),
+        ".select-input must disable WebKitGTK native menulist widget painting"
+    );
+    assert.ok(
+        selectBody.includes("appearance: none;"),
+        ".select-input must set standard appearance: none"
+    );
+    assert.ok(
+        selectBody.includes("background-color: var(--surface);"),
+        ".select-input must preserve themed surface background color"
+    );
+    assert.ok(
+        selectBody.includes("background-image: var(--select-chevron);"),
+        ".select-input must render themed custom chevron icon"
+    );
+    assert.ok(
+        selectBody.includes("padding-right:"),
+        ".select-input must reserve right padding for the custom chevron"
+    );
+    assert.ok(
+        selectBody.includes("text-overflow: ellipsis;"),
+        ".select-input must truncate long option labels cleanly"
+    );
+
+    const optionBody = extractRuleBody(
+        stylesheet,
+        SELECT_OPTION_BLOCK_PATTERN,
+        ".select-input option, .select-input optgroup"
+    );
+    assert.ok(
+        optionBody.includes("background-color: var(--surface);"),
+        "select options must use themed surface background"
+    );
+    assert.ok(
+        optionBody.includes("color: var(--text);"),
+        "select options must use themed foreground text color"
+    );
+});
+
+test("all static select elements in index.html use the themed select-input class", () => {
+    const markup = readFileSync(INDEX_HTML_URL, "utf8");
+    const matches = Array.from(markup.matchAll(SELECT_TAG_PATTERN));
+    assert.ok(matches.length >= 1, "expected at least one static select element in index.html");
+
+    for (let i = 0; i < matches.length; i += 1) {
+        const attributes = matches[i][1];
+        assert.ok(
+            SELECT_INPUT_CLASS_PATTERN.test(attributes),
+            `select element #${i + 1} in index.html must include class="select-input"`
+        );
+    }
+});
+
+test("main view header exposes single Display/Edit toggle, Raw toggle, and persistent Delete while omitting manual Save and Discard controls", () => {
+    const markup = readFileSync(INDEX_HTML_URL, "utf8");
+    const appBaseDom = readFileSync(APP_BASE_DOM_URL, "utf8");
+    const stylesheet = `${readFileSync(STYLES_CSS_URL, "utf8")}\n${readFileSync(APP_BASE_CSS_URL, "utf8")}`;
+
+    for (const removedId of [
+        "mode-display-button",
+        "mode-edit-button",
+        "save-active-button",
+        "save-state-badge",
+        "discard-changes-button",
+        "edit-pane",
+    ]) {
+        assert.equal(
+            markup.includes(removedId) || appBaseDom.includes(removedId),
+            false,
+            `shell and app-base must remove ${removedId}`
+        );
+    }
+
+    for (const preservedId of [
+        "history-back-button",
+        "history-forward-button",
+        "doc-path-button",
+        "doc-kind-badge",
+        "doc-id-badge",
+        "mode-toggle-button",
+        "mode-raw-button",
+        "delete-doc-button",
+        "confirm-delete-button",
+        "cancel-delete-button",
+    ]) {
+        assert.ok(
+            appBaseDom.includes(preservedId),
+            `app-base workspace_dom.js must include ${preservedId} in the view header row`
+        );
+    }
+
+    for (const removedSelector of [
+        ".save-state-pill",
+        ".edit-meta-card",
+        ".edit-meta-grid",
+        ".link-insert-bar",
+        ".syntax-preview-strip",
+        ".workspace-tab-dirty-dot",
+    ]) {
+        assert.equal(
+            stylesheet.includes(removedSelector),
+            false,
+            `stylesheets must remove unused selector ${removedSelector}`
+        );
+    }
+});
+
+test("workspace canvas widens blocks by 5 to 10 percent while keeping them strictly centered", () => {
+    const stylesheet = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    const canvasBody = extractRuleBody(
+        stylesheet,
+        WORKSPACE_CANVAS_RULE_PATTERN,
+        ".workspace-canvas"
+    );
+    const widthMatch = canvasBody.match(MAX_WIDTH_PX_PATTERN);
+    assert.ok(widthMatch !== null, ".workspace-canvas must declare a pixel max-width");
+    const maxWidthPx = Number(widthMatch[1]);
+    assert.ok(
+        maxWidthPx >= 882 && maxWidthPx <= 924,
+        `.workspace-canvas max-width (${maxWidthPx}px) must be 5% to 10% wider than 840px`
+    );
+    assert.ok(
+        canvasBody.includes("margin: 0 auto;"),
+        ".workspace-canvas must remain centered via margin: 0 auto"
+    );
+
+    const scrollBody = extractRuleBody(
+        stylesheet,
+        WORKSPACE_SCROLL_RULE_PATTERN,
+        ".workspace-scroll"
+    );
+    const paddingMatch = scrollBody.match(PADDING_THREE_VALUE_PATTERN);
+    assert.ok(
+        paddingMatch !== null,
+        ".workspace-scroll must use symmetric horizontal padding so centered blocks never shift"
+    );
+    const horizontalPaddingPx = Number(paddingMatch[2]);
+    assert.ok(
+        horizontalPaddingPx >= 32,
+        `.workspace-scroll horizontal padding (${horizontalPaddingPx}px) must accommodate the outer left drag handle`
+    );
+});
+
+test("block reorder handle sits in an absolute outer left gutter and reveals on block hover", () => {
+    const stylesheet = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    const cardBody = extractRuleBody(
+        stylesheet,
+        BLOCK_CARD_RULE_PATTERN,
+        ".block-card"
+    );
+    assert.ok(
+        cardBody.includes("position: relative;"),
+        ".block-card must establish a positioning context for the outer drag gutter"
+    );
+
+    const gutterBody = extractRuleBody(
+        stylesheet,
+        BLOCK_DRAG_GUTTER_RULE_PATTERN,
+        ".block-drag-gutter"
+    );
+    assert.ok(
+        gutterBody.includes("position: absolute;"),
+        ".block-drag-gutter must be positioned out of layout flow so blocks remain centered"
+    );
+    assert.ok(
+        gutterBody.includes("right: 100%;"),
+        ".block-drag-gutter must attach flush to the left outer edge of the block card"
+    );
+
+    const handleBody = extractRuleBody(
+        stylesheet,
+        BLOCK_REORDER_HANDLE_RULE_PATTERN,
+        ".block-reorder-handle"
+    );
+    assert.ok(
+        handleBody.includes("opacity: 0;"),
+        ".block-reorder-handle must stay hidden until hovered or focused"
+    );
+    assert.ok(
+        handleBody.includes("cursor: grab;"),
+        ".block-reorder-handle must show grab cursor"
+    );
+    assert.ok(
+        handleBody.includes("touch-action: none;"),
+        ".block-reorder-handle must disable touch scroll hijacking during mobile drags"
+    );
+    assert.ok(
+        stylesheet.includes(".block-card:hover .block-reorder-handle"),
+        "stylesheet must reveal .block-reorder-handle on .block-card:hover"
+    );
+    assert.ok(
+        stylesheet.includes(".block-card-drop-before::before") &&
+            stylesheet.includes(".block-card-drop-after::after"),
+        "stylesheet must define top and bottom drop-target indicator lines"
+    );
+
+    const touchMediaBody = extractRuleBody(
+        stylesheet,
+        HOVER_NONE_MEDIA_PATTERN,
+        "@media (hover: none)"
+    );
+    assert.ok(
+        touchMediaBody.includes(".block-reorder-handle"),
+        "touch devices without hover must keep .block-reorder-handle accessible"
+    );
+});
+
+test("raw editor fills remaining viewport height with matching bottom window gap on desktop and compact screens", () => {
+    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+    const stylesheet = `${shellStyles}\n${appBaseStyles}`;
+
+    const scrollBody = extractRuleBody(
+        stylesheet,
+        WORKSPACE_SCROLL_RULE_PATTERN,
+        ".workspace-scroll"
+    );
+    const scrollPadding = scrollBody.match(PADDING_THREE_VALUE_PATTERN);
+    assert.ok(scrollPadding !== null, ".workspace-scroll must define 3-value padding");
+
+    const fillBody = extractRuleBody(
+        stylesheet,
+        WORKSPACE_SCROLL_FILL_RULE_PATTERN,
+        ".workspace-scroll-fill"
+    );
+    assert.ok(
+        fillBody.includes("display: flex;") && fillBody.includes("flex-direction: column;"),
+        ".workspace-scroll-fill must establish a vertical flex column"
+    );
+    const fillPadding = fillBody.match(PADDING_THREE_VALUE_PATTERN);
+    assert.ok(fillPadding !== null, ".workspace-scroll-fill must define explicit 3-value padding");
+    assert.equal(
+        Number(fillPadding[1]),
+        Number(scrollPadding[1]),
+        ".workspace-scroll-fill top padding must match .workspace-scroll top padding"
+    );
+    assert.equal(
+        Number(fillPadding[2]),
+        Number(scrollPadding[2]),
+        ".workspace-scroll-fill horizontal padding must match .workspace-scroll horizontal padding"
+    );
+    assert.equal(
+        Number(fillPadding[3]),
+        Number(fillPadding[1]),
+        ".workspace-scroll-fill bottom gap must match top gap cleanly at the window edge"
+    );
+
+    const fillWorkspaceBody = extractRuleBody(
+        stylesheet,
+        WORKSPACE_SCROLL_FILL_BODY_RULE_PATTERN,
+        ".workspace-scroll-fill > .workspace-body"
+    );
+    assert.ok(
+        fillWorkspaceBody.includes("flex: 1 0 auto;") && fillWorkspaceBody.includes("min-height: 0;"),
+        ".workspace-scroll-fill > .workspace-body must grow to fill height without collapsing"
+    );
+
+    const fillCanvasBody = extractRuleBody(
+        stylesheet,
+        WORKSPACE_SCROLL_FILL_CANVAS_RULE_PATTERN,
+        ".workspace-scroll-fill .workspace-canvas"
+    );
+    assert.ok(
+        fillCanvasBody.includes("display: flex;") &&
+            fillCanvasBody.includes("flex-direction: column;") &&
+            fillCanvasBody.includes("flex: 1 0 auto;"),
+        ".workspace-scroll-fill .workspace-canvas must propagate flex height to raw panes"
+    );
+
+    const fillPanesBody = extractRuleBody(
+        stylesheet,
+        WORKSPACE_SCROLL_FILL_PANES_RULE_PATTERN,
+        ".workspace-scroll-fill raw panes"
+    );
+    assert.ok(
+        fillPanesBody.includes("flex: 1 0 auto;") && fillPanesBody.includes("min-height: 0;"),
+        "raw panes inside .workspace-scroll-fill must stretch to full container height"
+    );
+
+    const rawEditorBody = extractRuleBody(
+        stylesheet,
+        RAW_NOM_EDITOR_RULE_PATTERN,
+        ".raw-nom-editor"
+    );
+    assert.ok(
+        rawEditorBody.includes("flex: 1 1 0;"),
+        ".raw-nom-editor must flex-grow to consume remaining pane height"
+    );
+    assert.ok(
+        rawEditorBody.includes("resize: none;"),
+        ".raw-nom-editor must disable manual drag-resize handle when auto-expanding to viewport"
+    );
+    const minHeightMatch = rawEditorBody.match(MIN_HEIGHT_PX_PATTERN);
+    assert.ok(minHeightMatch !== null, ".raw-nom-editor must define a minimum height safeguard");
+    const minHeightPx = Number(minHeightMatch[1]);
+    assert.ok(
+        minHeightPx >= 180 && minHeightPx <= 280,
+        `.raw-nom-editor min-height (${minHeightPx}px) must stay usable on small windows without forcing overflow`
+    );
+
+    for (const [pattern, label] of [
+        [RAW_TOOLBAR_RULE_PATTERN, ".raw-toolbar"],
+        [ERROR_BANNER_RULE_PATTERN, ".error-banner"],
+        [RAW_TEXT_HEADER_RULE_PATTERN, ".raw-text-header"],
+    ]) {
+        const body = extractRuleBody(stylesheet, pattern, label);
+        assert.ok(
+            body.includes("flex-shrink: 0;"),
+            `${label} must set flex-shrink: 0 so chrome never squashes when editor fills height`
+        );
+    }
+
+    const compactMediaBody = extractRuleBody(
+        appBaseStyles,
+        MAX_WIDTH_900_MEDIA_PATTERN,
+        "@media (max-width: 900px) in app-base.css"
+    );
+    const compactScrollMatch = compactMediaBody.match(/\.workspace-scroll\s*\{([^}]*)\}/);
+    const compactFillMatch = compactMediaBody.match(/\.workspace-scroll-fill\s*\{([^}]*)\}/);
+    assert.ok(compactScrollMatch !== null, "compact media query must style .workspace-scroll");
+    assert.ok(compactFillMatch !== null, "compact media query must override .workspace-scroll-fill");
+    const compactScrollPadding = compactScrollMatch[1].match(PADDING_THREE_VALUE_PATTERN);
+    const compactFillPadding = compactFillMatch[1].match(PADDING_THREE_VALUE_PATTERN);
+    assert.ok(compactScrollPadding !== null && compactFillPadding !== null);
+    assert.equal(
+        Number(compactFillPadding[1]),
+        Number(compactScrollPadding[1]),
+        "compact .workspace-scroll-fill top padding must match compact .workspace-scroll"
+    );
+    assert.equal(
+        Number(compactFillPadding[2]),
+        Number(compactScrollPadding[2]),
+        "compact .workspace-scroll-fill horizontal padding must match compact .workspace-scroll"
+    );
+    assert.equal(
+        Number(compactFillPadding[3]),
+        Number(compactFillPadding[1]),
+        "compact .workspace-scroll-fill bottom gap must match compact top gap"
+    );
+});
+
+test("Obsidian-aligned titlebar and right panel CSS align pinned window controls cleanly across open and collapsed states", () => {
+    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    assert.ok(
+        shellStyles.includes(".app-shell.window-custom-frame:not(.right-panel-collapsed) .titlebar-right-header"),
+        "custom desktop frame must size right panel header to align with pinned window controls"
+    );
+    assert.ok(
+        shellStyles.includes("calc(var(--right-panel-width) - var(--window-controls-width))"),
+        "right panel header + desktop window controls must equal right panel width"
+    );
+    assert.ok(
+        shellStyles.includes(".app-shell.right-panel-collapsed .right-panel") &&
+            shellStyles.includes(".app-shell.right-panel-collapsed .titlebar-right-header"),
+        "collapsing right panel must hide both body and top header so window controls meet titlebar toggle"
+    );
+});
+
+test("skeleton CSS styles zero-layout-width side panel resize handles, active drag guards, and compact hiding", () => {
+    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+
+    const handleBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.panel-resize-handle\s*\{([^}]*)\}/,
+        ".panel-resize-handle"
+    );
+    assert.ok(
+        handleBody.includes("cursor: col-resize;"),
+        ".panel-resize-handle must advertise horizontal column resize cursor"
+    );
+    assert.ok(
+        handleBody.includes("touch-action: none;"),
+        ".panel-resize-handle must disable touch scrolling during pointer drags"
+    );
+    assert.ok(
+        handleBody.includes("margin-left: -4px;") &&
+            handleBody.includes("margin-right: -4px;") &&
+            handleBody.includes("width: 8px;"),
+        ".panel-resize-handle must consume 0px net flex width so panel borders stay aligned with titlebar headers"
+    );
+
+    assert.ok(
+        shellStyles.includes(".app-shell.left-panel-collapsed .panel-resize-handle-left") &&
+            shellStyles.includes(".app-shell.right-panel-collapsed .panel-resize-handle-right"),
+        "collapsing either side panel must also hide its corresponding resize handle"
+    );
+    assert.ok(
+        shellStyles.includes("body.is-resizing-panel") &&
+            shellStyles.includes("pointer-events: none;"),
+        "active panel drag must lock cursor/selection and guard embedded frames against stealing pointer events"
+    );
+
+    const compactMediaBody = extractRuleBody(
+        shellStyles,
+        MAX_WIDTH_900_MEDIA_PATTERN,
+        "@media (max-width: 900px) in styles.css"
+    );
+    assert.ok(
+        compactMediaBody.includes(".panel-resize-handle"),
+        "compact mobile overlay drawer layout must hide desktop split-pane resize handles"
+    );
+});
+
+test("ribbon highlights active plugin app buttons with accent state and left indicator bar", () => {
+    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const activeRibbonBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.ribbon-actions\s+\.icon-btn\[aria-pressed="true"\],\s*\n\.ribbon-bottom-actions\s+\.icon-btn\[aria-pressed="true"\]\s*\{([^}]*)\}/,
+        '.ribbon-actions and .ribbon-bottom-actions active .icon-btn[aria-pressed="true"]'
+    );
+    assert.ok(
+        activeRibbonBody.includes("color: var(--accent);") &&
+            activeRibbonBody.includes("background: var(--accent-soft);"),
+        "active ribbon app button must use accent highlight styling"
+    );
+    assert.ok(
+        shellStyles.includes('.ribbon-actions .icon-btn[aria-pressed="true"]::before') &&
+            shellStyles.includes('.ribbon-bottom-actions .icon-btn[aria-pressed="true"]::before'),
+        "active top and bottom ribbon app buttons must render a left accent indicator bar"
+    );
+});
+
+test("disabled side panel toggle buttons stay grayed out and settings navigation styles plugin option dividers", () => {
+    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    assert.ok(
+        shellStyles.includes(".icon-btn:disabled"),
+        "shell styles must dim disabled icon buttons such as unavailable panel toggles"
+    );
+    assert.ok(
+        shellStyles.includes('.icon-btn[aria-pressed="true"]:not(:disabled)'),
+        "pressed state highlight must not apply to disabled icon buttons"
+    );
+    assert.ok(
+        shellStyles.includes(".settings-nav-subheading"),
+        "settings navigation must style the plugin options section heading"
+    );
+});
+
+test("Obsidian-style vault switcher popover, enlarged hero logo, and unified Plugins view CSS match theme tokens", () => {
+    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    for (const requiredSelector of [
+        ".vault-switcher-popover",
+        ".vault-modal-overlay",
+        ".vault-modal-dialog",
+        ".vault-manager-sidebar",
+        ".vault-manager-logo",
+        ".vault-manager-card",
+        ".vault-manager-language-row",
+        ".btn-accent-solid",
+        ".toggle-switch",
+        ".plugins-policy-list",
+        ".plugins-panel",
+        ".plugins-search-row",
+        ".plugin-row-card",
+        ".plugin-row-details",
+        ".plugin-row-card-expanded",
+    ]) {
+        assert.ok(
+            shellStyles.includes(requiredSelector),
+            `styles.css must define ${requiredSelector}`
+        );
+    }
+
+    const logoBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.vault-manager-logo\s*\{([^}]*)\}/,
+        ".vault-manager-logo"
+    );
+    const widthMatch = logoBody.match(/width:\s*(\d+)px;/);
+    const heightMatch = logoBody.match(/height:\s*(\d+)px;/);
+    assert.ok(widthMatch !== null && heightMatch !== null, ".vault-manager-logo must define pixel dimensions");
+    assert.ok(
+        Number(widthMatch[1]) >= 112 && Number(heightMatch[1]) >= 112,
+        `.vault-manager-logo (${widthMatch[1]}x${heightMatch[1]}) must be substantially enlarged like Obsidian`
+    );
+
+    for (const removedSelector of [".vault-drawer", ".plugins-toolbar", ".plugin-card-header"]) {
+        assert.equal(
+            shellStyles.includes(removedSelector),
+            false,
+            `styles.css must remove legacy unused ${removedSelector} rules`
+        );
+    }
+});
+
+test("resting heading blocks render borderless and backgroundless with harmonious H1 to H6 scale and tabular numbers", () => {
+    const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    const restingHeadingBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.block-card-resting\.block-card-heading\s*\{([^}]*)\}/,
+        ".block-card-resting.block-card-heading"
+    );
+    assert.ok(
+        restingHeadingBody.includes("background: transparent;") &&
+            restingHeadingBody.includes("border-color: transparent;") &&
+            restingHeadingBody.includes("box-shadow: none;"),
+        "resting heading block must have no background, border, or box shadow"
+    );
+
+    const restingHeadingHoverBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.block-card-resting\.block-card-heading:hover\s*\{([^}]*)\}/,
+        ".block-card-resting.block-card-heading:hover"
+    );
+    assert.ok(
+        restingHeadingHoverBody.includes("background: transparent;") &&
+            restingHeadingHoverBody.includes("border-color: transparent;") &&
+            restingHeadingHoverBody.includes("box-shadow: none;"),
+        "resting heading hover state must remain borderless and backgroundless"
+    );
+
+    const editingBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.block-card-editing\s*\{([^}]*)\}/,
+        ".block-card-editing"
+    );
+    assert.ok(
+        editingBody.includes("border-color: var(--accent);") &&
+            editingBody.includes("background: var(--surface);"),
+        ".block-card-editing must keep standard edit box chrome"
+    );
+
+    const expectedLevels = [
+        { level: 1, margin: "20px 0 4px", muted: false, size: "20px", weight: "650" },
+        { level: 2, margin: "16px 0 3px", muted: false, size: "17px", weight: "620" },
+        { level: 3, margin: "12px 0 2px", muted: false, size: "15px", weight: "600" },
+        { level: 4, margin: "10px 0 1px", muted: false, size: "14px", weight: "600" },
+        { level: 5, margin: "8px 0 1px", muted: true, size: "13px", weight: "600" },
+        { level: 6, margin: "6px 0 1px", muted: true, size: "12px", weight: "600" },
+    ];
+    for (const spec of expectedLevels) {
+        const spacingBody = extractRuleBody(
+            appBaseStyles,
+            new RegExp(`(?:^|\\n)\\.block-card-resting\\.block-card-heading\\.heading-level-${spec.level}\\s*\\{([^}]*)\\}`),
+            `.block-card-resting.block-card-heading.heading-level-${spec.level}`
+        );
+        assert.ok(
+            spacingBody.includes(`margin: ${spec.margin};`),
+            `H${spec.level} resting heading spacing must match ${spec.margin}`
+        );
+
+        const titleBody = extractRuleBody(
+            appBaseStyles,
+            new RegExp(`(?:^|\\n)\\.heading-level-${spec.level}\\s+\\.heading-block-title\\s*\\{([^}]*)\\}`),
+            `.heading-level-${spec.level} .heading-block-title`
+        );
+        assert.ok(
+            titleBody.includes(`font-size: ${spec.size};`) &&
+                titleBody.includes(`font-weight: ${spec.weight};`),
+            `H${spec.level} title must declare font-size ${spec.size} and font-weight ${spec.weight}`
+        );
+        if (spec.muted) {
+            assert.ok(
+                titleBody.includes("color: var(--text-muted);"),
+                `H${spec.level} title must use muted text color`
+            );
+        }
+    }
+
+    const firstChildPattern = /(?:^|\n)\.block-card-resting\.block-card-heading:first-child\s*\{([^}]*)\}/;
+    const firstChildBody = extractRuleBody(
+        appBaseStyles,
+        firstChildPattern,
+        ".block-card-resting.block-card-heading:first-child"
+    );
+    assert.ok(
+        firstChildBody.includes("margin-top: 0;"),
+        "first-child resting heading must collapse top margin"
+    );
+    const h6SpacingIndex = appBaseStyles.indexOf(".block-card-resting.block-card-heading.heading-level-6");
+    const firstChildIndex = appBaseStyles.indexOf(".block-card-resting.block-card-heading:first-child");
+    assert.ok(
+        firstChildIndex > h6SpacingIndex,
+        ":first-child top-margin collapse rule must appear after .heading-level-* margin rules"
+    );
+
+    const numberBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.heading-block-number\s*\{([^}]*)\}/,
+        ".heading-block-number"
+    );
+    assert.ok(
+        numberBody.includes("color: var(--text-muted);") &&
+            numberBody.includes("font-variant-numeric: tabular-nums;") &&
+            numberBody.includes("margin-right: 0.45em;"),
+        ".heading-block-number must style muted tabular numerals with right spacing"
+    );
+});
+
+test("styles.css defines themed rules for File handling settings rows and binary fallback checkbox", () => {
+    const stylesheet = readFileSync(STYLES_CSS_URL, "utf8");
+
+    const checkboxBody = extractRuleBody(
+        stylesheet,
+        /(?:^|\n)\.file-fallback-checkbox\s*\{([^}]*)\}/,
+        ".file-fallback-checkbox"
+    );
+    assert.ok(
+        checkboxBody.includes("display: inline-flex;") && checkboxBody.includes("color: var(--text);"),
+        ".file-fallback-checkbox must align checkbox and label using theme tokens"
+    );
+
+    const panelBody = extractRuleBody(
+        stylesheet,
+        /(?:^|\n)\.file-handling-panel\s*\{([^}]*)\}/,
+        ".file-handling-panel"
+    );
+    assert.ok(
+        panelBody.includes("border: 1px solid var(--border);") &&
+            panelBody.includes("background: var(--surface-alt);"),
+        ".file-handling-panel must match existing themed settings panel styling"
+    );
+
+    const rowBody = extractRuleBody(
+        stylesheet,
+        /(?:^|\n)\.file-handling-row\s*\{([^}]*)\}/,
+        ".file-handling-row"
+    );
+    assert.ok(
+        rowBody.includes("justify-content: space-between;"),
+        ".file-handling-row must align extension label and handler select cleanly"
+    );
+
+    const selectBody = extractRuleBody(
+        stylesheet,
+        /(?:^|\n)\.file-handling-select\s*\{([^}]*)\}/,
+        ".file-handling-select"
+    );
+    assert.ok(
+        selectBody.includes("min-width:"),
+        ".file-handling-select must specify consistent dropdown width"
+    );
+});
+
+test("styles.css defines themed rules for external plugins path display and security warning modal", () => {
+    const stylesheet = readFileSync(STYLES_CSS_URL, "utf8");
+
+    const pathBody = extractRuleBody(
+        stylesheet,
+        /(?:^|\n)\.plugins-policy-path\s*\{([^}]*)\}/,
+        ".plugins-policy-path"
+    );
+    assert.ok(
+        pathBody.includes("font-family: var(--font-mono);"),
+        ".plugins-policy-path must render external folder paths in monospace font"
+    );
+
+    const overlayBody = extractRuleBody(
+        stylesheet,
+        /(?:^|\n)\.confirm-modal-overlay\s*\{([^}]*)\}/,
+        ".confirm-modal-overlay"
+    );
+    assert.ok(
+        overlayBody.includes("z-index: 1240;"),
+        ".confirm-modal-overlay must layer above .settings-modal-overlay (1220)"
+    );
+
+    const dialogBody = extractRuleBody(
+        stylesheet,
+        /(?:^|\n)\.confirm-modal-dialog\s*\{([^}]*)\}/,
+        ".confirm-modal-dialog"
+    );
+    assert.ok(
+        dialogBody.includes("background: var(--surface);") &&
+            dialogBody.includes("border: 1px solid var(--border);"),
+        ".confirm-modal-dialog must follow shell theme tokens"
+    );
+});
+
+test("app-base.css styles fixed-width Display/Edit toggle, zero-shift tag chips, selectable inline links, and unified Display/Edit reading layout", () => {
+    const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    const toggleBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.mode-toggle-btn\s*\{([^}]*)\}/,
+        ".mode-toggle-btn"
+    );
+    assert.ok(
+        toggleBody.includes("min-width:") && toggleBody.includes("text-align: center;"),
+        ".mode-toggle-btn must fix minimum width so toggling Display/Edit causes zero header shift"
+    );
+
+    const rawToggleBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.mode-raw-toggle\s*\{([^}]*)\}/,
+        ".mode-raw-toggle"
+    );
+    assert.ok(
+        rawToggleBody.includes("min-width:") && rawToggleBody.includes("text-align: center;"),
+        ".mode-raw-toggle must fix minimum width so toggling Raw causes zero header shift"
+    );
+
+    const tagChipBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.tag-chip\s*\{([^}]*)\}/,
+        ".tag-chip"
+    );
+    assert.ok(
+        tagChipBody.includes("font-family: inherit;"),
+        ".tag-chip must inherit font-family so tag spans and + Add tag buttons match metrics"
+    );
+
+    const tagRemoveBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.tag-chip-remove\s*\{([^}]*)\}/,
+        ".tag-chip-remove"
+    );
+    assert.ok(
+        tagRemoveBody.includes("width: 0;") && tagRemoveBody.includes("overflow: hidden;"),
+        ".tag-chip-remove must consume 0px width at rest so Edit tag pills match Display pills identically"
+    );
+
+    const nomLinkBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.nom-link\s*\{([^}]*)\}/,
+        ".nom-link"
+    );
+    assert.ok(
+        nomLinkBody.includes("display: inline;") && nomLinkBody.includes("user-select: text;"),
+        ".nom-link must render inline with selectable display text"
+    );
+
+    const displayReadonlyBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.display-pane-readonly\s*\{([^}]*)\}/,
+        ".display-pane-readonly"
+    );
+    assert.ok(
+        displayReadonlyBody.includes("user-select: text;"),
+        ".display-pane-readonly must allow text selection across document elements"
+    );
+
+    const rawReadonlyBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.raw-nom-editor-readonly\s*\{([^}]*)\}/,
+        ".raw-nom-editor-readonly"
+    );
+    assert.ok(
+        rawReadonlyBody.includes("user-select: text;") && rawReadonlyBody.includes("cursor: text;"),
+        ".raw-nom-editor-readonly must keep raw source cleanly readable and selectable"
+    );
+
+    for (const requiredSelector of [
+        ".doc-title-readonly",
+        ".tag-chip-readonly",
+        ".block-card-readonly",
+        ".block-card-readonly.block-card-heading",
+        ".block-card-resting.block-card-text",
+    ]) {
+        assert.ok(
+            appBaseStyles.includes(requiredSelector),
+            `app-base.css must define ${requiredSelector}`
+        );
+    }
+});
+
+test("app-base.css configures auto-growing text and callout edit textareas without internal scrollbars", () => {
+    const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    const autoTextareaBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.block-auto-textarea\s*\{([^}]*)\}/,
+        ".block-auto-textarea"
+    );
+    assert.ok(
+        autoTextareaBody.includes("display: block;"),
+        ".block-auto-textarea must render as block to eliminate inline baseline gap"
+    );
+    assert.ok(
+        autoTextareaBody.includes("min-height: 72px;"),
+        ".block-auto-textarea must preserve a usable 72px minimum height"
+    );
+    assert.ok(
+        autoTextareaBody.includes("overflow-y: hidden;"),
+        ".block-auto-textarea must suppress internal scrollbars during auto-grow sizing"
+    );
+    assert.ok(
+        autoTextareaBody.includes("resize: none;"),
+        ".block-auto-textarea must disable manual drag-resize handles while auto-growing"
+    );
+
+    const textAreaBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.block-text-area\s*\{([^}]*)\}/,
+        ".block-text-area"
+    );
+    assert.ok(
+        textAreaBody.includes("font-size: 15px;") && textAreaBody.includes("line-height: 1.68;"),
+        ".block-text-area must match .block-text-body reading metrics"
+    );
+
+    const calloutAreaBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.callout-body-area\s*\{([^}]*)\}/,
+        ".callout-body-area"
+    );
+    assert.ok(
+        calloutAreaBody.includes("font-size: 14.5px;") &&
+            calloutAreaBody.includes("line-height: 1.62;"),
+        ".callout-body-area must match .callout-body reading metrics"
+    );
+});

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Stratomicon">
+    <defs>
+        <linearGradient id="tile-bg" x1="12%" y1="4%" x2="88%" y2="96%">
+            <stop offset="0%" stop-color="#22283d" />
+            <stop offset="100%" stop-color="#101320" />
+        </linearGradient>
+        <linearGradient id="stratomicon-grad-apex" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#b7d8ff" />
+            <stop offset="52%" stop-color="#5e9ff8" />
+            <stop offset="100%" stop-color="#7c6ef6" />
+        </linearGradient>
+        <linearGradient id="stratomicon-grad-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#5e9ff8" />
+            <stop offset="100%" stop-color="#ae89fa" />
+        </linearGradient>
+        <linearGradient id="stratomicon-grad-base" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#3264bd" />
+            <stop offset="100%" stop-color="#5b48b5" />
+        </linearGradient>
+    </defs>
+
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#tile-bg)" />
+    <g transform="translate(32 32) scale(0.72) translate(-40 -40)">
+        <polygon points="40,72 13,56 40,42 67,56" fill="url(#stratomicon-grad-base)" opacity="0.94" />
+        <polygon points="40,58 12,42 40,26 68,42" fill="url(#stratomicon-grad-mid)" opacity="0.96" />
+        <polygon points="40,58 40,26 68,42" fill="#2a4f96" opacity="0.32" />
+        <polygon points="40,44 18,30 40,8 62,30" fill="url(#stratomicon-grad-apex)" />
+        <polygon points="40,44 18,30 40,8" fill="#dcebff" opacity="0.36" />
+        <line x1="40" y1="8" x2="40" y2="44" stroke="#ffffff" stroke-opacity="0.48" stroke-width="1.4" stroke-linecap="round" />
+    </g>
+</svg>

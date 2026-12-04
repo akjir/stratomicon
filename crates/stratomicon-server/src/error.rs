@@ -1,0 +1,452 @@
+//! Typed, sanitized boundary errors for `stratomicon-server`.
+
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::io::Error as IoError;
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Serialize;
+use stratomicon_core::CoreError;
+
+/// Typed server boundary error serialized safely across HTTP and MCP responses.
+#[derive(Debug)]
+pub enum ServerError {
+    /// Missing or invalid bearer token when authentication is enabled.
+    AuthRequired,
+    /// Client supplied invalid parameters or malformed request fields.
+    BadRequest {
+        /// Stable machine-readable error code.
+        code: &'static str,
+        /// Sanitized Sentence-case message.
+        message: &'static str,
+    },
+    /// Wrapped error propagated from `stratomicon-core`.
+    Core(CoreError),
+    /// Opening files in desktop applications is not supported in server mode.
+    ExternalOpenUnsupported,
+    /// Cross-origin request failed local loopback `Origin` verification.
+    ForbiddenOrigin,
+    /// Request JSON body could not be parsed or missed required fields.
+    InvalidJsonPayload,
+    /// URL path segment contained traversal, null byte, or invalid encoding.
+    InvalidPathSegment,
+    /// I/O error outside core vault persistence (for example TCP listener or stdio).
+    Io(IoError),
+    /// Request payload exceeded configured server byte limit.
+    PayloadTooLarge,
+    /// Referenced MCP session identifier was not found or has been terminated.
+    SessionNotFound,
+    /// Shared core state lock was poisoned or unavailable.
+    StateUnavailable,
+    /// Requested static debug asset was not found.
+    StaticAssetNotFound,
+    /// Remote HTTP or MCP active-vault switching is disabled while the desktop app owns the process.
+    VaultSwitchLockedByApp,
+}
+
+impl ServerError {
+    /// Returns a stable machine-readable error code safe to expose to clients.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::AuthRequired => "unauthorized",
+            Self::BadRequest { code, .. } => code,
+            Self::Core(error) => error.code(),
+            Self::ExternalOpenUnsupported => "external_open_unsupported",
+            Self::ForbiddenOrigin => "forbidden_origin",
+            Self::InvalidJsonPayload => "invalid_json_payload",
+            Self::InvalidPathSegment => "invalid_path_segment",
+            Self::Io(_) => "server_io_error",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::SessionNotFound => "mcp_session_not_found",
+            Self::StateUnavailable => "state_unavailable",
+            Self::StaticAssetNotFound => "not_found",
+            Self::VaultSwitchLockedByApp => "vault_switch_locked_by_app",
+        }
+    }
+
+    /// Returns a sanitized Sentence-case message safe to expose to clients.
+    #[must_use]
+    pub const fn public_message(&self) -> &'static str {
+        match self {
+            Self::AuthRequired => "Valid bearer authentication token is required.",
+            Self::BadRequest { message, .. } => message,
+            Self::Core(error) => error.public_message(),
+            Self::ExternalOpenUnsupported => {
+                "Opening files externally is not supported in server mode."
+            }
+            Self::ForbiddenOrigin => "Request origin is not permitted by local loopback policy.",
+            Self::InvalidJsonPayload => "Request body must contain valid JSON matching the schema.",
+            Self::InvalidPathSegment => "Request path contains an invalid or forbidden segment.",
+            Self::Io(_) => "Server I/O operation failed.",
+            Self::PayloadTooLarge => "Request payload exceeds the maximum permitted byte limit.",
+            Self::SessionNotFound => "MCP session identifier was not found.",
+            Self::StateUnavailable => "Server state is unavailable.",
+            Self::StaticAssetNotFound => "Requested asset was not found.",
+            Self::VaultSwitchLockedByApp => {
+                "Active vault switching via HTTP or MCP is disabled while the desktop app is running."
+            }
+        }
+    }
+
+    /// Returns a sanitized message including safe domain diagnostics such as `.nom` line numbers.
+    #[must_use]
+    pub fn sanitized_message(&self) -> String {
+        match self {
+            Self::Core(error) => error.to_string(),
+            Self::AuthRequired
+            | Self::BadRequest { .. }
+            | Self::ExternalOpenUnsupported
+            | Self::ForbiddenOrigin
+            | Self::InvalidJsonPayload
+            | Self::InvalidPathSegment
+            | Self::Io(_)
+            | Self::PayloadTooLarge
+            | Self::SessionNotFound
+            | Self::StateUnavailable
+            | Self::StaticAssetNotFound
+            | Self::VaultSwitchLockedByApp => self.public_message().to_owned(),
+        }
+    }
+
+    /// Maps this error variant to an appropriate HTTP status code.
+    #[must_use]
+    pub const fn status_code(&self) -> StatusCode {
+        match self {
+            Self::AuthRequired => StatusCode::UNAUTHORIZED,
+            Self::BadRequest { .. } | Self::InvalidJsonPayload | Self::InvalidPathSegment => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::Core(error) => status_code_for_core_error(error),
+            Self::ExternalOpenUnsupported => StatusCode::NOT_IMPLEMENTED,
+            Self::ForbiddenOrigin => StatusCode::FORBIDDEN,
+            Self::Io(_) | Self::StateUnavailable => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::SessionNotFound | Self::StaticAssetNotFound => StatusCode::NOT_FOUND,
+            Self::VaultSwitchLockedByApp => StatusCode::CONFLICT,
+        }
+    }
+}
+
+impl Display for ServerError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str(&self.sanitized_message())
+    }
+}
+
+impl Error for ServerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Core(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::AuthRequired
+            | Self::BadRequest { .. }
+            | Self::ExternalOpenUnsupported
+            | Self::ForbiddenOrigin
+            | Self::InvalidJsonPayload
+            | Self::InvalidPathSegment
+            | Self::PayloadTooLarge
+            | Self::SessionNotFound
+            | Self::StateUnavailable
+            | Self::StaticAssetNotFound
+            | Self::VaultSwitchLockedByApp => None,
+        }
+    }
+}
+
+impl From<CoreError> for ServerError {
+    fn from(error: CoreError) -> Self {
+        Self::Core(error)
+    }
+}
+
+impl From<IoError> for ServerError {
+    fn from(error: IoError) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl IntoResponse for ServerError {
+    fn into_response(self) -> Response {
+        let status = self.status_code();
+        let payload = ErrorBody {
+            code: self.code(),
+            message: self.sanitized_message(),
+        };
+        (status, Json(payload)).into_response()
+    }
+}
+
+/// Sanitized JSON wire payload emitted when returning [`ServerError`] over HTTP.
+#[derive(Serialize)]
+struct ErrorBody {
+    code: &'static str,
+    message: String,
+}
+
+/// Maps a [`CoreError`] error code to a semantic HTTP status code.
+const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
+    match error {
+        CoreError::ConfigScopeForbidden => StatusCode::FORBIDDEN,
+        CoreError::DocumentNotFound
+        | CoreError::FileNotFound
+        | CoreError::FolderNotFound
+        | CoreError::VaultNotFound => StatusCode::NOT_FOUND,
+        CoreError::DuplicateDocumentId
+        | CoreError::FolderAlreadyExists
+        | CoreError::TargetPathExists
+        | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
+        CoreError::ConfigFileTooLarge { .. }
+        | CoreError::ConfigValueTooLarge { .. }
+        | CoreError::NomFileTooLarge { .. }
+        | CoreError::RawTextFileTooLarge { .. }
+        | CoreError::VaultFileLimitExceeded { .. }
+        | CoreError::VaultLimitExceeded { .. }
+        | CoreError::VaultPathTooLong { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+        CoreError::EventSubscriberLimitExceeded { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        CoreError::IndexFailure(_) | CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        CoreError::Plugin(plugin_error) => status_code_for_plugin_error(plugin_error),
+        CoreError::ConfigControlCharacter { .. }
+        | CoreError::ConfigInvalidEscape { .. }
+        | CoreError::ConfigInvalidKey
+        | CoreError::ConfigInvalidScope
+        | CoreError::ConfigInvalidValue { .. }
+        | CoreError::ConfigMaxOptionsExceeded { .. }
+        | CoreError::ConfigMaxScopesExceeded { .. }
+        | CoreError::ConfigUnexpectedToken { .. }
+        | CoreError::ConfigUnterminatedString { .. }
+        | CoreError::DocumentIdMismatch
+        | CoreError::EmptyVaultPath
+        | CoreError::InvalidFileHandlerSelection
+        | CoreError::InvalidFolderName
+        | CoreError::InvalidIdentifier
+        | CoreError::InvalidRawTextPath
+        | CoreError::InvalidRelativeFolderPath
+        | CoreError::InvalidRelativeNomPath
+        | CoreError::InvalidRelativeVaultPath
+        | CoreError::InvalidVaultName
+        | CoreError::InvalidVaultPathSegment
+        | CoreError::NomControlCharacter { .. }
+        | CoreError::NomDuplicateBlockId
+        | CoreError::NomInvalidEscape { .. }
+        | CoreError::NomInvalidHeadingLevel { .. }
+        | CoreError::NomInvalidValue { .. }
+        | CoreError::NomMaxArgsExceeded { .. }
+        | CoreError::NomMaxBlocksExceeded { .. }
+        | CoreError::NomMaxDepthExceeded { .. }
+        | CoreError::NomMaxStatementsExceeded { .. }
+        | CoreError::NomMissingField { .. }
+        | CoreError::NomTokenTooLong { .. }
+        | CoreError::NomUnexpectedToken { .. }
+        | CoreError::NomUnterminatedString { .. }
+        | CoreError::NullByteInVaultPath
+        | CoreError::RawTextInvalidContent
+        | CoreError::UnsupportedFileHandlerExtension
+        | CoreError::VaultMoveIntoSelf
+        | CoreError::VaultNotOpen => StatusCode::BAD_REQUEST,
+    }
+}
+
+/// Maps a [`stratomicon_core::PluginError`] variant to a semantic HTTP status code.
+const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> StatusCode {
+    match error {
+        stratomicon_core::PluginError::AssetNotFound
+        | stratomicon_core::PluginError::PluginNotFound => StatusCode::NOT_FOUND,
+        stratomicon_core::PluginError::DuplicatePluginId => StatusCode::CONFLICT,
+        stratomicon_core::PluginError::CorePluginHashMismatch
+        | stratomicon_core::PluginError::CorePluginNotWhitelisted
+        | stratomicon_core::PluginError::PermissionDenied { .. }
+        | stratomicon_core::PluginError::PluginDisabled
+        | stratomicon_core::PluginError::RequiredPluginCannotBeDisabled
+        | stratomicon_core::PluginError::WasmApprovalRequired
+        | stratomicon_core::PluginError::WasmDisabled => StatusCode::FORBIDDEN,
+        stratomicon_core::PluginError::ArchiveTooLarge { .. }
+        | stratomicon_core::PluginError::AssetTooLarge { .. }
+        | stratomicon_core::PluginError::ManifestFileTooLarge { .. }
+        | stratomicon_core::PluginError::WasmModuleTooLarge { .. }
+        | stratomicon_core::PluginError::WasmPayloadTooLarge { .. } => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        stratomicon_core::PluginError::Io(_)
+        | stratomicon_core::PluginError::WasmExecutionFailed { .. }
+        | stratomicon_core::PluginError::WasmRuntimeUnavailable => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        stratomicon_core::PluginError::InvalidArchive { .. }
+        | stratomicon_core::PluginError::InvalidCommandName
+        | stratomicon_core::PluginError::InvalidIdentifier
+        | stratomicon_core::PluginError::InvalidRelativePath
+        | stratomicon_core::PluginError::InvalidVersion
+        | stratomicon_core::PluginError::ManifestControlCharacter { .. }
+        | stratomicon_core::PluginError::ManifestInvalidEscape { .. }
+        | stratomicon_core::PluginError::ManifestInvalidValue { .. }
+        | stratomicon_core::PluginError::ManifestMaxArgsExceeded { .. }
+        | stratomicon_core::PluginError::ManifestMaxDepthExceeded { .. }
+        | stratomicon_core::PluginError::ManifestMaxStatementsExceeded { .. }
+        | stratomicon_core::PluginError::ManifestMissingField { .. }
+        | stratomicon_core::PluginError::ManifestTokenTooLong { .. }
+        | stratomicon_core::PluginError::ManifestUnexpectedToken { .. }
+        | stratomicon_core::PluginError::ManifestUnterminatedString { .. }
+        | stratomicon_core::PluginError::OriginMismatch
+        | stratomicon_core::PluginError::RegistryLimitExceeded { .. }
+        | stratomicon_core::PluginError::WasmArtifactMissing
+        | stratomicon_core::PluginError::WasmNotDeclared => StatusCode::BAD_REQUEST,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use stratomicon_core::PluginError;
+
+    use super::*;
+
+    #[test]
+    fn all_server_and_plugin_error_status_mappings_are_sanitized() {
+        let cases = [
+            (
+                ServerError::AuthRequired,
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+            ),
+            (
+                ServerError::BadRequest {
+                    code: "bad_param",
+                    message: "Bad parameter.",
+                },
+                StatusCode::BAD_REQUEST,
+                "bad_param",
+            ),
+            (
+                ServerError::Core(CoreError::Plugin(PluginError::PluginNotFound)),
+                StatusCode::NOT_FOUND,
+                "plugin_not_found",
+            ),
+            (
+                ServerError::Core(CoreError::Plugin(PluginError::WasmApprovalRequired)),
+                StatusCode::FORBIDDEN,
+                "wasm_approval_required",
+            ),
+            (
+                ServerError::Core(CoreError::NomFileTooLarge {
+                    length: 2,
+                    max_length: 1,
+                }),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "nom_file_too_large",
+            ),
+            (
+                ServerError::Core(CoreError::NomInvalidHeadingLevel { line: 3 }),
+                StatusCode::BAD_REQUEST,
+                "nom_invalid_heading_level",
+            ),
+            (
+                ServerError::ExternalOpenUnsupported,
+                StatusCode::NOT_IMPLEMENTED,
+                "external_open_unsupported",
+            ),
+            (
+                ServerError::ForbiddenOrigin,
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+            ),
+            (
+                ServerError::InvalidJsonPayload,
+                StatusCode::BAD_REQUEST,
+                "invalid_json_payload",
+            ),
+            (
+                ServerError::InvalidPathSegment,
+                StatusCode::BAD_REQUEST,
+                "invalid_path_segment",
+            ),
+            (
+                ServerError::Io(IoError::new(ErrorKind::PermissionDenied, "/secret/socket")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_io_error",
+            ),
+            (
+                ServerError::PayloadTooLarge,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+            ),
+            (
+                ServerError::SessionNotFound,
+                StatusCode::NOT_FOUND,
+                "mcp_session_not_found",
+            ),
+            (
+                ServerError::StateUnavailable,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "state_unavailable",
+            ),
+            (
+                ServerError::StaticAssetNotFound,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+        ];
+
+        for (error, expected_status, expected_code) in cases {
+            assert_eq!(error.status_code(), expected_status, "status for {error:?}");
+            assert_eq!(error.code(), expected_code, "code for {error:?}");
+            assert!(
+                !error.sanitized_message().contains("/secret/socket"),
+                "sanitized message must not leak OS paths"
+            );
+        }
+    }
+
+    #[test]
+    fn file_handler_core_errors_map_to_bad_request() {
+        let cases = [
+            (
+                ServerError::Core(CoreError::InvalidFileHandlerSelection),
+                "invalid_file_handler_selection",
+            ),
+            (
+                ServerError::Core(CoreError::UnsupportedFileHandlerExtension),
+                "unsupported_file_handler_extension",
+            ),
+        ];
+
+        for (error, expected_code) in cases {
+            assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+            assert_eq!(error.code(), expected_code);
+        }
+    }
+
+    #[test]
+    fn folder_rename_core_errors_map_to_semantic_http_statuses() {
+        let cases = [
+            (
+                ServerError::Core(CoreError::FolderAlreadyExists),
+                StatusCode::CONFLICT,
+                "folder_already_exists",
+            ),
+            (
+                ServerError::Core(CoreError::TargetPathIsFile),
+                StatusCode::CONFLICT,
+                "target_path_is_file",
+            ),
+            (
+                ServerError::Core(CoreError::FolderNotFound),
+                StatusCode::NOT_FOUND,
+                "folder_not_found",
+            ),
+            (
+                ServerError::Core(CoreError::InvalidFolderName),
+                StatusCode::BAD_REQUEST,
+                "invalid_folder_name",
+            ),
+        ];
+
+        for (error, expected_status, expected_code) in cases {
+            assert_eq!(error.status_code(), expected_status);
+            assert_eq!(error.code(), expected_code);
+        }
+    }
+}

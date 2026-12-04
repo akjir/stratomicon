@@ -1,0 +1,266 @@
+//! Core and plugin configuration and diagnostic logging HTTP routes.
+
+use std::collections::BTreeMap;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::Value as JsonValue;
+
+use crate::dto::ConfigScopeDto;
+use crate::error::ServerError;
+use crate::state::ServerState;
+
+/// Request wrapper for `POST /api/logs/event`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LogEventBody {
+    event: String,
+    #[serde(default)]
+    fields: BTreeMap<String, String>,
+    level: String,
+    message: Option<String>,
+    subsystem: String,
+}
+
+/// Request wrapper for `POST /api/plugins/config/get`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginConfigGetBody {
+    key: Option<String>,
+    plugin_id: String,
+    scope: ConfigScopeDto,
+}
+
+/// Request wrapper for `POST /api/plugins/config/remove`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginConfigRemoveBody {
+    key: String,
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/plugins/config/set`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginConfigSetBody {
+    key: String,
+    plugin_id: String,
+    scope: Option<ConfigScopeDto>,
+    value: JsonValue,
+}
+
+/// Request wrapper for `POST /api/plugins/logs/get` and `POST /api/plugins/logs/clear`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginIdOnlyBody {
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/plugins/logs/emit`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginLogEventBody {
+    event: String,
+    #[serde(default)]
+    fields: BTreeMap<String, String>,
+    level: String,
+    message: Option<String>,
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/config/remove`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveConfigBody {
+    key: String,
+    scope: ConfigScopeDto,
+}
+
+/// Request wrapper for `POST /api/config/save-raw`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRawConfigBody {
+    raw_source: String,
+}
+
+/// Request wrapper for `POST /api/config/set`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetConfigBody {
+    key: String,
+    scope: ConfigScopeDto,
+    value: JsonValue,
+}
+
+/// Builds the sub-router for core and plugin configuration and logging HTTP endpoints.
+pub(super) fn router() -> Router<ServerState> {
+    Router::new()
+        .route("/api/config", get(handle_get_config))
+        .route("/api/config/set", post(handle_set_config_option))
+        .route("/api/config/remove", post(handle_remove_config_option))
+        .route("/api/config/save-raw", post(handle_save_raw_config))
+        .route("/api/logs", get(handle_get_logs))
+        .route("/api/logs/clear", post(handle_clear_logs))
+        .route("/api/logs/event", post(handle_log_event))
+        .route("/api/plugins/config/get", post(handle_plugin_get_config))
+        .route(
+            "/api/plugins/config/set",
+            post(handle_plugin_set_config_option),
+        )
+        .route(
+            "/api/plugins/config/remove",
+            post(handle_plugin_remove_config_option),
+        )
+        .route("/api/plugins/logs/clear", post(handle_plugin_clear_logs))
+        .route("/api/plugins/logs/emit", post(handle_plugin_log_event))
+        .route("/api/plugins/logs/get", post(handle_plugin_get_logs))
+}
+
+/// Handles `POST /api/logs/clear`.
+async fn handle_clear_logs(State(state): State<ServerState>) -> Result<Response, ServerError> {
+    let snapshot = state.clear_logs()?;
+    super::log_debug("core", "Handled POST /api/logs/clear.");
+    Ok(Json(snapshot).into_response())
+}
+
+/// Handles `GET /api/config`.
+async fn handle_get_config(State(state): State<ServerState>) -> Result<Response, ServerError> {
+    let snapshot = state.get_config()?;
+    super::log_debug("transport", "Handled GET /api/config.");
+    Ok(Json(snapshot).into_response())
+}
+
+/// Handles `GET /api/logs`.
+async fn handle_get_logs(State(state): State<ServerState>) -> Result<Response, ServerError> {
+    let snapshot = state.get_logs()?;
+    super::log_debug("core", "Handled GET /api/logs.");
+    Ok(Json(snapshot).into_response())
+}
+
+/// Handles `POST /api/logs/event`.
+async fn handle_log_event(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: LogEventBody = super::parse_json_body(&body)?;
+    let response = state.log_event(
+        &payload.level,
+        &payload.subsystem,
+        &payload.event,
+        &payload.fields,
+        payload.message.as_deref(),
+    )?;
+    Ok(Json(response).into_response())
+}
+
+/// Handles `POST /api/plugins/logs/clear`.
+async fn handle_plugin_clear_logs(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginIdOnlyBody = super::parse_json_body(&body)?;
+    let snapshot = state.plugin_clear_logs(&payload.plugin_id)?;
+    Ok(Json(snapshot).into_response())
+}
+
+/// Handles `POST /api/plugins/config/get`.
+async fn handle_plugin_get_config(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginConfigGetBody = super::parse_json_body(&body)?;
+    let value =
+        state.plugin_get_config(&payload.plugin_id, payload.scope, payload.key.as_deref())?;
+    super::log_debug("plugin", "Handled POST /api/plugins/config/get.");
+    Ok(Json(value).into_response())
+}
+
+/// Handles `POST /api/plugins/logs/get`.
+async fn handle_plugin_get_logs(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginIdOnlyBody = super::parse_json_body(&body)?;
+    let snapshot = state.plugin_get_logs(&payload.plugin_id)?;
+    Ok(Json(snapshot).into_response())
+}
+
+/// Handles `POST /api/plugins/logs/emit`.
+async fn handle_plugin_log_event(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginLogEventBody = super::parse_json_body(&body)?;
+    let response = state.plugin_log_event(
+        &payload.plugin_id,
+        &payload.level,
+        &payload.event,
+        &payload.fields,
+        payload.message.as_deref(),
+    )?;
+    Ok(Json(response).into_response())
+}
+
+/// Handles `POST /api/plugins/config/remove`.
+async fn handle_plugin_remove_config_option(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginConfigRemoveBody = super::parse_json_body(&body)?;
+    let section = state.plugin_remove_config_option(&payload.plugin_id, &payload.key)?;
+    super::log_debug("plugin", "Handled POST /api/plugins/config/remove.");
+    Ok(Json(section).into_response())
+}
+
+/// Handles `POST /api/plugins/config/set`.
+async fn handle_plugin_set_config_option(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginConfigSetBody = super::parse_json_body(&body)?;
+    let section = state.plugin_set_config_option(
+        &payload.plugin_id,
+        payload.scope,
+        &payload.key,
+        &payload.value,
+    )?;
+    super::log_debug("plugin", "Handled POST /api/plugins/config/set.");
+    Ok(Json(section).into_response())
+}
+
+/// Handles `POST /api/config/remove`.
+async fn handle_remove_config_option(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: RemoveConfigBody = super::parse_json_body(&body)?;
+    let snapshot = state.remove_config_option(payload.scope, &payload.key)?;
+    super::log_debug("transport", "Handled POST /api/config/remove.");
+    Ok(Json(snapshot).into_response())
+}
+
+/// Handles `POST /api/config/save-raw`.
+async fn handle_save_raw_config(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SaveRawConfigBody = super::parse_json_body(&body)?;
+    let snapshot = state.save_raw_config_nom(&payload.raw_source)?;
+    super::log_debug("transport", "Handled POST /api/config/save-raw.");
+    Ok(Json(snapshot).into_response())
+}
+
+/// Handles `POST /api/config/set`.
+async fn handle_set_config_option(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SetConfigBody = super::parse_json_body(&body)?;
+    let snapshot = state.set_config_option(payload.scope, &payload.key, &payload.value)?;
+    super::log_debug("transport", "Handled POST /api/config/set.");
+    Ok(Json(snapshot).into_response())
+}

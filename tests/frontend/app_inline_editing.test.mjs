@@ -1,0 +1,1017 @@
+/**
+ * Integration tests for Display inline editing, focus/blur and debounced auto-save, and filename-as-title renames.
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import { autoSizeTextarea, syncAutoSizeTextareas } from "../../plugins/core/app-base/ui/views.js";
+import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import {
+    createMockDocument,
+    createMockDocumentFromIndexHtml,
+    createMockGlobalObject,
+    flushMicrotasks,
+    REPOSITORY_ROOT,
+    waitMs,
+} from "./helpers/mock_dom.mjs";
+
+test("inline Display editing supports title, text with autocomplete, checklist quick-add, validation, Undo, Raw error guard, and safe delete", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+
+        // 1. Toggle into Edit mode and verify no manual Save controls exist
+        assert.ok(documentObject.getElementById("save-state-badge") === null, "save-state-badge must be removed");
+        assert.ok(documentObject.getElementById("save-active-button") === null, "save-active-button must be removed");
+        assert.ok(documentObject.getElementById("mode-toggle-button") !== null, "mode-toggle-button must exist");
+        assert.ok(documentObject.getElementById("mode-display-button") === null, "Display/Edit must be a single toggle button");
+        assert.ok(documentObject.getElementById("mode-edit-button") === null, "Display/Edit must be a single toggle button");
+        assert.ok(documentObject.getElementById("mode-raw-button") !== null, "mode-raw-button must exist");
+        assert.ok(documentObject.getElementById("discard-changes-button") === null, "discard-changes-button must be removed");
+
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const titleHeading = documentObject.getElementById("display-title-slot").querySelector("h1");
+        assert.ok(titleHeading, "Edit mode must render clickable document title");
+        assert.equal(titleHeading.textContent, "Welcome to Stratomicon");
+        titleHeading.dispatchEvent({ type: "click" });
+
+        const titleInput = documentObject.getElementById("display-title-slot").querySelector("input");
+        assert.equal(titleInput.value, "Welcome to Stratomicon");
+        assert.equal(
+            documentObject.getElementById("display-title-slot").querySelector(".format-toolbar"),
+            null,
+            "Filename title editor must not render an inline formatting toolbar"
+        );
+        titleInput.value = "Updated Welcome";
+        titleInput.dispatchEvent({ type: "input" });
+        assert.ok(
+            documentObject.getElementById("tab-strip").querySelector(".workspace-tab-dirty-dot") === null,
+            "Auto-saving tabs must not render an unsaved dirty indicator"
+        );
+        titleInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.moveDocument.length, 1);
+        assert.deepEqual(transport.calls.moveDocument[0], {
+            documentId: "doc-welcome",
+            newRelativePath: "Updated Welcome.nom",
+        });
+        assert.equal(transport.calls.saveDocument.length, 0);
+        assert.equal(documentObject.getElementById("doc-path-button").textContent, "Updated Welcome.nom");
+
+        // 2. Inline text block edit with live `[[` autocomplete and Ctrl+Enter save
+        const textSurface = documentObject.getElementById("display-blocks").querySelector(".block-text-body");
+        textSurface.dispatchEvent({ type: "click" });
+        const textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        assert.ok(textarea, "Clicking text block must open inline textarea");
+        textarea.value = "Link to [[core";
+        textarea.setSelectionRange(14, 14);
+        textarea.dispatchEvent({ type: "input" });
+
+        const autocompletePopover = documentObject.body.querySelector(".link-autocomplete");
+        assert.equal(autocompletePopover.hidden, false, "Typing [[core must open autocomplete popover");
+        textarea.dispatchEvent({ key: "Enter", type: "keydown" });
+        assert.equal(textarea.value, "Link to [[doc-core-design]]");
+        assert.equal(autocompletePopover.hidden, true, "Accepting suggestion must close popover");
+
+        textarea.dispatchEvent({ ctrlKey: true, key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal("title" in transport.calls.saveDocument[0], false, "saveDocument DTO must omit title");
+        assert.equal(transport.calls.saveDocument[0].blocks[1].body, "Link to [[doc-core-design]]");
+
+        // 3. Inline checklist block edit and adding an item
+        const checklistText = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".checklist-text");
+        checklistText.dispatchEvent({ type: "click" });
+        const addChecklistItemButton = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Add item");
+        assert.ok(addChecklistItemButton, "Expanded checklist editor must expose Add item button");
+        addChecklistItemButton.dispatchEvent({ type: "click" });
+        const checklistInputs = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card-editing")
+            .querySelectorAll('input[type="text"]');
+        const secondItemInput = checklistInputs[checklistInputs.length - 1];
+        secondItemInput.value = "Second **step**";
+        secondItemInput.dispatchEvent({ type: "input" });
+        secondItemInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 2);
+        assert.equal(transport.calls.saveDocument[1].blocks[2].items.length, 2);
+        assert.equal(transport.calls.saveDocument[1].blocks[2].items[1].text, "Second **step**");
+
+        // 4. Inline property validation rejects invalid key and keeps inline editor open
+        const propertyCell = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".inline-editable-cell");
+        propertyCell.dispatchEvent({ type: "click" });
+        const addPropertyButton = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Add property");
+        assert.ok(addPropertyButton, "Expanded properties editor must expose Add property button");
+        addPropertyButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const keyInputs = documentObject.getElementById("display-blocks").querySelectorAll(".prop-key-input");
+        const newKeyInput = keyInputs[keyInputs.length - 1];
+        newKeyInput.value = "Bad Key";
+        newKeyInput.dispatchEvent({ type: "input" });
+        newKeyInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.saveDocument.length, 2, "Invalid property key must block save");
+        assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
+        newKeyInput.value = "priority";
+        newKeyInput.dispatchEvent({ type: "input" });
+        newKeyInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 3);
+
+        // 5. Block removal from expanded editor enables one-click Undo restoration
+        const firstPropertyCell = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".inline-editable-cell");
+        firstPropertyCell.dispatchEvent({ type: "click" });
+        const removeButton = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Remove");
+        assert.ok(removeButton, "Expanded block editor must expose Remove button");
+        removeButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 4);
+        assert.equal(transport.calls.saveDocument[3].blocks.length, 2);
+        const undoButton = documentObject.getElementById("undo-action-button");
+        assert.equal(undoButton.hidden, false, "Removing a block must offer Undo");
+        undoButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 5);
+        assert.equal(transport.calls.saveDocument[4].blocks.length, 3);
+
+        // 6. Mode switch to Raw preserves unsaved edits on parse error and auto-saves on blur
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("raw-pane").hidden, false);
+
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        rawEditor.value = "BROKEN_SYNTAX";
+        rawEditor.dispatchEvent({ type: "input" });
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.getElementById("raw-pane").hidden,
+            false,
+            "Invalid raw .nom must stay in Raw mode instead of discarding edits"
+        );
+        assert.equal(documentObject.getElementById("raw-error-banner").hidden, false);
+        assert.equal(rawEditor.value, "BROKEN_SYNTAX");
+
+        rawEditor.value = "document \"doc-welcome\" {\n    kind \"note\";\n    title \"Saved raw\";\n}\n";
+        rawEditor.dispatchEvent({ type: "input" });
+        rawEditor.dispatchEvent({ relatedTarget: documentObject.getElementById("workspace-scroll"), type: "focusout" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveRawNom.length, 2);
+        assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
+
+        // 7. Two-step Delete protects against accidental clicks
+        const deleteButton = documentObject.getElementById("delete-doc-button");
+        const confirmGroup = documentObject.getElementById("delete-confirm-group");
+        deleteButton.dispatchEvent({ type: "click" });
+        assert.equal(transport.calls.deleteDocument.length, 0);
+        assert.equal(confirmGroup.hidden, false);
+        documentObject.getElementById("cancel-delete-button").dispatchEvent({ type: "click" });
+        assert.equal(confirmGroup.hidden, true);
+
+        deleteButton.dispatchEvent({ type: "click" });
+        documentObject.getElementById("confirm-delete-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.deepEqual(transport.calls.deleteDocument, ["doc-welcome"]);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Display inline checklist item edit, tag add/remove, add-block cancel/save, Ctrl+B, and Display-to-Raw auto-save", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // 1. Inline checklist item text edit inside expanded checklist editor
+        const checklistText = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".checklist-text");
+        checklistText.dispatchEvent({ type: "click" });
+        const itemInput = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card-editing")
+            .querySelector('input[type="text"]');
+        assert.equal(itemInput.value, "First step");
+        itemInput.value = "First **updated** step";
+        itemInput.dispatchEvent({ type: "input" });
+        itemInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal(transport.calls.saveDocument[0].blocks[2].items[0].text, "First **updated** step");
+
+        // 2. Inline tag add and remove
+        documentObject
+            .getElementById("display-tags-slot")
+            .querySelector(".tag-chip-add")
+            .dispatchEvent({ type: "click" });
+        const tagInput = documentObject
+            .getElementById("display-tags-slot")
+            .querySelector(".inline-tag-input");
+        tagInput.value = "#sprint, review";
+        tagInput.parentNode.dispatchEvent({ type: "submit" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 2);
+        assert.deepEqual(transport.calls.saveDocument[1].tags, ["guide", "sprint", "review"]);
+
+        documentObject
+            .getElementById("display-tags-slot")
+            .querySelector(".tag-chip-remove")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.deepEqual(transport.calls.saveDocument[2].tags, ["sprint", "review"]);
+
+        // 3. Add block inline then Escape cancels cleanly without saving
+        const addCalloutButton = documentObject.querySelector('[data-display-add-block="callout"]');
+        addCalloutButton.dispatchEvent({ type: "click" });
+        const calloutHeadingInput = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card-editing")
+            .querySelector("input");
+        assert.ok(calloutHeadingInput, "New callout block must open inline immediately");
+        calloutHeadingInput.dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 3, "Canceling new block must not save");
+        assert.equal(
+            documentObject.getElementById("display-blocks").querySelectorAll(".block-card").length,
+            3
+        );
+
+        // 4. Ctrl+B inline formatting + Display -> Raw switch auto-saves cleanly
+        const textSurface = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-text-body");
+        textSurface.dispatchEvent({ type: "click" });
+        const textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        textarea.value = "Make bold text";
+        textarea.setSelectionRange(5, 9);
+        textarea.dispatchEvent({ ctrlKey: true, key: "b", type: "keydown" });
+        assert.equal(textarea.value, "Make **bold** text");
+
+        // Switching to Raw mode automatically persists inline edits
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 4);
+        assert.equal(transport.calls.saveDocument[3].blocks[1].body, "Make **bold** text");
+        assert.equal(documentObject.getElementById("raw-pane").hidden, false);
+
+        // Toggling Raw off returns to rendered Edit view
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("display-pane").hidden, false);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Display inline editors auto-save on focus loss while preserving Cancel, Escape, formatting, and one-click block switching", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const titleSlot = documentObject.getElementById("display-title-slot");
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const workspaceScroll = documentObject.getElementById("workspace-scroll");
+
+        // 1. Title: blur after editing renames the .nom file automatically and restores minimal heading
+        titleSlot.querySelector("h1").dispatchEvent({ type: "click" });
+        const titleInput = titleSlot.querySelector("input");
+        titleInput.value = "Auto-saved Title";
+        titleInput.dispatchEvent({ type: "input" });
+        titleInput.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.moveDocument.length, 1);
+        assert.deepEqual(transport.calls.moveDocument[0], {
+            documentId: "doc-welcome",
+            newRelativePath: "Auto-saved Title.nom",
+        });
+        assert.equal(transport.calls.saveDocument.length, 0);
+        assert.ok(titleSlot.querySelector("h1"), "Title must return to minimal heading after blur rename");
+        assert.equal(titleSlot.querySelector("h1").textContent, "Auto-saved Title");
+        assert.equal(titleSlot.querySelector("input"), null);
+
+        // 2. Title: blur without edits closes cleanly without calling moveDocument
+        titleSlot.querySelector("h1").dispatchEvent({ type: "click" });
+        titleSlot.querySelector("input").dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.moveDocument.length, 1, "Unchanged blur must not trigger a redundant rename");
+        assert.ok(titleSlot.querySelector("h1"));
+
+        // 3. Title: clicking Cancel (mousedown + focusout + mouseup + click) cancels without blur-renaming
+        titleSlot.querySelector("h1").dispatchEvent({ type: "click" });
+        const cancelTitleInput = titleSlot.querySelector("input");
+        cancelTitleInput.value = "Should be canceled";
+        cancelTitleInput.dispatchEvent({ type: "input" });
+        const titleCancelButton = titleSlot
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Cancel");
+        titleCancelButton.dispatchEvent({ type: "mousedown" });
+        cancelTitleInput.dispatchEvent({ relatedTarget: null, type: "focusout" });
+        titleCancelButton.dispatchEvent({ type: "mouseup" });
+        titleCancelButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.moveDocument.length, 1, "Clicking Cancel must not trigger blur rename");
+        assert.equal(titleSlot.querySelector("h1").textContent, "Auto-saved Title");
+
+        // 4. Title: clicking Done (mousedown + focusout + mouseup + click) renames once without a Save button
+        titleSlot.querySelector("h1").dispatchEvent({ type: "click" });
+        const doneTitleInput = titleSlot.querySelector("input");
+        doneTitleInput.value = "Explicit Done";
+        doneTitleInput.dispatchEvent({ type: "input" });
+        const titleButtons = titleSlot.querySelectorAll("button");
+        assert.equal(
+            titleButtons.some((button) => button.textContent.includes("Save")),
+            false,
+            "Inline title editor must not render a manual Save button"
+        );
+        const doneTitleButton = titleButtons.find((button) => button.textContent === "Done");
+        doneTitleButton.dispatchEvent({ type: "mousedown" });
+        doneTitleInput.dispatchEvent({ relatedTarget: null, type: "focusout" });
+        doneTitleButton.dispatchEvent({ type: "mouseup" });
+        doneTitleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.moveDocument.length, 2, "Done click must rename exactly once");
+        assert.deepEqual(transport.calls.moveDocument[1], {
+            documentId: "doc-welcome",
+            newRelativePath: "Explicit Done.nom",
+        });
+
+        // 5. Text block: blur outside saves automatically; clicking Bold inside editor keeps editor open
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        const textarea = displayBlocks.querySelector("textarea");
+        textarea.value = "Focus save";
+        textarea.setSelectionRange(0, 5);
+        textarea.dispatchEvent({ type: "input" });
+        const boldButton = displayBlocks
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Bold");
+        boldButton.dispatchEvent({ type: "mousedown" });
+        boldButton.dispatchEvent({ type: "click" });
+        assert.equal(textarea.value, "**Focus** save");
+        assert.ok(displayBlocks.querySelector(".block-card-editing"), "Formatting toolbar must keep block open");
+
+        textarea.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal(transport.calls.saveDocument[0].blocks[1].body, "**Focus** save");
+        assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
+
+        // 6. One-click switching from editing block 2 to block 1 commits block 2 and opens block 1
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        const secondEditTextarea = displayBlocks.querySelector("textarea");
+        secondEditTextarea.value = "Edited before switching";
+        secondEditTextarea.dispatchEvent({ type: "input" });
+
+        const propCell = displayBlocks.querySelector(".inline-editable-cell");
+        propCell.dispatchEvent({ type: "mousedown" });
+        secondEditTextarea.dispatchEvent({ relatedTarget: null, type: "focusout" });
+        propCell.dispatchEvent({ type: "mouseup" });
+        propCell.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.saveDocument.length, 2, "Switching blocks must auto-save previous block");
+        assert.equal(transport.calls.saveDocument[1].blocks[1].body, "Edited before switching");
+        const activeEditingCard = displayBlocks.querySelector(".block-card-editing");
+        assert.ok(activeEditingCard, "Clicked target block must open immediately in one click");
+        assert.equal(activeEditingCard.dataset.blockId, "blk-props");
+
+        // 7. Invalid property edit on blur stays open with error instead of losing changes
+        const propKeyInput = activeEditingCard.querySelector(".prop-key-input");
+        propKeyInput.value = "Invalid Key";
+        propKeyInput.dispatchEvent({ type: "input" });
+        propKeyInput.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 2, "Invalid edit on blur must not save");
+        assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
+        assert.ok(displayBlocks.querySelector(".block-card-editing"), "Invalid block must remain open");
+        propKeyInput.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
+
+        // 8. Tags: blur with text auto-saves tags; blur while empty closes cleanly
+        const tagsSlot = documentObject.getElementById("display-tags-slot");
+        tagsSlot.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
+        const tagInput = tagsSlot.querySelector(".inline-tag-input");
+        tagInput.value = "calm, focus";
+        tagInput.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.deepEqual(transport.calls.saveDocument[2].tags, ["guide", "calm", "focus"]);
+
+        tagsSlot.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
+        tagsSlot.querySelector(".inline-tag-input").dispatchEvent({
+            relatedTarget: workspaceScroll,
+            type: "focusout",
+        });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 3, "Empty tag blur must not trigger a save");
+        assert.equal(tagsSlot.querySelector(".inline-tag-input"), null);
+
+        // 9. Holding mouse down on inline Cancel button does not trigger blur auto-save before click
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        const cancelTextarea = displayBlocks.querySelector("textarea");
+        cancelTextarea.value = "Draft to cancel";
+        cancelTextarea.dispatchEvent({ type: "input" });
+        const blockCancelButton = displayBlocks
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Cancel");
+        assert.ok(blockCancelButton);
+        blockCancelButton.dispatchEvent({ type: "mousedown" });
+        cancelTextarea.dispatchEvent({ relatedTarget: blockCancelButton, type: "focusout" });
+        await flushMicrotasks();
+        assert.equal(
+            transport.calls.saveDocument.length,
+            3,
+            "Blur during pointer press on Cancel must wait for click instead of auto-saving"
+        );
+        blockCancelButton.dispatchEvent({ type: "mouseup" });
+        blockCancelButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
+
+        // 10. Removing a newly added unsaved block cancels cleanly without saving
+        documentObject.querySelector('[data-display-add-block="text"]').dispatchEvent({ type: "click" });
+        const newBlockCard = displayBlocks.querySelector(".block-card-editing");
+        assert.ok(newBlockCard);
+        const removeNewBlockButton = newBlockCard
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Remove");
+        removeNewBlockButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 3, "Removing unsaved new block must not save");
+        assert.equal(displayBlocks.querySelectorAll(".block-card").length, 3);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Debounced auto-save persists Display inline edits, Raw .nom edits, and non-.nom raw text files automatically", async () => {
+    assert.equal(
+        fs.existsSync(path.join(REPOSITORY_ROOT, "frontend", "edit_view.js")),
+        false,
+        "frontend/edit_view.js must be deleted after removing Edit mode"
+    );
+
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({ includeRawTextFile: true });
+    const app = mountApp({
+        autoSaveDebounceMs: 20,
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const workspaceScroll = documentObject.getElementById("workspace-scroll");
+
+        // 1. Display inline edit auto-saves silently after debounce without closing or replacing textarea
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        const activeTextarea = displayBlocks.querySelector("textarea");
+        activeTextarea.value = "Debounced inline text";
+        activeTextarea.dispatchEvent({ type: "input" });
+        await waitMs(45);
+
+        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal(transport.calls.saveDocument[0].blocks[1].body, "Debounced inline text");
+        assert.equal(
+            displayBlocks.querySelector("textarea"),
+            activeTextarea,
+            "Background auto-save must keep the same textarea mounted without stealing focus"
+        );
+
+        // Blurring after background auto-save closes cleanly without redundant duplicate write
+        activeTextarea.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
+
+        // 2. Escape after debounced auto-save reverts both UI and persisted document back to pre-edit state
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        const revertTextarea = displayBlocks.querySelector("textarea");
+        revertTextarea.value = "Temporary accidental edit";
+        revertTextarea.dispatchEvent({ type: "input" });
+        await waitMs(45);
+        assert.equal(transport.calls.saveDocument.length, 2);
+        assert.equal(transport.calls.saveDocument[1].blocks[1].body, "Temporary accidental edit");
+
+        revertTextarea.dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
+        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.equal(transport.calls.saveDocument[2].blocks[1].body, "Debounced inline text");
+
+        // 3. Raw .nom mode auto-saves on debounced input without replacing cursor or manual Save
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        rawEditor.value = "document \"doc-welcome\" {\n    kind \"note\";\n    title \"Auto raw\";\n}\n";
+        rawEditor.dispatchEvent({ type: "input" });
+        await waitMs(45);
+        assert.equal(transport.calls.saveRawNom.length, 1);
+        assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
+        assert.equal(documentObject.getElementById("raw-pane").hidden, false);
+
+        // 4. Non-.nom raw text file auto-saves on debounced input without recreating textarea
+        const rawFileTreeItem = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        assert.ok(rawFileTreeItem, "Raw text file must appear in vault tree");
+        rawFileTreeItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const rawTextPane = documentObject.getElementById("raw-text-file-pane");
+        assert.equal(rawTextPane.hidden, false);
+        assert.ok(rawTextPane.querySelector('[data-action="save-raw-text"]') === null, "Raw text file view must not render a manual Save button");
+        const rawTextArea = rawTextPane.querySelector("textarea");
+        rawTextArea.value = "Auto-saved plain text";
+        rawTextArea.dispatchEvent({ type: "input" });
+        await waitMs(45);
+
+        assert.equal(transport.calls.saveRawTextFile.length, 1);
+        assert.equal(transport.calls.saveRawTextFile[0].content, "Auto-saved plain text");
+        assert.equal(
+            rawTextPane.querySelector("textarea"),
+            rawTextArea,
+            "Auto-saving raw text file must preserve the active textarea element"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("filename-as-title renames .nom files preserving parent folder and stable ID while updating interlinks, tabs, tree, and rejecting invalid names", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const welcomeDetail = await transport.getDocument("doc-welcome");
+    welcomeDetail.document.blocks[1].body = "See [[doc-core-design]] for design.";
+    await transport.saveDocument(welcomeDetail.document);
+    transport.calls.saveDocument.length = 0;
+
+    const app = mountApp({
+        autoSaveDebounceMs: 20,
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 900, innerWidth: 1366, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const titleSlot = documentObject.getElementById("display-title-slot");
+
+        // 1. Welcome renders [[doc-core-design]] using its live filename stem
+        const initialLinkChip = displayBlocks.querySelector(".nom-link");
+        assert.ok(initialLinkChip, "doc-welcome must render interlink chip to doc-core-design");
+        assert.equal(initialLinkChip.textContent, "Core architecture");
+
+        // 2. Navigate to doc-core-design (projects/Core architecture.nom), enter Edit mode, and verify plain-text title editing
+        initialLinkChip.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+        assert.equal(titleSlot.querySelector("h1").textContent, "Core architecture");
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        titleSlot.querySelector("h1").dispatchEvent({ type: "click" });
+        const titleInput = titleSlot.querySelector("input");
+        assert.ok(titleInput, "Clicking Display title must open plain filename input");
+        assert.equal(titleSlot.querySelector(".format-toolbar"), null);
+
+        // Typing [[ inside title must NOT open link autocomplete popover
+        titleInput.value = "[[doc";
+        titleInput.setSelectionRange(5, 5);
+        titleInput.dispatchEvent({ type: "input" });
+        const autocompletePopover = documentObject.body.querySelector(".link-autocomplete");
+        assert.equal(
+            autocompletePopover.hidden,
+            true,
+            "Filename title input must not open interlink autocomplete"
+        );
+
+        // Context menu on filename title input must omit inline formatting items
+        titleInput.dispatchEvent({ clientX: 300, clientY: 120, type: "contextmenu" });
+        const menu = documentObject.body.querySelector(".context-menu");
+        const menuLabels = menu.querySelectorAll(".context-menu-item").map((item) => item.textContent);
+        assert.equal(menuLabels.includes("Bold"), false);
+        assert.equal(menuLabels.includes("Insert interlink"), false);
+        assert.equal(menuLabels.includes("Select all"), true);
+
+        // Debounced auto-save must NOT rename file mid-typing while editing title
+        titleInput.value = "Partial Name";
+        titleInput.dispatchEvent({ type: "input" });
+        await waitMs(45);
+        assert.equal(
+            transport.calls.moveDocument.length,
+            0,
+            "Debounced auto-save must not rename file mid-keystroke"
+        );
+
+        // 3. Invalid filename characters are rejected with an error notice without calling moveDocument
+        for (const badName of ["   ", ".hidden", "Bad*Name", "sub/path", "has:colon"]) {
+            titleInput.value = badName;
+            titleInput.dispatchEvent({ type: "input" });
+            titleInput.dispatchEvent({ key: "Enter", type: "keydown" });
+            await flushMicrotasks();
+            assert.equal(
+                transport.calls.moveDocument.length,
+                0,
+                `Invalid filename ${JSON.stringify(badName)} must not call moveDocument`
+            );
+            assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
+        }
+
+        // 4. Committing valid new title renames file inside projects/ preserving doc-core-design ID
+        titleInput.value = "System Architecture";
+        titleInput.dispatchEvent({ type: "input" });
+        titleInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.moveDocument.length, 1);
+        assert.deepEqual(transport.calls.moveDocument[0], {
+            documentId: "doc-core-design",
+            newRelativePath: "projects/System Architecture.nom",
+        });
+        assert.equal(titleSlot.querySelector("h1").textContent, "System Architecture");
+        assert.equal(
+            documentObject.getElementById("doc-path-button").textContent,
+            "projects/System Architecture.nom"
+        );
+        assert.ok(
+            documentObject.getElementById("document-list").textContent.includes("System Architecture"),
+            "File tree must display renamed filename stem"
+        );
+        assert.ok(
+            documentObject.getElementById("tab-strip").textContent.includes("System Architecture"),
+            "Active tab must display renamed filename stem"
+        );
+
+        // 5. Navigating back to doc-welcome renders [[doc-core-design]] with the new filename immediately
+        documentObject.getElementById("history-back-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
+        const updatedLinkChip = displayBlocks.querySelector(".nom-link");
+        assert.equal(updatedLinkChip.textContent, "System Architecture");
+        assert.ok(
+            documentObject.getElementById("outgoing-list").textContent.includes("System Architecture"),
+            "Outgoing links pane must display renamed target filename"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("text and callout blocks fit full multiline content on open in Edit mode, grow and shrink live, and re-measure on container resize", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const longParagraph = Array.from({ length: 14 }, (_, index) => `Line ${index + 1} of the text block`).join("\n");
+    const calloutBody = Array.from({ length: 8 }, (_, index) => `Callout line ${index + 1}`).join("\n");
+
+    const welcomeDetail = await transport.getDocument("doc-welcome");
+    welcomeDetail.document.blocks[1].body = longParagraph;
+    welcomeDetail.document.blocks.push({
+        body: calloutBody,
+        heading: "Long note",
+        id: "blk-callout",
+        tone: "info",
+        type: "callout",
+    });
+    await transport.saveDocument(welcomeDetail.document);
+    transport.calls.saveDocument.length = 0;
+
+    const observedTargets = [];
+    let activeResizeCallback = null;
+    let disconnectCount = 0;
+    class FakeResizeObserver {
+        constructor(callback) {
+            activeResizeCallback = callback;
+        }
+        observe(target) {
+            observedTargets.push(target);
+        }
+        disconnect() {
+            disconnectCount += 1;
+            activeResizeCallback = null;
+        }
+    }
+
+    const globalObject = createMockGlobalObject({
+        ResizeObserver: FakeResizeObserver,
+    });
+    const app = mountApp({
+        documentObject,
+        globalObject,
+        transport,
+    });
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        assert.equal(
+            observedTargets.includes(displayBlocks),
+            true,
+            "viewport mount must observe #display-blocks for width changes"
+        );
+
+        // 1. Opening a 14-line text block fits its full height immediately on mount
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        const textarea = displayBlocks.querySelector("textarea");
+        assert.ok(textarea, "clicking text block must mount inline textarea");
+        assert.equal(textarea.isConnected, true);
+        assert.equal(textarea.classList.contains("block-auto-textarea"), true);
+        assert.equal(textarea.classList.contains("block-text-area"), true);
+        assert.equal(textarea.rows, 1, "auto-sizing text block must start from single-row baseline");
+        assert.equal(
+            textarea.style.height,
+            `${14 + 14 * 25 + 2}px`,
+            "text block textarea must immediately size to full mounted scrollHeight on open"
+        );
+
+        // 2. Growing by adding lines expands textarea height; shrinking collapses back to 72px floor
+        textarea.value = `${longParagraph}\nLine 15\nLine 16\nLine 17`;
+        textarea.dispatchEvent({ type: "input" });
+        assert.equal(
+            textarea.style.height,
+            `${14 + 17 * 25 + 2}px`,
+            "adding lines must grow textarea height immediately"
+        );
+
+        textarea.value = "Short line";
+        textarea.dispatchEvent({ type: "input" });
+        assert.equal(
+            textarea.style.height,
+            "72px",
+            "deleting text must shrink textarea back to the 72px minimum height"
+        );
+
+        // 3. Inline formatting / link insertion updates height via registered inline field callback
+        textarea.value = "First\nSecond\nThird\nFourth";
+        textarea.setSelectionRange(0, 5);
+        const boldButton = displayBlocks
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Bold");
+        boldButton.dispatchEvent({ type: "mousedown" });
+        boldButton.dispatchEvent({ type: "click" });
+        assert.equal(
+            textarea.style.height,
+            `${14 + 4 * 25 + 2}px`,
+            "formatting toolbar mutation must keep textarea height synchronized"
+        );
+
+        // 4. Container width change via ResizeObserver re-measures active textarea height
+        textarea.scrollHeight = 460;
+        activeResizeCallback([{ contentRect: { height: 500, width: 620 } }]);
+        assert.equal(
+            textarea.style.height,
+            "462px",
+            "narrowing #display-blocks must re-run auto-size to fit newly wrapped lines"
+        );
+
+        // Same-width height-only ResizeObserver notifications do not re-trigger redundant resize
+        textarea.scrollHeight = 520;
+        activeResizeCallback([{ contentRect: { height: 560, width: 620 } }]);
+        assert.equal(
+            textarea.style.height,
+            "462px",
+            "height-only ResizeObserver callbacks at unchanged width must not thrash layout"
+        );
+
+        // Returning from hidden (width 0) back to visible width re-measures cleanly
+        activeResizeCallback([{ contentRect: { height: 0, width: 0 } }]);
+        activeResizeCallback([{ contentRect: { height: 560, width: 620 } }]);
+        assert.equal(
+            textarea.style.height,
+            "522px",
+            "becoming visible again after width 0 must re-measure active textarea"
+        );
+
+        // 5. Callout body textarea also fits full multiline content immediately on open
+        textarea.dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
+        const calloutSurface = displayBlocks.querySelector(".callout-resting-body");
+        assert.ok(calloutSurface);
+        calloutSurface.dispatchEvent({ type: "click" });
+        const calloutTextarea = displayBlocks.querySelector("textarea");
+        assert.ok(calloutTextarea);
+        assert.equal(calloutTextarea.classList.contains("block-auto-textarea"), true);
+        assert.equal(calloutTextarea.classList.contains("callout-body-area"), true);
+        assert.equal(
+            calloutTextarea.style.height,
+            `${14 + 8 * 25 + 2}px`,
+            "callout textarea must immediately fit its full multiline body on open"
+        );
+    } finally {
+        app.dispose();
+    }
+    assert.equal(disconnectCount, 1, "disposing app must disconnect the #display-blocks ResizeObserver");
+});
+
+test("autoSizeTextarea preserves workspace scroll position, resets internal scroll, follows growing bottom caret, and guards edge bounds", () => {
+    const documentObject = createMockDocument();
+    documentObject.defaultView = {
+        getComputedStyle() {
+            return {
+                borderBottomWidth: "1px",
+                borderTopWidth: "1px",
+                boxSizing: "border-box",
+            };
+        },
+    };
+
+    const scrollContainer = documentObject.createElement("div");
+    scrollContainer.className = "workspace-scroll";
+    scrollContainer._rect = { bottom: 600, height: 500, left: 0, right: 900, top: 100, width: 900 };
+    scrollContainer.scrollTop = 320;
+
+    const textarea = documentObject.createElement("textarea");
+    textarea.className = "text-area block-auto-textarea block-text-area";
+    textarea.value = "Line 1\nLine 2\nLine 3\nLine 4";
+
+    // Detached textarea must be a safe no-op
+    autoSizeTextarea(textarea);
+    assert.equal(textarea.style.height, "", "detached textarea must not lock a bogus zero height");
+
+    // Null, undefined, and non-finite metrics must never throw
+    autoSizeTextarea(null);
+    autoSizeTextarea(undefined);
+    syncAutoSizeTextareas(null);
+
+    scrollContainer.appendChild(textarea);
+    documentObject.body.appendChild(scrollContainer);
+
+    // Simulate browser clamping scrollContainer.scrollTop when textarea temporarily collapses to height: auto
+    let currentHeight = "";
+    Object.defineProperty(textarea.style, "height", {
+        configurable: true,
+        get() {
+            return currentHeight;
+        },
+        set(nextValue) {
+            currentHeight = nextValue;
+            if (nextValue === "auto") {
+                scrollContainer.scrollTop = 40;
+            }
+        },
+    });
+
+    // 1. Initial auto-size sets exact border-box height, resets textarea.scrollTop, and restores ancestor scrollTop
+    textarea.scrollHeight = 300;
+    textarea.scrollTop = 28;
+    autoSizeTextarea(textarea);
+    assert.equal(textarea.style.height, "302px");
+    assert.equal(textarea.scrollTop, 0, "autoSizeTextarea must reset stale internal textarea scrollTop");
+    assert.equal(
+        scrollContainer.scrollTop,
+        320,
+        "autoSizeTextarea must restore workspace scrollTop after temporary height collapse"
+    );
+
+    // 2. Editing in the middle of a tall block does NOT jump scrollContainer to the bottom
+    textarea.focus();
+    textarea.setSelectionRange(6, 6);
+    textarea.scrollHeight = 350;
+    textarea._rect = { bottom: 720, height: 352, left: 40, right: 860, top: 368, width: 820 };
+    autoSizeTextarea(textarea);
+    assert.equal(textarea.style.height, "352px");
+    assert.equal(
+        scrollContainer.scrollTop,
+        320,
+        "growing while editing in the middle must keep workspace scrollTop anchored"
+    );
+
+    // 3. Typing at the very end when textarea grows below viewport fold advances scrollContainer smoothly
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    textarea.scrollHeight = 380;
+    textarea._rect = { bottom: 620, height: 382, left: 40, right: 860, top: 238, width: 820 };
+    autoSizeTextarea(textarea);
+    assert.equal(textarea.style.height, "382px");
+    assert.equal(
+        scrollContainer.scrollTop,
+        356,
+        "growing at the end below the viewport bottom must scroll down cleanly with 16px margin"
+    );
+
+    // 4. Non-finite and zero scrollHeight fall back cleanly without corrupting scrollTop
+    textarea.scrollHeight = Number.NaN;
+    autoSizeTextarea(textarea);
+    assert.equal(textarea.style.height, "auto");
+    assert.equal(scrollContainer.scrollTop, 356);
+
+    textarea.scrollHeight = 0;
+    autoSizeTextarea(textarea);
+    assert.equal(textarea.style.height, "auto");
+    assert.equal(scrollContainer.scrollTop, 356);
+
+    // 5. content-box skips adding vertical border pixels
+    documentObject.defaultView = {
+        getComputedStyle() {
+            return {
+                borderBottomWidth: "2px",
+                borderTopWidth: "2px",
+                boxSizing: "content-box",
+            };
+        },
+    };
+    textarea.scrollHeight = 200;
+    autoSizeTextarea(textarea);
+    assert.equal(textarea.style.height, "200px");
+});
+
+test("viewport falls back to window resize listener when ResizeObserver is unavailable and disposes cleanly", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const globalObject = createMockGlobalObject();
+    const app = mountApp({
+        documentObject,
+        globalObject,
+        transport,
+    });
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        const textarea = displayBlocks.querySelector("textarea");
+        textarea.scrollHeight = 310;
+        globalObject.dispatchEvent({ type: "resize" });
+        assert.equal(
+            textarea.style.height,
+            "312px",
+            "window resize fallback must re-measure active auto-sizing textarea"
+        );
+    } finally {
+        app.dispose();
+    }
+    assert.equal(
+        globalObject.listenerCount(),
+        0,
+        "disposing app must remove the window resize fallback listener"
+    );
+});

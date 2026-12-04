@@ -1,0 +1,445 @@
+//! Pure, `std`-only relative path segment validation, extension splitting, and target path composition.
+
+/// Maximum permitted UTF-8 byte length for a single vault folder name segment.
+pub const MAX_FOLDER_NAME_BYTES: usize = 200;
+
+/// Composes the destination relative path when moving `source_relative_path` into `destination_folder`.
+///
+/// Pass an empty `destination_folder` to target the root directory.
+#[must_use]
+pub fn compose_moved_relative_path(source_relative_path: &str, destination_folder: &str) -> String {
+    let file_name = extract_relative_file_name(source_relative_path);
+    join_relative_path(destination_folder, file_name)
+}
+
+/// Composes a renamed folder relative path preserving the parent folder.
+///
+/// Returns `None` when `source_relative_path` is empty or `next_folder_name` fails folder-name safety.
+#[must_use]
+pub fn compose_renamed_folder_relative_path(
+    source_relative_path: &str,
+    next_folder_name: &str,
+) -> Option<String> {
+    let trimmed_name = next_folder_name.trim();
+    if !is_valid_folder_name(trimmed_name) {
+        return None;
+    }
+
+    let current_name = extract_relative_file_name(source_relative_path);
+    if current_name.is_empty() {
+        return None;
+    }
+
+    let parent_folder = extract_relative_parent_folder(source_relative_path);
+    Some(join_relative_path(parent_folder, trimmed_name))
+}
+
+/// Composes a renamed relative path preserving the parent folder and hidden file extension.
+///
+/// Returns `None` when `source_relative_path` has no file name or `next_stem` fails segment safety.
+#[must_use]
+pub fn compose_renamed_relative_path(
+    source_relative_path: &str,
+    next_stem: &str,
+) -> Option<String> {
+    let trimmed_stem = next_stem.trim();
+    if !is_valid_relative_path_segment(trimmed_stem) {
+        return None;
+    }
+
+    let file_name = extract_relative_file_name(source_relative_path);
+    if file_name.is_empty() {
+        return None;
+    }
+
+    let parent_folder = extract_relative_parent_folder(source_relative_path);
+    let (_, extension) = split_file_name_stem_extension(file_name);
+    let mut renamed_file_name = String::with_capacity(trimmed_stem.len() + extension.len());
+    renamed_file_name.push_str(trimmed_stem);
+    renamed_file_name.push_str(extension);
+    if !is_valid_relative_path_segment(&renamed_file_name) {
+        return None;
+    }
+
+    Some(join_relative_path(parent_folder, &renamed_file_name))
+}
+
+/// Extracts the base file name segment from a normalized forward-slash relative path.
+#[must_use]
+pub fn extract_relative_file_name(relative_path: &str) -> &str {
+    relative_path.rsplit('/').next().unwrap_or(relative_path)
+}
+
+/// Extracts the normalized relative parent folder path (empty string at root).
+#[must_use]
+pub fn extract_relative_parent_folder(relative_path: &str) -> &str {
+    relative_path
+        .rsplit_once('/')
+        .map_or("", |(folder, _)| folder)
+}
+
+/// Validates a single trimmed vault folder name against length bounds, traversal, hidden prefixes,
+/// trailing dots, Windows reserved device names, control/`BiDi` characters, and forbidden separators.
+#[must_use]
+pub fn is_valid_folder_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_FOLDER_NAME_BYTES
+        || name.trim() != name
+        || name.ends_with('.')
+        || !is_valid_relative_path_segment(name)
+    {
+        return false;
+    }
+
+    !is_windows_reserved_name(name)
+}
+
+/// Validates a single relative path segment against traversal, hidden dot prefixes,
+/// control/`BiDi` characters, and cross-platform forbidden filename characters.
+#[must_use]
+pub fn is_valid_relative_path_segment(segment: &str) -> bool {
+    if segment.trim().is_empty() || segment == "." || segment == ".." || segment.starts_with('.') {
+        return false;
+    }
+
+    !segment.chars().any(is_forbidden_segment_character)
+}
+
+/// Joins a normalized relative `folder_path` (or empty string for root) and `file_name` using `/`.
+#[must_use]
+pub fn join_relative_path(folder_path: &str, file_name: &str) -> String {
+    let trimmed_folder = folder_path.trim_matches('/');
+    if trimmed_folder.is_empty() {
+        return file_name.to_owned();
+    }
+
+    let mut joined = String::with_capacity(trimmed_folder.len() + 1 + file_name.len());
+    joined.push_str(trimmed_folder);
+    joined.push('/');
+    joined.push_str(file_name);
+    joined
+}
+
+/// Rewrites `relative_path` from `old_folder` to `new_folder`, strictly enforcing `/` boundaries.
+///
+/// Returns `None` when `old_folder` is empty or `relative_path` is not equal to or nested under `old_folder`.
+#[must_use]
+pub fn rewrite_relative_path_prefix(
+    relative_path: &str,
+    old_folder: &str,
+    new_folder: &str,
+) -> Option<String> {
+    if old_folder.is_empty() || new_folder.is_empty() {
+        return None;
+    }
+    if relative_path == old_folder {
+        return Some(new_folder.to_owned());
+    }
+    let suffix = relative_path
+        .strip_prefix(old_folder)
+        .and_then(|rest| rest.strip_prefix('/'))?;
+    let mut rewritten = String::with_capacity(new_folder.len() + 1 + suffix.len());
+    rewritten.push_str(new_folder);
+    rewritten.push('/');
+    rewritten.push_str(suffix);
+    Some(rewritten)
+}
+
+/// Splits a base file name into `(stem, extension_with_dot)` without mutating case.
+///
+/// Leading dotfiles (`.env`), extensionless files (`README`), and trailing dots (`draft.`)
+/// keep the entire file name as `stem` and return an empty extension slice `""`.
+#[must_use]
+pub fn split_file_name_stem_extension(file_name: &str) -> (&str, &str) {
+    let Some(dot_index) = file_name.rfind('.') else {
+        return (file_name, "");
+    };
+    if dot_index == 0 || dot_index + 1 >= file_name.len() {
+        return (file_name, "");
+    }
+    (&file_name[..dot_index], &file_name[dot_index..])
+}
+
+/// Returns true when `character` is forbidden in a portable relative filename segment.
+const fn is_forbidden_segment_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0000}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+            | '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '/'
+            | '\\'
+            | ':'
+            | '*'
+            | '?'
+            | '"'
+            | '<'
+            | '>'
+            | '|'
+    )
+}
+
+/// Returns true when `segment` matches a Windows reserved DOS device name (with or without extension).
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    if base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = base.as_bytes();
+    if bytes.len() == 4 && bytes[3].is_ascii_digit() && bytes[3] != b'0' {
+        let prefix = &base[..3];
+        return prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT");
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_validator_accepts_portable_unicode_and_rejects_unsafe_inputs() {
+        for valid in [
+            "Welcome to Stratomicon.nom",
+            "Meeting (Q4)",
+            "Übersicht & Notes [2026].pdf",
+            "archive.tar.gz",
+            "item-1_draft",
+        ] {
+            assert!(
+                is_valid_relative_path_segment(valid),
+                "expected valid segment `{valid}`"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            ".",
+            "..",
+            ".hidden",
+            ".stratomicon",
+            "a/b",
+            "a\\b",
+            "bad:colon",
+            "bad*star",
+            "bad?question",
+            "bad\"quote",
+            "bad<lt",
+            "bad>gt",
+            "bad|pipe",
+            "bad\0null",
+            "bad\nline",
+            "bad\x7fdel",
+            "bad\u{0085}c1",
+            "bad\u{202E}bidi",
+        ] {
+            assert!(
+                !is_valid_relative_path_segment(invalid),
+                "expected invalid segment `{invalid:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn split_extract_and_join_handle_root_nested_multi_dot_and_extensionless_names() {
+        assert_eq!(extract_relative_file_name("welcome.nom"), "welcome.nom");
+        assert_eq!(
+            extract_relative_file_name("projects/q4/manual.pdf"),
+            "manual.pdf"
+        );
+        assert_eq!(extract_relative_parent_folder("welcome.nom"), "");
+        assert_eq!(
+            extract_relative_parent_folder("projects/q4/manual.pdf"),
+            "projects/q4"
+        );
+
+        assert_eq!(
+            split_file_name_stem_extension("Welcome.nom"),
+            ("Welcome", ".nom")
+        );
+        assert_eq!(
+            split_file_name_stem_extension("manual.PDF"),
+            ("manual", ".PDF")
+        );
+        assert_eq!(
+            split_file_name_stem_extension("archive.tar.gz"),
+            ("archive.tar", ".gz")
+        );
+        assert_eq!(split_file_name_stem_extension("README"), ("README", ""));
+        assert_eq!(split_file_name_stem_extension(".env"), (".env", ""));
+        assert_eq!(split_file_name_stem_extension("draft."), ("draft.", ""));
+
+        assert_eq!(join_relative_path("", "note.nom"), "note.nom");
+        assert_eq!(join_relative_path("///", "note.nom"), "note.nom");
+        assert_eq!(
+            join_relative_path("projects/q4/", "note.nom"),
+            "projects/q4/note.nom"
+        );
+    }
+
+    #[test]
+    fn compose_moved_and_renamed_paths_preserve_extension_and_reject_unsafe_stems() {
+        assert_eq!(
+            compose_moved_relative_path("Welcome.nom", "projects/q4"),
+            "projects/q4/Welcome.nom"
+        );
+        assert_eq!(
+            compose_moved_relative_path("projects/q4/manual.pdf", ""),
+            "manual.pdf"
+        );
+
+        assert_eq!(
+            compose_renamed_relative_path("projects/Welcome.nom", "  Getting Started  "),
+            Some("projects/Getting Started.nom".to_owned())
+        );
+        assert_eq!(
+            compose_renamed_relative_path("docs/manual.pdf", "Design Spec"),
+            Some("docs/Design Spec.pdf".to_owned())
+        );
+        assert_eq!(
+            compose_renamed_relative_path("README", "Overview"),
+            Some("Overview".to_owned())
+        );
+        assert_eq!(
+            compose_renamed_relative_path("docs/archive.tar.gz", "backup.tar"),
+            Some("docs/backup.tar.gz".to_owned())
+        );
+
+        for invalid_stem in ["", "   ", ".hidden", "../escape", "sub/name", "bad*name"] {
+            assert_eq!(
+                compose_renamed_relative_path("docs/manual.pdf", invalid_stem),
+                None,
+                "invalid stem `{invalid_stem:?}` must be rejected"
+            );
+        }
+        assert_eq!(compose_renamed_relative_path("", "Valid"), None);
+    }
+
+    #[test]
+    fn folder_name_validator_and_composer_enforce_bounds_and_windows_reserved_names() {
+        for valid in [
+            "projects",
+            "Meeting Notes (Q4)",
+            "Übersicht 2026",
+            "v1.2-release",
+            "COM0",
+            "LPT0",
+            "console",
+            "nullify",
+        ] {
+            assert!(
+                is_valid_folder_name(valid),
+                "expected valid folder name `{valid}`"
+            );
+        }
+
+        let exact_limit = "a".repeat(MAX_FOLDER_NAME_BYTES);
+        let over_limit = "a".repeat(MAX_FOLDER_NAME_BYTES + 1);
+        assert!(is_valid_folder_name(&exact_limit), "N-byte name must pass");
+        assert!(
+            !is_valid_folder_name(&over_limit),
+            "N+1-byte name must fail"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            " leading",
+            "trailing ",
+            ".",
+            "..",
+            ".hidden",
+            ".stratomicon",
+            "trailing.",
+            "double..",
+            "sub/folder",
+            "sub\\folder",
+            "bad:colon",
+            "bad*star",
+            "bad?question",
+            "bad\"quote",
+            "bad<lt",
+            "bad>gt",
+            "bad|pipe",
+            "bad\0null",
+            "bad\nline",
+            "bad\x7fdel",
+            "bad\u{0085}c1",
+            "bad\u{202E}bidi",
+            "CON",
+            "con",
+            "Prn",
+            "AUX",
+            "NUL",
+            "nul.txt",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9.backup",
+        ] {
+            assert!(
+                !is_valid_folder_name(invalid),
+                "expected invalid folder name `{invalid:?}`"
+            );
+        }
+
+        assert_eq!(
+            compose_renamed_folder_relative_path("projects", "  Work  "),
+            Some("Work".to_owned())
+        );
+        assert_eq!(
+            compose_renamed_folder_relative_path("projects/q4", "Sprint 1"),
+            Some("projects/Sprint 1".to_owned())
+        );
+        assert_eq!(
+            compose_renamed_folder_relative_path("a/b/c", "v2.0"),
+            Some("a/b/v2.0".to_owned())
+        );
+        for bad in ["", "   ", ".hidden", "trail.", "a/b", "CON", ".."] {
+            assert_eq!(
+                compose_renamed_folder_relative_path("projects/q4", bad),
+                None,
+                "invalid folder rename `{bad:?}` must return None"
+            );
+        }
+        assert_eq!(compose_renamed_folder_relative_path("", "valid"), None);
+    }
+
+    #[test]
+    fn rewrite_relative_path_prefix_respects_slash_boundaries() {
+        assert_eq!(
+            rewrite_relative_path_prefix("projects", "projects", "work"),
+            Some("work".to_owned())
+        );
+        assert_eq!(
+            rewrite_relative_path_prefix("projects/q4/note.nom", "projects", "work"),
+            Some("work/q4/note.nom".to_owned())
+        );
+        assert_eq!(
+            rewrite_relative_path_prefix("projects/q4/note.nom", "projects/q4", "projects/q5"),
+            Some("projects/q5/note.nom".to_owned())
+        );
+        assert_eq!(
+            rewrite_relative_path_prefix("projects-extra/note.nom", "projects", "work"),
+            None,
+            "prefix rewrite must not bleed into sibling sharing a string prefix"
+        );
+        assert_eq!(
+            rewrite_relative_path_prefix("other/note.nom", "projects", "work"),
+            None
+        );
+        assert_eq!(
+            rewrite_relative_path_prefix("projects/note.nom", "", "work"),
+            None
+        );
+    }
+}

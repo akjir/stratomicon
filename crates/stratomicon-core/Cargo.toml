@@ -1,0 +1,15 @@
+[package]
+name = "stratomicon-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+rayon = "1.12"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+serde_json = "1"
+stratomicon-library = { path = "../stratomicon-library" }
+stratomicon-plugin = { path = "../stratomicon-plugin" }
+
+[lints]
+workspace = true

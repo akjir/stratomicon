@@ -1,0 +1,13 @@
+//! Serializable HTTP and SSE transfer objects backed by shared `stratomicon-protocol` contracts.
+
+pub use stratomicon_protocol::{
+    config_section_to_json, config_value_to_json, json_to_config_value, BacklinkEntryDto,
+    BlockPayloadDto, ChecklistItemDto, ConfigScopeDto, ConfigSnapshotDto, CoreEventDto,
+    CoreEventEnvelopeDto, CreateDocumentRequestDto, CustomBlockEntryDto, DocumentDetailDto,
+    DocumentFilterDto, DocumentSummaryDto, FileHandlerPluginOptionDto, FileHandlerPreferenceDto,
+    IndexStatsDto, LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto,
+    MovedVaultFileDto, NomBlockDto, NomDocumentDto, OpenedVaultFileDto, OutgoingLinkEntryDto,
+    PluginDescriptorDto, PropertyEntryDto, QueryBlockResultDto, RawTextFileDetailDto,
+    RenamedFolderDto, RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultEntryDto,
+    VaultFileEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+};

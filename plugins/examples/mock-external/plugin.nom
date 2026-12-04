@@ -1,0 +1,19 @@
+# Minimal external mock plugin manifest
+plugin "mock-external" {
+    name "Mock external plugin"
+    version "0.1.0"
+    description "Minimal external test plugin for verifying external plugin discovery, warning gating, and activation."
+    origin "external"
+    permissions "config:read" "config:write"
+
+    ui {
+        entry "ui/mock-external.js"
+        styles "ui/mock-external.css"
+    }
+
+    ui_slot "mock-external-settings" {
+        region "settings"
+        title "Mock external"
+        order 50
+    }
+}

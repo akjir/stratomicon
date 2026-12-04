@@ -1,0 +1,162 @@
+//! Plugin discovery, policy, command invocation, and asset delivery HTTP routes.
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::Uri;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Map as JsonMap, Value as JsonValue};
+
+use crate::error::ServerError;
+use crate::security;
+use crate::state::ServerState;
+
+/// Request wrapper for `POST /api/plugins/invoke`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InvokePluginBody {
+    command: String,
+    payload: Option<JsonValue>,
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/plugins/external-allowed`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetAllowExternalPluginsBody {
+    allowed: bool,
+}
+
+/// Request wrapper for `POST /api/plugins/wasm-enabled`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetGlobalWasmBody {
+    enabled: bool,
+}
+
+/// Request wrapper for `POST /api/plugins/enabled`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetPluginEnabledBody {
+    enabled: bool,
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/plugins/wasm-approval`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetPluginWasmApprovalBody {
+    approved: bool,
+    plugin_id: String,
+}
+
+/// Builds the sub-router for plugin lifecycle, policy, command, and asset HTTP endpoints.
+pub(super) fn router() -> Router<ServerState> {
+    Router::new()
+        .route("/api/plugins", get(handle_list_plugins))
+        .route("/api/plugins/invoke", post(handle_invoke_plugin_command))
+        .route("/api/plugins/enabled", post(handle_set_plugin_enabled))
+        .route(
+            "/api/plugins/external-allowed",
+            post(handle_set_allow_external_plugins),
+        )
+        .route(
+            "/api/plugins/wasm-enabled",
+            post(handle_set_global_wasm_enabled),
+        )
+        .route(
+            "/api/plugins/wasm-approval",
+            post(handle_set_plugin_wasm_approval),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/assets/{*asset_path}",
+            get(handle_plugin_asset),
+        )
+}
+
+/// Handles `POST /api/plugins/invoke`.
+async fn handle_invoke_plugin_command(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: InvokePluginBody = super::parse_json_body(&body)?;
+    let command_payload = payload
+        .payload
+        .unwrap_or_else(|| JsonValue::Object(JsonMap::new()));
+    let result =
+        state.invoke_plugin_command(&payload.plugin_id, &payload.command, &command_payload)?;
+    super::log_debug("plugin", "Handled POST /api/plugins/invoke.");
+    Ok(Json(result).into_response())
+}
+
+/// Handles `GET /api/plugins`.
+async fn handle_list_plugins(State(state): State<ServerState>) -> Result<Response, ServerError> {
+    let plugins = state.list_plugins()?;
+    super::log_debug("plugin", "Handled GET /api/plugins.");
+    Ok(Json(plugins).into_response())
+}
+
+/// Handles `GET /api/plugins/{plugin_id}/assets/{*asset_path}`.
+async fn handle_plugin_asset(
+    State(state): State<ServerState>,
+    uri: Uri,
+) -> Result<Response, ServerError> {
+    let remainder = uri
+        .path()
+        .strip_prefix("/api/plugins/")
+        .ok_or(ServerError::InvalidPathSegment)?;
+    let (raw_plugin_id, raw_asset_path) = remainder
+        .split_once("/assets/")
+        .ok_or(ServerError::InvalidPathSegment)?;
+    let plugin_id = security::percent_decode_relative_path(raw_plugin_id)?;
+    let asset_path = security::percent_decode_relative_path(raw_asset_path)?;
+    let (bytes, content_type) = state.read_plugin_asset(&plugin_id, &asset_path)?;
+    super::log_debug("plugin", "Handled GET /api/plugins/{plugin_id}/assets.");
+    Ok(super::build_binary_response(bytes, content_type))
+}
+
+/// Handles `POST /api/plugins/external-allowed`.
+async fn handle_set_allow_external_plugins(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SetAllowExternalPluginsBody = super::parse_json_body(&body)?;
+    let plugins = state.set_allow_external_plugins(payload.allowed)?;
+    super::log_debug("plugin", "Handled POST /api/plugins/external-allowed.");
+    Ok(Json(plugins).into_response())
+}
+
+/// Handles `POST /api/plugins/wasm-enabled`.
+async fn handle_set_global_wasm_enabled(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SetGlobalWasmBody = super::parse_json_body(&body)?;
+    let plugins = state.set_global_wasm_enabled(payload.enabled)?;
+    super::log_debug("plugin", "Handled POST /api/plugins/wasm-enabled.");
+    Ok(Json(plugins).into_response())
+}
+
+/// Handles `POST /api/plugins/enabled`.
+async fn handle_set_plugin_enabled(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SetPluginEnabledBody = super::parse_json_body(&body)?;
+    let descriptor = state.set_plugin_enabled(&payload.plugin_id, payload.enabled)?;
+    super::log_debug("plugin", "Handled POST /api/plugins/enabled.");
+    Ok(Json(descriptor).into_response())
+}
+
+/// Handles `POST /api/plugins/wasm-approval`.
+async fn handle_set_plugin_wasm_approval(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SetPluginWasmApprovalBody = super::parse_json_body(&body)?;
+    let descriptor = state.set_plugin_wasm_approval(&payload.plugin_id, payload.approved)?;
+    super::log_debug("plugin", "Handled POST /api/plugins/wasm-approval.");
+    Ok(Json(descriptor).into_response())
+}

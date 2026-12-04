@@ -1,0 +1,134 @@
+# Stratomicon Codebase Map
+
+Quick-orientation index for specifications, crates, frontend modules, core plugins, tests, and vertical-slice change checklists. Keep this file synchronized when adding or moving workspace modules.
+
+## 1. Documentation (`docs/`)
+
+All project documentation, specifications, architecture records, guides, and future decision records (`docs/decisions/`) live under `docs/` (only `AGENTS.md`, `.agents/skills/`, and root `README.md`/`CHANGELOG.md` when present remain outside `docs/`):
+
+- `docs/architecture.md`: Vision, core principles, platform scope, crate boundaries, transport/storage model, baselines, and open design boundaries.
+- `docs/codebase-map.md`: This file.
+- `docs/specs/nom.md`: `.nom` format grammar, IDs, filename titles, inline syntax, blocks, templates, bounds, and `SQLite` parity.
+- `docs/specs/plugin-package.md`: Plugin runtime, `plugin.nom`, directory/`.nomp` packaging, SemVer precedence, SHA-256 whitelist, risk/trust policy, file routing, sync contracts, and WASM ABI v1.
+- `docs/specs/config.md`: `config.nom` schema, precedence, plugin `config:read`/`config:write` mediation, file-handling overrides, and server options.
+- `docs/specs/core-state-events.md`: Single-vault state machine, deterministic teardown, `EventBus`, embedded vault-switch lock, and IPC/SSE reactive delivery.
+- `docs/specs/logging.md`: Unified core/plugin structured logging, secret sanitization, `7`-day/`5`-file retention, Clear/Disable deletion, and `app-log`.
+- `docs/specs/ui-framework.md`: Six-region vanilla App Shell, desktop Titlebar/Right panel chrome, active-plugin side panels, `ribbon_bottom`, `app-base`, and `app-log`.
+- `docs/specs/server-mcp.md`: `stratomicon-server` HTTP/SSE API, MCP JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, and env vars.
+- `docs/guides/plugins.md`: Reference plugin structure, build/test, `.nomp` packaging, and manual testing guides for `pdf` and `mock-external`.
+
+## 2. Rust Workspace (`crates/`)
+
+Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `stratomicon-core` -> `stratomicon-protocol` -> `stratomicon-server` / `stratomicon-app`.
+
+### `crates/stratomicon-library/src/` (DAG rank 0, `std`-only)
+- `base64.rs`: RFC 4648 Base64 encoding and decoding.
+- `identifier.rs`: Canonical lowercase identifier validation.
+- `path.rs`: Pure vault-relative path segment and folder name validation, file name stem/extension splitting, and file/folder move/rename path composition.
+- `sha256.rs`: FIPS 180-4 SHA-256, `CanonicalDigestHasher`, and constant-time comparison.
+- `time.rs`: UTC ISO-8601 and calendar date arithmetic.
+
+### `crates/stratomicon-plugin/src/` (Transport-agnostic plugin runtime)
+- `manifest_types.rs`: `PluginManifest`, `PluginPermission`, `UiRegion`, `UiSlotSpec`, `FileHandlerSpec`, `WasmMode`, and path/identifier validators.
+- `manifest_lexer.rs`, `manifest.rs`: Single-pass lexer and parser for `plugin.nom`.
+- `package.rs`: Unpacked directory and `.nomp` ZIP archive reader with bounded streaming and SHA-256 package hashing.
+- `version.rs`: SemVer 2.0.0 parsing and comparison.
+- `security.rs`: Risk classification (`Low`/`Medium`/`High`) and `PluginTrustPolicy`.
+- `whitelist.rs`: `CorePluginWhitelist`, `CorePluginLoadReport`, and SHA-256 Core candidate verification.
+- `file_routing.rs`, `classifier.rs`: Known-extension catalog and 4-stage file dispatch classifier.
+- `sync_contract.rs`: Declarative sync rules and sync hook contracts.
+- `wasm_runtime.rs`: Sandboxed `wasmi` ABI v1 engine.
+- `registry.rs`: `PluginRegistry` orchestrating Core/external plugin loading, staged atomic reloads, and command/hook invocation.
+- `error.rs`: Typed `PluginError` hierarchy.
+
+### `crates/stratomicon-core/src/` (Passive isolated core behind `CoreApi`)
+- `lib.rs`: Crate root exposing only `CoreApi`, `RuntimeStatus`, and domain contract types.
+- `api/mod.rs`: `CoreApi` struct, constructor, and shared internal helpers.
+- `api/vault.rs`: Vault open/close/create/rename/move/remove and runtime status.
+- `api/documents.rs`: Document CRUD, move, folder creation/rename (`rename_folder` and `file:write`-gated `plugin_rename_folder`), and `SQLite` index rebuild.
+- `api/files.rs`: Non-`.nom` file opening, unified `.nom`/non-`.nom` file move/rename (`move_vault_file` and `file:write`-gated `plugin_move_vault_file`), raw/base64 access, file handler preferences, and sync rules.
+- `api/config.rs`: `config.nom` persistence and capability-gated plugin config mediation.
+- `api/plugins.rs`: Core/external plugin loading, policy persistence, asset reads, and WASM execution mediation.
+- `api/logging.rs`: Core/plugin diagnostic logging, secret redaction, and file retention triggers.
+- `api/events.rs`: `EventBus` subscriptions, replay, mutation source scoping, and `reconcile_external_file_change`.
+- `nom_lexer.rs`, `nom_parser.rs`, `nom_serializer.rs`, `inline.rs`, `model.rs`: `.nom` format model, parser, serializer, and inline interlink parser.
+- `index.rs`, `vault.rs`, `vault_registry.rs`, `starter_vault.rs`: `rayon`-parallel `SQLite` index, vault filesystem service, and vault registry.
+- `config.rs`, `config_parser.rs`: `config.nom` store and parser/serializer.
+- `files.rs`, `events.rs`, `logging.rs`, `logging_store.rs`, `runtime.rs`, `error.rs`: File helpers, reactive event bus, diagnostic logger store, session state machine, and `CoreError`.
+
+### `crates/stratomicon-protocol/src/` (Shared wire DTOs)
+- `config.rs`: `ConfigScopeDto`, `ConfigSnapshotDto`, and JSON/config value converters.
+- `documents.rs`: `NomDocumentDto`, `NomBlockDto`, `BlockPayloadDto`, `DocumentDetailDto`, `DocumentSummaryDto`, `DocumentFilterDto`, `CreateDocumentRequestDto`, link and query DTOs.
+- `events.rs`: `CoreEventDto`, `CoreEventEnvelopeDto`.
+- `files.rs`: `MovedVaultFileDto`, `RenamedFolderDto`, `OpenedVaultFileDto`, `VaultFileEntryDto`, `VaultBinaryFileDto`, `RawTextFileDetailDto`, file handler DTOs.
+- `logging.rs`: `LogSnapshotDto`, `LogLineEntryDto`, `LogMetadataDto`, `LogRecordResponseDto`.
+- `plugins.rs`: `PluginDescriptorDto`.
+- `vault.rs`: `VaultSnapshotDto`, `VaultRegistrySnapshotDto`, `VaultMutationResultDto`, `VaultEntryDto`, `IndexStatsDto`, `RuntimeStatusDto`, `ServerStatusDto`.
+
+### `crates/stratomicon-server/src/` (`axum` HTTP/SSE + MCP server)
+- `main.rs`, `lib.rs`, `config.rs`, `security.rs`, `error.rs`: CLI entry, loopback CORS/Bearer auth, and `ServerError`.
+- `state.rs`: Thread-safe `ServerState` wrapping `Arc<Mutex<CoreApi>>` and MCP sessions.
+- `dto.rs`: Re-exports shared `stratomicon-protocol` DTOs.
+- `events.rs`: Bounded SSE stream bridge (`/api/events`).
+- `http/mod.rs`: Router assembly, auth/CORS middleware, `/health`, `/api/events`, `/mcp`, and static frontend hosting.
+- `http/{vaults,documents,files,plugins,config_logs}.rs`: Domain REST route handlers.
+- `mcp.rs`, `mcp_tools.rs`, `mcp_resources.rs`, `stdio.rs`: MCP JSON-RPC 2.0 dispatcher, tools, resources, prompts, and bounded stdio loop.
+
+### `crates/stratomicon-app/src/` (Tauri v2 shell for Windows, Linux, Android)
+- `build.rs`, `core_whitelist.rs`, `core_bundle.rs`: Compile-time SHA-256 Core plugin whitelist, embedded Core plugin bundle generator, and atomic app-local materialization for Android and standalone installs.
+- `lib.rs`, `main.rs`: Tauri runtime bootstrap, plugin registration, and URI protocol hook.
+- `dto.rs`: Re-exports `stratomicon-protocol` DTOs plus app-only `WindowStateDto`.
+- `ipc.rs`: `AppState` and `IpcError` bridging `CoreApi` and embedded desktop server.
+- `commands/{mod,vault,documents,files,config_logs,plugins,platform_window}.rs`: All `#[tauri::command]` handlers grouped by domain.
+- `platform_os.rs`: Native file/folder choosers and external OS handoff (`tauri-plugin-dialog`, `tauri-plugin-opener`).
+- `protocol.rs`: Contained `stratomicon-plugin://` asset resolver.
+- `server_manager.rs`: Desktop-only embedded `stratomicon-server` lifecycle controller.
+
+## 3. Frontend App Shell (`frontend/`)
+
+- `index.html`, `styles.css`, `app.js`: Minimal 6-region App Shell markup, styles, and bootstrap entry point.
+- `contracts.d.ts` + root `jsconfig.json`: Ambient static JSDoc/TS contracts checked via `tsc --noEmit -p jsconfig.json`.
+- `transport.js`, `transport_http.js`, `transport_tauri.js`, `transport_normalizers.js`: Transport factory, HTTP/SSE client, Tauri IPC client, and payload normalizers.
+- `shell_host.js`, `shell_dom.js`, `shell_tabs.js`, `shell_plugins.js`, `shell_events.js`: 6-region host orchestrator, DOM helpers, titlebar tabs, plugin loader/API factory, and reactive `CoreEvent` bridge.
+- `vault_view.js`, `brand_logo.js`, `settings_view.js`, `plugins_view.js`, `file_handling_view.js`, `file_views.js`, `context_menu.js`, `panel_resize.js`, `shell_icons.js`: Shell modals, fallback file views, context menu, and layout resize controller.
+
+## 4. Bundled Core Plugins (`plugins/core/`)
+
+- `plugins/core/app-base/ui/`:
+  - `app-base.js`: Mandatory workspace plugin entry (`activate`) wiring regions and controllers.
+  - `save_controller.js`, `inline_controller.js`, `navigation_controller.js`, `explorer_controller.js`, `file_actions.js`, `reactive_sync.js`: Domain UI controllers and vault file/folder move, inline rename, and desktop explorer reveal actions.
+  - `workspace_renderer.js`, `workspace_bindings.js`, `workspace_dom.js`, `workspace_model.js`, `workspace_helpers.js`: Rendering, event wiring, DOM builders, tab/tree model, and pure helpers.
+  - `display_view.js`, `block_editors.js`, `editor_model.js`, `block_drag.js`, `file_tree_drag.js`, `inline.js`, `autocomplete.js`, `views.js`, `context_menu_items.js`: Block display/editing, block/file drag controllers, inline parsing, and side-panel views.
+- `plugins/core/app-log/ui/`: `app-log.js`, `log_settings_view.js`, `log_viewer.js`, `app-log.css`.
+- `plugins/core/pdf/`: `ui/pdf-viewer.js`, `ui/pdf-viewer.css`, and excluded `wasm/` crate (`scripts/build-plugin-wasm.sh`).
+
+## 5. Platform Overlays, Build Layout, Tests, and Tooling (`platforms/`, `tests/`, `scripts/`)
+
+- `platforms/android/`: Tracked Android source overlay (`AndroidManifest.xml`, `MainActivity.kt`, `res/xml/file_paths.xml`, `res/values*/{colors,themes}.xml`) synced into disposable `crates/stratomicon-app/gen/android/` during APK builds.
+- `.cargo/config.toml`, `build/`, `dist/`: Relocates intermediate Cargo artifacts to `build/cargo/`, WASM builds to `build/wasm/`, and finished packages (`.apk`, `.nomp`) to `dist/<platform>/`.
+- `tests/frontend/helpers/{mock_dom,shell_harness,app_base_harness}.mjs`: Shared Mock DOM and transport harnesses.
+- `tests/frontend/*.test.mjs`: Feature-scoped frontend test suites run via `node --test tests/frontend/*.test.mjs`.
+- `scripts/verify.sh`: Unified verification runner (`--fast` for rules/fmt/node/tsc; default for full workspace gates).
+- `scripts/check-rules.py`: Automated hygiene, DAG cycle, forbidden sink, `AGENTS.md` size, and Tauri command parity checks.
+- `scripts/build-android-apk.sh`, `scripts/build-plugin-wasm.sh`, `scripts/pack-plugin.sh`: Android APK build/signing (`dist/android/`), Core WASM build (`build/wasm/`), and deterministic `.nomp` packaging (`dist/plugins/`).
+
+## 6. Vertical-Slice Change Checklists
+
+### Adding a New `CoreApi` Command
+1. Domain logic + `CoreApi` method in `crates/stratomicon-core/src/api/<domain>.rs` (and tests in `crates/stratomicon-core/tests/api_isolation.rs`).
+2. Shared wire DTO in `crates/stratomicon-protocol/src/<domain>.rs` (re-exported in `lib.rs`, `stratomicon-app/src/dto.rs`, `stratomicon-server/src/dto.rs`).
+3. Tauri IPC wrapper in `crates/stratomicon-app/src/ipc.rs` + `#[tauri::command]` in `crates/stratomicon-app/src/commands/<domain>.rs` + register in `crates/stratomicon-app/src/lib.rs`.
+4. HTTP wrapper in `crates/stratomicon-server/src/state.rs` + route in `crates/stratomicon-server/src/http/<domain>.rs` (and MCP tool in `mcp_tools.rs` only if permitted by security policy).
+5. Frontend normalizer in `frontend/transport_normalizers.js`, HTTP call in `frontend/transport_http.js`, Tauri invoke in `frontend/transport_tauri.js`, type in `frontend/contracts.d.ts`, and parity test in `tests/frontend/transport.test.mjs`.
+
+### Adding a New `config.nom` Option
+1. Schema default/validation in `crates/stratomicon-core/src/config.rs` (and parser if syntax changes in `config_parser.rs`).
+2. Core reaction in `crates/stratomicon-core/src/api/config.rs` (or `plugins.rs`/`logging.rs`) + `CoreEvent::ConfigChanged` emission.
+3. UI control in `frontend/settings_view.js`, `frontend/file_handling_view.js`, or plugin settings view (`app-log/ui/log_settings_view.js`).
+4. Spec sync in `docs/specs/config.md`.
+
+### Adding a New `.nom` Block Type
+1. Update `docs/specs/nom.md` first (`nom-spec-workflow`).
+2. Model, parser, serializer, and `SQLite` projection in `crates/stratomicon-core/src/{model,nom_parser,nom_serializer,index}.rs`.
+3. Wire DTO variant in `crates/stratomicon-protocol/src/documents.rs`.
+4. Frontend model, renderer, and inline editor in `plugins/core/app-base/ui/{editor_model,display_view,block_editors,inline_controller}.js` + `frontend/contracts.d.ts`.

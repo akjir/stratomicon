@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Stratomicon">
+    <defs>
+        <linearGradient id="tile-bg" x1="12%" y1="4%" x2="88%" y2="96%">
+            <stop offset="0%" stop-color="#22283d" />
+            <stop offset="52%" stop-color="#151926" />
+            <stop offset="100%" stop-color="#0f121d" />
+        </linearGradient>
+        <radialGradient id="tile-glow" cx="50%" cy="44%" r="48%">
+            <stop offset="0%" stop-color="#6b9bff" stop-opacity="0.24" />
+            <stop offset="55%" stop-color="#7c6ef6" stop-opacity="0.1" />
+            <stop offset="100%" stop-color="#151926" stop-opacity="0" />
+        </radialGradient>
+        <linearGradient id="tile-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#a8ceff" stop-opacity="0.34" />
+            <stop offset="50%" stop-color="#6b7ab8" stop-opacity="0.16" />
+            <stop offset="100%" stop-color="#5b48b5" stop-opacity="0.28" />
+        </linearGradient>
+        <radialGradient id="base-shadow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#05070d" stop-opacity="0.62" />
+            <stop offset="70%" stop-color="#05070d" stop-opacity="0.22" />
+            <stop offset="100%" stop-color="#05070d" stop-opacity="0" />
+        </radialGradient>
+        <linearGradient id="stratomicon-grad-apex" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#b7d8ff" />
+            <stop offset="52%" stop-color="#5e9ff8" />
+            <stop offset="100%" stop-color="#7c6ef6" />
+        </linearGradient>
+        <linearGradient id="stratomicon-grad-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#5e9ff8" />
+            <stop offset="100%" stop-color="#ae89fa" />
+        </linearGradient>
+        <linearGradient id="stratomicon-grad-base" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#3264bd" />
+            <stop offset="100%" stop-color="#5b48b5" />
+        </linearGradient>
+    </defs>
+
+    <!-- Dark obsidian rounded squircle tile -->
+    <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#tile-bg)" />
+    <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#tile-glow)" />
+    <rect x="22" y="22" width="468" height="468" rx="110" fill="none" stroke="url(#tile-rim)" stroke-width="4" />
+
+    <!-- Soft ambient ground shadow beneath the layered strata -->
+    <ellipse cx="256" cy="436" rx="136" ry="26" fill="url(#base-shadow)" />
+
+    <!-- Stratomicon layered geometric crystal emblem (centered and scaled from 80x80 canonical geometry) -->
+    <g transform="translate(256 254) scale(5.45) translate(-40 -40)">
+        <!-- Lower foundational stratum facet -->
+        <polygon points="40,72 13,56 40,42 67,56" fill="url(#stratomicon-grad-base)" opacity="0.94" />
+        <polygon points="40,72 40,42 67,56" fill="#1f3a75" opacity="0.28" />
+
+        <!-- Middle knowledge stratum facet -->
+        <polygon points="40,58 12,42 40,26 68,42" fill="url(#stratomicon-grad-mid)" opacity="0.96" />
+        <polygon points="40,58 40,26 68,42" fill="#2a4f96" opacity="0.32" />
+
+        <!-- Upper crystal apex diamond -->
+        <polygon points="40,44 18,30 40,8 62,30" fill="url(#stratomicon-grad-apex)" />
+        <polygon points="40,44 18,30 40,8" fill="#dcebff" opacity="0.36" />
+        <polygon points="40,44 40,8 62,30" fill="#3a338c" opacity="0.14" />
+
+        <!-- Subtle crystalline center spine and top rim -->
+        <line x1="40" y1="8" x2="40" y2="44" stroke="#ffffff" stroke-opacity="0.48" stroke-width="1.2" stroke-linecap="round" />
+        <polyline points="18,30 40,8 62,30" fill="none" stroke="#e4f0ff" stroke-opacity="0.38" stroke-width="0.9" stroke-linejoin="round" />
+    </g>
+</svg>

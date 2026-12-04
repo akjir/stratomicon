@@ -1,0 +1,396 @@
+/**
+ * Safe-DOM non-`.nom` vault file views: raw text editor, binary unsupported fallback, and plugin host container.
+ */
+
+const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
+
+/**
+ * Extracts the full relative parent folder path from a vault file path (`""` at vault root).
+ * @param {unknown} relativePath Normalized relative vault file path.
+ * @returns {string}
+ */
+export function extractVaultFolderPath(relativePath) {
+    if (typeof relativePath !== "string") {
+        return "";
+    }
+    const normalized = relativePath.replace(/\\/g, "/").trim().replace(/^\/+|\/+$/g, "");
+    const slashIndex = normalized.lastIndexOf("/");
+    if (slashIndex <= 0) {
+        return "";
+    }
+    return normalized.slice(0, slashIndex);
+}
+
+/**
+ * Formats a byte size into a concise Sentence-case size label.
+ * @param {number} rawBytes Byte count.
+ * @returns {string}
+ */
+export function formatVaultFileSize(rawBytes) {
+    if (!Number.isFinite(rawBytes) || rawBytes < 0) {
+        return "0 B";
+    }
+    if (rawBytes >= 1024 * 1024) {
+        return `${(rawBytes / (1024 * 1024)).toFixed(2)} MiB`;
+    }
+    if (rawBytes >= 1024) {
+        return `${(rawBytes / 1024).toFixed(1)} KiB`;
+    }
+    return `${Math.floor(rawBytes)} B`;
+}
+
+/**
+ * Dynamically loads and mounts a plugin's registered vanilla Web Component inside `container`.
+ * @param {HTMLElement} container Host mount container.
+ * @param {OpenedPluginHandledFile} openedFile `OpenedVaultFileDto` with `kind === "plugin_handled"`.
+ * @param {{ importModule?: (url: string) => Promise<unknown>, onOpenExternally: (path: string) => void, transport: StratomiconTransport }} options Host callbacks and transport.
+ * @returns {Promise<{ dispose: () => void }>}
+ */
+export async function mountPluginHostView(container, openedFile, options) {
+    const documentObject = container.ownerDocument;
+    const importModule = options.importModule ?? defaultDynamicImport;
+    /** @type {HTMLLinkElement | null} */
+    let activeStyleLink = null;
+    /** @type {PluginHostElement | null} */
+    let mountedElement = null;
+
+    const dispose = () => {
+        if (mountedElement !== null && typeof mountedElement.disconnectedCallback === "function") {
+            mountedElement.disconnectedCallback();
+        }
+        mountedElement = null;
+        if (activeStyleLink !== null && activeStyleLink.parentNode) {
+            activeStyleLink.parentNode.removeChild(activeStyleLink);
+        }
+        activeStyleLink = null;
+        container.replaceChildren();
+    };
+
+    const tagName = String(openedFile.uiTagName ?? "");
+    const uiEntry = openedFile.uiEntry ?? null;
+    if (!CUSTOM_ELEMENT_TAG_PATTERN.test(tagName) || typeof uiEntry !== "string") {
+        renderPluginUnavailableCard(
+            container,
+            openedFile,
+            "Plugin does not provide a mountable UI component.",
+            options.onOpenExternally
+        );
+        return { dispose };
+    }
+
+    const entryUrl =
+        typeof options.transport.resolvePluginAssetUrl === "function"
+            ? options.transport.resolvePluginAssetUrl(openedFile.pluginId, uiEntry)
+            : null;
+    if (entryUrl === null) {
+        renderPluginUnavailableCard(
+            container,
+            openedFile,
+            "Plugin UI asset URL could not be resolved.",
+            options.onOpenExternally
+        );
+        return { dispose };
+    }
+
+    if (typeof openedFile.uiStyles === "string" && documentObject.head) {
+        const stylesUrl = options.transport.resolvePluginAssetUrl(
+            openedFile.pluginId,
+            openedFile.uiStyles
+        );
+        if (stylesUrl !== null) {
+            const link = documentObject.createElement("link");
+            link.setAttribute("rel", "stylesheet");
+            link.setAttribute("href", stylesUrl);
+            link.setAttribute("data-plugin-style", openedFile.pluginId);
+            documentObject.head.appendChild(link);
+            activeStyleLink = link;
+        }
+    }
+
+    try {
+        await importModule(entryUrl);
+        const element = /** @type {PluginHostElement} */ (documentObject.createElement(tagName));
+        element.className = "plugin-mounted-element";
+        container.replaceChildren(element);
+        mountedElement = element;
+
+        const pluginContext = {
+            config: Object.freeze({
+                get: (scope, key = null) =>
+                    options.transport.call("plugin_get_config", {
+                        key,
+                        pluginId: openedFile.pluginId,
+                        scope,
+                    }),
+                removeOption: (key) =>
+                    options.transport.call("plugin_remove_config_option", {
+                        key,
+                        pluginId: openedFile.pluginId,
+                    }),
+                setOption: (key, value) =>
+                    options.transport.call("plugin_set_config_option", {
+                        key,
+                        pluginId: openedFile.pluginId,
+                        value,
+                    }),
+            }),
+            file: {
+                fileName: openedFile.fileName,
+                relativePath: openedFile.relativePath,
+                sizeBytes: openedFile.sizeBytes,
+            },
+            handler: openedFile.handler,
+            hasWasm: Boolean(openedFile.hasWasm),
+            pluginId: openedFile.pluginId,
+            syncRules: openedFile.syncRules ?? null,
+            transport: options.transport,
+            wasmEnabled: Boolean(openedFile.wasmEnabled),
+        };
+        if (typeof element.setPluginContext === "function") {
+            element.setPluginContext(pluginContext);
+        } else {
+            element.pluginContext = pluginContext;
+        }
+    } catch {
+        renderPluginUnavailableCard(
+            container,
+            openedFile,
+            "Could not load the plugin UI module.",
+            options.onOpenExternally
+        );
+    }
+
+    return { dispose };
+}
+
+/**
+ * Renders the clear notice page for unsupported binary files with external-open controls.
+ * @param {HTMLElement} container Fallback pane container.
+ * @param {{ alwaysOpenExternally?: boolean, detectedType: string, extension?: string | null, fileName: string, folderPath?: string, isKnownExtension?: boolean, relativePath: string, sizeBytes: number }} openedFile Binary file metadata.
+ * @param {{ onOpenExternally: (relativePath: string) => void, onToggleAlwaysOpenExternally?: (extension: string, enabled: boolean, checkboxElement: HTMLInputElement) => void }} callbacks Action callbacks.
+ */
+export function renderBinaryUnsupportedView(container, openedFile, callbacks) {
+    const documentObject = container.ownerDocument;
+    const card = documentObject.createElement("section");
+    card.className = "file-fallback-card";
+
+    const heading = documentObject.createElement("h2");
+    heading.className = "file-fallback-title";
+    heading.textContent = openedFile.fileName || openedFile.relativePath;
+    card.appendChild(heading);
+
+    const notice = documentObject.createElement("p");
+    notice.className = "file-fallback-notice";
+    notice.textContent = "No plugin is installed for this binary file type.";
+    card.appendChild(notice);
+
+    const rawFolder =
+        typeof openedFile.folderPath === "string"
+            ? openedFile.folderPath.trim()
+            : extractVaultFolderPath(openedFile.relativePath);
+    const displayFolder = rawFolder.length > 0 ? rawFolder : "Vault root";
+
+    const details = documentObject.createElement("dl");
+    details.className = "file-fallback-meta";
+    appendMetadataRow(documentObject, details, "Folder", displayFolder);
+    appendMetadataRow(documentObject, details, "Size", formatVaultFileSize(openedFile.sizeBytes));
+    appendMetadataRow(
+        documentObject,
+        details,
+        "Detected type",
+        openedFile.detectedType || "Binary data"
+    );
+    card.appendChild(details);
+
+    const actions = documentObject.createElement("div");
+    actions.className = "file-fallback-actions";
+    const openButton = documentObject.createElement("button");
+    openButton.type = "button";
+    openButton.className = "btn btn-primary";
+    openButton.setAttribute("data-action", "open-externally");
+    openButton.textContent = "Open externally";
+    openButton.addEventListener("click", () => {
+        callbacks.onOpenExternally(openedFile.relativePath);
+    });
+    actions.appendChild(openButton);
+
+    const canConfigureExternal =
+        Boolean(openedFile.isKnownExtension) &&
+        typeof openedFile.extension === "string" &&
+        openedFile.extension.length > 0 &&
+        typeof callbacks?.onToggleAlwaysOpenExternally === "function";
+    if (canConfigureExternal) {
+        const extension = openedFile.extension;
+        const alwaysLabel = documentObject.createElement("label");
+        alwaysLabel.className = "file-fallback-checkbox";
+
+        const alwaysCheckbox = documentObject.createElement("input");
+        alwaysCheckbox.type = "checkbox";
+        alwaysCheckbox.checked = Boolean(openedFile.alwaysOpenExternally);
+        alwaysCheckbox.setAttribute("data-action", "always-open-externally");
+        alwaysCheckbox.setAttribute("data-extension", extension);
+        alwaysCheckbox.addEventListener("change", () => {
+            callbacks.onToggleAlwaysOpenExternally(
+                extension,
+                Boolean(alwaysCheckbox.checked),
+                alwaysCheckbox
+            );
+        });
+        alwaysLabel.appendChild(alwaysCheckbox);
+
+        const alwaysText = documentObject.createElement("span");
+        alwaysText.textContent = "Always open externally";
+        alwaysLabel.appendChild(alwaysText);
+        actions.appendChild(alwaysLabel);
+    }
+
+    card.appendChild(actions);
+
+    container.replaceChildren(card);
+}
+
+/**
+ * Renders a plain, unadorned raw UTF-8 text editor for non-`.nom` text files with automatic saving hooks.
+ * @param {HTMLElement} container Raw text pane container.
+ * @param {{ content: string, fileName: string, relativePath: string, sizeBytes: number }} openedFile Raw text file payload.
+ * @param {{ onBlur?: (content: string) => void, onInput?: (content: string) => void, onOpenExternally: (relativePath: string) => void }} callbacks Editor callbacks.
+ * @returns {{ getContent: () => string, isDirty: () => boolean, markSaved: (savedContent: string, savedSizeBytes?: number) => void, textarea: HTMLTextAreaElement }}
+ */
+export function renderRawTextFileView(container, openedFile, callbacks) {
+    const documentObject = container.ownerDocument;
+    const shell = documentObject.createElement("section");
+    shell.className = "raw-text-view";
+
+    const header = documentObject.createElement("header");
+    header.className = "raw-text-header";
+
+    const infoGroup = documentObject.createElement("div");
+    infoGroup.className = "raw-text-info";
+
+    const title = documentObject.createElement("h2");
+    title.className = "raw-text-title";
+    title.textContent = openedFile.fileName || openedFile.relativePath;
+    infoGroup.appendChild(title);
+
+    const pathMeta = documentObject.createElement("span");
+    pathMeta.className = "raw-text-meta";
+    pathMeta.textContent = `${openedFile.relativePath} · ${formatVaultFileSize(openedFile.sizeBytes)}`;
+    infoGroup.appendChild(pathMeta);
+    header.appendChild(infoGroup);
+
+    const controls = documentObject.createElement("div");
+    controls.className = "inline-group";
+
+    const openExternalButton = documentObject.createElement("button");
+    openExternalButton.type = "button";
+    openExternalButton.className = "btn btn-subtle btn-xs";
+    openExternalButton.textContent = "Open externally";
+    openExternalButton.addEventListener("click", () => {
+        callbacks.onOpenExternally(openedFile.relativePath);
+    });
+    controls.appendChild(openExternalButton);
+
+    header.appendChild(controls);
+    shell.appendChild(header);
+
+    const textarea = documentObject.createElement("textarea");
+    textarea.className = "raw-nom-editor raw-text-editor";
+    textarea.setAttribute("spellcheck", "false");
+    textarea.setAttribute("aria-label", `Raw text editor for ${openedFile.relativePath}`);
+    let savedContent = openedFile.content ?? "";
+    textarea.value = savedContent;
+
+    const isDirty = () => textarea.value !== savedContent;
+
+    textarea.addEventListener("input", () => {
+        if (typeof callbacks.onInput === "function") {
+            callbacks.onInput(textarea.value);
+        }
+    });
+    textarea.addEventListener("blur", () => {
+        if (typeof callbacks.onBlur === "function") {
+            callbacks.onBlur(textarea.value);
+        }
+    });
+
+    shell.appendChild(textarea);
+    container.replaceChildren(shell);
+
+    return {
+        getContent: () => textarea.value,
+        isDirty,
+        markSaved(nextContent, nextSizeBytes) {
+            savedContent = nextContent ?? "";
+            if (Number.isFinite(nextSizeBytes)) {
+                pathMeta.textContent =
+                    `${openedFile.relativePath} · ${formatVaultFileSize(nextSizeBytes)}`;
+            }
+        },
+        textarea,
+    };
+}
+
+/**
+ * Appends one term-value pair row to a `<dl>` metadata table.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} listElement Target `<dl>` element.
+ * @param {string} label Row label.
+ * @param {string} value Row value.
+ */
+function appendMetadataRow(documentObject, listElement, label, value) {
+    const row = documentObject.createElement("div");
+    row.className = "file-fallback-row";
+
+    const term = documentObject.createElement("dt");
+    term.textContent = label;
+    row.appendChild(term);
+
+    const description = documentObject.createElement("dd");
+    description.textContent = value;
+    row.appendChild(description);
+
+    listElement.appendChild(row);
+}
+
+/**
+ * Performs standard browser ES-module dynamic import.
+ * @param {string} moduleUrl Resolved plugin script URL.
+ * @returns {Promise<unknown>}
+ */
+function defaultDynamicImport(moduleUrl) {
+    return import(moduleUrl);
+}
+
+/**
+ * Renders a fallback notice when a plugin UI module cannot be mounted.
+ * @param {HTMLElement} container Host container.
+ * @param {OpenedPluginHandledFile} openedFile Plugin-handled file metadata.
+ * @param {string} reason Concise Sentence-case error note.
+ * @param {(relativePath: string) => void} onOpenExternally External launcher callback.
+ */
+function renderPluginUnavailableCard(container, openedFile, reason, onOpenExternally) {
+    const documentObject = container.ownerDocument;
+    const card = documentObject.createElement("section");
+    card.className = "file-fallback-card";
+
+    const heading = documentObject.createElement("h2");
+    heading.className = "file-fallback-title";
+    heading.textContent = openedFile.fileName || openedFile.relativePath;
+    card.appendChild(heading);
+
+    const message = documentObject.createElement("p");
+    message.className = "file-fallback-notice";
+    message.textContent = reason;
+    card.appendChild(message);
+
+    const openButton = documentObject.createElement("button");
+    openButton.type = "button";
+    openButton.className = "btn btn-primary";
+    openButton.textContent = "Open externally";
+    openButton.addEventListener("click", () => {
+        onOpenExternally(openedFile.relativePath);
+    });
+    card.appendChild(openButton);
+
+    container.replaceChildren(card);
+}

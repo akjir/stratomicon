@@ -1,0 +1,865 @@
+/**
+ * Unit and integration tests for sidepanel drag-and-drop file moves, inline rename with hidden extensions,
+ * context-menu action boundaries, and desktop system explorer reveal.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+    createFileTreeDragController,
+    resolveFileDropTarget,
+} from "../../plugins/core/app-base/ui/file_tree_drag.js";
+import {
+    buildMovedVaultFilePath,
+    buildRenamedVaultFilePath,
+    buildRenamedVaultFolderPath,
+    isPathInsideFolder,
+    rewriteFolderPrefix,
+    splitFileNameStemExtension,
+    validateVaultFileNameStem,
+    validateVaultFolderName,
+} from "../../plugins/core/app-base/ui/workspace_helpers.js";
+import {
+    remapCollapsedFoldersForRename,
+    updateFolderPrefixInWorkspace,
+} from "../../plugins/core/app-base/ui/workspace_model.js";
+import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+
+test("pure file stem and path helpers hide extensions and preserve folders across moves and renames", () => {
+    assert.deepEqual(splitFileNameStemExtension("Welcome.nom"), {
+        displayName: "Welcome",
+        extensionSuffix: ".nom",
+    });
+    assert.deepEqual(splitFileNameStemExtension("report.pdf"), {
+        displayName: "report",
+        extensionSuffix: ".pdf",
+    });
+    assert.deepEqual(splitFileNameStemExtension("archive.tar.gz"), {
+        displayName: "archive.tar",
+        extensionSuffix: ".gz",
+    });
+    assert.deepEqual(splitFileNameStemExtension("README"), {
+        displayName: "README",
+        extensionSuffix: "",
+    });
+    assert.deepEqual(splitFileNameStemExtension(".env"), {
+        displayName: ".env",
+        extensionSuffix: "",
+    });
+
+    assert.equal(buildMovedVaultFilePath("Welcome.nom", "projects"), "projects/Welcome.nom");
+    assert.equal(buildMovedVaultFilePath("projects/notes.txt", ""), "notes.txt");
+    assert.equal(buildMovedVaultFilePath("a/b/manual.pdf", "archive/2026"), "archive/2026/manual.pdf");
+
+    assert.equal(buildRenamedVaultFilePath("Welcome.nom", "Overview"), "Overview.nom");
+    assert.equal(buildRenamedVaultFilePath("notes/report.pdf", "Q4 Summary"), "notes/Q4 Summary.pdf");
+    assert.equal(
+        buildRenamedVaultFilePath("notes/archive.tar.gz", "backup.tar"),
+        "notes/backup.tar.gz"
+    );
+    assert.equal(buildRenamedVaultFilePath("docs/README", "GUIDE"), "docs/GUIDE");
+
+    assert.equal(validateVaultFileNameStem("Clean Name").valid, true);
+    for (const badStem of ["", "   ", ".", "..", ".hidden", "trail.", "a/b", "a\\b", "a:b", "a*b"]) {
+        assert.equal(
+            validateVaultFileNameStem(badStem).valid,
+            false,
+            `Expected invalid stem to fail validation: ${JSON.stringify(badStem)}`
+        );
+    }
+});
+
+test("resolveFileDropTarget picks deepest folder, supports vault root, and suppresses no-ops", () => {
+    const rootBounds = { bottom: 400, left: 0, right: 240, top: 0 };
+    const folderMetrics = [
+        { bottom: 180, depth: 1, folderPath: "projects", left: 8, right: 232, top: 40 },
+        { bottom: 140, depth: 2, folderPath: "projects/q4", left: 20, right: 232, top: 90 },
+        { bottom: 260, depth: 1, folderPath: "archive", left: 8, right: 232, top: 200 },
+    ];
+
+    // Dropping root file over nested subfolder selects deepest folder.
+    assert.deepEqual(
+        resolveFileDropTarget(folderMetrics, rootBounds, "Welcome.nom", 80, 110),
+        { changed: true, targetFolderPath: "projects/q4", targetKind: "folder" }
+    );
+    // Dropping over outer expanded folder selects parent folder.
+    assert.deepEqual(
+        resolveFileDropTarget(folderMetrics, rootBounds, "Welcome.nom", 80, 60),
+        { changed: true, targetFolderPath: "projects", targetKind: "folder" }
+    );
+    // Dropping nested file over empty root area moves back to vault root.
+    assert.deepEqual(
+        resolveFileDropTarget(folderMetrics, rootBounds, "projects/spec.pdf", 80, 320),
+        { changed: true, targetFolderPath: "", targetKind: "root" }
+    );
+    // Dropping root file over root area is a no-op.
+    assert.deepEqual(
+        resolveFileDropTarget(folderMetrics, rootBounds, "Welcome.nom", 80, 320),
+        { changed: false, targetFolderPath: "", targetKind: null }
+    );
+    // Dropping file onto its current parent folder is a no-op.
+    assert.deepEqual(
+        resolveFileDropTarget(folderMetrics, rootBounds, "projects/spec.pdf", 80, 60),
+        { changed: false, targetFolderPath: "projects", targetKind: null }
+    );
+    // Dropping outside tree bounds is ignored.
+    assert.deepEqual(
+        resolveFileDropTarget(folderMetrics, rootBounds, "Welcome.nom", 350, 110),
+        { changed: false, targetFolderPath: null, targetKind: null }
+    );
+});
+
+test("createFileTreeDragController enforces threshold, updates highlights/ghost, suppresses trailing click, and cancels on Escape", () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const scrollContainer = documentObject.createElement("div");
+    const treeContainer = documentObject.createElement("div");
+    scrollContainer.getBoundingClientRect = () => ({ bottom: 400, left: 0, right: 240, top: 0 });
+    treeContainer.getBoundingClientRect = () => ({ bottom: 400, left: 0, right: 240, top: 0 });
+
+    const folderGroup = documentObject.createElement("div");
+    folderGroup.className = "tree-folder-group";
+    folderGroup.setAttribute("data-folder-group-path", "projects");
+    folderGroup.getBoundingClientRect = () => ({ bottom: 140, left: 8, right: 232, top: 80 });
+
+    const folderRow = documentObject.createElement("button");
+    folderRow.className = "tree-folder-row";
+    folderRow.setAttribute("data-folder-path", "projects");
+    folderGroup.appendChild(folderRow);
+    treeContainer.appendChild(folderGroup);
+
+    const fileItem = documentObject.createElement("button");
+    fileItem.className = "tree-file-item";
+    treeContainer.appendChild(fileItem);
+    scrollContainer.appendChild(treeContainer);
+    documentObject.body.appendChild(scrollContainer);
+
+    const drops = [];
+    const controller = createFileTreeDragController({
+        documentObject,
+        globalObject: { addEventListener() {}, removeEventListener() {} },
+        scrollContainer,
+        treeContainer,
+    });
+
+    // 1. Movement below threshold (< 6px) must not activate drag or fire drop.
+    controller.beginDrag(
+        { button: 0, clientX: 40, clientY: 20, currentTarget: fileItem, pointerId: 1 },
+        {
+            displayName: "Welcome",
+            itemElement: fileItem,
+            onDropToFolder: (src, dst) => drops.push([src, dst]),
+            relativePath: "Welcome.nom",
+        }
+    );
+    documentObject.dispatchEvent({ clientX: 42, clientY: 22, pointerId: 1, type: "pointermove" });
+    assert.equal(controller.isDragging(), false);
+    documentObject.dispatchEvent({ clientX: 42, clientY: 22, pointerId: 1, type: "pointerup" });
+    assert.deepEqual(drops, []);
+    assert.equal(controller.shouldSuppressClick(), false);
+
+    // 2. Movement >= 6px activates drag ghost, highlights target folder, commits drop, and suppresses click.
+    controller.beginDrag(
+        { button: 0, clientX: 40, clientY: 20, currentTarget: fileItem, pointerId: 2 },
+        {
+            displayName: "Welcome",
+            itemElement: fileItem,
+            onDropToFolder: (src, dst) => drops.push([src, dst]),
+            relativePath: "Welcome.nom",
+        }
+    );
+    documentObject.dispatchEvent({ clientX: 50, clientY: 100, pointerId: 2, type: "pointermove" });
+    assert.equal(controller.isDragging(), true);
+    assert.equal(fileItem.classList.contains("tree-file-dragging"), true);
+    assert.equal(documentObject.body.classList.contains("is-dragging-file"), true);
+    assert.equal(folderRow.classList.contains("tree-folder-drop-target"), true);
+    const ghost = documentObject.body.querySelector(".tree-drag-ghost");
+    assert.ok(ghost, "Active drag must mount a floating drag ghost");
+    assert.equal(ghost.textContent, "Welcome");
+
+    documentObject.dispatchEvent({ clientX: 50, clientY: 100, pointerId: 2, type: "pointerup" });
+    assert.equal(controller.isDragging(), false);
+    assert.equal(folderRow.classList.contains("tree-folder-drop-target"), false);
+    assert.equal(documentObject.body.querySelector(".tree-drag-ghost"), null);
+    assert.deepEqual(drops, [["Welcome.nom", "projects"]]);
+    assert.equal(controller.shouldSuppressClick(), true);
+    assert.equal(controller.shouldSuppressClick(), false);
+
+    // 3. Pressing Escape during drag cancels cleanly without invoking drop callback.
+    controller.beginDrag(
+        { button: 0, clientX: 40, clientY: 20, currentTarget: fileItem, pointerId: 3 },
+        {
+            displayName: "Welcome",
+            itemElement: fileItem,
+            onDropToFolder: (src, dst) => drops.push([src, dst]),
+            relativePath: "Welcome.nom",
+        }
+    );
+    documentObject.dispatchEvent({ clientX: 50, clientY: 100, pointerId: 3, type: "pointermove" });
+    assert.equal(controller.isDragging(), true);
+    documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(controller.isDragging(), false);
+    assert.equal(folderRow.classList.contains("tree-folder-drop-target"), false);
+    assert.equal(drops.length, 1);
+
+    controller.dispose();
+});
+
+test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto folders and root, and exposes desktop reveal without Move", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({
+        includeBinaryFile: true,
+        includeRawTextFile: true,
+        platformCapabilities: { revealInExplorerSupported: true },
+    });
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const documentList = documentObject.getElementById("document-list");
+        const treeScroll = documentList.parentNode;
+        treeScroll.getBoundingClientRect = () => ({ bottom: 600, left: 0, right: 260, top: 0 });
+        documentList.getBoundingClientRect = () => ({ bottom: 600, left: 0, right: 260, top: 0 });
+
+        // 1. Extensions are hidden on displayed file labels while badges remain visible.
+        const rawFileItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        const binaryFileItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "dumps/archive.bin");
+        assert.ok(rawFileItem && binaryFileItem);
+        assert.equal(rawFileItem.querySelector(".tree-file-label").textContent, "notes");
+        assert.equal(rawFileItem.querySelector(".tree-ext-badge").textContent, "TXT");
+        assert.equal(binaryFileItem.querySelector(".tree-file-label").textContent, "archive");
+        assert.equal(binaryFileItem.querySelector(".tree-ext-badge").textContent, "BIN");
+
+        // 2. Context menu on .nom file exposes Rename + Reveal in system explorer and omits Move / Rename or move.
+        const welcomeItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.docId === "doc-welcome");
+        welcomeItem.dispatchEvent({ clientX: 120, clientY: 160, type: "contextmenu" });
+        const menu = documentObject.body.querySelector(".context-menu");
+        const nomLabels = menu.querySelectorAll(".context-menu-item").map((item) => item.textContent);
+        assert.ok(nomLabels.includes("Rename"));
+        assert.ok(nomLabels.includes("Reveal in system explorer"));
+        assert.equal(nomLabels.includes("Move"), false);
+        assert.equal(nomLabels.includes("Rename or move"), false);
+
+        // Clicking Reveal in system explorer delegates to transport.revealFileInExplorer.
+        menu.querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Reveal in system explorer")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.deepEqual(transport.calls.revealFileInExplorer, ["Welcome to Stratomicon.nom"]);
+
+        // 3. Inline rename of .nom file hides .nom extension and commits through permissioned pluginMoveVaultFile.
+        welcomeItem.dispatchEvent({ clientX: 120, clientY: 160, type: "contextmenu" });
+        menu.querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Rename")
+            .dispatchEvent({ type: "click" });
+        const nomRenameInput = documentList.querySelector(".tree-rename-input");
+        assert.ok(nomRenameInput, "Clicking Rename must mount inline textbox in sidepanel");
+        assert.equal(nomRenameInput.value, "Welcome to Stratomicon");
+
+        nomRenameInput.value = "Start Guide";
+        nomRenameInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.pluginMoveVaultFile.length, 1);
+        assert.deepEqual(transport.calls.pluginMoveVaultFile[0], {
+            newRelativePath: "Start Guide.nom",
+            oldRelativePath: "Welcome to Stratomicon.nom",
+            pluginId: "app-base",
+        });
+        assert.equal(documentList.querySelector(".tree-rename-input"), null);
+        assert.equal(documentObject.getElementById("doc-path-button").textContent, "Start Guide.nom");
+
+        // 4. Right-click non-.nom file -> inline rename hides .txt extension and preserves parent folder + .txt.
+        const rawItemBeforeRename = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        rawItemBeforeRename.dispatchEvent({ clientX: 120, clientY: 220, type: "contextmenu" });
+        const rawLabels = menu.querySelectorAll(".context-menu-item").map((item) => item.textContent);
+        assert.ok(rawLabels.includes("Rename"));
+        assert.ok(rawLabels.includes("Reveal in system explorer"));
+        assert.equal(rawLabels.includes("Move"), false);
+
+        menu.querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Rename")
+            .dispatchEvent({ type: "click" });
+        const rawRenameInput = documentList.querySelector(".tree-rename-input");
+        assert.ok(rawRenameInput);
+        assert.equal(rawRenameInput.value, "notes");
+
+        rawRenameInput.value = "meeting notes";
+        rawRenameInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        assert.deepEqual(transport.calls.pluginMoveVaultFile[1], {
+            newRelativePath: "scratch/meeting notes.txt",
+            oldRelativePath: "scratch/notes.txt",
+            pluginId: "app-base",
+        });
+        const renamedRawButton = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/meeting notes.txt");
+        assert.ok(renamedRawButton);
+        assert.equal(renamedRawButton.querySelector(".tree-file-label").textContent, "meeting notes");
+
+        // 5. Open renamed non-.nom file in a tab -> tab hides .txt extension and tab context menu offers Rename + Reveal.
+        renamedRawButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const activeTab = documentObject
+            .getElementById("tab-strip")
+            .querySelector(".workspace-tab-active");
+        assert.ok(activeTab.textContent.includes("meeting notes"));
+        assert.equal(activeTab.textContent.includes(".txt"), false);
+
+        activeTab.dispatchEvent({ clientX: 300, clientY: 20, type: "contextmenu" });
+        const tabLabels = menu.querySelectorAll(".context-menu-item").map((item) => item.textContent);
+        assert.ok(tabLabels.includes("Rename"));
+        assert.ok(tabLabels.includes("Reveal in system explorer"));
+        assert.equal(tabLabels.includes("Move"), false);
+        assert.equal(tabLabels.includes("Rename or move"), false);
+        documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
+
+        // 6. Drag-and-drop Start Guide.nom onto projects folder moves via pluginMoveVaultFile.
+        const projectsGroup = documentList
+            .querySelectorAll(".tree-folder-group")
+            .find((group) => group.getAttribute("data-folder-group-path") === "projects");
+        projectsGroup.getBoundingClientRect = () => ({ bottom: 260, left: 8, right: 240, top: 180 });
+        const startGuideItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.docId === "doc-welcome");
+        startGuideItem.dispatchEvent({
+            button: 0,
+            clientX: 40,
+            clientY: 40,
+            currentTarget: startGuideItem,
+            pointerId: 7,
+            type: "pointerdown",
+        });
+        documentObject.dispatchEvent({ clientX: 60, clientY: 210, pointerId: 7, type: "pointermove" });
+        documentObject.dispatchEvent({ clientX: 60, clientY: 210, pointerId: 7, type: "pointerup" });
+        await flushMicrotasks();
+
+        assert.deepEqual(transport.calls.pluginMoveVaultFile[2], {
+            newRelativePath: "projects/Start Guide.nom",
+            oldRelativePath: "Start Guide.nom",
+            pluginId: "app-base",
+        });
+
+        // 7. Drag-and-drop active non-.nom file scratch/meeting notes.txt onto vault root updates open tab path.
+        const refreshedProjectsGroup = documentList
+            .querySelectorAll(".tree-folder-group")
+            .find((group) => group.getAttribute("data-folder-group-path") === "projects");
+        refreshedProjectsGroup.getBoundingClientRect = () => ({
+            bottom: 260,
+            left: 8,
+            right: 240,
+            top: 180,
+        });
+        const activeRawItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/meeting notes.txt");
+        activeRawItem.dispatchEvent({
+            button: 0,
+            clientX: 40,
+            clientY: 300,
+            currentTarget: activeRawItem,
+            pointerId: 8,
+            type: "pointerdown",
+        });
+        documentObject.dispatchEvent({ clientX: 60, clientY: 500, pointerId: 8, type: "pointermove" });
+        documentObject.dispatchEvent({ clientX: 60, clientY: 500, pointerId: 8, type: "pointerup" });
+        await flushMicrotasks();
+
+        assert.deepEqual(transport.calls.pluginMoveVaultFile[3], {
+            newRelativePath: "meeting notes.txt",
+            oldRelativePath: "scratch/meeting notes.txt",
+            pluginId: "app-base",
+        });
+        const movedRootRawItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "meeting notes.txt");
+        assert.ok(movedRootRawItem, "Dragged file must appear at vault root after drop");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("non-desktop platforms omit Reveal in system explorer while preserving inline Rename and F2/Escape behavior", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({
+        includeRawTextFile: true,
+        platformCapabilities: {
+            folderPickerSupported: false,
+            platform: "android",
+            revealInExplorerSupported: false,
+        },
+    });
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const documentList = documentObject.getElementById("document-list");
+        const menu = documentObject.body.querySelector(".context-menu");
+
+        const welcomeItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.docId === "doc-welcome");
+        welcomeItem.dispatchEvent({ clientX: 120, clientY: 160, type: "contextmenu" });
+        const nomLabels = menu.querySelectorAll(".context-menu-item").map((item) => item.textContent);
+        assert.ok(nomLabels.includes("Rename"));
+        assert.equal(nomLabels.includes("Reveal in system explorer"), false);
+        assert.equal(nomLabels.includes("Move"), false);
+        documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
+
+        const rawItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        rawItem.dispatchEvent({ clientX: 120, clientY: 220, type: "contextmenu" });
+        const rawLabels = menu.querySelectorAll(".context-menu-item").map((item) => item.textContent);
+        assert.ok(rawLabels.includes("Rename"));
+        assert.equal(rawLabels.includes("Reveal in system explorer"), false);
+        documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
+
+        // F2 starts inline rename, invalid Enter keeps input open with error, Escape cancels, and blur commits valid rename.
+        rawItem.dispatchEvent({ key: "F2", type: "keydown" });
+        const renameInput = documentList.querySelector(".tree-rename-input");
+        assert.ok(renameInput, "Pressing F2 on a file item must open inline rename");
+        assert.equal(renameInput.value, "notes");
+
+        renameInput.value = "bad/name";
+        renameInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        assert.ok(
+            documentList.querySelector(".tree-rename-input"),
+            "Invalid filename on Enter must keep inline rename open for correction"
+        );
+        assert.equal(transport.calls.pluginMoveVaultFile.length, 0);
+
+        renameInput.value = "aborted";
+        renameInput.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(documentList.querySelector(".tree-rename-input"), null);
+        assert.equal(transport.calls.pluginMoveVaultFile.length, 0);
+
+        const refreshedRawItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        refreshedRawItem.dispatchEvent({ key: "F2", type: "keydown" });
+        const blurRenameInput = documentList.querySelector(".tree-rename-input");
+        assert.ok(blurRenameInput);
+        blurRenameInput.value = "blurred name";
+        blurRenameInput.dispatchEvent({ type: "blur" });
+        await flushMicrotasks();
+        assert.deepEqual(transport.calls.pluginMoveVaultFile, [
+            {
+                newRelativePath: "scratch/blurred name.txt",
+                oldRelativePath: "scratch/notes.txt",
+                pluginId: "app-base",
+            },
+        ]);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("reactive vault_file_moved core events update open non-.nom tab paths and displayed stems", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({ includeRawTextFile: true });
+    let subscribedHandler = null;
+    transport.subscribeEvents = (handler) => {
+        subscribedHandler = handler;
+        return () => {
+            subscribedHandler = null;
+        };
+    };
+
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const documentList = documentObject.getElementById("document-list");
+        const rawItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        rawItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(typeof subscribedHandler, "function");
+        await transport.moveVaultFile("scratch/notes.txt", "projects/external-moved.txt");
+        subscribedHandler({
+            event: {
+                newRelativePath: "projects/external-moved.txt",
+                oldRelativePath: "scratch/notes.txt",
+                type: "vault_file_moved",
+            },
+            seq: 1,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+
+        const activeTab = documentObject
+            .getElementById("tab-strip")
+            .querySelector(".workspace-tab-active");
+        assert.ok(activeTab.textContent.includes("external-moved"));
+        assert.equal(activeTab.textContent.includes(".txt"), false);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("pure folder rename helpers validate names, rewrite prefixes strictly, and remap collapsed folders", () => {
+    assert.equal(buildRenamedVaultFolderPath("projects", "initiatives"), "initiatives");
+    assert.equal(buildRenamedVaultFolderPath("projects/q4", "q4-final"), "projects/q4-final");
+    assert.equal(buildRenamedVaultFolderPath("", "invalid"), null);
+
+    assert.equal(isPathInsideFolder("projects/doc.nom", "projects"), true);
+    assert.equal(isPathInsideFolder("projects/sub/doc.nom", "projects"), true);
+    assert.equal(isPathInsideFolder("projects-extra/doc.nom", "projects"), false);
+    assert.equal(isPathInsideFolder("projects", "projects"), true);
+    assert.equal(isPathInsideFolder("templates", "projects"), false);
+
+    assert.equal(rewriteFolderPrefix("projects", "projects", "initiatives"), "initiatives");
+    assert.equal(
+        rewriteFolderPrefix("projects/q4/Plan.nom", "projects", "initiatives"),
+        "initiatives/q4/Plan.nom"
+    );
+    assert.equal(rewriteFolderPrefix("projects-extra/Plan.nom", "projects", "initiatives"), null);
+
+    assert.equal(validateVaultFolderName("Q4 Roadmap").valid, true);
+    const invalidNames = [
+        "",
+        "   ",
+        ".",
+        "..",
+        ".hidden",
+        ".stratomicon",
+        "trail.",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a*b",
+        "a\u202Eb",
+        "CON",
+        "nul",
+        "COM1",
+        "LPT9.txt",
+        "a".repeat(201),
+    ];
+    for (const badName of invalidNames) {
+        assert.equal(
+            validateVaultFolderName(badName).valid,
+            false,
+            `Expected invalid folder name to fail: ${JSON.stringify(badName)}`
+        );
+    }
+
+    const collapsed = new Set(["projects", "projects/q4", "projects-extra", "templates"]);
+    remapCollapsedFoldersForRename(collapsed, "projects", "initiatives");
+    assert.deepEqual([...collapsed].sort(), [
+        "initiatives",
+        "initiatives/q4",
+        "projects-extra",
+        "templates",
+    ]);
+
+    const tabWorkspace = {
+        activeTabId: "tab-1",
+        tabs: [
+            { documentId: "doc-1", id: "tab-1", vaultFilePath: null },
+            { documentId: null, id: "tab-2", vaultFilePath: "projects/sub/notes.txt" },
+            { documentId: null, id: "tab-3", vaultFilePath: "projects-extra/notes.txt" },
+        ],
+    };
+    assert.equal(updateFolderPrefixInWorkspace(tabWorkspace, "projects", "initiatives"), true);
+    assert.equal(tabWorkspace.tabs[0].vaultFilePath, null);
+    assert.equal(tabWorkspace.tabs[1].vaultFilePath, "initiatives/sub/notes.txt");
+    assert.equal(tabWorkspace.tabs[2].vaultFilePath, "projects-extra/notes.txt");
+    assert.equal(updateFolderPrefixInWorkspace(tabWorkspace, "projects", "projects"), false);
+});
+
+test("sidepanel folder context menu and F2 rename folders inline and handle file, folder, and validation errors cleanly", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({
+        extraFolders: ["projects/sub"],
+        includeRawTextFile: true,
+        includeRootReadmeFile: true,
+    });
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const documentList = documentObject.getElementById("document-list");
+        const statusMessage = documentObject.getElementById("status-message");
+        const statusBar = documentObject.getElementById("status-bar");
+        const menu = documentObject.body.querySelector(".context-menu");
+
+        // Open a .nom document inside projects/ so we verify active path chip updates after rename.
+        const coreDocItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.docId === "doc-core-design");
+        coreDocItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.getElementById("doc-path-button").textContent,
+            "projects/Core architecture.nom"
+        );
+
+        // 1. Folder context menu exposes Rename and mounts inline input without data-folder-path.
+        const projectsRow = documentList
+            .querySelectorAll(".tree-folder-row")
+            .find((row) => row.dataset.folderPath === "projects");
+        assert.ok(projectsRow, "projects folder row must render");
+        projectsRow.dispatchEvent({ clientX: 100, clientY: 140, type: "contextmenu" });
+        const folderMenuLabels = menu
+            .querySelectorAll(".context-menu-item")
+            .map((item) => item.textContent);
+        assert.ok(folderMenuLabels.includes("Rename"));
+
+        menu.querySelectorAll(".context-menu-item")
+            .find((item) => item.textContent === "Rename")
+            .dispatchEvent({ type: "click" });
+
+        const renameInput = documentList.querySelector(".tree-rename-input");
+        assert.ok(renameInput, "Clicking Rename on folder must mount inline input");
+        assert.equal(renameInput.value, "projects");
+        const renamingRow = documentList.querySelector(".tree-folder-row-renaming");
+        assert.equal(renamingRow.dataset.renamingFolderPath, "projects");
+        assert.equal(renamingRow.dataset.folderPath, undefined);
+
+        // Right-clicking the inline rename input must open input text menu, NOT folder menu.
+        renameInput.dispatchEvent({ clientX: 110, clientY: 145, type: "contextmenu" });
+        const inputMenuLabels = menu
+            .querySelectorAll(".context-menu-item")
+            .map((item) => item.textContent);
+        assert.ok(inputMenuLabels.includes("Select all"));
+        assert.equal(inputMenuLabels.includes("New note here"), false);
+        assert.equal(inputMenuLabels.includes("Rename"), false);
+        documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
+
+        // 2. Client-side invalid folder name on Enter keeps input open and skips backend call.
+        renameInput.value = "bad/name";
+        renameInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        assert.ok(documentList.querySelector(".tree-rename-input"));
+        assert.equal(transport.calls.pluginRenameFolder.length, 0);
+        assert.equal(statusBar.dataset.tone, "error");
+
+        // 3. Backend collision with existing folder (case-insensitive) keeps input open on Enter.
+        renameInput.value = "TEMPLATES";
+        renameInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        assert.ok(
+            documentList.querySelector(".tree-rename-input"),
+            "Folder collision on Enter must keep inline input open for correction"
+        );
+        assert.equal(
+            statusMessage.textContent,
+            "A folder with that name already exists in this location."
+        );
+        assert.equal(statusBar.dataset.tone, "error");
+
+        // 4. Backend collision with existing file (case-insensitive) keeps input open on Enter.
+        renameInput.value = "readme";
+        renameInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+        assert.ok(
+            documentList.querySelector(".tree-rename-input"),
+            "File collision on Enter must keep inline input open for correction"
+        );
+        assert.equal(
+            statusMessage.textContent,
+            "A file with that name already exists in this location."
+        );
+
+        // 5. Backend collision on blur exits inline rename cleanly while displaying error.
+        renameInput.value = "Welcome to Stratomicon.nom";
+        renameInput.dispatchEvent({ type: "blur" });
+        await flushMicrotasks();
+        assert.equal(documentList.querySelector(".tree-rename-input"), null);
+        assert.equal(
+            statusMessage.textContent,
+            "A file with that name already exists in this location."
+        );
+
+        // 6. Collapse projects/sub, press F2 on projects, test Escape, then rename to initiatives.
+        const subRow = documentList
+            .querySelectorAll(".tree-folder-row")
+            .find((row) => row.dataset.folderPath === "projects/sub");
+        assert.ok(subRow);
+        subRow.dispatchEvent({ type: "click" });
+        const collapsedSubGroup = documentList
+            .querySelectorAll(".tree-folder-group")
+            .find((group) => group.getAttribute("data-folder-group-path") === "projects/sub");
+        assert.equal(collapsedSubGroup.getAttribute("aria-expanded"), "false");
+
+        const refreshedProjectsRow = documentList
+            .querySelectorAll(".tree-folder-row")
+            .find((row) => row.dataset.folderPath === "projects");
+        refreshedProjectsRow.dispatchEvent({ key: "F2", type: "keydown" });
+        const f2Input = documentList.querySelector(".tree-rename-input");
+        assert.ok(f2Input, "Pressing F2 on a folder row must open inline rename");
+        f2Input.value = "cancelled";
+        f2Input.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(documentList.querySelector(".tree-rename-input"), null);
+
+        const secondF2Row = documentList
+            .querySelectorAll(".tree-folder-row")
+            .find((row) => row.dataset.folderPath === "projects");
+        secondF2Row.dispatchEvent({ key: "F2", type: "keydown" });
+        const commitInput = documentList.querySelector(".tree-rename-input");
+        commitInput.value = "initiatives";
+        commitInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        const lastCall = transport.calls.pluginRenameFolder.at(-1);
+        assert.deepEqual(lastCall, {
+            newName: "initiatives",
+            oldRelativePath: "projects",
+            pluginId: "app-base",
+        });
+        assert.equal(documentList.querySelector(".tree-rename-input"), null);
+        assert.equal(
+            documentObject.getElementById("doc-path-button").textContent,
+            "initiatives/Core architecture.nom"
+        );
+        const renamedSubGroup = documentList
+            .querySelectorAll(".tree-folder-group")
+            .find((group) => group.getAttribute("data-folder-group-path") === "initiatives/sub");
+        assert.ok(renamedSubGroup, "Nested subfolder must appear under renamed parent");
+        assert.equal(
+            renamedSubGroup.getAttribute("aria-expanded"),
+            "false",
+            "Collapsed state must be preserved across folder rename"
+        );
+
+        // 7. Open non-.nom file inside scratch/, rename scratch -> drafts, and confirm active tab updates.
+        const scratchFileItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        scratchFileItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const scratchRow = documentList
+            .querySelectorAll(".tree-folder-row")
+            .find((row) => row.dataset.folderPath === "scratch");
+        scratchRow.dispatchEvent({ key: "F2", type: "keydown" });
+        const scratchInput = documentList.querySelector(".tree-rename-input");
+        scratchInput.value = "drafts";
+        scratchInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        const updatedScratchFile = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "drafts/notes.txt");
+        assert.ok(updatedScratchFile, "Raw text file path in tree must update after parent folder rename");
+        assert.equal(
+            updatedScratchFile.classList.contains("tree-file-item-active"),
+            true,
+            "Active raw text file inside renamed folder must remain selected"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("reactive folder_renamed core events update file tree, active .nom path chip, and active non-.nom tab", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({ includeRawTextFile: true });
+    let subscribedHandler = null;
+    transport.subscribeEvents = (handler) => {
+        subscribedHandler = handler;
+        return () => {
+            subscribedHandler = null;
+        };
+    };
+
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const documentList = documentObject.getElementById("document-list");
+        const coreDocItem = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.docId === "doc-core-design");
+        coreDocItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(typeof subscribedHandler, "function");
+        await transport.renameFolder("projects", "roadmap");
+        subscribedHandler({
+            event: {
+                newRelativePath: "roadmap",
+                oldRelativePath: "projects",
+                type: "folder_renamed",
+            },
+            seq: 1,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await flushMicrotasks();
+
+        assert.equal(
+            documentObject.getElementById("doc-path-button").textContent,
+            "roadmap/Core architecture.nom"
+        );
+        const renamedRow = documentList
+            .querySelectorAll(".tree-folder-row")
+            .find((row) => row.dataset.folderPath === "roadmap");
+        assert.ok(renamedRow, "External folder_renamed must refresh folder tree row");
+    } finally {
+        app.dispose();
+    }
+});

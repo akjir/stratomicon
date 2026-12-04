@@ -1,0 +1,814 @@
+/**
+ * Safe-DOM diagnostic log console builder, line filter/classifier helpers, and viewer controller
+ * for the core `app-log` plugin.
+ */
+
+const CORE_SUBSYSTEMS = Object.freeze([
+    "CORE",
+    "NOM",
+    "INDEX",
+    "SYNC",
+    "MCP",
+    "PLUGIN",
+    "TRANSPORT",
+    "UI",
+]);
+
+const LEVEL_RANK = new Map([
+    ["debug", 0],
+    ["info", 1],
+    ["warn", 2],
+    ["error", 3],
+    ["crash", 4],
+]);
+
+const SCROLL_END_PROXIMITY_PX = 24;
+
+const VIEWER_LEVEL_OPTIONS = Object.freeze([
+    ["debug", "Debug"],
+    ["info", "Info"],
+    ["warn", "Warn"],
+    ["error", "Error"],
+    ["crash", "Crash"],
+]);
+
+/**
+ * @typedef {{
+ *   clearButton: HTMLButtonElement,
+ *   consoleBody: HTMLDivElement,
+ *   copyAllButton: HTMLButtonElement,
+ *   copyFilteredButton: HTMLButtonElement,
+ *   levelSelect: HTMLSelectElement,
+ *   metadataSummary: HTMLSpanElement,
+ *   pluginPills: HTMLDivElement,
+ *   pluginsAllButton: HTMLButtonElement,
+ *   pluginsNoneButton: HTMLButtonElement,
+ *   refreshButton: HTMLButtonElement,
+ *   root: HTMLElement,
+ *   scrollBottomButton: HTMLButtonElement,
+ *   searchInput: HTMLInputElement,
+ *   statsCounter: HTMLSpanElement,
+ *   subsystemPills: HTMLDivElement,
+ *   subsystemsAllButton: HTMLButtonElement,
+ *   subsystemsNoneButton: HTMLButtonElement,
+ * }} LogViewerElements
+ */
+
+/**
+ * @typedef {{
+ *   autoFollow: boolean,
+ *   knownPluginIds: Set<string>,
+ *   minimumLevel: string,
+ *   searchText: string,
+ *   selectedPlugins: Set<string>,
+ *   selectedSubsystems: Set<string>,
+ *   viewportElements: LogViewerElements | null,
+ *   viewportMounted: boolean,
+ * }} LogViewerState
+ */
+
+/**
+ * Builds the safe-DOM diagnostic log viewer layout inside the main Viewport.
+ * @param {Document} documentObject DOM factory.
+ * @param {ShellPluginApi} shell Host shell API.
+ * @returns {LogViewerElements}
+ */
+export function buildLogViewerDom(documentObject, shell) {
+    const root = documentObject.createElement("section");
+    root.className = "log-viewer-view";
+    root.id = "app-log-viewer";
+    root.setAttribute("aria-label", "Diagnostic logs");
+
+    const headerParts = buildLogViewerHeader(documentObject, shell);
+    const controlParts = buildLogControlPanel(documentObject);
+    const consoleParts = buildConsolePanel(documentObject);
+
+    root.append(headerParts.header, controlParts.controlPanel, consoleParts.consolePanel);
+
+    return {
+        clearButton: headerParts.clearButton,
+        consoleBody: consoleParts.consoleBody,
+        copyAllButton: headerParts.copyAllButton,
+        copyFilteredButton: headerParts.copyFilteredButton,
+        levelSelect: controlParts.levelSelect,
+        metadataSummary: controlParts.metadataSummary,
+        pluginPills: controlParts.pluginSection.pillsContainer,
+        pluginsAllButton: controlParts.pluginSection.allButton,
+        pluginsNoneButton: controlParts.pluginSection.noneButton,
+        refreshButton: headerParts.refreshButton,
+        root,
+        scrollBottomButton: headerParts.scrollBottomButton,
+        searchInput: controlParts.searchInput,
+        statsCounter: controlParts.statsCounter,
+        subsystemPills: controlParts.subsystemSection.pillsContainer,
+        subsystemsAllButton: controlParts.subsystemSection.allButton,
+        subsystemsNoneButton: controlParts.subsystemSection.noneButton,
+    };
+}
+
+/**
+ * Builds one labeled multi-select pill filter section with All and None actions.
+ * @param {Document} documentObject DOM factory.
+ * @param {{ allButtonId: string, containerId: string, label: string, noneButtonId: string }} sectionConfiguration Section metadata.
+ * @returns {{ allButton: HTMLButtonElement, noneButton: HTMLButtonElement, pillsContainer: HTMLDivElement, section: HTMLDivElement }}
+ */
+export function buildPillFilterSection(documentObject, sectionConfiguration) {
+    const section = documentObject.createElement("div");
+    section.className = "log-pill-section";
+
+    const headerRow = documentObject.createElement("div");
+    headerRow.className = "log-pill-header";
+
+    const label = documentObject.createElement("span");
+    label.className = "log-filter-label";
+    label.textContent = sectionConfiguration.label;
+
+    const quickActions = documentObject.createElement("div");
+    quickActions.className = "log-pill-quick-actions";
+
+    const allButton = documentObject.createElement("button");
+    allButton.className = "btn btn-subtle btn-xs";
+    allButton.id = sectionConfiguration.allButtonId;
+    allButton.type = "button";
+    allButton.textContent = "All";
+
+    const noneButton = documentObject.createElement("button");
+    noneButton.className = "btn btn-subtle btn-xs";
+    noneButton.id = sectionConfiguration.noneButtonId;
+    noneButton.type = "button";
+    noneButton.textContent = "None";
+
+    quickActions.append(allButton, noneButton);
+    headerRow.append(label, quickActions);
+
+    const pillsContainer = documentObject.createElement("div");
+    pillsContainer.className = "log-pill-list";
+    pillsContainer.id = sectionConfiguration.containerId;
+
+    section.append(headerRow, pillsContainer);
+    return { allButton, noneButton, pillsContainer, section };
+}
+
+/**
+ * Returns the CSS class string styling a single log line row by severity or header status.
+ * @param {{ isHeader?: boolean, level?: string | null }} entry Parsed log line entry.
+ * @returns {string}
+ */
+export function classifyRowClassName(entry) {
+    if (entry.isHeader) {
+        return "log-line-row log-line-header";
+    }
+    switch (entry.level) {
+        case "crash":
+            return "log-line-row log-line-crash";
+        case "error":
+            return "log-line-row log-line-error";
+        case "warn":
+            return "log-line-row log-line-warn";
+        case "debug":
+            return "log-line-row log-line-debug";
+        default:
+            return "log-line-row";
+    }
+}
+
+/**
+ * Creates the mount, filter, render, and toolbar controller for the Diagnostic logs viewport.
+ * @param {{ documentObject: Document, getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onMounted: () => void, onRefresh: () => void, onUnmounted: () => void, shell: ShellPluginApi }} options Controller dependencies.
+ * @returns {{ isMounted: () => boolean, mount: (container: HTMLElement) => () => void, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void }}
+ */
+export function createLogViewerController(options) {
+    /** @type {LogViewerState} */
+    const viewerState = {
+        autoFollow: true,
+        knownPluginIds: new Set(),
+        minimumLevel: "debug",
+        searchText: "",
+        selectedPlugins: new Set(),
+        selectedSubsystems: new Set(CORE_SUBSYSTEMS),
+        viewportElements: null,
+        viewportMounted: false,
+    };
+
+    const isMounted = () => viewerState.viewportMounted;
+
+    const registerPluginIds = (pluginIds) => {
+        for (const pluginId of pluginIds ?? []) {
+            if (typeof pluginId !== "string" || pluginId.length === 0) {
+                continue;
+            }
+            if (!viewerState.knownPluginIds.has(pluginId)) {
+                viewerState.knownPluginIds.add(pluginId);
+                viewerState.selectedPlugins.add(pluginId);
+            }
+        }
+    };
+
+    const render = () => {
+        const elements = viewerState.viewportElements;
+        if (!elements) {
+            return;
+        }
+        const snapshot = options.getSnapshot();
+        elements.metadataSummary.textContent =
+            snapshot?.headerSummary ?? "Diagnostic logging is initializing.";
+        elements.metadataSummary.title = snapshot?.activeFilePath ?? snapshot?.activeFileName ?? "";
+
+        const totalEntries = snapshot?.totalEntries ?? 0;
+        const warningCount = snapshot?.warningCount ?? 0;
+        const errorCount = snapshot?.errorCount ?? 0;
+        elements.statsCounter.textContent =
+            `Entries: ${totalEntries} · Warnings: ${warningCount} · Errors: ${errorCount}`;
+
+        elements.levelSelect.value = viewerState.minimumLevel;
+        renderFilterPills(options.documentObject, elements, viewerState, render);
+        renderConsoleLines(
+            options.documentObject,
+            elements,
+            viewerState,
+            snapshot,
+            collectFilteredLines(viewerState, snapshot)
+        );
+    };
+
+    const mount = (container) => {
+        const disposers = [];
+        const elements = buildLogViewerDom(options.documentObject, options.shell);
+        container.replaceChildren(elements.root);
+        viewerState.viewportElements = elements;
+        viewerState.viewportMounted = true;
+        viewerState.autoFollow = true;
+
+        bindViewerToolbarListeners(disposers, elements, viewerState, options);
+        bindViewerFilterListeners(disposers, elements, viewerState, render);
+
+        render();
+        options.onMounted();
+
+        return () => {
+            options.onUnmounted();
+            viewerState.viewportMounted = false;
+            viewerState.viewportElements = null;
+            disposeListenerList(disposers);
+        };
+    };
+
+    return { isMounted, mount, registerPluginIds, render };
+}
+
+/**
+ * Creates a compact toolbar button with optional SVG icon.
+ * @param {Document} documentObject DOM factory.
+ * @param {ShellPluginApi} shell Host shell API.
+ * @param {{ className: string, icon?: string, id: string, label: string }} buttonDescriptor Button descriptor.
+ * @returns {HTMLButtonElement}
+ */
+export function createToolbarButton(documentObject, shell, buttonDescriptor) {
+    const button = documentObject.createElement("button");
+    button.className = buttonDescriptor.className;
+    button.id = buttonDescriptor.id;
+    button.type = "button";
+    if (buttonDescriptor.icon && typeof shell.createIcon === "function") {
+        button.appendChild(shell.createIcon(buttonDescriptor.icon, "ui-icon-xs"));
+    }
+    const labelSpan = documentObject.createElement("span");
+    labelSpan.textContent = buttonDescriptor.label;
+    button.appendChild(labelSpan);
+    return button;
+}
+
+/**
+ * Formats an unknown error into a concise Sentence-case status message.
+ * @param {unknown} error Caught error object.
+ * @returns {string}
+ */
+export function formatLogError(error) {
+    if (error instanceof Error && error.message.length > 0) {
+        return error.message;
+    }
+    return "Log operation failed.";
+}
+
+/**
+ * Evaluates whether a single log line matches active severity, source, and text filters.
+ * @param {{ isHeader?: boolean, level?: string | null, sourceLabel?: string | null, text: string }} entry Log line.
+ * @param {{ allPluginsSelected: boolean, allSubsystemsSelected: boolean, minRank: number, normalizedQuery: string, selectedPlugins: Set<string>, selectedSubsystems: Set<string> }} criteria Filter state.
+ * @returns {boolean}
+ */
+export function matchesLogLine(entry, criteria) {
+    const minimumRank = criteria.minRank ?? 0;
+    if (entry.isHeader) {
+        if (criteria.normalizedQuery.length > 0) {
+            return entry.text.toLowerCase().includes(criteria.normalizedQuery);
+        }
+        return minimumRank === 0 && criteria.allSubsystemsSelected && criteria.allPluginsSelected;
+    }
+
+    const lineRank = LEVEL_RANK.get(entry.level ?? "info") ?? 1;
+    if (entry.level !== "crash" && lineRank < minimumRank) {
+        return false;
+    }
+
+    const sourceLabel = entry.sourceLabel ?? "";
+    if (sourceLabel.startsWith("PLUGIN:")) {
+        const pluginId = sourceLabel.slice(7);
+        if (!criteria.selectedPlugins.has(pluginId)) {
+            return false;
+        }
+    } else if (sourceLabel.length > 0 && !criteria.selectedSubsystems.has(sourceLabel)) {
+        return false;
+    }
+
+    if (
+        criteria.normalizedQuery.length > 0 &&
+        !entry.text.toLowerCase().includes(criteria.normalizedQuery)
+    ) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Renders an interactive row of toggleable source filter pills.
+ * @param {Document} documentObject DOM factory.
+ * @param {HTMLElement} container Target container node.
+ * @param {readonly string[]} items Ordered item identifiers.
+ * @param {Set<string>} selectedSet Active selection set.
+ * @param {(item: string) => void} onToggle Toggle callback.
+ */
+export function renderTogglePillRow(documentObject, container, items, selectedSet, onToggle) {
+    const fragment = documentObject.createDocumentFragment();
+    for (const item of items) {
+        const active = selectedSet.has(item);
+        const button = documentObject.createElement("button");
+        button.type = "button";
+        button.className = active ? "log-filter-pill log-filter-pill-active" : "log-filter-pill";
+        button.setAttribute("aria-pressed", String(active));
+        button.setAttribute("data-filter-token", item);
+        button.textContent = item;
+        button.addEventListener("click", () => onToggle(item));
+        fragment.appendChild(button);
+    }
+    container.replaceChildren(fragment);
+}
+
+/**
+ * Toggles membership of `value` inside `targetSet`.
+ * @param {Set<string>} targetSet Mutable selection set.
+ * @param {string} value Token to toggle.
+ */
+export function toggleSetEntry(targetSet, value) {
+    if (targetSet.has(value)) {
+        targetSet.delete(value);
+    } else {
+        targetSet.add(value);
+    }
+}
+
+/**
+ * Binds filter input, select, bulk-pill, and console auto-follow scroll listeners.
+ * @param {Array<() => void>} disposers Disposer collection.
+ * @param {LogViewerElements} elements Mounted log viewer elements.
+ * @param {LogViewerState} viewerState Mutable viewer filter and scroll state.
+ * @param {() => void} render Re-render callback.
+ */
+function bindViewerFilterListeners(disposers, elements, viewerState, render) {
+    registerDomListener(disposers, elements.levelSelect, "change", () => {
+        viewerState.minimumLevel = elements.levelSelect.value || "debug";
+        render();
+    });
+    registerDomListener(disposers, elements.searchInput, "input", () => {
+        viewerState.searchText = elements.searchInput.value ?? "";
+        render();
+    });
+    registerDomListener(disposers, elements.subsystemsAllButton, "click", () => {
+        viewerState.selectedSubsystems = new Set(CORE_SUBSYSTEMS);
+        render();
+    });
+    registerDomListener(disposers, elements.subsystemsNoneButton, "click", () => {
+        viewerState.selectedSubsystems.clear();
+        render();
+    });
+    registerDomListener(disposers, elements.pluginsAllButton, "click", () => {
+        viewerState.selectedPlugins = new Set(viewerState.knownPluginIds);
+        render();
+    });
+    registerDomListener(disposers, elements.pluginsNoneButton, "click", () => {
+        viewerState.selectedPlugins.clear();
+        render();
+    });
+    registerDomListener(disposers, elements.consoleBody, "scroll", () => {
+        const distanceFromEnd =
+            elements.consoleBody.scrollHeight -
+            elements.consoleBody.scrollTop -
+            elements.consoleBody.clientHeight;
+        viewerState.autoFollow = distanceFromEnd <= SCROLL_END_PROXIMITY_PX;
+    });
+}
+
+/**
+ * Binds toolbar action buttons for refresh, clipboard copy, scroll-to-bottom, and log clear.
+ * @param {Array<() => void>} disposers Disposer collection.
+ * @param {LogViewerElements} elements Mounted log viewer elements.
+ * @param {LogViewerState} viewerState Mutable viewer state.
+ * @param {{ getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onRefresh: () => void, shell: ShellPluginApi }} options Toolbar dependencies.
+ */
+function bindViewerToolbarListeners(disposers, elements, viewerState, options) {
+    registerDomListener(disposers, elements.refreshButton, "click", () => {
+        options.onRefresh();
+    });
+    registerDomListener(disposers, elements.copyFilteredButton, "click", () => {
+        const text = collectFilteredLines(viewerState, options.getSnapshot())
+            .map((entry) => entry.text)
+            .join("\n");
+        void copyTextToClipboard(
+            options.globalObject,
+            options.shell,
+            text,
+            "Copied filtered diagnostic logs to clipboard."
+        );
+    });
+    registerDomListener(disposers, elements.copyAllButton, "click", () => {
+        const text = (options.getSnapshot()?.lines ?? [])
+            .map((entry) => entry.text)
+            .join("\n");
+        void copyTextToClipboard(
+            options.globalObject,
+            options.shell,
+            text,
+            "Copied complete diagnostic logs to clipboard."
+        );
+    });
+    registerDomListener(disposers, elements.scrollBottomButton, "click", () => {
+        viewerState.autoFollow = true;
+        elements.consoleBody.scrollTop = elements.consoleBody.scrollHeight;
+    });
+    registerDomListener(disposers, elements.clearButton, "click", () => {
+        void options.onClearLogs();
+    });
+}
+
+/**
+ * Builds the scrollable live diagnostic console container.
+ * @param {Document} documentObject DOM factory.
+ * @returns {{ consoleBody: HTMLDivElement, consolePanel: HTMLDivElement }}
+ */
+function buildConsolePanel(documentObject) {
+    const consolePanel = documentObject.createElement("div");
+    consolePanel.className = "log-console-panel";
+
+    const consoleBody = documentObject.createElement("div");
+    consoleBody.className = "log-console-body";
+    consoleBody.id = "log-viewer-console";
+    consoleBody.setAttribute("role", "log");
+    consoleBody.setAttribute("aria-live", "polite");
+    consolePanel.appendChild(consoleBody);
+
+    return { consoleBody, consolePanel };
+}
+
+/**
+ * Builds the narrow left filter column containing minimum severity select and search input.
+ * @param {Document} documentObject DOM factory.
+ * @returns {{ leftColumn: HTMLDivElement, levelSelect: HTMLSelectElement, searchInput: HTMLInputElement }}
+ */
+function buildFilterControlsColumn(documentObject) {
+    const leftColumn = documentObject.createElement("div");
+    leftColumn.className = "log-filter-column log-filter-column-narrow";
+
+    const levelLabel = documentObject.createElement("label");
+    levelLabel.className = "log-filter-label";
+    levelLabel.setAttribute("for", "log-viewer-level-select");
+    levelLabel.textContent = "Minimum level";
+
+    const levelSelect = documentObject.createElement("select");
+    levelSelect.className = "select-input";
+    levelSelect.id = "log-viewer-level-select";
+    levelSelect.setAttribute("aria-label", "Minimum level");
+    for (const [value, text] of VIEWER_LEVEL_OPTIONS) {
+        const option = documentObject.createElement("option");
+        option.value = value;
+        option.textContent = text;
+        levelSelect.appendChild(option);
+    }
+
+    const searchLabel = documentObject.createElement("label");
+    searchLabel.className = "log-filter-label";
+    searchLabel.setAttribute("for", "log-viewer-search-input");
+    searchLabel.textContent = "Filter text";
+
+    const searchInput = documentObject.createElement("input");
+    searchInput.className = "text-input";
+    searchInput.id = "log-viewer-search-input";
+    searchInput.type = "search";
+    searchInput.placeholder = "Filter event, message, or key=value";
+    searchInput.setAttribute("aria-label", "Filter log text");
+
+    leftColumn.append(levelLabel, levelSelect, searchLabel, searchInput);
+    return { leftColumn, levelSelect, searchInput };
+}
+
+/**
+ * Builds the metadata summary strip and two-column filter grid.
+ * @param {Document} documentObject DOM factory.
+ * @returns {{ controlPanel: HTMLDivElement, levelSelect: HTMLSelectElement, metadataSummary: HTMLSpanElement, pluginSection: { allButton: HTMLButtonElement, noneButton: HTMLButtonElement, pillsContainer: HTMLDivElement, section: HTMLDivElement }, searchInput: HTMLInputElement, statsCounter: HTMLSpanElement, subsystemSection: { allButton: HTMLButtonElement, noneButton: HTMLButtonElement, pillsContainer: HTMLDivElement, section: HTMLDivElement } }}
+ */
+function buildLogControlPanel(documentObject) {
+    const controlPanel = documentObject.createElement("div");
+    controlPanel.className = "log-control-panel";
+
+    const metadataParts = buildMetadataStrip(documentObject);
+    const filterGrid = documentObject.createElement("div");
+    filterGrid.className = "log-filter-grid";
+
+    const leftColumnParts = buildFilterControlsColumn(documentObject);
+    const rightColumn = documentObject.createElement("div");
+    rightColumn.className = "log-filter-column log-filter-column-wide";
+
+    const subsystemSection = buildPillFilterSection(documentObject, {
+        allButtonId: "log-filter-subsystems-all",
+        containerId: "log-filter-subsystems",
+        label: "Core subsystems",
+        noneButtonId: "log-filter-subsystems-none",
+    });
+    const pluginSection = buildPillFilterSection(documentObject, {
+        allButtonId: "log-filter-plugins-all",
+        containerId: "log-filter-plugins",
+        label: "Plugins",
+        noneButtonId: "log-filter-plugins-none",
+    });
+    rightColumn.append(subsystemSection.section, pluginSection.section);
+    filterGrid.append(leftColumnParts.leftColumn, rightColumn);
+    controlPanel.append(metadataParts.metadataStrip, filterGrid);
+
+    return {
+        controlPanel,
+        levelSelect: leftColumnParts.levelSelect,
+        metadataSummary: metadataParts.metadataSummary,
+        pluginSection,
+        searchInput: leftColumnParts.searchInput,
+        statsCounter: metadataParts.statsCounter,
+        subsystemSection,
+    };
+}
+
+/**
+ * Builds the log viewer toolbar button group.
+ * @param {Document} documentObject DOM factory.
+ * @param {ShellPluginApi} shell Host shell API.
+ * @returns {{ actions: HTMLDivElement, clearButton: HTMLButtonElement, copyAllButton: HTMLButtonElement, copyFilteredButton: HTMLButtonElement, refreshButton: HTMLButtonElement, scrollBottomButton: HTMLButtonElement }}
+ */
+function buildLogViewerActions(documentObject, shell) {
+    const actions = documentObject.createElement("div");
+    actions.className = "log-viewer-actions";
+
+    const refreshButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-subtle btn-xs",
+        icon: "refresh",
+        id: "log-viewer-refresh-button",
+        label: "Refresh",
+    });
+    const copyFilteredButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-subtle btn-xs",
+        id: "log-viewer-copy-filtered-button",
+        label: "Copy filtered",
+    });
+    const copyAllButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-subtle btn-xs",
+        id: "log-viewer-copy-all-button",
+        label: "Copy all",
+    });
+    const scrollBottomButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-subtle btn-xs",
+        id: "log-viewer-scroll-bottom-button",
+        label: "Scroll to bottom",
+    });
+    const clearButton = createToolbarButton(documentObject, shell, {
+        className: "btn btn-danger btn-xs",
+        id: "log-viewer-clear-button",
+        label: "Clear log",
+    });
+    actions.append(
+        refreshButton,
+        copyFilteredButton,
+        copyAllButton,
+        scrollBottomButton,
+        clearButton
+    );
+
+    return {
+        actions,
+        clearButton,
+        copyAllButton,
+        copyFilteredButton,
+        refreshButton,
+        scrollBottomButton,
+    };
+}
+
+/**
+ * Builds the log viewer title heading and toolbar action buttons.
+ * @param {Document} documentObject DOM factory.
+ * @param {ShellPluginApi} shell Host shell API.
+ * @returns {{ clearButton: HTMLButtonElement, copyAllButton: HTMLButtonElement, copyFilteredButton: HTMLButtonElement, header: HTMLElement, refreshButton: HTMLButtonElement, scrollBottomButton: HTMLButtonElement }}
+ */
+function buildLogViewerHeader(documentObject, shell) {
+    const header = documentObject.createElement("header");
+    header.className = "log-viewer-header";
+
+    const titleGroup = documentObject.createElement("div");
+    titleGroup.className = "log-viewer-title-group";
+    const heading = documentObject.createElement("h1");
+    heading.className = "log-viewer-heading";
+    heading.textContent = "Diagnostic logs";
+    titleGroup.appendChild(heading);
+
+    const actionParts = buildLogViewerActions(documentObject, shell);
+    header.append(titleGroup, actionParts.actions);
+
+    return {
+        clearButton: actionParts.clearButton,
+        copyAllButton: actionParts.copyAllButton,
+        copyFilteredButton: actionParts.copyFilteredButton,
+        header,
+        refreshButton: actionParts.refreshButton,
+        scrollBottomButton: actionParts.scrollBottomButton,
+    };
+}
+
+/**
+ * Builds the log viewer metadata and entry-counter strip.
+ * @param {Document} documentObject DOM factory.
+ * @returns {{ metadataStrip: HTMLDivElement, metadataSummary: HTMLSpanElement, statsCounter: HTMLSpanElement }}
+ */
+function buildMetadataStrip(documentObject) {
+    const metadataStrip = documentObject.createElement("div");
+    metadataStrip.className = "log-metadata-strip";
+    metadataStrip.id = "log-viewer-metadata";
+
+    const metadataSummary = documentObject.createElement("span");
+    metadataSummary.className = "log-metadata-summary";
+    metadataSummary.id = "log-viewer-metadata-summary";
+    metadataSummary.textContent = "Diagnostic logging";
+
+    const statsCounter = documentObject.createElement("span");
+    statsCounter.className = "log-metadata-stats";
+    statsCounter.id = "log-viewer-stats";
+    statsCounter.textContent = "Entries: 0 · Warnings: 0 · Errors: 0";
+    metadataStrip.append(metadataSummary, statsCounter);
+
+    return { metadataStrip, metadataSummary, statsCounter };
+}
+
+/**
+ * Filters snapshot log lines against the active viewer severity, source, and search criteria.
+ * @param {LogViewerState} viewerState Active viewer filter state.
+ * @param {{ lines?: Array<LogLineEntry> } | null | undefined} snapshot Latest diagnostic log snapshot.
+ * @returns {Array<LogLineEntry>}
+ */
+function collectFilteredLines(viewerState, snapshot) {
+    const allLines = snapshot?.lines ?? [];
+    const minimumRank = LEVEL_RANK.get(viewerState.minimumLevel) ?? 0;
+    const normalizedQuery = viewerState.searchText.trim().toLowerCase();
+    const allSubsystemsSelected = viewerState.selectedSubsystems.size === CORE_SUBSYSTEMS.length;
+    const allPluginsSelected = viewerState.selectedPlugins.size === viewerState.knownPluginIds.size;
+    const results = [];
+
+    for (const entry of allLines) {
+        if (
+            matchesLogLine(entry, {
+                allPluginsSelected,
+                allSubsystemsSelected,
+                minRank: minimumRank,
+                normalizedQuery,
+                selectedPlugins: viewerState.selectedPlugins,
+                selectedSubsystems: viewerState.selectedSubsystems,
+            })
+        ) {
+            results.push(entry);
+        }
+    }
+    return results;
+}
+
+/**
+ * Copies diagnostic log text to the browser clipboard and updates shell status.
+ * @param {StratomiconGlobalObject} globalObject Host window/global scope.
+ * @param {ShellPluginApi} shell Host shell API.
+ * @param {string} text Formatted log text to copy.
+ * @param {string} successMessage Status message shown after copying.
+ */
+async function copyTextToClipboard(globalObject, shell, text, successMessage) {
+    const clipboard = globalObject?.navigator?.clipboard;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+        shell.setStatus("Clipboard API is unavailable in this environment.", "warn");
+        return;
+    }
+    try {
+        await clipboard.writeText(text);
+        shell.setStatus(successMessage, "success");
+    } catch (error) {
+        shell.setStatus(formatLogError(error), "error");
+    }
+}
+
+/**
+ * Invokes and clears all listener disposers recorded during mount.
+ * @param {Array<() => void>} disposers Recorded disposer callbacks.
+ */
+function disposeListenerList(disposers) {
+    for (const disposeListener of disposers) {
+        disposeListener();
+    }
+    disposers.length = 0;
+}
+
+/**
+ * Registers a DOM event listener and records its removal callback in `disposers`.
+ * @param {Array<() => void>} disposers Disposer collection.
+ * @param {EventTarget | null | undefined} target Target element.
+ * @param {string} eventName DOM event name.
+ * @param {(event: Event) => void} handler Event callback.
+ */
+function registerDomListener(disposers, target, eventName, handler) {
+    if (target && typeof target.addEventListener === "function") {
+        target.addEventListener(eventName, handler);
+        disposers.push(() => target.removeEventListener(eventName, handler));
+    }
+}
+
+/**
+ * Renders filtered log rows into the console container and preserves auto-follow scroll.
+ * @param {Document} documentObject DOM factory.
+ * @param {LogViewerElements} elements Mounted viewer elements.
+ * @param {LogViewerState} viewerState Viewer scroll state.
+ * @param {{ lines?: Array<LogLineEntry> } | null | undefined} snapshot Latest log snapshot.
+ * @param {Array<LogLineEntry>} filteredLines Filtered log line entries.
+ */
+function renderConsoleLines(documentObject, elements, viewerState, snapshot, filteredLines) {
+    const totalLines = snapshot?.lines?.length ?? 0;
+    if (filteredLines.length === 0) {
+        const empty = documentObject.createElement("div");
+        empty.className = "log-console-empty";
+        empty.textContent =
+            totalLines === 0
+                ? "No diagnostic log entries recorded yet."
+                : "No log lines match the active level, source, or search filters.";
+        elements.consoleBody.replaceChildren(empty);
+        return;
+    }
+
+    const fragment = documentObject.createDocumentFragment();
+    for (const entry of filteredLines) {
+        const row = documentObject.createElement("div");
+        row.className = classifyRowClassName(entry);
+        row.textContent = entry.text;
+        fragment.appendChild(row);
+    }
+    elements.consoleBody.replaceChildren(fragment);
+
+    if (viewerState.autoFollow) {
+        elements.consoleBody.scrollTop = elements.consoleBody.scrollHeight;
+    }
+}
+
+/**
+ * Re-renders subsystem and plugin source filter pill rows.
+ * @param {Document} documentObject DOM factory.
+ * @param {LogViewerElements} elements Mounted viewer elements.
+ * @param {LogViewerState} viewerState Viewer source filter state.
+ * @param {() => void} render Re-render callback.
+ */
+function renderFilterPills(documentObject, elements, viewerState, render) {
+    renderTogglePillRow(
+        documentObject,
+        elements.subsystemPills,
+        CORE_SUBSYSTEMS,
+        viewerState.selectedSubsystems,
+        (subsystem) => {
+            toggleSetEntry(viewerState.selectedSubsystems, subsystem);
+            render();
+        }
+    );
+
+    const sortedPlugins = [...viewerState.knownPluginIds].sort((left, right) =>
+        left.localeCompare(right)
+    );
+    if (sortedPlugins.length === 0) {
+        const note = documentObject.createElement("span");
+        note.className = "muted-note log-empty-plugin-note";
+        note.textContent = "No plugins loaded.";
+        elements.pluginPills.replaceChildren(note);
+        return;
+    }
+    renderTogglePillRow(
+        documentObject,
+        elements.pluginPills,
+        sortedPlugins,
+        viewerState.selectedPlugins,
+        (targetPluginId) => {
+            toggleSetEntry(viewerState.selectedPlugins, targetPluginId);
+            render();
+        }
+    );
+}

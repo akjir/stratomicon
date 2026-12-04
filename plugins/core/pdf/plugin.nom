@@ -1,0 +1,34 @@
+# Core PDF viewer plugin manifest
+plugin "pdf" {
+    name "PDF viewer"
+    version "0.1.0"
+    description "Displays PDF files inside the workspace and inspects PDF metadata with an optional sandboxed WASM module."
+    origin "core"
+    permissions "config:read" "config:write" "file:read" "sync:rules" "wasm:execute"
+
+    file_handler {
+        extensions ".pdf"
+        mime_types "application/pdf"
+        priority 100
+        mode "view"
+    }
+
+    ui {
+        entry "ui/pdf-viewer.js"
+        tag_name "stratomicon-pdf-viewer"
+        styles "ui/pdf-viewer.css"
+    }
+
+    wasm {
+        path "./pdf_inspector.wasm"
+        mode "optional"
+        commands "inspect_pdf"
+    }
+
+    sync {
+        strategy "binary_atomic"
+        on_conflict "keep_both"
+        watch_external_changes "reload"
+        memory_authority "disk_first"
+    }
+}

@@ -1,0 +1,660 @@
+/**
+ * Integration tests for orthogonal Display/Edit and Raw toggles, read-only Display mode,
+ * selectable/copyable text and link display text, and read-only Raw source mode.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+
+function createClipboardGlobal(selectionRef = { text: "" }) {
+    const copied = [];
+    return {
+        copied,
+        globalObject: {
+            addEventListener() {},
+            getSelection() {
+                const text = selectionRef.text;
+                return {
+                    isCollapsed: text.length === 0,
+                    toString: () => text,
+                };
+            },
+            innerHeight: 860,
+            innerWidth: 1344,
+            navigator: {
+                clipboard: {
+                    async writeText(value) {
+                        copied.push(String(value));
+                    },
+                },
+            },
+            removeEventListener() {},
+        },
+    };
+}
+
+test("existing documents open in read-only Display mode with single Display/Edit toggle, persistent Delete, and interactive checkboxes", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const { globalObject } = createClipboardGlobal();
+    const app = mountApp({ documentObject, globalObject, transport });
+
+    try {
+        await app.ready;
+
+        const modeToggleButton = documentObject.getElementById("mode-toggle-button");
+        const modeRawButton = documentObject.getElementById("mode-raw-button");
+        assert.ok(modeToggleButton, "mode-toggle-button must exist");
+        assert.equal(
+            documentObject.getElementById("mode-display-button"),
+            null,
+            "Display and Edit must be combined into one button"
+        );
+        assert.equal(
+            documentObject.getElementById("mode-edit-button"),
+            null,
+            "Display and Edit must be combined into one button"
+        );
+        assert.ok(modeRawButton, "mode-raw-button must exist");
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+        assert.equal(modeToggleButton.getAttribute("aria-pressed"), null);
+        assert.equal(modeRawButton.getAttribute("aria-pressed"), "false");
+
+        const displayPane = documentObject.getElementById("display-pane");
+        assert.equal(displayPane.hidden, false);
+        assert.equal(displayPane.classList.contains("display-pane-readonly"), true);
+        assert.equal(displayPane.dataset.mode, "display");
+        assert.equal(documentObject.getElementById("raw-pane").hidden, true);
+
+        // No add-block bar, no add-tag/remove-tag buttons, no drag handles; Delete is always visible
+        assert.equal(
+            documentObject.getElementById("display-add-block-bar").hidden,
+            true,
+            "Display mode must hide Add block bar"
+        );
+        const tagsSlot = documentObject.getElementById("display-tags-slot");
+        assert.equal(tagsSlot.hidden, false, "Tags line stays visible when document has tags");
+        assert.equal(tagsSlot.querySelector(".tag-chip-add"), null, "Display mode must omit + Add tag");
+        assert.equal(
+            tagsSlot.querySelector(".tag-chip-remove"),
+            null,
+            "Display mode must omit tag remove buttons"
+        );
+        assert.ok(tagsSlot.textContent.includes("#guide"));
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-reorder-handle").length,
+            0,
+            "Display mode must not render block drag handles"
+        );
+        assert.equal(
+            documentObject.getElementById("workspace-actions").hidden,
+            false,
+            "Delete button must always be visible in Display mode"
+        );
+        assert.equal(
+            documentObject.getElementById("delete-doc-button").hidden,
+            false,
+            "Delete button must remain visible in Display mode"
+        );
+        const docPathButton = documentObject.getElementById("doc-path-button");
+        assert.equal(docPathButton.disabled, true, "Display mode path chip must be read-only");
+        docPathButton.dispatchEvent({ type: "click" });
+        assert.equal(
+            documentObject.getElementById("move-file-form").hidden,
+            true,
+            "Clicking path chip in Display mode must not open Move form"
+        );
+
+        // Clicking title, text, properties, or checklist text does not enter inline edit
+        const titleHeading = documentObject.getElementById("display-title-slot").querySelector("h1");
+        assert.equal(titleHeading.classList.contains("doc-title-readonly"), true);
+        titleHeading.dispatchEvent({ type: "click" });
+        titleHeading.dispatchEvent({ key: "Enter", type: "keydown" });
+        assert.equal(
+            documentObject.getElementById("display-title-slot").querySelector("input"),
+            null,
+            "Display title must not open inline editor"
+        );
+
+        const textBody = displayBlocks.querySelector(".block-text-body");
+        textBody.dispatchEvent({ type: "click" });
+        textBody.dispatchEvent({ key: "Enter", type: "keydown" });
+        const propertyValue = displayBlocks.querySelector("dd");
+        propertyValue.dispatchEvent({ type: "click" });
+        const checklistText = displayBlocks.querySelector(".checklist-text");
+        checklistText.dispatchEvent({ type: "click" });
+        assert.equal(
+            displayBlocks.querySelector(".block-card-editing"),
+            null,
+            "Clicking blocks in Display mode must never open inline edit"
+        );
+
+        // Checkboxes stay interactive and toggleable directly in Display mode without entering Edit mode
+        const checkbox = displayBlocks.querySelector('input[type="checkbox"]');
+        assert.equal(checkbox.disabled, false, "Display checklist checkboxes must stay clickable");
+        assert.equal(checkbox.checked, false);
+        checkbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.equal(
+            transport.calls.saveDocument.length,
+            1,
+            "Toggling a checklist checkbox in Display mode must persist changes"
+        );
+        assert.equal(transport.calls.saveDocument[0].blocks[2].items[0].done, true);
+        assert.equal(
+            modeToggleButton.textContent,
+            "Edit",
+            "Toggling a checkbox must keep Display mode active"
+        );
+        assert.equal(modeToggleButton.dataset.mode, "display");
+        assert.equal(
+            displayBlocks.querySelector(".block-card-editing"),
+            null,
+            "Toggling a checkbox in Display mode must not open inline edit"
+        );
+        assert.equal(displayBlocks.querySelector('input[type="checkbox"]').checked, true);
+
+        // Unchecking in Display mode persists cleanly too
+        displayBlocks.querySelector('input[type="checkbox"]').dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 2);
+        assert.equal(transport.calls.saveDocument[1].blocks[2].items[0].done, false);
+        assert.equal(displayBlocks.querySelector('input[type="checkbox"]').checked, false);
+
+        // Clicking single toggle switches into Edit mode and restores editing controls
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(modeToggleButton.textContent, "Display");
+        assert.equal(modeToggleButton.dataset.mode, "edit");
+        assert.equal(modeToggleButton.getAttribute("aria-pressed"), null);
+        assert.equal(displayPane.classList.contains("display-pane-readonly"), false);
+        assert.equal(documentObject.getElementById("display-add-block-bar").hidden, false);
+        assert.ok(tagsSlot.querySelector(".tag-chip-add"), "Edit mode must restore + Add tag");
+        assert.ok(tagsSlot.querySelector(".tag-chip-remove"), "Edit mode must restore tag remove button");
+        assert.equal(displayBlocks.querySelectorAll(".block-reorder-handle").length, 3);
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-card")[0].classList.contains("block-card-properties"),
+            true,
+            "Edit resting cards must share block-type classes with Display mode for identical styling"
+        );
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-card")[1].classList.contains("block-card-text"),
+            true
+        );
+        assert.equal(documentObject.getElementById("workspace-actions").hidden, false);
+        assert.equal(docPathButton.disabled, false);
+        assert.equal(displayBlocks.querySelector('input[type="checkbox"]').disabled, false);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Display mode renders selectable links that copy display text and omits mutating context menu actions", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const welcome = await transport.getDocument("doc-welcome");
+    welcome.document.blocks[1].body =
+        "Review [[doc-core-design]] and [[doc-core-design|Architecture Guide]] carefully.";
+    await transport.saveDocument(welcome.document);
+    transport.calls.saveDocument.length = 0;
+
+    const selectionRef = { text: "" };
+    const { copied, globalObject } = createClipboardGlobal(selectionRef);
+    const app = mountApp({ documentObject, globalObject, transport });
+
+    try {
+        await app.ready;
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const links = displayBlocks.querySelectorAll(".nom-link");
+        assert.equal(links.length, 2, "Text block must render both interlinks");
+        assert.equal(
+            links[0].tagName,
+            "SPAN",
+            "Interlinks must render as inline <span> elements for seamless text selection"
+        );
+        assert.equal(links[0].getAttribute("role"), "link");
+        assert.equal(links[0].textContent, "Core architecture");
+        assert.equal(links[1].textContent, "Architecture Guide");
+        assert.equal(
+            displayBlocks.querySelector(".block-text-body").textContent,
+            "Review Core architecture and Architecture Guide carefully.",
+            "Rendered block text must expose only display text for links"
+        );
+
+        // Drag-selecting across a link suppresses navigation on mouseup click
+        selectionRef.text = "Core architecture";
+        links[0].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.getElementById("doc-id-badge").textContent,
+            "doc-welcome",
+            "Clicking a link while text is selected must not navigate away"
+        );
+
+        // Right-clicking a link in Display mode offers Copy (selection), Copy link text, and Open link
+        links[1].dispatchEvent({ clientX: 320, clientY: 220, type: "contextmenu" });
+        const menu = documentObject.body.querySelector(".context-menu");
+        assert.equal(menu.hidden, false);
+        const linkMenuItems = menu.querySelectorAll(".context-menu-item");
+        const linkLabels = linkMenuItems.map((item) => item.textContent);
+        assert.ok(linkLabels.some((label) => label.includes("Copy")));
+        assert.ok(linkLabels.includes("Copy link text"));
+        assert.ok(linkLabels.includes("Open link"));
+        assert.equal(linkLabels.includes("Edit block"), false);
+        assert.equal(linkLabels.includes("Remove block"), false);
+
+        linkMenuItems
+            .find((item) => item.textContent === "Copy link text")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.deepEqual(copied, ["Architecture Guide"]);
+
+        // Right-clicking a block card in Display mode copies plain display text (links as display text)
+        selectionRef.text = "";
+        const textCard = displayBlocks.querySelectorAll(".block-card")[1];
+        textCard.dispatchEvent({ clientX: 360, clientY: 240, type: "contextmenu" });
+        const blockMenuItems = menu.querySelectorAll(".context-menu-item");
+        const blockLabels = blockMenuItems.map((item) => item.textContent);
+        assert.ok(blockLabels.includes("Copy text"));
+        assert.equal(blockLabels.includes("Edit block"), false);
+        assert.equal(blockLabels.includes("Duplicate block"), false);
+        assert.equal(blockLabels.includes("Remove block"), false);
+
+        blockMenuItems
+            .find((item) => item.textContent === "Copy text")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            copied[copied.length - 1],
+            "Review Core architecture and Architecture Guide carefully."
+        );
+
+        // Plain click on link with empty selection navigates cleanly
+        links[0].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Raw toggle works independently in Display (read-only copyable) and Edit (editable auto-save) modes", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const { copied, globalObject } = createClipboardGlobal();
+    const app = mountApp({ documentObject, globalObject, transport });
+
+    try {
+        await app.ready;
+
+        const modeToggleButton = documentObject.getElementById("mode-toggle-button");
+        const modeRawButton = documentObject.getElementById("mode-raw-button");
+        const rawPane = documentObject.getElementById("raw-pane");
+        const displayPane = documentObject.getElementById("display-pane");
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        const rawNote = documentObject.getElementById("raw-mode-note");
+
+        // 1. Toggle Raw ON while in Display mode -> read-only source view
+        modeRawButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rawPane.hidden, false);
+        assert.equal(displayPane.hidden, true);
+        assert.equal(modeRawButton.getAttribute("aria-pressed"), "true");
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+        assert.equal(rawEditor.readOnly, true, "Raw editor must be readOnly in Display mode");
+        assert.equal(rawEditor.getAttribute("aria-readonly"), "true");
+        assert.equal(rawEditor.classList.contains("raw-nom-editor-readonly"), true);
+        assert.ok(rawNote.textContent.includes("Read-only"));
+
+        // Synthetic input/blur in Display + Raw mode must not persist or mutate canonical source
+        const originalRaw = rawEditor.value;
+        rawEditor.value = "ATTEMPTED_EDIT";
+        rawEditor.dispatchEvent({ type: "input" });
+        rawEditor.dispatchEvent({ type: "focusout" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveRawNom.length, 0);
+        assert.equal(rawEditor.value, originalRaw);
+
+        // Right-click on read-only Raw textarea offers Copy and Select all without formatting actions
+        rawEditor.setSelectionRange(0, 8);
+        rawEditor.dispatchEvent({ clientX: 400, clientY: 300, type: "contextmenu" });
+        const menu = documentObject.body.querySelector(".context-menu");
+        const rawMenuItems = menu.querySelectorAll(".context-menu-item");
+        const rawLabels = rawMenuItems.map((item) => item.textContent);
+        assert.ok(rawLabels.some((label) => label.includes("Copy")));
+        assert.ok(rawLabels.some((label) => label.includes("Select all")));
+        assert.equal(rawLabels.some((label) => label.includes("Bold")), false);
+        assert.equal(rawLabels.some((label) => label.includes("Insert interlink")), false);
+        rawMenuItems
+            .find((item) => item.textContent.includes("Copy"))
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(copied[0], originalRaw.slice(0, 8));
+
+        // 2. Switch to Edit while Raw stays ON -> editable raw source
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rawPane.hidden, false, "Switching Display -> Edit must keep Raw active");
+        assert.equal(modeToggleButton.textContent, "Display");
+        assert.equal(modeToggleButton.dataset.mode, "edit");
+        assert.equal(modeRawButton.getAttribute("aria-pressed"), "true");
+        assert.equal(rawEditor.readOnly, false, "Raw editor must be editable in Edit mode");
+        assert.equal(rawEditor.getAttribute("aria-readonly"), "false");
+        assert.equal(rawEditor.classList.contains("raw-nom-editor-readonly"), false);
+
+        // Syntax error blocks leaving Edit mode to Display while preserving raw buffer
+        rawEditor.value = "BROKEN_SYNTAX";
+        rawEditor.dispatchEvent({ type: "input" });
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(modeToggleButton.textContent, "Display");
+        assert.equal(modeToggleButton.dataset.mode, "edit");
+        assert.equal(documentObject.getElementById("raw-error-banner").hidden, false);
+        assert.equal(rawEditor.value, "BROKEN_SYNTAX");
+
+        // Fixing syntax and clicking Display saves and enters read-only Raw view
+        rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n    tags "saved"\n}\n';
+        rawEditor.dispatchEvent({ type: "input" });
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveRawNom.length, 2);
+        assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
+        assert.equal(rawPane.hidden, false);
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+        assert.equal(modeRawButton.getAttribute("aria-pressed"), "true");
+        assert.equal(rawEditor.readOnly, true);
+
+        // 3. Clicking Raw again toggles Raw OFF back to rendered Display view
+        modeRawButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rawPane.hidden, true);
+        assert.equal(displayPane.hidden, false);
+        assert.equal(modeRawButton.getAttribute("aria-pressed"), "false");
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("newly created empty files and documents open directly in Edit mode and Display hides empty tag bar", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const { globalObject } = createClipboardGlobal();
+    const app = mountApp({ documentObject, globalObject, transport });
+
+    try {
+        await app.ready;
+        const modeToggleButton = documentObject.getElementById("mode-toggle-button");
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+
+        // Create empty file -> switches tab directly into Edit mode with inline title focused
+        documentObject
+            .getElementById("explorer-new-empty-file-button")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(
+            modeToggleButton.textContent,
+            "Display",
+            "New empty file must open in Edit mode showing the Display switch button"
+        );
+        assert.equal(modeToggleButton.dataset.mode, "edit");
+        assert.equal(
+            documentObject.getElementById("mode-raw-button").getAttribute("aria-pressed"),
+            "false"
+        );
+        assert.ok(
+            documentObject.getElementById("display-title-slot").querySelector("input"),
+            "New empty file must focus inline title input"
+        );
+        assert.equal(
+            documentObject.getElementById("display-tags-slot").hidden,
+            false,
+            "Edit mode keeps tags bar visible for adding first tag"
+        );
+
+        // Switching to Display mode hides empty tag bar and add-block bar
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+        assert.equal(
+            documentObject.getElementById("display-tags-slot").hidden,
+            true,
+            "Display mode must hide tags slot when document has zero tags"
+        );
+        assert.equal(
+            documentObject.getElementById("display-blocks").textContent,
+            "This document has no building blocks yet."
+        );
+
+        // Create document from drawer -> opens directly in Edit mode
+        documentObject.getElementById("toggle-create-drawer-button").dispatchEvent({ type: "click" });
+        documentObject.getElementById("create-title-input").value = "New From Drawer";
+        documentObject.getElementById("create-doc-form").dispatchEvent({ type: "submit" });
+        await flushMicrotasks();
+        assert.equal(
+            modeToggleButton.textContent,
+            "Display",
+            "New document created from drawer must open in Edit mode"
+        );
+        assert.equal(modeToggleButton.dataset.mode, "edit");
+        assert.equal(
+            documentObject.getElementById("mode-raw-button").getAttribute("aria-pressed"),
+            "false"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("switching Edit -> Display saves dirty inline edits, guards validation errors, preserves per-tab modes, and routes checkbox right-clicks to block menu", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const { globalObject } = createClipboardGlobal();
+    const app = mountApp({ documentObject, globalObject, transport });
+
+    try {
+        await app.ready;
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const modeToggleButton = documentObject.getElementById("mode-toggle-button");
+        const modeRawButton = documentObject.getElementById("mode-raw-button");
+
+        // 1. Right-clicking checklist checkbox in Display mode opens block read-only menu, not input menu
+        const checkbox = displayBlocks.querySelector('input[type="checkbox"]');
+        checkbox.dispatchEvent({ clientX: 310, clientY: 260, type: "contextmenu" });
+        const menu = documentObject.body.querySelector(".context-menu");
+        const checkboxMenuLabels = menu
+            .querySelectorAll(".context-menu-item")
+            .map((item) => item.textContent);
+        assert.ok(checkboxMenuLabels.includes("Copy text"));
+        assert.equal(checkboxMenuLabels.includes("Select all"), false);
+        documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
+
+        // 2. Edit block inline then click toggle -> auto-saves and switches to Display
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        const textarea = displayBlocks.querySelector("textarea");
+        textarea.value = "Saved on Display switch";
+        textarea.dispatchEvent({ type: "input" });
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal(transport.calls.saveDocument[0].blocks[1].body, "Saved on Display switch");
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+        assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
+
+        // 3. Invalid inline property edit blocks leaving Edit -> Display so unsaved work is not lost
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        displayBlocks.querySelector(".inline-editable-cell").dispatchEvent({ type: "click" });
+        const keyInput = displayBlocks.querySelector(".prop-key-input");
+        keyInput.value = "Bad Key";
+        keyInput.dispatchEvent({ type: "input" });
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            modeToggleButton.textContent,
+            "Display",
+            "Validation error must keep Edit mode active"
+        );
+        assert.equal(modeToggleButton.dataset.mode, "edit");
+        assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
+        keyInput.dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
+
+        // 4. Per-tab mode persistence: Tab 1 stays Edit + Raw ON while Ctrl+Click Tab 2 opens in Display + Raw OFF
+        modeRawButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(modeToggleButton.textContent, "Display");
+        assert.equal(modeToggleButton.dataset.mode, "edit");
+        assert.equal(modeRawButton.getAttribute("aria-pressed"), "true");
+        assert.equal(documentObject.getElementById("raw-nom-editor").readOnly, false);
+
+        const coreFileButton = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.docId === "doc-core-design");
+        coreFileButton.dispatchEvent({ ctrlKey: true, type: "click" });
+        await flushMicrotasks();
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+        assert.equal(modeRawButton.getAttribute("aria-pressed"), "false");
+        assert.equal(documentObject.getElementById("display-pane").hidden, false);
+
+        // Switching back to Tab 1 restores Edit + Raw ON
+        documentObject
+            .getElementById("tab-strip")
+            .querySelectorAll(".workspace-tab-button")[0]
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(modeToggleButton.textContent, "Display");
+        assert.equal(modeToggleButton.dataset.mode, "edit");
+        assert.equal(modeRawButton.getAttribute("aria-pressed"), "true");
+        assert.equal(documentObject.getElementById("raw-pane").hidden, false);
+        assert.equal(documentObject.getElementById("raw-nom-editor").readOnly, false);
+
+        // 5. Two-step Delete works directly in Display mode too
+        modeRawButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+        assert.equal(documentObject.getElementById("workspace-actions").hidden, false);
+        documentObject.getElementById("delete-doc-button").dispatchEvent({ type: "click" });
+        assert.equal(documentObject.getElementById("delete-confirm-group").hidden, false);
+        documentObject.getElementById("cancel-delete-button").dispatchEvent({ type: "click" });
+        assert.equal(documentObject.getElementById("delete-confirm-group").hidden, true);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("adding, duplicating, and reordering blocks never leaves a persistent highlight border in Edit or Display mode", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const { globalObject } = createClipboardGlobal();
+    const app = mountApp({ documentObject, globalObject, transport });
+
+    try {
+        await app.ready;
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const modeToggleButton = documentObject.getElementById("mode-toggle-button");
+
+        // Switch into Edit mode
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // Add a text block, write content, and commit via Done
+        const addTextButton = documentObject
+            .getElementById("display-add-block-bar")
+            .querySelectorAll("button")
+            .find((button) => button.getAttribute("data-display-add-block") === "text");
+        addTextButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const textarea = displayBlocks.querySelector("textarea");
+        textarea.value = "Newly added paragraph";
+        textarea.dispatchEvent({ type: "input" });
+        const doneButton = displayBlocks
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Done");
+        doneButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(
+            displayBlocks.querySelector(".block-card-highlighted"),
+            null,
+            "Newly added text block must not keep a highlight border after finishing edit"
+        );
+
+        // Add a checklist block, switch straight to Display mode -> no highlight border
+        const addChecklistButton = documentObject
+            .getElementById("display-add-block-bar")
+            .querySelectorAll("button")
+            .find((button) => button.getAttribute("data-display-add-block") === "checklist");
+        addChecklistButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            displayBlocks.querySelector(".block-card-highlighted"),
+            null,
+            "Switching to Display mode after adding a block must leave zero highlighted borders"
+        );
+
+        // Duplicate and reorder blocks in Edit mode -> no persistent highlight border
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const lastCard = displayBlocks.querySelectorAll(".block-card").at(-1);
+        lastCard.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const duplicateButton = displayBlocks
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Duplicate");
+        duplicateButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            displayBlocks.querySelector(".block-card-highlighted"),
+            null,
+            "Duplicating a block must not leave a stuck highlight border"
+        );
+
+        const duplicatedCard = displayBlocks.querySelectorAll(".block-card").at(-1);
+        duplicatedCard.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const upButton = displayBlocks
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Up");
+        upButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const finishMoveButton = displayBlocks
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Done");
+        finishMoveButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            displayBlocks.querySelector(".block-card-highlighted"),
+            null,
+            "Reordering a block must not leave a stuck highlight border"
+        );
+    } finally {
+        app.dispose();
+    }
+});

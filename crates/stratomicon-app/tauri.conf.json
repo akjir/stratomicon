@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Stratomicon",
+  "version": "0.1.0",
+  "identifier": "dev.stratomicon.app",
+  "build": {
+    "frontendDist": "../../frontend"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Stratomicon",
+        "url": "index.html",
+        "width": 1344,
+        "height": 860,
+        "minWidth": 420,
+        "minHeight": 640,
+        "decorations": false,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' stratomicon-plugin: http://stratomicon-plugin.localhost; style-src 'self' 'unsafe-inline' stratomicon-plugin: http://stratomicon-plugin.localhost; img-src 'self' data: blob: stratomicon-plugin: http://stratomicon-plugin.localhost; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost blob: stratomicon-plugin: http://stratomicon-plugin.localhost; frame-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost; object-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost; base-uri 'self'; form-action 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "appimage",
+      "deb",
+      "msi",
+      "nsis",
+      "rpm"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

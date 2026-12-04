@@ -1,0 +1,2588 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+    MAX_IDENTIFIER_BYTES,
+    MAX_INLINE_SPANS,
+    isValidIdentifier,
+    parseInline,
+} from "../../plugins/core/app-base/ui/inline.js";
+import {
+    TransportError,
+    createHttpTransport,
+    createTauriTransport,
+    createTransport,
+    detectTransportKind,
+} from "../../frontend/transport.js";
+
+const TEST_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
+const REPOSITORY_ROOT = path.resolve(TEST_DIRECTORY, "..", "..");
+
+function createMockCoreState() {
+    let vaultPath = null;
+    const folders = new Set(["projects"]);
+    const documents = new Map([
+        [
+            "doc-welcome",
+            {
+                backlinks: [],
+                document: {
+                    blocks: [
+                        {
+                            body: "Welcome to **Stratomicon**.",
+                            id: "blk-1",
+                            type: "text",
+                        },
+                    ],
+                    id: "doc-welcome",
+                    kind: "note",
+                    tags: ["guide"],
+                    templateId: null,
+                },
+                outgoingLinks: [],
+                queryResults: [],
+                rawNom: "document \"doc-welcome\" {\n    kind \"note\"\n}\n",
+                relativePath: "Welcome.nom",
+                title: "Welcome",
+            },
+        ],
+    ]);
+
+    function stemFromPath(relativePath) {
+        const base = String(relativePath ?? "").split("/").pop() ?? "";
+        return base.toLowerCase().endsWith(".nom") ? base.slice(0, -4) : base;
+    }
+
+    function buildStats() {
+        let blockCount = 0;
+        let templateCount = 0;
+        for (const detail of documents.values()) {
+            blockCount += detail.document.blocks.length;
+            if (detail.document.kind === "template") {
+                templateCount += 1;
+            }
+        }
+        return {
+            blockCount,
+            brokenLinkCount: 0,
+            documentCount: documents.size,
+            linkCount: 0,
+            templateCount,
+        };
+    }
+
+    function buildSummaries() {
+        return [...documents.values()].map((detail) => ({
+            blockCount: detail.document.blocks.length,
+            id: detail.document.id,
+            kind: detail.document.kind,
+            relativePath: detail.relativePath,
+            tags: detail.document.tags,
+            templateId: detail.document.templateId,
+            titlePlain: detail.title,
+        }));
+    }
+
+    const rawTextFiles = new Map([["notes.txt", "Initial note"]]);
+    const plugins = [
+        {
+            description: "Core PDF viewer",
+            fileHandlers: [
+                {
+                    extensions: [".pdf"],
+                    mimeTypes: ["application/pdf"],
+                    mode: "view",
+                    priority: 100,
+                },
+            ],
+            active: true,
+            enabled: true,
+            id: "pdf",
+            name: "PDF viewer",
+            origin: "core",
+            permissions: ["file:read", "sync:rules", "wasm:execute"],
+            required: false,
+            riskCategory: "opaque_wasm",
+            riskLabel: "High (WASM)",
+            riskLevel: "high",
+            status: "active",
+            sync: {
+                memoryAuthority: "disk_first",
+                onConflict: "keep_both",
+                strategy: "binary_atomic",
+                watchExternalChanges: "reload",
+            },
+            ui: {
+                entry: "ui/pdf-viewer.js",
+                styles: "ui/pdf-viewer.css",
+                tagName: "stratomicon-pdf-viewer",
+            },
+            version: "0.1.0",
+            wasmArtifactAvailable: true,
+            wasmCommands: ["inspect_pdf"],
+            wasmDeclared: true,
+            wasmEnabled: true,
+            wasmMode: "optional",
+        },
+        {
+            active: false,
+            description: "External WASM plugin",
+            enabled: true,
+            fileHandlers: [],
+            id: "tiertask",
+            name: "TierTask",
+            origin: "external",
+            permissions: ["wasm:execute"],
+            required: false,
+            riskCategory: "opaque_wasm",
+            riskLabel: "High (WASM)",
+            riskLevel: "high",
+            status: "disabled_by_external_policy",
+            sync: null,
+            ui: null,
+            version: "0.1.0",
+            wasmArtifactAvailable: true,
+            wasmCommands: ["reconcile"],
+            wasmDeclared: true,
+            wasmEnabled: false,
+            wasmMode: "required",
+        },
+    ];
+    let allowExternalPlugins = false;
+    let globalWasmEnabled = true;
+    const configState = {
+        configPath: "/tmp/config.nom",
+        modules: {
+            core: { seed_starter_vault: true },
+            global: { theme: "dark" },
+            server: {
+                auto_start: false,
+                bind_address: "127.0.0.1:3847",
+                mcp_enabled: true,
+            },
+        },
+        plugins: {},
+    };
+    let serverRunning = false;
+
+    function buildConfigSnapshot() {
+        return {
+            configPath: configState.configPath,
+            modules: structuredClone(configState.modules),
+            plugins: structuredClone(configState.plugins),
+            rawNom: "config {\n}\n",
+        };
+    }
+
+    function buildServerStatus() {
+        const bindAddress = configState.modules.server.bind_address;
+        return {
+            autoStart: Boolean(configState.modules.server.auto_start),
+            bindAddress,
+            listenAddress: serverRunning ? bindAddress : null,
+            mcpEnabled: Boolean(configState.modules.server.mcp_enabled),
+            mcpUrl: serverRunning ? `http://${bindAddress}/mcp` : null,
+            mode: "embedded",
+            state: serverRunning ? "running" : "stopped",
+        };
+    }
+
+    return {
+        getConfig() {
+            return { ok: buildConfigSnapshot() };
+        },
+        getServerStatus() {
+            return { ok: buildServerStatus() };
+        },
+        pluginGetConfig(pluginId, scope, key) {
+            if (pluginId !== "pdf") {
+                return { error: { code: "plugin_permission_denied", message: "Permission denied." } };
+            }
+            const bucket =
+                scope?.kind === "plugin"
+                    ? configState.plugins[scope.name] ?? {}
+                    : configState.modules[scope?.name] ?? {};
+            return { ok: key ? (bucket[key] ?? null) : structuredClone(bucket) };
+        },
+        pluginRemoveConfigOption(pluginId, key) {
+            if (pluginId !== "pdf") {
+                return { error: { code: "plugin_permission_denied", message: "Permission denied." } };
+            }
+            const bucket = configState.plugins[pluginId] ?? {};
+            delete bucket[key];
+            configState.plugins[pluginId] = bucket;
+            return { ok: structuredClone(bucket) };
+        },
+        pluginSetConfigOption(pluginId, key, value, scope) {
+            if (pluginId !== "pdf") {
+                return { error: { code: "plugin_permission_denied", message: "Permission denied." } };
+            }
+            if (scope && (scope.kind !== "plugin" || scope.name !== pluginId)) {
+                return {
+                    error: {
+                        code: "config_scope_forbidden",
+                        message: "Plugins may only modify their own config scope.",
+                    },
+                };
+            }
+            configState.plugins[pluginId] = {
+                ...(configState.plugins[pluginId] ?? {}),
+                [key]: value,
+            };
+            return { ok: structuredClone(configState.plugins[pluginId]) };
+        },
+        removeConfigOption(scope, key) {
+            const group = scope.kind === "plugin" ? configState.plugins : configState.modules;
+            if (group[scope.name]) {
+                delete group[scope.name][key];
+            }
+            return { ok: buildConfigSnapshot() };
+        },
+        saveRawConfigNom() {
+            return { ok: buildConfigSnapshot() };
+        },
+        setConfigOption(scope, key, value) {
+            const group = scope.kind === "plugin" ? configState.plugins : configState.modules;
+            group[scope.name] = { ...(group[scope.name] ?? {}), [key]: value };
+            return { ok: buildConfigSnapshot() };
+        },
+        startServer() {
+            serverRunning = true;
+            return { ok: buildServerStatus() };
+        },
+        stopServer() {
+            serverRunning = false;
+            return { ok: buildServerStatus() };
+        },
+        createDocument(request) {
+            const relativePath =
+                request.relativePath ?? `${(request.title || "Untitled").trim()}.nom`;
+            const title = stemFromPath(relativePath);
+            const created = {
+                backlinks: [],
+                document: {
+                    blocks: [{ body: "", id: "blk-1", type: "text" }],
+                    id: "doc-created",
+                    kind: request.kind ?? "note",
+                    tags: [],
+                    templateId: request.templateId ?? null,
+                },
+                outgoingLinks: [],
+                queryResults: [],
+                rawNom: `document "doc-created" {\n    kind "${request.kind ?? "note"}"\n}\n`,
+                relativePath,
+                title,
+            };
+            documents.set(created.document.id, created);
+            return { ok: { ...created, stats: buildStats() } };
+        },
+        createFolder(relativePath) {
+            if (typeof relativePath !== "string" || relativePath.trim().length === 0 || relativePath.includes("..")) {
+                return {
+                    error: {
+                        code: "invalid_relative_folder_path",
+                        message: "Folder path must be a safe relative vault path.",
+                    },
+                };
+            }
+            const normalized = relativePath.trim().replace(/^\/+|\/+$/g, "");
+            if (folders.has(normalized)) {
+                return {
+                    error: {
+                        code: "target_path_exists",
+                        message: "Target file path already exists in the vault.",
+                    },
+                };
+            }
+            let prefix = "";
+            for (const segment of normalized.split("/")) {
+                prefix = prefix.length === 0 ? segment : `${prefix}/${segment}`;
+                folders.add(prefix);
+            }
+            return { ok: [...folders].sort() };
+        },
+        deleteDocument(documentId) {
+            if (!documents.has(documentId)) {
+                return {
+                    error: { code: "document_not_found", message: "Document was not found." },
+                };
+            }
+            documents.delete(documentId);
+            return { ok: buildStats() };
+        },
+        getDocument(documentId) {
+            const detail = documents.get(documentId);
+            if (!detail) {
+                return {
+                    error: { code: "document_not_found", message: "Document was not found." },
+                };
+            }
+            return { ok: { ...detail, stats: buildStats() } };
+        },
+        getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.1.0",
+                health: "ready",
+                mode: "local_vault",
+                vaultPath,
+            };
+        },
+        getSyncRulesFor(relativePath) {
+            if (relativePath.endsWith(".pdf")) {
+                return {
+                    ok: {
+                        pluginId: "pdf",
+                        rules: {
+                            memoryAuthority: "disk_first",
+                            onConflict: "keep_both",
+                            strategy: "binary_atomic",
+                            watchExternalChanges: "reload",
+                        },
+                    },
+                };
+            }
+            return {
+                ok: {
+                    pluginId: null,
+                    rules: {
+                        memoryAuthority: "memory_first",
+                        onConflict: "keep_both",
+                        strategy: "text_line_merge",
+                        watchExternalChanges: "prompt",
+                    },
+                },
+            };
+        },
+        invokePluginCommand(pluginId, command, payload) {
+            if (pluginId === "pdf" && command === "inspect_pdf") {
+                return {
+                    ok: {
+                        byteLength: 64,
+                        estimatedPageCount: 2,
+                        hasEofMarker: true,
+                        hasTrailer: true,
+                        isValidPdf: true,
+                        pdfVersion: "1.7",
+                        source: payload?.relativePath ?? null,
+                    },
+                };
+            }
+            return {
+                error: { code: "invalid_plugin_command", message: "Plugin command not found." },
+            };
+        },
+        listDocuments(filter) {
+            const query = filter?.searchQuery?.trim().toLowerCase() ?? "";
+            const all = buildSummaries();
+            if (!query) {
+                return { ok: all };
+            }
+            return {
+                ok: all.filter((entry) => entry.titlePlain.toLowerCase().includes(query)),
+            };
+        },
+        listFolders() {
+            return { ok: [...folders].sort() };
+        },
+        listPlugins() {
+            return { ok: plugins.map((entry) => ({ ...entry })) };
+        },
+        listVaultFiles() {
+            return {
+                ok: [
+                    {
+                        documentId: "doc-welcome",
+                        fileName: "welcome.nom",
+                        isNom: true,
+                        relativePath: "welcome.nom",
+                        sizeBytes: 72,
+                    },
+                    {
+                        documentId: null,
+                        fileName: "notes.txt",
+                        isNom: false,
+                        relativePath: "notes.txt",
+                        sizeBytes: rawTextFiles.get("notes.txt").length,
+                    },
+                ],
+            };
+        },
+        moveDocument(documentId, newRelativePath) {
+            const detail = documents.get(documentId);
+            if (!detail) {
+                return {
+                    error: { code: "document_not_found", message: "Document was not found." },
+                };
+            }
+            if (newRelativePath.includes("..")) {
+                return {
+                    error: {
+                        code: "invalid_relative_nom_path",
+                        message: "Relative path must be a safe vault path ending in .nom.",
+                    },
+                };
+            }
+            detail.relativePath = newRelativePath;
+            detail.title = stemFromPath(newRelativePath);
+            return { ok: { ...detail, stats: buildStats() } };
+        },
+        openFileExternally(relativePath) {
+            if (!relativePath || relativePath.includes("..")) {
+                return {
+                    error: {
+                        code: "invalid_relative_vault_path",
+                        message: "File path must be a safe relative vault path.",
+                    },
+                };
+            }
+            return { ok: null };
+        },
+        openVault(rawPath) {
+            if (typeof rawPath === "string" && rawPath.includes("..")) {
+                return {
+                    error: {
+                        code: "invalid_vault_path_segment",
+                        message: "Vault path contains an invalid segment.",
+                    },
+                };
+            }
+            vaultPath =
+                typeof rawPath === "string" && rawPath.trim().length > 0
+                    ? rawPath.trim().replace(/\/+$/, "")
+                    : "/tmp/default-vault";
+            return {
+                ok: {
+                    documents: buildSummaries(),
+                    files: [],
+                    folders: [...folders].sort(),
+                    stats: buildStats(),
+                    vaultPath,
+                },
+            };
+        },
+        openVaultFile(relativePath) {
+            if (relativePath === "notes.txt") {
+                const content = rawTextFiles.get("notes.txt");
+                return {
+                    ok: {
+                        content,
+                        fileName: "notes.txt",
+                        kind: "raw_text",
+                        relativePath: "notes.txt",
+                        sizeBytes: content.length,
+                        syncRules: {
+                            pluginId: null,
+                            rules: {
+                                memoryAuthority: "disk_first",
+                                onConflict: "keep_both",
+                                strategy: "binary_atomic",
+                                watchExternalChanges: "reload",
+                            },
+                        },
+                    },
+                };
+            }
+            if (relativePath === "docs/manual.pdf") {
+                return {
+                    ok: {
+                        fileName: "manual.pdf",
+                        handler: plugins[0].fileHandlers[0],
+                        hasWasm: true,
+                        kind: "plugin_handled",
+                        pluginId: "pdf",
+                        relativePath: "docs/manual.pdf",
+                        sizeBytes: 64,
+                        syncRules: { pluginId: "pdf", rules: plugins[0].sync },
+                        uiEntry: "ui/pdf-viewer.js",
+                        uiStyles: "ui/pdf-viewer.css",
+                        uiTagName: "stratomicon-pdf-viewer",
+                        wasmEnabled: globalWasmEnabled,
+                    },
+                };
+            }
+            return {
+                ok: {
+                    detectedType: "Binary file (.bin)",
+                    fileName: "blob.bin",
+                    kind: "binary_unsupported",
+                    relativePath,
+                    sizeBytes: 12,
+                    syncRules: {
+                        pluginId: null,
+                        rules: {
+                            memoryAuthority: "disk_first",
+                            onConflict: "keep_both",
+                            strategy: "binary_atomic",
+                            watchExternalChanges: "reload",
+                        },
+                    },
+                },
+            };
+        },
+        readVaultFileBase64(relativePath) {
+            return {
+                ok: {
+                    bytesBase64: "JVBERi0xLjc=",
+                    fileName: relativePath.split("/").pop(),
+                    mimeType: "application/pdf",
+                    relativePath,
+                    sizeBytes: 8,
+                },
+            };
+        },
+        rebuildIndex() {
+            return { ok: buildStats() };
+        },
+        saveDocument(document) {
+            const existing = documents.get(document.id);
+            if (!existing) {
+                return {
+                    error: { code: "document_not_found", message: "Document was not found." },
+                };
+            }
+            existing.document = document;
+            return { ok: { ...existing, stats: buildStats() } };
+        },
+        saveRawNom(documentId, rawSource) {
+            const existing = documents.get(documentId);
+            if (!existing) {
+                return {
+                    error: { code: "document_not_found", message: "Document was not found." },
+                };
+            }
+            existing.rawNom = rawSource;
+            return { ok: { ...existing, stats: buildStats() } };
+        },
+        saveRawTextFile(relativePath, content) {
+            rawTextFiles.set(relativePath, content);
+            return {
+                ok: {
+                    content,
+                    fileName: relativePath.split("/").pop(),
+                    relativePath,
+                    sizeBytes: content.length,
+                    syncRules: {
+                        pluginId: null,
+                        rules: {
+                            memoryAuthority: "disk_first",
+                            onConflict: "keep_both",
+                            strategy: "binary_atomic",
+                            watchExternalChanges: "reload",
+                        },
+                    },
+                },
+            };
+        },
+        setAllowExternalPlugins(allowed) {
+            allowExternalPlugins = Boolean(allowed);
+            plugins[1].status = allowExternalPlugins
+                ? "pending_wasm_approval"
+                : "disabled_by_external_policy";
+            plugins[1].active = false;
+            return { ok: plugins.map((entry) => ({ ...entry })) };
+        },
+        setGlobalWasmEnabled(enabled) {
+            globalWasmEnabled = Boolean(enabled);
+            plugins[0].wasmEnabled = globalWasmEnabled && plugins[0].enabled;
+            plugins[0].status = !plugins[0].enabled
+                ? "disabled"
+                : globalWasmEnabled
+                  ? "active"
+                  : "active_without_wasm";
+            plugins[0].active = plugins[0].enabled;
+            return { ok: plugins.map((entry) => ({ ...entry })) };
+        },
+        setPluginEnabled(pluginId, enabled) {
+            const target = plugins.find((entry) => entry.id === pluginId);
+            if (!target) {
+                return { error: { code: "plugin_not_found", message: "Plugin was not found." } };
+            }
+            if (target.required && !enabled) {
+                return {
+                    error: {
+                        code: "required_plugin_cannot_be_disabled",
+                        message: "Required plugin cannot be disabled.",
+                    },
+                };
+            }
+            target.enabled = Boolean(enabled);
+            target.active = target.enabled && (target.origin === "core" || allowExternalPlugins);
+            target.wasmEnabled = target.active && globalWasmEnabled;
+            target.status = !target.enabled
+                ? "disabled"
+                : target.wasmEnabled
+                  ? "active"
+                  : "active_without_wasm";
+            return { ok: { ...target } };
+        },
+        setPluginWasmApproval(pluginId, approved) {
+            const target = plugins.find((entry) => entry.id === pluginId);
+            if (!target) {
+                return { error: { code: "plugin_not_found", message: "Plugin was not found." } };
+            }
+            target.wasmEnabled = Boolean(approved) && globalWasmEnabled && allowExternalPlugins;
+            target.active = target.wasmEnabled;
+            target.status = !allowExternalPlugins
+                ? "disabled_by_external_policy"
+                : approved
+                  ? "active"
+                  : "pending_wasm_approval";
+            return { ok: { ...target } };
+        },
+        setVaultPath(rawPath) {
+            if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+                return {
+                    error: { code: "empty_vault_path", message: "Vault path must not be empty." },
+                };
+            }
+            if (rawPath.includes("..")) {
+                return {
+                    error: {
+                        code: "invalid_vault_path_segment",
+                        message: "Vault path contains an invalid segment.",
+                    },
+                };
+            }
+            vaultPath = rawPath.trim().replace(/\/+$/, "");
+            return { ok: this.getRuntimeStatus() };
+        },
+    };
+}
+
+function readJsonBody(request) {
+    return new Promise((resolve) => {
+        let body = "";
+        request.setEncoding("utf8");
+        request.on("data", (chunk) => {
+            body += chunk;
+        });
+        request.on("end", () => {
+            resolve(JSON.parse(body || "{}"));
+        });
+    });
+}
+
+function writeOutcome(response, outcome) {
+    if (outcome.error) {
+        response.writeHead(400, { "content-type": "application/json" });
+        response.end(JSON.stringify(outcome.error));
+        return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify(outcome.ok));
+}
+
+async function startLoopbackBackend() {
+    const state = createMockCoreState();
+    const server = http.createServer(async (request, response) => {
+        if (request.method === "GET" && request.url === "/api/config") {
+            writeOutcome(response, state.getConfig());
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/config/set") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.setConfigOption(payload.scope, payload.key, payload.value));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/config/remove") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.removeConfigOption(payload.scope, payload.key));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/config/save-raw") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.saveRawConfigNom(payload.rawSource));
+            return;
+        }
+        if (request.method === "GET" && request.url === "/api/server/status") {
+            writeOutcome(response, state.getServerStatus());
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/server/start") {
+            writeOutcome(response, state.startServer());
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/server/stop") {
+            writeOutcome(response, state.stopServer());
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/config/get") {
+            const payload = await readJsonBody(request);
+            writeOutcome(
+                response,
+                state.pluginGetConfig(payload.pluginId, payload.scope, payload.key)
+            );
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/config/set") {
+            const payload = await readJsonBody(request);
+            writeOutcome(
+                response,
+                state.pluginSetConfigOption(
+                    payload.pluginId,
+                    payload.key,
+                    payload.value,
+                    payload.scope
+                )
+            );
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/config/remove") {
+            const payload = await readJsonBody(request);
+            writeOutcome(
+                response,
+                state.pluginRemoveConfigOption(payload.pluginId, payload.key)
+            );
+            return;
+        }
+        if (request.method === "GET" && request.url === "/api/runtime/status") {
+            writeOutcome(response, { ok: state.getRuntimeStatus() });
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/runtime/vault-path") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.setVaultPath(payload.rawPath));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/vault/open") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.openVault(payload.rawPath));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/documents/list") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.listDocuments(payload.filter));
+            return;
+        }
+        if (request.method === "GET" && request.url?.startsWith("/api/documents/")) {
+            const documentId = decodeURIComponent(request.url.slice("/api/documents/".length));
+            writeOutcome(response, state.getDocument(documentId));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/documents/create") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.createDocument(payload.request));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/folders/create") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.createFolder(payload.relativePath));
+            return;
+        }
+        if (request.method === "GET" && request.url === "/api/folders") {
+            writeOutcome(response, state.listFolders());
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/documents/save") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.saveDocument(payload.document));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/documents/save-raw") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.saveRawNom(payload.documentId, payload.rawSource));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/documents/move") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.moveDocument(payload.documentId, payload.newRelativePath));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/documents/delete") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.deleteDocument(payload.documentId));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/index/rebuild") {
+            writeOutcome(response, state.rebuildIndex());
+            return;
+        }
+        if (request.method === "GET" && request.url === "/api/plugins") {
+            writeOutcome(response, state.listPlugins());
+            return;
+        }
+        if (request.method === "GET" && request.url === "/api/files") {
+            writeOutcome(response, state.listVaultFiles());
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/files/open") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.openVaultFile(payload.relativePath));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/files/save-raw-text") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.saveRawTextFile(payload.relativePath, payload.content));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/files/open-externally") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.openFileExternally(payload.relativePath));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/files/read-base64") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.readVaultFileBase64(payload.relativePath));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/sync-rules") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.getSyncRulesFor(payload.relativePath));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/invoke") {
+            const payload = await readJsonBody(request);
+            writeOutcome(
+                response,
+                state.invokePluginCommand(payload.pluginId, payload.command, payload.payload)
+            );
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/enabled") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.setPluginEnabled(payload.pluginId, payload.enabled));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/external-allowed") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.setAllowExternalPlugins(payload.allowed));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/wasm-approval") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.setPluginWasmApproval(payload.pluginId, payload.approved));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/wasm-enabled") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.setGlobalWasmEnabled(payload.enabled));
+            return;
+        }
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ code: "not_found", message: "Route not found." }));
+    });
+
+    await new Promise((resolve) => {
+        server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    return {
+        baseUrl: `http://127.0.0.1:${address.port}`,
+        async close() {
+            await new Promise((resolve) => server.close(resolve));
+        },
+    };
+}
+
+function createMockTauriGlobal() {
+    const state = createMockCoreState();
+    return {
+        core: {
+            async invoke(command, payload) {
+                const handlers = {
+                    create_document: () => state.createDocument(payload?.request),
+                    create_folder: () => state.createFolder(payload?.relativePath),
+                    delete_document: () => state.deleteDocument(payload?.documentId),
+                    get_config: () => state.getConfig(),
+                    get_document: () => state.getDocument(payload?.documentId),
+                    get_runtime_status: () => ({ ok: state.getRuntimeStatus() }),
+                    get_server_status: () => state.getServerStatus(),
+                    get_sync_rules_for: () => state.getSyncRulesFor(payload?.relativePath),
+                    invoke_plugin_command: () =>
+                        state.invokePluginCommand(
+                            payload?.pluginId,
+                            payload?.command,
+                            payload?.payload
+                        ),
+                    list_documents: () => state.listDocuments(payload?.filter),
+                    list_folders: () => state.listFolders(),
+                    list_plugins: () => state.listPlugins(),
+                    list_vault_files: () => state.listVaultFiles(),
+                    move_document: () =>
+                        state.moveDocument(payload?.documentId, payload?.newRelativePath),
+                    open_file_externally: () => state.openFileExternally(payload?.relativePath),
+                    open_vault: () => state.openVault(payload?.rawPath),
+                    open_vault_file: () => state.openVaultFile(payload?.relativePath),
+                    plugin_get_config: () =>
+                        state.pluginGetConfig(payload?.pluginId, payload?.scope, payload?.key),
+                    plugin_remove_config_option: () =>
+                        state.pluginRemoveConfigOption(payload?.pluginId, payload?.key),
+                    plugin_set_config_option: () =>
+                        state.pluginSetConfigOption(
+                            payload?.pluginId,
+                            payload?.key,
+                            payload?.value,
+                            payload?.scope
+                        ),
+                    read_vault_file_base64: () => state.readVaultFileBase64(payload?.relativePath),
+                    rebuild_index: () => state.rebuildIndex(),
+                    remove_config_option: () =>
+                        state.removeConfigOption(payload?.scope, payload?.key),
+                    save_document: () => state.saveDocument(payload?.document),
+                    save_raw_config_nom: () => state.saveRawConfigNom(payload?.rawSource),
+                    save_raw_nom: () => state.saveRawNom(payload?.documentId, payload?.rawSource),
+                    save_raw_text_file: () =>
+                        state.saveRawTextFile(payload?.relativePath, payload?.content),
+                    set_allow_external_plugins: () =>
+                        state.setAllowExternalPlugins(payload?.allowed),
+                    set_config_option: () =>
+                        state.setConfigOption(payload?.scope, payload?.key, payload?.value),
+                    set_global_wasm_enabled: () => state.setGlobalWasmEnabled(payload?.enabled),
+                    set_plugin_enabled: () =>
+                        state.setPluginEnabled(payload?.pluginId, payload?.enabled),
+                    set_plugin_wasm_approval: () =>
+                        state.setPluginWasmApproval(payload?.pluginId, payload?.approved),
+                    set_vault_path: () => state.setVaultPath(payload?.rawPath),
+                    start_server: () => state.startServer(),
+                    stop_server: () => state.stopServer(),
+                };
+                const handler = handlers[command];
+                if (!handler) {
+                    throw { code: "unknown_command", message: "Unknown command." };
+                }
+                const outcome = handler();
+                if (outcome.error) {
+                    throw outcome.error;
+                }
+                return outcome.ok;
+            },
+        },
+    };
+}
+
+test("transport parity: Tauri IPC and HTTP adapters behave identically across all vault commands", async () => {
+    const backend = await startLoopbackBackend();
+    try {
+        const tauri = createTauriTransport(createMockTauriGlobal());
+        const httpAdapter = createHttpTransport({ baseUrl: backend.baseUrl, timeoutMs: 2000 });
+
+        assert.deepEqual(await tauri.getRuntimeStatus(), await httpAdapter.getRuntimeStatus());
+        assert.deepEqual(
+            await tauri.openVault("/home/stefan/vault/", true),
+            await httpAdapter.openVault("/home/stefan/vault/", true)
+        );
+        assert.deepEqual(
+            await tauri.listDocuments({ searchQuery: "welcome" }),
+            await httpAdapter.listDocuments({ searchQuery: "welcome" })
+        );
+        assert.deepEqual(
+            await tauri.getDocument("doc-welcome"),
+            await httpAdapter.getDocument("doc-welcome")
+        );
+
+        const createRequest = { kind: "note", title: "Parity note" };
+        assert.deepEqual(
+            await tauri.createDocument(createRequest),
+            await httpAdapter.createDocument(createRequest)
+        );
+        assert.deepEqual(
+            await tauri.createFolder("inbox/daily"),
+            await httpAdapter.createFolder("inbox/daily")
+        );
+        assert.deepEqual(await tauri.listFolders(), await httpAdapter.listFolders());
+        await assert.rejects(
+            () => tauri.createFolder("../escape"),
+            (error) =>
+                error instanceof TransportError &&
+                error.code === "invalid_relative_folder_path" &&
+                error.transportKind === "tauri"
+        );
+        await assert.rejects(
+            () => httpAdapter.createFolder("../escape"),
+            (error) =>
+                error instanceof TransportError &&
+                error.code === "invalid_relative_folder_path" &&
+                error.transportKind === "http"
+        );
+
+        const editedDoc = {
+            blocks: [{ body: "Edited", id: "blk-1", type: "text" }],
+            id: "doc-created",
+            kind: "note",
+            tags: ["demo"],
+            templateId: null,
+        };
+        assert.deepEqual(
+            await tauri.saveDocument(editedDoc),
+            await httpAdapter.saveDocument(editedDoc)
+        );
+        const movedTauri = await tauri.moveDocument("doc-created", "archive/Parity Renamed.nom");
+        const movedHttp = await httpAdapter.moveDocument("doc-created", "archive/Parity Renamed.nom");
+        assert.deepEqual(movedTauri, movedHttp);
+        assert.equal(movedTauri.title, "Parity Renamed");
+        assert.deepEqual(
+            await tauri.saveRawNom("doc-created", "document \"doc-created\" {}"),
+            await httpAdapter.saveRawNom("doc-created", "document \"doc-created\" {}")
+        );
+        assert.deepEqual(await tauri.rebuildIndex(), await httpAdapter.rebuildIndex());
+        assert.deepEqual(
+            await tauri.deleteDocument("doc-created"),
+            await httpAdapter.deleteDocument("doc-created")
+        );
+
+        // Plugin, file classification, raw text, binary, sync rules, and transport.call parity
+        assert.deepEqual(await tauri.listVaultFiles(), await httpAdapter.listVaultFiles());
+        assert.deepEqual(await tauri.listPlugins(), await httpAdapter.listPlugins());
+        assert.deepEqual(
+            await tauri.openVaultFile("notes.txt"),
+            await httpAdapter.openVaultFile("notes.txt")
+        );
+        assert.deepEqual(
+            await tauri.saveRawTextFile("notes.txt", "Updated parity text"),
+            await httpAdapter.saveRawTextFile("notes.txt", "Updated parity text")
+        );
+        assert.deepEqual(
+            await tauri.openVaultFile("docs/manual.pdf"),
+            await httpAdapter.openVaultFile("docs/manual.pdf")
+        );
+        assert.deepEqual(
+            await tauri.openVaultFile("blob.bin"),
+            await httpAdapter.openVaultFile("blob.bin")
+        );
+        assert.deepEqual(
+            await tauri.call("invoke_plugin_command", {
+                command: "inspect_pdf",
+                payload: { relativePath: "docs/manual.pdf" },
+                pluginId: "pdf",
+            }),
+            await httpAdapter.call("invoke_plugin_command", {
+                command: "inspect_pdf",
+                payload: { relativePath: "docs/manual.pdf" },
+                pluginId: "pdf",
+            })
+        );
+        assert.deepEqual(
+            await tauri.getSyncRulesFor("docs/manual.pdf"),
+            await httpAdapter.getSyncRulesFor("docs/manual.pdf")
+        );
+        assert.deepEqual(
+            await tauri.call("open_file_externally", { relativePath: "blob.bin" }),
+            await httpAdapter.call("open_file_externally", { relativePath: "blob.bin" })
+        );
+        assert.deepEqual(
+            await tauri.setAllowExternalPlugins(true),
+            await httpAdapter.setAllowExternalPlugins(true)
+        );
+        assert.deepEqual(
+            await tauri.setPluginEnabled("pdf", false),
+            await httpAdapter.setPluginEnabled("pdf", false)
+        );
+        assert.deepEqual(
+            await tauri.setPluginEnabled("pdf", true),
+            await httpAdapter.setPluginEnabled("pdf", true)
+        );
+        assert.deepEqual(
+            await tauri.setPluginWasmApproval("tiertask", true),
+            await httpAdapter.setPluginWasmApproval("tiertask", true)
+        );
+        assert.deepEqual(
+            await tauri.setGlobalWasmEnabled(false),
+            await httpAdapter.setGlobalWasmEnabled(false)
+        );
+        await assert.rejects(
+            () => tauri.call("set_allow_external_plugins", { allowed: true }),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+        await assert.rejects(
+            () => httpAdapter.call("set_plugin_enabled", { enabled: false, pluginId: "pdf" }),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+
+        // Config.nom, plugin-mediated config, and embedded server lifecycle parity
+        assert.deepEqual(await tauri.getConfig(), await httpAdapter.getConfig());
+        assert.deepEqual(
+            await tauri.setConfigOption({ kind: "module", name: "server" }, "auto_start", true),
+            await httpAdapter.setConfigOption({ kind: "module", name: "server" }, "auto_start", true)
+        );
+        assert.deepEqual(
+            await tauri.call("plugin_get_config", {
+                key: "auto_start",
+                pluginId: "pdf",
+                scope: { kind: "module", name: "server" },
+            }),
+            await httpAdapter.call("plugin_get_config", {
+                key: "auto_start",
+                pluginId: "pdf",
+                scope: { kind: "module", name: "server" },
+            })
+        );
+        assert.deepEqual(
+            await tauri.call("plugin_set_config_option", {
+                key: "default_zoom",
+                pluginId: "pdf",
+                value: 120,
+            }),
+            await httpAdapter.call("plugin_set_config_option", {
+                key: "default_zoom",
+                pluginId: "pdf",
+                value: 120,
+            })
+        );
+        assert.deepEqual(await tauri.getServerStatus(), await httpAdapter.getServerStatus());
+        assert.deepEqual(await tauri.startServer(), await httpAdapter.startServer());
+        assert.deepEqual(await tauri.stopServer(), await httpAdapter.stopServer());
+        await assert.rejects(
+            () => tauri.call("start_server", {}),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+
+        await assert.rejects(
+            () => tauri.moveDocument("doc-welcome", "../escape.nom"),
+            (error) =>
+                error instanceof TransportError &&
+                error.code === "invalid_relative_nom_path" &&
+                error.transportKind === "tauri"
+        );
+        await assert.rejects(
+            () => httpAdapter.moveDocument("doc-welcome", "../escape.nom"),
+            (error) =>
+                error instanceof TransportError &&
+                error.code === "invalid_relative_nom_path" &&
+                error.transportKind === "http"
+        );
+    } finally {
+        await backend.close();
+    }
+});
+
+test("transport selection and security validation reject unsafe URLs and invalid timeouts", () => {
+    const tauriGlobal = createMockTauriGlobal();
+    assert.equal(detectTransportKind({ __TAURI__: tauriGlobal }), "tauri");
+    assert.equal(detectTransportKind({}), "none");
+
+    assert.equal(createTransport({ globalObject: { __TAURI__: tauriGlobal } }).kind, "tauri");
+    assert.equal(createTransport({ baseUrl: "http://127.0.0.1:4173", globalObject: {} }).kind, "http");
+
+    assert.throws(
+        () => createTransport({ globalObject: {} }),
+        (error) => error instanceof TransportError && error.code === "transport_unavailable"
+    );
+
+    const invalidUrls = [
+        "",
+        "ftp://127.0.0.1:21",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://user:pass@127.0.0.1:8080",
+        "https://token@localhost:8443",
+        "not a url",
+    ];
+    for (const invalidUrl of invalidUrls) {
+        assert.throws(
+            () => createHttpTransport({ baseUrl: invalidUrl }),
+            (error) => error instanceof TransportError && error.code === "invalid_base_url",
+            `expected rejection for URL: ${invalidUrl}`
+        );
+    }
+
+    const invalidTimeouts = [0, -100, Number.NaN, Number.POSITIVE_INFINITY];
+    for (const timeoutMs of invalidTimeouts) {
+        assert.throws(
+            () => createHttpTransport({ baseUrl: "http://127.0.0.1:8080", timeoutMs }),
+            (error) => error instanceof TransportError && error.code === "invalid_timeout",
+            `expected rejection for timeout: ${String(timeoutMs)}`
+        );
+    }
+});
+
+test("inline parser handles minimal formatting, all interlink forms, and adversarial delimiters in O(N)", () => {
+    assert.equal(isValidIdentifier("doc-welcome_01"), true);
+    assert.equal(isValidIdentifier("a".repeat(MAX_IDENTIFIER_BYTES)), true);
+    assert.equal(isValidIdentifier("a".repeat(MAX_IDENTIFIER_BYTES + 1)), false);
+    assert.equal(isValidIdentifier("Invalid"), false);
+
+    const sample =
+        "Use **bold**, *italic*, `code`, [[doc-a]], [[doc-b#blk-1]], [[doc-c|Custom]], and [[doc-d#blk-2|Deep]].";
+    const spans = parseInline(sample);
+    assert.deepEqual(spans, [
+        { text: "Use ", type: "text" },
+        { text: "bold", type: "bold" },
+        { text: ", ", type: "text" },
+        { text: "italic", type: "italic" },
+        { text: ", ", type: "text" },
+        { text: "code", type: "code" },
+        { text: ", ", type: "text" },
+        { blockId: null, label: null, targetId: "doc-a", type: "link" },
+        { text: ", ", type: "text" },
+        { blockId: "blk-1", label: null, targetId: "doc-b", type: "link" },
+        { text: ", ", type: "text" },
+        { blockId: null, label: "Custom", targetId: "doc-c", type: "link" },
+        { text: ", and ", type: "text" },
+        { blockId: "blk-2", label: "Deep", targetId: "doc-d", type: "link" },
+        { text: ".", type: "text" },
+    ]);
+
+    const bounded = parseInline("[[doc-a]] ".repeat(MAX_INLINE_SPANS + 20));
+    assert.ok(bounded.length <= MAX_INLINE_SPANS);
+
+    const adversarial = `${"*".repeat(20_000)}${"`".repeat(20_000)}${"[[".repeat(20_000)}`;
+    assert.deepEqual(parseInline(adversarial), [{ text: adversarial, type: "text" }]);
+});
+
+test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, console logs, and direct Tauri leaks", () => {
+    const frontendDirectory = path.join(REPOSITORY_ROOT, "frontend");
+    const appBaseDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-base", "ui");
+    const javascriptFiles = fs
+        .readdirSync(frontendDirectory)
+        .filter((fileName) => fileName.endsWith(".js"))
+        .sort();
+    const appBaseFiles = fs
+        .readdirSync(appBaseDirectory)
+        .filter((fileName) => fileName.endsWith(".js"))
+        .sort();
+
+    assert.ok(javascriptFiles.includes("transport.js"));
+    assert.ok(javascriptFiles.includes("shell_host.js"));
+    assert.ok(javascriptFiles.includes("shell_icons.js"));
+    assert.ok(javascriptFiles.includes("panel_resize.js"));
+    assert.ok(javascriptFiles.includes("settings_view.js"));
+    assert.ok(javascriptFiles.includes("context_menu.js"));
+    assert.ok(javascriptFiles.includes("file_views.js"));
+    assert.ok(javascriptFiles.includes("plugins_view.js"));
+    assert.ok(javascriptFiles.includes("vault_view.js"));
+    assert.ok(javascriptFiles.includes("app.js"));
+
+    assert.ok(appBaseFiles.includes("app-base.js"));
+    assert.ok(appBaseFiles.includes("block_drag.js"));
+    assert.ok(appBaseFiles.includes("inline.js"));
+    assert.ok(appBaseFiles.includes("views.js"));
+    assert.ok(appBaseFiles.includes("workspace_model.js"));
+
+    const allCheckedScripts = [
+        ...javascriptFiles.map((fileName) => ({
+            allowTauri: fileName === "transport.js" || fileName === "transport_tauri.js",
+            label: `frontend/${fileName}`,
+            path: path.join(frontendDirectory, fileName),
+        })),
+        ...appBaseFiles.map((fileName) => ({
+            allowTauri: false,
+            label: `plugins/core/app-base/ui/${fileName}`,
+            path: path.join(appBaseDirectory, fileName),
+        })),
+        {
+            allowTauri: false,
+            label: "plugins/core/app-log/ui/app-log.js",
+            path: path.join(REPOSITORY_ROOT, "plugins", "core", "app-log", "ui", "app-log.js"),
+        },
+        {
+            allowTauri: false,
+            label: "plugins/core/pdf/ui/pdf-viewer.js",
+            path: path.join(REPOSITORY_ROOT, "plugins", "core", "pdf", "ui", "pdf-viewer.js"),
+        },
+        {
+            allowTauri: false,
+            label: "plugins/examples/mock-external/ui/mock-external.js",
+            path: path.join(
+                REPOSITORY_ROOT,
+                "plugins",
+                "examples",
+                "mock-external",
+                "ui",
+                "mock-external.js"
+            ),
+        },
+    ];
+
+    const forbiddenPatterns = [
+        /\binnerHTML\b/,
+        /\bouterHTML\b/,
+        /\binsertAdjacentHTML\b/,
+        /\bconsole\.log\b/,
+        /\bconsole\.info\b/,
+        /\bpropagatedDocumentCount\b/,
+    ];
+
+    for (const script of allCheckedScripts) {
+        const source = fs.readFileSync(script.path, "utf8");
+        for (const pattern of forbiddenPatterns) {
+            assert.equal(
+                pattern.test(source),
+                false,
+                `${script.label} must not match ${pattern}`
+            );
+        }
+        if (!script.allowTauri) {
+            assert.equal(
+                source.includes("__TAURI__"),
+                false,
+                `${script.label} must call transport.js instead of reading __TAURI__ directly`
+            );
+        }
+    }
+});
+
+test("HTTP transport invokes browser-strict fetch without illegal receiver binding", async () => {
+    const strictFetch = function strictFetch(url, init) {
+        if (this !== undefined && this !== globalThis) {
+            throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+        }
+        assert.equal(url, "http://127.0.0.1:3847/api/runtime/status");
+        assert.equal(init.method, "GET");
+        return Promise.resolve({
+            ok: true,
+            async json() {
+                return {
+                    applicationName: "Stratomicon",
+                    coreVersion: "0.1.0",
+                    health: "ok",
+                    mode: "http",
+                    vaultPath: "/vault",
+                };
+            },
+        });
+    };
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: strictFetch,
+    });
+    const status = await httpAdapter.getRuntimeStatus();
+    assert.equal(status.health, "ok");
+});
+
+test("window controls route through Tauri IPC on desktop, degrade safely in HTTP browser mode, and stay blocked from plugin .call()", async () => {
+    const invoked = [];
+    const tauriGlobal = {
+        core: {
+            async invoke(command, args) {
+                invoked.push({ args, command });
+                if (command === "window_get_state") {
+                    return {
+                        available: true,
+                        decorated: false,
+                        frameMode: "custom",
+                        maximized: false,
+                        platform: "linux",
+                    };
+                }
+                if (command === "window_toggle_maximize") {
+                    return {
+                        available: true,
+                        decorated: false,
+                        frameMode: "custom",
+                        maximized: true,
+                        platform: "linux",
+                    };
+                }
+                if (command === "list_plugins") {
+                    return [
+                        {
+                            id: "app-base",
+                            name: "Workspace",
+                            origin: "core",
+                            required: true,
+                            riskLevel: "medium",
+                            status: "active",
+                            uiSlots: [
+                                {
+                                    id: "nom-workspace",
+                                    region: "viewport",
+                                    tabs: true,
+                                    title: "Workspace",
+                                },
+                            ],
+                        },
+                    ];
+                }
+                return null;
+            },
+        },
+    };
+
+    const tauri = createTauriTransport(tauriGlobal);
+    const initialWindow = await tauri.getWindowState();
+    assert.deepEqual(initialWindow, {
+        available: true,
+        decorated: false,
+        frameMode: "custom",
+        maximized: false,
+        platform: "linux",
+    });
+    const maximizedWindow = await tauri.toggleMaximizeWindow();
+    assert.equal(maximizedWindow.maximized, true);
+    await tauri.minimizeWindow();
+    await tauri.startWindowDragging();
+    await tauri.closeWindow();
+    assert.deepEqual(
+        invoked.map((entry) => entry.command),
+        [
+            "window_get_state",
+            "window_toggle_maximize",
+            "window_minimize",
+            "window_start_dragging",
+            "window_close",
+        ]
+    );
+
+    const plugins = await tauri.listPlugins();
+    assert.equal(plugins[0].required, true);
+    assert.equal(plugins[0].uiSlots.length, 1);
+
+    await assert.rejects(
+        () => tauri.call("window_close", {}),
+        (error) => error instanceof TransportError && error.code === "unknown_command"
+    );
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async () => {
+            throw new Error("HTTP window controls must not perform network calls");
+        },
+    });
+    const browserWindow = await httpAdapter.getWindowState();
+    assert.deepEqual(browserWindow, {
+        available: false,
+        decorated: true,
+        frameMode: "native",
+        maximized: false,
+        platform: "browser",
+    });
+    assert.deepEqual(await httpAdapter.toggleMaximizeWindow(), browserWindow);
+    assert.equal(await httpAdapter.minimizeWindow(), null);
+    assert.equal(await httpAdapter.startWindowDragging(), null);
+    assert.equal(await httpAdapter.closeWindow(), null);
+});
+
+test("logging transport parity: Tauri IPC and HTTP adapters match across core and plugin log routes and enforce call() boundaries", async () => {
+    const sampleSnapshot = {
+        activeFileName: "stratomicon_2026-11-28_linux_vault.log",
+        activeFilePath: "/tmp/logs/stratomicon_2026-11-28_linux_vault.log",
+        enabled: true,
+        errorCount: 1,
+        headerSummary: "v0.1.0 · linux · vault · level=info",
+        includePlugins: true,
+        lines: [
+            {
+                isHeader: true,
+                level: null,
+                sourceLabel: null,
+                text: "@meta app_version=0.1.0 platform=linux",
+            },
+            {
+                isHeader: false,
+                level: "error",
+                sourceLabel: "PLUGIN:ext-demo",
+                text: "2026-11-28T20:00:00.000Z [ERROR] [PLUGIN:ext-demo] sync.fail",
+            },
+        ],
+        metadata: {
+            appVersion: "0.1.0",
+            includePlugins: true,
+            minimumLevel: "info",
+            platform: "linux",
+            sessionStartUtc: "2026-11-28T20:00:00.000Z",
+            vaultId: "vault",
+        },
+        minimumLevel: "info",
+        pluginSources: ["ext-demo"],
+        revision: 4,
+        totalEntries: 1,
+        warningCount: 0,
+    };
+
+    const tauriInvocations = [];
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                tauriInvocations.push({ args, command });
+                switch (command) {
+                    case "get_logs":
+                    case "clear_logs":
+                    case "plugin_get_logs":
+                    case "plugin_clear_logs":
+                        return structuredClone(sampleSnapshot);
+                    case "log_event":
+                    case "plugin_log_event":
+                        return { recorded: true };
+                    default:
+                        throw { code: "unknown", message: "Unknown command." };
+                }
+            },
+        },
+    });
+
+    const httpRequests = [];
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (url, init) => {
+            const routePath = new URL(url).pathname;
+            const parsedBody = init.body ? JSON.parse(init.body) : null;
+            httpRequests.push({ body: parsedBody, method: init.method, routePath });
+            const isRecordRoute =
+                routePath === "/api/logs/event" || routePath === "/api/plugins/logs/emit";
+            return {
+                ok: true,
+                async json() {
+                    return isRecordRoute ? { recorded: true } : structuredClone(sampleSnapshot);
+                },
+            };
+        },
+    });
+
+    const runParity = async (adapter) => ({
+        cleared: await adapter.clearLogs(),
+        coreEvent: await adapter.logEvent("info", "ui", "shell.ready", { mode: "test" }, "Ready"),
+        logs: await adapter.getLogs(),
+        pluginCleared: await adapter.call("plugin_clear_logs", { pluginId: "app-log" }),
+        pluginEmitted: await adapter.call("plugin_log_event", {
+            event: "ext.ping",
+            fields: { step: "1" },
+            level: "warn",
+            message: "Ping",
+            pluginId: "ext-demo",
+        }),
+        pluginRead: await adapter.call("plugin_get_logs", { pluginId: "app-log" }),
+    });
+
+    const tauriResult = await runParity(tauriAdapter);
+    const httpResult = await runParity(httpAdapter);
+    assert.deepEqual(tauriResult, httpResult);
+    assert.deepEqual(
+        tauriInvocations.map((entry) => entry.command),
+        [
+            "clear_logs",
+            "log_event",
+            "get_logs",
+            "plugin_clear_logs",
+            "plugin_log_event",
+            "plugin_get_logs",
+        ]
+    );
+    assert.deepEqual(
+        httpRequests.map((entry) => `${entry.method} ${entry.routePath}`),
+        [
+            "POST /api/logs/clear",
+            "POST /api/logs/event",
+            "GET /api/logs",
+            "POST /api/plugins/logs/clear",
+            "POST /api/plugins/logs/emit",
+            "POST /api/plugins/logs/get",
+        ]
+    );
+
+    // Host-only log endpoints must remain blocked from generic plugin transport.call().
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        for (const hostOnlyCommand of ["get_logs", "clear_logs", "log_event"]) {
+            await assert.rejects(
+                () => adapter.call(hostOnlyCommand, {}),
+                (error) => error instanceof TransportError && error.code === "unknown_command",
+                `${adapter.kind} transport.call must reject host-only command ${hostOnlyCommand}`
+            );
+        }
+    }
+});
+
+test("vault management transport parity: Tauri IPC and HTTP adapters match across vault registry commands", async () => {
+    const sampleVault = {
+        id: "vlt-a1b2c3d4e5f6",
+        name: "Enki",
+        parentPath: "/home/stefan/Drive/Collections",
+        path: "/home/stefan/Drive/Collections/Enki",
+    };
+    const sampleRegistry = {
+        activeVaultId: sampleVault.id,
+        activeVaultPath: sampleVault.path,
+        vaults: [sampleVault],
+    };
+    const sampleSnapshot = {
+        documents: [],
+        files: [],
+        folders: [],
+        stats: {
+            blockCount: 0,
+            brokenLinkCount: 0,
+            documentCount: 0,
+            linkCount: 0,
+            templateCount: 0,
+        },
+        vaultPath: sampleVault.path,
+    };
+    const sampleMutation = {
+        activeVaultChanged: true,
+        registry: sampleRegistry,
+        snapshot: sampleSnapshot,
+        vault: sampleVault,
+    };
+
+    const tauriCommands = [];
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                tauriCommands.push({ args, command });
+                switch (command) {
+                    case "list_vaults":
+                    case "remove_vault_from_list":
+                        return structuredClone(sampleRegistry);
+                    case "create_vault":
+                    case "rename_vault":
+                    case "move_vault":
+                        return structuredClone(sampleMutation);
+                    case "reveal_vault_in_explorer":
+                        return null;
+                    case "pick_folder":
+                        return "/home/stefan/Drive/Collections";
+                    default:
+                        throw { code: "unknown", message: "Unknown command." };
+                }
+            },
+        },
+    });
+
+    const httpRequests = [];
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (url, init) => {
+            const routePath = new URL(url).pathname;
+            httpRequests.push({ method: init.method, routePath });
+            let responseBody = null;
+            if (routePath === "/api/vaults" || routePath === "/api/vaults/remove") {
+                responseBody = structuredClone(sampleRegistry);
+            } else if (
+                routePath === "/api/vaults/create" ||
+                routePath === "/api/vaults/rename" ||
+                routePath === "/api/vaults/move"
+            ) {
+                responseBody = structuredClone(sampleMutation);
+            }
+            return {
+                ok: true,
+                async json() {
+                    return responseBody;
+                },
+            };
+        },
+    });
+
+    const runParity = async (adapter) => ({
+        created: await adapter.createVault("/home/stefan/Drive/Collections", "Enki", false),
+        listed: await adapter.listVaults(),
+        moved: await adapter.moveVault(sampleVault.id, "/home/stefan/Archive"),
+        removed: await adapter.removeVaultFromList(sampleVault.id),
+        renamed: await adapter.renameVault(sampleVault.id, "EnkiPrime"),
+        revealed: await adapter.revealVaultInExplorer(sampleVault.id),
+    });
+
+    assert.deepEqual(await runParity(tauriAdapter), await runParity(httpAdapter));
+    assert.equal(await tauriAdapter.pickFolder("/home/stefan"), "/home/stefan/Drive/Collections");
+    assert.equal(await httpAdapter.pickFolder("/home/stefan"), null);
+    assert.deepEqual(
+        tauriCommands.map((entry) => entry.command),
+        [
+            "create_vault",
+            "list_vaults",
+            "move_vault",
+            "remove_vault_from_list",
+            "rename_vault",
+            "reveal_vault_in_explorer",
+            "pick_folder",
+        ]
+    );
+    assert.deepEqual(
+        httpRequests.map((entry) => `${entry.method} ${entry.routePath}`),
+        [
+            "POST /api/vaults/create",
+            "GET /api/vaults",
+            "POST /api/vaults/move",
+            "POST /api/vaults/remove",
+            "POST /api/vaults/rename",
+            "POST /api/vaults/reveal",
+        ]
+    );
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        for (const hostOnly of ["create_vault", "list_vaults", "rename_vault", "move_vault", "remove_vault_from_list"]) {
+            await assert.rejects(
+                () => adapter.call(hostOnly, {}),
+                (error) => error instanceof TransportError && error.code === "unknown_command"
+            );
+        }
+    }
+});
+
+test("reactive core event stream and closeVault parity across Tauri IPC and HTTP SSE", async () => {
+    const sampleEnvelope = {
+        event: {
+            documentId: "doc-live",
+            kind: "note",
+            relativePath: "notes/live.nom",
+            type: "document_created",
+        },
+        seq: 7,
+        source: "api",
+        vaultEpoch: 2,
+    };
+    const closedStatus = {
+        applicationName: "Stratomicon",
+        coreVersion: "0.1.0",
+        eventSeq: 8,
+        health: "ready",
+        mode: "local_vault",
+        vaultEpoch: 3,
+        vaultPath: null,
+        vaultState: "closed",
+    };
+
+    const tauriListeners = new Map();
+    let tauriUnlistened = false;
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command) {
+                if (command === "close_vault") {
+                    return structuredClone(closedStatus);
+                }
+                if (command === "get_server_status") {
+                    return {
+                        allowRemoteVaultSwitch: true,
+                        autoStart: false,
+                        bindAddress: "127.0.0.1:3847",
+                        listenAddress: "127.0.0.1:3847",
+                        mcpEnabled: true,
+                        mcpUrl: "http://127.0.0.1:3847/mcp",
+                        mode: "embedded",
+                        state: "running",
+                    };
+                }
+                throw { code: "unknown", message: "Unknown command." };
+            },
+        },
+        event: {
+            async listen(channel, callback) {
+                tauriListeners.set(channel, callback);
+                return () => {
+                    tauriUnlistened = true;
+                    tauriListeners.delete(channel);
+                };
+            },
+        },
+    });
+
+    const tauriEvents = [];
+    const unsubscribeTauri = tauriAdapter.subscribeEvents((envelope) => {
+        tauriEvents.push(envelope);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const emitTauri = tauriListeners.get("stratomicon://core-event");
+    assert.equal(typeof emitTauri, "function", "Tauri transport must listen on stratomicon://core-event");
+    emitTauri({ payload: structuredClone(sampleEnvelope) });
+    unsubscribeTauri();
+    assert.equal(tauriUnlistened, true, "unsubscribe must clean up Tauri event listener");
+
+    // HTTP SSE streaming + closeVault + reconnect tracking
+    const seenSseUrls = [];
+    const encoder = new TextEncoder();
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (url, init) => {
+            const parsed = new URL(url);
+            if (parsed.pathname === "/api/vault/close") {
+                return {
+                    ok: true,
+                    async json() {
+                        return structuredClone(closedStatus);
+                    },
+                };
+            }
+            if (parsed.pathname === "/api/server/status") {
+                return {
+                    ok: true,
+                    async json() {
+                        return {
+                            allowRemoteVaultSwitch: true,
+                            autoStart: false,
+                            bindAddress: "127.0.0.1:3847",
+                            listenAddress: "127.0.0.1:3847",
+                            mcpEnabled: true,
+                            mcpUrl: "http://127.0.0.1:3847/mcp",
+                            mode: "embedded",
+                            state: "running",
+                        };
+                    },
+                };
+            }
+            if (parsed.pathname === "/api/events") {
+                seenSseUrls.push(parsed.pathname + parsed.search);
+                const sseChunk = `id: 7\nevent: document_created\ndata: ${JSON.stringify(sampleEnvelope)}\n\n`;
+                let sent = false;
+                return {
+                    body: {
+                        getReader() {
+                            return {
+                                async cancel() {},
+                                async read() {
+                                    if (!sent) {
+                                        sent = true;
+                                        return { done: false, value: encoder.encode(sseChunk) };
+                                    }
+                                    return new Promise((resolve) => {
+                                        if (init.signal?.aborted) {
+                                            resolve({ done: true, value: undefined });
+                                            return;
+                                        }
+                                        init.signal?.addEventListener(
+                                            "abort",
+                                            () => resolve({ done: true, value: undefined }),
+                                            { once: true }
+                                        );
+                                    });
+                                },
+                            };
+                        },
+                    },
+                    ok: true,
+                };
+            }
+            throw new Error(`Unexpected URL ${url}`);
+        },
+    });
+
+    const httpEvents = [];
+    const unsubscribeHttp = httpAdapter.subscribeEvents(
+        (envelope) => {
+            httpEvents.push(envelope);
+        },
+        { retryDelayMs: 5, since: 6 }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    unsubscribeHttp();
+
+    assert.deepEqual(tauriEvents, [sampleEnvelope]);
+    assert.deepEqual(httpEvents, [sampleEnvelope]);
+    assert.equal(seenSseUrls[0], "/api/events?since=6");
+    assert.deepEqual(await tauriAdapter.closeVault(), await httpAdapter.closeVault());
+    assert.deepEqual(await tauriAdapter.getServerStatus(), await httpAdapter.getServerStatus());
+    assert.equal((await httpAdapter.getServerStatus()).allowRemoteVaultSwitch, true);
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        await assert.rejects(
+            () => adapter.call("close_vault", {}),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+    }
+});
+
+test("OS file/folder pickers, saveFile, platform capabilities, and openFileExternally: Tauri IPC normalization, HTTP no-op parity, and call() boundary enforcement", async () => {
+    const tauriInvocations = [];
+    const sampleCapabilities = {
+        externalOpenSupported: true,
+        fileChooserSupported: true,
+        folderPickerSupported: true,
+        iosArchitectedUntested: true,
+        platform: "linux",
+        revealInExplorerSupported: true,
+    };
+    let returnInvalidCapabilities = false;
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                tauriInvocations.push({ args, command });
+                switch (command) {
+                    case "get_platform_capabilities":
+                        return returnInvalidCapabilities
+                            ? { platform: "" }
+                            : structuredClone(sampleCapabilities);
+                    case "pick_file":
+                        if (args?.options?.title === "Cancel file") {
+                            return null;
+                        }
+                        if (args?.options?.title === "Android SAF") {
+                            return "content://com.android.externalstorage.documents/document/primary%3Anotes.nom";
+                        }
+                        if (args?.options?.title === "Fail picker") {
+                            throw {
+                                code: "file_picker_unavailable",
+                                message: "Native file chooser is unavailable on this system.",
+                            };
+                        }
+                        return "/home/stefan/vault/Welcome.nom";
+                    case "pick_files":
+                        if (args?.options?.title === "Cancel files") {
+                            return [];
+                        }
+                        if (args?.options?.title === "Null files") {
+                            return null;
+                        }
+                        if (args?.options?.title === "Bad payload") {
+                            return "not-an-array";
+                        }
+                        return ["/home/stefan/vault/One.nom", "", "   ", "/home/stefan/vault/Two.pdf"];
+                    case "pick_folder":
+                        if (args?.title === "Cancel folder") {
+                            return null;
+                        }
+                        return "/home/stefan/vault";
+                    case "save_file":
+                        if (args?.options?.title === "Cancel save") {
+                            return null;
+                        }
+                        return "/home/stefan/vault/Export.nom";
+                    case "open_file_externally":
+                        return null;
+                    default:
+                        throw { code: "unknown", message: "Unknown command." };
+                }
+            },
+        },
+    });
+
+    const capabilities = await tauriAdapter.getPlatformCapabilities();
+    assert.deepEqual(capabilities, sampleCapabilities);
+    returnInvalidCapabilities = true;
+    await assert.rejects(
+        () => tauriAdapter.getPlatformCapabilities(),
+        (error) => error instanceof TransportError && error.code === "invalid_response"
+    );
+    returnInvalidCapabilities = false;
+
+    const pickedDefault = await tauriAdapter.pickFile();
+    assert.equal(pickedDefault, "/home/stefan/vault/Welcome.nom");
+    assert.deepEqual(tauriInvocations[2], {
+        args: {
+            options: {
+                defaultFileName: null,
+                filters: [],
+                initialPath: null,
+                title: null,
+            },
+        },
+        command: "pick_file",
+    });
+
+    const pickedFiltered = await tauriAdapter.pickFile({
+        defaultFileName: "  Report.nom  ",
+        filters: [
+            { extensions: [" .nom ", "txt", "", 42], name: "  Nom notes  " },
+            { extensions: ["pdf"], name: "   " },
+            { extensions: [], name: "Empty" },
+        ],
+        initialPath: "  /home/stefan/vault  ",
+        title: "  Import note  ",
+    });
+    assert.equal(pickedFiltered, "/home/stefan/vault/Welcome.nom");
+    assert.deepEqual(tauriInvocations[3], {
+        args: {
+            options: {
+                defaultFileName: "Report.nom",
+                filters: [{ extensions: [".nom", "txt"], name: "Nom notes" }],
+                initialPath: "/home/stefan/vault",
+                title: "Import note",
+            },
+        },
+        command: "pick_file",
+    });
+
+    assert.equal(await tauriAdapter.pickFile({ title: "Cancel file" }), null);
+    assert.equal(
+        await tauriAdapter.pickFile({ title: "Android SAF" }),
+        "content://com.android.externalstorage.documents/document/primary%3Anotes.nom"
+    );
+    await assert.rejects(
+        () => tauriAdapter.pickFile({ title: "Fail picker" }),
+        (error) => error instanceof TransportError && error.code === "file_picker_unavailable"
+    );
+
+    const pickedMultiple = await tauriAdapter.pickFiles({
+        filters: [{ extensions: ["nom", "pdf"], name: "Documents" }],
+        initialPath: "/home/stefan/vault",
+        title: "Import files",
+    });
+    assert.deepEqual(pickedMultiple, ["/home/stefan/vault/One.nom", "/home/stefan/vault/Two.pdf"]);
+    assert.deepEqual(await tauriAdapter.pickFiles({ title: "Cancel files" }), []);
+    assert.deepEqual(await tauriAdapter.pickFiles({ title: "Null files" }), []);
+    await assert.rejects(
+        () => tauriAdapter.pickFiles({ title: "Bad payload" }),
+        (error) => error instanceof TransportError && error.code === "invalid_response"
+    );
+
+    const pickedFolder = await tauriAdapter.pickFolder("  /home/stefan  ", "  Select vault folder  ");
+    assert.equal(pickedFolder, "/home/stefan/vault");
+    assert.deepEqual(tauriInvocations[tauriInvocations.length - 1], {
+        args: {
+            initialPath: "/home/stefan",
+            title: "Select vault folder",
+        },
+        command: "pick_folder",
+    });
+    assert.equal(await tauriAdapter.pickFolder(null, "Cancel folder"), null);
+
+    const savedPath = await tauriAdapter.saveFile({
+        defaultFileName: "  Export.nom  ",
+        filters: [{ extensions: ["nom"], name: "Stratomicon notes" }],
+        initialPath: "/home/stefan/vault",
+        title: "Export note",
+    });
+    assert.equal(savedPath, "/home/stefan/vault/Export.nom");
+    assert.deepEqual(tauriInvocations[tauriInvocations.length - 1], {
+        args: {
+            options: {
+                defaultFileName: "Export.nom",
+                filters: [{ extensions: ["nom"], name: "Stratomicon notes" }],
+                initialPath: "/home/stefan/vault",
+                title: "Export note",
+            },
+        },
+        command: "save_file",
+    });
+    assert.equal(await tauriAdapter.saveFile({ title: "Cancel save" }), null);
+
+    // HTTP adapter must safely return browser fallback capabilities and null / [] without network calls.
+    let httpFetchCount = 0;
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (url) => {
+            httpFetchCount += 1;
+            const routePath = new URL(url).pathname;
+            if (routePath === "/api/files/open-externally") {
+                return {
+                    ok: true,
+                    async json() {
+                        return null;
+                    },
+                };
+            }
+            throw new Error(`Unexpected HTTP call: ${routePath}`);
+        },
+    });
+
+    assert.deepEqual(await httpAdapter.getPlatformCapabilities(), {
+        externalOpenSupported: false,
+        fileChooserSupported: false,
+        folderPickerSupported: false,
+        iosArchitectedUntested: true,
+        platform: "browser",
+        revealInExplorerSupported: false,
+    });
+    assert.equal(await httpAdapter.pickFile({ title: "Choose file" }), null);
+    assert.deepEqual(await httpAdapter.pickFiles({ title: "Choose files" }), []);
+    assert.equal(await httpAdapter.pickFolder("/home/stefan", "Select folder"), null);
+    assert.equal(await httpAdapter.saveFile({ defaultFileName: "out.nom" }), null);
+    assert.equal(httpFetchCount, 0, "HTTP pickers and capabilities must not issue network requests");
+
+    // open_file_externally remains allowed through transport.call() on both transports.
+    assert.equal(
+        await tauriAdapter.call("open_file_externally", { relativePath: "docs/paper.pdf" }),
+        null
+    );
+    assert.equal(
+        await httpAdapter.call("open_file_externally", { relativePath: "docs/paper.pdf" }),
+        null
+    );
+    assert.equal(httpFetchCount, 1);
+
+    // Native OS picker, capability, and explorer commands must stay blocked from untrusted transport.call().
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        for (const blockedCommand of [
+            "get_platform_capabilities",
+            "list_file_handlers",
+            "move_vault_file",
+            "pick_file",
+            "pick_files",
+            "pick_folder",
+            "reveal_file_in_explorer",
+            "reveal_vault_in_explorer",
+            "save_file",
+            "set_file_handler",
+        ]) {
+            await assert.rejects(
+                () => adapter.call(blockedCommand, {}),
+                (error) => error instanceof TransportError && error.code === "unknown_command",
+                `${adapter.kind} transport.call must reject blocked command ${blockedCommand}`
+            );
+        }
+    }
+});
+
+test("transport adapters maintain exact parity for file handling preferences and external_open payloads", async () => {
+    const sampleHandlers = [
+        {
+            availablePlugins: [
+                {
+                    handlerId: "plugin:pdf",
+                    origin: "core",
+                    pluginId: "pdf",
+                    pluginName: "PDF Viewer",
+                },
+            ],
+            configuredHandler: null,
+            defaultPluginId: "pdf",
+            effectiveHandler: "plugin:pdf",
+            extension: ".pdf",
+            isBinary: true,
+        },
+    ];
+    const updatedHandlers = [
+        {
+            ...sampleHandlers[0],
+            configuredHandler: "external",
+            effectiveHandler: "external",
+        },
+    ];
+    const binaryPayload = {
+        detectedType: "Binary file (.bin)",
+        extension: ".bin",
+        fileName: "archive.bin",
+        folderPath: "notes/daily",
+        isKnownExtension: true,
+        kind: "binary_unsupported",
+        relativePath: "notes/daily/archive.bin",
+        sizeBytes: 512,
+        syncRules: { pluginId: null, rules: { strategy: "binary_atomic" } },
+    };
+    const externalOpenPayload = {
+        detectedType: "PDF document (application/pdf)",
+        extension: ".pdf",
+        fileName: "spec.pdf",
+        folderPath: "notes/daily",
+        kind: "external_open",
+        relativePath: "notes/daily/spec.pdf",
+        sizeBytes: 1024,
+        syncRules: { pluginId: "pdf", rules: { strategy: "binary_atomic" } },
+    };
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                if (command === "list_file_handlers") {
+                    return sampleHandlers;
+                }
+                if (command === "set_file_handler") {
+                    assert.deepEqual(args, { extension: ".pdf", handler: "external" });
+                    return updatedHandlers;
+                }
+                if (command === "open_vault_file") {
+                    return args.relativePath.endsWith(".pdf") ? externalOpenPayload : binaryPayload;
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (url, init = {}) => {
+            const routePath = new URL(url).pathname;
+            const parsedBody = init.body ? JSON.parse(init.body) : null;
+            if (routePath === "/api/file-handlers" && init.method === "GET") {
+                return { ok: true, async json() { return sampleHandlers; } };
+            }
+            if (routePath === "/api/file-handlers/set" && init.method === "POST") {
+                assert.deepEqual(parsedBody, { extension: ".pdf", handler: "external" });
+                return { ok: true, async json() { return updatedHandlers; } };
+            }
+            if (routePath === "/api/files/open" && init.method === "POST") {
+                const payload = parsedBody.relativePath.endsWith(".pdf")
+                    ? externalOpenPayload
+                    : binaryPayload;
+                return { ok: true, async json() { return payload; } };
+            }
+            throw new Error(`Unexpected HTTP call: ${init.method} ${routePath}`);
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        assert.deepEqual(await adapter.listFileHandlers(), sampleHandlers);
+        assert.deepEqual(await adapter.setFileHandler(".pdf", "external"), updatedHandlers);
+        const openedBinary = await adapter.openVaultFile("notes/daily/archive.bin");
+        assert.equal(openedBinary.kind, "binary_unsupported");
+        assert.equal(openedBinary.folderPath, "notes/daily");
+        assert.equal(openedBinary.extension, ".bin");
+        assert.equal(openedBinary.isKnownExtension, true);
+
+        const openedExternal = await adapter.openVaultFile("notes/daily/spec.pdf");
+        assert.equal(openedExternal.kind, "external_open");
+        assert.equal(openedExternal.folderPath, "notes/daily");
+        assert.equal(openedExternal.extension, ".pdf");
+        assert.equal(openedExternal.fileName, "spec.pdf");
+    }
+});
+
+test("transport adapters normalize externalPluginsPath on runtime status across Tauri IPC and HTTP", async () => {
+    const openPayload = {
+        applicationName: "Stratomicon",
+        coreVersion: "0.1.0",
+        eventSeq: 4,
+        externalPluginsPath: "/vault/demo/.stratomicon/plugins",
+        health: "ready",
+        mode: "local_vault",
+        vaultEpoch: 2,
+        vaultPath: "/vault/demo",
+        vaultState: "open",
+    };
+    const closedPayload = {
+        applicationName: "Stratomicon",
+        coreVersion: "0.1.0",
+        eventSeq: 5,
+        externalPluginsPath: null,
+        health: "ready",
+        mode: "local_vault",
+        vaultEpoch: 3,
+        vaultPath: null,
+        vaultState: "closed",
+    };
+
+    let tauriClosed = false;
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command) {
+                if (command === "get_runtime_status") {
+                    return tauriClosed ? closedPayload : openPayload;
+                }
+                if (command === "close_vault") {
+                    tauriClosed = true;
+                    return closedPayload;
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+
+    let httpClosed = false;
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (url, init = {}) => {
+            const routePath = new URL(url).pathname;
+            if (routePath === "/api/runtime/status" && init.method === "GET") {
+                return { ok: true, async json() { return httpClosed ? closedPayload : openPayload; } };
+            }
+            if (routePath === "/api/vault/close" && init.method === "POST") {
+                httpClosed = true;
+                return { ok: true, async json() { return closedPayload; } };
+            }
+            throw new Error(`Unexpected HTTP call: ${init.method} ${routePath}`);
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        const openStatus = await adapter.getRuntimeStatus();
+        assert.equal(openStatus.externalPluginsPath, "/vault/demo/.stratomicon/plugins");
+        const closedStatus = await adapter.closeVault();
+        assert.equal(closedStatus.externalPluginsPath, null);
+    }
+});
+
+test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaultFile, and revealFileInExplorer", async () => {
+    const movedNonNom = {
+        document: null,
+        documentId: null,
+        fileName: "renamed.pdf",
+        isNom: false,
+        newRelativePath: "archive/renamed.pdf",
+        oldRelativePath: "notes/report.pdf",
+        sizeBytes: 2048,
+    };
+    const movedNom = {
+        document: {
+            backlinks: [],
+            document: { blocks: [], id: "doc-welcome", kind: "note", tags: [] },
+            outgoingLinks: [],
+            queryResults: [],
+            rawNom: "document \"doc-welcome\" {}\n",
+            relativePath: "archive/Welcome Renamed.nom",
+            stats: {
+                blockCount: 0,
+                brokenLinkCount: 0,
+                documentCount: 1,
+                linkCount: 0,
+                templateCount: 0,
+            },
+            title: "Welcome Renamed",
+        },
+        documentId: "doc-welcome",
+        fileName: "Welcome Renamed.nom",
+        isNom: true,
+        newRelativePath: "archive/Welcome Renamed.nom",
+        oldRelativePath: "Welcome.nom",
+        sizeBytes: 128,
+    };
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                if (command === "move_vault_file") {
+                    assert.deepEqual(args, {
+                        newRelativePath: "archive/renamed.pdf",
+                        oldRelativePath: "notes/report.pdf",
+                    });
+                    return movedNonNom;
+                }
+                if (command === "plugin_move_vault_file") {
+                    assert.deepEqual(args, {
+                        newRelativePath: "archive/Welcome Renamed.nom",
+                        oldRelativePath: "Welcome.nom",
+                        pluginId: "app-base",
+                    });
+                    return movedNom;
+                }
+                if (command === "reveal_file_in_explorer") {
+                    assert.deepEqual(args, { relativePath: "archive/renamed.pdf" });
+                    return null;
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (url, init = {}) => {
+            const routePath = new URL(url).pathname;
+            const parsedBody = init.body ? JSON.parse(init.body) : null;
+            if (routePath === "/api/files/move" && init.method === "POST") {
+                assert.deepEqual(parsedBody, {
+                    newRelativePath: "archive/renamed.pdf",
+                    oldRelativePath: "notes/report.pdf",
+                });
+                return { ok: true, async json() { return movedNonNom; } };
+            }
+            if (routePath === "/api/plugins/files/move" && init.method === "POST") {
+                assert.deepEqual(parsedBody, {
+                    newRelativePath: "archive/Welcome Renamed.nom",
+                    oldRelativePath: "Welcome.nom",
+                    pluginId: "app-base",
+                });
+                return { ok: true, async json() { return movedNom; } };
+            }
+            if (routePath === "/api/files/reveal" && init.method === "POST") {
+                assert.deepEqual(parsedBody, { relativePath: "archive/renamed.pdf" });
+                return { ok: true, async json() { return null; } };
+            }
+            throw new Error(`Unexpected HTTP call: ${init.method} ${routePath}`);
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        const directMoved = await adapter.moveVaultFile("notes/report.pdf", "archive/renamed.pdf");
+        assert.deepEqual(directMoved, movedNonNom);
+
+        const pluginMoved = await adapter.pluginMoveVaultFile(
+            "app-base",
+            "Welcome.nom",
+            "archive/Welcome Renamed.nom"
+        );
+        assert.equal(pluginMoved.isNom, true);
+        assert.equal(pluginMoved.documentId, "doc-welcome");
+        assert.equal(pluginMoved.document?.title, "Welcome Renamed");
+
+        const calledMoved = await adapter.call("plugin_move_vault_file", {
+            newRelativePath: "archive/Welcome Renamed.nom",
+            oldRelativePath: "Welcome.nom",
+            pluginId: "app-base",
+        });
+        assert.equal(calledMoved.newRelativePath, "archive/Welcome Renamed.nom");
+
+        assert.equal(await adapter.revealFileInExplorer("archive/renamed.pdf"), null);
+    }
+});
+
+test("transport adapters maintain exact parity for renameFolder, pluginRenameFolder, error codes, and payload guards", async () => {
+    const renamedPayload = {
+        folders: ["initiatives", "initiatives/q4", "templates"],
+        movedDocumentCount: 2,
+        newRelativePath: "initiatives",
+        oldRelativePath: "projects",
+    };
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                if (command === "rename_folder") {
+                    if (args.newName === "templates") {
+                        throw {
+                            code: "folder_already_exists",
+                            message: "A folder with that name already exists in this location.",
+                        };
+                    }
+                    if (args.newName === "README") {
+                        throw {
+                            code: "target_path_is_file",
+                            message: "A file with that name already exists in this location.",
+                        };
+                    }
+                    if (args.newName === "__malformed__") {
+                        return { folders: "not-an-array", movedDocumentCount: -1 };
+                    }
+                    assert.deepEqual(args, {
+                        newName: "initiatives",
+                        oldRelativePath: "projects",
+                    });
+                    return renamedPayload;
+                }
+                if (command === "plugin_rename_folder") {
+                    assert.deepEqual(args, {
+                        newName: "initiatives",
+                        oldRelativePath: "projects",
+                        pluginId: "app-base",
+                    });
+                    return renamedPayload;
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (url, init = {}) => {
+            const routePath = new URL(url).pathname;
+            const parsedBody = init.body ? JSON.parse(init.body) : null;
+            if (routePath === "/api/folders/rename" && init.method === "POST") {
+                if (parsedBody.newName === "templates") {
+                    return {
+                        ok: false,
+                        status: 409,
+                        async json() {
+                            return {
+                                code: "folder_already_exists",
+                                message: "A folder with that name already exists in this location.",
+                            };
+                        },
+                    };
+                }
+                if (parsedBody.newName === "README") {
+                    return {
+                        ok: false,
+                        status: 409,
+                        async json() {
+                            return {
+                                code: "target_path_is_file",
+                                message: "A file with that name already exists in this location.",
+                            };
+                        },
+                    };
+                }
+                if (parsedBody.newName === "__malformed__") {
+                    return {
+                        ok: true,
+                        async json() {
+                            return { folders: "not-an-array", movedDocumentCount: -1 };
+                        },
+                    };
+                }
+                assert.deepEqual(parsedBody, {
+                    newName: "initiatives",
+                    oldRelativePath: "projects",
+                });
+                return { ok: true, async json() { return renamedPayload; } };
+            }
+            if (routePath === "/api/plugins/folders/rename" && init.method === "POST") {
+                assert.deepEqual(parsedBody, {
+                    newName: "initiatives",
+                    oldRelativePath: "projects",
+                    pluginId: "app-base",
+                });
+                return { ok: true, async json() { return renamedPayload; } };
+            }
+            throw new Error(`Unexpected HTTP call: ${init.method} ${routePath}`);
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        const directRenamed = await adapter.renameFolder("projects", "initiatives");
+        assert.deepEqual(directRenamed, renamedPayload);
+
+        const pluginRenamed = await adapter.pluginRenameFolder("app-base", "projects", "initiatives");
+        assert.deepEqual(pluginRenamed, renamedPayload);
+
+        const calledRenamed = await adapter.call("plugin_rename_folder", {
+            newName: "initiatives",
+            oldRelativePath: "projects",
+            pluginId: "app-base",
+        });
+        assert.deepEqual(calledRenamed, renamedPayload);
+
+        await assert.rejects(
+            () =>
+                adapter.call("rename_folder", {
+                    newName: "initiatives",
+                    oldRelativePath: "projects",
+                }),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+        await assert.rejects(
+            () => adapter.renameFolder("projects", "templates"),
+            (error) =>
+                error instanceof TransportError && error.code === "folder_already_exists"
+        );
+        await assert.rejects(
+            () => adapter.renameFolder("projects", "README"),
+            (error) =>
+                error instanceof TransportError && error.code === "target_path_is_file"
+        );
+        await assert.rejects(
+            () => adapter.renameFolder("projects", "__malformed__"),
+            (error) => error instanceof TransportError && error.code === "invalid_response"
+        );
+    }
+});
+
+test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, HTTPS tauri.localhost, and Linux", () => {
+    const tauriStub = {
+        core: {
+            async invoke() {
+                return null;
+            },
+        },
+    };
+
+    const androidTransport = createTauriTransport(tauriStub, {
+        location: { hostname: "tauri.localhost", protocol: "http:" },
+        navigator: {
+            userAgent:
+                "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+        },
+    });
+    assert.equal(
+        androidTransport.resolvePluginAssetUrl("app-base", "ui/app-base.js"),
+        "http://stratomicon-plugin.localhost/plugins/app-base/ui/app-base.js"
+    );
+    assert.equal(
+        androidTransport.resolveVaultFileUrl("docs/manual.pdf"),
+        "http://stratomicon-plugin.localhost/vault/docs/manual.pdf"
+    );
+
+    const androidUaOnlyTransport = createTauriTransport(tauriStub, {
+        navigator: {
+            userAgent: "Mozilla/5.0 (Linux; Android 14; Generic) AppleWebKit/537.36",
+        },
+    });
+    assert.equal(
+        androidUaOnlyTransport.resolvePluginAssetUrl("app-log", "ui/app-log.js"),
+        "http://stratomicon-plugin.localhost/plugins/app-log/ui/app-log.js"
+    );
+
+    const httpsTauriTransport = createTauriTransport(tauriStub, {
+        location: { hostname: "tauri.localhost", protocol: "https:" },
+        navigator: {
+            userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9)",
+        },
+    });
+    assert.equal(
+        httpsTauriTransport.resolvePluginAssetUrl("pdf", "ui/pdf-viewer.js"),
+        "https://stratomicon-plugin.localhost/plugins/pdf/ui/pdf-viewer.js"
+    );
+
+    const windowsTransport = createTauriTransport(tauriStub, {
+        navigator: {
+            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
+    });
+    assert.equal(
+        windowsTransport.resolvePluginAssetUrl("app-base", "ui/app-base.js"),
+        "http://stratomicon-plugin.localhost/plugins/app-base/ui/app-base.js"
+    );
+
+    const linuxTransport = createTauriTransport(tauriStub, {
+        location: { hostname: "localhost", protocol: "tauri:" },
+        navigator: {
+            userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15",
+        },
+    });
+    assert.equal(
+        linuxTransport.resolvePluginAssetUrl("app-base", "ui/app-base.js"),
+        "stratomicon-plugin://localhost/plugins/app-base/ui/app-base.js"
+    );
+});

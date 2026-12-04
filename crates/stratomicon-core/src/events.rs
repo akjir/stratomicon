@@ -1,0 +1,622 @@
+//! Bounded, `std`-only domain event bus for `stratomicon-core` state transitions.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use crate::config::ConfigScope;
+use crate::error::CoreError;
+use crate::model::{DocumentKind, IndexStats};
+
+/// Maximum concurrent synchronous event subscribers registered on a single [`crate::CoreApi`].
+pub const MAX_EVENT_SUBSCRIBERS: usize = 64;
+
+/// Maximum committed event envelopes retained in memory for sequence replay.
+pub const MAX_RETAINED_EVENTS: usize = 512;
+
+/// Typed domain event emitted whenever `stratomicon-core` commits a state transition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CoreEvent {
+    /// One or more configuration options changed in `config.nom`.
+    ConfigChanged {
+        /// Option keys changed inside `scope` (empty when raw `config.nom` was replaced).
+        keys: Vec<String>,
+        /// Target configuration scope (`section` or `plugin`).
+        scope: ConfigScope,
+    },
+    /// A new `.nom` document was created and indexed.
+    DocumentCreated {
+        /// Stable path-independent document identifier.
+        document_id: String,
+        /// Created document classification (`note` or `template`).
+        kind: DocumentKind,
+        /// Normalized relative `.nom` file path inside the active vault.
+        relative_path: String,
+    },
+    /// A `.nom` document was deleted from disk and removed from the `SQLite` index.
+    DocumentDeleted {
+        /// Stable identifier of the deleted document.
+        document_id: String,
+        /// Normalized relative path previously occupied by the document.
+        relative_path: String,
+    },
+    /// A `.nom` document was moved or renamed while preserving its stable identifier.
+    DocumentMoved {
+        /// Stable path-independent document identifier.
+        document_id: String,
+        /// Normalized relative path after moving.
+        new_relative_path: String,
+        /// Normalized relative path before moving.
+        old_relative_path: String,
+    },
+    /// An existing `.nom` document's content or metadata was saved and re-indexed.
+    DocumentUpdated {
+        /// Stable path-independent document identifier.
+        document_id: String,
+        /// Normalized relative `.nom` file path inside the active vault.
+        relative_path: String,
+    },
+    /// A new non-hidden folder was created inside the active vault.
+    FolderCreated {
+        /// Normalized relative folder path inside the active vault.
+        relative_path: String,
+    },
+    /// A non-hidden folder was renamed inside the active vault.
+    FolderRenamed {
+        /// Normalized relative folder path after renaming.
+        new_relative_path: String,
+        /// Normalized relative folder path before renaming.
+        old_relative_path: String,
+    },
+    /// The disposable `SQLite` index was rebuilt from canonical `.nom` files.
+    IndexRebuilt {
+        /// Refreshed aggregate index statistics.
+        stats: IndexStats,
+    },
+    /// Diagnostic log buffer and local daily log files were cleared.
+    LogsCleared,
+    /// A diagnostic log entry was recorded into the active log stream.
+    LogsUpdated {
+        /// Current count of `[ERROR]` and `[CRASH]` entries.
+        error_count: usize,
+        /// Monotonic log revision counter.
+        revision: u64,
+        /// Current count of recorded diagnostic entries.
+        total_entries: usize,
+        /// Current count of `[WARN]` entries.
+        warning_count: usize,
+    },
+    /// Active plugin descriptors, loaded external plugins, or WASM policy state changed.
+    PluginsChanged,
+    /// Consumer missed retained events and must reload full snapshots from `CoreApi`.
+    ResyncRequired {
+        /// Machine-readable reason code explaining why full resynchronization is needed.
+        reason: String,
+    },
+    /// The previously active vault finished unloading all vault-scoped resources.
+    VaultClosed {
+        /// Normalized path of the vault that was closed.
+        previous_vault_path: String,
+    },
+    /// The currently active vault is beginning deterministic teardown before closing or switching.
+    VaultClosing {
+        /// Normalized path of the vault being unloaded.
+        vault_path: String,
+    },
+    /// A non-`.nom` vault file was created, modified, or deleted.
+    VaultFileChanged {
+        /// Kind of filesystem change observed or committed.
+        change_kind: VaultFileChangeKind,
+        /// Normalized relative vault file path.
+        relative_path: String,
+    },
+    /// A non-`.nom` vault file was moved or renamed inside the active vault.
+    VaultFileMoved {
+        /// Normalized relative vault file path after moving or renaming.
+        new_relative_path: String,
+        /// Normalized relative vault file path before moving or renaming.
+        old_relative_path: String,
+    },
+    /// A vault finished opening, indexing, and loading its external plugins.
+    VaultOpened {
+        /// Aggregate `SQLite` index statistics for the newly opened vault.
+        stats: IndexStats,
+        /// Registered stable vault identifier when present in `section "vaults"`.
+        vault_id: Option<String>,
+        /// Normalized directory path of the newly opened vault.
+        vault_path: String,
+    },
+    /// The known-vault registry in `section "vaults"` changed (create, rename, move, remove, switch).
+    VaultRegistryChanged,
+}
+
+impl CoreEvent {
+    /// Returns the canonical `snake_case` event discriminator used across IPC and SSE transports.
+    #[must_use]
+    pub const fn event_type(&self) -> &'static str {
+        match self {
+            Self::ConfigChanged { .. } => "config_changed",
+            Self::DocumentCreated { .. } => "document_created",
+            Self::DocumentDeleted { .. } => "document_deleted",
+            Self::DocumentMoved { .. } => "document_moved",
+            Self::DocumentUpdated { .. } => "document_updated",
+            Self::FolderCreated { .. } => "folder_created",
+            Self::FolderRenamed { .. } => "folder_renamed",
+            Self::IndexRebuilt { .. } => "index_rebuilt",
+            Self::LogsCleared => "logs_cleared",
+            Self::LogsUpdated { .. } => "logs_updated",
+            Self::PluginsChanged => "plugins_changed",
+            Self::ResyncRequired { .. } => "resync_required",
+            Self::VaultClosed { .. } => "vault_closed",
+            Self::VaultClosing { .. } => "vault_closing",
+            Self::VaultFileChanged { .. } => "vault_file_changed",
+            Self::VaultFileMoved { .. } => "vault_file_moved",
+            Self::VaultOpened { .. } => "vault_opened",
+            Self::VaultRegistryChanged => "vault_registry_changed",
+        }
+    }
+}
+
+/// Ordered, sequence-numbered domain event envelope emitted by [`crate::CoreApi`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoreEventEnvelope {
+    /// Typed domain event payload.
+    pub event: CoreEvent,
+    /// Monotonic event sequence number starting at 1.
+    pub seq: u64,
+    /// Origin category that triggered the state transition.
+    pub source: MutationSource,
+    /// Active vault lifecycle epoch at the time this event was committed.
+    pub vault_epoch: u64,
+}
+
+/// Non-blocking synchronous observer callback registered on [`crate::CoreApi`].
+///
+/// Implementations must forward events asynchronously (for example into a channel or IPC emitter)
+/// and must never re-lock `CoreApi` synchronously inside the callback.
+pub type EventCallback = Arc<dyn Fn(&CoreEventEnvelope) + Send + Sync>;
+
+/// Outcome of querying [`crate::CoreApi::events_since`] for sequence-based replay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EventReplay {
+    /// All events strictly newer than the requested sequence number were available in memory.
+    Events(Vec<CoreEventEnvelope>),
+    /// Requested sequence fell outside the retained ring buffer or exceeded core's current sequence.
+    ResyncRequired {
+        /// Latest event sequence currently committed by core.
+        current_seq: u64,
+        /// Machine-readable reason code (`event_buffer_lagged` or `sequence_ahead_of_core`).
+        reason: &'static str,
+    },
+}
+
+/// Opaque handle identifying one registered event subscriber on [`crate::CoreApi`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct EventSubscriptionId(u64);
+
+impl EventSubscriptionId {
+    /// Creates a subscription identifier from a positive monotonic sequence number.
+    #[must_use]
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Returns the numeric identifier value.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Outcome returned after reconciling an externally modified vault file path against disk and `SQLite`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExternalFileReconcileOutcome {
+    /// A new external `.nom` file was parsed, indexed, and announced.
+    DocumentCreated {
+        /// Stable identifier of the discovered document.
+        document_id: String,
+        /// Normalized relative `.nom` file path.
+        relative_path: String,
+    },
+    /// A previously indexed `.nom` file disappeared from disk and was removed from the index.
+    DocumentDeleted {
+        /// Stable identifier of the removed document.
+        document_id: String,
+        /// Normalized relative `.nom` file path.
+        relative_path: String,
+    },
+    /// An existing document identifier appeared at a new `.nom` path and was updated in the index.
+    DocumentMoved {
+        /// Stable identifier of the relocated document.
+        document_id: String,
+        /// Normalized relative path after relocation.
+        new_relative_path: String,
+        /// Normalized relative path before relocation.
+        old_relative_path: String,
+    },
+    /// An existing `.nom` document changed on disk and was re-indexed.
+    DocumentUpdated {
+        /// Stable identifier of the updated document.
+        document_id: String,
+        /// Normalized relative `.nom` file path.
+        relative_path: String,
+    },
+    /// A non-`.nom` vault file was created, modified, or deleted on disk.
+    FileChanged {
+        /// Observed change kind (`created`, `modified`, or `deleted`).
+        change_kind: VaultFileChangeKind,
+        /// Normalized relative vault file path.
+        relative_path: String,
+    },
+    /// The external path did not match any existing file or indexed document.
+    Unchanged,
+}
+
+/// Identifies the subsystem or transport origin that initiated a committed core mutation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MutationSource {
+    /// HTTP REST API request handled by `stratomicon-server`.
+    Api,
+    /// Internal `stratomicon-core` lifecycle or startup action.
+    Core,
+    /// Local filesystem watcher detecting external edits inside the vault directory.
+    FileWatcher,
+    /// Model Context Protocol tool invocation.
+    Mcp,
+    /// `WebDAV` synchronization engine (`stratomicon-sync`).
+    Sync,
+    /// Local desktop or mobile GUI action over Tauri IPC.
+    Ui,
+}
+
+impl MutationSource {
+    /// Returns the canonical lowercase identifier for wire serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Core => "core",
+            Self::FileWatcher => "file_watcher",
+            Self::Mcp => "mcp",
+            Self::Sync => "sync",
+            Self::Ui => "ui",
+        }
+    }
+}
+
+/// Classifies filesystem-level changes to non-`.nom` files inside an active vault.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum VaultFileChangeKind {
+    /// A new file appeared inside the vault.
+    Created,
+    /// An existing file was deleted from disk.
+    Deleted,
+    /// An existing file's content was updated on disk.
+    Modified,
+}
+
+impl VaultFileChangeKind {
+    /// Returns the canonical lowercase identifier for wire serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Deleted => "deleted",
+            Self::Modified => "modified",
+        }
+    }
+}
+
+/// Bounded in-memory event ring buffer and non-blocking synchronous subscriber registry.
+pub(crate) struct EventBus {
+    history: VecDeque<CoreEventEnvelope>,
+    next_seq: u64,
+    next_subscriber_id: u64,
+    subscribers: Vec<EventSubscriber>,
+}
+
+impl EventBus {
+    /// Creates an empty event bus starting at sequence `0` with bounded pre-allocated storage.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            history: VecDeque::with_capacity(MAX_RETAINED_EVENTS),
+            next_seq: 1,
+            next_subscriber_id: 1,
+            subscribers: Vec::new(),
+        }
+    }
+
+    /// Returns the sequence number of the most recently committed event (`0` if none emitted yet).
+    #[must_use]
+    pub(crate) const fn current_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    /// Commits one domain event, stores it in the bounded ring buffer, and notifies all subscribers.
+    pub(crate) fn emit(
+        &mut self,
+        vault_epoch: u64,
+        source: MutationSource,
+        event: CoreEvent,
+    ) -> CoreEventEnvelope {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let envelope = CoreEventEnvelope {
+            event,
+            seq,
+            source,
+            vault_epoch,
+        };
+        if self.history.len() >= MAX_RETAINED_EVENTS {
+            let _ = self.history.pop_front();
+        }
+        self.history.push_back(envelope.clone());
+
+        for subscriber in &self.subscribers {
+            (subscriber.callback)(&envelope);
+        }
+        envelope
+    }
+
+    /// Replays all retained events with `seq > last_seq` or signals resynchronization when lagged.
+    #[must_use]
+    pub(crate) fn events_since(&self, last_seq: u64) -> EventReplay {
+        let current = self.current_seq();
+        if last_seq == current {
+            return EventReplay::Events(Vec::new());
+        }
+        if last_seq > current {
+            return EventReplay::ResyncRequired {
+                current_seq: current,
+                reason: "sequence_ahead_of_core",
+            };
+        }
+
+        let Some(oldest) = self.history.front() else {
+            return EventReplay::ResyncRequired {
+                current_seq: current,
+                reason: "event_buffer_lagged",
+            };
+        };
+        if last_seq.saturating_add(1) < oldest.seq {
+            return EventReplay::ResyncRequired {
+                current_seq: current,
+                reason: "event_buffer_lagged",
+            };
+        }
+
+        let remaining = usize::try_from(current.saturating_sub(last_seq)).unwrap_or(0);
+        let mut replayed = Vec::with_capacity(remaining.min(MAX_RETAINED_EVENTS));
+        for envelope in &self.history {
+            if envelope.seq > last_seq {
+                replayed.push(envelope.clone());
+            }
+        }
+        EventReplay::Events(replayed)
+    }
+
+    /// Registers a non-blocking observer callback up to [`MAX_EVENT_SUBSCRIBERS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::EventSubscriberLimitExceeded`] when the subscriber cap is reached.
+    pub(crate) fn subscribe(
+        &mut self,
+        callback: EventCallback,
+    ) -> Result<EventSubscriptionId, CoreError> {
+        if self.subscribers.len() >= MAX_EVENT_SUBSCRIBERS {
+            return Err(CoreError::EventSubscriberLimitExceeded {
+                max_subscribers: MAX_EVENT_SUBSCRIBERS,
+            });
+        }
+        let id = EventSubscriptionId::new(self.next_subscriber_id);
+        self.next_subscriber_id = self.next_subscriber_id.saturating_add(1);
+        self.subscribers.push(EventSubscriber { callback, id });
+        Ok(id)
+    }
+
+    /// Removes a previously registered subscriber, returning `true` when found and removed.
+    pub(crate) fn unsubscribe(&mut self, subscription_id: EventSubscriptionId) -> bool {
+        let before = self.subscribers.len();
+        self.subscribers
+            .retain(|subscriber| subscriber.id != subscription_id);
+        self.subscribers.len() != before
+    }
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Internal subscriber entry pairing an opaque handle with its non-blocking callback.
+struct EventSubscriber {
+    callback: EventCallback,
+    id: EventSubscriptionId,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_document_and_log_events(stats: IndexStats) -> Vec<(CoreEvent, &'static str)> {
+        vec![
+            (
+                CoreEvent::ConfigChanged {
+                    keys: vec!["theme".to_owned()],
+                    scope: ConfigScope::Module("global".to_owned()),
+                },
+                "config_changed",
+            ),
+            (
+                CoreEvent::DocumentCreated {
+                    document_id: "doc-1".to_owned(),
+                    kind: DocumentKind::Note,
+                    relative_path: "a.nom".to_owned(),
+                },
+                "document_created",
+            ),
+            (
+                CoreEvent::DocumentDeleted {
+                    document_id: "doc-1".to_owned(),
+                    relative_path: "a.nom".to_owned(),
+                },
+                "document_deleted",
+            ),
+            (
+                CoreEvent::DocumentMoved {
+                    document_id: "doc-1".to_owned(),
+                    new_relative_path: "b.nom".to_owned(),
+                    old_relative_path: "a.nom".to_owned(),
+                },
+                "document_moved",
+            ),
+            (
+                CoreEvent::DocumentUpdated {
+                    document_id: "doc-1".to_owned(),
+                    relative_path: "b.nom".to_owned(),
+                },
+                "document_updated",
+            ),
+            (
+                CoreEvent::FolderCreated {
+                    relative_path: "inbox".to_owned(),
+                },
+                "folder_created",
+            ),
+            (
+                CoreEvent::FolderRenamed {
+                    new_relative_path: "work".to_owned(),
+                    old_relative_path: "inbox".to_owned(),
+                },
+                "folder_renamed",
+            ),
+            (CoreEvent::IndexRebuilt { stats }, "index_rebuilt"),
+            (CoreEvent::LogsCleared, "logs_cleared"),
+            (
+                CoreEvent::LogsUpdated {
+                    error_count: 0,
+                    revision: 1,
+                    total_entries: 1,
+                    warning_count: 0,
+                },
+                "logs_updated",
+            ),
+        ]
+    }
+
+    fn sample_vault_and_file_events(stats: IndexStats) -> Vec<(CoreEvent, &'static str)> {
+        vec![
+            (CoreEvent::PluginsChanged, "plugins_changed"),
+            (
+                CoreEvent::ResyncRequired {
+                    reason: "event_buffer_lagged".to_owned(),
+                },
+                "resync_required",
+            ),
+            (
+                CoreEvent::VaultClosed {
+                    previous_vault_path: "/tmp/a".to_owned(),
+                },
+                "vault_closed",
+            ),
+            (
+                CoreEvent::VaultClosing {
+                    vault_path: "/tmp/a".to_owned(),
+                },
+                "vault_closing",
+            ),
+            (
+                CoreEvent::VaultFileChanged {
+                    change_kind: VaultFileChangeKind::Created,
+                    relative_path: "notes.txt".to_owned(),
+                },
+                "vault_file_changed",
+            ),
+            (
+                CoreEvent::VaultFileMoved {
+                    new_relative_path: "archive/notes.txt".to_owned(),
+                    old_relative_path: "notes.txt".to_owned(),
+                },
+                "vault_file_moved",
+            ),
+            (
+                CoreEvent::VaultOpened {
+                    stats,
+                    vault_id: Some("vlt-1".to_owned()),
+                    vault_path: "/tmp/a".to_owned(),
+                },
+                "vault_opened",
+            ),
+            (CoreEvent::VaultRegistryChanged, "vault_registry_changed"),
+        ]
+    }
+
+    fn sample_core_events() -> Vec<(CoreEvent, &'static str)> {
+        let stats = IndexStats {
+            block_count: 1,
+            broken_link_count: 0,
+            document_count: 1,
+            link_count: 0,
+            template_count: 0,
+        };
+        let mut events = sample_document_and_log_events(stats);
+        events.extend(sample_vault_and_file_events(stats));
+        events
+    }
+
+    #[test]
+    fn event_discriminators_and_source_names_are_exhaustive_and_lowercase() {
+        for (event, expected) in sample_core_events() {
+            assert_eq!(event.event_type(), expected);
+        }
+
+        assert_eq!(MutationSource::Api.as_str(), "api");
+        assert_eq!(MutationSource::Core.as_str(), "core");
+        assert_eq!(MutationSource::FileWatcher.as_str(), "file_watcher");
+        assert_eq!(MutationSource::Mcp.as_str(), "mcp");
+        assert_eq!(MutationSource::Sync.as_str(), "sync");
+        assert_eq!(MutationSource::Ui.as_str(), "ui");
+        assert_eq!(VaultFileChangeKind::Created.as_str(), "created");
+        assert_eq!(VaultFileChangeKind::Deleted.as_str(), "deleted");
+        assert_eq!(VaultFileChangeKind::Modified.as_str(), "modified");
+    }
+
+    #[test]
+    fn event_bus_enforces_exact_ring_buffer_and_subscriber_limits() {
+        let mut bus = EventBus::new();
+        assert_eq!(bus.current_seq(), 0);
+        assert_eq!(bus.events_since(0), EventReplay::Events(Vec::new()));
+        assert!(matches!(
+            bus.events_since(1),
+            EventReplay::ResyncRequired {
+                current_seq: 0,
+                reason: "sequence_ahead_of_core"
+            }
+        ));
+
+        for _ in 0..MAX_RETAINED_EVENTS {
+            let _ = bus.emit(1, MutationSource::Core, CoreEvent::PluginsChanged);
+        }
+        assert_eq!(bus.current_seq(), MAX_RETAINED_EVENTS as u64);
+        assert!(matches!(
+            bus.events_since(0),
+            EventReplay::Events(ref list) if list.len() == MAX_RETAINED_EVENTS
+        ));
+
+        let _ = bus.emit(1, MutationSource::Core, CoreEvent::PluginsChanged);
+        assert!(matches!(
+            bus.events_since(0),
+            EventReplay::ResyncRequired {
+                reason: "event_buffer_lagged",
+                ..
+            }
+        ));
+        assert!(matches!(
+            bus.events_since(1),
+            EventReplay::Events(ref list)
+                if list.len() == MAX_RETAINED_EVENTS && list[0].seq == 2
+        ));
+    }
+}

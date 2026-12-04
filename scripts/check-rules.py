@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Automated Stratomicon hygiene, boundary, DAG, and contract parity checker.
+
+Enforces mechanical AGENTS.md, rust-standards, and javascript-standards rules
+in a single fast pass using Python stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SKIP_DIRS = {".git", "target", "node_modules", ".cargo", "gen", "build", "dist", "__pycache__"}
+TEXT_EXTENSIONS = {
+    ".rs",
+    ".js",
+    ".mjs",
+    ".css",
+    ".html",
+    ".md",
+    ".nom",
+    ".sh",
+    ".py",
+    ".toml",
+    ".json",
+    ".ts",
+}
+CORE_LIB_CRATES = (
+    "crates/stratomicon-library/src",
+    "crates/stratomicon-plugin/src",
+    "crates/stratomicon-core/src",
+    "crates/stratomicon-protocol/src",
+)
+MAX_AGENTS_MD_BYTES = 24_000
+ADVISORY_PROD_LINE_LIMIT = 900
+
+RUST_DEBUG_MACRO_RE = re.compile(r"\b(?:println|eprintln|dbg)!")
+RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
+JS_FORBIDDEN_SINKS = (
+    (re.compile(r"\.innerHTML\b"), "forbidden DOM sink .innerHTML"),
+    (re.compile(r"\.outerHTML\b"), "forbidden DOM sink .outerHTML"),
+    (re.compile(r"\.insertAdjacentHTML\s*\("), "forbidden DOM sink .insertAdjacentHTML"),
+    (re.compile(r"\bdocument\.write(?:ln)?\s*\("), "forbidden DOM sink document.write"),
+    (re.compile(r"\beval\s*\("), "forbidden dynamic code eval()"),
+    (re.compile(r"\bnew\s+Function\s*\("), "forbidden dynamic code new Function()"),
+    (re.compile(r"^\s*export\s+\*\s+from\b", re.MULTILINE), "forbidden barrel export * from"),
+    (re.compile(r"\bconsole\.(?:log|info)\s*\("), "forbidden console.log/console.info"),
+)
+JS_TRANSPORT_LEAKS = (
+    (re.compile(r"__TAURI(?:_INTERNALS)?__"), "direct Tauri global outside frontend/transport*.js"),
+    (re.compile(r"(?<![.\w])fetch\s*\("), "direct fetch() outside frontend/transport*.js"),
+)
+JS_IMPORT_RE = re.compile(
+    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]"""
+)
+TAURI_COMMAND_RE = re.compile(
+    r"#\[tauri::command\][\s\S]{0,240}?(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+(\w+)\s*\("
+)
+TRANSPORT_TAURI_CALL_RE = re.compile(r"""(?:invoke|invokeTauri|dispatchTransportCall)\s*\([\s\S]{0,120}?['"]([a-z0-9_]+)['"]""")
+TRANSPORT_INVOKE_CMD_RE = re.compile(r"""invoke\s*\(\s*['"]([a-z0-9_]+)['"]""")
+
+
+def iter_workspace_files() -> list[pathlib.Path]:
+    """Collects sorted regular workspace files while skipping build and VCS trees."""
+    collected: list[pathlib.Path] = []
+    stack = [ROOT]
+    while stack:
+        current = stack.pop()
+        for entry in sorted(current.iterdir()):
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if entry.name not in SKIP_DIRS:
+                    stack.append(entry)
+            elif entry.is_file():
+                collected.append(entry)
+    collected.sort()
+    return collected
+
+
+def split_rust_production_lines(text: str) -> list[str]:
+    """Returns lines before the first top-level #[cfg(test)] block."""
+    match = re.search(r"(?m)^#\[cfg\(test\)\]", text)
+    prod_text = text[: match.start()] if match else text
+    return prod_text.splitlines()
+
+
+def strip_js_comments_and_strings(line: str) -> str:
+    """Removes single-line comments to reduce false positives on prose comments."""
+    idx = line.find("//")
+    if idx >= 0 and "://" not in line[max(0, idx - 5) : idx + 3]:
+        return line[:idx]
+    return line
+
+
+def check_file_hygiene(files: list[pathlib.Path], errors: list[str]) -> None:
+    """Enforces LF line endings, trailing EOF newline, and zero trailing whitespace."""
+    for path in files:
+        if path.suffix not in TEXT_EXTENSIONS:
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        raw = path.read_bytes()
+        if not raw:
+            continue
+        if b"\r\n" in raw:
+            errors.append(f"{rel}: contains CRLF line endings")
+        if not raw.endswith(b"\n"):
+            errors.append(f"{rel}: missing trailing EOF newline")
+        text = raw.decode("utf-8", errors="replace")
+        for line_no, line in enumerate(text.splitlines(), 1):
+            if line.endswith((" ", "\t")):
+                errors.append(f"{rel}:{line_no}: trailing whitespace")
+
+
+def check_agents_budget(errors: list[str]) -> None:
+    """Verifies AGENTS.md remains strictly below the 24,000-byte rule budget."""
+    agents_path = ROOT / "AGENTS.md"
+    if not agents_path.exists():
+        errors.append("AGENTS.md: missing root agent rules file")
+        return
+    size = agents_path.stat().st_size
+    if size >= MAX_AGENTS_MD_BYTES:
+        errors.append(
+            f"AGENTS.md: {size} bytes exceeds limit ({MAX_AGENTS_MD_BYTES} bytes)"
+        )
+
+
+def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: list[str]) -> None:
+    """Checks core I/O isolation, #[allow] discipline, crate root unsafe forbids, and sizes."""
+    for path in files:
+        if path.suffix != ".rs":
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        if not rel.startswith("crates/"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        if path.name in {"lib.rs", "main.rs", "build.rs"} and "/src/" in f"/{rel}" or path.name == "build.rs":
+            if "#![forbid(unsafe_code)]" not in text:
+                errors.append(f"{rel}: missing #![forbid(unsafe_code)]")
+        if "/tests/" in f"/{rel}":
+            continue
+        prod_lines = split_rust_production_lines(text)
+        if len(prod_lines) > ADVISORY_PROD_LINE_LIMIT:
+            advisories.append(
+                f"{rel}: {len(prod_lines)} production lines (> {ADVISORY_PROD_LINE_LIMIT})"
+            )
+        is_core_lib = any(rel.startswith(prefix) for prefix in CORE_LIB_CRATES)
+        for idx, line in enumerate(prod_lines, 1):
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            if is_core_lib and RUST_DEBUG_MACRO_RE.search(line):
+                errors.append(f"{rel}:{idx}: forbidden stdout/stderr debug macro in core crate")
+            if RUST_ALLOW_ATTR_RE.search(line):
+                prev_line = prod_lines[idx - 2].strip() if idx >= 2 else ""
+                is_tauri_pass_by_value = (
+                    "clippy::needless_pass_by_value" in line
+                    and prev_line == "#[tauri::command]"
+                )
+                if not is_tauri_pass_by_value:
+                    errors.append(f"{rel}:{idx}: forbidden lint suppression {stripped}")
+
+
+def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: list[str]) -> None:
+    """Checks JS security sinks, transport isolation, circular ES imports, and sizes."""
+    js_prod_files = [
+        p
+        for p in files
+        if p.suffix == ".js"
+        and (
+            p.relative_to(ROOT).as_posix().startswith("frontend/")
+            or p.relative_to(ROOT).as_posix().startswith("plugins/core/")
+        )
+    ]
+    graph: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
+
+    for path in js_prod_files:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        if len(lines) > ADVISORY_PROD_LINE_LIMIT:
+            advisories.append(f"{rel}: {len(lines)} lines (> {ADVISORY_PROD_LINE_LIMIT})")
+        is_transport = rel.startswith("frontend/transport")
+        for idx, line in enumerate(lines, 1):
+            stripped = line.lstrip()
+            if stripped.startswith(("*", "//", "/*")):
+                continue
+            code = strip_js_comments_and_strings(line)
+            for pattern, reason in JS_FORBIDDEN_SINKS:
+                if pattern.search(code):
+                    errors.append(f"{rel}:{idx}: {reason}")
+            if not is_transport:
+                for pattern, reason in JS_TRANSPORT_LEAKS:
+                    if pattern.search(code):
+                        errors.append(f"{rel}:{idx}: {reason}")
+        for match in JS_IMPORT_RE.finditer(text):
+            target = (path.parent / match.group(1)).resolve()
+            if target.exists():
+                graph[path.resolve()].append(target)
+
+    find_cycles(graph, errors, "JS ES-module")
+
+
+def find_cycles(
+    graph: dict[pathlib.Path, list[pathlib.Path]], errors: list[str], label: str
+) -> None:
+    """Detects circular dependencies via iterative three-color DFS."""
+    state: dict[pathlib.Path, int] = {}
+    reported: set[tuple[str, ...]] = set()
+    for start in sorted(graph.keys()):
+        if state.get(start, 0) != 0:
+            continue
+        path_stack: list[pathlib.Path] = [start]
+        iter_stack: list[int] = [0]
+        state[start] = 1
+        while path_stack:
+            node = path_stack[-1]
+            neighbors = graph.get(node, [])
+            index = iter_stack[-1]
+            if index < len(neighbors):
+                iter_stack[-1] = index + 1
+                nxt = neighbors[index]
+                nxt_state = state.get(nxt, 0)
+                if nxt_state == 1:
+                    cycle_start = path_stack.index(nxt)
+                    cycle = tuple(
+                        p.relative_to(ROOT).as_posix()
+                        for p in path_stack[cycle_start:] + [nxt]
+                    )
+                    if cycle not in reported:
+                        reported.add(cycle)
+                        errors.append(f"{label} circular import: {' -> '.join(cycle)}")
+                elif nxt_state == 0:
+                    state[nxt] = 1
+                    path_stack.append(nxt)
+                    iter_stack.append(0)
+            else:
+                state[node] = 2
+                path_stack.pop()
+                iter_stack.pop()
+
+
+def check_tauri_command_parity(files: list[pathlib.Path], errors: list[str]) -> None:
+    """Verifies every Tauri IPC command invoked by frontend/transport*.js exists in stratomicon-app."""
+    app_commands: set[str] = set()
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith("crates/stratomicon-app/src/") and path.suffix == ".rs":
+            text = path.read_text(encoding="utf-8")
+            for match in TAURI_COMMAND_RE.finditer(text):
+                app_commands.add(match.group(1))
+
+    transport_commands: set[str] = set()
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith("frontend/transport") and path.suffix == ".js":
+            text = path.read_text(encoding="utf-8")
+            for match in TRANSPORT_INVOKE_CMD_RE.finditer(text):
+                transport_commands.add(match.group(1))
+
+    if not app_commands:
+        errors.append("parity: found zero #[tauri::command] handlers in crates/stratomicon-app/src/")
+        return
+
+    missing_in_app = sorted(transport_commands - app_commands)
+    for cmd in missing_in_app:
+        errors.append(
+            f"parity: frontend/transport invokes '{cmd}' but no #[tauri::command] exists in stratomicon-app"
+        )
+
+
+def main() -> int:
+    """Runs all automated Stratomicon rule checks and reports findings."""
+    parser = argparse.ArgumentParser(description="Check Stratomicon engineering rules.")
+    parser.add_argument(
+        "--show-advisories",
+        action="store_true",
+        help="Print informational monolith-size advisories.",
+    )
+    args = parser.parse_args()
+
+    files = iter_workspace_files()
+    errors: list[str] = []
+    advisories: list[str] = []
+
+    check_agents_budget(errors)
+    check_file_hygiene(files, errors)
+    check_rust_rules(files, errors, advisories)
+    check_js_rules(files, errors, advisories)
+    check_tauri_command_parity(files, errors)
+
+    if args.show_advisories and advisories:
+        print(f"Advisories ({len(advisories)}):")
+        for item in advisories:
+            print(f"  [advisory] {item}")
+
+    if errors:
+        print(f"Rule check failed with {len(errors)} error(s):", file=sys.stderr)
+        for item in errors:
+            print(f"  [error] {item}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Rule check passed ({len(files)} files scanned, {len(advisories)} size advisories)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

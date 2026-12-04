@@ -1,0 +1,76 @@
+# Stratomicon Architecture and Project Specification
+
+This document defines Stratomicon's vision, core architectural principles, platform scope, workspace crate boundaries, data storage and transport contracts, specification baselines, and open design boundaries.
+
+## 1. Identity, Vision, and Platforms
+
+- **Project name:** Stratomicon
+- **Primary file extension:** `.nom`
+- **Concept:** Structured, local-first knowledge management combining Obsidian's performance and freedom with flexible, building-block-based structured views (similar to Microsoft Loop).
+- **Platform scope:** Local-first execution on **Windows, Linux, and Android** (directly supported and verified). **iOS** is architecturally considered through Tauri v2 mobile plugin abstractions without direct testing; macOS is out of scope. Public internet hosting is not a goal. File-based synchronization targets hardened WebDAV servers.
+
+## 2. Core Principles
+
+- **AI-friendliness:** Built in structurally from the start through a machine-readable plain-text format, explicit schemas, and Model Context Protocol (MCP) integration.
+- **Modularity and extensibility:** Plugins and MCP are first-class architectural components rather than afterthoughts.
+- **Plain text as foundation:** All primary user content lives in human-readable, block-based plain-text `.nom` files.
+- **Minimal dependencies:** Avoid heavy frontend frameworks and unnecessary external Rust crates. Centralize focused shared primitives in-house (`stratomicon-library`) and confirm with the user before introducing any new external dependency.
+- **Performance:** Latency-free local interaction on par with Obsidian, supported by deterministic single-pass `O(N)` per-file parsing and parallel vault indexing (`rayon`).
+
+## 3. Core Functional Requirements
+
+- **Templates and building blocks:** User-defined `.nom` templates composed of structured building blocks that remain freely editable per document after creation.
+- **MCP and plugins:** Integrated MCP interface for AI agents alongside a runtime plugin system (declarative rules, vanilla Web Component UI, and sandboxed WASM).
+- **WebDAV synchronization:** Local vault synchronization against hardened WebDAV servers with binary-safe transfers and conflict handling.
+- **TierTask architectural litmus test:** Replicating TierTask workflows must stay achievable through general-purpose templates, building blocks, queries, and plugins without hardcoding TierTask logic into core.
+
+## 4. Workspace Architecture and Crate Boundaries
+
+Stratomicon uses a Cargo workspace enforcing a strict unidirectional dependency DAG (`stratomicon-library` -> `stratomicon-plugin` -> `stratomicon-core` -> `stratomicon-protocol` -> `stratomicon-server` / `stratomicon-app`):
+
+- **`stratomicon-library`:** Zero-dependency, `std`-only foundational utilities crate (FIPS 180-4 SHA-256 and canonical plugin package hashing `stratomicon-plugin-sha256-v1`, constant-time comparison, UTC ISO-8601/calendar arithmetic, RFC 4648 Base64, canonical identifier validation, and vault-relative path helpers). Zero external dependencies and zero disk or network I/O.
+- **`stratomicon-plugin`:** Transport-agnostic plugin runtime (`plugin.nom` parser with mandatory `wasm.mode` `"optional" | "required"`, Core-only `ribbon_bottom` and `log:read`/`log:manage` declarations, `CorePluginWhitelist` SHA-256 verification across unpacked directories and `.nomp` archives, `Low`/`Medium`/`High` risk classification, `PluginTrustPolicy` with external-plugin opt-in and per-plugin enablement locking `required` Core plugins, four-stage file dispatch classifier, sync rule/hook contracts, and `wasmi` sandboxed WASM execution behind `WasmEngine`). Zero dependencies on Tauri, `axum`, `SQLite`, or `stratomicon-core`.
+- **`stratomicon-core`:** Passive, isolated library crate exposing a single public facade (`CoreApi`, organized into domain submodules under `api/`) implementing a strict single-vault state machine (`CoreVaultPhase`, monotonic `vault_epoch`, deterministic vault teardown) and bounded reactive domain event bus (`CoreEventEnvelope`, `EventBus`), with private internal modules for `.nom` processing, `SQLite` cache indexing/search, unified core and plugin diagnostic logging with daily file persistence, `config.nom` persistence, vault file routing, plugin integration, and `rayon` parallelization. All callers (`stratomicon-app`, `stratomicon-server`) communicate strictly through `CoreApi`.
+- **`stratomicon-protocol`:** Transport-agnostic shared wire DTO crate converting between JSON payloads and `stratomicon-core` domain models (`config`, `documents`, `events`, `files`, `logging`, `plugins`, `vault`). Shared by `stratomicon-app` (desktop and Android) and `stratomicon-server` to enforce compile-time wire parity without introducing transport or I/O dependencies.
+- **`stratomicon-server`:** `axum` HTTP API and MCP (`2025-03-26` / `2024-11-05`) server wrapping `CoreApi` over Streamable HTTP (`/mcp`), bounded `stdio` (`--stdio`), `transport.js`-compatible `/api/*` routes, and SSE `GET /api/events` push replay for standalone CLI operation, optional local browser debugging (`--frontend-dir`), and desktop in-app embedding (enforcing mode-gated remote vault switching via `ServerHostMode` and `server.allow_remote_vault_switch`).
+- **`stratomicon-app`:** **Tauri v2** cross-platform shell (**Windows, Linux, and Android** directly supported; iOS architecturally considered via Tauri v2 plugin abstractions without direct testing) wrapping `CoreApi` via Tauri IPC (`commands/` domain modules) and forwarding live `CoreEventEnvelope` notifications over `stratomicon://core-event`, enforcing the compile-time SHA-256 Core plugin whitelist (`app-base`, `app-log`, `pdf`), serving contained plugin and vault assets through `stratomicon-plugin://`, providing native OS file/folder choosers and external application handoff in `platform_os` backed by `tauri-plugin-dialog` and `tauri-plugin-opener` (with Android `FileProvider` handoff and `allowBackup="false"`), and on desktop only (`cfg(not(target_os = "android"))`) managing the embedded `stratomicon-server` lifecycle (automatic via `config.nom` or manual Start/Stop) sharing the live `CoreApi`.
+
+## 5. Data Storage and File Dispatch
+
+- **Single source of truth:** Canonical `.nom` files on disk store all knowledge content.
+- **Disposable index cache:** `<vault>/.stratomicon/index.sqlite3` provides search, backlinks, outgoing links, tag/property filtering, and live `query` blocks, and can be deleted and rebuilt identically from `.nom` files via `rayon` at any time.
+- **Non-`.nom` vault file dispatch chain:**
+  1. `.nom` files always route natively to core document handling.
+  2. Local per-device `section "file_handling"` overrides in `config.nom` for known extensions (`external`, `plugin:<id>`, or `none`), kept separate from vault WebDAV sync rules.
+  3. Active registered plugin handler (resolved by priority, Core over External, then plugin ID).
+  4. Built-in raw UTF-8 text editor fallback.
+  5. Built-in binary fallback with OS external application handoff.
+
+## 6. Frontend and App-to-Core Communication
+
+- **Frontend technology:** Pure **vanilla HTML, CSS, and ES-module JavaScript** with a custom, minimal UI library and vanilla Web Components for plugin UIs (zero frontend build step; static JSDoc/TS checking via `frontend/contracts.d.ts` and `jsconfig.json`).
+- **Tauri IPC inside the app:** `stratomicon-app` communicates directly with `CoreApi` via Tauri IPC with no open local port required for the UI, ensuring consistent operation across Windows, Linux, and Android.
+- **Transport abstraction (`frontend/transport.js`):** All frontend and plugin calls pass through `frontend/transport.js`, keeping the App Shell and UI plugins decoupled from Tauri so they run identically against `stratomicon-server` (`axum`) for optional local browser debugging or headless setups.
+
+## 7. Specification Index and Implementation Baselines
+
+| Document | Authoritative Scope and Current Baseline |
+| :--- | :--- |
+| [`docs/specs/nom.md`](specs/nom.md) | **Draft v0.1 `.nom` baseline:** Semicolon-free newline-terminated brace blocks, filename-stem document titles, path-independent lowercase IDs, `heading` blocks (H1 to H6, H1 to H3 decimal numbering), `[[doc-id#block-id\|label]]` interlinks, minimal inline formatting, lossless custom blocks, `.nom` templates, and disposable `SQLite` index parity. |
+| [`docs/specs/plugin-package.md`](specs/plugin-package.md) | **Plugin system v1 baseline:** `plugin.nom` manifest (`wasm.mode` `"optional" \| "required"`), equal unpacked directory and `.nomp` ZIP packaging with SemVer 2.0.0 precedence, `stratomicon-plugin-sha256-v1` canonical hashing and Core whitelist, `Low`/`Medium`/`High` risk model, `PluginTrustPolicy`, 4-stage file routing, sync contracts, and `wasmi` ABI v1 sandbox. |
+| [`docs/specs/config.md`](specs/config.md) | **Configuration (`config.nom`) Draft v0.1 baseline:** Scoped plain-text `config.nom` (`section "<module>"`, `plugin "<id>"`), CLI/env/file precedence, capability-gated plugin `config:read`/`config:write` mediation through `CoreApi`, file-handling overrides, and desktop-only embedded server options. |
+| [`docs/specs/core-state-events.md`](specs/core-state-events.md) | **Core state machine and reactive event pipeline v1 baseline:** Strict single active vault per process (`CoreVaultPhase`, monotonic `vault_epoch`, deterministic `close_vault` teardown), `reconcile_external_file_change`, bounded `CoreEventEnvelope` bus over Tauri IPC and HTTP SSE, embedded remote vault-switch lock (`409` / `vault_switch_locked_by_app`), and dirty-draft-safe reactive UI updates. |
+| [`docs/specs/logging.md`](specs/logging.md) | **Diagnostic logging v1 baseline:** Unified core and plugin logging in `stratomicon-core`, secret redaction, canonical tags (`CORE`, `NOM`, `INDEX`, `SYNC`, `MCP`, `PLUGIN`, `TRANSPORT`, `UI`, verified `PLUGIN:<id>`), `7`-day/`5`-file daily retention, immediate Clear/Disable deletion, and mandatory Core `app-log` viewer plugin. |
+| [`docs/specs/ui-framework.md`](specs/ui-framework.md) | **App Shell and UI Plugin Framework v1 baseline:** Minimal six-region shell (`Status bar`, `Left panel`, `Right panel`, `Ribbon`, `Viewport`, `Titlebar`), Obsidian-aligned frameless desktop chrome, active-plugin side-panel scoping, `ribbon_bottom`, mandatory Core `app-base` and `app-log` plugins, and `STRATOMICON_DISABLE_APP_PLUGINS=1` bare skeleton mode. |
+| [`docs/specs/server-mcp.md`](specs/server-mcp.md) | **Server and MCP prototype baseline:** `axum` REST `/api/*`, SSE `/api/events`, optional `--frontend-dir` static hosting, MCP JSON-RPC 2.0 (`2025-03-26` / `2024-11-05`) over Streamable HTTP (`/mcp`) and bounded `stdio` (`--stdio`), 21 tools, `stratomicon://` resources/templates, prompts, loopback `Origin`/Bearer auth, and privileged MCP exclusions. |
+| [`docs/codebase-map.md`](codebase-map.md) | **Codebase orientation:** Crate/module directory index, platform overlays, build/dist layout, scripts, and vertical-slice change checklists. |
+| [`docs/guides/plugins.md`](guides/plugins.md) | **Reference plugin guides:** Architecture, build/test commands, `.nomp` packaging, and manual verification steps for Core `plugins/core/pdf/` and external example `plugins/examples/mock-external/`. |
+
+## 8. Deliberately Open Design Boundaries
+
+The following areas remain open and must not be silently frozen without explicit user confirmation recorded in the relevant specifications (or ADRs under `docs/decisions/`):
+
+- `.nom` grammar and ID/link notation beyond Draft v0.1 ([`docs/specs/nom.md`](specs/nom.md)).
+- Inline formatting scope beyond the fixed minimal set (`bold`, `italic`, `code`, `links`).
+- Extended plugin host capabilities beyond UI Framework v1 and WASM ABI v1 ([`docs/specs/plugin-package.md`](specs/plugin-package.md), [`docs/specs/ui-framework.md`](specs/ui-framework.md)).
+- Future `crates/stratomicon-sync` WebDAV synchronization engine implementation beyond the current plugin sync contracts.

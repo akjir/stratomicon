@@ -1,0 +1,738 @@
+/**
+ * Safe-DOM builders for the core `app-base` plugin's viewport, left/right panel views, and quick switcher.
+ */
+
+const DISPLAY_BLOCK_ACTIONS = [
+    ["text", "Text"],
+    ["heading", "Heading"],
+    ["properties", "Properties"],
+    ["checklist", "Checklist"],
+    ["callout", "Callout"],
+    ["query", "SQLite query"],
+];
+
+const SEARCH_KIND_FILTERS = [
+    ["all", "All"],
+    ["note", "Notes"],
+    ["template", "Templates"],
+];
+
+/**
+ * Builds the Left panel `Files` explorer DOM inside `container`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} container Mount container.
+ * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
+ * @returns {Record<string, HTMLElement>}
+ */
+export function buildFilesPaneDom(documentObject, container, createIcon) {
+    const toolbar = documentObject.createElement("div");
+    toolbar.className = "explorer-toolbar";
+
+    const explorerNewEmptyFileButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "edit",
+        id: "explorer-new-empty-file-button",
+        label: "New empty file",
+    });
+    const explorerNewFolderButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "folder-plus",
+        id: "explorer-new-folder-button",
+        label: "New folder",
+    });
+    explorerNewFolderButton.setAttribute("aria-expanded", "false");
+
+    const toggleCreateDrawerButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "file-text",
+        id: "toggle-create-drawer-button",
+        label: "New from template",
+        title: "New from template (Ctrl+N)",
+    });
+    toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
+
+    const explorerNewTemplateButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "template",
+        id: "explorer-new-template-button",
+        label: "New template",
+    });
+    const toggleCollapseFoldersButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "collapse-all",
+        id: "toggle-collapse-folders-button",
+        label: "Collapse all folders",
+    });
+    toggleCollapseFoldersButton.dataset.collapsed = "false";
+
+    toolbar.appendChild(explorerNewEmptyFileButton);
+    toolbar.appendChild(explorerNewFolderButton);
+    toolbar.appendChild(toggleCreateDrawerButton);
+    toolbar.appendChild(explorerNewTemplateButton);
+    toolbar.appendChild(toggleCollapseFoldersButton);
+
+    const createFolderDrawer = documentObject.createElement("section");
+    createFolderDrawer.className = "create-drawer";
+    createFolderDrawer.id = "create-folder-drawer";
+    createFolderDrawer.hidden = true;
+
+    const createFolderForm = documentObject.createElement("form");
+    createFolderForm.className = "field-stack";
+    createFolderForm.id = "create-folder-form";
+
+    const createFolderInput = documentObject.createElement("input");
+    createFolderInput.id = "create-folder-input";
+    createFolderInput.className = "text-input mono-input";
+    createFolderInput.type = "text";
+    createFolderInput.setAttribute("placeholder", "Folder path, e.g. projects/q4");
+    createFolderInput.setAttribute("aria-label", "New folder path");
+    createFolderForm.appendChild(createFolderInput);
+
+    const folderActions = documentObject.createElement("div");
+    folderActions.className = "inline-group";
+    const submitFolderButton = buildTextButton(documentObject, "Create folder", "btn btn-primary btn-xs", "submit");
+    const cancelFolderButton = buildTextButton(documentObject, "Cancel", "btn btn-subtle btn-xs", "button", "cancel-folder-button");
+    folderActions.appendChild(submitFolderButton);
+    folderActions.appendChild(cancelFolderButton);
+    createFolderForm.appendChild(folderActions);
+    createFolderDrawer.appendChild(createFolderForm);
+
+    const createDocDrawer = documentObject.createElement("section");
+    createDocDrawer.className = "create-drawer";
+    createDocDrawer.id = "create-doc-drawer";
+    createDocDrawer.hidden = true;
+
+    const createDocForm = documentObject.createElement("form");
+    createDocForm.className = "field-stack";
+    createDocForm.id = "create-doc-form";
+
+    const createTitleInput = documentObject.createElement("input");
+    createTitleInput.id = "create-title-input";
+    createTitleInput.className = "text-input";
+    createTitleInput.type = "text";
+    createTitleInput.setAttribute("placeholder", "Document name");
+    createTitleInput.setAttribute("aria-label", "New document name");
+    createDocForm.appendChild(createTitleInput);
+
+    const createTemplateSelect = documentObject.createElement("select");
+    createTemplateSelect.id = "create-template-select";
+    createTemplateSelect.className = "select-input";
+    createTemplateSelect.setAttribute("aria-label", "Template");
+    createDocForm.appendChild(createTemplateSelect);
+
+    const createPathInput = documentObject.createElement("input");
+    createPathInput.id = "create-path-input";
+    createPathInput.className = "text-input";
+    createPathInput.type = "text";
+    createPathInput.setAttribute("placeholder", "Optional path, e.g. tasks/demo.nom");
+    createPathInput.setAttribute("aria-label", "Optional relative .nom path");
+    createDocForm.appendChild(createPathInput);
+
+    const createDocActions = documentObject.createElement("div");
+    createDocActions.className = "inline-group";
+    const submitDocButton = buildTextButton(documentObject, "Create", "btn btn-primary btn-xs", "submit");
+    const cancelCreateButton = buildTextButton(documentObject, "Cancel", "btn btn-subtle btn-xs", "button", "cancel-create-button");
+    createDocActions.appendChild(submitDocButton);
+    createDocActions.appendChild(cancelCreateButton);
+    createDocForm.appendChild(createDocActions);
+    createDocDrawer.appendChild(createDocForm);
+
+    const treeScroll = documentObject.createElement("div");
+    treeScroll.className = "file-tree-scroll";
+    const documentList = documentObject.createElement("div");
+    documentList.className = "file-tree";
+    documentList.id = "document-list";
+    documentList.setAttribute("role", "tree");
+    documentList.setAttribute("aria-label", "Vault files");
+    treeScroll.appendChild(documentList);
+
+    container.replaceChildren(toolbar, createFolderDrawer, createDocDrawer, treeScroll);
+
+    return {
+        cancelCreateButton,
+        cancelFolderButton,
+        createDocDrawer,
+        createDocForm,
+        createFolderDrawer,
+        createFolderForm,
+        createFolderInput,
+        createPathInput,
+        createTemplateSelect,
+        createTitleInput,
+        documentList,
+        explorerNewEmptyFileButton,
+        explorerNewFolderButton,
+        explorerNewTemplateButton,
+        toggleCollapseFoldersButton,
+        toggleCreateDrawerButton,
+        treeScroll,
+    };
+}
+
+/**
+ * Builds the floating Quick Switcher dialog attached to `documentObject.body`.
+ * @param {Document} documentObject DOM document factory.
+ * @returns {Record<string, HTMLElement>}
+ */
+export function buildQuickSwitcherDom(documentObject) {
+    const quickSwitcherOverlay = documentObject.createElement("div");
+    quickSwitcherOverlay.className = "quick-switcher-overlay";
+    quickSwitcherOverlay.id = "quick-switcher-overlay";
+    quickSwitcherOverlay.setAttribute("role", "dialog");
+    quickSwitcherOverlay.setAttribute("aria-modal", "true");
+    quickSwitcherOverlay.setAttribute("aria-label", "Go to file");
+    quickSwitcherOverlay.hidden = true;
+
+    const modal = documentObject.createElement("div");
+    modal.className = "quick-switcher-modal";
+
+    const inputRow = documentObject.createElement("div");
+    inputRow.className = "quick-switcher-input-row";
+    const quickSwitcherInput = documentObject.createElement("input");
+    quickSwitcherInput.id = "quick-switcher-input";
+    quickSwitcherInput.className = "quick-switcher-input";
+    quickSwitcherInput.type = "search";
+    quickSwitcherInput.setAttribute("placeholder", "Find or open a .nom document...");
+    quickSwitcherInput.setAttribute("aria-label", "Find a document");
+    const quickSwitcherClose = buildTextButton(documentObject, "Esc", "btn btn-subtle btn-xs", "button", "quick-switcher-close");
+    inputRow.appendChild(quickSwitcherInput);
+    inputRow.appendChild(quickSwitcherClose);
+    modal.appendChild(inputRow);
+
+    const quickSwitcherList = documentObject.createElement("div");
+    quickSwitcherList.className = "quick-switcher-list";
+    quickSwitcherList.id = "quick-switcher-list";
+    quickSwitcherList.setAttribute("role", "listbox");
+    quickSwitcherList.setAttribute("aria-label", "Matching documents");
+    modal.appendChild(quickSwitcherList);
+
+    const footer = documentObject.createElement("div");
+    footer.className = "quick-switcher-footer";
+    const hint = documentObject.createElement("span");
+    hint.className = "muted-note";
+    hint.textContent = "Enter to open · Ctrl+Enter to open in new tab · Esc to close";
+    footer.appendChild(hint);
+    modal.appendChild(footer);
+
+    quickSwitcherOverlay.appendChild(modal);
+    if (documentObject.body) {
+        documentObject.body.appendChild(quickSwitcherOverlay);
+    }
+
+    return {
+        quickSwitcherClose,
+        quickSwitcherInput,
+        quickSwitcherList,
+        quickSwitcherOverlay,
+    };
+}
+
+/**
+ * Builds one Obsidian-style Right panel view pane (header + count + filter input + list).
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} container Mount container.
+ * @param {{ countId: string, filterPlaceholder: string, heading: string, listClassName: string, listId: string }} spec View configuration.
+ * @returns {{ countNode: HTMLElement, filterInput: HTMLInputElement, listNode: HTMLElement }}
+ */
+export function buildRightListPaneDom(documentObject, container, spec) {
+    const headerRow = documentObject.createElement("div");
+    headerRow.className = "right-view-header";
+
+    const heading = documentObject.createElement("h2");
+    heading.className = "section-heading";
+    heading.textContent = spec.heading;
+    headerRow.appendChild(heading);
+
+    const countNode = documentObject.createElement("span");
+    countNode.className = "count-pill";
+    countNode.id = spec.countId;
+    countNode.textContent = "0";
+    headerRow.appendChild(countNode);
+
+    const filterInput = documentObject.createElement("input");
+    filterInput.className = "text-input right-view-filter";
+    filterInput.type = "search";
+    filterInput.setAttribute("placeholder", spec.filterPlaceholder);
+    filterInput.setAttribute("aria-label", spec.filterPlaceholder);
+
+    const scrollWrap = documentObject.createElement("div");
+    scrollWrap.className = "right-view-scroll";
+    const listNode = documentObject.createElement("div");
+    listNode.className = spec.listClassName;
+    listNode.id = spec.listId;
+    scrollWrap.appendChild(listNode);
+
+    container.replaceChildren(headerRow, filterInput, scrollWrap);
+    return { countNode, filterInput, listNode };
+}
+
+/**
+ * Builds the Left panel `Search` pane DOM inside `container`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} container Mount container.
+ * @returns {{ filterButtons: Array<HTMLButtonElement>, searchInput: HTMLInputElement, searchResultsList: HTMLElement }}
+ */
+export function buildSearchPaneDom(documentObject, container) {
+    const searchInput = documentObject.createElement("input");
+    searchInput.id = "search-input";
+    searchInput.className = "text-input";
+    searchInput.type = "search";
+    searchInput.setAttribute("placeholder", "Search titles, blocks, tags, properties");
+    searchInput.setAttribute("aria-label", "Search documents");
+
+    const filterRow = documentObject.createElement("div");
+    filterRow.className = "segmented-row segmented-compact";
+    filterRow.setAttribute("role", "group");
+    filterRow.setAttribute("aria-label", "Filter by document kind");
+
+    const filterButtons = [];
+    for (const [kind, label] of SEARCH_KIND_FILTERS) {
+        const button = buildTextButton(documentObject, label, "btn btn-subtle btn-xs", "button");
+        button.setAttribute("data-filter-kind", kind);
+        button.setAttribute("aria-pressed", String(kind === "all"));
+        filterRow.appendChild(button);
+        filterButtons.push(button);
+    }
+
+    const searchResultsList = documentObject.createElement("div");
+    searchResultsList.className = "search-results-list";
+    searchResultsList.id = "search-results-list";
+
+    container.replaceChildren(searchInput, filterRow, searchResultsList);
+    return { filterButtons, searchInput, searchResultsList };
+}
+
+/**
+ * Builds the central `.nom` and vault-file Viewport DOM inside `container`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} container Viewport host container.
+ * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
+ * @returns {Record<string, any>}
+ */
+export function buildViewportDom(documentObject, container, createIcon) {
+    const root = documentObject.createElement("div");
+    root.className = "app-base-viewport";
+
+    const viewHeader = documentObject.createElement("div");
+    viewHeader.className = "view-header";
+
+    const headerLeft = documentObject.createElement("div");
+    headerLeft.className = "view-header-left";
+
+    const historyGroup = documentObject.createElement("div");
+    historyGroup.className = "history-nav-group";
+    const historyBackButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "arrow-left",
+        id: "history-back-button",
+        label: "Navigate back",
+    });
+    historyBackButton.disabled = true;
+    const historyForwardButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "arrow-right",
+        id: "history-forward-button",
+        label: "Navigate forward",
+    });
+    historyForwardButton.disabled = true;
+    historyGroup.appendChild(historyBackButton);
+    historyGroup.appendChild(historyForwardButton);
+    headerLeft.appendChild(historyGroup);
+
+    const viewHeaderEmptyTitle = documentObject.createElement("span");
+    viewHeaderEmptyTitle.className = "view-header-empty-title";
+    viewHeaderEmptyTitle.id = "view-header-empty-title";
+    viewHeaderEmptyTitle.textContent = "New tab";
+    headerLeft.appendChild(viewHeaderEmptyTitle);
+
+    const viewHeaderDocMeta = documentObject.createElement("div");
+    viewHeaderDocMeta.className = "workspace-identity";
+    viewHeaderDocMeta.id = "view-header-doc-meta";
+    viewHeaderDocMeta.hidden = true;
+
+    const docPathButton = buildTextButton(documentObject, "path.nom", "path-chip-button", "button", "doc-path-button");
+    docPathButton.title = "Move or rename .nom file";
+    const docKindBadge = documentObject.createElement("span");
+    docKindBadge.className = "pill";
+    docKindBadge.id = "doc-kind-badge";
+    docKindBadge.textContent = "Note";
+    const docIdBadge = buildTextButton(documentObject, "doc-id", "block-id-chip block-id-button", "button", "doc-id-badge");
+    docIdBadge.title = "Copy document interlink";
+    viewHeaderDocMeta.appendChild(docPathButton);
+    viewHeaderDocMeta.appendChild(docKindBadge);
+    viewHeaderDocMeta.appendChild(docIdBadge);
+    headerLeft.appendChild(viewHeaderDocMeta);
+    viewHeader.appendChild(headerLeft);
+
+    const viewHeaderActions = documentObject.createElement("div");
+    viewHeaderActions.className = "view-header-right";
+    viewHeaderActions.id = "view-header-actions";
+    viewHeaderActions.hidden = true;
+
+    const modeSwitcher = documentObject.createElement("div");
+    modeSwitcher.className = "segmented-row mode-switcher";
+    modeSwitcher.setAttribute("role", "group");
+    modeSwitcher.setAttribute("aria-label", "Document view mode");
+
+    const modeToggleButton = buildTextButton(
+        documentObject,
+        "Edit",
+        "btn btn-subtle btn-xs mode-toggle-btn",
+        "button",
+        "mode-toggle-button"
+    );
+    modeToggleButton.dataset.mode = "display";
+    modeToggleButton.setAttribute("aria-label", "Switch to Edit mode");
+    modeToggleButton.title = "Switch to Edit mode";
+
+    const modeRawButton = buildTextButton(
+        documentObject,
+        "Raw",
+        "btn btn-subtle btn-xs mode-raw-toggle",
+        "button",
+        "mode-raw-button"
+    );
+    modeRawButton.setAttribute("aria-pressed", "false");
+    modeRawButton.title = "Toggle raw .nom source";
+    modeSwitcher.appendChild(modeToggleButton);
+    modeSwitcher.appendChild(modeRawButton);
+    viewHeaderActions.appendChild(modeSwitcher);
+
+    const workspaceActions = documentObject.createElement("div");
+    workspaceActions.className = "workspace-actions";
+    workspaceActions.id = "workspace-actions";
+    const deleteDocButton = buildTextButton(documentObject, "Delete", "btn btn-danger btn-xs", "button", "delete-doc-button");
+    const deleteConfirmGroup = documentObject.createElement("div");
+    deleteConfirmGroup.className = "inline-group";
+    deleteConfirmGroup.id = "delete-confirm-group";
+    deleteConfirmGroup.hidden = true;
+    const confirmDeleteButton = buildTextButton(documentObject, "Confirm delete", "btn btn-danger btn-xs", "button", "confirm-delete-button");
+    const cancelDeleteButton = buildTextButton(documentObject, "Cancel", "btn btn-subtle btn-xs", "button", "cancel-delete-button");
+    deleteConfirmGroup.appendChild(confirmDeleteButton);
+    deleteConfirmGroup.appendChild(cancelDeleteButton);
+    workspaceActions.appendChild(deleteDocButton);
+    workspaceActions.appendChild(deleteConfirmGroup);
+    viewHeaderActions.appendChild(workspaceActions);
+    viewHeader.appendChild(viewHeaderActions);
+    root.appendChild(viewHeader);
+
+    const moveFileForm = documentObject.createElement("form");
+    moveFileForm.className = "move-form";
+    moveFileForm.id = "move-file-form";
+    moveFileForm.hidden = true;
+    const moveLabel = documentObject.createElement("label");
+    moveLabel.className = "move-label";
+    moveLabel.setAttribute("for", "move-path-input");
+    moveLabel.textContent = "Move .nom file";
+    const movePathInput = documentObject.createElement("input");
+    movePathInput.id = "move-path-input";
+    movePathInput.className = "text-input mono-input";
+    movePathInput.type = "text";
+    movePathInput.setAttribute("aria-label", "Relative .nom file path");
+    const submitMoveButton = buildTextButton(documentObject, "Move", "btn btn-primary btn-xs", "submit");
+    const cancelMoveButton = buildTextButton(documentObject, "Cancel", "btn btn-subtle btn-xs", "button", "cancel-move-button");
+    moveFileForm.appendChild(moveLabel);
+    moveFileForm.appendChild(movePathInput);
+    moveFileForm.appendChild(submitMoveButton);
+    moveFileForm.appendChild(cancelMoveButton);
+    root.appendChild(moveFileForm);
+
+    const externalChangeBanner = documentObject.createElement("div");
+    externalChangeBanner.className = "external-change-banner";
+    externalChangeBanner.id = "external-change-banner";
+    externalChangeBanner.setAttribute("role", "status");
+    externalChangeBanner.hidden = true;
+    const externalChangeMessage = documentObject.createElement("span");
+    externalChangeMessage.className = "external-change-message";
+    externalChangeMessage.id = "external-change-message";
+    externalChangeMessage.textContent =
+        "This file changed outside the editor. Unsaved local edits are preserved.";
+    const externalChangeActions = documentObject.createElement("div");
+    externalChangeActions.className = "inline-group";
+    const externalChangeReloadButton = buildTextButton(
+        documentObject,
+        "Reload from disk",
+        "btn btn-primary btn-xs",
+        "button",
+        "external-change-reload-button"
+    );
+    const externalChangeKeepButton = buildTextButton(
+        documentObject,
+        "Keep local edits",
+        "btn btn-subtle btn-xs",
+        "button",
+        "external-change-keep-button"
+    );
+    externalChangeActions.appendChild(externalChangeReloadButton);
+    externalChangeActions.appendChild(externalChangeKeepButton);
+    externalChangeBanner.appendChild(externalChangeMessage);
+    externalChangeBanner.appendChild(externalChangeActions);
+    root.appendChild(externalChangeBanner);
+
+    const workspaceScroll = documentObject.createElement("div");
+    workspaceScroll.className = "workspace-scroll";
+    workspaceScroll.id = "workspace-scroll";
+
+    const emptyState = documentObject.createElement("div");
+    emptyState.className = "new-tab-view";
+    emptyState.id = "empty-state";
+    const newTabActions = documentObject.createElement("div");
+    newTabActions.className = "new-tab-actions";
+    const newTabNoteButton = buildNewTabAction(documentObject, createIcon, {
+        icon: "edit",
+        id: "new-tab-note-button",
+        label: "New note",
+        shortcut: "Ctrl + N",
+    });
+    const newTabTemplateButton = buildNewTabAction(documentObject, createIcon, {
+        icon: "template",
+        id: "new-tab-template-button",
+        label: "New template",
+        shortcut: null,
+    });
+    const newTabSwitcherButton = buildNewTabAction(documentObject, createIcon, {
+        icon: "search",
+        id: "new-tab-switcher-button",
+        label: "Go to file",
+        shortcut: "Ctrl + O",
+    });
+    newTabActions.appendChild(newTabNoteButton);
+    newTabActions.appendChild(newTabTemplateButton);
+    newTabActions.appendChild(newTabSwitcherButton);
+    emptyState.appendChild(newTabActions);
+    workspaceScroll.appendChild(emptyState);
+
+    const workspaceBody = documentObject.createElement("div");
+    workspaceBody.className = "workspace-body";
+    workspaceBody.id = "workspace-body";
+    workspaceBody.hidden = true;
+
+    const canvas = documentObject.createElement("div");
+    canvas.className = "workspace-canvas";
+
+    const displayPane = documentObject.createElement("div");
+    displayPane.id = "display-pane";
+    displayPane.className = "pane-stack";
+
+    const displayHeader = documentObject.createElement("header");
+    displayHeader.className = "doc-display-header";
+    const displayTitleSlot = documentObject.createElement("div");
+    displayTitleSlot.id = "display-title-slot";
+    const displayTagsSlot = documentObject.createElement("div");
+    displayTagsSlot.className = "doc-tags-line";
+    displayTagsSlot.id = "display-tags-slot";
+    displayHeader.appendChild(displayTitleSlot);
+    displayHeader.appendChild(displayTagsSlot);
+    displayPane.appendChild(displayHeader);
+
+    const displayBlocks = documentObject.createElement("div");
+    displayBlocks.className = "blocks-stack";
+    displayBlocks.id = "display-blocks";
+    displayPane.appendChild(displayBlocks);
+
+    const addBlockBar = documentObject.createElement("div");
+    addBlockBar.className = "add-block-bar add-block-bar-quiet";
+    addBlockBar.id = "display-add-block-bar";
+    addBlockBar.hidden = true;
+    const addHint = documentObject.createElement("span");
+    addHint.className = "muted-note";
+    addHint.textContent = "Add block:";
+    addBlockBar.appendChild(addHint);
+    const displayAddBlockButtons = [];
+    for (const [blockType, label] of DISPLAY_BLOCK_ACTIONS) {
+        const button = buildTextButton(documentObject, label, "btn btn-subtle btn-xs", "button");
+        button.setAttribute("data-display-add-block", blockType);
+        addBlockBar.appendChild(button);
+        displayAddBlockButtons.push(button);
+    }
+    displayPane.appendChild(addBlockBar);
+    canvas.appendChild(displayPane);
+
+    const rawPane = documentObject.createElement("div");
+    rawPane.id = "raw-pane";
+    rawPane.className = "pane-stack";
+    rawPane.hidden = true;
+
+    const rawToolbar = documentObject.createElement("div");
+    rawToolbar.className = "raw-toolbar";
+    const rawNote = documentObject.createElement("span");
+    rawNote.className = "muted-note";
+    rawNote.id = "raw-mode-note";
+    rawNote.textContent = "Read-only .nom source. Switch to Edit mode to make changes.";
+    const rawMetrics = documentObject.createElement("div");
+    rawMetrics.className = "inline-group";
+    const rawCursorPosition = documentObject.createElement("span");
+    rawCursorPosition.className = "pill";
+    rawCursorPosition.id = "raw-cursor-position";
+    rawCursorPosition.textContent = "Line 1, Col 1";
+    const rawByteCount = documentObject.createElement("span");
+    rawByteCount.className = "pill";
+    rawByteCount.id = "raw-byte-count";
+    rawByteCount.textContent = "0 B";
+    rawMetrics.appendChild(rawCursorPosition);
+    rawMetrics.appendChild(rawByteCount);
+    rawToolbar.appendChild(rawNote);
+    rawToolbar.appendChild(rawMetrics);
+    rawPane.appendChild(rawToolbar);
+
+    const rawErrorBanner = documentObject.createElement("div");
+    rawErrorBanner.className = "error-banner";
+    rawErrorBanner.id = "raw-error-banner";
+    rawErrorBanner.setAttribute("role", "alert");
+    rawErrorBanner.hidden = true;
+    rawPane.appendChild(rawErrorBanner);
+
+    const rawNomEditor = documentObject.createElement("textarea");
+    rawNomEditor.id = "raw-nom-editor";
+    rawNomEditor.className = "raw-nom-editor";
+    rawNomEditor.setAttribute("spellcheck", "false");
+    rawNomEditor.setAttribute("aria-label", "Raw .nom source");
+    rawPane.appendChild(rawNomEditor);
+    canvas.appendChild(rawPane);
+    workspaceBody.appendChild(canvas);
+    workspaceScroll.appendChild(workspaceBody);
+
+    const vaultFilePane = documentObject.createElement("div");
+    vaultFilePane.className = "workspace-body vault-file-workspace";
+    vaultFilePane.id = "vault-file-pane";
+    vaultFilePane.hidden = true;
+    const fileCanvas = documentObject.createElement("div");
+    fileCanvas.className = "workspace-canvas";
+    const rawTextFilePane = documentObject.createElement("div");
+    rawTextFilePane.id = "raw-text-file-pane";
+    rawTextFilePane.className = "pane-stack";
+    rawTextFilePane.hidden = true;
+    const binaryFallbackPane = documentObject.createElement("div");
+    binaryFallbackPane.id = "binary-fallback-pane";
+    binaryFallbackPane.className = "pane-stack";
+    binaryFallbackPane.hidden = true;
+    const pluginHostPane = documentObject.createElement("div");
+    pluginHostPane.id = "plugin-host-pane";
+    pluginHostPane.className = "pane-stack";
+    pluginHostPane.hidden = true;
+    fileCanvas.appendChild(rawTextFilePane);
+    fileCanvas.appendChild(binaryFallbackPane);
+    fileCanvas.appendChild(pluginHostPane);
+    vaultFilePane.appendChild(fileCanvas);
+    workspaceScroll.appendChild(vaultFilePane);
+
+    root.appendChild(workspaceScroll);
+    container.replaceChildren(root);
+
+    return {
+        addBlockBar,
+        binaryFallbackPane,
+        cancelDeleteButton,
+        cancelMoveButton,
+        confirmDeleteButton,
+        deleteConfirmGroup,
+        deleteDocButton,
+        displayAddBlockButtons,
+        displayBlocks,
+        displayPane,
+        displayTagsSlot,
+        displayTitleSlot,
+        docIdBadge,
+        docKindBadge,
+        docPathButton,
+        emptyState,
+        externalChangeBanner,
+        externalChangeKeepButton,
+        externalChangeMessage,
+        externalChangeReloadButton,
+        historyBackButton,
+        historyForwardButton,
+        modeRawButton,
+        modeToggleButton,
+        moveFileForm,
+        movePathInput,
+        newTabNoteButton,
+        newTabSwitcherButton,
+        newTabTemplateButton,
+        pluginHostPane,
+        rawByteCount,
+        rawCursorPosition,
+        rawErrorBanner,
+        rawNomEditor,
+        rawNote,
+        rawPane,
+        rawTextFilePane,
+        vaultFilePane,
+        viewHeaderActions,
+        viewHeaderDocMeta,
+        viewHeaderEmptyTitle,
+        workspaceActions,
+        workspaceBody,
+        workspaceScroll,
+    };
+}
+
+/**
+ * Builds one icon button element using safe DOM APIs.
+ * @param {Document} documentObject DOM document factory.
+ * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
+ * @param {{ className: string, icon: string, id?: string, label: string, title?: string }} spec Button attributes.
+ * @returns {HTMLButtonElement}
+ */
+function buildIconButton(documentObject, createIcon, spec) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = spec.className;
+    if (spec.id) {
+        button.id = spec.id;
+    }
+    button.setAttribute("aria-label", spec.label);
+    button.title = spec.title ?? spec.label;
+    button.appendChild(createIcon(spec.icon));
+    return button;
+}
+
+/**
+ * Builds one centered New tab action pill button.
+ * @param {Document} documentObject DOM document factory.
+ * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
+ * @param {{ icon: string, id: string, label: string, shortcut: string | null }} spec Action configuration.
+ * @returns {HTMLButtonElement}
+ */
+function buildNewTabAction(documentObject, createIcon, spec) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "new-tab-action-button";
+    button.id = spec.id;
+
+    const labelSpan = documentObject.createElement("span");
+    labelSpan.className = "new-tab-action-label";
+    labelSpan.appendChild(createIcon(spec.icon));
+    const textNode = documentObject.createElement("span");
+    textNode.textContent = spec.label;
+    labelSpan.appendChild(textNode);
+    button.appendChild(labelSpan);
+
+    if (spec.shortcut) {
+        const badge = documentObject.createElement("kbd");
+        badge.className = "shortcut-badge";
+        badge.textContent = spec.shortcut;
+        button.appendChild(badge);
+    }
+    return button;
+}
+
+/**
+ * Builds one plain text button element.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} label Button label text.
+ * @param {string} className CSS classes.
+ * @param {"button" | "reset" | "submit"} [type] HTML button type.
+ * @param {string} [id] Optional element ID.
+ * @returns {HTMLButtonElement}
+ */
+function buildTextButton(documentObject, label, className, type = "button", id = "") {
+    const button = documentObject.createElement("button");
+    button.type = type;
+    button.className = className;
+    if (id) {
+        button.id = id;
+    }
+    button.textContent = label;
+    return button;
+}

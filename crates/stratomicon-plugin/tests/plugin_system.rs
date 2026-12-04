@@ -1,0 +1,1523 @@
+//! Integration tests covering manifest parsing, risk and trust policy, 4-way file classification,
+//! declarative and programmatic sync contracts, and end-to-end WASM execution.
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value as JsonValue};
+use stratomicon_plugin::{
+    extension_to_config_key, is_known_binary_extension, is_known_handled_extension,
+    normalize_handled_extension, parse_plugin_manifest, ConflictResolutionPolicy,
+    ExternalChangePolicy, FileClassifier, FileDispatchResult, MemoryAuthority, PluginError,
+    PluginOrigin, PluginPermission, PluginRegistry, PluginStatus, PluginTrustPolicy, RiskLevel,
+    SyncDecision, SyncFileState, SyncHookContext, SyncHookKind, SyncStrategy, WasmDependencyMode,
+    WasmEngine, WasmMode, WasmPluginInfo, WasmSandboxLimits, KNOWN_HANDLED_EXTENSIONS,
+    WASM_ABI_VERSION,
+};
+
+struct MockSyncWasmEngine;
+
+impl WasmEngine for MockSyncWasmEngine {
+    fn invoke_command(
+        &self,
+        _module_bytes: &[u8],
+        command: &str,
+        _payload: &JsonValue,
+        _limits: &WasmSandboxLimits,
+    ) -> Result<JsonValue, PluginError> {
+        Ok(json!({ "mockCommand": command }))
+    }
+
+    fn invoke_sync_hook(
+        &self,
+        _module_bytes: &[u8],
+        context: &SyncHookContext,
+        _limits: &WasmSandboxLimits,
+    ) -> Result<SyncDecision, PluginError> {
+        let local = context
+            .disk_state
+            .as_ref()
+            .and_then(|state| state.content_bytes.clone())
+            .unwrap_or_default();
+        let remote = context
+            .remote_state
+            .as_ref()
+            .and_then(|state| state.content_bytes.clone())
+            .unwrap_or_default();
+        let mut merged = local;
+        merged.push(b'\n');
+        merged.extend_from_slice(&remote);
+        Ok(SyncDecision::MergedContent(merged))
+    }
+
+    fn plugin_info(
+        &self,
+        _module_bytes: &[u8],
+        _limits: &WasmSandboxLimits,
+    ) -> Result<WasmPluginInfo, PluginError> {
+        Ok(WasmPluginInfo {
+            abi_version: WASM_ABI_VERSION,
+            commands: vec!["reconcile".into()],
+            hooks: vec![SyncHookKind::OnSyncConflict.as_str().to_owned()],
+            plugin_id: "tiertask".into(),
+            version: "0.1.0".into(),
+        })
+    }
+}
+
+fn core_plugins_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core")
+}
+
+#[test]
+fn file_classifier_routes_all_four_dispatch_paths_accurately() {
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let loaded = registry
+        .load_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins directory must load");
+    assert!(loaded >= 1, "core pdf plugin must load");
+
+    // 1. Native .nom document
+    assert_eq!(
+        FileClassifier::classify(
+            &registry,
+            "notes/welcome.nom",
+            None,
+            b"document \"doc-1\" {}",
+            20
+        ),
+        FileDispatchResult::NativeNom
+    );
+
+    // 2. Registered plugin handler (.pdf)
+    let pdf_dispatch = FileClassifier::classify(
+        &registry,
+        "docs/report.pdf",
+        Some("application/pdf"),
+        b"%PDF-1.7\n%%EOF",
+        14,
+    );
+    assert!(
+        matches!(
+            &pdf_dispatch,
+            FileDispatchResult::PluginHandled {
+                plugin_id,
+                ui_entry: Some(entry),
+                ui_tag_name: Some(tag),
+                has_wasm: true,
+                ..
+            } if plugin_id == "pdf" && entry == "ui/pdf-viewer.js" && tag == "stratomicon-pdf-viewer"
+        ),
+        "expected PluginHandled for .pdf, got {pdf_dispatch:?}"
+    );
+
+    // 3. Unhandled plain UTF-8 text files (.txt, .json)
+    assert_eq!(
+        FileClassifier::classify(
+            &registry,
+            "scratch/notes.txt",
+            None,
+            b"Hello UTF-8 \xE2\x9C\x93",
+            15
+        ),
+        FileDispatchResult::RawText { size_bytes: 15 }
+    );
+    assert_eq!(
+        FileClassifier::classify(
+            &registry,
+            "config/settings.json",
+            None,
+            b"{\"theme\":\"dark\"}",
+            16
+        ),
+        FileDispatchResult::RawText { size_bytes: 16 }
+    );
+
+    // 4. Unhandled binary files (NUL bytes or .bin)
+    let nul_binary = FileClassifier::classify(
+        &registry,
+        "assets/unknown.dat",
+        None,
+        b"ABC\0DEF\x01\x02",
+        9,
+    );
+    assert!(matches!(
+        nul_binary,
+        FileDispatchResult::BinaryUnsupported { size_bytes: 9, .. }
+    ));
+
+    let dot_bin = FileClassifier::classify(&registry, "dump/data.bin", None, b"plainish", 8);
+    assert!(matches!(
+        dot_bin,
+        FileDispatchResult::BinaryUnsupported { size_bytes: 8, .. }
+    ));
+}
+
+#[test]
+fn trust_policy_blocks_external_wasm_until_opt_in_and_gracefully_degrades_when_disabled() {
+    let external_manifest = parse_plugin_manifest(
+        r#"
+plugin "tiertask" {
+    name "TierTask sync"
+    version "0.2.0"
+    origin "external"
+    permissions "file:read" "sync:rules" "wasm:execute"
+
+    file_handler {
+        extensions ".ttask"
+        priority 120
+        mode "edit"
+    }
+
+    ui {
+        entry "ui/board.js"
+        tag_name "stratomicon-tiertask-board"
+    }
+
+    wasm {
+        path "tiertask.wasm"
+        mode "optional"
+        commands "reconcile"
+        hooks "on_sync_conflict"
+    }
+
+    sync {
+        strategy "structured_custom"
+        on_conflict "delegate_plugin"
+        watch_external_changes "delegate_plugin"
+        memory_authority "plugin_decide"
+    }
+}
+"#,
+    )
+    .expect("external manifest must parse");
+
+    let mut registry =
+        PluginRegistry::with_engine(PluginTrustPolicy::new(), Arc::new(MockSyncWasmEngine));
+    registry.set_allow_external_plugins(true);
+    registry
+        .register_plugin(
+            external_manifest,
+            PluginOrigin::External,
+            None,
+            Some(vec![0x00, 0x61, 0x73, 0x6D]),
+        )
+        .expect("external plugin must register");
+
+    // External WASM starts blocked in PendingWasmApproval while UI handler still resolves.
+    let plugins = registry.list_plugins();
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins[0].origin, PluginOrigin::External);
+    assert_eq!(plugins[0].risk_level, RiskLevel::High);
+    assert_eq!(plugins[0].status, PluginStatus::PendingWasmApproval);
+    assert!(!plugins[0].wasm_enabled);
+
+    let resolved = registry
+        .resolve_file_handler("boards/sprint.ttask", None)
+        .expect("UI handler must remain resolvable even while WASM is pending approval");
+    assert!(resolved.has_wasm);
+    assert!(!resolved.wasm_enabled);
+
+    assert!(matches!(
+        registry.invoke_command("tiertask", "reconcile", &json!({})),
+        Err(PluginError::WasmApprovalRequired)
+    ));
+
+    let conflict_context = SyncHookContext {
+        disk_state: Some(SyncFileState {
+            content_bytes: Some(b"local-line".to_vec()),
+            content_hash: Some("hash-local".into()),
+            modified_unix_ms: Some(100),
+            size_bytes: Some(10),
+        }),
+        hook: SyncHookKind::OnSyncConflict,
+        local_memory_state: None,
+        relative_path: "boards/sprint.ttask".into(),
+        remote_state: Some(SyncFileState {
+            content_bytes: Some(b"remote-line".to_vec()),
+            content_hash: Some("hash-remote".into()),
+            modified_unix_ms: Some(200),
+            size_bytes: Some(11),
+        }),
+    };
+    assert!(matches!(
+        registry.invoke_sync_hook("tiertask", &conflict_context),
+        Err(PluginError::WasmApprovalRequired)
+    ));
+
+    // Explicit opt-in enables WASM commands and delegate_plugin sync hook execution.
+    let updated = registry
+        .set_external_wasm_approval("tiertask", true)
+        .expect("approval must succeed");
+    assert_eq!(updated.status, PluginStatus::Active);
+    assert!(updated.wasm_enabled);
+
+    let decision = registry
+        .invoke_sync_hook("tiertask", &conflict_context)
+        .expect("approved external delegate_plugin sync hook must execute");
+    assert_eq!(
+        decision,
+        SyncDecision::MergedContent(b"local-line\nremote-line".to_vec())
+    );
+
+    // Global disable switch degrades gracefully even after approval.
+    registry.set_global_wasm_enabled(false);
+    assert!(matches!(
+        registry.invoke_command("tiertask", "reconcile", &json!({})),
+        Err(PluginError::WasmDisabled)
+    ));
+    let degraded = registry.list_plugins();
+    assert_eq!(degraded[0].status, PluginStatus::ActiveWithoutWasm);
+    assert!(!degraded[0].wasm_enabled);
+}
+
+#[test]
+fn sync_rule_resolution_returns_pdf_binary_atomic_keep_both_and_handler_precedence() {
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry.set_allow_external_plugins(true);
+    registry
+        .load_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+
+    let pdf_rules = registry.sync_rules_for("papers/architecture.pdf");
+    assert_eq!(pdf_rules.plugin_id.as_deref(), Some("pdf"));
+    assert_eq!(pdf_rules.rules.strategy, SyncStrategy::BinaryAtomic);
+    assert_eq!(
+        pdf_rules.rules.on_conflict,
+        ConflictResolutionPolicy::KeepBoth
+    );
+    assert_eq!(
+        pdf_rules.rules.watch_external_changes,
+        ExternalChangePolicy::Reload
+    );
+    assert_eq!(pdf_rules.rules.memory_authority, MemoryAuthority::DiskFirst);
+
+    // Equal-priority external plugin must not hijack the Core .pdf handler.
+    let equal_priority_external = parse_plugin_manifest(
+        r#"
+plugin "aaa-external-pdf" {
+    name "External PDF"
+    version "1.0.0"
+    file_handler {
+        extensions ".pdf"
+        priority 100
+        mode "view"
+    }
+}
+"#,
+    )
+    .expect("external manifest must parse");
+    registry
+        .register_plugin(equal_priority_external, PluginOrigin::External, None, None)
+        .expect("equal-priority external plugin must register");
+    assert_eq!(
+        registry
+            .resolve_file_handler("sample.pdf", None)
+            .expect("pdf handler must resolve")
+            .plugin_id,
+        "pdf",
+        "Core plugin must win over External on equal priority"
+    );
+
+    // Higher-priority external plugin explicitly overrides Core.
+    let high_priority_external = parse_plugin_manifest(
+        r#"
+plugin "pro-pdf" {
+    name "Pro PDF"
+    version "1.0.0"
+    file_handler {
+        extensions ".pdf"
+        priority 200
+        mode "edit"
+    }
+}
+"#,
+    )
+    .expect("high-priority manifest must parse");
+    registry
+        .register_plugin(high_priority_external, PluginOrigin::External, None, None)
+        .expect("high-priority external plugin must register");
+    assert_eq!(
+        registry
+            .resolve_file_handler("sample.pdf", None)
+            .expect("pdf handler must resolve")
+            .plugin_id,
+        "pro-pdf",
+        "Higher numeric priority must win deterministically"
+    );
+}
+
+#[cfg(feature = "wasm-runtime")]
+#[test]
+fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
+    let core_dir = core_plugins_dir();
+    let wasm_artifact = core_dir.join("pdf").join("pdf_inspector.wasm");
+    assert!(
+        wasm_artifact.is_file(),
+        "expected compiled WASM artifact at {}",
+        wasm_artifact.display()
+    );
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .load_core_plugins_dir(&core_dir)
+        .expect("core plugins directory must load");
+
+    let info = registry
+        .inspect_wasm_plugin_info("pdf")
+        .expect("stratomicon_plugin_info must execute inside wasmi sandbox");
+    assert_eq!(info.abi_version, WASM_ABI_VERSION);
+    assert_eq!(info.plugin_id, "pdf");
+    assert_eq!(info.commands, vec!["inspect_pdf"]);
+
+    let minimal_pdf = concat!(
+        "%PDF-1.6\n",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        "2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n",
+        "3 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+        "4 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+        "trailer << /Root 1 0 R >>\n",
+        "%%EOF\n"
+    );
+    let byte_array: Vec<u8> = minimal_pdf.as_bytes().to_vec();
+    let response = registry
+        .invoke_command("pdf", "inspect_pdf", &json!({ "bytes": byte_array }))
+        .expect("inspect_pdf command must succeed inside WASM sandbox");
+
+    assert_eq!(response["isValidPdf"], json!(true));
+    assert_eq!(response["pdfVersion"], json!("1.6"));
+    assert_eq!(response["estimatedPageCount"], json!(2));
+    assert_eq!(response["hasTrailer"], json!(true));
+    assert_eq!(response["hasEofMarker"], json!(true));
+    assert_eq!(response["byteLength"], json!(minimal_pdf.len()));
+
+    // Disabling WASM globally causes graceful degradation for the Core plugin too.
+    registry.set_global_wasm_enabled(false);
+    let dispatch = FileClassifier::classify(
+        &registry,
+        "docs/sample.pdf",
+        Some("application/pdf"),
+        minimal_pdf.as_bytes(),
+        minimal_pdf.len() as u64,
+    );
+    assert!(matches!(
+        dispatch,
+        FileDispatchResult::PluginHandled {
+            has_wasm: true,
+            wasm_enabled: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        registry.invoke_command("pdf", "inspect_pdf", &json!({ "bytes": byte_array })),
+        Err(PluginError::WasmDisabled)
+    ));
+
+    // Fuel cap prevents unbounded guest execution inside the sandbox.
+    let mut tight_policy = PluginTrustPolicy::new();
+    tight_policy.set_sandbox_limits(WasmSandboxLimits {
+        max_fuel: 50,
+        ..WasmSandboxLimits::default()
+    });
+    let mut fuel_registry = PluginRegistry::new(tight_policy);
+    fuel_registry
+        .load_core_plugins_dir(&core_dir)
+        .expect("core plugins must load");
+    let fuel_error = fuel_registry
+        .invoke_command("pdf", "inspect_pdf", &json!({ "bytes": byte_array }))
+        .expect_err("tight fuel budget must trap guest execution");
+    assert!(matches!(
+        fuel_error,
+        PluginError::WasmExecutionFailed { ref reason } if reason.contains("fuel")
+    ));
+
+    // Asset reading contains paths strictly inside the plugin root.
+    assert!(registry
+        .read_plugin_asset("pdf", "ui/pdf-viewer.js", 4 * 1024 * 1024)
+        .is_ok());
+    assert!(matches!(
+        registry.read_plugin_asset("pdf", "../pdf/plugin.nom", 4 * 1024 * 1024),
+        Err(PluginError::InvalidRelativePath)
+    ));
+}
+
+#[test]
+fn external_plugin_cannot_spoof_core_origin() {
+    let spoofed = parse_plugin_manifest(
+        r#"
+plugin "spoofed" {
+    name "Spoofed"
+    version "0.1.0"
+    origin "core"
+}
+"#,
+    )
+    .expect("manifest syntax is valid");
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(matches!(
+        registry.register_plugin(spoofed, PluginOrigin::External, None, None),
+        Err(PluginError::OriginMismatch)
+    ));
+}
+
+#[test]
+fn registry_enforces_config_read_and_write_permissions() {
+    use stratomicon_plugin::PluginPermission;
+
+    let manifest = parse_plugin_manifest(
+        r#"
+plugin "reader-only" {
+    name "Reader only"
+    version "0.1.0"
+    permissions "config:read"
+}
+"#,
+    )
+    .expect("manifest with config:read must parse");
+    assert_eq!(manifest.permissions, vec![PluginPermission::ConfigRead]);
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry.set_allow_external_plugins(true);
+    registry
+        .register_plugin(manifest, PluginOrigin::External, None, None)
+        .expect("plugin must register");
+
+    assert!(registry
+        .require_permission("reader-only", PluginPermission::ConfigRead)
+        .is_ok());
+    assert!(matches!(
+        registry.require_permission("reader-only", PluginPermission::ConfigWrite),
+        Err(PluginError::PermissionDenied {
+            permission: "config:write"
+        })
+    ));
+    assert!(matches!(
+        registry.require_permission("missing", PluginPermission::ConfigRead),
+        Err(PluginError::PluginNotFound)
+    ));
+}
+
+#[test]
+fn manifest_parses_required_flag_and_all_ui_slot_regions() {
+    use stratomicon_plugin::{classify_risk, UiRegion, UiSlotAlignment};
+
+    let manifest = parse_plugin_manifest(
+        r#"
+plugin "app-base" {
+    name "Workspace"
+    version "0.1.0"
+    description "Default visual workspace plugin."
+    origin "core"
+    required true
+    permissions "config:read" "config:write" "file:read" "file:write"
+
+    ui {
+        entry "ui/app-base.js"
+        styles "ui/app-base.css"
+    }
+
+    ui_slot "nom-workspace" {
+        region "viewport"
+        title "Workspace"
+        tabs true
+        default true
+        order 10
+    }
+
+    ui_slot "files" {
+        region "left_panel"
+        title "Files"
+        icon "folder"
+        default true
+        order 10
+    }
+
+    ui_slot "left-footer-info" {
+        region "left_panel_footer"
+        title "Left footer"
+        align "left"
+        order 10
+    }
+
+    ui_slot "backlinks" {
+        region "right_panel"
+        title "Backlinks"
+        icon "links-in"
+        default true
+        order 10
+    }
+
+    ui_slot "right-footer-info" {
+        region "right_panel_footer"
+        title "Right footer"
+        align "right"
+        order 10
+    }
+
+    ui_slot "new-note" {
+        region "ribbon"
+        title "New note"
+        icon "file-plus"
+        order 10
+    }
+
+    ui_slot "header-badge" {
+        region "titlebar"
+        title "Workspace badge"
+        order 10
+    }
+
+    ui_slot "vault-stats" {
+        region "status_bar"
+        title "Vault stats"
+        align "right"
+        tag_name "stratomicon-vault-stats"
+        order 10
+    }
+}
+"#,
+    )
+    .expect("app-base UI slot manifest must parse");
+
+    assert!(manifest.required);
+    assert_eq!(manifest.ui_slots.len(), 8);
+    assert_eq!(manifest.ui_slots[0].id, "nom-workspace");
+    assert_eq!(manifest.ui_slots[0].region, UiRegion::Viewport);
+    assert!(manifest.ui_slots[0].tabs);
+    assert!(manifest.ui_slots[0].default);
+    assert_eq!(manifest.ui_slots[1].region, UiRegion::LeftPanel);
+    assert_eq!(manifest.ui_slots[1].icon.as_deref(), Some("folder"));
+    assert_eq!(manifest.ui_slots[2].region, UiRegion::LeftPanelFooter);
+    assert_eq!(manifest.ui_slots[2].align, Some(UiSlotAlignment::Left));
+    assert_eq!(manifest.ui_slots[3].region, UiRegion::RightPanel);
+    assert_eq!(manifest.ui_slots[4].region, UiRegion::RightPanelFooter);
+    assert_eq!(manifest.ui_slots[4].align, Some(UiSlotAlignment::Right));
+    assert_eq!(manifest.ui_slots[5].region, UiRegion::Ribbon);
+    assert_eq!(manifest.ui_slots[6].region, UiRegion::Titlebar);
+    assert_eq!(manifest.ui_slots[7].region, UiRegion::StatusBar);
+    assert_eq!(
+        manifest.ui_slots[7].tag_name.as_deref(),
+        Some("stratomicon-vault-stats")
+    );
+    assert_eq!(classify_risk(&manifest), RiskLevel::Medium);
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .register_plugin(manifest, PluginOrigin::Core, None, None)
+        .expect("core required UI plugin must register");
+    let listed = registry.list_plugins();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].required);
+    assert_eq!(listed[0].ui_slots.len(), 8);
+    assert_eq!(listed[0].risk_level, RiskLevel::Medium);
+}
+
+#[test]
+fn manifest_enforces_ui_slot_uniqueness_and_exact_capacity_bounds() {
+    use std::fmt::Write;
+
+    use stratomicon_plugin::MAX_MANIFEST_UI_SLOTS;
+
+    let duplicate_slot = parse_plugin_manifest(
+        r#"
+plugin "dup-slots" {
+    name "Dup"
+    version "0.1.0"
+    ui_slot "files" {
+        region "left_panel"
+        title "Files"
+    }
+    ui_slot "files" {
+        region "right_panel"
+        title "Files duplicate"
+    }
+}
+"#,
+    );
+    assert!(matches!(
+        duplicate_slot,
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+
+    let mut at_limit =
+        String::from("plugin \"limit\" {\n    name \"Limit\"\n    version \"0.1.0\"\n");
+    for index in 0..MAX_MANIFEST_UI_SLOTS {
+        let _ = writeln!(
+            at_limit,
+            "    ui_slot \"slot-{index}\" {{\n        region \"ribbon\"\n        title \"Slot {index}\"\n    }}"
+        );
+    }
+    at_limit.push_str("}\n");
+    assert_eq!(
+        parse_plugin_manifest(&at_limit)
+            .expect("MAX_MANIFEST_UI_SLOTS must be accepted")
+            .ui_slots
+            .len(),
+        MAX_MANIFEST_UI_SLOTS
+    );
+
+    let mut over_limit =
+        String::from("plugin \"over\" {\n    name \"Over\"\n    version \"0.1.0\"\n");
+    for index in 0..=MAX_MANIFEST_UI_SLOTS {
+        let _ = writeln!(
+            over_limit,
+            "    ui_slot \"slot-{index}\" {{\n        region \"ribbon\"\n        title \"Slot {index}\"\n    }}"
+        );
+    }
+    over_limit.push_str("}\n");
+    assert!(matches!(
+        parse_plugin_manifest(&over_limit),
+        Err(PluginError::ManifestMaxStatementsExceeded {
+            max_statements: MAX_MANIFEST_UI_SLOTS
+        })
+    ));
+}
+
+#[test]
+fn external_plugin_cannot_declare_required_true() {
+    let manifest = parse_plugin_manifest(
+        r#"
+plugin "ext-required" {
+    name "External required"
+    version "0.1.0"
+    required true
+}
+"#,
+    )
+    .expect("manifest syntax is valid before origin enforcement");
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(matches!(
+        registry.register_plugin(manifest, PluginOrigin::External, None, None),
+        Err(PluginError::OriginMismatch)
+    ));
+}
+
+#[test]
+fn bundled_core_app_base_plugin_loads_with_required_ui_slots_and_zero_wasm() {
+    use stratomicon_plugin::UiRegion;
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let loaded = registry
+        .load_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins dir with app-base and pdf must load");
+    assert!(
+        loaded >= 2,
+        "expected at least app-base and pdf core plugins"
+    );
+
+    let plugins = registry.list_plugins();
+    let app_base = plugins
+        .iter()
+        .find(|entry| entry.id == "app-base")
+        .expect("bundled core app-base plugin must be discovered");
+
+    assert_eq!(app_base.name, "Workspace");
+    assert_eq!(app_base.origin, PluginOrigin::Core);
+    assert!(app_base.required, "app-base must be marked required");
+    assert_eq!(app_base.risk_level, RiskLevel::Medium);
+    assert!(
+        !app_base.wasm_declared,
+        "app-base must be purely visual without WASM"
+    );
+    assert_eq!(
+        app_base.ui.as_ref().map(|ui| ui.entry.as_str()),
+        Some("ui/app-base.js")
+    );
+    assert_eq!(
+        app_base.ui.as_ref().and_then(|ui| ui.styles.as_deref()),
+        Some("ui/app-base.css")
+    );
+    assert!(app_base
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::Viewport && slot.tabs && slot.default));
+    assert!(app_base
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::LeftPanel && slot.id == "files"));
+    assert!(app_base
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::RightPanel && slot.id == "backlinks"));
+    assert!(app_base
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::RightPanel && slot.id == "outgoing-links"));
+    assert!(app_base
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::RightPanel && slot.id == "blocks-outline"));
+    let ribbon_slots: Vec<_> = app_base
+        .ui_slots
+        .iter()
+        .filter(|slot| slot.region == UiRegion::Ribbon)
+        .collect();
+    assert_eq!(
+        ribbon_slots.len(),
+        1,
+        "app-base must declare exactly one ribbon app slot for itself"
+    );
+    assert_eq!(ribbon_slots[0].id, "workspace");
+    assert_eq!(ribbon_slots[0].title, "Workspace");
+    assert_eq!(ribbon_slots[0].icon.as_deref(), Some("workspace"));
+    assert!(ribbon_slots[0].default);
+    assert!(registry
+        .read_plugin_asset("app-base", "ui/app-base.js", 4 * 1024 * 1024)
+        .is_ok());
+    assert!(registry
+        .read_plugin_asset("app-base", "ui/app-base.css", 4 * 1024 * 1024)
+        .is_ok());
+}
+
+#[test]
+fn load_core_plugins_dir_excluding_skips_app_base_while_loading_other_core_plugins() {
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let loaded = registry
+        .load_core_plugins_dir_excluding(&core_plugins_dir(), &["app-base"])
+        .expect("excluding app-base must still load remaining core plugins");
+    assert!(
+        loaded >= 1,
+        "expected remaining core plugins such as pdf to load"
+    );
+
+    let plugins = registry.list_plugins();
+    assert!(
+        !plugins.iter().any(|entry| entry.id == "app-base"),
+        "app-base must be excluded from registered core plugins"
+    );
+    assert!(
+        plugins.iter().any(|entry| entry.id == "pdf"),
+        "non-excluded core plugin pdf must remain registered"
+    );
+    assert!(matches!(
+        registry.read_plugin_asset("app-base", "ui/app-base.js", 4 * 1024 * 1024),
+        Err(PluginError::PluginNotFound)
+    ));
+
+    let mut full_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let full_count = full_registry
+        .load_core_plugins_dir_excluding(&core_plugins_dir(), &["non-existent-plugin"])
+        .expect("unknown excluded ID must not fail loading");
+    assert_eq!(
+        full_count,
+        loaded + 1,
+        "excluding only an unknown plugin ID must load app-base as well"
+    );
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    env::temp_dir().join(format!(
+        "stratomicon-plugin-test-{label}-{}-{nanos}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins() {
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let loaded = registry
+        .load_core_plugins_dir_excluding(&core_plugins_dir(), &["app-*"])
+        .expect("excluding app-* must load non-app core plugins cleanly");
+    assert!(loaded >= 1, "expected pdf core plugin to load");
+
+    let plugins = registry.list_plugins();
+    assert!(
+        !plugins.iter().any(|entry| entry.id.starts_with("app-")),
+        "app-* wildcard must exclude app-base, app-log, and any future app-* plugin"
+    );
+    assert!(
+        plugins.iter().any(|entry| entry.id == "pdf"),
+        "non-app core plugin pdf must remain loaded"
+    );
+    assert!(matches!(
+        registry.read_plugin_asset("app-base", "ui/app-base.js", 4 * 1024 * 1024),
+        Err(PluginError::PluginNotFound)
+    ));
+    assert!(matches!(
+        registry.read_plugin_asset("app-log", "ui/app-log.js", 4 * 1024 * 1024),
+        Err(PluginError::PluginNotFound)
+    ));
+
+    let temp_root = unique_temp_dir("wildcard-exclude-future");
+    let future_app_dir = temp_root.join("app-future");
+    let utility_dir = temp_root.join("tool-helper");
+    fs::create_dir_all(&future_app_dir).expect("create future app dir");
+    fs::create_dir_all(&utility_dir).expect("create utility dir");
+    fs::write(
+        future_app_dir.join("plugin.nom"),
+        "plugin \"app-future\" {\n    name \"Future app\"\n    version \"0.1.0\"\n    origin \"core\"\n}\n",
+    )
+    .expect("write future app manifest");
+    fs::write(
+        utility_dir.join("plugin.nom"),
+        "plugin \"tool-helper\" {\n    name \"Tool helper\"\n    version \"0.1.0\"\n    origin \"core\"\n}\n",
+    )
+    .expect("write tool manifest");
+
+    let mut synthetic_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let synthetic_count = synthetic_registry
+        .load_core_plugins_dir_excluding(&temp_root, &["app-*"])
+        .expect("prefix exclusion on synthetic dir");
+    assert_eq!(synthetic_count, 1);
+    assert!(synthetic_registry
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "tool-helper"));
+    assert!(!synthetic_registry
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-future"));
+
+    // Empty wildcard "*" must not accidentally exclude all plugins.
+    let mut empty_prefix_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let all_count = empty_prefix_registry
+        .load_core_plugins_dir_excluding(&temp_root, &["*"])
+        .expect("bare wildcard must not match empty prefix");
+    assert_eq!(all_count, 2);
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn settings_ui_slot_region_parses_for_core_and_external_plugins() {
+    use stratomicon_plugin::UiRegion;
+
+    let external_manifest = parse_plugin_manifest(
+        r#"
+plugin "custom-settings" {
+    name "Custom settings"
+    version "0.1.0"
+    origin "external"
+    permissions "config:read" "config:write"
+
+    ui {
+        entry "ui/settings.js"
+    }
+
+    ui_slot "options" {
+        region "settings"
+        title "Custom options"
+        order 20
+    }
+}
+"#,
+    )
+    .expect("external manifest declaring settings ui_slot must parse");
+    assert_eq!(external_manifest.ui_slots.len(), 1);
+    assert_eq!(external_manifest.ui_slots[0].region, UiRegion::Settings);
+    assert_eq!(external_manifest.ui_slots[0].region.as_str(), "settings");
+    assert!(!external_manifest.uses_core_only_features());
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .register_plugin(external_manifest, PluginOrigin::External, None, None)
+        .expect("external plugin declaring settings ui_slot must register");
+}
+
+#[test]
+fn ui_plugin_manifest_parses_without_explicit_ui_slots_or_tag_name() {
+    let implicit_ui_manifest = parse_plugin_manifest(
+        r#"
+plugin "implicit-tool" {
+    name "Implicit tool"
+    version "0.1.0"
+    origin "external"
+
+    ui {
+        entry "ui/implicit-tool.js"
+    }
+}
+"#,
+    )
+    .expect("UI plugin without file_handler must not require explicit ui_slot blocks or tag_name");
+    assert!(implicit_ui_manifest.ui.is_some());
+    assert!(implicit_ui_manifest.ui_slots.is_empty());
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .register_plugin(implicit_ui_manifest, PluginOrigin::External, None, None)
+        .expect("UI plugin without explicit ui_slot declarations must register");
+
+    let file_handler_missing_tag = parse_plugin_manifest(
+        r#"
+plugin "bad-handler" {
+    name "Bad handler"
+    version "0.1.0"
+    origin "external"
+
+    file_handler {
+        extensions ".xyz"
+    }
+
+    ui {
+        entry "ui/handler.js"
+    }
+}
+"#,
+    );
+    assert!(
+        matches!(
+            file_handler_missing_tag,
+            Err(PluginError::ManifestMissingField { field: "tag_name" })
+        ),
+        "file-handler-only Web Component plugin without ui_slots must still require ui.tag_name"
+    );
+}
+
+#[test]
+fn core_plugin_declares_ribbon_bottom_and_log_permissions() {
+    use stratomicon_plugin::{PluginPermission, UiRegion};
+
+    let core_log_manifest = parse_plugin_manifest(
+        r#"
+plugin "app-log" {
+    name "Diagnostic logs"
+    version "0.1.0"
+    origin "core"
+    permissions "config:read" "log:read" "log:manage"
+
+    ui {
+        entry "ui/app-log.js"
+        styles "ui/app-log.css"
+    }
+
+    ui_slot "log-ribbon" {
+        region "ribbon_bottom"
+        title "Diagnostic logs"
+        icon "logs"
+        order 10
+    }
+
+    ui_slot "log-viewer" {
+        region "viewport"
+        title "Diagnostic logs"
+        tabs false
+        order 90
+    }
+}
+"#,
+    )
+    .expect("core manifest with ribbon_bottom and log permissions must parse");
+    assert!(core_log_manifest.has_permission(PluginPermission::LogRead));
+    assert!(core_log_manifest.has_permission(PluginPermission::LogManage));
+    assert!(core_log_manifest
+        .ui_slots
+        .iter()
+        .any(|slot| slot.region == UiRegion::RibbonBottom && slot.id == "log-ribbon"));
+
+    let mut core_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    core_registry
+        .register_plugin(core_log_manifest, PluginOrigin::Core, None, None)
+        .expect("core plugin with ribbon_bottom and log permissions must register");
+}
+
+#[test]
+fn external_plugins_cannot_declare_ribbon_bottom_or_log_permissions() {
+    let cases = [
+        (
+            "ribbon_bottom",
+            r#"
+plugin "sneaky-bottom" {
+    name "Sneaky bottom"
+    version "0.1.0"
+    origin "external"
+    ui { entry "ui/main.js" }
+    ui_slot "bottom-btn" {
+        region "ribbon_bottom"
+        title "Sneaky"
+    }
+}
+"#,
+        ),
+        (
+            "log:read",
+            r#"
+plugin "sneaky-log-reader" {
+    name "Sneaky reader"
+    version "0.1.0"
+    origin "external"
+    permissions "log:read"
+}
+"#,
+        ),
+        (
+            "log:manage",
+            r#"
+plugin "sneaky-log-manager" {
+    name "Sneaky manager"
+    version "0.1.0"
+    origin "external"
+    permissions "log:manage"
+}
+"#,
+        ),
+    ];
+
+    let mut external_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    for (label, manifest_source) in cases {
+        let parsed = parse_plugin_manifest(manifest_source).expect("syntax parses");
+        assert!(
+            matches!(
+                external_registry.register_plugin(parsed, PluginOrigin::External, None, None),
+                Err(PluginError::OriginMismatch)
+            ),
+            "external plugin declaring {label} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn wasm_block_requires_explicit_mode_and_forbids_required_core_with_required_wasm() {
+    let missing_mode = parse_plugin_manifest(
+        r#"
+plugin "no-mode" {
+    name "No mode"
+    version "0.1.0"
+    permissions "wasm:execute"
+    wasm {
+        path "mod.wasm"
+        commands "run"
+    }
+}
+"#,
+    );
+    assert!(matches!(
+        missing_mode,
+        Err(PluginError::ManifestMissingField { field: "wasm.mode" })
+    ));
+
+    let invalid_mode = parse_plugin_manifest(
+        r#"
+plugin "bad-mode" {
+    name "Bad mode"
+    version "0.1.0"
+    permissions "wasm:execute"
+    wasm {
+        path "mod.wasm"
+        mode "maybe"
+    }
+}
+"#,
+    );
+    assert!(matches!(
+        invalid_mode,
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+
+    let required_core_required_wasm = parse_plugin_manifest(
+        r#"
+plugin "bad-core" {
+    name "Bad core"
+    version "0.1.0"
+    origin "core"
+    required true
+    permissions "wasm:execute"
+    wasm {
+        path "mod.wasm"
+        mode "required"
+    }
+}
+"#,
+    );
+    assert!(matches!(
+        required_core_required_wasm,
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+
+    let optional_manifest = parse_plugin_manifest(
+        r#"
+plugin "opt-wasm" {
+    name "Optional WASM"
+    version "0.1.0"
+    permissions "wasm:execute"
+    wasm {
+        path "mod.wasm"
+        mode "optional"
+    }
+}
+"#,
+    )
+    .expect("optional wasm manifest must parse");
+    assert_eq!(optional_manifest.wasm_mode(), WasmMode::Optional);
+    assert_eq!(
+        optional_manifest.wasm.as_ref().map(|spec| spec.mode),
+        Some(WasmDependencyMode::Optional)
+    );
+
+    let required_manifest = parse_plugin_manifest(
+        r#"
+plugin "req-wasm" {
+    name "Required WASM"
+    version "0.1.0"
+    permissions "wasm:execute"
+    wasm {
+        path "mod.wasm"
+        mode "required"
+    }
+}
+"#,
+    )
+    .expect("required wasm manifest must parse");
+    assert_eq!(required_manifest.wasm_mode(), WasmMode::Required);
+    assert_eq!(
+        required_manifest.wasm.as_ref().map(|spec| spec.mode),
+        Some(WasmDependencyMode::Required)
+    );
+}
+
+#[test]
+fn disabling_core_pdf_plugin_unloads_runtime_access_while_required_plugins_stay_locked_active() {
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .load_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+
+    // Required core plugins (app-base and app-log) cannot be disabled.
+    for required_id in ["app-base", "app-log"] {
+        assert!(
+            matches!(
+                registry.set_plugin_enabled(required_id, false),
+                Err(PluginError::RequiredPluginCannotBeDisabled)
+            ),
+            "{required_id} must reject disablement"
+        );
+        assert!(registry.is_plugin_active(required_id));
+    }
+
+    // Core PDF plugin is non-required and disables cleanly across every runtime surface.
+    let disabled_pdf = registry
+        .set_plugin_enabled("pdf", false)
+        .expect("disabling core pdf plugin must succeed");
+    assert!(!disabled_pdf.enabled);
+    assert!(!disabled_pdf.active);
+    assert_eq!(disabled_pdf.status, PluginStatus::Disabled);
+    assert!(!disabled_pdf.wasm_enabled);
+    assert!(!registry.is_plugin_active("pdf"));
+    assert!(registry
+        .resolve_file_handler("manual.pdf", Some("application/pdf"))
+        .is_none());
+    assert!(matches!(
+        FileClassifier::classify(
+            &registry,
+            "manual.pdf",
+            Some("application/pdf"),
+            b"%PDF-1.7",
+            8
+        ),
+        FileDispatchResult::BinaryUnsupported { .. }
+    ));
+    assert!(registry.sync_rules_for("manual.pdf").plugin_id.is_none());
+    assert!(matches!(
+        registry.read_plugin_asset("pdf", "ui/pdf-viewer.js", 4 * 1024 * 1024),
+        Err(PluginError::PluginDisabled)
+    ));
+    assert!(matches!(
+        registry.invoke_command("pdf", "inspect_pdf", &json!({})),
+        Err(PluginError::PluginDisabled)
+    ));
+    assert!(matches!(
+        registry.require_permission("pdf", PluginPermission::ConfigRead),
+        Err(PluginError::PluginDisabled)
+    ));
+    assert!(!registry.has_permission("pdf", PluginPermission::ConfigRead));
+
+    // Re-enabling core pdf restores file dispatch, assets, and permissions.
+    let enabled_pdf = registry
+        .set_plugin_enabled("pdf", true)
+        .expect("re-enabling core pdf must succeed");
+    assert!(enabled_pdf.enabled);
+    assert!(enabled_pdf.active);
+    assert_eq!(enabled_pdf.status, PluginStatus::Active);
+    assert!(registry
+        .resolve_file_handler("manual.pdf", Some("application/pdf"))
+        .is_some());
+    assert!(registry
+        .read_plugin_asset("pdf", "ui/pdf-viewer.js", 4 * 1024 * 1024)
+        .is_ok());
+}
+
+#[test]
+fn external_policy_and_required_wasm_auto_disable_enforce_clean_activation_boundaries() {
+    let required_wasm_core = parse_plugin_manifest(
+        r#"
+plugin "wasm-core-tool" {
+    name "WASM core tool"
+    version "0.1.0"
+    origin "core"
+    permissions "file:read" "wasm:execute"
+    file_handler {
+        extensions ".wtool"
+        priority 100
+        mode "view"
+    }
+    wasm {
+        path "tool.wasm"
+        mode "required"
+        commands "reconcile"
+    }
+}
+"#,
+    )
+    .expect("required wasm core manifest must parse");
+
+    let external_script = parse_plugin_manifest(
+        r#"
+plugin "ext-script" {
+    name "External script"
+    version "0.1.0"
+    origin "external"
+    permissions "file:read"
+    file_handler {
+        extensions ".extx"
+        priority 100
+        mode "view"
+    }
+}
+"#,
+    )
+    .expect("external manifest must parse");
+
+    let mut registry =
+        PluginRegistry::with_engine(PluginTrustPolicy::new(), Arc::new(MockSyncWasmEngine));
+    registry
+        .register_plugin(
+            required_wasm_core,
+            PluginOrigin::Core,
+            None,
+            Some(vec![0x00, 0x61, 0x73, 0x6D]),
+        )
+        .expect("core wasm tool must register");
+    registry
+        .register_plugin(external_script, PluginOrigin::External, None, None)
+        .expect("external script must register");
+
+    // External plugins default to blocked until allow_external_plugins is enabled.
+    assert!(!registry.policy().allow_external_plugins());
+    assert!(!registry.is_plugin_active("ext-script"));
+    assert!(registry.resolve_file_handler("doc.extx", None).is_none());
+    let ext_initial = registry
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "ext-script")
+        .expect("ext-script listed");
+    assert_eq!(ext_initial.status, PluginStatus::DisabledByExternalPolicy);
+    assert!(!ext_initial.active);
+
+    // Enabling external plugins activates ext-script.
+    registry.set_allow_external_plugins(true);
+    assert!(registry.is_plugin_active("ext-script"));
+    assert!(registry.resolve_file_handler("doc.extx", None).is_some());
+
+    // Required-WASM plugin starts active when global WASM is enabled.
+    assert!(registry.is_plugin_active("wasm-core-tool"));
+    assert!(registry.resolve_file_handler("doc.wtool", None).is_some());
+
+    // Turning global WASM off automatically disables the required-WASM plugin.
+    registry.set_global_wasm_enabled(false);
+    assert!(!registry.is_plugin_active("wasm-core-tool"));
+    assert!(registry.resolve_file_handler("doc.wtool", None).is_none());
+    assert!(matches!(
+        registry.invoke_command("wasm-core-tool", "reconcile", &json!({})),
+        Err(PluginError::PluginDisabled)
+    ));
+    let auto_disabled = registry
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "wasm-core-tool")
+        .expect("wasm-core-tool listed");
+    assert_eq!(auto_disabled.status, PluginStatus::DisabledByWasm);
+    assert!(
+        auto_disabled.enabled,
+        "user preference must remain preserved"
+    );
+    assert!(!auto_disabled.active);
+
+    // Turning global WASM back on restores the required-WASM plugin automatically.
+    registry.set_global_wasm_enabled(true);
+    assert!(registry.is_plugin_active("wasm-core-tool"));
+    assert!(registry.resolve_file_handler("doc.wtool", None).is_some());
+}
+
+#[test]
+fn known_extension_tables_and_normalization_enforce_bounds_and_sorting() {
+    assert!(!KNOWN_HANDLED_EXTENSIONS.is_empty());
+    assert!(!KNOWN_HANDLED_EXTENSIONS.contains(&".nom"));
+    for window in KNOWN_HANDLED_EXTENSIONS.windows(2) {
+        assert!(
+            window[0] < window[1],
+            "KNOWN_HANDLED_EXTENSIONS must be strictly sorted ASCII: `{}` vs `{}`",
+            window[0],
+            window[1]
+        );
+    }
+
+    for office_binary in [
+        ".doc", ".docx", ".epub", ".ods", ".odt", ".ppt", ".pptx", ".xls", ".xlsx",
+    ] {
+        assert!(
+            is_known_binary_extension(office_binary),
+            "{office_binary} must be classified as known binary"
+        );
+        assert!(
+            KNOWN_HANDLED_EXTENSIONS.contains(&office_binary),
+            "{office_binary} must appear in KNOWN_HANDLED_EXTENSIONS"
+        );
+    }
+
+    for known_text in [
+        ".csv", ".json", ".md", ".rtf", ".svg", ".txt", ".xml", ".yaml", ".yml",
+    ] {
+        assert!(
+            !is_known_binary_extension(known_text),
+            "{known_text} must not be classified as binary"
+        );
+        assert!(
+            KNOWN_HANDLED_EXTENSIONS.contains(&known_text),
+            "{known_text} must appear in KNOWN_HANDLED_EXTENSIONS"
+        );
+    }
+
+    assert_eq!(normalize_handled_extension(".PDF"), Some(".pdf".to_owned()));
+    assert_eq!(normalize_handled_extension("pdf"), Some(".pdf".to_owned()));
+    assert_eq!(
+        normalize_handled_extension(" .DocX "),
+        Some(".docx".to_owned())
+    );
+    assert_eq!(extension_to_config_key(".PDF"), Some("pdf".to_owned()));
+    assert_eq!(extension_to_config_key("tar_gz"), Some("tar_gz".to_owned()));
+
+    for rejected in [
+        "",
+        "   ",
+        ".",
+        ".nom",
+        "nom",
+        ".NOM",
+        "..pdf",
+        "a/b",
+        "a\\b",
+        "tar.gz",
+        "-bad",
+        "_bad",
+        "bad\0ext",
+        &format!(".{}", "a".repeat(65)),
+    ] {
+        assert_eq!(
+            normalize_handled_extension(rejected),
+            None,
+            "normalize_handled_extension must reject `{rejected}`"
+        );
+        assert_eq!(
+            extension_to_config_key(rejected),
+            None,
+            "extension_to_config_key must reject `{rejected}`"
+        );
+    }
+}
+
+#[test]
+fn registry_matches_active_handlers_and_resolves_explicit_plugin_overrides() {
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .load_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+
+    let external_alt_pdf = parse_plugin_manifest(
+        r#"
+plugin "alt-pdf" {
+    name "Alt PDF Viewer"
+    version "0.1.0"
+    origin "external"
+    permissions "file:read"
+    file_handler {
+        extensions ".pdf" ".ttask"
+        priority 50
+        mode "view"
+    }
+    ui {
+        entry "ui/alt-pdf.js"
+        tag_name "stratomicon-alt-pdf"
+    }
+}
+"#,
+    )
+    .expect("alt-pdf manifest must parse");
+    registry
+        .register_plugin(external_alt_pdf, PluginOrigin::External, None, None)
+        .expect("alt-pdf must register");
+
+    assert!(is_known_handled_extension(&registry, ".pdf"));
+    assert!(is_known_handled_extension(&registry, ".docx"));
+    assert!(!is_known_handled_extension(&registry, ".ttask"));
+    assert!(!is_known_handled_extension(&registry, ".nom"));
+    assert!(!is_known_handled_extension(&registry, ".unknownext"));
+
+    let initial_pdf_handlers = registry.matching_file_handlers_for_extension(".pdf");
+    assert_eq!(initial_pdf_handlers.len(), 1);
+    assert_eq!(initial_pdf_handlers[0].plugin_id, "pdf");
+
+    registry.set_allow_external_plugins(true);
+    assert!(is_known_handled_extension(&registry, ".ttask"));
+    let active_extensions = registry.active_file_handler_extensions();
+    assert!(active_extensions.contains(&".pdf".to_owned()));
+    assert!(active_extensions.contains(&".ttask".to_owned()));
+
+    let pdf_handlers = registry.matching_file_handlers_for_extension("PDF");
+    assert_eq!(
+        pdf_handlers
+            .iter()
+            .map(|candidate| candidate.plugin_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pdf", "alt-pdf"]
+    );
+
+    let explicit_alt = registry
+        .resolve_file_handler_for_plugin("alt-pdf", "docs/manual.pdf", Some("application/pdf"))
+        .expect("explicit active handler must resolve");
+    assert_eq!(explicit_alt.plugin_id, "alt-pdf");
+    assert_eq!(explicit_alt.origin, PluginOrigin::External);
+
+    assert!(registry
+        .resolve_file_handler_for_plugin("alt-pdf", "notes/home.nom", None)
+        .is_none());
+    assert!(registry
+        .resolve_file_handler_for_plugin("alt-pdf", "notes/info.txt", None)
+        .is_none());
+    registry
+        .set_plugin_enabled("alt-pdf", false)
+        .expect("disabling alt-pdf must succeed");
+    assert!(registry
+        .resolve_file_handler_for_plugin("alt-pdf", "docs/manual.pdf", Some("application/pdf"))
+        .is_none());
+
+    assert!(matches!(
+        FileClassifier::classify_without_plugins(
+            "docs/manual.pdf",
+            Some("application/pdf"),
+            b"%PDF-1.7",
+            8
+        ),
+        FileDispatchResult::BinaryUnsupported { size_bytes: 8, .. }
+    ));
+    assert_eq!(
+        FileClassifier::classify_without_plugins("docs/readme.txt", None, b"hello", 5),
+        FileDispatchResult::RawText { size_bytes: 5 }
+    );
+    assert_eq!(
+        FileClassifier::classify_without_plugins("notes/a.nom", None, b"document \"a\" {}", 15),
+        FileDispatchResult::NativeNom
+    );
+}

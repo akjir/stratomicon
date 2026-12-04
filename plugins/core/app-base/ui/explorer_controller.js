@@ -1,0 +1,840 @@
+/**
+ * Left/right panel views, file tree, quick switcher, create/folder/move drawers, and scrolling for `app-base`.
+ */
+
+import {
+    cloneDocument,
+    computeHeadingNumbers,
+    extractTitleFromRelativePath,
+    validateDocumentFilenameTitle,
+} from "./editor_model.js";
+import {
+    cancelInlineFileRename,
+    cancelInlineFolderRename,
+    commitInlineFileRename,
+    commitInlineFolderRename,
+    moveFileToFolder,
+    moveVaultFileToPath,
+    renameVaultFolder,
+    revealFileInExplorer,
+    startInlineFileRename,
+    startInlineFolderRename,
+} from "./file_actions.js";
+import { inlineToPlainText } from "./inline.js";
+import {
+    formatBlockTypeLabel,
+    renderBacklinks,
+    renderBlockOutline,
+    renderDocumentList,
+    renderOutgoingLinks,
+    renderQuickSwitcherList,
+    renderVaultFileTree,
+} from "./views.js";
+import {
+    filterQuickSwitcherDocuments,
+    focusAndPlaceCaret,
+    formatErrorMessage,
+    populateTemplateSelect,
+} from "./workspace_helpers.js";
+import {
+    allocateUntitledDocumentPath,
+    buildVaultFileTree,
+    collectAncestorFolders,
+    collectFolderPaths,
+    getActiveTab,
+    openDocumentInWorkspace,
+    setActiveTabEditMode,
+    setActiveTabRawMode,
+} from "./workspace_model.js";
+
+const QUICK_SWITCHER_LIMIT = 14;
+
+/**
+ * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_model.js").AppBaseExplorerController} AppBaseExplorerController
+ * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
+ * @typedef {import("./workspace_model.js").AppBaseState} AppBaseState
+ */
+
+/**
+ * Creates the explorer, right-panel, quick-switcher, and drawer controller for `app-base`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime state and host handles.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {AppBaseExplorerController}
+ */
+export function createExplorerController(runtime, controllers) {
+    return {
+        applySearchAndFilter: () => applySearchAndFilter(runtime, controllers),
+        cancelInlineFileRename: () => cancelInlineFileRename(runtime, controllers),
+        cancelInlineFolderRename: () => cancelInlineFolderRename(runtime, controllers),
+        closeQuickSwitcher: () => closeQuickSwitcher(runtime),
+        commitInlineFileRename: (relativePath, rawNextDisplayName, options = {}) =>
+            commitInlineFileRename(runtime, controllers, relativePath, rawNextDisplayName, options),
+        commitInlineFolderRename: (folderPath, rawNextFolderName, options = {}) =>
+            commitInlineFolderRename(runtime, controllers, folderPath, rawNextFolderName, options),
+        copyInterlinkToken: (token) => copyInterlinkToken(runtime, controllers, token),
+        copyPlainText: (text, label = "text") => copyPlainText(runtime, controllers, text, label),
+        createEmptyFileInFolder: (folderPath = "") =>
+            createEmptyFileInFolder(runtime, controllers, folderPath),
+        createFolderPath: (rawFolderPath) => createFolderPath(runtime, controllers, rawFolderPath),
+        handleCreateDocumentSubmit: (event) =>
+            handleCreateDocumentSubmit(runtime, controllers, event),
+        handleMoveDocumentSubmit: (event) => handleMoveDocumentSubmit(runtime, controllers, event),
+        moveFileToFolder: (sourceRelativePath, targetFolderPath) =>
+            moveFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath),
+        moveVaultFileToPath: (oldRelativePath, newRelativePath, options = {}) =>
+            moveVaultFileToPath(runtime, controllers, oldRelativePath, newRelativePath, options),
+        openCreateDrawer: (templatePreset = "", folderPrefix = "") =>
+            openCreateDrawer(runtime, templatePreset, folderPrefix),
+        openFolderDrawer: (folderPrefix = "") => openFolderDrawer(runtime, folderPrefix),
+        openQuickSwitcher: () => openQuickSwitcher(runtime, controllers),
+        rebuildLookupAndSelectors: () => rebuildLookupAndSelectors(runtime, controllers),
+        renameVaultFolder: (oldFolderPath, newFolderName, options = {}) =>
+            renameVaultFolder(runtime, controllers, oldFolderPath, newFolderName, options),
+        renderFileTree: () => renderFileTree(runtime, controllers),
+        revealFileInExplorer: (relativePath) =>
+            revealFileInExplorer(runtime, controllers, relativePath),
+        scrollToBlock: (blockId) => scrollToBlock(runtime, blockId),
+        startInlineFileRename: (relativePath) =>
+            startInlineFileRename(runtime, controllers, relativePath),
+        startInlineFolderRename: (folderPath) =>
+            startInlineFolderRename(runtime, controllers, folderPath),
+        syncRightPanelViews: () => syncRightPanelViews(runtime, controllers),
+        toggleCollapseAllFolders: () => toggleCollapseAllFolders(runtime, controllers),
+        toggleFolderCollapsed: (folderPath) =>
+            toggleFolderCollapsed(runtime, controllers, folderPath),
+        updateQuickSwitcherList: () => updateQuickSwitcherList(runtime, controllers),
+    };
+}
+
+/**
+ * Queries the backend document list using the active Search panel input and kind filter.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {Promise<void>}
+ */
+async function applySearchAndFilter(runtime, controllers) {
+    const searchElements = runtime.elements.search;
+    if (!searchElements) {
+        return;
+    }
+    try {
+        const searchQuery = searchElements.searchInput.value.trim();
+        const filter = {
+            kind: runtime.state.filterKind === "all" ? null : runtime.state.filterKind,
+            searchQuery: searchQuery.length > 0 ? searchQuery : null,
+        };
+        const filtered = await runtime.transport.listDocuments(filter);
+        renderDocumentList(
+            searchElements.searchResultsList,
+            filtered,
+            runtime.state.activeDetail?.document?.id ?? null,
+            (documentId, openInNewTab) => {
+                void controllers.navigation.openDocumentById(documentId, null, {
+                    inNewTab: openInNewTab,
+                });
+            }
+        );
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Closes the Quick Switcher overlay.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ */
+function closeQuickSwitcher(runtime) {
+    runtime.state.quickSwitcherOpen = false;
+    runtime.elements.quickSwitcher.quickSwitcherOverlay.hidden = true;
+}
+
+/**
+ * Copies a `[[...]]` interlink token to the system clipboard or falls back to displaying it in the status bar.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} token Interlink token text.
+ * @returns {Promise<void>}
+ */
+async function copyInterlinkToken(runtime, controllers, token) {
+    try {
+        if (runtime.globalObject.navigator?.clipboard?.writeText) {
+            await runtime.globalObject.navigator.clipboard.writeText(token);
+            controllers.save.setNotice(`Copied ${token}.`, "success");
+            return;
+        }
+    } catch {
+        // Fall through to status bar display when clipboard access is unavailable.
+    }
+    controllers.save.setNotice(`Interlink token: ${token}`);
+}
+
+/**
+ * Copies plain text to the system clipboard and posts a concise status notice.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} text Plain text payload to copy.
+ * @param {string} [label] Concise noun phrase describing copied content.
+ * @returns {Promise<void>}
+ */
+async function copyPlainText(runtime, controllers, text, label = "text") {
+    const normalized = typeof text === "string" ? text : "";
+    if (normalized.length === 0) {
+        return;
+    }
+    try {
+        if (runtime.globalObject.navigator?.clipboard?.writeText) {
+            await runtime.globalObject.navigator.clipboard.writeText(normalized);
+            controllers.save.setNotice(`Copied ${label}.`, "success");
+            return;
+        }
+    } catch {
+        controllers.save.setNotice("Clipboard access is unavailable.", "error");
+        return;
+    }
+    controllers.save.setNotice("Clipboard access is unavailable.", "error");
+}
+
+/**
+ * Creates an untitled empty `.nom` file inside `folderPath` and focuses its inline title editor.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} folderPath Relative folder prefix or empty string for vault root.
+ * @returns {Promise<void>}
+ */
+async function createEmptyFileInFolder(runtime, controllers, folderPath = "") {
+    const { elements, shell, state, transport } = runtime;
+    if (!(await controllers.save.ensureActiveChangesSaved())) {
+        return;
+    }
+    const relativePath = allocateUntitledDocumentPath(state.allDocuments, folderPath);
+    try {
+        const created = await transport.createDocument({
+            kind: "note",
+            relativePath,
+            templateId: null,
+            title: extractTitleFromRelativePath(relativePath),
+        });
+        if (elements.files) {
+            elements.files.createDocDrawer.hidden = true;
+            elements.files.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
+            elements.files.createFolderDrawer.hidden = true;
+            elements.files.explorerNewFolderButton.setAttribute("aria-expanded", "false");
+        }
+        shell.activateViewport("nom-workspace");
+        openDocumentInWorkspace(state.workspace, created.document.id, { blockId: null });
+        setActiveTabEditMode(state.workspace, true);
+        setActiveTabRawMode(state.workspace, false);
+
+        state.activeDetail = created;
+        state.draftDocument = cloneDocument(created.document);
+        state.draftTitle = created.title || extractTitleFromRelativePath(created.relativePath);
+        state.inlineOriginDocument = cloneDocument(created.document);
+        state.inlineAutoSaved = false;
+        state.stats = created.stats;
+        state.editMode = true;
+        state.rawMode = false;
+        state.inlineTarget = { kind: "title" };
+        uncollapseAncestorFolders(state, created.relativePath);
+        await controllers.save.refreshCatalogAndStats();
+        controllers.save.refreshStatsBar();
+        controllers.renderer.renderActiveWorkspace({ focusInlineTarget: true, syncRawText: true });
+        controllers.save.setNotice(`Created empty file ${created.relativePath}.`, "success");
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Creates a new folder path in the vault, expands its ancestors, and rebuilds the explorer tree.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} rawFolderPath User-entered folder name or relative path.
+ * @returns {Promise<void>}
+ */
+async function createFolderPath(runtime, controllers, rawFolderPath) {
+    const { elements, state, transport } = runtime;
+    const trimmed = String(rawFolderPath ?? "").trim();
+    if (trimmed.length === 0) {
+        controllers.save.setNotice("Enter a folder name or relative path first.", "error");
+        return;
+    }
+    try {
+        state.vaultFolders = await transport.createFolder(trimmed);
+        if (elements.files) {
+            elements.files.createFolderInput.value = "";
+            elements.files.createFolderDrawer.hidden = true;
+            elements.files.explorerNewFolderButton.setAttribute("aria-expanded", "false");
+        }
+        uncollapseAncestorFolders(state, `${trimmed}/placeholder.nom`);
+        rebuildLookupAndSelectors(runtime, controllers);
+        controllers.save.setNotice(`Created folder ${trimmed}.`, "success");
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Handles submission of the left-panel Create Document / Template drawer form.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {SubmitEvent} event Form submit event.
+ * @returns {Promise<void>}
+ */
+async function handleCreateDocumentSubmit(runtime, controllers, event) {
+    const { elements, shell, state, transport } = runtime;
+    event.preventDefault();
+    if (!elements.files || !(await controllers.save.ensureActiveChangesSaved())) {
+        return;
+    }
+    const resolved = resolveCreateDocumentInputs(runtime, controllers);
+    if (resolved === null) {
+        return;
+    }
+    try {
+        const created = await transport.createDocument(resolved);
+        elements.files.createTitleInput.value = "";
+        elements.files.createPathInput.value = "";
+        elements.files.createDocDrawer.hidden = true;
+        elements.files.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
+        shell.activateViewport("nom-workspace");
+        openDocumentInWorkspace(state.workspace, created.document.id, { blockId: null });
+        setActiveTabEditMode(state.workspace, true);
+        setActiveTabRawMode(state.workspace, false);
+        state.activeDetail = created;
+        state.draftDocument = cloneDocument(created.document);
+        state.draftTitle = null;
+        state.inlineOriginDocument = cloneDocument(created.document);
+        state.inlineAutoSaved = false;
+        state.stats = created.stats;
+        state.editMode = true;
+        state.rawMode = false;
+        const firstBlock = created.document.blocks[0] ?? null;
+        state.inlineTarget = firstBlock
+            ? { blockId: firstBlock.id, focusHint: null, kind: "block" }
+            : null;
+        uncollapseAncestorFolders(state, created.relativePath);
+        await controllers.save.refreshCatalogAndStats();
+        controllers.save.refreshStatsBar();
+        controllers.renderer.renderActiveWorkspace({ focusInlineTarget: true, syncRawText: true });
+        controllers.save.setNotice(`Created ${created.relativePath}.`, "success");
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Handles submission of the viewport Move / Rename path form while preserving the stable document ID.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {SubmitEvent} event Form submit event.
+ * @returns {Promise<void>}
+ */
+async function handleMoveDocumentSubmit(runtime, controllers, event) {
+    const { elements, state, transport } = runtime;
+    event.preventDefault();
+    if (
+        state.activeDetail === null ||
+        !elements.viewport ||
+        !(await controllers.save.ensureActiveChangesSaved())
+    ) {
+        return;
+    }
+    try {
+        const moved = await transport.moveDocument(
+            state.activeDetail.document.id,
+            elements.viewport.movePathInput.value.trim()
+        );
+        state.activeDetail = moved;
+        state.draftDocument = cloneDocument(moved.document);
+        state.draftTitle = null;
+        state.inlineTarget = null;
+        state.inlineOriginDocument = null;
+        state.inlineAutoSaved = false;
+        state.stats = moved.stats;
+        elements.viewport.moveFileForm.hidden = true;
+        uncollapseAncestorFolders(state, moved.relativePath);
+        await controllers.save.refreshCatalogAndStats();
+        controllers.save.refreshStatsBar();
+        controllers.renderer.renderActiveWorkspace({ syncRawText: true });
+        controllers.save.setNotice(
+            `Moved file to ${moved.relativePath}. Stable ID ${moved.document.id} and all interlinks preserved.`,
+            "success"
+        );
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Opens the left-panel Create Document drawer with optional template and folder presets.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} templatePreset Optional template ID or `__new_template__`.
+ * @param {string} folderPrefix Optional relative folder prefix.
+ */
+function openCreateDrawer(runtime, templatePreset = "", folderPrefix = "") {
+    runtime.shell.activatePanelView("left", "files");
+    const filesElements = runtime.elements.files;
+    if (!filesElements) {
+        return;
+    }
+    filesElements.createFolderDrawer.hidden = true;
+    filesElements.explorerNewFolderButton.setAttribute("aria-expanded", "false");
+    filesElements.createDocDrawer.hidden = false;
+    filesElements.toggleCreateDrawerButton.setAttribute("aria-expanded", "true");
+    filesElements.createTemplateSelect.value = templatePreset || "";
+    filesElements.createPathInput.value = folderPrefix ? `${folderPrefix}/` : "";
+    focusAndPlaceCaret(filesElements.createTitleInput);
+}
+
+/**
+ * Opens the left-panel Create Folder drawer with an optional parent folder prefix.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} folderPrefix Optional parent folder prefix.
+ */
+function openFolderDrawer(runtime, folderPrefix = "") {
+    runtime.shell.activatePanelView("left", "files");
+    const filesElements = runtime.elements.files;
+    if (!filesElements) {
+        return;
+    }
+    filesElements.createDocDrawer.hidden = true;
+    filesElements.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
+    filesElements.createFolderDrawer.hidden = false;
+    filesElements.explorerNewFolderButton.setAttribute("aria-expanded", "true");
+    filesElements.createFolderInput.value = folderPrefix ? `${folderPrefix}/` : "";
+    focusAndPlaceCaret(filesElements.createFolderInput);
+}
+
+/**
+ * Opens and focuses the Quick Switcher modal overlay.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function openQuickSwitcher(runtime, controllers) {
+    const { autocomplete, elements, state } = runtime;
+    autocomplete.close();
+    state.quickSwitcherOpen = true;
+    state.quickSwitcherIndex = 0;
+    elements.quickSwitcher.quickSwitcherInput.value = "";
+    elements.quickSwitcher.quickSwitcherOverlay.hidden = false;
+    updateQuickSwitcherList(runtime, controllers);
+    focusAndPlaceCaret(elements.quickSwitcher.quickSwitcherInput);
+}
+
+/**
+ * Rebuilds the `documentLookup` map, nested file tree model, template dropdown, and explorer view.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function rebuildLookupAndSelectors(runtime, controllers) {
+    const { documentObject, elements, state } = runtime;
+    const lookup = new Map();
+    for (const summary of state.allDocuments) {
+        lookup.set(summary.id, summary);
+    }
+    state.documentLookup = lookup;
+    state.fileTree = buildVaultFileTree(
+        state.allDocuments,
+        state.vaultFolders,
+        state.vaultFiles
+    );
+    if (elements.files) {
+        populateTemplateSelect(
+            documentObject,
+            elements.files.createTemplateSelect,
+            state.allDocuments
+        );
+    }
+    renderFileTree(runtime, controllers);
+}
+
+/**
+ * Renders the left-panel hierarchical vault file tree and syncs the collapse-all toggle button.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function renderFileTree(runtime, controllers) {
+    const filesElements = runtime.elements.files;
+    if (!filesElements) {
+        return;
+    }
+    const { state } = runtime;
+    renderVaultFileTree(
+        filesElements.documentList,
+        state.fileTree,
+        {
+            activeDocumentId: state.activeDetail?.document?.id ?? null,
+            activeVaultFilePath: state.activeVaultFile?.relativePath ?? null,
+            collapsedFolders: state.collapsedFolders,
+            renamingFilePath: state.renamingFilePath,
+            renamingFolderPath: state.renamingFolderPath,
+        },
+        {
+            onCancelFolderRename: () => {
+                cancelInlineFolderRename(runtime, controllers);
+            },
+            onCancelRename: () => {
+                cancelInlineFileRename(runtime, controllers);
+            },
+            onCommitFolderRename: (folderPath, nextFolderName, options) => {
+                void commitInlineFolderRename(
+                    runtime,
+                    controllers,
+                    folderPath,
+                    nextFolderName,
+                    options
+                );
+            },
+            onCommitRename: (relativePath, nextDisplayName, options) => {
+                void commitInlineFileRename(
+                    runtime,
+                    controllers,
+                    relativePath,
+                    nextDisplayName,
+                    options
+                );
+            },
+            onSelectDocument: (documentId, openInNewTab) => {
+                void controllers.navigation.openDocumentById(documentId, null, {
+                    inNewTab: openInNewTab,
+                });
+            },
+            onSelectVaultFile: (relativePath, openInNewTab) => {
+                void controllers.navigation.openVaultFileByPath(relativePath, {
+                    inNewTab: openInNewTab,
+                });
+            },
+            onStartFileDrag: (event, itemElement, fileDescriptor) => {
+                if (
+                    state.renamingFilePath !== null ||
+                    state.renamingFolderPath !== null ||
+                    state.isCommittingRename
+                ) {
+                    return;
+                }
+                runtime.fileDragController?.beginDrag(event, {
+                    displayName: fileDescriptor.displayName,
+                    itemElement,
+                    onDropToFolder: (sourceRelativePath, targetFolderPath) => {
+                        void moveFileToFolder(
+                            runtime,
+                            controllers,
+                            sourceRelativePath,
+                            targetFolderPath
+                        );
+                    },
+                    relativePath: fileDescriptor.relativePath,
+                });
+            },
+            onStartFolderRename: (folderPath) => {
+                startInlineFolderRename(runtime, controllers, folderPath);
+            },
+            onStartRename: (relativePath) => {
+                startInlineFileRename(runtime, controllers, relativePath);
+            },
+            onToggleFolder: (folderPath) => {
+                toggleFolderCollapsed(runtime, controllers, folderPath);
+            },
+            shouldSuppressClick: () => Boolean(runtime.fileDragController?.shouldSuppressClick()),
+        }
+    );
+    updateCollapseFoldersButton(runtime);
+}
+
+/**
+ * Validates and resolves payload fields from the Create Document drawer inputs.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {{ kind: string, relativePath: string | null, templateId: string | null, title: string } | null}
+ */
+function resolveCreateDocumentInputs(runtime, controllers) {
+    const filesElements = runtime.elements.files;
+    const rawTitle = filesElements.createTitleInput.value.trim();
+    const rawRelativePath = filesElements.createPathInput.value.trim();
+    const hasFullExplicitPath = rawRelativePath.length > 0 && !rawRelativePath.endsWith("/");
+    let resolvedRelativePath = hasFullExplicitPath ? rawRelativePath : null;
+    let resolvedTitle = rawTitle;
+
+    if (!hasFullExplicitPath) {
+        const titleCheck = validateDocumentFilenameTitle(rawTitle);
+        if (!titleCheck.valid) {
+            controllers.save.setNotice(titleCheck.message, "error");
+            return null;
+        }
+        resolvedTitle = titleCheck.trimmed;
+        if (rawRelativePath.endsWith("/")) {
+            resolvedRelativePath = `${rawRelativePath}${titleCheck.trimmed}.nom`;
+        }
+    }
+
+    const selectedTemplate = filesElements.createTemplateSelect.value;
+    const isNewTemplate = selectedTemplate === "__new_template__";
+    const templateId = selectedTemplate && !isNewTemplate ? selectedTemplate : null;
+    return {
+        kind: isNewTemplate ? "template" : "note",
+        relativePath: resolvedRelativePath,
+        templateId,
+        title: resolvedTitle,
+    };
+}
+
+/**
+ * Smoothly scrolls a rendered building block card into view inside the display workspace.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} blockId Target block ID.
+ */
+function scrollToBlock(runtime, blockId) {
+    const viewport = runtime.elements.viewport;
+    if (!blockId || !viewport) {
+        return;
+    }
+    const selector = `[data-block-id="${blockId}"]`;
+    const targetCard = viewport.displayBlocks.querySelector?.(selector) ?? null;
+    if (targetCard && typeof targetCard.scrollIntoView === "function") {
+        targetCard.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+}
+
+/**
+ * Updates the right-panel incoming Backlinks list and count badge.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {DocumentDetail | null} detail Active document detail record.
+ */
+function syncBacklinksView(runtime, controllers, detail) {
+    const backlinksElements = runtime.elements.backlinks;
+    if (!backlinksElements) {
+        return;
+    }
+    const allBacklinks = detail?.backlinks ?? [];
+    const needle = runtime.state.backlinksFilter.trim().toLowerCase();
+    const filtered =
+        needle.length === 0
+            ? allBacklinks
+            : allBacklinks.filter(
+                  (entry) =>
+                      String(entry.sourceTitlePlain || entry.sourceDocumentId)
+                          .toLowerCase()
+                          .includes(needle) ||
+                      String(entry.sourceRelativePath ?? "").toLowerCase().includes(needle)
+              );
+    backlinksElements.countNode.textContent = String(allBacklinks.length);
+    if (detail === null) {
+        backlinksElements.listNode.replaceChildren();
+        return;
+    }
+    renderBacklinks(backlinksElements.listNode, filtered, (targetId, blockId) => {
+        controllers.navigation.handleNavigateLink(targetId, blockId);
+    });
+}
+
+/**
+ * Updates the right-panel Outgoing Interlinks list and count badge.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {DocumentDetail | null} detail Active document detail record.
+ */
+function syncOutgoingLinksView(runtime, controllers, detail) {
+    const outgoingElements = runtime.elements.outgoing;
+    if (!outgoingElements) {
+        return;
+    }
+    const allOutgoing = detail?.outgoingLinks ?? [];
+    const needle = runtime.state.outgoingFilter.trim().toLowerCase();
+    const filtered =
+        needle.length === 0
+            ? allOutgoing
+            : allOutgoing.filter(
+                  (entry) =>
+                      String(entry.targetTitlePlain || entry.targetDocumentId)
+                          .toLowerCase()
+                          .includes(needle) ||
+                      String(entry.sourceField ?? "").toLowerCase().includes(needle)
+              );
+    outgoingElements.countNode.textContent = String(allOutgoing.length);
+    if (detail === null) {
+        outgoingElements.listNode.replaceChildren();
+        return;
+    }
+    renderOutgoingLinks(outgoingElements.listNode, filtered, (targetId, blockId) => {
+        controllers.navigation.handleNavigateLink(targetId, blockId);
+    });
+}
+
+/**
+ * Updates the right-panel Blocks Outline list and count badge.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {DocumentDetail | null} detail Active document detail record.
+ */
+function syncOutlineView(runtime, controllers, detail) {
+    const outlineElements = runtime.elements.outline;
+    if (!outlineElements) {
+        return;
+    }
+    const { state } = runtime;
+    const allBlocks =
+        detail === null ? [] : state.draftDocument?.blocks ?? detail.document.blocks;
+    const headingNumbers = computeHeadingNumbers(allBlocks);
+    const needle = state.outlineFilter.trim().toLowerCase();
+    const filtered =
+        needle.length === 0
+            ? allBlocks
+            : allBlocks.filter((block) => {
+                  const headingPlain =
+                      block.type === "heading"
+                          ? inlineToPlainText(block.text ?? "").toLowerCase()
+                          : "";
+                  const headingNumber = (headingNumbers.get(block.id) ?? "").toLowerCase();
+                  return (
+                      String(block.id ?? "").toLowerCase().includes(needle) ||
+                      String(block.type ?? "").toLowerCase().includes(needle) ||
+                      formatBlockTypeLabel(block).toLowerCase().includes(needle) ||
+                      headingPlain.includes(needle) ||
+                      headingNumber.includes(needle)
+                  );
+              });
+    outlineElements.countNode.textContent = String(allBlocks.length);
+    if (detail === null) {
+        outlineElements.listNode.replaceChildren();
+        return;
+    }
+    renderBlockOutline(
+        outlineElements.listNode,
+        filtered,
+        state.highlightedBlockId,
+        (blockId) => {
+            toggleOutlineBlockHighlight(runtime, controllers, blockId);
+        },
+        headingNumbers
+    );
+}
+
+/**
+ * Synchronizes all mounted right-panel views (Backlinks, Outgoing links, Blocks outline).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function syncRightPanelViews(runtime, controllers) {
+    const detail = runtime.state.activeDetail;
+    syncBacklinksView(runtime, controllers, detail);
+    syncOutgoingLinksView(runtime, controllers, detail);
+    syncOutlineView(runtime, controllers, detail);
+}
+
+/**
+ * Collapses all folders when any are expanded, or expands all folders when all are collapsed.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function toggleCollapseAllFolders(runtime, controllers) {
+    const { state } = runtime;
+    const allFolderPaths = collectFolderPaths(state.fileTree);
+    const allCollapsed =
+        allFolderPaths.length > 0 &&
+        allFolderPaths.every((folderPath) => state.collapsedFolders.has(folderPath));
+    state.collapsedFolders.clear();
+    if (!allCollapsed) {
+        for (const folderPath of allFolderPaths) {
+            state.collapsedFolders.add(folderPath);
+        }
+    }
+    renderFileTree(runtime, controllers);
+}
+
+/**
+ * Toggles the collapsed state of a single folder in the file tree and re-renders.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} folderPath Relative folder path.
+ */
+function toggleFolderCollapsed(runtime, controllers, folderPath) {
+    if (runtime.state.collapsedFolders.has(folderPath)) {
+        runtime.state.collapsedFolders.delete(folderPath);
+    } else {
+        runtime.state.collapsedFolders.add(folderPath);
+    }
+    updateCollapseFoldersButton(runtime);
+    renderFileTree(runtime, controllers);
+}
+
+/**
+ * Toggles the viewport and outline highlight for `blockId`, scrolling into view only when selecting a block.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} blockId Target building block ID.
+ */
+function toggleOutlineBlockHighlight(runtime, controllers, blockId) {
+    const { state } = runtime;
+    const nextBlockId = state.highlightedBlockId === blockId ? null : blockId;
+    state.highlightedBlockId = nextBlockId;
+    const activeTab = getActiveTab(state.workspace);
+    if (activeTab !== null) {
+        activeTab.highlightedBlockId = nextBlockId;
+    }
+    controllers.renderer.renderActiveWorkspace();
+    if (nextBlockId !== null) {
+        scrollToBlock(runtime, nextBlockId);
+    }
+}
+
+/**
+ * Expands every ancestor folder of `relativePath` in the explorer tree.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} relativePath Vault-relative file path.
+ */
+function uncollapseAncestorFolders(state, relativePath) {
+    for (const folderPath of collectAncestorFolders(relativePath)) {
+        state.collapsedFolders.delete(folderPath);
+    }
+}
+
+/**
+ * Synchronizes the label, tooltip, and `data-collapsed` attribute of the collapse-all-folders button.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ */
+function updateCollapseFoldersButton(runtime) {
+    const filesElements = runtime.elements.files;
+    if (!filesElements) {
+        return;
+    }
+    const allFolderPaths = collectFolderPaths(runtime.state.fileTree);
+    const allCollapsed =
+        allFolderPaths.length > 0 &&
+        allFolderPaths.every((folderPath) => runtime.state.collapsedFolders.has(folderPath));
+    filesElements.toggleCollapseFoldersButton.dataset.collapsed = String(allCollapsed);
+    const label = allCollapsed ? "Expand all folders" : "Collapse all folders";
+    filesElements.toggleCollapseFoldersButton.title = label;
+    filesElements.toggleCollapseFoldersButton.setAttribute("aria-label", label);
+}
+
+/**
+ * Refreshes the filtered Quick Switcher candidate list and active selection highlight.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function updateQuickSwitcherList(runtime, controllers) {
+    const { elements, state } = runtime;
+    const query = elements.quickSwitcher.quickSwitcherInput.value ?? "";
+    state.quickSwitcherCandidates = filterQuickSwitcherDocuments(
+        state.allDocuments,
+        query,
+        QUICK_SWITCHER_LIMIT
+    );
+    state.quickSwitcherIndex = Math.min(
+        state.quickSwitcherIndex,
+        Math.max(0, state.quickSwitcherCandidates.length - 1)
+    );
+    renderQuickSwitcherList(
+        elements.quickSwitcher.quickSwitcherList,
+        state.quickSwitcherCandidates,
+        state.quickSwitcherIndex,
+        (documentId, openInNewTab) => {
+            closeQuickSwitcher(runtime);
+            void controllers.navigation.openDocumentById(documentId, null, {
+                inNewTab: openInNewTab,
+            });
+        }
+    );
+}

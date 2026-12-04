@@ -1,0 +1,86 @@
+//! Isolated library crate providing Stratomicon's domain logic, `.nom` processing, `SQLite`
+//! indexing, file dispatch classification, plugin runtime integration, and local vault operations
+//! through a single public facade ([`CoreApi`]).
+//!
+//! External crates (such as `stratomicon-app` and `stratomicon-server`) must communicate with
+//! `stratomicon-core` exclusively through [`CoreApi`] and the re-exported request, response,
+//! model, and error types. Internal modules are private to preserve strict crate isolation.
+//!
+//! ```compile_fail
+//! use stratomicon_core::index::VaultIndex;
+//! ```
+//!
+//! ```compile_fail
+//! use stratomicon_core::vault::VaultService;
+//! ```
+//!
+//! ```compile_fail
+//! use stratomicon_core::nom_parser::parse_nom_document;
+//! ```
+//!
+//! ```compile_fail
+//! use stratomicon_core::VaultService;
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod api;
+mod config;
+mod config_parser;
+mod error;
+mod events;
+mod files;
+mod index;
+mod inline;
+mod logging;
+mod logging_store;
+mod model;
+mod nom_lexer;
+mod nom_parser;
+mod nom_serializer;
+mod runtime;
+mod starter_vault;
+mod vault;
+mod vault_registry;
+
+pub use serde_json::Value as JsonValue;
+pub use stratomicon_plugin::{
+    compute_directory_package_sha256, ConflictResolutionPolicy, CorePluginLoadReport,
+    CorePluginWhitelist, CorePluginWhitelistEntry, ExternalChangePolicy, FileDispatchResult,
+    FileHandlerMode, FileHandlerSpec, MemoryAuthority, PluginDescriptor, PluginError, PluginOrigin,
+    PluginPackageFormat, PluginPermission, PluginStatus, RejectedCorePlugin, ResolvedSyncRules,
+    RiskLevel, SyncRuleSpec, SyncStrategy, UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec,
+    WasmDependencyMode, WasmMode, MAX_MANIFEST_UI_SLOTS, PLUGIN_PACKAGE_EXTENSION,
+};
+
+pub use crate::api::{CoreApi, RuntimeStatus};
+pub use crate::config::{
+    ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue, CONFIG_FILE_NAME,
+    DEFAULT_SERVER_BIND_ADDRESS, MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS,
+    MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES, MAX_CONFIG_STRING_BYTES,
+};
+pub use crate::error::CoreError;
+pub use crate::events::{
+    CoreEvent, CoreEventEnvelope, EventCallback, EventReplay, EventSubscriptionId,
+    ExternalFileReconcileOutcome, MutationSource, VaultFileChangeKind, MAX_EVENT_SUBSCRIBERS,
+    MAX_RETAINED_EVENTS,
+};
+pub use crate::files::{
+    FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,
+    RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
+};
+pub use crate::index::DocumentFilter;
+pub use crate::logging::{
+    LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem, MAX_LOG_FILE_BYTES,
+    MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
+};
+pub use crate::model::{
+    BacklinkEntry, BlockPayload, CalloutTone, ChecklistItem, CustomBlockEntry, DocumentKind,
+    DocumentSummary, IndexStats, NomBlock, NomDocument, OutgoingLinkEntry, PropertyEntry,
+    QueryBlock, QueryBlockResult, DEFAULT_QUERY_LIMIT, MAX_HEADING_LEVEL, MIN_HEADING_LEVEL,
+};
+pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
+pub use crate::vault::{CreateDocumentRequest, DocumentDetail, VaultSnapshot};
+pub use crate::vault_registry::{
+    VaultEntry, VaultMutationResult, VaultRegistrySnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,
+};

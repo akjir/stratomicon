@@ -1,0 +1,691 @@
+/**
+ * Context-sensitive menu item resolver for the core `app-base` workspace plugin.
+ */
+
+import { computeHeadingNumbers } from "./editor_model.js";
+import { inlineToDisplayText } from "./inline.js";
+import { collectFolderPaths, parentFolderPath } from "./workspace_model.js";
+
+/**
+ * @typedef {import("./workspace_model.js").AppBaseContextMenuActions} AppBaseContextMenuActions
+ * @typedef {import("./workspace_model.js").AppBaseState} AppBaseState
+ */
+
+const NON_TEXT_INPUT_TYPES = new Set([
+    "button",
+    "checkbox",
+    "file",
+    "radio",
+    "reset",
+    "submit",
+]);
+
+/**
+ * Resolves context-sensitive menu items for a right-clicked DOM node inside `app-base`.
+ * @param {EventTarget | Node | null} targetNode Event target node.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, selectedText?: string, state: AppBaseState }} context Active workspace state and action callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+export function resolveContextMenuItems(targetNode, context) {
+    const startNode = /** @type {Node | null} */ (targetNode);
+    const fileElement = findClosestAncestor(
+        startNode,
+        (node) => Boolean(node.dataset?.docId)
+    );
+    if (fileElement !== null) {
+        return buildFileMenuItems(fileElement.dataset.docId, context);
+    }
+
+    const vaultFileElement = findClosestAncestor(
+        startNode,
+        (node) => Boolean(node.dataset?.vaultFilePath)
+    );
+    if (vaultFileElement !== null) {
+        return buildVaultFileMenuItems(vaultFileElement.dataset.vaultFilePath, context);
+    }
+
+    const folderElement = findClosestAncestor(
+        startNode,
+        (node) => Boolean(node.dataset?.folderPath)
+    );
+    if (folderElement !== null) {
+        return buildFolderMenuItems(folderElement.dataset.folderPath, context);
+    }
+
+    const tabElement = findClosestAncestor(
+        startNode,
+        (node) => Boolean(node.dataset?.tabId)
+    );
+    if (tabElement !== null) {
+        return buildTabMenuItems(tabElement.dataset.tabId, context);
+    }
+
+    const inputElement = findClosestAncestor(startNode, isTextInputElement);
+    if (inputElement !== null) {
+        return buildInputMenuItems(
+            /** @type {HTMLInputElement | HTMLTextAreaElement} */ (inputElement),
+            context
+        );
+    }
+
+    const blockElement = findClosestAncestor(
+        startNode,
+        (node) => node.classList?.contains("block-card") && Boolean(node.dataset?.blockId)
+    );
+    if (blockElement !== null) {
+        const linkElement = findClosestAncestor(
+            startNode,
+            (node) =>
+                node.classList?.contains("nom-link") && Boolean(node.dataset?.linkTargetId)
+        );
+        if (!context.state.editMode) {
+            return buildReadOnlyBlockMenuItems(
+                blockElement.dataset.blockId,
+                linkElement,
+                context
+            );
+        }
+        return buildBlockMenuItems(blockElement.dataset.blockId, context);
+    }
+
+    const sidebarFilesElement = findClosestAncestor(
+        startNode,
+        (node) => node.id === "sidebar-files-pane"
+    );
+    if (sidebarFilesElement !== null) {
+        return buildSidebarEmptyMenuItems(context);
+    }
+
+    return buildWorkspaceMenuItems(context);
+}
+
+/**
+ * Builds context menu items for one building block card in Edit mode.
+ * @param {string} blockId Target block ID.
+ * @param {{ actions: AppBaseContextMenuActions, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildBlockMenuItems(blockId, context) {
+    const { actions, state } = context;
+    const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
+    const activeDocument = state.draftDocument ?? state.activeDetail?.document ?? null;
+    if (activeDocument === null) {
+        return buildWorkspaceMenuItems(context);
+    }
+    const blockIndex = activeDocument.blocks.findIndex((block) => block.id === blockId);
+    if (blockIndex === -1) {
+        return buildWorkspaceMenuItems(context);
+    }
+
+    const totalBlocks = activeDocument.blocks.length;
+    /** @type {Array<ContextMenuItem>} */
+    const items = [];
+    if (selectedText.length > 0) {
+        items.push(
+            {
+                label: "Copy",
+                onSelect: () => actions.copyText(selectedText, "selection"),
+                shortcut: "Ctrl+C",
+            },
+            { type: "separator" }
+        );
+    }
+    items.push(
+        {
+            label: "Edit block",
+            onSelect: () => actions.startInlineBlock(blockId),
+        },
+        {
+            label: "Copy block link",
+            onSelect: () => actions.copyInterlink(`[[${activeDocument.id}#${blockId}]]`),
+        },
+        { type: "separator" },
+        {
+            disabled: blockIndex === 0,
+            label: "Move up",
+            onSelect: () => actions.moveBlock(blockIndex, -1),
+        },
+        {
+            disabled: blockIndex === totalBlocks - 1,
+            label: "Move down",
+            onSelect: () => actions.moveBlock(blockIndex, 1),
+        },
+        {
+            label: "Duplicate block",
+            onSelect: () => actions.duplicateBlock(blockIndex),
+        },
+        {
+            label: "Add heading below",
+            onSelect: () => actions.addBlock("heading", blockIndex),
+        },
+        { type: "separator" },
+        {
+            danger: true,
+            label: "Remove block",
+            onSelect: () => actions.removeBlock(blockIndex),
+        }
+    );
+    return items;
+}
+
+/**
+ * Builds context menu items for a `.nom` document entry in the left panel tree or search list.
+ * @param {string} documentId Target document ID.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildFileMenuItems(documentId, context) {
+    const { actions, canRevealInExplorer, state } = context;
+    const summary = state.documentLookup.get(documentId) ?? null;
+    const relativePath = summary?.relativePath ?? null;
+    const folderPath = relativePath ? parentFolderPath(relativePath) : "";
+    /** @type {Array<ContextMenuItem>} */
+    const items = [
+        { label: "Open", onSelect: () => actions.openDocument(documentId, false) },
+        { label: "Open in new tab", onSelect: () => actions.openDocument(documentId, true) },
+        { type: "separator" },
+        {
+            disabled: relativePath === null,
+            label: "Rename",
+            onSelect: () => {
+                if (relativePath !== null) {
+                    actions.startInlineFileRename(relativePath);
+                }
+            },
+        },
+        { label: "Copy interlink", onSelect: () => actions.copyInterlink(`[[${documentId}]]`) },
+    ];
+    if (canRevealInExplorer && relativePath !== null) {
+        items.push({
+            label: "Reveal in system explorer",
+            onSelect: () => actions.revealInExplorer(relativePath),
+        });
+    }
+    items.push(
+        { type: "separator" },
+        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath) },
+        { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath) },
+        { type: "separator" },
+        { danger: true, label: "Delete", onSelect: () => actions.deleteDocument(documentId) }
+    );
+    return items;
+}
+
+/**
+ * Builds context menu items for a folder row in the left panel tree.
+ * @param {string} folderPath Normalized relative folder path.
+ * @param {{ actions: AppBaseContextMenuActions, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildFolderMenuItems(folderPath, context) {
+    const { actions, state } = context;
+    const isCollapsed = state.collapsedFolders.has(folderPath);
+    return [
+        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath) },
+        { label: "New from template", onSelect: () => actions.openCreateDrawer("", folderPath) },
+        { label: "New subfolder", onSelect: () => actions.openFolderDrawer(folderPath) },
+        { type: "separator" },
+        { label: "Rename", onSelect: () => actions.startInlineFolderRename(folderPath) },
+        { type: "separator" },
+        {
+            label: isCollapsed ? "Expand folder" : "Collapse folder",
+            onSelect: () => actions.toggleFolder(folderPath),
+        },
+    ];
+}
+
+/**
+ * Builds inline formatting and selection context menu items for text inputs and textareas.
+ * Read-only fields omit formatting controls and expose only copy and select-all actions.
+ * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Target text field.
+ * @param {{ actions: AppBaseContextMenuActions, selectedText?: string }} context Action callbacks and selection text.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildInputMenuItems(inputElement, context) {
+    const { actions } = context;
+    const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
+    const selectAllItem = {
+        label: "Select all",
+        onSelect: () => {
+            if (typeof inputElement.focus === "function") {
+                inputElement.focus();
+            }
+            if (
+                typeof inputElement.setSelectionRange === "function" &&
+                typeof inputElement.value === "string"
+            ) {
+                inputElement.setSelectionRange(0, inputElement.value.length);
+            }
+        },
+    };
+    if (isReadOnlyInput(inputElement)) {
+        return [
+            {
+                disabled: selectedText.length === 0,
+                label: "Copy",
+                onSelect: () => actions.copyText(selectedText, "selection"),
+                shortcut: "Ctrl+C",
+            },
+            selectAllItem,
+        ];
+    }
+    if (isPlainFilenameOrPathInput(inputElement)) {
+        return selectedText.length > 0
+            ? [
+                  {
+                      label: "Copy",
+                      onSelect: () => actions.copyText(selectedText, "selection"),
+                      shortcut: "Ctrl+C",
+                  },
+                  selectAllItem,
+              ]
+            : [selectAllItem];
+    }
+    /** @type {Array<ContextMenuItem>} */
+    const items = [
+        {
+            label: "Bold",
+            onSelect: () => actions.applyInlineFormat(inputElement, "bold"),
+            shortcut: "Ctrl+B",
+        },
+        {
+            label: "Italic",
+            onSelect: () => actions.applyInlineFormat(inputElement, "italic"),
+            shortcut: "Ctrl+I",
+        },
+        {
+            label: "Inline code",
+            onSelect: () => actions.applyInlineFormat(inputElement, "code"),
+            shortcut: "Ctrl+E",
+        },
+        {
+            label: "Insert interlink",
+            onSelect: () => actions.applyInlineFormat(inputElement, "link"),
+            shortcut: "Ctrl+L",
+        },
+        { type: "separator" },
+    ];
+    if (selectedText.length > 0) {
+        items.push({
+            label: "Copy",
+            onSelect: () => actions.copyText(selectedText, "selection"),
+            shortcut: "Ctrl+C",
+        });
+    }
+    items.push(selectAllItem);
+    return items;
+}
+
+/**
+ * Builds read-only copy and navigation context menu items for a building block in Display mode.
+ * @param {string} blockId Target block ID.
+ * @param {HTMLElement | null} linkElement Clicked `.nom-link` ancestor, if any.
+ * @param {{ actions: AppBaseContextMenuActions, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
+    const { actions, state } = context;
+    const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
+    const activeDocument = state.activeDetail?.document ?? state.draftDocument ?? null;
+    if (activeDocument === null) {
+        return buildWorkspaceMenuItems(context);
+    }
+    const block = activeDocument.blocks.find((candidate) => candidate.id === blockId) ?? null;
+    if (block === null) {
+        return buildWorkspaceMenuItems(context);
+    }
+
+    const headingNumbers = computeHeadingNumbers(activeDocument.blocks);
+    const blockDisplayText = formatBlockDisplayText(
+        block,
+        state.documentLookup,
+        headingNumbers.get(block.id) ?? null
+    );
+    /** @type {Array<ContextMenuItem>} */
+    const items = [];
+    if (selectedText.length > 0) {
+        items.push({
+            label: "Copy",
+            onSelect: () => actions.copyText(selectedText, "selection"),
+            shortcut: "Ctrl+C",
+        });
+    }
+    if (linkElement !== null) {
+        const linkDisplayText = linkElement.textContent ?? "";
+        const targetId = linkElement.dataset.linkTargetId ?? "";
+        const targetBlockId = linkElement.dataset.linkBlockId ?? null;
+        if (linkDisplayText.length > 0) {
+            items.push({
+                label: "Copy link text",
+                onSelect: () => actions.copyText(linkDisplayText, "link text"),
+            });
+        }
+        if (targetId.length > 0) {
+            items.push({
+                label: "Open link",
+                onSelect: () => actions.navigateLink(targetId, targetBlockId),
+            });
+        }
+    }
+    if (blockDisplayText.length > 0) {
+        items.push({
+            label: "Copy text",
+            onSelect: () => actions.copyText(blockDisplayText, "text"),
+        });
+    }
+    items.push(
+        { type: "separator" },
+        {
+            label: "Switch to Edit mode",
+            onSelect: () => actions.setEditMode(true),
+        },
+        {
+            checked: state.rawMode,
+            label: "Raw .nom view",
+            onSelect: () => actions.setRawMode(!state.rawMode),
+        }
+    );
+    return items;
+}
+
+/**
+ * Builds context menu items for empty space in the left panel file explorer.
+ * @param {{ actions: AppBaseContextMenuActions, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildSidebarEmptyMenuItems(context) {
+    const { actions, state } = context;
+    const allFolderPaths = collectFolderPaths(state.fileTree);
+    const allCollapsed =
+        allFolderPaths.length > 0 &&
+        allFolderPaths.every((folderPath) => state.collapsedFolders.has(folderPath));
+    return [
+        { label: "New empty file", onSelect: () => actions.createEmptyFile("") },
+        { label: "New folder", onSelect: () => actions.openFolderDrawer("") },
+        { label: "New from template", onSelect: () => actions.openCreateDrawer("", "") },
+        { type: "separator" },
+        {
+            disabled: allFolderPaths.length === 0,
+            label: allCollapsed ? "Expand all folders" : "Collapse all folders",
+            onSelect: () => actions.toggleCollapseAllFolders(),
+        },
+        { label: "Rebuild SQLite index", onSelect: () => actions.rebuildIndex() },
+    ];
+}
+
+/**
+ * Builds context menu items for a workspace tab.
+ * @param {string} tabId Target tab ID.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildTabMenuItems(tabId, context) {
+    const { actions, canRevealInExplorer, state } = context;
+    const tab = state.workspace.tabs.find((entry) => entry.id === tabId) ?? null;
+    /** @type {Array<ContextMenuItem>} */
+    const items = [
+        { label: "Close tab", onSelect: () => actions.closeTab(tabId), shortcut: "Ctrl+W" },
+        {
+            disabled: state.workspace.tabs.length <= 1,
+            label: "Close other tabs",
+            onSelect: () => actions.closeOtherTabs(tabId),
+        },
+        { label: "New tab", onSelect: () => actions.newTab(), shortcut: "Ctrl+T" },
+    ];
+    if (tab?.documentId) {
+        const summary = state.documentLookup.get(tab.documentId) ?? null;
+        const relativePath = summary?.relativePath ?? null;
+        items.push(
+            { type: "separator" },
+            {
+                label: "Copy interlink",
+                onSelect: () => actions.copyInterlink(`[[${tab.documentId}]]`),
+            },
+            {
+                disabled: relativePath === null,
+                label: "Rename",
+                onSelect: () => {
+                    if (relativePath !== null) {
+                        actions.startInlineFileRename(relativePath);
+                    }
+                },
+            }
+        );
+        if (canRevealInExplorer && relativePath !== null) {
+            items.push({
+                label: "Reveal in system explorer",
+                onSelect: () => actions.revealInExplorer(relativePath),
+            });
+        }
+    } else if (tab?.vaultFilePath) {
+        const vaultFilePath = tab.vaultFilePath;
+        items.push(
+            { type: "separator" },
+            {
+                label: "Rename",
+                onSelect: () => actions.startInlineFileRename(vaultFilePath),
+            }
+        );
+        if (canRevealInExplorer) {
+            items.push({
+                label: "Reveal in system explorer",
+                onSelect: () => actions.revealInExplorer(vaultFilePath),
+            });
+        }
+    }
+    return items;
+}
+
+/**
+ * Builds context menu items for a non-`.nom` vault file entry in the left panel tree.
+ * @param {string} relativePath Vault-relative file path.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildVaultFileMenuItems(relativePath, context) {
+    const { actions, canRevealInExplorer } = context;
+    const folderPath = parentFolderPath(relativePath);
+    /** @type {Array<ContextMenuItem>} */
+    const items = [
+        { label: "Open", onSelect: () => actions.openVaultFile(relativePath, false) },
+        { label: "Open in new tab", onSelect: () => actions.openVaultFile(relativePath, true) },
+        { type: "separator" },
+        {
+            label: "Rename",
+            onSelect: () => actions.startInlineFileRename(relativePath),
+        },
+    ];
+    if (canRevealInExplorer) {
+        items.push({
+            label: "Reveal in system explorer",
+            onSelect: () => actions.revealInExplorer(relativePath),
+        });
+    }
+    items.push(
+        { type: "separator" },
+        { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath) },
+        { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath) }
+    );
+    return items;
+}
+
+/**
+ * Builds general workspace context menu items for clicks outside specific items.
+ * @param {{ actions: AppBaseContextMenuActions, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @returns {Array<ContextMenuItem>}
+ */
+function buildWorkspaceMenuItems(context) {
+    const { actions, state } = context;
+    const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
+    /** @type {Array<ContextMenuItem>} */
+    const items = [];
+    if (selectedText.length > 0) {
+        items.push(
+            {
+                label: "Copy",
+                onSelect: () => actions.copyText(selectedText, "selection"),
+                shortcut: "Ctrl+C",
+            },
+            { type: "separator" }
+        );
+    }
+    items.push(
+        { label: "New empty file", onSelect: () => actions.createEmptyFile("") },
+        { label: "New folder", onSelect: () => actions.openFolderDrawer("") },
+        { label: "New tab", onSelect: () => actions.newTab(), shortcut: "Ctrl+T" },
+        { label: "Go to file", onSelect: () => actions.openQuickSwitcher(), shortcut: "Ctrl+O" }
+    );
+    if (state.activeDetail !== null) {
+        items.push({ type: "separator" });
+        if (state.editMode && !state.rawMode) {
+            items.push({
+                label: "Add heading",
+                onSelect: () => actions.addBlock("heading", null),
+            });
+        }
+        items.push(
+            {
+                checked: !state.editMode,
+                disabled: !state.editMode,
+                label: "Display mode",
+                onSelect: () => actions.setEditMode(false),
+            },
+            {
+                checked: state.editMode,
+                disabled: state.editMode,
+                label: "Edit mode",
+                onSelect: () => actions.setEditMode(true),
+            },
+            {
+                checked: state.rawMode,
+                label: "Raw .nom view",
+                onSelect: () => actions.setRawMode(!state.rawMode),
+            }
+        );
+    }
+    items.push(
+        { type: "separator" },
+        { label: "Switch color theme", onSelect: () => actions.toggleColorTheme() }
+    );
+    return items;
+}
+
+/**
+ * Walks upward from `startNode` through `parentNode` links to find the nearest matching element.
+ * @param {Node | null} startNode Starting DOM node.
+ * @param {(node: HTMLElement) => boolean} predicate Element matcher predicate.
+ * @returns {HTMLElement | null}
+ */
+function findClosestAncestor(startNode, predicate) {
+    let current = startNode;
+    while (current !== null && current !== undefined) {
+        if (current.nodeType === 1) {
+            const element = /** @type {HTMLElement} */ (current);
+            if (predicate(element)) {
+                return element;
+            }
+        }
+        current = current.parentNode ?? null;
+    }
+    return null;
+}
+
+/**
+ * Formats one building block into plain display text where interlinks use their rendered display text.
+ * @param {NomBlock} block Building block DTO.
+ * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
+ * @param {string | null} headingNumber Precomputed hierarchical heading number or `null`.
+ * @returns {string}
+ */
+function formatBlockDisplayText(block, documentLookup, headingNumber) {
+    if (block.type === "text") {
+        return inlineToDisplayText(block.body ?? "", documentLookup);
+    }
+    if (block.type === "heading") {
+        const text = inlineToDisplayText(block.text ?? "", documentLookup);
+        return headingNumber ? `${headingNumber} ${text}`.trim() : text;
+    }
+    if (block.type === "properties") {
+        return (block.entries ?? [])
+            .map((entry) => `${entry.key}: ${inlineToDisplayText(entry.value ?? "", documentLookup)}`)
+            .join("\n");
+    }
+    if (block.type === "checklist") {
+        return (block.items ?? [])
+            .map((item) => inlineToDisplayText(item.text ?? "", documentLookup))
+            .filter((line) => line.length > 0)
+            .join("\n");
+    }
+    if (block.type === "callout") {
+        return [
+            inlineToDisplayText(block.heading ?? "", documentLookup),
+            inlineToDisplayText(block.body ?? "", documentLookup),
+        ]
+            .filter((part) => part.length > 0)
+            .join("\n");
+    }
+    if (block.type === "query") {
+        return inlineToDisplayText(block.heading || "Query results", documentLookup);
+    }
+    if (block.type === "custom") {
+        return (block.entries ?? [])
+            .map((entry) => {
+                const argsText = inlineToDisplayText(
+                    (entry.arguments ?? []).join(" "),
+                    documentLookup
+                );
+                return argsText.length > 0 ? `${entry.keyword} ${argsText}` : entry.keyword;
+            })
+            .join("\n");
+    }
+    return "";
+}
+
+/**
+ * Returns true when `inputElement` edits a plain filename or relative vault path rather than `.nom` inline text.
+ * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Target input element.
+ * @returns {boolean}
+ */
+function isPlainFilenameOrPathInput(inputElement) {
+    if (
+        inputElement.classList?.contains("inline-title-input") ||
+        inputElement.classList?.contains("tree-rename-input")
+    ) {
+        return true;
+    }
+    const id = inputElement.id ?? "";
+    return (
+        id === "create-title-input" ||
+        id === "create-path-input" ||
+        id === "create-folder-input" ||
+        id === "move-path-input"
+    );
+}
+
+/**
+ * Returns true when `inputElement` is currently in read-only mode.
+ * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Target input element.
+ * @returns {boolean}
+ */
+function isReadOnlyInput(inputElement) {
+    return (
+        Boolean(inputElement.readOnly) ||
+        inputElement.getAttribute?.("readonly") !== null
+    );
+}
+
+/**
+ * Returns true when `node` is a text-capable `<input>` or `<textarea>` rather than a checkbox or button input.
+ * @param {HTMLElement} node Candidate DOM element.
+ * @returns {boolean}
+ */
+function isTextInputElement(node) {
+    if (node.tagName === "TEXTAREA") {
+        return true;
+    }
+    if (node.tagName !== "INPUT") {
+        return false;
+    }
+    const inputType = String(node.getAttribute?.("type") ?? node.type ?? "text").toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+}

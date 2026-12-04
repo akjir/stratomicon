@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>Stratomicon</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="app-shell" id="app-shell">
+        <!-- Region 6: Unified Obsidian-aligned Titlebar band -->
+        <header class="titlebar" id="titlebar" aria-label="Window titlebar">
+            <div class="titlebar-ribbon-cell">
+                <button
+                    class="icon-btn"
+                    id="left-panel-toggle-button"
+                    type="button"
+                    aria-pressed="true"
+                    aria-label="Toggle left panel"
+                    title="Toggle left panel"
+                >
+                    <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="3" y="4" width="18" height="16" rx="2" />
+                        <line x1="9" y1="4" x2="9" y2="20" />
+                    </svg>
+                </button>
+            </div>
+
+            <div class="titlebar-left-header" id="left-panel-header" data-tauri-drag-region>
+                <div class="panel-header-tabs" id="left-panel-tabs" role="tablist" aria-label="Left panel views"></div>
+                <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
+            </div>
+
+            <div class="titlebar-center" id="titlebar-center" data-tauri-drag-region>
+                <div class="titlebar-tabs-group" id="titlebar-tabs-group" hidden>
+                    <div class="tab-strip-container">
+                        <div class="tab-strip" id="tab-strip" role="tablist" aria-label="Open tabs"></div>
+                        <button
+                            class="tab-add-button"
+                            id="new-tab-button"
+                            type="button"
+                            aria-label="New tab"
+                            title="New tab (Ctrl+T)"
+                        >+</button>
+                    </div>
+                </div>
+
+                <div class="titlebar-surface-header" id="titlebar-surface-header">
+                    <span class="titlebar-surface-title" id="titlebar-surface-title">Stratomicon</span>
+                    <div class="titlebar-plugin-slot" id="titlebar-plugin-slot"></div>
+                </div>
+
+                <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
+
+                <div class="titlebar-controls" id="titlebar-controls">
+                    <button
+                        class="icon-btn icon-btn-sm"
+                        id="tab-list-button"
+                        type="button"
+                        aria-expanded="false"
+                        aria-haspopup="menu"
+                        aria-label="Open tabs list"
+                        title="Open tabs list"
+                        hidden
+                    >
+                        <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                            <polyline points="6 9 12 15 18 9" />
+                        </svg>
+                    </button>
+                    <button
+                        class="icon-btn"
+                        id="right-panel-toggle-button"
+                        type="button"
+                        aria-pressed="true"
+                        aria-label="Toggle right panel"
+                        title="Toggle right panel"
+                    >
+                        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                            <rect x="3" y="4" width="18" height="16" rx="2" />
+                            <line x1="15" y1="4" x2="15" y2="20" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+
+            <div class="titlebar-right-header" id="right-panel-header" data-tauri-drag-region>
+                <div class="panel-header-tabs" id="right-panel-tabs" role="tablist" aria-label="Right panel views"></div>
+                <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
+            </div>
+
+            <div class="titlebar-window-controls" id="window-controls" aria-label="Window controls" hidden>
+                <button
+                    class="window-control-btn"
+                    id="window-minimize-button"
+                    type="button"
+                    aria-label="Minimize window"
+                    title="Minimize"
+                >
+                    <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                        <line x1="5" y1="12" x2="19" y2="12" />
+                    </svg>
+                </button>
+                <button
+                    class="window-control-btn"
+                    id="window-maximize-button"
+                    type="button"
+                    aria-label="Maximize window"
+                    title="Maximize"
+                >
+                    <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="6" y="6" width="12" height="12" rx="1" />
+                    </svg>
+                </button>
+                <button
+                    class="window-control-btn window-control-close"
+                    id="window-close-button"
+                    type="button"
+                    aria-label="Close window"
+                    title="Close"
+                >
+                    <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                        <line x1="6" y1="6" x2="18" y2="18" />
+                        <line x1="18" y1="6" x2="6" y2="18" />
+                    </svg>
+                </button>
+            </div>
+        </header>
+
+        <div class="layout-grid" id="layout-grid">
+            <!-- Region 4: Far-left Ribbon -->
+            <nav class="ribbon" id="ribbon" aria-label="Application ribbon">
+                <div class="ribbon-actions" id="ribbon-actions"></div>
+
+                <div class="ribbon-bottom" id="ribbon-bottom">
+                    <div class="ribbon-bottom-actions" id="ribbon-bottom-actions" hidden></div>
+                    <button
+                        class="icon-btn"
+                        id="ribbon-vault-button"
+                        type="button"
+                        aria-expanded="false"
+                        aria-haspopup="menu"
+                        aria-label="Switch vault"
+                        title="Switch vault"
+                    >
+                        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                            <rect x="3" y="4" width="18" height="16" rx="2" />
+                            <circle cx="12" cy="12" r="3" />
+                            <line x1="12" y1="7" x2="12" y2="9" />
+                            <line x1="12" y1="15" x2="12" y2="17" />
+                            <line x1="7" y1="12" x2="9" y2="12" />
+                            <line x1="15" y1="12" x2="17" y2="12" />
+                        </svg>
+                    </button>
+                    <button
+                        class="icon-btn"
+                        id="ribbon-settings-button"
+                        type="button"
+                        aria-haspopup="dialog"
+                        aria-label="Settings"
+                        title="Settings"
+                    >
+                        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                            <circle cx="12" cy="12" r="3" />
+                            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                        </svg>
+                    </button>
+                </div>
+            </nav>
+
+            <!-- Region 2: Symmetric Left Panel -->
+            <aside class="side-panel left-panel" id="left-panel" aria-label="Left panel">
+                <div class="side-panel-body" id="left-panel-body"></div>
+                <div class="side-panel-footer" id="left-panel-footer" hidden></div>
+            </aside>
+            <div
+                class="panel-resize-handle panel-resize-handle-left"
+                id="left-panel-resize-handle"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize left panel"
+                aria-controls="left-panel"
+                aria-valuemin="180"
+                aria-valuemax="640"
+                aria-valuenow="260"
+                tabindex="0"
+            ></div>
+
+            <!-- Region 5: Plugin-replaceable Central Viewport -->
+            <main class="viewport" id="viewport" aria-label="Main viewport">
+                <div class="viewport-host" id="viewport-host"></div>
+            </main>
+
+            <!-- Region 3: Symmetric Right Panel -->
+            <div
+                class="panel-resize-handle panel-resize-handle-right"
+                id="right-panel-resize-handle"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize right panel"
+                aria-controls="right-panel"
+                aria-valuemin="180"
+                aria-valuemax="640"
+                aria-valuenow="264"
+                tabindex="0"
+            ></div>
+            <aside class="side-panel right-panel" id="right-panel" aria-label="Right panel">
+                <div class="side-panel-body" id="right-panel-body"></div>
+                <div class="side-panel-footer" id="right-panel-footer" hidden></div>
+            </aside>
+        </div>
+
+        <!-- Region 1: Full-width Status Bar -->
+        <footer class="status-bar" id="status-bar" data-tone="info" role="status" aria-live="polite">
+            <div class="status-bar-left">
+                <span id="status-message">Initializing Stratomicon shell...</span>
+                <button class="btn btn-xs btn-subtle" id="undo-action-button" type="button" hidden>Undo</button>
+                <div class="status-bar-slot" id="status-bar-left-slot"></div>
+            </div>
+            <div class="status-bar-right">
+                <div class="status-bar-slot" id="status-bar-right-slot"></div>
+                <span class="status-separator" id="status-plugin-separator" aria-hidden="true" hidden>|</span>
+                <span class="status-meta" id="transport-badge">Connecting...</span>
+            </div>
+        </footer>
+    </div>
+
+    <!-- Titlebar Tab List Dropdown -->
+    <div class="tab-list-popover" id="tab-list-popover" role="menu" aria-label="Open tabs" hidden></div>
+
+    <!-- Ribbon Quick Vault Switcher Popover -->
+    <div class="vault-switcher-popover" id="vault-switcher-popover" role="menu" aria-label="Switch vault" hidden></div>
+
+    <!-- Shell-Owned Manage Vaults Modal (dismissed via backdrop click, Escape, or selecting a vault) -->
+    <div class="vault-modal-overlay" id="vault-modal" role="dialog" aria-modal="true" aria-label="Manage vaults" hidden>
+        <div class="vault-modal-dialog">
+            <aside class="vault-manager-sidebar" aria-label="Known vaults">
+                <div class="vault-manager-list" id="vault-manager-list"></div>
+            </aside>
+
+            <section class="vault-manager-main">
+                <div class="vault-manager-overview" id="vault-manager-overview">
+                    <div class="vault-manager-hero">
+                        <div class="vault-logo-host" id="vault-logo-host"></div>
+                        <h2 class="vault-manager-brand-name">Stratomicon</h2>
+                        <div class="vault-manager-version" id="vault-manager-version">Version 0.1.0</div>
+                    </div>
+
+                    <div class="vault-manager-card">
+                        <div class="vault-manager-row">
+                            <div class="vault-manager-row-info">
+                                <div class="vault-manager-row-title">Create new vault</div>
+                                <p class="muted-note vault-manager-row-desc">Create a new Stratomicon vault under a folder.</p>
+                            </div>
+                            <button
+                                class="btn btn-accent-solid vault-action-btn"
+                                id="vault-create-open-button"
+                                type="button"
+                            >Create</button>
+                        </div>
+
+                        <div class="vault-manager-row">
+                            <div class="vault-manager-row-info">
+                                <div class="vault-manager-row-title">Open folder as vault</div>
+                                <p class="muted-note vault-manager-row-desc">Choose an existing folder of .nom files.</p>
+                            </div>
+                            <button
+                                class="btn vault-action-btn"
+                                id="vault-open-folder-button"
+                                type="button"
+                            >Open</button>
+                        </div>
+
+                        <div class="vault-manager-language-row">
+                            <span
+                                class="vault-language-help"
+                                title="Language selection is a placeholder in this version."
+                                aria-label="Language selection is a placeholder in this version."
+                            >
+                                <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                                    <circle cx="12" cy="12" r="9" />
+                                    <path d="M9.4 9.2a2.7 2.7 0 0 1 5.2.9c0 1.8-2.6 2.3-2.6 3.7" />
+                                    <circle cx="12" cy="17.2" r="0.7" />
+                                </svg>
+                            </span>
+                            <select
+                                id="vault-language-select"
+                                class="select-input vault-language-select"
+                                aria-label="Language"
+                            >
+                                <option value="en">English</option>
+                                <option value="en-GB">English (GB)</option>
+                                <option value="de">Deutsch</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="vault-manager-subview-host" id="vault-manager-subview" hidden></div>
+            </section>
+        </div>
+    </div>
+
+    <!-- Shell-Owned Settings Modal -->
+    <div class="settings-modal-overlay" id="settings-modal" role="dialog" aria-modal="true" aria-label="Settings" hidden>
+        <div class="settings-modal-dialog">
+            <aside class="settings-nav" role="tablist" aria-label="Settings categories">
+                <div class="settings-nav-heading">Settings</div>
+                <div class="settings-core-nav-list" id="settings-core-nav-list">
+                    <button
+                        class="settings-nav-item"
+                        id="settings-tab-appearance"
+                        type="button"
+                        role="tab"
+                        data-settings-tab="appearance"
+                        aria-selected="true"
+                    >Appearance</button>
+                    <button
+                        class="settings-nav-item"
+                        id="settings-tab-file-handling"
+                        type="button"
+                        role="tab"
+                        data-settings-tab="file_handling"
+                        aria-selected="false"
+                    >File handling</button>
+                    <button
+                        class="settings-nav-item"
+                        id="settings-tab-server"
+                        type="button"
+                        role="tab"
+                        data-settings-tab="server"
+                        aria-selected="false"
+                    >Local server</button>
+                    <button
+                        class="settings-nav-item"
+                        id="settings-tab-plugins"
+                        type="button"
+                        role="tab"
+                        data-settings-tab="plugins"
+                        aria-selected="false"
+                    >Plugins</button>
+                </div>
+
+                <div class="settings-nav-plugin-section" id="settings-plugin-nav-section" hidden>
+                    <div class="settings-nav-heading settings-nav-subheading">Plugin options</div>
+                    <div class="settings-plugin-nav-list" id="settings-plugin-nav-list"></div>
+                </div>
+            </aside>
+
+            <section class="settings-content">
+                <header class="settings-header">
+                    <h2 class="settings-title" id="settings-active-title">Appearance</h2>
+                    <button class="btn btn-subtle btn-xs" id="settings-close-button" type="button">Close</button>
+                </header>
+
+                <div class="settings-body">
+                    <div class="settings-pane" id="settings-pane-appearance">
+                        <div class="settings-row">
+                            <div class="settings-row-info">
+                                <label class="settings-label" for="settings-theme-select">Color theme</label>
+                                <p class="muted-note">Switch between dark and light shell themes.</p>
+                            </div>
+                            <select id="settings-theme-select" class="select-input settings-select" aria-label="Color theme">
+                                <option value="dark">Dark</option>
+                                <option value="light">Light</option>
+                            </select>
+                        </div>
+
+                        <div class="settings-row" id="settings-window-frame-row">
+                            <div class="settings-row-info">
+                                <label class="settings-label" for="settings-window-frame-select">Desktop window frame</label>
+                                <p class="muted-note">Use custom frameless titlebar with integrated controls or native OS frame (saved in config.nom).</p>
+                            </div>
+                            <select id="settings-window-frame-select" class="select-input settings-select" aria-label="Desktop window frame">
+                                <option value="custom">Custom titlebar</option>
+                                <option value="native">Native OS frame</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="settings-pane" id="settings-pane-file-handling" hidden>
+                        <div class="file-handling-list-scroll" id="file-handling-list-container"></div>
+                    </div>
+
+                    <div class="settings-pane" id="settings-pane-server" hidden>
+                        <p class="muted-note" id="server-unavailable-note">Local API and MCP server controls are only available on Windows and Linux desktop.</p>
+                        <div class="server-controls-section" id="server-controls-section" hidden>
+                            <div class="server-controls-header">
+                                <span class="move-label">Local API and MCP server</span>
+                                <span class="pill" id="server-status-badge">Stopped</span>
+                                <button class="btn btn-primary btn-xs" id="server-toggle-button" type="button">Start server</button>
+                            </div>
+                            <div class="server-controls-row">
+                                <label class="server-checkbox-label" for="server-autostart-checkbox">
+                                    <input id="server-autostart-checkbox" type="checkbox">
+                                    <span>Start automatically on launch</span>
+                                </label>
+                                <form class="server-bind-form" id="server-bind-form">
+                                    <input
+                                        id="server-bind-input"
+                                        class="text-input mono-input server-bind-input"
+                                        type="text"
+                                        placeholder="127.0.0.1:3847"
+                                        aria-label="Server bind address"
+                                    >
+                                    <button class="btn btn-subtle btn-xs" type="submit">Save bind</button>
+                                </form>
+                            </div>
+                            <div class="server-controls-row" id="server-remote-vault-switch-row" hidden>
+                                <label class="server-checkbox-label" for="server-remote-vault-switch-checkbox">
+                                    <input id="server-remote-vault-switch-checkbox" type="checkbox">
+                                    <span>Allow remote vault switching via HTTP and MCP</span>
+                                </label>
+                            </div>
+                            <span class="muted-note server-mcp-url" id="server-mcp-url-label" hidden></span>
+                        </div>
+                    </div>
+
+                    <div class="settings-pane" id="settings-pane-plugins" hidden>
+                        <div class="plugins-list-scroll" id="plugins-list-container"></div>
+                    </div>
+
+                    <div class="settings-plugin-panes" id="settings-plugin-panes"></div>
+                </div>
+            </section>
+        </div>
+    </div>
+
+    <!-- Shell-Owned Security Confirmation Modal for External Plugins -->
+    <div
+        class="confirm-modal-overlay"
+        id="external-plugins-warning-modal"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="external-plugins-warning-title"
+        hidden
+    >
+        <div class="confirm-modal-dialog">
+            <header class="confirm-modal-header">
+                <h3 class="confirm-modal-title" id="external-plugins-warning-title">Allow external plugins?</h3>
+            </header>
+            <div class="confirm-modal-body">
+                <p class="confirm-modal-lead">
+                    External plugins come from third-party or unverified sources outside Stratomicon Core and are not checked against the built-in Core SHA-256 whitelist.
+                </p>
+                <ul class="confirm-modal-list">
+                    <li>External plugin UI scripts run inside the application interface and can access vault notes and exposed plugin APIs within their permissions.</li>
+                    <li>Untrusted or faulty external plugins can expose private data, corrupt notes, or affect application stability.</li>
+                    <li>WebAssembly (WASM) modules still require individual approval before running.</li>
+                </ul>
+                <div class="external-warning-path-box">
+                    <span class="external-warning-path-label">External plugins folder</span>
+                    <code class="external-warning-path" id="external-plugins-warning-path"></code>
+                </div>
+                <p class="muted-note confirm-modal-footnote">Only enable external plugins from authors and sources you trust.</p>
+            </div>
+            <footer class="confirm-modal-actions">
+                <button
+                    class="btn btn-subtle"
+                    id="external-plugins-warning-cancel"
+                    type="button"
+                    data-action="cancel-allow-external"
+                >Cancel</button>
+                <button
+                    class="btn btn-danger"
+                    id="external-plugins-warning-confirm"
+                    type="button"
+                    data-action="confirm-allow-external"
+                >Allow external plugins</button>
+            </footer>
+        </div>
+    </div>
+
+    <script type="module" src="app.js"></script>
+</body>
+</html>

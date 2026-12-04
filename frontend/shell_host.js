@@ -1,0 +1,859 @@
+/**
+ * Stratomicon 6-region App Shell and Plugin GUI Framework Host.
+ *
+ * Regions:
+ * 1. status_bar  - Full-width bottom strip for shell notices and plugin status widgets.
+ * 2. left_panel  - Collapsible left side panel (icon header + body + optional footer bar).
+ * 3. right_panel - Collapsible right side panel symmetric to region 2 (integrates desktop window controls).
+ * 4. ribbon      - Far-left vertical icon bar (left toggle top, plugin app entries middle, Vault & Settings bottom).
+ * 5. viewport    - Central content surface completely replaceable by plugins.
+ * 6. titlebar    - Unified Obsidian-aligned top band (OS drag, window controls, panel toggles, opt-in tabs).
+ */
+
+import { createContextMenu } from "./context_menu.js";
+import { createPanelResizeController } from "./panel_resize.js";
+import { createShellSettingsController } from "./settings_view.js";
+import {
+    buildEmptySkeletonViewport,
+    createDefaultWindowState,
+    createInitialShellState,
+    defaultDynamicImport,
+    deriveExternalPluginsPath,
+    formatShellError,
+    isInteractiveTitlebarTarget,
+    queryShellElements,
+    renderRibbonActionGroup,
+    renderSidePanelElements,
+    renderSlotContainers,
+    renderStatusBarItems,
+    sortByOrderThenId,
+    syncPanelLayoutElements,
+    syncWindowChromeElements,
+} from "./shell_dom.js";
+import { createShellEventController } from "./shell_events.js";
+import { createShellPluginManager } from "./shell_plugins.js";
+import { createShellTabsController } from "./shell_tabs.js";
+import { createVaultViewController } from "./vault_view.js";
+
+const COMPACT_MOBILE_BREAKPOINT_PX = 900;
+
+/**
+ * Creates the minimal 6-region App Shell skeleton and Plugin GUI Framework runtime.
+ * @param {{ autoSaveDebounceMs?: number, documentObject: Document, globalObject: StratomiconGlobalObject, importPluginModule?: (url: string) => Promise<unknown> }} options Shell host options.
+ * @returns {ShellHost}
+ */
+export function createShellHost(options) {
+    const documentObject = options.documentObject;
+    const globalObject = options.globalObject ?? globalThis;
+    const importPluginModule = options.importPluginModule ?? defaultDynamicImport;
+    const elements = queryShellElements(documentObject);
+    const disposers = [];
+
+    const addListener = (target, eventName, handler, useCapture = false) => {
+        if (target === null || target === undefined || typeof target.addEventListener !== "function") {
+            return;
+        }
+        target.addEventListener(eventName, handler, useCapture);
+        disposers.push(() => target.removeEventListener(eventName, handler, useCapture));
+    };
+
+    const contextMenu = createContextMenu({ documentObject, globalObject });
+    const state = createInitialShellState(documentObject);
+
+    const emit = (eventName, payload) => {
+        const listeners = state.eventListeners.get(eventName);
+        if (!listeners || listeners.size === 0) {
+            return;
+        }
+        for (const handler of [...listeners]) {
+            handler(payload);
+        }
+    };
+
+    const emitAsync = async (eventName, payload) => {
+        const listeners = state.eventListeners.get(eventName);
+        if (!listeners || listeners.size === 0) {
+            return;
+        }
+        const pending = [];
+        for (const handler of [...listeners]) {
+            pending.push(Promise.resolve().then(() => handler(payload)));
+        }
+        await Promise.all(pending);
+    };
+
+    const on = (eventName, handler) => {
+        if (typeof handler !== "function") {
+            return () => {};
+        }
+        if (!state.eventListeners.has(eventName)) {
+            state.eventListeners.set(eventName, new Set());
+        }
+        const bucket = state.eventListeners.get(eventName);
+        bucket.add(handler);
+        return () => bucket.delete(handler);
+    };
+
+    const setStatus = (message, tone = "info", undoHandler = null) => {
+        if (elements.statusMessage) {
+            elements.statusMessage.textContent = String(message ?? "");
+        }
+        if (elements.statusBar) {
+            elements.statusBar.dataset.tone = tone;
+        }
+        state.undoHandler = typeof undoHandler === "function" ? undoHandler : null;
+        if (elements.undoActionButton) {
+            elements.undoActionButton.hidden = state.undoHandler === null;
+        }
+    };
+
+    const setTheme = (nextTheme) => {
+        const resolved = nextTheme === "light" ? "light" : "dark";
+        state.theme = resolved;
+        if (documentObject.documentElement) {
+            documentObject.documentElement.dataset.theme = resolved;
+        }
+        settingsController.setTheme(resolved);
+        emit("theme:changed", { theme: resolved });
+    };
+
+    const toggleTheme = () => setTheme(state.theme === "dark" ? "light" : "dark");
+
+    const findViewport = (viewportId) =>
+        state.viewports.find((entry) => entry.id === viewportId) ?? null;
+
+    const getActivePluginId = () => findViewport(state.activeViewportId)?.pluginId ?? null;
+
+    /**
+     * Filters and deterministically sorts registered entries belonging to the active viewport plugin.
+     * @template {{ id: string, order: number, pluginId: string }} T
+     * @param {Array<T>} entries Registered plugin entries.
+     * @returns {Array<T>}
+     */
+    const getActivePluginEntries = (entries) => {
+        const activePluginId = getActivePluginId();
+        if (activePluginId === null) {
+            return [];
+        }
+        return sortByOrderThenId(entries.filter((entry) => entry.pluginId === activePluginId));
+    };
+
+    const getActivePanelViews = (side) =>
+        getActivePluginEntries(side === "left" ? state.leftViews : state.rightViews);
+
+    const getActivePanelFooters = (side) =>
+        getActivePluginEntries(side === "left" ? state.leftFooterItems : state.rightFooterItems);
+
+    const isPanelAvailable = (side) =>
+        getActivePanelViews(side).length > 0 || getActivePanelFooters(side).length > 0;
+
+    const isPanelVisible = (side) =>
+        (side === "left" ? state.leftPanelOpen : state.rightPanelOpen) && isPanelAvailable(side);
+
+    const panelResizeController = createPanelResizeController({
+        documentObject,
+        elements,
+        globalObject,
+        isPanelOpen: (side) => isPanelVisible(side),
+    });
+
+    const syncPanelLayout = () => {
+        const leftAvailable = isPanelAvailable("left");
+        const rightAvailable = isPanelAvailable("right");
+        const leftVisible = leftAvailable && state.leftPanelOpen;
+        const rightVisible = rightAvailable && state.rightPanelOpen;
+
+        if (!leftVisible) {
+            panelResizeController.cancel("left");
+        }
+        if (!rightVisible) {
+            panelResizeController.cancel("right");
+        }
+        syncPanelLayoutElements(elements, {
+            leftAvailable,
+            leftVisible,
+            rightAvailable,
+            rightVisible,
+        });
+        panelResizeController.clampToContainer();
+    };
+
+    const setPanelOpen = (side, isOpen, panelOptions = {}) => {
+        const normalized = Boolean(isOpen);
+        const shouldPersist = panelOptions.persist !== false;
+        let previous = false;
+        let configurationKey = null;
+
+        if (side === "left") {
+            previous = state.leftPanelOpen;
+            state.leftPanelOpen = normalized;
+            configurationKey = "left_panel_open";
+        } else if (side === "right") {
+            previous = state.rightPanelOpen;
+            state.rightPanelOpen = normalized;
+            configurationKey = "right_panel_open";
+        } else {
+            return;
+        }
+
+        if (normalized && isCompactMobileViewport(globalObject, state.windowState)) {
+            if (side === "left" && state.rightPanelOpen) {
+                state.rightPanelOpen = false;
+                panelResizeController.cancel("right");
+                emit("panel:toggled", { open: false, side: "right" });
+            } else if (side === "right" && state.leftPanelOpen) {
+                state.leftPanelOpen = false;
+                panelResizeController.cancel("left");
+                emit("panel:toggled", { open: false, side: "left" });
+            }
+        }
+
+        if (!normalized) {
+            panelResizeController.cancel(side);
+        }
+        syncPanelLayout();
+        if (previous !== normalized) {
+            emit("panel:toggled", { open: normalized, side });
+            if (shouldPersist && typeof state.transport?.setConfigOption === "function") {
+                void state.transport
+                    .setConfigOption({ kind: "module", name: "app" }, configurationKey, normalized)
+                    .catch(() => {});
+            }
+        }
+    };
+
+    const syncFolderPickerCapability = () => {
+        const folderPickerSupported =
+            state.platformCapabilities !== null
+                ? Boolean(state.platformCapabilities.folderPickerSupported)
+                : Boolean(state.windowState.available);
+        vaultController.setFolderPickerAvailable(folderPickerSupported);
+    };
+
+    const syncWindowChrome = () => {
+        syncWindowChromeElements(documentObject, elements, state.windowState);
+        settingsController.setWindowState(state.windowState);
+        syncFolderPickerCapability();
+    };
+
+    const refreshPlatformCapabilities = async () => {
+        if (typeof state.transport?.getPlatformCapabilities !== "function") {
+            state.platformCapabilities = null;
+            syncFolderPickerCapability();
+            return null;
+        }
+        try {
+            state.platformCapabilities = await state.transport.getPlatformCapabilities();
+        } catch {
+            state.platformCapabilities = null;
+        }
+        syncFolderPickerCapability();
+        return state.platformCapabilities;
+    };
+
+    const refreshWindowState = async () => {
+        if (typeof state.transport?.getWindowState !== "function") {
+            state.windowState = createDefaultWindowState();
+            syncWindowChrome();
+            return state.windowState;
+        }
+        try {
+            state.windowState = await state.transport.getWindowState();
+        } catch {
+            state.windowState = createDefaultWindowState();
+        }
+        syncWindowChrome();
+        return state.windowState;
+    };
+
+    const handleWindowFrameChange = async (frameMode) => {
+        const normalized = frameMode === "native" ? "native" : "custom";
+        if (typeof state.transport?.setConfigOption !== "function") {
+            return;
+        }
+        try {
+            await state.transport.setConfigOption(
+                { kind: "module", name: "app" },
+                "window_frame",
+                normalized
+            );
+            await refreshWindowState();
+            setStatus(
+                normalized === "native"
+                    ? "Switched to native OS window frame in config.nom."
+                    : "Switched to custom titlebar frame in config.nom.",
+                "success"
+            );
+        } catch (error) {
+            setStatus(formatShellError(error), "error");
+        }
+    };
+
+    const tabsController = createShellTabsController({
+        addListener,
+        documentObject,
+        elements,
+        findViewport,
+        state,
+    });
+
+    const renderRibbonActions = () => {
+        if (elements.ribbonActions) {
+            renderRibbonActionGroup(
+                documentObject,
+                elements.ribbonActions,
+                state.ribbonActions,
+                renderRibbonActions
+            );
+        }
+        if (elements.ribbonBottomActions) {
+            renderRibbonActionGroup(
+                documentObject,
+                elements.ribbonBottomActions,
+                state.ribbonBottomActions,
+                renderRibbonActions
+            );
+            elements.ribbonBottomActions.hidden = state.ribbonBottomActions.length === 0;
+        }
+    };
+
+    const renderSidePanel = (side) => {
+        const isLeft = side === "left";
+        const activePluginId = getActivePluginId();
+        const views = getActivePanelViews(side);
+        const tabsContainer = isLeft ? elements.leftPanelTabs : elements.rightPanelTabs;
+        const bodyContainer = isLeft ? elements.leftPanelBody : elements.rightPanelBody;
+        const activeViewsMap = isLeft
+            ? state.activeLeftViewsByPlugin
+            : state.activeRightViewsByPlugin;
+
+        if (activePluginId === null || views.length === 0) {
+            tabsContainer?.replaceChildren();
+            bodyContainer?.replaceChildren();
+            return;
+        }
+
+        let activeId = activeViewsMap.get(activePluginId) ?? null;
+        if (!views.some((entry) => entry.id === activeId)) {
+            const preferred = views.find((entry) => entry.default) ?? views[0] ?? null;
+            activeId = preferred ? preferred.id : null;
+            if (activeId !== null) {
+                activeViewsMap.set(activePluginId, activeId);
+            }
+        }
+        renderSidePanelElements(
+            documentObject,
+            tabsContainer,
+            bodyContainer,
+            side,
+            views,
+            activeId,
+            activatePanelView
+        );
+    };
+
+    const renderSidePanelFooter = (side) => {
+        const items = getActivePanelFooters(side);
+        const footerContainer =
+            side === "left" ? elements.leftPanelFooter : elements.rightPanelFooter;
+        if (!footerContainer) {
+            return;
+        }
+        if (items.length === 0) {
+            footerContainer.hidden = true;
+            footerContainer.replaceChildren();
+            return;
+        }
+        renderSlotContainers(documentObject, footerContainer, items);
+        footerContainer.hidden = false;
+    };
+
+    const renderStatusItems = () => {
+        renderStatusBarItems(documentObject, elements, state.statusItems);
+    };
+
+    const renderTitlebarSlot = () => {
+        if (!elements.titlebarPluginSlot) {
+            return;
+        }
+        renderSlotContainers(
+            documentObject,
+            elements.titlebarPluginSlot,
+            getActivePluginEntries(state.titlebarItems)
+        );
+    };
+
+    const syncActivePluginSurfaces = () => {
+        renderSidePanel("left");
+        renderSidePanel("right");
+        renderSidePanelFooter("left");
+        renderSidePanelFooter("right");
+        renderTitlebarSlot();
+        syncPanelLayout();
+    };
+
+    const mountEmptySkeletonViewport = () => {
+        if (!elements.viewportHost) {
+            return;
+        }
+        elements.viewportHost.replaceChildren(buildEmptySkeletonViewport(documentObject));
+        if (elements.titlebarSurfaceTitle) {
+            elements.titlebarSurfaceTitle.textContent = "Stratomicon";
+        }
+        tabsController.renderTabsBar();
+    };
+
+    const activateViewport = (viewportId) => {
+        const target = findViewport(viewportId);
+        if (!target || !elements.viewportHost) {
+            return false;
+        }
+        if (state.activeViewportId === target.id && state.activeViewportCleanup !== null) {
+            return true;
+        }
+        if (typeof state.activeViewportCleanup === "function") {
+            state.activeViewportCleanup();
+            state.activeViewportCleanup = null;
+        }
+        state.activeViewportId = target.id;
+        state.tabsState = null;
+        elements.viewportHost.replaceChildren();
+        if (elements.titlebarSurfaceTitle) {
+            elements.titlebarSurfaceTitle.textContent = target.title || "Stratomicon";
+        }
+        tabsController.renderTabsBar();
+        syncActivePluginSurfaces();
+
+        const handle = target.mount(elements.viewportHost);
+        if (typeof handle === "function") {
+            state.activeViewportCleanup = handle;
+        } else if (handle && typeof handle.dispose === "function") {
+            state.activeViewportCleanup = () => handle.dispose();
+        }
+        tabsController.renderTabsBar();
+        syncActivePluginSurfaces();
+        renderRibbonActions();
+        emit("viewport:changed", {
+            pluginId: target.pluginId,
+            tabs: Boolean(target.tabs),
+            viewportId: target.id,
+        });
+        return true;
+    };
+
+    const activateDefaultViewport = (excludedViewportId = null) => {
+        const sorted = sortByOrderThenId(state.viewports).filter(
+            (entry) => entry.id !== excludedViewportId
+        );
+        const preferred = sorted.find((entry) => entry.default) ?? sorted[0] ?? null;
+        if (preferred !== null) {
+            return activateViewport(preferred.id);
+        }
+        if (typeof state.activeViewportCleanup === "function") {
+            state.activeViewportCleanup();
+            state.activeViewportCleanup = null;
+        }
+        state.activeViewportId = null;
+        state.tabsState = null;
+        mountEmptySkeletonViewport();
+        syncActivePluginSurfaces();
+        renderRibbonActions();
+        return false;
+    };
+
+    const ensureActiveViewport = () => {
+        if (state.activeViewportId !== null && findViewport(state.activeViewportId) !== null) {
+            return;
+        }
+        activateDefaultViewport();
+    };
+
+    const activatePanelView = (side, viewId) => {
+        const activePluginId = getActivePluginId();
+        if (activePluginId === null) {
+            return false;
+        }
+        const target = getActivePanelViews(side).find((entry) => entry.id === viewId) ?? null;
+        if (!target) {
+            return false;
+        }
+        if (side === "left") {
+            state.activeLeftViewsByPlugin.set(activePluginId, viewId);
+            if (!state.leftPanelOpen) {
+                setPanelOpen("left", true);
+            }
+        } else {
+            state.activeRightViewsByPlugin.set(activePluginId, viewId);
+            if (!state.rightPanelOpen) {
+                setPanelOpen("right", true);
+            }
+        }
+        renderSidePanel(side);
+        if (typeof target.onActivate === "function") {
+            target.onActivate();
+        }
+        emit("panel-view:changed", { side, viewId });
+        return true;
+    };
+
+    const activateVaultSnapshot = async (snapshot, statusMessage = null) => {
+        state.vaultSnapshot = snapshot;
+        vaultController.setVaultPath(snapshot.vaultPath);
+        settingsController.setExternalPluginsPath(deriveExternalPluginsPath(snapshot.vaultPath));
+        await vaultController.refreshVaults();
+        const plugins = await settingsController.refreshPluginsList();
+        await settingsController.refreshFileHandlers();
+        await pluginManager.reconcileUiPlugins(plugins);
+        await emitAsync("vault:opened", snapshot);
+        setStatus(statusMessage ?? `Opened vault at ${snapshot.vaultPath}.`, "info");
+        return snapshot;
+    };
+
+    const openVaultPath = async (rawPath, openOptions = {}) => {
+        if (!state.transport) {
+            return null;
+        }
+        const seedIfEmpty = openOptions.seedIfEmpty !== undefined ? openOptions.seedIfEmpty : true;
+        const mustExist = Boolean(openOptions.mustExist);
+        state.openingVaultPath = typeof rawPath === "string" ? rawPath : null;
+        try {
+            const snapshot = await state.transport.openVault(rawPath, seedIfEmpty, mustExist);
+            state.openingVaultPath = snapshot.vaultPath;
+            return await activateVaultSnapshot(snapshot);
+        } catch (error) {
+            setStatus(formatShellError(error), "error");
+            if (openOptions.throwOnError) {
+                throw error;
+            }
+            return null;
+        } finally {
+            state.openingVaultPath = null;
+        }
+    };
+
+    const triggerRebuildIndex = async () => {
+        if (!state.transport || typeof state.transport.rebuildIndex !== "function") {
+            return null;
+        }
+        try {
+            const stats = await state.transport.rebuildIndex();
+            if (state.vaultSnapshot) {
+                state.vaultSnapshot = { ...state.vaultSnapshot, stats };
+            }
+            await emitAsync("index:rebuilt", { stats });
+            setStatus("Rebuilt SQLite index from canonical .nom files.", "success");
+            return stats;
+        } catch (error) {
+            setStatus(formatShellError(error), "error");
+            return null;
+        }
+    };
+
+    const settingsController = createShellSettingsController({
+        addListener,
+        documentObject,
+        elements,
+        onFileHandlersChanged: (handlers) => emit("file-handlers:changed", { handlers }),
+        onNotify: (message, tone) => setStatus(message, tone),
+        onPluginsChanged: async (updatedPlugins) => {
+            const plugins = Array.isArray(updatedPlugins)
+                ? updatedPlugins
+                : await settingsController.refreshPluginsList();
+            await pluginManager.reconcileUiPlugins(plugins);
+            await settingsController.refreshFileHandlers();
+            emit("plugins:changed", { plugins });
+        },
+        onThemeChange: (nextTheme) => {
+            setTheme(nextTheme);
+            if (typeof state.transport?.setConfigOption === "function") {
+                void state.transport
+                    .setConfigOption({ kind: "module", name: "global" }, "theme", nextTheme)
+                    .catch(() => {});
+            }
+        },
+        onWindowFrameChange: handleWindowFrameChange,
+    });
+
+    const vaultController = createVaultViewController({
+        addListener,
+        contextMenu,
+        documentObject,
+        elements,
+        globalObject,
+        onLanguageChange: (languageCode) => {
+            if (typeof state.transport?.setConfigOption === "function") {
+                void state.transport
+                    .setConfigOption({ kind: "module", name: "global" }, "language", languageCode)
+                    .catch(() => {});
+            }
+            setStatus("Language selection saved (placeholder).", "info");
+        },
+        onNotify: (message, tone) => setStatus(message, tone),
+        onOpenVault: openVaultPath,
+        onVaultActivated: activateVaultSnapshot,
+    });
+
+    const pluginManager = createShellPluginManager({
+        activateDefaultViewport,
+        activatePanelView,
+        activateViewport,
+        autoSaveDebounceMs: options.autoSaveDebounceMs,
+        contextMenu,
+        documentObject,
+        elements,
+        emit,
+        ensureActiveViewport,
+        getActivePluginId,
+        globalObject,
+        importPluginModule,
+        isPanelAvailable,
+        on,
+        openVaultPath,
+        renderRibbonActions,
+        renderSidePanel,
+        renderSidePanelFooter,
+        renderStatusItems,
+        renderTabsBar: tabsController.renderTabsBar,
+        renderTitlebarSlot,
+        setPanelOpen,
+        setStatus,
+        setTheme,
+        settingsController,
+        state,
+        syncActivePluginSurfaces,
+        syncPanelLayout,
+        toggleTheme,
+        triggerRebuildIndex,
+        vaultController,
+    });
+
+    const eventController = createShellEventController({
+        emit,
+        emitAsync,
+        pluginManager,
+        refreshWindowState,
+        setPanelOpen,
+        setStatus,
+        setTheme,
+        settingsController,
+        state,
+        vaultController,
+    });
+
+    bindShellChromeListeners({
+        addListener,
+        elements,
+        globalObject,
+        isPanelAvailable,
+        setPanelOpen,
+        state,
+        syncWindowChrome,
+    });
+
+    syncWindowChrome();
+    mountEmptySkeletonViewport();
+    syncActivePluginSurfaces();
+
+    return {
+        async bootstrap(transport) {
+            state.transport = transport;
+            settingsController.setTransport(transport);
+            vaultController.setTransport(transport);
+
+            const runtime = await transport.getRuntimeStatus();
+            state.lastCoreEventSeq = Number.isFinite(runtime.eventSeq) ? runtime.eventSeq : 0;
+            state.activeVaultEpoch = Number.isFinite(runtime.vaultEpoch) ? runtime.vaultEpoch : 0;
+            vaultController.setCoreVersion(runtime.coreVersion);
+            settingsController.setExternalPluginsPath(
+                runtime.externalPluginsPath ??
+                    (runtime.vaultState === "open"
+                        ? deriveExternalPluginsPath(runtime.vaultPath)
+                        : null)
+            );
+            if (elements.transportBadge) {
+                elements.transportBadge.textContent =
+                    transport.kind === "tauri"
+                        ? `Tauri IPC · v${runtime.coreVersion}`
+                        : `HTTP · v${runtime.coreVersion}`;
+            }
+
+            if (typeof transport.getConfig === "function") {
+                try {
+                    const config = await transport.getConfig();
+                    eventController.applyConfigSnapshotToShell(config);
+                } catch {
+                    // Preserve default shell preferences when config endpoint is unavailable.
+                }
+            }
+
+            await refreshWindowState();
+            await refreshPlatformCapabilities();
+            if (isCompactMobileViewport(globalObject, state.windowState)) {
+                setPanelOpen("left", false, { persist: false });
+                setPanelOpen("right", false, { persist: false });
+            }
+            const plugins = await settingsController.refreshPluginsList();
+            await pluginManager.loadUiPlugins(plugins);
+            await openVaultPath(runtime.vaultPath);
+            await settingsController.refreshServerStatus();
+            if (typeof transport.subscribeEvents === "function") {
+                if (typeof state.coreEventUnsubscribe === "function") {
+                    state.coreEventUnsubscribe();
+                }
+                state.coreEventUnsubscribe = transport.subscribeEvents(
+                    (envelope) => eventController.handleCoreEvent(envelope),
+                    { since: state.lastCoreEventSeq }
+                );
+            }
+            if (typeof transport.logEvent === "function") {
+                void transport
+                    .logEvent("info", "ui", "shell.bootstrap", { transport: transport.kind }, null)
+                    .catch(() => {});
+            }
+        },
+        dispose() {
+            if (typeof state.coreEventUnsubscribe === "function") {
+                state.coreEventUnsubscribe();
+                state.coreEventUnsubscribe = null;
+            }
+            tabsController.closeTabListPopover();
+            vaultController.closeQuickSwitcher();
+            vaultController.closeVaultManager();
+            panelResizeController.dispose();
+            pluginManager.unloadAllPlugins();
+            contextMenu.dispose();
+            state.eventListeners.clear();
+            for (const disposeListener of disposers) {
+                disposeListener();
+            }
+            disposers.length = 0;
+        },
+        elements,
+        setBackendUnavailable(error) {
+            if (elements.transportBadge) {
+                elements.transportBadge.textContent = "Backend unavailable";
+            }
+            setStatus(formatShellError(error), "error");
+        },
+    };
+}
+
+/**
+ * Registers static App Shell panel toggle, undo notice, and desktop window chrome listeners.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, globalObject: StratomiconGlobalObject, isPanelAvailable: (side: "left" | "right") => boolean, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, state: ShellHostState, syncWindowChrome: () => void }} context Shell chrome binding context.
+ */
+function bindShellChromeListeners(context) {
+    const {
+        addListener,
+        elements,
+        globalObject,
+        isPanelAvailable,
+        setPanelOpen,
+        state,
+        syncWindowChrome,
+    } = context;
+
+    const toggleWindowMaximize = () => {
+        if (typeof state.transport?.toggleMaximizeWindow !== "function") {
+            return;
+        }
+        void state.transport.toggleMaximizeWindow().then((updated) => {
+            if (updated) {
+                state.windowState = updated;
+                syncWindowChrome();
+            }
+        });
+    };
+
+    addListener(elements.leftPanelToggleButton, "click", () => {
+        if (isPanelAvailable("left")) {
+            setPanelOpen("left", !state.leftPanelOpen);
+        }
+    });
+    addListener(elements.rightPanelToggleButton, "click", () => {
+        if (isPanelAvailable("right")) {
+            setPanelOpen("right", !state.rightPanelOpen);
+        }
+    });
+    addListener(elements.viewport, "mousedown", () => {
+        if (!isCompactMobileViewport(globalObject, state.windowState)) {
+            return;
+        }
+        if (state.leftPanelOpen) {
+            setPanelOpen("left", false, { persist: false });
+        }
+        if (state.rightPanelOpen) {
+            setPanelOpen("right", false, { persist: false });
+        }
+    });
+    addListener(elements.undoActionButton, "click", () => {
+        if (typeof state.undoHandler !== "function") {
+            return;
+        }
+        const handler = state.undoHandler;
+        state.undoHandler = null;
+        if (elements.undoActionButton) {
+            elements.undoActionButton.hidden = true;
+        }
+        handler();
+    });
+    addListener(elements.windowMinimizeButton, "click", () => {
+        if (typeof state.transport?.minimizeWindow === "function") {
+            void state.transport.minimizeWindow();
+        }
+    });
+    addListener(elements.windowMaximizeButton, "click", toggleWindowMaximize);
+    addListener(elements.windowCloseButton, "click", () => {
+        if (typeof state.transport?.closeWindow === "function") {
+            void state.transport.closeWindow();
+        }
+    });
+    addListener(elements.titlebar, "mousedown", (event) => {
+        if (
+            event.button !== 0 ||
+            !state.windowState.available ||
+            state.windowState.frameMode !== "custom" ||
+            isInteractiveTitlebarTarget(event.target)
+        ) {
+            return;
+        }
+        if (typeof state.transport?.startWindowDragging === "function") {
+            void state.transport.startWindowDragging();
+        }
+    });
+    addListener(elements.titlebar, "dblclick", (event) => {
+        if (
+            !state.windowState.available ||
+            state.windowState.frameMode !== "custom" ||
+            isInteractiveTitlebarTarget(event.target)
+        ) {
+            return;
+        }
+        toggleWindowMaximize();
+    });
+}
+
+/**
+ * Returns true when running on Android or a compact viewport using slide-over side panel drawers.
+ * @param {StratomiconGlobalObject} globalObject Window or global scope.
+ * @param {{ platform?: string } | null | undefined} windowState Current window chrome state.
+ * @returns {boolean}
+ */
+function isCompactMobileViewport(globalObject, windowState) {
+    if (windowState?.platform === "android") {
+        return true;
+    }
+    if (
+        typeof globalObject?.matchMedia === "function" &&
+        globalObject.matchMedia(`(max-width: ${COMPACT_MOBILE_BREAKPOINT_PX}px)`)?.matches === true
+    ) {
+        return true;
+    }
+    const innerWidth = globalObject?.innerWidth;
+    return (
+        typeof innerWidth === "number" &&
+        Number.isFinite(innerWidth) &&
+        innerWidth > 0 &&
+        innerWidth <= COMPACT_MOBILE_BREAKPOINT_PX
+    );
+}

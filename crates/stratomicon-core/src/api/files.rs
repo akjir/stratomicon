@@ -1,0 +1,558 @@
+//! File handler routing, sync rules lookup, and non-`.nom` vault file operations on [`CoreApi`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use stratomicon_plugin::{
+    FileClassifier, FileDispatchResult, PluginPermission, PluginRegistry, ResolvedSyncRules,
+    KNOWN_HANDLED_EXTENSIONS,
+};
+
+use crate::api::CoreApi;
+use crate::config::{ConfigScope, ConfigValue};
+use crate::error::CoreError;
+use crate::events::{CoreEvent, VaultFileChangeKind};
+use crate::files::{
+    self, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,
+    RawTextFileDetail, VaultBinaryFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
+};
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::runtime::RelativeVaultPath;
+use crate::vault::VaultService;
+
+/// Handler value clearing an explicit extension override so automatic default routing applies.
+const FILE_HANDLER_AUTO: &str = "auto";
+
+/// Handler value routing a known extension to the operating system default application.
+const FILE_HANDLER_EXTERNAL: &str = "external";
+
+/// Handler value skipping plugin dispatch so a known extension uses built-in fallback rendering.
+const FILE_HANDLER_NONE: &str = "none";
+
+/// Prefix identifying an explicit plugin file handler (`plugin:<plugin_id>`).
+const FILE_HANDLER_PLUGIN_PREFIX: &str = "plugin:";
+
+/// `config.nom` module section storing local non-synced file handling overrides per extension.
+const FILE_HANDLING_CONFIG_SECTION: &str = "file_handling";
+
+impl CoreApi {
+    /// Resolves effective declarative sync rules for a validated relative vault file path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeVaultPath`] when `relative_path` fails validation.
+    pub fn get_sync_rules_for(&self, relative_path: &str) -> Result<ResolvedSyncRules, CoreError> {
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        Ok(self.plugins.sync_rules_for(validated.as_str()))
+    }
+
+    /// Lists all known non-`.nom` extensions with active plugin options, persisted overrides,
+    /// and effective file handling routing sorted alphabetically by extension.
+    #[must_use]
+    pub fn list_file_handlers(&self) -> Vec<FileHandlerPreferenceEntry> {
+        let mut known_extensions = BTreeSet::new();
+        for extension in KNOWN_HANDLED_EXTENSIONS {
+            known_extensions.insert((*extension).to_owned());
+        }
+        for extension in self.plugins.active_file_handler_extensions() {
+            known_extensions.insert(extension);
+        }
+
+        let scope = ConfigScope::Module(FILE_HANDLING_CONFIG_SECTION.to_owned());
+        let configured_section = self.config.document().get_section(&scope);
+        let mut entries = Vec::with_capacity(known_extensions.len());
+        for extension in known_extensions {
+            entries.push(build_file_handler_entry(
+                &self.plugins,
+                &configured_section,
+                &extension,
+            ));
+        }
+        entries
+    }
+
+    /// Lists all non-hidden regular files (`.nom` and non-`.nom`) in the open vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open or file discovery fails.
+    pub fn list_vault_files(&self) -> Result<Vec<VaultFileEntry>, CoreError> {
+        self.vault()?.list_vault_files()
+    }
+
+    /// Moves or renames any `.nom` or non-`.nom` vault file inside the open vault.
+    ///
+    /// Canonical `.nom` files preserve their stable document ID and update the `SQLite` index via
+    /// [`Self::move_document`]. Cross-kind moves between `.nom` and non-`.nom` extensions are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, either path is unsafe or cross-kind, the source
+    /// is missing or symlinked, the target already exists, or the filesystem move fails.
+    pub fn move_vault_file(
+        &mut self,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<MovedVaultFile, CoreError> {
+        let source = RelativeVaultPath::parse(source_relative_path)?;
+        let target = RelativeVaultPath::parse(target_relative_path)?;
+        let source_is_nom = stratomicon_plugin::has_nom_extension(source.as_str());
+        let target_is_nom = stratomicon_plugin::has_nom_extension(target.as_str());
+
+        if source_is_nom {
+            if !target_is_nom {
+                return Err(CoreError::InvalidRelativeNomPath);
+            }
+            let document_id = self
+                .vault()?
+                .find_document_id_by_path(source.as_str())?
+                .ok_or(CoreError::DocumentNotFound)?;
+            let detail = self.move_document(&document_id, target.as_str())?;
+            let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
+            return Ok(MovedVaultFile {
+                document_id: Some(detail.document.id.clone()),
+                file_name: files::extract_file_name(&detail.relative_path),
+                is_nom: true,
+                new_relative_path: detail.relative_path.clone(),
+                old_relative_path: source.as_str().to_owned(),
+                size_bytes,
+                document: Some(Box::new(detail)),
+            });
+        }
+        if target_is_nom {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+
+        let vault_root = self.vault()?.root_directory().to_path_buf();
+        let moved = files::move_non_nom_vault_file(&vault_root, &source, &target)?;
+        if moved.old_relative_path != moved.new_relative_path {
+            let mut fields = BTreeMap::new();
+            fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
+            fields.insert("new_path".to_owned(), moved.new_relative_path.clone());
+            let recorded = self.logger.record(
+                LogLevel::Info,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "vault_file.move",
+                &fields,
+                None,
+            );
+            self.emit_log_update_if_recorded(recorded);
+            self.emit_event(CoreEvent::VaultFileMoved {
+                new_relative_path: moved.new_relative_path.clone(),
+                old_relative_path: moved.old_relative_path.clone(),
+            });
+        }
+        Ok(moved)
+    }
+
+    /// Classifies and opens any vault file applying native `.nom` routing, local `file_handling`
+    /// preferences for known extensions, registered plugin dispatch, raw UTF-8 text, and binary fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is unsafe or missing, or reading fails.
+    pub fn open_vault_file(
+        &self,
+        relative_path: &str,
+        mime_type: Option<&str>,
+    ) -> Result<OpenedVaultFile, CoreError> {
+        let vault = self.vault()?;
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        let absolute_path =
+            files::resolve_contained_vault_file(vault.root_directory(), &validated)?;
+        let normalized = validated.as_str();
+        if stratomicon_plugin::has_nom_extension(normalized) {
+            return open_native_nom_file(vault, normalized);
+        }
+
+        let (sample, size_bytes) = files::read_classification_sample(&absolute_path)?;
+        let extension = stratomicon_plugin::extract_lowercase_extension(normalized);
+        let folder_path = files::extract_folder_path(normalized);
+        let is_known_extension = extension
+            .as_deref()
+            .is_some_and(|ext| stratomicon_plugin::is_known_handled_extension(&self.plugins, ext));
+        let configured_override = if is_known_extension {
+            self.configured_file_handler_override(extension.as_deref())
+        } else {
+            None
+        };
+
+        if configured_override == Some(FILE_HANDLER_EXTERNAL) {
+            return Ok(OpenedVaultFile::ExternalOpen {
+                detected_type: stratomicon_plugin::detect_binary_label(
+                    normalized, mime_type, &sample,
+                ),
+                extension,
+                file_name: files::extract_file_name(normalized),
+                folder_path,
+                relative_path: normalized.to_owned(),
+                size_bytes,
+                sync_rules: self.plugins.sync_rules_for(normalized),
+            });
+        }
+
+        let dispatch = self.classify_with_file_handler_override(
+            configured_override,
+            normalized,
+            mime_type,
+            &sample,
+            size_bytes,
+        );
+
+        match dispatch {
+            FileDispatchResult::NativeNom => open_native_nom_file(vault, normalized),
+            FileDispatchResult::PluginHandled { .. } => Ok(OpenedVaultFile::PluginHandled {
+                dispatch,
+                file_name: files::extract_file_name(normalized),
+                relative_path: normalized.to_owned(),
+                size_bytes,
+                sync_rules: self.plugins.sync_rules_for(normalized),
+            }),
+            FileDispatchResult::RawText { size_bytes } => {
+                let content = files::read_bounded_raw_text(&absolute_path)?;
+                Ok(OpenedVaultFile::RawText {
+                    content,
+                    file_name: files::extract_file_name(normalized),
+                    relative_path: normalized.to_owned(),
+                    size_bytes,
+                    sync_rules: self.plugins.sync_rules_for(normalized),
+                })
+            }
+            FileDispatchResult::BinaryUnsupported {
+                detected_type,
+                size_bytes,
+            } => Ok(OpenedVaultFile::BinaryUnsupported {
+                detected_type,
+                extension,
+                file_name: files::extract_file_name(normalized),
+                folder_path,
+                is_known_extension,
+                relative_path: normalized.to_owned(),
+                size_bytes,
+                sync_rules: self.plugins.sync_rules_for(normalized),
+            }),
+        }
+    }
+
+    /// Moves or renames any vault file on behalf of `plugin_id` after enforcing `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or moving fails.
+    pub fn plugin_move_vault_file(
+        &mut self,
+        plugin_id: &str,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<MovedVaultFile, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        self.move_vault_file(source_relative_path, target_relative_path)
+    }
+
+    /// Reads a bounded vault file as base64 for transport-agnostic plugin previews.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is invalid/missing, or size exceeds bounds.
+    pub fn read_vault_file_base64(
+        &self,
+        relative_path: &str,
+    ) -> Result<VaultBinaryFile, CoreError> {
+        let (bytes, mime_type) = self.read_vault_file_bytes(relative_path)?;
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        Ok(VaultBinaryFile {
+            bytes_base64: files::encode_base64(&bytes),
+            file_name: files::extract_file_name(validated.as_str()),
+            mime_type: mime_type.to_owned(),
+            relative_path: validated.as_str().to_owned(),
+            size_bytes,
+        })
+    }
+
+    /// Reads raw bytes and inferred MIME type of a bounded file contained inside the open vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is invalid/missing, or size exceeds bounds.
+    pub fn read_vault_file_bytes(
+        &self,
+        relative_path: &str,
+    ) -> Result<(Vec<u8>, &'static str), CoreError> {
+        let vault = self.vault()?;
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        let absolute_path =
+            files::resolve_contained_vault_file(vault.root_directory(), &validated)?;
+        let bytes = files::read_bounded_bytes(&absolute_path, MAX_VAULT_BINARY_BYTES)?;
+        Ok((bytes, files::mime_type_for_path(validated.as_str())))
+    }
+
+    /// Resolves and verifies the canonical on-disk path of an existing vault file for OS external open.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is unsafe, or the file does not exist.
+    pub fn resolve_vault_file_path(&self, relative_path: &str) -> Result<PathBuf, CoreError> {
+        let vault = self.vault()?;
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        files::resolve_contained_vault_file(vault.root_directory(), &validated)
+    }
+
+    /// Writes an unmodified non-`.nom` UTF-8 plain-text file atomically inside the open vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path targets `.nom`, bounds fail, or I/O fails.
+    pub fn save_raw_text_file(
+        &mut self,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<RawTextFileDetail, CoreError> {
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        let sync_rules = self.plugins.sync_rules_for(validated.as_str());
+        let vault_root = self.vault()?.root_directory().to_path_buf();
+        let existed_before = vault_root.join(validated.as_str()).is_file();
+        let saved =
+            files::save_raw_text_in_vault(&vault_root, validated.as_str(), content, sync_rules)?;
+        self.emit_event(CoreEvent::VaultFileChanged {
+            change_kind: if existed_before {
+                VaultFileChangeKind::Modified
+            } else {
+                VaultFileChangeKind::Created
+            },
+            relative_path: validated.as_str().to_owned(),
+        });
+        Ok(saved)
+    }
+
+    /// Sets or clears a local file handling override for a known non-`.nom` extension, persists it
+    /// in `config.nom` under `section "file_handling"`, emits [`CoreEvent::ConfigChanged`], and
+    /// returns the refreshed [`FileHandlerPreferenceEntry`] list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::UnsupportedFileHandlerExtension`] for `.nom` or unknown extensions,
+    /// [`CoreError::InvalidFileHandlerSelection`] for invalid or non-matching handler targets,
+    /// or [`CoreError`] when persisting `config.nom` fails.
+    pub fn set_file_handler(
+        &mut self,
+        extension: &str,
+        handler: &str,
+    ) -> Result<Vec<FileHandlerPreferenceEntry>, CoreError> {
+        let Some(normalized_extension) = stratomicon_plugin::normalize_handled_extension(extension)
+        else {
+            return Err(CoreError::UnsupportedFileHandlerExtension);
+        };
+        if !stratomicon_plugin::is_known_handled_extension(&self.plugins, &normalized_extension) {
+            return Err(CoreError::UnsupportedFileHandlerExtension);
+        }
+        let Some(config_key) = stratomicon_plugin::extension_to_config_key(&normalized_extension)
+        else {
+            return Err(CoreError::UnsupportedFileHandlerExtension);
+        };
+
+        let validated_override =
+            validate_file_handler_selection(&self.plugins, &normalized_extension, handler)?;
+        let scope = ConfigScope::Module(FILE_HANDLING_CONFIG_SECTION.to_owned());
+        let logged_handler = if let Some(handler_value) = validated_override {
+            let _ = self.config.set_option(
+                scope.clone(),
+                &config_key,
+                ConfigValue::String(handler_value.clone()),
+            )?;
+            handler_value
+        } else {
+            let mut options = self.config.document().get_section(&scope);
+            let _ = options.remove(&config_key);
+            let _ = self.config.replace_section(scope.clone(), options)?;
+            FILE_HANDLER_AUTO.to_owned()
+        };
+
+        let mut fields = BTreeMap::new();
+        fields.insert("extension".to_owned(), normalized_extension);
+        fields.insert("handler".to_owned(), logged_handler);
+        let recorded = self.logger.record(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "file_handling.set",
+            &fields,
+            None,
+        );
+        self.emit_log_update_if_recorded(recorded);
+        self.emit_event(CoreEvent::ConfigChanged {
+            keys: vec![config_key],
+            scope,
+        });
+        Ok(self.list_file_handlers())
+    }
+
+    /// Classifies a non-`.nom` vault file honoring an optional local `section "file_handling"` override.
+    fn classify_with_file_handler_override(
+        &self,
+        configured_override: Option<&str>,
+        normalized_path: &str,
+        mime_type: Option<&str>,
+        sample: &[u8],
+        size_bytes: u64,
+    ) -> FileDispatchResult {
+        if configured_override == Some(FILE_HANDLER_NONE) {
+            return FileClassifier::classify_without_plugins(
+                normalized_path,
+                mime_type,
+                sample,
+                size_bytes,
+            );
+        }
+        if let Some(plugin_id) =
+            configured_override.and_then(|value| value.strip_prefix(FILE_HANDLER_PLUGIN_PREFIX))
+        {
+            if let Some(resolved) =
+                self.plugins
+                    .resolve_file_handler_for_plugin(plugin_id, normalized_path, mime_type)
+            {
+                return FileDispatchResult::from_resolved_handler(resolved);
+            }
+        }
+        FileClassifier::classify(
+            &self.plugins,
+            normalized_path,
+            mime_type,
+            sample,
+            size_bytes,
+        )
+    }
+
+    /// Reads the validated local file-handling override string for `extension` from `section "file_handling"`.
+    fn configured_file_handler_override(&self, extension: Option<&str>) -> Option<&str> {
+        let config_key = extension.and_then(stratomicon_plugin::extension_to_config_key)?;
+        let scope = ConfigScope::Module(FILE_HANDLING_CONFIG_SECTION.to_owned());
+        parse_configured_file_handler(self.config.document().get_str(&scope, &config_key))
+    }
+}
+
+/// Builds one [`FileHandlerPreferenceEntry`] combining active plugin matches and local config overrides.
+fn build_file_handler_entry(
+    plugins: &PluginRegistry,
+    configured_section: &BTreeMap<String, ConfigValue>,
+    extension: &str,
+) -> FileHandlerPreferenceEntry {
+    let candidates = plugins.matching_file_handlers_for_extension(extension);
+    let available_plugins: Vec<FileHandlerPluginOption> = candidates
+        .into_iter()
+        .map(|candidate| FileHandlerPluginOption {
+            handler_id: format!("{FILE_HANDLER_PLUGIN_PREFIX}{}", candidate.plugin_id),
+            origin: candidate.origin,
+            plugin_id: candidate.plugin_id,
+            plugin_name: candidate.plugin_name,
+        })
+        .collect();
+    let default_plugin_id = available_plugins
+        .first()
+        .map(|option| option.plugin_id.clone());
+    let configured_handler = stratomicon_plugin::extension_to_config_key(extension)
+        .and_then(|key| configured_section.get(&key))
+        .and_then(|value| match value {
+            ConfigValue::String(text) => parse_configured_file_handler(Some(text.as_str())),
+            ConfigValue::Bool(_) | ConfigValue::Integer(_) | ConfigValue::StringList(_) => None,
+        })
+        .map(str::to_owned);
+    let effective_handler = resolve_effective_file_handler(
+        configured_handler.as_deref(),
+        &available_plugins,
+        default_plugin_id.as_deref(),
+    );
+
+    FileHandlerPreferenceEntry {
+        available_plugins,
+        configured_handler,
+        default_plugin_id,
+        effective_handler,
+        extension: extension.to_owned(),
+        is_binary: stratomicon_plugin::is_known_binary_extension(extension),
+    }
+}
+
+/// Loads a canonical `.nom` document from the active vault service for `open_vault_file`.
+fn open_native_nom_file(
+    vault: &VaultService,
+    normalized_path: &str,
+) -> Result<OpenedVaultFile, CoreError> {
+    let document_id = vault
+        .find_document_id_by_path(normalized_path)?
+        .ok_or(CoreError::DocumentNotFound)?;
+    let detail = vault.get_document(&document_id)?;
+    Ok(OpenedVaultFile::NativeNom {
+        detail: Box::new(detail),
+        relative_path: normalized_path.to_owned(),
+    })
+}
+
+/// Parses a stored `section "file_handling"` string into a recognized override token.
+fn parse_configured_file_handler(raw_value: Option<&str>) -> Option<&str> {
+    let trimmed = raw_value?.trim();
+    if trimmed == FILE_HANDLER_EXTERNAL || trimmed == FILE_HANDLER_NONE {
+        return Some(trimmed);
+    }
+    let plugin_id = trimmed.strip_prefix(FILE_HANDLER_PLUGIN_PREFIX)?;
+    if plugin_id.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Computes the effective handler token from an optional stored override and active plugin options.
+fn resolve_effective_file_handler(
+    configured_handler: Option<&str>,
+    available_plugins: &[FileHandlerPluginOption],
+    default_plugin_id: Option<&str>,
+) -> String {
+    if let Some(configured) = configured_handler {
+        if configured == FILE_HANDLER_EXTERNAL || configured == FILE_HANDLER_NONE {
+            return configured.to_owned();
+        }
+        if let Some(plugin_id) = configured.strip_prefix(FILE_HANDLER_PLUGIN_PREFIX) {
+            if available_plugins
+                .iter()
+                .any(|option| option.plugin_id == plugin_id)
+            {
+                return configured.to_owned();
+            }
+        }
+    }
+    default_plugin_id.map_or_else(
+        || FILE_HANDLER_NONE.to_owned(),
+        |plugin_id| format!("{FILE_HANDLER_PLUGIN_PREFIX}{plugin_id}"),
+    )
+}
+
+/// Validates a requested handler selection (`"external"`, `"none"`, `"auto"`/`""`, or `"plugin:<id>"`).
+fn validate_file_handler_selection(
+    plugins: &PluginRegistry,
+    normalized_extension: &str,
+    raw_handler: &str,
+) -> Result<Option<String>, CoreError> {
+    let trimmed = raw_handler.trim();
+    if trimmed.is_empty() || trimmed == FILE_HANDLER_AUTO {
+        return Ok(None);
+    }
+    if trimmed == FILE_HANDLER_EXTERNAL || trimmed == FILE_HANDLER_NONE {
+        return Ok(Some(trimmed.to_owned()));
+    }
+    let Some(plugin_id) = trimmed.strip_prefix(FILE_HANDLER_PLUGIN_PREFIX) else {
+        return Err(CoreError::InvalidFileHandlerSelection);
+    };
+    if plugin_id.is_empty() {
+        return Err(CoreError::InvalidFileHandlerSelection);
+    }
+    let matches_extension = plugins
+        .matching_file_handlers_for_extension(normalized_extension)
+        .into_iter()
+        .any(|candidate| candidate.plugin_id == plugin_id);
+    if matches_extension {
+        Ok(Some(format!("{FILE_HANDLER_PLUGIN_PREFIX}{plugin_id}")))
+    } else {
+        Err(CoreError::InvalidFileHandlerSelection)
+    }
+}

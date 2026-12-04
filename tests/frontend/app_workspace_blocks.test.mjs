@@ -1,0 +1,673 @@
+/**
+ * Integration tests for Display resting blocks, templates, drag handles, heading blocks, and scroll-fill states.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+
+test("Notes and templates both support unlocked block add, remove, Up/Down, and pointer drag handles in Display mode", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // 1. Regular note (doc-welcome, templateId: tpl-note) allows Up/Down and pointer handles in Edit mode
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-reorder-handle").length,
+            3,
+            "Display mode must render a reorder handle on every note block card"
+        );
+        assert.equal(
+            displayBlocks.querySelector("[draggable]"),
+            null,
+            "Block reordering must use pointer handles rather than HTML5 draggable attributes"
+        );
+
+        const firstCard = displayBlocks.querySelector(".block-card");
+        firstCard.querySelector(".inline-editable-cell").dispatchEvent({ type: "click" });
+        const displayButtons = displayBlocks
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button");
+        const displayDownButton = displayButtons.find((button) => button.textContent === "Down");
+        assert.ok(displayDownButton, "Notes must show expanded Display Down button without template lock");
+        displayDownButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.deepEqual(
+            transport.calls.saveDocument[0].blocks.map((block) => block.id),
+            ["blk-intro", "blk-props", "blk-steps"]
+        );
+
+        // 2. Adding a block in Display mode auto-saves on blur without a manual Save button
+        documentObject.querySelector('[data-display-add-block="callout"]').dispatchEvent({ type: "click" });
+        const calloutCard = displayBlocks.querySelector(".block-card-editing");
+        assert.ok(calloutCard);
+        calloutCard.querySelector("textarea").dispatchEvent({
+            relatedTarget: documentObject.getElementById("workspace-scroll"),
+            type: "focusout",
+        });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 2);
+        assert.equal(transport.calls.saveDocument[1].blocks.length, 4);
+
+        // 3. Template editing exposes reorder handles and does not claim linked-document propagation
+        const templateButton = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.textContent.includes("Structured task"));
+        assert.ok(templateButton, "Template must appear in sidebar file tree");
+        templateButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-reorder-handle").length,
+            3,
+            "Templates must render reorder handles for every block"
+        );
+        documentObject.querySelector('[data-display-add-block="callout"]').dispatchEvent({ type: "click" });
+        displayBlocks.querySelector(".block-card-editing").querySelector("textarea").dispatchEvent({
+            relatedTarget: documentObject.getElementById("workspace-scroll"),
+            type: "focusout",
+        });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.equal(
+            documentObject.getElementById("status-message").textContent.includes("linked document"),
+            false,
+            "Saving a template must not report automatic propagation"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Display resting blocks show minimal content without metadata chrome and expand cleanly on click", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const cards = displayBlocks.querySelectorAll(".block-card");
+        assert.equal(cards.length, 3, "Default welcome document must render three block cards");
+
+        // Resting blocks must omit headers, type pills, block ID chips, and inline add/action clutter
+        assert.equal(
+            displayBlocks.querySelector(".block-card-header"),
+            null,
+            "Resting blocks must not render header chrome"
+        );
+        assert.equal(
+            displayBlocks.querySelector(".pill"),
+            null,
+            "Resting blocks must not show type badge pills"
+        );
+        assert.equal(
+            displayBlocks.querySelector(".block-id-chip"),
+            null,
+            "Resting blocks must not show #blk-* ID chips"
+        );
+        assert.equal(
+            displayBlocks.querySelector(".btn-inline-add"),
+            null,
+            "Resting properties block must not show Add property button"
+        );
+        assert.equal(
+            displayBlocks.querySelector(".inline-quick-add-input"),
+            null,
+            "Resting checklist block must not show quick-add input chrome"
+        );
+
+        // Resting text block shows only its text content
+        const textCard = cards[1];
+        assert.equal(textCard.dataset.blockId, "blk-intro");
+        assert.equal(textCard.textContent.trim(), "Initial body text.");
+
+        // Resting checklist checkbox still toggles immediately without entering edit mode
+        const checklistCheckbox = cards[2].querySelector('input[type="checkbox"]');
+        assert.ok(checklistCheckbox, "Resting checklist must keep live toggleable checkboxes");
+        checklistCheckbox.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal(transport.calls.saveDocument[0].blocks[2].items[0].done, true);
+        assert.equal(
+            displayBlocks.querySelector(".block-card-editing"),
+            null,
+            "Toggling a resting checklist checkbox must stay in resting view"
+        );
+
+        // Clicking the text block opens a compact expanded edit view with Cancel/Done and no Save button
+        displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        const editingCard = displayBlocks.querySelector(".block-card-editing");
+        assert.ok(editingCard, "Clicking a resting block must enter expanded edit mode");
+        assert.equal(editingCard.querySelector(".pill").textContent, "Text");
+        assert.equal(editingCard.querySelector(".block-id-chip").textContent, "#blk-intro");
+        assert.equal(
+            editingCard.querySelector(".syntax-preview-strip"),
+            null,
+            "Expanded inline block editor must not show redundant syntax preview clutter"
+        );
+
+        const editingButtons = editingCard.querySelectorAll("button");
+        assert.equal(
+            editingButtons.filter((button) => button.textContent === "Cancel").length,
+            1,
+            "Expanded block editor must render exactly one Cancel button"
+        );
+        assert.equal(
+            editingButtons.filter((button) => button.textContent === "Done").length,
+            1,
+            "Expanded block editor must render exactly one Done button"
+        );
+        assert.equal(
+            editingButtons.filter((button) => button.textContent === "Save").length,
+            0,
+            "Expanded block editor must not render a manual Save button"
+        );
+        for (const formatLabel of ["Bold", "Italic", "Code", "Link"]) {
+            assert.ok(
+                editingButtons.some((button) => button.textContent === formatLabel),
+                `Expanded block editor must expose ${formatLabel} formatting action`
+            );
+        }
+
+        // Pressing Escape returns cleanly to minimal resting view without metadata chrome
+        editingCard.querySelector("textarea").dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
+        assert.equal(displayBlocks.querySelector(".block-card-header"), null);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Hover-reveal block drag handles reorder blocks up and down in Display mode", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    const assignStackedRects = (cards) => {
+        cards.forEach((card, index) => {
+            const top = 100 + index * 72;
+            card.getBoundingClientRect = () => ({
+                bottom: top + 60,
+                height: 60,
+                left: 60,
+                right: 972,
+                top,
+                width: 912,
+            });
+        });
+    };
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const initialCards = displayBlocks.querySelectorAll(".block-card");
+        assert.equal(initialCards.length, 3);
+        assert.equal(
+            displayBlocks.querySelectorAll(".block-reorder-handle").length,
+            3,
+            "Display mode must render a reorder handle on every block card"
+        );
+        assignStackedRects(initialCards);
+
+        // 1. Clicking a drag handle without moving must not open inline edit or trigger save
+        const firstHandle = initialCards[0].querySelector(".block-reorder-handle");
+        firstHandle.dispatchEvent({ button: 0, clientX: 40, clientY: 130, pointerId: 1, type: "pointerdown" });
+        documentObject.body.dispatchEvent({ clientX: 40, clientY: 130, pointerId: 1, type: "pointerup" });
+        firstHandle.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
+        assert.equal(transport.calls.saveDocument.length, 0);
+
+        // 2. Drag block 0 (blk-props) downward past block 2 (blk-steps) -> persists [blk-intro, blk-steps, blk-props]
+        firstHandle.dispatchEvent({ button: 0, clientX: 40, clientY: 130, pointerId: 2, type: "pointerdown" });
+        documentObject.body.dispatchEvent({ clientX: 40, clientY: 295, pointerId: 2, type: "pointermove" });
+        assert.equal(initialCards[0].classList.contains("block-card-dragging"), true);
+        assert.equal(initialCards[2].classList.contains("block-card-drop-after"), true);
+        documentObject.body.dispatchEvent({ clientX: 40, clientY: 295, pointerId: 2, type: "pointerup" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.deepEqual(
+            transport.calls.saveDocument[0].blocks.map((block) => block.id),
+            ["blk-intro", "blk-steps", "blk-props"]
+        );
+
+        // 3. Drag bottom block (blk-props, index 2) upward above top block (blk-intro, index 0)
+        const cardsAfterDown = displayBlocks.querySelectorAll(".block-card");
+        assert.deepEqual(
+            cardsAfterDown.map((card) => card.dataset.blockId),
+            ["blk-intro", "blk-steps", "blk-props"]
+        );
+        assignStackedRects(cardsAfterDown);
+
+        const bottomHandle = cardsAfterDown[2].querySelector(".block-reorder-handle");
+        bottomHandle.dispatchEvent({ button: 0, clientX: 40, clientY: 274, pointerId: 3, type: "pointerdown" });
+        documentObject.body.dispatchEvent({ clientX: 40, clientY: 112, pointerId: 3, type: "pointermove" });
+        assert.equal(cardsAfterDown[0].classList.contains("block-card-drop-before"), true);
+        documentObject.body.dispatchEvent({ clientX: 40, clientY: 112, pointerId: 3, type: "pointerup" });
+        await flushMicrotasks();
+
+        assert.equal(transport.calls.saveDocument.length, 2);
+        assert.deepEqual(
+            transport.calls.saveDocument[1].blocks.map((block) => block.id),
+            ["blk-props", "blk-intro", "blk-steps"]
+        );
+
+        // 4. Escape cancels an in-progress Display drag without saving
+        const cardsAfterUp = displayBlocks.querySelectorAll(".block-card");
+        assignStackedRects(cardsAfterUp);
+        cardsAfterUp[0]
+            .querySelector(".block-reorder-handle")
+            .dispatchEvent({ button: 0, clientX: 40, clientY: 130, pointerId: 4, type: "pointerdown" });
+        documentObject.body.dispatchEvent({ clientX: 40, clientY: 295, pointerId: 4, type: "pointermove" });
+        assert.equal(cardsAfterUp[0].classList.contains("block-card-dragging"), true);
+        documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 2);
+        assert.equal(cardsAfterUp[0].classList.contains("block-card-dragging"), false);
+
+        // 5. Keyboard ArrowDown on handle reorders block and saves
+        cardsAfterUp[0].querySelector(".block-reorder-handle").dispatchEvent({ key: "ArrowDown", type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.deepEqual(
+            transport.calls.saveDocument[2].blocks.map((block) => block.id),
+            ["blk-intro", "blk-props", "blk-steps"]
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text file, binary fallback, and empty tab states", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({
+        includeBinaryFile: true,
+        includeRawTextFile: true,
+    });
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const workspaceScroll = documentObject.getElementById("workspace-scroll");
+        assert.equal(
+            workspaceScroll.classList.contains("workspace-scroll-fill"),
+            false,
+            "Display mode must not enable workspace-scroll-fill"
+        );
+
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            workspaceScroll.classList.contains("workspace-scroll-fill"),
+            true,
+            "Raw .nom mode must enable workspace-scroll-fill in Display mode too"
+        );
+
+        // Parse error when attempting to leave Edit + Raw mode must keep workspace-scroll-fill active
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        rawEditor.value = "BROKEN_SYNTAX";
+        rawEditor.dispatchEvent({ type: "input" });
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            workspaceScroll.classList.contains("workspace-scroll-fill"),
+            true,
+            "Staying in Raw mode on syntax error must preserve workspace-scroll-fill"
+        );
+
+        // Fixing syntax and toggling Raw off clears workspace-scroll-fill
+        rawEditor.value = "document \"doc-welcome\" {\n    kind \"note\"\n    title \"Restored\"\n}\n";
+        rawEditor.dispatchEvent({ type: "input" });
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            workspaceScroll.classList.contains("workspace-scroll-fill"),
+            false,
+            "Leaving Raw mode must clear workspace-scroll-fill"
+        );
+
+        // Switching to a New tab from Raw clears fill, and switching back restores it
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(workspaceScroll.classList.contains("workspace-scroll-fill"), true);
+
+        documentObject.getElementById("new-tab-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            workspaceScroll.classList.contains("workspace-scroll-fill"),
+            false,
+            "Empty New tab must clear workspace-scroll-fill"
+        );
+
+        const firstTabButton = documentObject
+            .getElementById("tab-strip")
+            .querySelector(".workspace-tab-button");
+        firstTabButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            workspaceScroll.classList.contains("workspace-scroll-fill"),
+            true,
+            "Switching back to a tab in Raw mode must restore workspace-scroll-fill"
+        );
+
+        // Non-.nom raw text file enables fill; binary fallback clears it
+        const treeButtons = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item");
+        const rawFileItem = treeButtons.find(
+            (button) => button.dataset.vaultFilePath === "scratch/notes.txt"
+        );
+        const binaryFileItem = treeButtons.find(
+            (button) => button.dataset.vaultFilePath === "dumps/archive.bin"
+        );
+        assert.ok(rawFileItem && binaryFileItem, "Expected raw text and binary files in vault tree");
+
+        rawFileItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            workspaceScroll.classList.contains("workspace-scroll-fill"),
+            true,
+            "Non-.nom raw text file view must enable workspace-scroll-fill"
+        );
+
+        binaryFileItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            workspaceScroll.classList.contains("workspace-scroll-fill"),
+            false,
+            "Binary fallback card view must clear workspace-scroll-fill"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("heading building blocks render H1 to H6 borderlessly with numbering, inline syntax, XSS safety, editor controls, outline, and context menu", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const initialDoc = await transport.getDocument("doc-welcome");
+    await transport.saveDocument({
+        ...initialDoc.document,
+        blocks: [
+            {
+                continuous: true,
+                id: "blk-h1-intro",
+                level: 1,
+                numbered: true,
+                text: "**Overview** & [[doc-core-design|Core Arch]]",
+                type: "heading",
+            },
+            {
+                continuous: true,
+                id: "blk-h2-a",
+                level: 2,
+                numbered: true,
+                text: "Sub `alpha` *beta*",
+                type: "heading",
+            },
+            {
+                continuous: true,
+                id: "blk-h3-a",
+                level: 3,
+                numbered: true,
+                text: "Deep section",
+                type: "heading",
+            },
+            {
+                continuous: true,
+                id: "blk-h4-unnum",
+                level: 4,
+                numbered: true,
+                text: "H4 never numbered",
+                type: "heading",
+            },
+            {
+                continuous: true,
+                id: "blk-h5-xss",
+                level: 5,
+                numbered: false,
+                text: '<img src=x onerror=alert(1)><svg onload=alert(1)>',
+                type: "heading",
+            },
+            {
+                continuous: false,
+                id: "blk-h2-reset",
+                level: 2,
+                numbered: true,
+                text: "Restarted section",
+                type: "heading",
+            },
+            {
+                continuous: true,
+                id: "blk-h6-empty",
+                level: 6,
+                numbered: false,
+                text: "",
+                type: "heading",
+            },
+        ],
+    });
+
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 900, innerWidth: 1366, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const readonlyCards = displayBlocks.querySelectorAll(".block-card");
+        assert.equal(readonlyCards.length, 7);
+        assert.equal(
+            readonlyCards[0].classList.contains("block-card-readonly"),
+            true,
+            "Display mode renders borderless read-only heading cards"
+        );
+        assert.equal(readonlyCards[0].classList.contains("block-card-heading"), true);
+
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const cards = displayBlocks.querySelectorAll(".block-card");
+        assert.equal(cards.length, 7);
+
+        // 1. Verify resting semantic H1..H6 tags, borderless classes, data-heading-level, and numbering
+        const expectedSpecs = [
+            { cardIndex: 0, level: 1, number: "1.", tag: "H1" },
+            { cardIndex: 1, level: 2, number: "1.1", tag: "H2" },
+            { cardIndex: 2, level: 3, number: "1.1.1", tag: "H3" },
+            { cardIndex: 3, level: 4, number: null, tag: "H4" },
+            { cardIndex: 4, level: 5, number: null, tag: "H5" },
+            { cardIndex: 5, level: 2, number: "1.1", tag: "H2" },
+            { cardIndex: 6, level: 6, number: null, tag: "H6" },
+        ];
+        for (const spec of expectedSpecs) {
+            const card = cards[spec.cardIndex];
+            assert.equal(card.classList.contains("block-card-resting"), true, `card ${spec.cardIndex} resting`);
+            assert.equal(card.classList.contains("block-card-heading"), true, `card ${spec.cardIndex} heading class`);
+            assert.equal(
+                card.classList.contains(`heading-level-${spec.level}`),
+                true,
+                `card ${spec.cardIndex} heading-level-${spec.level}`
+            );
+            assert.equal(card.getAttribute("data-heading-level"), String(spec.level));
+
+            const titleNode = card.querySelector(".heading-block-title");
+            assert.ok(titleNode, `card ${spec.cardIndex} must render .heading-block-title`);
+            assert.equal(titleNode.tagName, spec.tag, `card ${spec.cardIndex} must render <${spec.tag.toLowerCase()}>`);
+
+            const numberNode = titleNode.querySelector(".heading-block-number");
+            if (spec.number === null) {
+                assert.equal(numberNode, null, `card ${spec.cardIndex} must not render a number`);
+            } else {
+                assert.ok(numberNode, `card ${spec.cardIndex} must render number ${spec.number}`);
+                assert.equal(numberNode.textContent, spec.number);
+            }
+        }
+
+        // 2. Verify inline formatting (bold, code, italic, link) and empty placeholder
+        assert.equal(cards[0].querySelector("strong")?.textContent, "Overview");
+        const headingLink = cards[0].querySelector(".nom-link");
+        assert.ok(headingLink, "heading must render clickable interlink chip");
+        assert.equal(headingLink.textContent, "Core Arch");
+        assert.equal(cards[1].querySelector("code")?.textContent, "alpha");
+        assert.equal(cards[1].querySelector("em")?.textContent, "beta");
+        assert.equal(cards[6].querySelector(".inline-placeholder")?.textContent, "Untitled heading");
+
+        // 3. Verify XSS payload renders strictly as inert text (zero injected elements inside heading title)
+        const xssHeadingTitle = cards[4].querySelector(".heading-block-title");
+        assert.equal(xssHeadingTitle.querySelector("img"), null, "heading must never inject <img>");
+        assert.equal(xssHeadingTitle.querySelector("svg"), null, "heading must never inject <svg>");
+        assert.ok(
+            xssHeadingTitle.textContent.includes("<img src=x onerror=alert(1)>"),
+            "XSS payload must render verbatim as inert text"
+        );
+
+        // 4. Verify Right panel Blocks outline shows level, optional number, and heading plain text
+        const outlineItems = documentObject
+            .getElementById("block-outline-list")
+            .querySelectorAll(".outline-item");
+        assert.equal(outlineItems.length, 7);
+        assert.ok(outlineItems[0].textContent.includes("Heading (H1)"));
+        assert.ok(outlineItems[0].textContent.includes("1."));
+        assert.ok(outlineItems[0].textContent.includes("Overview & Core Arch"));
+        assert.ok(outlineItems[3].textContent.includes("Heading (H4)"));
+        assert.ok(outlineItems[3].textContent.includes("H4 never numbered"));
+        assert.equal(outlineItems[3].querySelector(".outline-item-number"), null);
+
+        // 5. Verify Add-block bar adds a default H2 heading and opens inline editor with level/numbered/continuous controls
+        const addHeadingButton = documentObject.querySelector('[data-display-add-block="heading"]');
+        assert.ok(addHeadingButton, "Add-block bar must include Heading button");
+        addHeadingButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const editingCard = displayBlocks.querySelector(".block-card-editing");
+        assert.ok(editingCard, "New heading block must open in editing mode");
+        assert.equal(editingCard.classList.contains("block-card-heading"), false);
+
+        const levelSelect = editingCard.querySelector("select");
+        assert.ok(levelSelect, "Heading editor must expose level dropdown");
+        assert.equal(levelSelect.querySelectorAll("option").length, 6);
+        assert.equal(levelSelect.value || "2", "2");
+
+        const checkboxes = editingCard.querySelectorAll('input[type="checkbox"]');
+        assert.equal(checkboxes.length, 2, "Heading editor must expose Numbered and Continuous checkboxes");
+        const [numberedCheckbox, continuousCheckbox] = checkboxes;
+        assert.equal(numberedCheckbox.disabled, false, "Numbered enabled for H2");
+        assert.equal(numberedCheckbox.checked, false);
+        assert.equal(continuousCheckbox.disabled, true, "Continuous disabled while unnumbered");
+        assert.equal(continuousCheckbox.checked, true);
+
+        // Switching to H4 disables both checkboxes and exposes subtle note
+        levelSelect.value = "4";
+        levelSelect.dispatchEvent({ type: "change" });
+        assert.equal(numberedCheckbox.disabled, true, "Numbered must disable for H4");
+        assert.equal(continuousCheckbox.disabled, true, "Continuous must disable for H4");
+        assert.ok(
+            editingCard.textContent.includes("Numbering applies to H1 to H3."),
+            "Heading editor must show subtle note for H4..H6"
+        );
+
+        // Switching back to H3 enables Numbered; checking Numbered enables Continuous
+        levelSelect.value = "3";
+        levelSelect.dispatchEvent({ type: "change" });
+        assert.equal(numberedCheckbox.disabled, false);
+        assert.equal(continuousCheckbox.disabled, true);
+        numberedCheckbox.checked = true;
+        numberedCheckbox.dispatchEvent({ type: "change" });
+        assert.equal(continuousCheckbox.disabled, false);
+
+        const headingInput = editingCard.querySelector('input[type="text"]');
+        assert.ok(headingInput, "Heading editor must expose heading text input");
+        headingInput.value = "Added **numbered** H3";
+        headingInput.dispatchEvent({ type: "input" });
+        headingInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        const savedDoc = await transport.getDocument("doc-welcome");
+        const addedBlock = savedDoc.document.blocks[savedDoc.document.blocks.length - 1];
+        assert.equal(addedBlock.type, "heading");
+        assert.equal(addedBlock.level, 3);
+        assert.equal(addedBlock.numbered, true);
+        assert.equal(addedBlock.continuous, true);
+        assert.equal(addedBlock.text, "Added **numbered** H3");
+
+        // 6. Verify block context menu exposes Add heading below and inserts immediately after block 0
+        const firstCard = displayBlocks.querySelector(".block-card");
+        firstCard.dispatchEvent({ clientX: 400, clientY: 200, type: "contextmenu" });
+        const menu = documentObject.body.querySelector(".context-menu");
+        assert.ok(menu, "Custom context menu must exist in document body");
+        const blockMenuItems = menu.querySelectorAll(".context-menu-item");
+        const addBelowItem = blockMenuItems.find((item) => item.textContent === "Add heading below");
+        assert.ok(addBelowItem, "Block context menu must include Add heading below");
+        addBelowItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const insertedEditingCard = displayBlocks.querySelector(".block-card-editing");
+        assert.ok(insertedEditingCard, "Add heading below must open inserted heading inline");
+        const insertedInput = insertedEditingCard.querySelector('input[type="text"]');
+        insertedInput.value = "Inserted";
+        insertedInput.selectionStart = 0;
+        insertedInput.selectionEnd = 8;
+        insertedInput.dispatchEvent({ type: "input" });
+        const boldToolbarButton = insertedEditingCard
+            .querySelector(".format-toolbar")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Bold");
+        assert.ok(boldToolbarButton, "Heading editor must expose Bold toolbar button");
+        boldToolbarButton.dispatchEvent({ type: "click" });
+        assert.equal(insertedInput.value, "**Inserted**");
+        insertedInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        const docAfterInsert = await transport.getDocument("doc-welcome");
+        assert.equal(docAfterInsert.document.blocks[1].type, "heading");
+        assert.equal(docAfterInsert.document.blocks[1].text, "**Inserted**");
+
+        // 7. Clicking an interlink inside a resting heading navigates to the target document
+        const linkInHeading = displayBlocks.querySelector(".nom-link");
+        linkInHeading.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+    } finally {
+        app.dispose();
+    }
+});

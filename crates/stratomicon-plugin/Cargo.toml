@@ -1,0 +1,19 @@
+[package]
+name = "stratomicon-plugin"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+stratomicon-library = { path = "../stratomicon-library" }
+wasmi = { version = "2", default-features = false, features = ["auto-dispatch", "std", "validate"], optional = true }
+
+[features]
+default = ["wasm-runtime"]
+wasm-runtime = ["dep:wasmi"]
+
+[lints]
+workspace = true

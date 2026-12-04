@@ -1,0 +1,659 @@
+/**
+ * HTTP and SSE frontend-to-core transport adapter for embedded or standalone `stratomicon-server`.
+ */
+
+import {
+    TransportError,
+    dispatchTransportCall,
+    encodeRelativePathSegments,
+    normalizeBaseUrl,
+    normalizeConfigSnapshot,
+    normalizeCoreEventEnvelope,
+    normalizeDocumentDetail,
+    normalizeDocumentList,
+    normalizeFileHandlerList,
+    normalizeFolderList,
+    normalizeIndexStats,
+    normalizeLogRecordResponse,
+    normalizeLogSnapshot,
+    normalizeMovedVaultFile,
+    normalizeOpenedVaultFile,
+    normalizePluginDescriptor,
+    normalizePluginList,
+    normalizeRawTextFileDetail,
+    normalizeRenamedFolder,
+    normalizeRuntimeStatus,
+    normalizeServerStatus,
+    normalizeSyncRules,
+    normalizeTimeoutMs,
+    normalizeTransportError,
+    normalizeVaultBinaryFile,
+    normalizeVaultFileList,
+    normalizeVaultMutationResult,
+    normalizeVaultRegistrySnapshot,
+    normalizeVaultSnapshot,
+} from "./transport_normalizers.js";
+
+const BROWSER_PLATFORM_CAPABILITIES = Object.freeze({
+    externalOpenSupported: false,
+    fileChooserSupported: false,
+    folderPickerSupported: false,
+    iosArchitectedUntested: true,
+    platform: "browser",
+    revealInExplorerSupported: false,
+});
+const BROWSER_WINDOW_STATE = Object.freeze({
+    available: false,
+    decorated: true,
+    frameMode: "native",
+    maximized: false,
+    platform: "browser",
+});
+const CRLF_PATTERN = /\r\n/g;
+const DEFAULT_SSE_MAX_RETRY_DELAY_MS = 10000;
+const DEFAULT_SSE_RETRY_DELAY_MS = 500;
+
+/**
+ * Creates an HTTP transport adapter compatible with the core runtime, vault, and plugin contract.
+ * @param {{ baseUrl: string, fetchImpl?: typeof fetch, timeoutMs?: number }} configuration Adapter configuration.
+ * @returns {StratomiconTransport}
+ */
+export function createHttpTransport(configuration) {
+    const normalizedBaseUrl = normalizeBaseUrl(configuration?.baseUrl);
+    const timeoutMs = normalizeTimeoutMs(configuration?.timeoutMs);
+    const rawFetchFunction = configuration?.fetchImpl ?? globalThis.fetch;
+    if (typeof rawFetchFunction !== "function") {
+        throw new TransportError(
+            "fetch_unavailable",
+            "HTTP fetch implementation is unavailable.",
+            "http"
+        );
+    }
+    const fetchFunction =
+        configuration?.fetchImpl === undefined
+            ? rawFetchFunction.bind(globalThis)
+            : rawFetchFunction;
+
+    const sendJson = (method, routePath, body) =>
+        requestHttpJson({
+            body,
+            fetchFunction,
+            method,
+            timeoutMs,
+            url: `${normalizedBaseUrl}${routePath}`,
+        });
+
+    /** @type {StratomiconTransport} */
+    const adapter = {
+        call(command, argumentsObject = {}) {
+            return dispatchTransportCall(adapter, command, argumentsObject, "http");
+        },
+        kind: "http",
+        async clearLogs() {
+            const payload = await sendJson("POST", "/api/logs/clear", {});
+            return normalizeLogSnapshot(payload, "http");
+        },
+        async closeVault() {
+            const payload = await sendJson("POST", "/api/vault/close", {});
+            return normalizeRuntimeStatus(payload, "http");
+        },
+        async closeWindow() {
+            return null;
+        },
+        async createDocument(request) {
+            const payload = await sendJson("POST", "/api/documents/create", { request });
+            return normalizeDocumentDetail(payload, "http");
+        },
+        async createFolder(relativePath) {
+            const payload = await sendJson("POST", "/api/folders/create", { relativePath });
+            return normalizeFolderList(payload, "http");
+        },
+        async createVault(parentPath, vaultName, seedIfEmpty = false) {
+            const payload = await sendJson("POST", "/api/vaults/create", {
+                parentPath,
+                seedIfEmpty: Boolean(seedIfEmpty),
+                vaultName,
+            });
+            return normalizeVaultMutationResult(payload, "http");
+        },
+        async deleteDocument(documentId) {
+            const payload = await sendJson("POST", "/api/documents/delete", { documentId });
+            return normalizeIndexStats(payload, "http");
+        },
+        async getConfig() {
+            const payload = await sendJson("GET", "/api/config");
+            return normalizeConfigSnapshot(payload, "http");
+        },
+        async getDocument(documentId) {
+            const encodedId = encodeURIComponent(String(documentId ?? ""));
+            const payload = await sendJson("GET", `/api/documents/${encodedId}`);
+            return normalizeDocumentDetail(payload, "http");
+        },
+        async getLogs() {
+            const payload = await sendJson("GET", "/api/logs");
+            return normalizeLogSnapshot(payload, "http");
+        },
+        async getPlatformCapabilities() {
+            return { ...BROWSER_PLATFORM_CAPABILITIES };
+        },
+        async getRuntimeStatus() {
+            const payload = await sendJson("GET", "/api/runtime/status");
+            return normalizeRuntimeStatus(payload, "http");
+        },
+        async getServerStatus() {
+            const payload = await sendJson("GET", "/api/server/status");
+            return normalizeServerStatus(payload, "http");
+        },
+        async getSyncRulesFor(relativePath) {
+            const payload = await sendJson("POST", "/api/plugins/sync-rules", { relativePath });
+            return normalizeSyncRules(payload, "http");
+        },
+        async getWindowState() {
+            return { ...BROWSER_WINDOW_STATE };
+        },
+        async invokePluginCommand(pluginId, command, payload = {}) {
+            return sendJson("POST", "/api/plugins/invoke", {
+                command,
+                payload,
+                pluginId,
+            });
+        },
+        async listDocuments(filter = {}) {
+            const payload = await sendJson("POST", "/api/documents/list", { filter });
+            return normalizeDocumentList(payload, "http");
+        },
+        async listFileHandlers() {
+            const payload = await sendJson("GET", "/api/file-handlers");
+            return normalizeFileHandlerList(payload, "http");
+        },
+        async listFolders() {
+            const payload = await sendJson("GET", "/api/folders");
+            return normalizeFolderList(payload, "http");
+        },
+        async listPlugins() {
+            const payload = await sendJson("GET", "/api/plugins");
+            return normalizePluginList(payload, "http");
+        },
+        async listVaultFiles() {
+            const payload = await sendJson("GET", "/api/files");
+            return normalizeVaultFileList(payload, "http");
+        },
+        async listVaults() {
+            const payload = await sendJson("GET", "/api/vaults");
+            return normalizeVaultRegistrySnapshot(payload, "http");
+        },
+        async logEvent(level, subsystem, event, fields = {}, message = null) {
+            const payload = await sendJson("POST", "/api/logs/event", {
+                event,
+                fields,
+                level,
+                message,
+                subsystem,
+            });
+            return normalizeLogRecordResponse(payload, "http");
+        },
+        async minimizeWindow() {
+            return null;
+        },
+        async moveDocument(documentId, newRelativePath) {
+            const payload = await sendJson("POST", "/api/documents/move", {
+                documentId,
+                newRelativePath,
+            });
+            return normalizeDocumentDetail(payload, "http");
+        },
+        async moveVault(vaultId, newParentPath) {
+            const payload = await sendJson("POST", "/api/vaults/move", {
+                newParentPath,
+                vaultId,
+            });
+            return normalizeVaultMutationResult(payload, "http");
+        },
+        async moveVaultFile(oldRelativePath, newRelativePath) {
+            const payload = await sendJson("POST", "/api/files/move", {
+                newRelativePath,
+                oldRelativePath,
+            });
+            return normalizeMovedVaultFile(payload, "http");
+        },
+        async openFileExternally(relativePath) {
+            await sendJson("POST", "/api/files/open-externally", { relativePath });
+            return null;
+        },
+        async openVault(rawPath = null, seedIfEmpty = true, mustExist = false) {
+            const payload = await sendJson("POST", "/api/vault/open", {
+                mustExist: Boolean(mustExist),
+                rawPath,
+                seedIfEmpty,
+            });
+            return normalizeVaultSnapshot(payload, "http");
+        },
+        async openVaultFile(relativePath, mimeType = null) {
+            const payload = await sendJson("POST", "/api/files/open", {
+                mimeType,
+                relativePath,
+            });
+            return normalizeOpenedVaultFile(payload, "http");
+        },
+        async pickFile() {
+            return null;
+        },
+        async pickFiles() {
+            return [];
+        },
+        async pickFolder() {
+            return null;
+        },
+        async pluginClearLogs(pluginId) {
+            const payload = await sendJson("POST", "/api/plugins/logs/clear", { pluginId });
+            return normalizeLogSnapshot(payload, "http");
+        },
+        async pluginGetConfig(pluginId, scope, key = null) {
+            return sendJson("POST", "/api/plugins/config/get", {
+                key,
+                pluginId,
+                scope,
+            });
+        },
+        async pluginGetLogs(pluginId) {
+            const payload = await sendJson("POST", "/api/plugins/logs/get", { pluginId });
+            return normalizeLogSnapshot(payload, "http");
+        },
+        async pluginLogEvent(pluginId, level, event, fields = {}, message = null) {
+            const payload = await sendJson("POST", "/api/plugins/logs/emit", {
+                event,
+                fields,
+                level,
+                message,
+                pluginId,
+            });
+            return normalizeLogRecordResponse(payload, "http");
+        },
+        async pluginMoveVaultFile(pluginId, oldRelativePath, newRelativePath) {
+            const payload = await sendJson("POST", "/api/plugins/files/move", {
+                newRelativePath,
+                oldRelativePath,
+                pluginId,
+            });
+            return normalizeMovedVaultFile(payload, "http");
+        },
+        async pluginRemoveConfigOption(pluginId, key) {
+            return sendJson("POST", "/api/plugins/config/remove", {
+                key,
+                pluginId,
+            });
+        },
+        async pluginRenameFolder(pluginId, oldRelativePath, newName) {
+            const payload = await sendJson("POST", "/api/plugins/folders/rename", {
+                newName,
+                oldRelativePath,
+                pluginId,
+            });
+            return normalizeRenamedFolder(payload, "http");
+        },
+        async pluginSetConfigOption(pluginId, key, value, scope = null) {
+            return sendJson("POST", "/api/plugins/config/set", {
+                key,
+                pluginId,
+                scope,
+                value,
+            });
+        },
+        async readVaultFileBase64(relativePath) {
+            const payload = await sendJson("POST", "/api/files/read-base64", { relativePath });
+            return normalizeVaultBinaryFile(payload, "http");
+        },
+        async rebuildIndex() {
+            const payload = await sendJson("POST", "/api/index/rebuild", {});
+            return normalizeIndexStats(payload, "http");
+        },
+        async removeConfigOption(scope, key) {
+            const payload = await sendJson("POST", "/api/config/remove", {
+                key,
+                scope,
+            });
+            return normalizeConfigSnapshot(payload, "http");
+        },
+        async removeVaultFromList(vaultId) {
+            const payload = await sendJson("POST", "/api/vaults/remove", { vaultId });
+            return normalizeVaultRegistrySnapshot(payload, "http");
+        },
+        async renameFolder(oldRelativePath, newName) {
+            const payload = await sendJson("POST", "/api/folders/rename", {
+                newName,
+                oldRelativePath,
+            });
+            return normalizeRenamedFolder(payload, "http");
+        },
+        async renameVault(vaultId, newName) {
+            const payload = await sendJson("POST", "/api/vaults/rename", {
+                newName,
+                vaultId,
+            });
+            return normalizeVaultMutationResult(payload, "http");
+        },
+        async revealFileInExplorer(relativePath) {
+            await sendJson("POST", "/api/files/reveal", { relativePath });
+            return null;
+        },
+        async revealVaultInExplorer(vaultId) {
+            await sendJson("POST", "/api/vaults/reveal", { vaultId });
+            return null;
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            const safePluginId = encodeURIComponent(String(pluginId ?? ""));
+            const encodedAsset = encodeRelativePathSegments(assetPath);
+            if (!safePluginId || !encodedAsset) {
+                return null;
+            }
+            return `${normalizedBaseUrl}/api/plugins/${safePluginId}/assets/${encodedAsset}`;
+        },
+        resolveVaultFileUrl(relativePath) {
+            const encodedPath = encodeRelativePathSegments(relativePath);
+            if (!encodedPath) {
+                return null;
+            }
+            return `${normalizedBaseUrl}/api/files/raw/${encodedPath}`;
+        },
+        async saveDocument(document) {
+            const payload = await sendJson("POST", "/api/documents/save", { document });
+            return normalizeDocumentDetail(payload, "http");
+        },
+        async saveFile() {
+            return null;
+        },
+        async saveRawConfigNom(rawSource) {
+            const payload = await sendJson("POST", "/api/config/save-raw", { rawSource });
+            return normalizeConfigSnapshot(payload, "http");
+        },
+        async saveRawNom(documentId, rawSource) {
+            const payload = await sendJson("POST", "/api/documents/save-raw", {
+                documentId,
+                rawSource,
+            });
+            return normalizeDocumentDetail(payload, "http");
+        },
+        async saveRawTextFile(relativePath, content) {
+            const payload = await sendJson("POST", "/api/files/save-raw-text", {
+                content,
+                relativePath,
+            });
+            return normalizeRawTextFileDetail(payload, "http");
+        },
+        async setAllowExternalPlugins(allowed) {
+            const payload = await sendJson("POST", "/api/plugins/external-allowed", {
+                allowed: Boolean(allowed),
+            });
+            return normalizePluginList(payload, "http");
+        },
+        async setConfigOption(scope, key, value) {
+            const payload = await sendJson("POST", "/api/config/set", {
+                key,
+                scope,
+                value,
+            });
+            return normalizeConfigSnapshot(payload, "http");
+        },
+        async setFileHandler(extension, handler) {
+            const payload = await sendJson("POST", "/api/file-handlers/set", {
+                extension,
+                handler,
+            });
+            return normalizeFileHandlerList(payload, "http");
+        },
+        async setGlobalWasmEnabled(enabled) {
+            const payload = await sendJson("POST", "/api/plugins/wasm-enabled", {
+                enabled: Boolean(enabled),
+            });
+            return normalizePluginList(payload, "http");
+        },
+        async setPluginEnabled(pluginId, enabled) {
+            const payload = await sendJson("POST", "/api/plugins/enabled", {
+                enabled: Boolean(enabled),
+                pluginId,
+            });
+            return normalizePluginDescriptor(payload, "http");
+        },
+        async setPluginWasmApproval(pluginId, approved) {
+            const payload = await sendJson("POST", "/api/plugins/wasm-approval", {
+                approved: Boolean(approved),
+                pluginId,
+            });
+            return normalizePluginDescriptor(payload, "http");
+        },
+        async setVaultPath(rawPath) {
+            const payload = await sendJson("POST", "/api/runtime/vault-path", { rawPath });
+            return normalizeRuntimeStatus(payload, "http");
+        },
+        async startServer() {
+            const payload = await sendJson("POST", "/api/server/start", {});
+            return normalizeServerStatus(payload, "http");
+        },
+        async startWindowDragging() {
+            return null;
+        },
+        async stopServer() {
+            const payload = await sendJson("POST", "/api/server/stop", {});
+            return normalizeServerStatus(payload, "http");
+        },
+        subscribeEvents(handler, subscribeOptions = {}) {
+            return subscribeHttpCoreEvents({
+                baseUrl: normalizedBaseUrl,
+                fetchFunction,
+                handler,
+                options: subscribeOptions,
+            });
+        },
+        async toggleMaximizeWindow() {
+            return { ...BROWSER_WINDOW_STATE };
+        },
+    };
+
+    return Object.freeze(adapter);
+}
+
+/**
+ * Safely parses a JSON response body without throwing on malformed payloads.
+ * @param {Response} response Fetch response object.
+ * @returns {Promise<unknown>}
+ */
+async function parseJsonSafely(response) {
+    try {
+        return await response.json();
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Parses one complete SSE frame into a normalized core event envelope, ignoring comments and invalid payloads.
+ * @param {string} rawFrame Single SSE event frame separated by blank lines.
+ * @returns {CoreEventEnvelope | null}
+ */
+function parseSseFrame(rawFrame) {
+    const dataLines = [];
+    for (const rawLine of rawFrame.split("\n")) {
+        if (rawLine.length === 0 || rawLine.startsWith(":")) {
+            continue;
+        }
+        if (rawLine.startsWith("data:")) {
+            const value = rawLine.slice(5);
+            dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+        }
+    }
+    if (dataLines.length === 0) {
+        return null;
+    }
+    try {
+        const parsed = JSON.parse(dataLines.join("\n"));
+        return normalizeCoreEventEnvelope(parsed, "http");
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Sends a bounded JSON HTTP request with an abort timeout.
+ * @param {{ body?: object, fetchFunction: typeof fetch, method: string, timeoutMs: number, url: string }} request Request parameters.
+ * @returns {Promise<unknown>}
+ */
+async function requestHttpJson(request) {
+    const controller = new AbortController();
+    const timerId = setTimeout(() => controller.abort(), request.timeoutMs);
+
+    try {
+        const init = {
+            headers: {
+                accept: "application/json",
+            },
+            method: request.method,
+            signal: controller.signal,
+        };
+        if (request.body !== undefined) {
+            init.headers["content-type"] = "application/json";
+            init.body = JSON.stringify(request.body);
+        }
+
+        const { fetchFunction } = request;
+        const response = await fetchFunction(request.url, init);
+        const payload = await parseJsonSafely(response);
+        if (!response.ok) {
+            throw normalizeTransportError(payload, "http");
+        }
+        return payload;
+    } catch (error) {
+        throw normalizeTransportError(error, "http");
+    } finally {
+        clearTimeout(timerId);
+    }
+}
+
+/**
+ * Subscribes to the HTTP SSE `/api/events` stream with sequence resume and bounded exponential backoff.
+ * @param {{ baseUrl: string, fetchFunction: typeof fetch, handler: (envelope: CoreEventEnvelope) => void, options?: { retryDelayMs?: number, since?: number } }} parameters Stream configuration.
+ * @returns {() => void}
+ */
+function subscribeHttpCoreEvents(parameters) {
+    const { baseUrl, fetchFunction, handler, options } = parameters;
+    if (typeof handler !== "function") {
+        return () => {};
+    }
+
+    let active = true;
+    let abortController = null;
+    let activeReader = null;
+    let retryTimerId = null;
+    let retryAttempt = 0;
+    let lastSeq =
+        Number.isFinite(options?.since) && options.since >= 0 ? Math.floor(options.since) : 0;
+    const baseRetryDelayMs =
+        Number.isFinite(options?.retryDelayMs) && options.retryDelayMs > 0
+            ? Math.floor(options.retryDelayMs)
+            : DEFAULT_SSE_RETRY_DELAY_MS;
+    const maxRetryDelayMs = Math.max(baseRetryDelayMs, DEFAULT_SSE_MAX_RETRY_DELAY_MS);
+
+    const scheduleReconnect = () => {
+        if (!active || retryTimerId !== null) {
+            return;
+        }
+        const delayMs = Math.min(maxRetryDelayMs, baseRetryDelayMs * 2 ** retryAttempt);
+        retryAttempt = Math.min(retryAttempt + 1, 10);
+        retryTimerId = setTimeout(() => {
+            retryTimerId = null;
+            if (active) {
+                void connect();
+            }
+        }, delayMs);
+    };
+
+    const dispatchBufferedFrames = (buffer) => {
+        let remainder = buffer;
+        let separatorIndex = remainder.indexOf("\n\n");
+        while (separatorIndex !== -1) {
+            const frame = remainder.slice(0, separatorIndex);
+            remainder = remainder.slice(separatorIndex + 2);
+            const envelope = parseSseFrame(frame);
+            if (envelope !== null) {
+                if (envelope.seq > lastSeq) {
+                    lastSeq = envelope.seq;
+                }
+                try {
+                    handler(envelope);
+                } catch {
+                    // Isolate subscriber failures so the SSE connection remains healthy.
+                }
+            }
+            separatorIndex = remainder.indexOf("\n\n");
+        }
+        return remainder;
+    };
+
+    const connect = async () => {
+        if (!active) {
+            return;
+        }
+        abortController = new AbortController();
+        const query = lastSeq > 0 ? `?since=${lastSeq}` : "";
+        const headers = { accept: "text/event-stream" };
+        if (lastSeq > 0) {
+            headers["last-event-id"] = String(lastSeq);
+        }
+
+        try {
+            const response = await fetchFunction(`${baseUrl}/api/events${query}`, {
+                headers,
+                method: "GET",
+                signal: abortController.signal,
+            });
+            if (!active) {
+                return;
+            }
+            if (!response?.ok || !response.body || typeof response.body.getReader !== "function") {
+                scheduleReconnect();
+                return;
+            }
+
+            retryAttempt = 0;
+            activeReader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+
+            while (active) {
+                const { done, value } = await activeReader.read();
+                if (done || !active) {
+                    break;
+                }
+                const chunkText = decoder
+                    .decode(value, { stream: true })
+                    .replace(CRLF_PATTERN, "\n");
+                buffer = dispatchBufferedFrames(`${buffer}${chunkText}`);
+            }
+        } catch {
+            // Reconnect cleanly after transient stream or abort errors unless disposed.
+        } finally {
+            activeReader = null;
+            abortController = null;
+            if (active) {
+                scheduleReconnect();
+            }
+        }
+    };
+
+    void connect();
+
+    return () => {
+        active = false;
+        if (retryTimerId !== null) {
+            clearTimeout(retryTimerId);
+            retryTimerId = null;
+        }
+        if (abortController !== null) {
+            abortController.abort();
+            abortController = null;
+        }
+        if (activeReader !== null && typeof activeReader.cancel === "function") {
+            void activeReader.cancel().catch(() => {});
+            activeReader = null;
+        }
+    };
+}

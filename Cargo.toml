@@ -1,0 +1,29 @@
+[workspace]
+members = [
+    "crates/stratomicon-library",
+    "crates/stratomicon-plugin",
+    "crates/stratomicon-core",
+    "crates/stratomicon-protocol",
+    "crates/stratomicon-server",
+    "crates/stratomicon-app",
+]
+exclude = [
+    "plugins/core/pdf/wasm",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+expect_used = "deny"
+panic = "deny"
+struct_excessive_bools = "allow"
+unwrap_used = "deny"

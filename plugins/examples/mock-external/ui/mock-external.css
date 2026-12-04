@@ -1,0 +1,38 @@
+/* Minimal themed styles for the example mock external plugin */
+
+.mock-external-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2, var(--surface-alt));
+    color: var(--text);
+}
+
+.mock-external-status {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.mock-external-description {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.mock-external-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 4px;
+}
+
+.mock-external-counter {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+}

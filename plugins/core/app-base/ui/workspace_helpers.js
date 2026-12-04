@@ -1,0 +1,576 @@
+/**
+ * Pure formatting, DOM focus, and layout helpers shared across core `app-base` UI controllers.
+ */
+
+const BIDI_CONTROL_CHARACTERS = new Set([
+    "\u061C",
+    "\u200E",
+    "\u200F",
+    "\u202A",
+    "\u202B",
+    "\u202C",
+    "\u202D",
+    "\u202E",
+    "\u2066",
+    "\u2067",
+    "\u2068",
+    "\u2069",
+]);
+const FORBIDDEN_VAULT_FILE_CHARACTERS = new Set(["/", "\\", ":", "*", "?", "\"", "<", ">", "|"]);
+const MAX_VAULT_FILE_STEM_BYTES = 200;
+const PATH_SEPARATOR_PATTERN = /\\+/g;
+const TEXT_ENCODER = new TextEncoder();
+const TRIM_SLASH_PATTERN = /^\/+|\/+$/g;
+const WINDOWS_RESERVED_DEVICE_NAMES = new Set([
+    "AUX",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "CON",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "NUL",
+    "PRN",
+]);
+
+/**
+ * Composes a normalized vault-relative path for moving `oldRelativePath` into `targetFolderPath`.
+ * Preserves the full file name including any hidden extension.
+ * @param {string} oldRelativePath Current normalized relative file path.
+ * @param {string} targetFolderPath Destination relative folder path (empty string for vault root).
+ * @returns {string | null}
+ */
+export function buildMovedVaultFilePath(oldRelativePath, targetFolderPath) {
+    const fileName = extractVaultFileName(oldRelativePath);
+    if (fileName.length === 0) {
+        return null;
+    }
+    const normalizedFolder = normalizeVaultRelativePath(targetFolderPath);
+    return normalizedFolder.length === 0 ? fileName : `${normalizedFolder}/${fileName}`;
+}
+
+/**
+ * Composes a normalized vault-relative path for renaming `oldFolderPath` to `nextFolderName`
+ * inside its existing parent directory.
+ * @param {string} oldFolderPath Current normalized relative folder path.
+ * @param {string} nextFolderName New single folder name segment.
+ * @returns {string | null}
+ */
+export function buildRenamedVaultFolderPath(oldFolderPath, nextFolderName) {
+    const normalizedOld = normalizeVaultRelativePath(oldFolderPath);
+    const trimmedName = typeof nextFolderName === "string" ? nextFolderName.trim() : "";
+    if (normalizedOld.length === 0 || trimmedName.length === 0) {
+        return null;
+    }
+    const slashIndex = normalizedOld.lastIndexOf("/");
+    return slashIndex === -1
+        ? trimmedName
+        : `${normalizedOld.slice(0, slashIndex)}/${trimmedName}`;
+}
+
+/**
+ * Composes a normalized vault-relative path for renaming `oldRelativePath` to `nextDisplayName`,
+ * preserving both its parent folder and its hidden file extension.
+ * @param {string} oldRelativePath Current normalized relative file path.
+ * @param {string} nextDisplayName New extension-free file name stem.
+ * @returns {string | null}
+ */
+export function buildRenamedVaultFilePath(oldRelativePath, nextDisplayName) {
+    const normalizedOld = normalizeVaultRelativePath(oldRelativePath);
+    const fileName = extractVaultFileName(normalizedOld);
+    const trimmedStem = typeof nextDisplayName === "string" ? nextDisplayName.trim() : "";
+    if (fileName.length === 0 || trimmedStem.length === 0) {
+        return null;
+    }
+    const { extensionSuffix } = splitFileNameStemExtension(fileName);
+    const renamedFileName = `${trimmedStem}${extensionSuffix}`;
+    const slashIndex = normalizedOld.lastIndexOf("/");
+    return slashIndex === -1
+        ? renamedFileName
+        : `${normalizedOld.slice(0, slashIndex)}/${renamedFileName}`;
+}
+
+/**
+ * Computes one-based line and column indices for a cursor offset inside `text`.
+ * @param {string} text Source text.
+ * @param {number} rawOffset Caret offset.
+ * @returns {{ column: number, line: number }}
+ */
+export function computeCursorLineColumn(text, rawOffset) {
+    const offset = Number.isFinite(rawOffset)
+        ? Math.max(0, Math.min(text.length, Math.floor(rawOffset)))
+        : 0;
+    let line = 1;
+    let lastNewlineIndex = -1;
+    let searchFrom = 0;
+    while (searchFrom < offset) {
+        const newlineIndex = text.indexOf("\n", searchFrom);
+        if (newlineIndex === -1 || newlineIndex >= offset) {
+            break;
+        }
+        line += 1;
+        lastNewlineIndex = newlineIndex;
+        searchFrom = newlineIndex + 1;
+    }
+    return {
+        column: offset - lastNewlineIndex,
+        line,
+    };
+}
+
+/**
+ * Extracts the base file name after the final `/` separator from a relative vault path.
+ * @param {unknown} rawPath Candidate vault-relative file path.
+ * @returns {string}
+ */
+export function extractVaultFileName(rawPath) {
+    const normalized = normalizeVaultRelativePath(rawPath);
+    if (normalized.length === 0) {
+        return "";
+    }
+    const slashIndex = normalized.lastIndexOf("/");
+    return slashIndex === -1 ? normalized : normalized.slice(slashIndex + 1);
+}
+
+/**
+ * Filters and ranks vault documents for the Quick Switcher modal.
+ * @param {Array<DocumentSummary>} documents All indexed document summaries.
+ * @param {string} rawQuery Search string typed by the user.
+ * @param {number} limit Maximum results returned.
+ * @returns {Array<DocumentSummary>}
+ */
+export function filterQuickSwitcherDocuments(documents, rawQuery, limit) {
+    const needle = String(rawQuery ?? "").trim().toLowerCase();
+    const matches = [];
+    for (const summary of documents ?? []) {
+        const title = String(summary.titlePlain || summary.id).toLowerCase();
+        const identifier = String(summary.id ?? "").toLowerCase();
+        const relativePath = String(summary.relativePath ?? "").toLowerCase();
+        if (
+            needle.length === 0 ||
+            title.includes(needle) ||
+            identifier.includes(needle) ||
+            relativePath.includes(needle)
+        ) {
+            matches.push(summary);
+        }
+    }
+    return matches.slice(0, limit);
+}
+
+/**
+ * Focuses `targetElement` and moves the caret to the end when supported.
+ * @param {HTMLElement | HTMLInputElement | HTMLTextAreaElement | null | undefined} targetElement Focus target.
+ */
+export function focusAndPlaceCaret(targetElement) {
+    if (targetElement === null || targetElement === undefined) {
+        return;
+    }
+    if (typeof targetElement.focus === "function") {
+        targetElement.focus();
+    }
+    const textControl = /** @type {HTMLInputElement | HTMLTextAreaElement} */ (targetElement);
+    if (
+        typeof textControl.setSelectionRange === "function" &&
+        typeof textControl.value === "string"
+    ) {
+        const length = textControl.value.length;
+        textControl.setSelectionRange(length, length);
+    }
+}
+
+/**
+ * Focuses `targetElement` and selects its full text value when supported.
+ * @param {HTMLElement | HTMLInputElement | HTMLTextAreaElement | null | undefined} targetElement Focus target.
+ */
+export function focusAndSelectText(targetElement) {
+    if (targetElement === null || targetElement === undefined) {
+        return;
+    }
+    if (typeof targetElement.focus === "function") {
+        targetElement.focus();
+    }
+    const textControl = /** @type {HTMLInputElement | HTMLTextAreaElement} */ (targetElement);
+    if (typeof textControl.select === "function") {
+        textControl.select();
+        return;
+    }
+    if (
+        typeof textControl.setSelectionRange === "function" &&
+        typeof textControl.value === "string"
+    ) {
+        textControl.setSelectionRange(0, textControl.value.length);
+    }
+}
+
+/**
+ * Formats a UTF-8 byte count string for the Raw `.nom` status chip.
+ * @param {string} text Raw source text.
+ * @returns {string}
+ */
+export function formatByteCount(text) {
+    const bytes = TEXT_ENCODER.encode(text).length;
+    if (bytes >= 1024) {
+        return `${(bytes / 1024).toFixed(1)} KiB`;
+    }
+    return `${bytes} B`;
+}
+
+/**
+ * Formats an unknown error into a concise Sentence-case user notice.
+ * @param {unknown} error Caught rejection or error.
+ * @returns {string}
+ */
+export function formatErrorMessage(error) {
+    if (error instanceof Error && error.message.length > 0) {
+        return error.message;
+    }
+    return "Operation failed.";
+}
+
+/**
+ * Returns true when `relativePath` equals `folderPath` or resides directly or deeply inside it.
+ * @param {unknown} relativePath Candidate vault-relative file or folder path.
+ * @param {unknown} folderPath Normalized relative folder path.
+ * @returns {boolean}
+ */
+export function isPathInsideFolder(relativePath, folderPath) {
+    const normalizedPath = normalizeVaultRelativePath(relativePath);
+    const normalizedFolder = normalizeVaultRelativePath(folderPath);
+    if (normalizedPath.length === 0 || normalizedFolder.length === 0) {
+        return false;
+    }
+    return (
+        normalizedPath === normalizedFolder ||
+        normalizedPath.startsWith(`${normalizedFolder}/`)
+    );
+}
+
+/**
+ * Populates the new-document template selector from `.nom` template documents.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLSelectElement} selectElement Target select element.
+ * @param {Array<DocumentSummary>} documents Indexed document summaries.
+ */
+export function populateTemplateSelect(documentObject, selectElement, documents) {
+    const previous = selectElement.value;
+    const fragment = documentObject.createDocumentFragment();
+
+    const blankNote = documentObject.createElement("option");
+    blankNote.value = "";
+    blankNote.textContent = "Blank note";
+    fragment.appendChild(blankNote);
+
+    for (const summary of documents) {
+        if (summary.kind !== "template") {
+            continue;
+        }
+        const option = documentObject.createElement("option");
+        option.value = summary.id;
+        option.textContent = `Template: ${summary.titlePlain || summary.id}`;
+        fragment.appendChild(option);
+    }
+
+    const blankTemplate = documentObject.createElement("option");
+    blankTemplate.value = "__new_template__";
+    blankTemplate.textContent = "New template (.nom)";
+    fragment.appendChild(blankTemplate);
+
+    selectElement.replaceChildren(fragment);
+    if (previous) {
+        selectElement.value = previous;
+    }
+}
+
+/**
+ * Reads the currently selected text from an input/textarea or the active DOM selection.
+ * @param {Document | null | undefined} documentObject Active DOM document.
+ * @param {StratomiconGlobalObject | null | undefined} globalObject Host window/global object.
+ * @param {EventTarget | Node | null | undefined} [targetNode] Optional focused or clicked node.
+ * @returns {string}
+ */
+export function readSelectedText(documentObject, globalObject, targetNode = null) {
+    const candidate = /** @type {HTMLInputElement | HTMLTextAreaElement | null} */ (
+        targetNode ?? documentObject?.activeElement ?? null
+    );
+    if (
+        candidate &&
+        (candidate.tagName === "INPUT" || candidate.tagName === "TEXTAREA") &&
+        typeof candidate.value === "string" &&
+        Number.isSafeInteger(candidate.selectionStart) &&
+        Number.isSafeInteger(candidate.selectionEnd) &&
+        candidate.selectionEnd > candidate.selectionStart
+    ) {
+        return candidate.value.slice(candidate.selectionStart, candidate.selectionEnd);
+    }
+    const selection =
+        typeof documentObject?.getSelection === "function"
+            ? documentObject.getSelection()
+            : typeof documentObject?.defaultView?.getSelection === "function"
+              ? documentObject.defaultView.getSelection()
+              : typeof globalObject?.getSelection === "function"
+                ? globalObject.getSelection()
+                : typeof globalThis.getSelection === "function"
+                  ? globalThis.getSelection()
+                  : null;
+    if (selection && !selection.isCollapsed) {
+        return String(selection.toString());
+    }
+    return "";
+}
+
+/**
+ * Rewrites `relativePath` from `oldFolderPath` to `newFolderPath`, enforcing `/` boundaries.
+ * Returns `null` when `relativePath` does not equal or reside inside `oldFolderPath`.
+ * @param {unknown} relativePath Candidate vault-relative file or folder path.
+ * @param {unknown} oldFolderPath Previous normalized relative folder path.
+ * @param {unknown} newFolderPath Updated normalized relative folder path.
+ * @returns {string | null}
+ */
+export function rewriteFolderPrefix(relativePath, oldFolderPath, newFolderPath) {
+    const normalizedPath = normalizeVaultRelativePath(relativePath);
+    const normalizedOld = normalizeVaultRelativePath(oldFolderPath);
+    const normalizedNew = normalizeVaultRelativePath(newFolderPath);
+    if (
+        normalizedPath.length === 0 ||
+        normalizedOld.length === 0 ||
+        normalizedNew.length === 0
+    ) {
+        return null;
+    }
+    if (normalizedPath === normalizedOld) {
+        return normalizedNew;
+    }
+    const prefix = `${normalizedOld}/`;
+    if (normalizedPath.startsWith(prefix)) {
+        return `${normalizedNew}/${normalizedPath.slice(prefix.length)}`;
+    }
+    return null;
+}
+
+/**
+ * Splits a base file name into its extension-free display stem and hidden extension suffix.
+ * Matches `stratomicon-library::split_file_name_stem_extension`: dotfiles and trailing-dot names
+ * keep their full text as `displayName` with an empty `extensionSuffix`.
+ * @param {unknown} rawFileName Base file name (for example `report.pdf` or `Welcome.nom`).
+ * @returns {{ displayName: string, extensionSuffix: string }}
+ */
+export function splitFileNameStemExtension(rawFileName) {
+    const fileName = typeof rawFileName === "string" ? rawFileName : "";
+    const dotIndex = fileName.lastIndexOf(".");
+    if (dotIndex <= 0 || dotIndex + 1 >= fileName.length) {
+        return {
+            displayName: fileName,
+            extensionSuffix: "",
+        };
+    }
+    return {
+        displayName: fileName.slice(0, dotIndex),
+        extensionSuffix: fileName.slice(dotIndex),
+    };
+}
+
+/**
+ * Toggles full-height flex fill mode on the workspace scroll container for raw editors.
+ * @param {Record<string, HTMLElement>} viewportElements Viewport DOM references.
+ * @param {boolean} shouldFill Whether the active view should expand to the bottom window gap.
+ */
+export function syncWorkspaceScrollFill(viewportElements, shouldFill) {
+    viewportElements.workspaceScroll?.classList?.toggle(
+        "workspace-scroll-fill",
+        Boolean(shouldFill)
+    );
+}
+
+/**
+ * Updates action label, mode dataset, and Raw `aria-pressed` state on the workspace mode controls.
+ * Shows `"Edit"` while in Display mode and `"Display"` while in Edit mode.
+ * @param {Record<string, HTMLElement>} viewportElements Viewport DOM references.
+ * @param {boolean} editMode Whether Edit mode is active (`false` for Display mode).
+ * @param {boolean} rawMode Whether Raw `.nom` source mode is active.
+ */
+export function updateModeButtons(viewportElements, editMode, rawMode) {
+    const isEdit = Boolean(editMode);
+    const isRaw = Boolean(rawMode);
+    const toggleButton = viewportElements.modeToggleButton;
+    toggleButton.textContent = isEdit ? "Display" : "Edit";
+    toggleButton.dataset.mode = isEdit ? "edit" : "display";
+    toggleButton.setAttribute(
+        "aria-label",
+        isEdit ? "Switch to Display mode" : "Switch to Edit mode"
+    );
+    toggleButton.title = isEdit ? "Switch to Display mode" : "Switch to Edit mode";
+    viewportElements.modeRawButton.setAttribute("aria-pressed", String(isRaw));
+}
+
+/**
+ * Validates an extension-free file name stem for sidepanel inline renaming.
+ * @param {unknown} rawStem Candidate file name stem entered by the user.
+ * @returns {{ message: string | null, trimmed: string, valid: boolean }}
+ */
+export function validateVaultFileNameStem(rawStem) {
+    const trimmed = typeof rawStem === "string" ? rawStem.trim() : "";
+    if (trimmed.length === 0) {
+        return {
+            message: "File name must not be empty.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (trimmed === "." || trimmed === ".." || trimmed.startsWith(".")) {
+        return {
+            message: "File name must not start with a dot.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (trimmed.endsWith(".")) {
+        return {
+            message: "File name must not end with a dot.",
+            trimmed,
+            valid: false,
+        };
+    }
+    for (let index = 0; index < trimmed.length; index += 1) {
+        const character = trimmed[index];
+        const code = trimmed.charCodeAt(index);
+        if (
+            FORBIDDEN_VAULT_FILE_CHARACTERS.has(character) ||
+            code < 0x20 ||
+            code === 0x7f ||
+            (code >= 0x80 && code <= 0x9f)
+        ) {
+            return {
+                message: "File name contains invalid filename characters.",
+                trimmed,
+                valid: false,
+            };
+        }
+    }
+    if (TEXT_ENCODER.encode(trimmed).length > MAX_VAULT_FILE_STEM_BYTES) {
+        return {
+            message: "File name is too long.",
+            trimmed,
+            valid: false,
+        };
+    }
+    return {
+        message: null,
+        trimmed,
+        valid: true,
+    };
+}
+
+/**
+ * Validates a single vault folder name for sidepanel inline renaming.
+ * @param {unknown} rawName Candidate folder name entered by the user.
+ * @returns {{ message: string | null, trimmed: string, valid: boolean }}
+ */
+export function validateVaultFolderName(rawName) {
+    const trimmed = typeof rawName === "string" ? rawName.trim() : "";
+    if (trimmed.length === 0) {
+        return {
+            message: "Folder name must not be empty.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (trimmed === "." || trimmed === ".." || trimmed.startsWith(".")) {
+        return {
+            message: "Folder name must not start with a dot.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (trimmed.endsWith(".")) {
+        return {
+            message: "Folder name must not end with a dot.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (hasInvalidPathSegmentCharacter(trimmed)) {
+        return {
+            message: "Folder name contains invalid folder characters.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (isWindowsReservedDeviceName(trimmed)) {
+        return {
+            message: "Folder name uses a reserved system name.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (TEXT_ENCODER.encode(trimmed).length > MAX_VAULT_FILE_STEM_BYTES) {
+        return {
+            message: "Folder name is too long.",
+            trimmed,
+            valid: false,
+        };
+    }
+    return {
+        message: null,
+        trimmed,
+        valid: true,
+    };
+}
+
+/**
+ * Returns true when `segment` contains forbidden cross-platform filename, control, or BiDi characters.
+ * @param {string} segment Candidate trimmed filename or folder segment.
+ * @returns {boolean}
+ */
+function hasInvalidPathSegmentCharacter(segment) {
+    for (let index = 0; index < segment.length; index += 1) {
+        const character = segment[index];
+        const code = segment.charCodeAt(index);
+        if (
+            FORBIDDEN_VAULT_FILE_CHARACTERS.has(character) ||
+            BIDI_CONTROL_CHARACTERS.has(character) ||
+            code < 0x20 ||
+            code === 0x7f ||
+            (code >= 0x80 && code <= 0x9f)
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Returns true when `segment` matches a Windows reserved DOS device name (with or without extension).
+ * @param {string} segment Candidate trimmed filename or folder segment.
+ * @returns {boolean}
+ */
+function isWindowsReservedDeviceName(segment) {
+    const dotIndex = segment.indexOf(".");
+    const baseName = dotIndex === -1 ? segment : segment.slice(0, dotIndex);
+    return WINDOWS_RESERVED_DEVICE_NAMES.has(baseName.toUpperCase());
+}
+
+/**
+ * Normalizes path separators and trims leading or trailing slashes from a relative vault path.
+ * @param {unknown} rawPath Candidate vault-relative path.
+ * @returns {string}
+ */
+function normalizeVaultRelativePath(rawPath) {
+    if (typeof rawPath !== "string") {
+        return "";
+    }
+    return rawPath.trim().replace(PATH_SEPARATOR_PATTERN, "/").replace(TRIM_SLASH_PATTERN, "");
+}

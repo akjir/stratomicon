@@ -1,0 +1,218 @@
+//! Non-`.nom` vault file routing, raw asset access, file handler preferences, and sync rules HTTP routes.
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::Uri;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+
+use crate::error::ServerError;
+use crate::http::RelativePathBody;
+use crate::security;
+use crate::state::ServerState;
+
+/// Request wrapper for `POST /api/files/move`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveVaultFileBody {
+    new_relative_path: String,
+    old_relative_path: String,
+}
+
+/// Request wrapper for `POST /api/files/open`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenVaultFileBody {
+    mime_type: Option<String>,
+    relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/files/move`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginMoveVaultFileBody {
+    new_relative_path: String,
+    old_relative_path: String,
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/files/save-raw-text`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRawTextBody {
+    content: String,
+    relative_path: String,
+}
+
+/// Request wrapper for `POST /api/file-handlers/set`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetFileHandlerBody {
+    extension: String,
+    handler: String,
+}
+
+/// Builds the sub-router for non-`.nom` vault file, file handler, and sync rule HTTP endpoints.
+pub(super) fn router() -> Router<ServerState> {
+    Router::new()
+        .route("/api/files", get(handle_list_vault_files))
+        .route("/api/file-handlers", get(handle_list_file_handlers))
+        .route("/api/file-handlers/set", post(handle_set_file_handler))
+        .route("/api/files/move", post(handle_move_vault_file))
+        .route("/api/files/open", post(handle_open_vault_file))
+        .route("/api/files/reveal", post(handle_reveal_file_in_explorer))
+        .route("/api/files/save-raw-text", post(handle_save_raw_text))
+        .route(
+            "/api/files/read-base64",
+            post(handle_read_vault_file_base64),
+        )
+        .route(
+            "/api/files/open-externally",
+            post(handle_open_file_externally),
+        )
+        .route(
+            "/api/files/raw/{*relative_path}",
+            get(handle_raw_vault_file),
+        )
+        .route(
+            "/api/plugins/files/move",
+            post(handle_plugin_move_vault_file),
+        )
+        .route("/api/plugins/sync-rules", post(handle_get_sync_rules))
+}
+
+/// Handles `POST /api/plugins/sync-rules`.
+async fn handle_get_sync_rules(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: RelativePathBody = super::parse_json_body(&body)?;
+    let rules = state.get_sync_rules_for(&payload.relative_path)?;
+    super::log_debug("sync", "Handled POST /api/plugins/sync-rules.");
+    Ok(Json(rules).into_response())
+}
+
+/// Handles `GET /api/file-handlers`.
+async fn handle_list_file_handlers(
+    State(state): State<ServerState>,
+) -> Result<Response, ServerError> {
+    let handlers = state.list_file_handlers()?;
+    super::log_debug("transport", "Handled GET /api/file-handlers.");
+    Ok(Json(handlers).into_response())
+}
+
+/// Handles `GET /api/files`.
+async fn handle_list_vault_files(
+    State(state): State<ServerState>,
+) -> Result<Response, ServerError> {
+    let files = state.list_vault_files()?;
+    super::log_debug("transport", "Handled GET /api/files.");
+    Ok(Json(files).into_response())
+}
+
+/// Handles `POST /api/files/move`.
+async fn handle_move_vault_file(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: MoveVaultFileBody = super::parse_json_body(&body)?;
+    let moved = state.move_vault_file(&payload.old_relative_path, &payload.new_relative_path)?;
+    super::log_debug("transport", "Handled POST /api/files/move.");
+    Ok(Json(moved).into_response())
+}
+
+/// Handles `POST /api/files/open-externally`, validating path safety before returning 501.
+async fn handle_open_file_externally(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: RelativePathBody = super::parse_json_body(&body)?;
+    let _ = state.resolve_vault_file_path(&payload.relative_path)?;
+    Err(ServerError::ExternalOpenUnsupported)
+}
+
+/// Handles `POST /api/files/open`.
+async fn handle_open_vault_file(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: OpenVaultFileBody = super::parse_json_body(&body)?;
+    let opened = state.open_vault_file(&payload.relative_path, payload.mime_type.as_deref())?;
+    super::log_debug("transport", "Handled POST /api/files/open.");
+    Ok(Json(opened).into_response())
+}
+
+/// Handles `POST /api/plugins/files/move`, enforcing plugin `file:write` permission.
+async fn handle_plugin_move_vault_file(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginMoveVaultFileBody = super::parse_json_body(&body)?;
+    let moved = state.plugin_move_vault_file(
+        &payload.plugin_id,
+        &payload.old_relative_path,
+        &payload.new_relative_path,
+    )?;
+    super::log_debug("transport", "Handled POST /api/plugins/files/move.");
+    Ok(Json(moved).into_response())
+}
+
+/// Handles `GET /api/files/raw/{*relative_path}`.
+async fn handle_raw_vault_file(
+    State(state): State<ServerState>,
+    uri: Uri,
+) -> Result<Response, ServerError> {
+    let raw_relative = uri
+        .path()
+        .strip_prefix("/api/files/raw/")
+        .ok_or(ServerError::InvalidPathSegment)?;
+    let relative_path = security::percent_decode_relative_path(raw_relative)?;
+    let (bytes, content_type) = state.read_vault_file_bytes(&relative_path)?;
+    super::log_debug("transport", "Handled GET /api/files/raw.");
+    Ok(super::build_binary_response(bytes, content_type))
+}
+
+/// Handles `POST /api/files/read-base64`.
+async fn handle_read_vault_file_base64(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: RelativePathBody = super::parse_json_body(&body)?;
+    let encoded = state.read_vault_file_base64(&payload.relative_path)?;
+    super::log_debug("transport", "Handled POST /api/files/read-base64.");
+    Ok(Json(encoded).into_response())
+}
+
+/// Handles `POST /api/files/reveal`, validating path safety before returning 501.
+async fn handle_reveal_file_in_explorer(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: RelativePathBody = super::parse_json_body(&body)?;
+    let _ = state.resolve_vault_file_path(&payload.relative_path)?;
+    Err(ServerError::ExternalOpenUnsupported)
+}
+
+/// Handles `POST /api/files/save-raw-text`.
+async fn handle_save_raw_text(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SaveRawTextBody = super::parse_json_body(&body)?;
+    let saved = state.save_raw_text_file(&payload.relative_path, &payload.content)?;
+    super::log_debug("transport", "Handled POST /api/files/save-raw-text.");
+    Ok(Json(saved).into_response())
+}
+
+/// Handles `POST /api/file-handlers/set`.
+async fn handle_set_file_handler(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SetFileHandlerBody = super::parse_json_body(&body)?;
+    let handlers = state.set_file_handler(&payload.extension, &payload.handler)?;
+    super::log_debug("transport", "Handled POST /api/file-handlers/set.");
+    Ok(Json(handlers).into_response())
+}

@@ -1,0 +1,704 @@
+/**
+ * Mandatory core `app-base` visual workspace plugin for Stratomicon.
+ * Registers Explorer & Search (Left panel), Obsidian-style Backlinks / Outgoing links / Outline (Right panel),
+ * tabbed `.nom` & vault-file Viewport, a single Ribbon app entry, and Status bar vault stats purely via
+ * `context.shell` and `context.transport`.
+ */
+
+import { createLinkAutocomplete } from "./autocomplete.js";
+import { createBlockDragController } from "./block_drag.js";
+import { resolveContextMenuItems } from "./context_menu_items.js";
+import { createExplorerController } from "./explorer_controller.js";
+import { createFileTreeDragController } from "./file_tree_drag.js";
+import { createInlineController } from "./inline_controller.js";
+import { createNavigationController } from "./navigation_controller.js";
+import { createReactiveSyncController } from "./reactive_sync.js";
+import { createSaveController } from "./save_controller.js";
+import {
+    addListener,
+    bindFilesPaneListeners,
+    bindSearchPaneListeners,
+    bindViewportListeners,
+} from "./workspace_bindings.js";
+import {
+    buildFilesPaneDom,
+    buildQuickSwitcherDom,
+    buildRightListPaneDom,
+    buildSearchPaneDom,
+    buildViewportDom,
+} from "./workspace_dom.js";
+import { focusAndPlaceCaret, readSelectedText } from "./workspace_helpers.js";
+import { createTabWorkspace } from "./workspace_model.js";
+import { createWorkspaceRenderer } from "./workspace_renderer.js";
+
+const DEFAULT_AUTO_SAVE_DEBOUNCE_MS = 450;
+
+/**
+ * @typedef {import("./workspace_model.js").AppBaseContextMenuActions} AppBaseContextMenuActions
+ * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
+ * @typedef {import("./workspace_model.js").AppBaseState} AppBaseState
+ */
+
+/**
+ * Activates the core `app-base` UI plugin inside the Stratomicon App Shell.
+ * @param {ShellPluginContext} context Host-supplied plugin context (`shell`, `transport`, `documentObject`, `globalObject`).
+ * @returns {{ dispose: () => void }}
+ */
+export function activate(context) {
+    const runtime = createWorkspaceRuntime(context);
+    const disposers = [];
+    const viewportDisposers = [];
+
+    /** @type {AppBaseControllers} */
+    const controllers = {
+        explorer: null,
+        inline: null,
+        navigation: null,
+        reactive: null,
+        renderer: null,
+        save: null,
+    };
+    controllers.save = createSaveController(runtime, controllers);
+    controllers.inline = createInlineController(runtime, controllers);
+    controllers.renderer = createWorkspaceRenderer(runtime, controllers);
+    controllers.navigation = createNavigationController(runtime, controllers);
+    controllers.explorer = createExplorerController(runtime, controllers);
+    controllers.reactive = createReactiveSyncController(runtime, controllers);
+
+    const contextMenuActions = buildContextMenuActions(runtime, controllers);
+    registerStatusItems(runtime, controllers, disposers);
+    registerLeftPanelViews(runtime, controllers, disposers);
+    registerRightPanelViews(runtime, controllers, disposers);
+    registerRibbonActions(runtime, disposers);
+    registerViewport(runtime, controllers, disposers, viewportDisposers);
+
+    bindQuickSwitcherListeners(runtime, controllers, disposers);
+    bindGlobalWorkspaceListeners(runtime, controllers, contextMenuActions, disposers);
+    controllers.reactive.registerCoreEventHandlers(disposers);
+
+    const initialVault = runtime.shell.getVaultSnapshot();
+    if (initialVault) {
+        void controllers.reactive.applyVaultSnapshot(initialVault);
+    }
+
+    return {
+        dispose() {
+            runtime.disposed = true;
+            controllers.save.clearAutoSaveTimer();
+            controllers.inline.clearPendingInlineBlur();
+            controllers.reactive.clearReactiveRefreshTimer();
+            controllers.renderer.disposeActivePluginHost();
+            runtime.fileDragController?.dispose();
+            runtime.fileDragController = null;
+            runtime.autocomplete.dispose();
+            if (runtime.state.searchTimerId !== null) {
+                clearTimeout(runtime.state.searchTimerId);
+                runtime.state.searchTimerId = null;
+            }
+            const quickSwitcherOverlay = runtime.elements.quickSwitcher.quickSwitcherOverlay;
+            if (quickSwitcherOverlay.parentNode) {
+                quickSwitcherOverlay.parentNode.removeChild(quickSwitcherOverlay);
+            }
+            for (const disposeItem of disposers) {
+                disposeItem();
+            }
+            disposers.length = 0;
+        },
+    };
+}
+
+/**
+ * Wires document- and window-level visibility, pointer blur, context menu, and shortcut listeners.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBaseContextMenuActions} contextMenuActions Context menu action callbacks.
+ * @param {Array<() => void>} disposers Disposer bucket.
+ */
+function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuActions, disposers) {
+    const { autocomplete, documentObject, globalObject, shell, state } = runtime;
+    addListener(
+        documentObject,
+        "visibilitychange",
+        () => {
+            if (documentObject.visibilityState === "hidden") {
+                void controllers.save.flushPendingAutoSave();
+            }
+        },
+        disposers
+    );
+
+    const handlePointerDown = (event) => controllers.inline.handleCapturePointerDown(event);
+    const handlePointerUp = () => controllers.inline.handleCapturePointerUp();
+    addListener(documentObject, "mousedown", handlePointerDown, disposers, true);
+    addListener(documentObject, "mouseup", handlePointerUp, disposers, true);
+    addListener(documentObject, "click", handlePointerUp, disposers);
+    if (typeof globalObject.addEventListener === "function") {
+        addListener(globalObject, "mouseup", handlePointerUp, disposers);
+        addListener(globalObject, "pointercancel", handlePointerUp, disposers);
+        addListener(globalObject, "blur", handlePointerUp, disposers);
+    }
+
+    addListener(
+        documentObject,
+        "contextmenu",
+        (event) => {
+            if (shell.getActiveViewportId() !== "nom-workspace") {
+                return;
+            }
+            event.preventDefault();
+            autocomplete.close();
+            const targetNode = event.target ?? null;
+            const selectedText = readSelectedText(documentObject, globalObject, targetNode);
+            const items = resolveContextMenuItems(targetNode, {
+                actions: contextMenuActions,
+                canRevealInExplorer: Boolean(
+                    shell.getPlatformCapabilities?.()?.revealInExplorerSupported
+                ),
+                selectedText,
+                state,
+            });
+            shell.showContextMenu(event.clientX, event.clientY, items);
+        },
+        disposers
+    );
+    addListener(
+        documentObject,
+        "keydown",
+        (event) => handleGlobalKeydown(runtime, controllers, event),
+        disposers
+    );
+}
+
+/**
+ * Wires modal dismiss, input filtering, and keyboard navigation listeners for Quick Switcher.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Array<() => void>} disposers Disposer bucket.
+ */
+function bindQuickSwitcherListeners(runtime, controllers, disposers) {
+    const quickSwitcher = runtime.elements.quickSwitcher;
+    addListener(
+        quickSwitcher.quickSwitcherClose,
+        "click",
+        () => controllers.explorer.closeQuickSwitcher(),
+        disposers
+    );
+    addListener(
+        quickSwitcher.quickSwitcherOverlay,
+        "click",
+        (event) => {
+            if (event.target === quickSwitcher.quickSwitcherOverlay) {
+                controllers.explorer.closeQuickSwitcher();
+            }
+        },
+        disposers
+    );
+    addListener(
+        quickSwitcher.quickSwitcherInput,
+        "input",
+        () => {
+            runtime.state.quickSwitcherIndex = 0;
+            controllers.explorer.updateQuickSwitcherList();
+        },
+        disposers
+    );
+    addListener(
+        quickSwitcher.quickSwitcherInput,
+        "keydown",
+        (event) => handleQuickSwitcherKeydown(runtime, controllers, event),
+        disposers
+    );
+}
+
+/**
+ * Builds the context-menu action callback map consumed by `resolveContextMenuItems`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {AppBaseContextMenuActions}
+ */
+function buildContextMenuActions(runtime, controllers) {
+    return {
+        addBlock: (blockType, insertAfterIndex) =>
+            void controllers.inline.handleDisplayAddBlock(blockType, insertAfterIndex),
+        applyInlineFormat: (inputElement, formatKind) =>
+            runtime.autocomplete.applyFormatToField(inputElement, formatKind),
+        closeOtherTabs: (keepTabId) =>
+            void controllers.navigation.handleCloseOtherTabs(keepTabId),
+        closeTab: (tabId) => void controllers.navigation.handleCloseTab(tabId),
+        copyInterlink: (token) => void controllers.explorer.copyInterlinkToken(token),
+        copyText: (text, label) => void controllers.explorer.copyPlainText(text, label),
+        createEmptyFile: (folderPath) =>
+            void controllers.explorer.createEmptyFileInFolder(folderPath),
+        deleteDocument: (documentId) =>
+            void controllers.navigation.deleteDocumentById(documentId),
+        duplicateBlock: (blockIndex) =>
+            void controllers.inline.handleQuickDuplicateBlock(blockIndex),
+        moveBlock: (blockIndex, delta) =>
+            void controllers.inline.handleQuickMoveBlock(blockIndex, delta),
+        navigateLink: (targetId, blockId) =>
+            controllers.navigation.handleNavigateLink(targetId, blockId),
+        newTab: () => void controllers.navigation.handleNewEmptyTab(),
+        openCreateDrawer: (preset, folderPath) =>
+            controllers.explorer.openCreateDrawer(preset, folderPath),
+        openDocument: (documentId, inNewTab) =>
+            void controllers.navigation.openDocumentById(documentId, null, { inNewTab }),
+        openFolderDrawer: (folderPath) => controllers.explorer.openFolderDrawer(folderPath),
+        openQuickSwitcher: () => controllers.explorer.openQuickSwitcher(),
+        openVaultFile: (relativePath, inNewTab) =>
+            void controllers.navigation.openVaultFileByPath(relativePath, { inNewTab }),
+        rebuildIndex: () => {
+            void (async () => {
+                if (await controllers.save.ensureActiveChangesSaved()) {
+                    await runtime.shell.rebuildIndex();
+                }
+            })();
+        },
+        removeBlock: (blockIndex) => void controllers.inline.handleQuickRemoveBlock(blockIndex),
+        revealInExplorer: (relativePath) =>
+            void controllers.explorer.revealFileInExplorer(relativePath),
+        setEditMode: (nextEditMode) => void controllers.navigation.setEditMode(nextEditMode),
+        setRawMode: (nextRawMode) => void controllers.navigation.setRawMode(nextRawMode),
+        startInlineBlock: (blockId) =>
+            void controllers.inline.startInlineEdit({ blockId, focusHint: null, kind: "block" }),
+        startInlineFileRename: (relativePath) =>
+            controllers.explorer.startInlineFileRename(relativePath),
+        startInlineFolderRename: (folderPath) =>
+            controllers.explorer.startInlineFolderRename(folderPath),
+        toggleCollapseAllFolders: () => controllers.explorer.toggleCollapseAllFolders(),
+        toggleColorTheme: () => runtime.shell.toggleTheme(),
+        toggleFolder: (folderPath) => controllers.explorer.toggleFolderCollapsed(folderPath),
+    };
+}
+
+/**
+ * Initializes the monomorphic shared runtime object for one `app-base` activation.
+ * @param {ShellPluginContext} context Host-supplied plugin activation context.
+ * @returns {AppBaseRuntime}
+ */
+function createWorkspaceRuntime(context) {
+    const documentObject = context.documentObject ?? globalThis.document;
+    const globalObject = context.globalObject ?? globalThis;
+    const autoSaveDebounceMs =
+        Number.isFinite(context.autoSaveDebounceMs) && context.autoSaveDebounceMs >= 0
+            ? context.autoSaveDebounceMs
+            : DEFAULT_AUTO_SAVE_DEBOUNCE_MS;
+
+    /** @type {AppBaseState} */
+    const state = {
+        activeDetail: null,
+        activePluginHost: null,
+        activeVaultFile: null,
+        allDocuments: [],
+        autoSaveTimerId: null,
+        backlinksFilter: "",
+        collapsedFolders: new Set(),
+        documentLookup: new Map(),
+        draftDocument: null,
+        draftTitle: null,
+        editMode: false,
+        externalChangeConflict: null,
+        fileTree: { files: [], folders: [] },
+        filterKind: "all",
+        highlightedBlockId: null,
+        inFlightSavePromise: null,
+        inlineAutoSaved: false,
+        inlineOriginDocument: null,
+        inlineTarget: null,
+        isCommittingInline: false,
+        isCommittingRename: false,
+        lastSavedRawSource: "",
+        outgoingFilter: "",
+        outlineFilter: "",
+        pendingActiveDocRefresh: false,
+        pendingActiveFileRefresh: false,
+        pendingActiveLinksRefresh: false,
+        quickSwitcherCandidates: [],
+        quickSwitcherIndex: 0,
+        quickSwitcherOpen: false,
+        rawMode: false,
+        rawTextEditor: null,
+        reactiveRefreshTimerId: null,
+        renamingFilePath: null,
+        renamingFolderPath: null,
+        searchTimerId: null,
+        stats: null,
+        vaultFiles: [],
+        vaultFolders: [],
+        vaultGeneration: 0,
+        workspace: createTabWorkspace(),
+    };
+
+    const elements = {
+        backlinks: null,
+        files: null,
+        outgoing: null,
+        outline: null,
+        quickSwitcher: buildQuickSwitcherDom(documentObject),
+        search: null,
+        statsNode: null,
+        viewport: null,
+    };
+
+    const autocomplete = createLinkAutocomplete({
+        documentObject,
+        getContext: () => ({
+            activeBlocks: state.draftDocument?.blocks ?? state.activeDetail?.document?.blocks ?? [],
+            activeDocumentId: state.activeDetail?.document?.id ?? null,
+            documents: state.allDocuments,
+        }),
+        globalObject,
+    });
+
+    return {
+        autoSaveDebounceMs,
+        autocomplete,
+        blockDragController: null,
+        disposed: false,
+        documentObject,
+        elements,
+        fileDragController: null,
+        filesApi: context.files ?? null,
+        globalObject,
+        importPluginModule: context.importPluginModule,
+        inlineBlurState: {
+            pendingTask: null,
+            pendingTimerId: null,
+            pointerDown: false,
+            pointerDownTarget: null,
+        },
+        pluginId: context.plugin?.id ?? "app-base",
+        shell: context.shell,
+        state,
+        transport: context.transport,
+    };
+}
+
+/**
+ * Handles global workspace keyboard shortcuts (`Escape`, `Ctrl/Cmd + O/T/W/N`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {KeyboardEvent} event Keydown event.
+ */
+function handleGlobalKeydown(runtime, controllers, event) {
+    const { shell, state } = runtime;
+    const key = String(event.key ?? "").toLowerCase();
+    if (event.key === "Escape" && state.quickSwitcherOpen) {
+        event.preventDefault();
+        controllers.explorer.closeQuickSwitcher();
+        return;
+    }
+    if (shell.getActiveViewportId() !== "nom-workspace") {
+        return;
+    }
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) {
+        return;
+    }
+    if (key === "o") {
+        event.preventDefault();
+        controllers.explorer.openQuickSwitcher();
+    } else if (key === "t") {
+        event.preventDefault();
+        void controllers.navigation.handleNewEmptyTab();
+    } else if (key === "w") {
+        event.preventDefault();
+        void controllers.navigation.handleCloseTab(state.workspace.activeTabId);
+    } else if (key === "n") {
+        event.preventDefault();
+        controllers.explorer.openCreateDrawer("");
+    }
+}
+
+/**
+ * Handles keyboard navigation and selection inside the Quick Switcher input.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {KeyboardEvent} event Keydown event.
+ */
+function handleQuickSwitcherKeydown(runtime, controllers, event) {
+    const { state } = runtime;
+    if (event.key === "Escape") {
+        event.preventDefault();
+        controllers.explorer.closeQuickSwitcher();
+        return;
+    }
+    if (event.key === "ArrowDown" && state.quickSwitcherCandidates.length > 0) {
+        event.preventDefault();
+        state.quickSwitcherIndex =
+            (state.quickSwitcherIndex + 1) % state.quickSwitcherCandidates.length;
+        controllers.explorer.updateQuickSwitcherList();
+        return;
+    }
+    if (event.key === "ArrowUp" && state.quickSwitcherCandidates.length > 0) {
+        event.preventDefault();
+        state.quickSwitcherIndex =
+            (state.quickSwitcherIndex - 1 + state.quickSwitcherCandidates.length) %
+            state.quickSwitcherCandidates.length;
+        controllers.explorer.updateQuickSwitcherList();
+        return;
+    }
+    if (event.key === "Enter") {
+        event.preventDefault();
+        const chosen = state.quickSwitcherCandidates[state.quickSwitcherIndex] ?? null;
+        if (chosen !== null) {
+            controllers.explorer.closeQuickSwitcher();
+            void controllers.navigation.openDocumentById(chosen.id, null, {
+                inNewTab: Boolean(event.ctrlKey || event.metaKey),
+            });
+        }
+    }
+}
+
+/**
+ * Registers the Left Panel `files` and `search` views in the App Shell (Region 2).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Array<() => void>} disposers Disposer bucket.
+ */
+function registerLeftPanelViews(runtime, controllers, disposers) {
+    const { documentObject, elements, shell } = runtime;
+    disposers.push(
+        shell.registerPanelView("left", {
+            default: true,
+            icon: "folder",
+            id: "files",
+            mount(container) {
+                elements.files = buildFilesPaneDom(documentObject, container, shell.createIcon);
+                runtime.fileDragController = createFileTreeDragController({
+                    documentObject,
+                    globalObject: runtime.globalObject,
+                    scrollContainer: elements.files.treeScroll,
+                    treeContainer: elements.files.documentList,
+                });
+                bindFilesPaneListeners(runtime, controllers, disposers);
+                return () => {
+                    runtime.fileDragController?.dispose();
+                    runtime.fileDragController = null;
+                };
+            },
+            order: 10,
+            paneElementId: "sidebar-files-pane",
+            tabElementId: "sidebar-tab-files",
+            title: "Files",
+        }),
+        shell.registerPanelView("left", {
+            icon: "search",
+            id: "search",
+            mount(container) {
+                elements.search = buildSearchPaneDom(documentObject, container);
+                bindSearchPaneListeners(runtime, controllers, disposers);
+            },
+            onActivate() {
+                void controllers.explorer.applySearchAndFilter();
+                if (elements.search) {
+                    focusAndPlaceCaret(elements.search.searchInput);
+                }
+            },
+            order: 20,
+            paneClassName: "sidebar-search-pane",
+            paneElementId: "sidebar-search-pane",
+            tabElementId: "sidebar-tab-search",
+            title: "Search",
+        })
+    );
+}
+
+/**
+ * Registers the Ribbon app entry for the base workspace (Region 4).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {Array<() => void>} disposers Disposer bucket.
+ */
+function registerRibbonActions(runtime, disposers) {
+    const { shell } = runtime;
+    disposers.push(
+        shell.registerRibbonAction({
+            elementId: "ribbon-workspace-button",
+            icon: "workspace",
+            id: "workspace",
+            isActive: () => shell.getActiveViewportId() === "nom-workspace",
+            onClick: () => shell.activateViewport("nom-workspace"),
+            order: 10,
+            title: "Workspace",
+            tooltip: "Workspace",
+        })
+    );
+}
+
+/**
+ * Registers one filterable right-panel list view and binds its filter input to `stateKey`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Array<() => void>} disposers Disposer bucket.
+ * @param {{ default: boolean, domConfig: { countId: string, filterPlaceholder: string, heading: string, listClassName: string, listId: string }, elementKey: string, filterStateKey: "backlinksFilter" | "outgoingFilter" | "outlineFilter", icon: string, id: string, order: number, paneElementId: string, tabElementId: string, title: string }} descriptor Right-panel view registration descriptor.
+ */
+function registerRightListPanelView(runtime, controllers, disposers, descriptor) {
+    const { documentObject, elements, shell, state } = runtime;
+    disposers.push(
+        shell.registerPanelView("right", {
+            default: descriptor.default,
+            icon: descriptor.icon,
+            id: descriptor.id,
+            mount(container) {
+                const paneElements = buildRightListPaneDom(
+                    documentObject,
+                    container,
+                    descriptor.domConfig
+                );
+                elements[descriptor.elementKey] = paneElements;
+                addListener(
+                    paneElements.filterInput,
+                    "input",
+                    () => {
+                        state[descriptor.filterStateKey] = paneElements.filterInput.value ?? "";
+                        controllers.explorer.syncRightPanelViews();
+                    },
+                    disposers
+                );
+            },
+            order: descriptor.order,
+            paneClassName: "right-view-pane",
+            paneElementId: descriptor.paneElementId,
+            tabElementId: descriptor.tabElementId,
+            title: descriptor.title,
+        })
+    );
+}
+
+/**
+ * Registers the Right Panel `backlinks`, `outgoing-links`, and `blocks-outline` views (Region 3).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Array<() => void>} disposers Disposer bucket.
+ */
+function registerRightPanelViews(runtime, controllers, disposers) {
+    registerRightListPanelView(runtime, controllers, disposers, {
+        default: true,
+        domConfig: {
+            countId: "backlinks-count",
+            filterPlaceholder: "Filter backlinks...",
+            heading: "Incoming backlinks",
+            listClassName: "link-list",
+            listId: "backlinks-list",
+        },
+        elementKey: "backlinks",
+        filterStateKey: "backlinksFilter",
+        icon: "links-in",
+        id: "backlinks",
+        order: 10,
+        paneElementId: "right-pane-backlinks",
+        tabElementId: "right-tab-backlinks",
+        title: "Backlinks",
+    });
+    registerRightListPanelView(runtime, controllers, disposers, {
+        default: false,
+        domConfig: {
+            countId: "outgoing-count",
+            filterPlaceholder: "Filter outgoing links...",
+            heading: "Outgoing interlinks",
+            listClassName: "link-list",
+            listId: "outgoing-list",
+        },
+        elementKey: "outgoing",
+        filterStateKey: "outgoingFilter",
+        icon: "links-out",
+        id: "outgoing-links",
+        order: 20,
+        paneElementId: "right-pane-outgoing",
+        tabElementId: "right-tab-outgoing",
+        title: "Outgoing links",
+    });
+    registerRightListPanelView(runtime, controllers, disposers, {
+        default: false,
+        domConfig: {
+            countId: "outline-count",
+            filterPlaceholder: "Filter blocks...",
+            heading: "Blocks outline",
+            listClassName: "outline-list",
+            listId: "block-outline-list",
+        },
+        elementKey: "outline",
+        filterStateKey: "outlineFilter",
+        icon: "outline",
+        id: "blocks-outline",
+        order: 30,
+        paneElementId: "right-pane-outline",
+        tabElementId: "right-tab-outline",
+        title: "Blocks outline",
+    });
+}
+
+/**
+ * Registers the Status Bar vault statistics item (Region 1).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Array<() => void>} disposers Disposer bucket.
+ */
+function registerStatusItems(runtime, controllers, disposers) {
+    const { documentObject, elements, shell } = runtime;
+    disposers.push(
+        shell.registerStatusItem({
+            align: "right",
+            id: "vault-stats",
+            mount(container) {
+                const span = documentObject.createElement("span");
+                span.className = "status-meta";
+                span.id = "stats-summary";
+                span.textContent = "Loading index...";
+                container.replaceChildren(span);
+                elements.statsNode = span;
+                controllers.save.refreshStatsBar();
+                return () => {
+                    elements.statsNode = null;
+                };
+            },
+            order: 10,
+        })
+    );
+}
+
+/**
+ * Registers the central tabbed `nom-workspace` Viewport (Region 5, tabs opt-in in Region 6).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Array<() => void>} disposers Plugin-level disposer bucket.
+ * @param {Array<() => void>} viewportDisposers Viewport-scoped disposer bucket.
+ */
+function registerViewport(runtime, controllers, disposers, viewportDisposers) {
+    const { documentObject, elements, globalObject, shell, state } = runtime;
+    disposers.push(
+        shell.registerViewport({
+            default: true,
+            id: "nom-workspace",
+            mount(container) {
+                elements.viewport = buildViewportDom(documentObject, container, shell.createIcon);
+                runtime.blockDragController = createBlockDragController({
+                    documentObject,
+                    globalObject,
+                    scrollContainer: elements.viewport.workspaceScroll,
+                });
+                bindViewportListeners(runtime, controllers, viewportDisposers);
+
+                if (state.activeVaultFile !== null) {
+                    controllers.navigation.pushTabsToShell();
+                    controllers.renderer.renderActiveVaultFilePane();
+                } else {
+                    controllers.renderer.renderActiveWorkspace({ syncRawText: true });
+                }
+
+                return () => {
+                    controllers.renderer.disposeActivePluginHost();
+                    runtime.blockDragController?.dispose();
+                    runtime.blockDragController = null;
+                    for (const disposeListener of viewportDisposers) {
+                        disposeListener();
+                    }
+                    viewportDisposers.length = 0;
+                    elements.viewport = null;
+                };
+            },
+            order: 10,
+            tabs: true,
+            title: "Workspace",
+        })
+    );
+}

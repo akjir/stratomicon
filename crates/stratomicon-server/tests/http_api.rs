@@ -1,0 +1,1754 @@
+//! End-to-end integration tests for the `stratomicon-server` `axum` HTTP REST API,
+//! security guards, asset/file delivery, and transport parity contract.
+
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axum::body::Body;
+    use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+    use axum::Router;
+    use http_body_util::BodyExt;
+    use serde_json::{json, Value};
+    use stratomicon_core::{CoreError, RuntimeMode};
+    use stratomicon_server::config::{ServerConfig, TransportMode, MAX_AUTH_TOKEN_BYTES};
+    use stratomicon_server::error::ServerError;
+    use stratomicon_server::security::{
+        constant_time_eq, extract_bearer_token, is_allowed_loopback_origin,
+        percent_decode_relative_path,
+    };
+    use stratomicon_server::{build_router, ServerState};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tower::ServiceExt;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        std::env::temp_dir().join(format!(
+            "stratomicon-server-http-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn core_plugins_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("core")
+    }
+
+    async fn send_json(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for &(name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        let request = match body {
+            Some(payload) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("JSON request must build"),
+            None => builder
+                .body(Body::empty())
+                .expect("empty request must build"),
+        };
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router oneshot must not error");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body must collect")
+            .to_bytes();
+        let parsed: Value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("response must be valid JSON")
+        };
+        (status, parsed)
+    }
+
+    async fn send_raw(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for &(name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        let request = builder.body(Body::empty()).expect("request must build");
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router oneshot must not error");
+        let status = response.status();
+        let response_headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body must collect")
+            .to_bytes()
+            .to_vec();
+        (status, response_headers, bytes)
+    }
+
+    fn setup_seeded_router(temp_vault: &Path) -> (Router, String) {
+        let vault_str = temp_vault.to_str().expect("utf8 path").to_owned();
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins must load");
+        (build_router(state), vault_str)
+    }
+
+    #[test]
+    fn config_parses_cli_and_env_redacts_secrets_and_enforces_token_bounds() {
+        let env_map = |key: &str| match key {
+            "STRATOMICON_SERVER_BIND" => Some("127.0.0.1:4173".to_owned()),
+            "STRATOMICON_API_TOKEN" => Some("top-secret-token-123".to_owned()),
+            "STRATOMICON_VAULT_PATH" => Some("/tmp/my-vault".to_owned()),
+            "STRATOMICON_SEED_VAULT" => Some("false".to_owned()),
+            _ => None,
+        };
+
+        let config = ServerConfig::parse_args_and_env(["stratomicon-server"], env_map)
+            .expect("env config must parse");
+        assert_eq!(config.bind_address.to_string(), "127.0.0.1:4173");
+        assert_eq!(config.auth_token.as_deref(), Some("top-secret-token-123"));
+        assert_eq!(config.vault_path, Some(PathBuf::from("/tmp/my-vault")));
+        assert!(!config.seed_vault_if_empty);
+        assert_eq!(config.transport, TransportMode::Http);
+
+        let debug_output = format!("{config:?}");
+        assert!(
+            !debug_output.contains("top-secret-token-123"),
+            "Debug output must redact auth_token: {debug_output}"
+        );
+        assert!(debug_output.contains("REDACTED"));
+
+        let stdio_config = ServerConfig::parse_args_and_env(
+            [
+                "stratomicon-server",
+                "--stdio",
+                "--vault",
+                "/tmp/cli-vault",
+                "--bind",
+                "127.0.0.1:5000",
+            ],
+            |_| None,
+        )
+        .expect("CLI flags must parse");
+        assert_eq!(stdio_config.transport, TransportMode::Stdio);
+        assert_eq!(
+            stdio_config.vault_path,
+            Some(PathBuf::from("/tmp/cli-vault"))
+        );
+        assert_eq!(stdio_config.bind_address.to_string(), "127.0.0.1:5000");
+
+        let token_n_minus_one = "a".repeat(MAX_AUTH_TOKEN_BYTES - 1);
+        let token_n = "a".repeat(MAX_AUTH_TOKEN_BYTES);
+        let token_n_plus_one = "a".repeat(MAX_AUTH_TOKEN_BYTES + 1);
+        assert!(ServerConfig::parse_args_and_env(
+            ["stratomicon-server", "--auth-token", &token_n_minus_one],
+            |_| None
+        )
+        .is_ok());
+        assert!(ServerConfig::parse_args_and_env(
+            ["stratomicon-server", "--auth-token", &token_n],
+            |_| None
+        )
+        .is_ok());
+        assert!(ServerConfig::parse_args_and_env(
+            ["stratomicon-server", "--auth-token", &token_n_plus_one],
+            |_| None
+        )
+        .is_err());
+        assert!(ServerConfig::parse_args_and_env(
+            ["stratomicon-server", "--bind", "not-an-addr"],
+            |_| None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn security_validators_enforce_loopback_origins_bearer_auth_and_safe_paths() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"secret", b"short"));
+
+        assert_eq!(extract_bearer_token("Bearer abc-123"), Some("abc-123"));
+        assert_eq!(extract_bearer_token("bearer token"), Some("token"));
+        assert_eq!(extract_bearer_token("Basic dXNlcjpwYXNz"), None);
+        assert_eq!(extract_bearer_token("Bearer   "), None);
+
+        for allowed in [
+            "http://localhost",
+            "http://localhost:3847",
+            "http://127.0.0.1",
+            "http://127.0.0.1:4173",
+            "http://[::1]:3847",
+            "https://localhost:8443",
+            "https://127.0.0.1:8443",
+            "https://[::1]",
+        ] {
+            assert!(
+                is_allowed_loopback_origin(allowed),
+                "expected allowed loopback origin: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "null",
+            "file://",
+            "ftp://127.0.0.1:21",
+            "http://evil.example.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com:3847",
+            "http://user:pass@127.0.0.1:3847",
+            "http://127.0.0.1:3847/path",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                !is_allowed_loopback_origin(rejected),
+                "expected rejected origin: {rejected}"
+            );
+        }
+
+        assert_eq!(
+            percent_decode_relative_path("docs/my%20manual.pdf").expect("valid path"),
+            "docs/my manual.pdf"
+        );
+        for unsafe_path in [
+            "",
+            "../secret.txt",
+            "%2e%2e/secret.txt",
+            "docs/%2e%2e/secret.txt",
+            ".stratomicon/index.sqlite3",
+            "docs/bad%00.pdf",
+            "docs\\secret.pdf",
+            "C:/Windows/win.ini",
+            "bad%ZZescape.txt",
+        ] {
+            assert!(
+                percent_decode_relative_path(unsafe_path).is_err(),
+                "expected unsafe path rejection: {unsafe_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_error_maps_status_codes_chains_source_and_sanitizes_messages() {
+        let not_found = ServerError::Core(CoreError::DocumentNotFound);
+        assert_eq!(not_found.code(), "document_not_found");
+        assert_eq!(not_found.status_code(), StatusCode::NOT_FOUND);
+        assert!(not_found.source().is_some());
+
+        let conflict = ServerError::Core(CoreError::TargetPathExists);
+        assert_eq!(conflict.status_code(), StatusCode::CONFLICT);
+
+        let syntax = ServerError::Core(CoreError::NomUnexpectedToken { line: 9 });
+        assert_eq!(syntax.status_code(), StatusCode::BAD_REQUEST);
+        assert!(syntax.sanitized_message().contains("line 9"));
+
+        let auth = ServerError::AuthRequired;
+        assert_eq!(auth.code(), "unauthorized");
+        assert_eq!(auth.status_code(), StatusCode::UNAUTHORIZED);
+        assert!(auth.source().is_none());
+
+        let external_open = ServerError::ExternalOpenUnsupported;
+        assert_eq!(external_open.code(), "external_open_unsupported");
+        assert_eq!(external_open.status_code(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn http_api_executes_runtime_document_folder_move_and_rebuild_lifecycle() {
+        let temp_vault = unique_temp_dir("doc-lifecycle");
+        let (router, vault_str) = setup_seeded_router(&temp_vault);
+
+        let (health_status, health_body) =
+            send_json(&router, Method::GET, "/health", None, &[]).await;
+        assert_eq!(health_status, StatusCode::OK);
+        assert_eq!(health_body["status"], json!("ready"));
+        assert_eq!(health_body["vaultOpen"], json!(false));
+
+        let (status_code, runtime) =
+            send_json(&router, Method::GET, "/api/runtime/status", None, &[]).await;
+        assert_eq!(status_code, StatusCode::OK);
+        assert_eq!(runtime["applicationName"], json!("Stratomicon"));
+        assert_eq!(runtime["vaultPath"], Value::Null);
+
+        let (unopened_status, unopened_err) = send_json(
+            &router,
+            Method::POST,
+            "/api/documents/list",
+            Some(json!({ "filter": {} })),
+            &[],
+        )
+        .await;
+        assert_eq!(unopened_status, StatusCode::BAD_REQUEST);
+        assert_eq!(unopened_err["code"], json!("vault_not_open"));
+
+        let (set_status, set_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/runtime/vault-path",
+            Some(json!({ "rawPath": format!("{vault_str}/") })),
+            &[],
+        )
+        .await;
+        assert_eq!(set_status, StatusCode::OK);
+        assert_eq!(set_body["vaultPath"], json!(vault_str));
+
+        let (open_status, snapshot) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+        let initial_doc_count = snapshot["stats"]["documentCount"]
+            .as_u64()
+            .expect("documentCount");
+        assert!(initial_doc_count >= 6);
+
+        let (list_status, docs) = send_json(
+            &router,
+            Method::POST,
+            "/api/documents/list",
+            Some(json!({ "filter": { "searchQuery": "Welcome" } })),
+            &[],
+        )
+        .await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert!(!docs.as_array().expect("docs array").is_empty());
+
+        let (get_status, welcome) = send_json(
+            &router,
+            Method::GET,
+            "/api/documents/doc-welcome",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(get_status, StatusCode::OK);
+        assert_eq!(welcome["document"]["id"], json!("doc-welcome"));
+
+        let (folder_status, folders) = send_json(
+            &router,
+            Method::POST,
+            "/api/folders/create",
+            Some(json!({ "relativePath": "inbox/daily" })),
+            &[],
+        )
+        .await;
+        assert_eq!(folder_status, StatusCode::OK);
+        let (list_folders_status, listed_folders) =
+            send_json(&router, Method::GET, "/api/folders", None, &[]).await;
+        assert_eq!(list_folders_status, StatusCode::OK);
+        assert_eq!(listed_folders, folders);
+
+        verify_document_crud_cycle(&router, initial_doc_count).await;
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    async fn verify_document_crud_cycle(router: &Router, initial_doc_count: u64) {
+        let (create_status, created) = send_json(
+            router,
+            Method::POST,
+            "/api/documents/create",
+            Some(json!({
+                "request": {
+                    "kind": "note",
+                    "relativePath": "notes/HTTP Demo.nom",
+                    "templateId": "tpl-task"
+                }
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(create_status, StatusCode::OK);
+        assert_eq!(created["title"], json!("HTTP Demo"));
+        assert!(created["document"].get("title").is_none());
+        let doc_id = created["document"]["id"]
+            .as_str()
+            .expect("created id")
+            .to_owned();
+
+        let mut edited_doc = created["document"].clone();
+        edited_doc["blocks"]
+            .as_array_mut()
+            .expect("blocks")
+            .push(json!({
+                "id": "blk-http-note",
+                "type": "text",
+                "body": "Edited **HTTP** note linking [[doc-welcome]]"
+            }));
+        let (save_status, saved) = send_json(
+            router,
+            Method::POST,
+            "/api/documents/save",
+            Some(json!({ "document": edited_doc })),
+            &[],
+        )
+        .await;
+        assert_eq!(save_status, StatusCode::OK);
+        assert!(saved["rawNom"]
+            .as_str()
+            .expect("rawNom")
+            .contains("Edited **HTTP** note"));
+        assert!(!saved["rawNom"]
+            .as_str()
+            .expect("rawNom")
+            .contains("\n    title "));
+
+        let (move_status, moved) = send_json(
+            router,
+            Method::POST,
+            "/api/documents/move",
+            Some(json!({ "documentId": doc_id, "newRelativePath": "archive/HTTP Renamed.nom" })),
+            &[],
+        )
+        .await;
+        assert_eq!(move_status, StatusCode::OK);
+        assert_eq!(moved["relativePath"], json!("archive/HTTP Renamed.nom"));
+        assert_eq!(moved["title"], json!("HTTP Renamed"));
+
+        let raw_nom = moved["rawNom"].as_str().expect("rawNom").to_owned();
+        let (save_raw_status, raw_saved) = send_json(
+            router,
+            Method::POST,
+            "/api/documents/save-raw",
+            Some(json!({ "documentId": doc_id, "rawSource": raw_nom })),
+            &[],
+        )
+        .await;
+        assert_eq!(save_raw_status, StatusCode::OK);
+        assert_eq!(raw_saved["document"]["id"], json!(doc_id));
+
+        let (rebuild_status, rebuilt) = send_json(
+            router,
+            Method::POST,
+            "/api/index/rebuild",
+            Some(json!({})),
+            &[],
+        )
+        .await;
+        assert_eq!(rebuild_status, StatusCode::OK);
+        assert_eq!(rebuilt["documentCount"], json!(initial_doc_count + 1));
+
+        let (delete_status, deleted_stats) = send_json(
+            router,
+            Method::POST,
+            "/api/documents/delete",
+            Some(json!({ "documentId": doc_id })),
+            &[],
+        )
+        .await;
+        assert_eq!(delete_status, StatusCode::OK);
+        assert_eq!(deleted_stats["documentCount"], json!(initial_doc_count));
+    }
+
+    #[tokio::test]
+    async fn http_api_dispatches_vault_files_runs_pdf_wasm_and_serves_contained_assets() {
+        let temp_vault = unique_temp_dir("files-plugins");
+        let (router, vault_str) = setup_seeded_router(&temp_vault);
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+
+        fs::write(
+            temp_vault.join("manual.pdf"),
+            "%PDF-1.7\n1 0 obj << /Type /Page >> endobj\ntrailer\n%%EOF\n",
+        )
+        .expect("pdf write");
+        fs::write(temp_vault.join("notes.txt"), "Plain text").expect("txt write");
+        fs::write(temp_vault.join("blob.bin"), b"\x00\xFF\x02").expect("bin write");
+
+        let (files_status, files) = send_json(&router, Method::GET, "/api/files", None, &[]).await;
+        assert_eq!(files_status, StatusCode::OK);
+        assert!(files
+            .as_array()
+            .expect("files")
+            .iter()
+            .any(|entry| entry["relativePath"] == "manual.pdf"));
+
+        let (open_pdf_status, opened_pdf) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/open",
+            Some(json!({ "relativePath": "manual.pdf", "mimeType": "application/pdf" })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_pdf_status, StatusCode::OK);
+        assert_eq!(opened_pdf["kind"], json!("plugin_handled"));
+        assert_eq!(opened_pdf["pluginId"], json!("pdf"));
+
+        let (invoke_status, pdf_meta) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/invoke",
+            Some(json!({
+                "pluginId": "pdf",
+                "command": "inspect_pdf",
+                "payload": { "relativePath": "manual.pdf" }
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(invoke_status, StatusCode::OK);
+        assert_eq!(pdf_meta["isValidPdf"], json!(true));
+        assert_eq!(pdf_meta["pdfVersion"], json!("1.7"));
+
+        verify_raw_text_and_binary_routes(&router).await;
+        verify_assets_external_open_and_wasm_toggle(&router).await;
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    async fn verify_raw_text_and_binary_routes(router: &Router) {
+        let (sync_status, sync_rules) = send_json(
+            router,
+            Method::POST,
+            "/api/plugins/sync-rules",
+            Some(json!({ "relativePath": "manual.pdf" })),
+            &[],
+        )
+        .await;
+        assert_eq!(sync_status, StatusCode::OK);
+        assert_eq!(sync_rules["pluginId"], json!("pdf"));
+
+        let (raw_txt_status, saved_txt) = send_json(
+            router,
+            Method::POST,
+            "/api/files/save-raw-text",
+            Some(json!({ "relativePath": "notes.txt", "content": "Updated via HTTP" })),
+            &[],
+        )
+        .await;
+        assert_eq!(raw_txt_status, StatusCode::OK);
+        assert_eq!(saved_txt["content"], json!("Updated via HTTP"));
+
+        let (b64_status, b64_file) = send_json(
+            router,
+            Method::POST,
+            "/api/files/read-base64",
+            Some(json!({ "relativePath": "blob.bin" })),
+            &[],
+        )
+        .await;
+        assert_eq!(b64_status, StatusCode::OK);
+        assert_eq!(b64_file["bytesBase64"], json!("AP8C"));
+
+        let (raw_file_status, raw_file_headers, raw_file_bytes) =
+            send_raw(router, Method::GET, "/api/files/raw/notes.txt", &[]).await;
+        assert_eq!(raw_file_status, StatusCode::OK);
+        assert_eq!(raw_file_bytes, b"Updated via HTTP");
+        assert_eq!(
+            raw_file_headers
+                .get("x-content-type-options")
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+    }
+
+    async fn verify_assets_external_open_and_wasm_toggle(router: &Router) {
+        let (asset_status, asset_headers, asset_bytes) = send_raw(
+            router,
+            Method::GET,
+            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+            &[],
+        )
+        .await;
+        assert_eq!(asset_status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&asset_bytes).contains("StratomiconPdfViewer"));
+        assert_eq!(
+            asset_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/javascript; charset=utf-8")
+        );
+
+        let (escape_status, _, _) =
+            send_raw(router, Method::GET, "/api/files/raw/%2e%2e/Cargo.toml", &[]).await;
+        assert_eq!(escape_status, StatusCode::BAD_REQUEST);
+
+        let (asset_escape_status, _, _) = send_raw(
+            router,
+            Method::GET,
+            "/api/plugins/pdf/assets/%2e%2e/Cargo.toml",
+            &[],
+        )
+        .await;
+        assert_eq!(asset_escape_status, StatusCode::BAD_REQUEST);
+
+        let (ext_invalid_status, ext_invalid_err) = send_json(
+            router,
+            Method::POST,
+            "/api/files/open-externally",
+            Some(json!({ "relativePath": "../escape.bin" })),
+            &[],
+        )
+        .await;
+        assert_eq!(ext_invalid_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            ext_invalid_err["code"],
+            json!("invalid_relative_vault_path")
+        );
+
+        let (ext_status, ext_err) = send_json(
+            router,
+            Method::POST,
+            "/api/files/open-externally",
+            Some(json!({ "relativePath": "blob.bin" })),
+            &[],
+        )
+        .await;
+        assert_eq!(ext_status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(ext_err["code"], json!("external_open_unsupported"));
+
+        let (wasm_off_status, wasm_off_plugins) = send_json(
+            router,
+            Method::POST,
+            "/api/plugins/wasm-enabled",
+            Some(json!({ "enabled": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(wasm_off_status, StatusCode::OK);
+        assert!(wasm_off_plugins
+            .as_array()
+            .expect("plugins")
+            .iter()
+            .any(|entry| entry["id"] == "pdf" && entry["wasmEnabled"] == false));
+    }
+
+    #[tokio::test]
+    async fn http_api_enforces_bearer_auth_cors_and_static_frontend_containment() {
+        let frontend_dir = unique_temp_dir("static-frontend");
+        fs::create_dir_all(&frontend_dir).expect("frontend dir must create");
+        fs::write(
+            frontend_dir.join("index.html"),
+            "<!doctype html><h1>Ok</h1>",
+        )
+        .expect("index.html must write");
+
+        let state = ServerState::new(RuntimeMode::LocalVault)
+            .with_auth_token(Some("local-dev-secret".to_owned()))
+            .with_frontend_dir(Some(frontend_dir.clone()));
+        let router = build_router(state);
+
+        let (unauth_status, unauth_body) =
+            send_json(&router, Method::GET, "/api/runtime/status", None, &[]).await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth_body["code"], json!("unauthorized"));
+
+        let (wrong_status, _) = send_json(
+            &router,
+            Method::GET,
+            "/api/runtime/status",
+            None,
+            &[("authorization", "Bearer wrong-token")],
+        )
+        .await;
+        assert_eq!(wrong_status, StatusCode::UNAUTHORIZED);
+
+        let (ok_status, ok_headers, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/runtime/status",
+            &[
+                ("authorization", "Bearer local-dev-secret"),
+                ("origin", "http://127.0.0.1:4173"),
+            ],
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::OK);
+        assert_eq!(
+            ok_headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("http://127.0.0.1:4173")
+        );
+
+        let (evil_status, _) = send_json(
+            &router,
+            Method::GET,
+            "/api/runtime/status",
+            None,
+            &[
+                ("authorization", "Bearer local-dev-secret"),
+                ("origin", "https://attacker.example"),
+            ],
+        )
+        .await;
+        assert_eq!(evil_status, StatusCode::FORBIDDEN);
+
+        let (index_status, index_headers, index_bytes) =
+            send_raw(&router, Method::GET, "/", &[]).await;
+        assert_eq!(index_status, StatusCode::OK);
+        assert_eq!(index_bytes, b"<!doctype html><h1>Ok</h1>");
+        assert_eq!(
+            index_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+
+        let (escape_status, _, _) = send_raw(&router, Method::GET, "/%2e%2e/Cargo.toml", &[]).await;
+        assert_eq!(escape_status, StatusCode::BAD_REQUEST);
+
+        let _ = fs::remove_dir_all(&frontend_dir);
+    }
+
+    #[tokio::test]
+    async fn http_server_serves_api_and_mcp_over_real_loopback_tcp_socket() {
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback listener must bind");
+        let address = listener.local_addr().expect("local addr");
+        let router = build_router(state);
+
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut stream = TcpStream::connect(address)
+            .await
+            .expect("client must connect to loopback socket");
+        stream
+            .write_all(
+                b"GET /api/runtime/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("request must write");
+        let mut raw_response = Vec::new();
+        stream
+            .read_to_end(&mut raw_response)
+            .await
+            .expect("response must read");
+
+        let text = String::from_utf8(raw_response).expect("HTTP response must be UTF-8");
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "expected HTTP 200 over real TCP socket: {text}"
+        );
+        assert!(
+            text.contains("\"applicationName\":\"Stratomicon\""),
+            "expected runtime status JSON over TCP: {text}"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_api_manages_config_nom_plugin_config_isolation_and_spawn_handle() {
+        let temp_vault = unique_temp_dir("config-http");
+        let config_path = temp_vault.join(".stratomicon").join("config.nom");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins must load");
+        let _ = state
+            .configure_config_path(&config_path)
+            .expect("config path must initialize");
+        let router = build_router(state.clone());
+
+        let (get_status, initial_cfg) =
+            send_json(&router, Method::GET, "/api/config", None, &[]).await;
+        assert_eq!(get_status, StatusCode::OK);
+        assert_eq!(initial_cfg["modules"]["server"]["auto_start"], json!(false));
+
+        let (set_status, updated_cfg) = send_json(
+            &router,
+            Method::POST,
+            "/api/config/set",
+            Some(json!({
+                "scope": { "kind": "module", "name": "server" },
+                "key": "auto_start",
+                "value": true
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(set_status, StatusCode::OK);
+        assert_eq!(updated_cfg["modules"]["server"]["auto_start"], json!(true));
+
+        let (plugin_read_status, plugin_read_val) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/config/get",
+            Some(json!({
+                "pluginId": "pdf",
+                "scope": { "kind": "module", "name": "server" },
+                "key": "auto_start"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_read_status, StatusCode::OK);
+        assert_eq!(plugin_read_val, json!(true));
+
+        let (plugin_set_status, pdf_section) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/config/set",
+            Some(json!({
+                "pluginId": "pdf",
+                "key": "default_zoom",
+                "value": 125
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_set_status, StatusCode::OK);
+        assert_eq!(pdf_section["default_zoom"], json!(125));
+
+        let (forbidden_status, forbidden_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/config/set",
+            Some(json!({
+                "pluginId": "pdf",
+                "scope": { "kind": "module", "name": "server" },
+                "key": "auto_start",
+                "value": false
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(forbidden_status, StatusCode::FORBIDDEN);
+        assert_eq!(forbidden_body["code"], json!("config_scope_forbidden"));
+
+        let handle = stratomicon_server::spawn_http_server(
+            "127.0.0.1:0".parse().expect("valid loopback addr"),
+            state.clone(),
+        )
+        .await
+        .expect("embedded spawn_http_server must bind");
+        assert!(handle.is_running());
+        let server_status = state
+            .get_server_status()
+            .expect("server status must resolve");
+        assert_eq!(server_status.state, "running");
+        assert_eq!(server_status.mode, "standalone");
+        assert_eq!(
+            server_status.listen_address.as_deref(),
+            Some(handle.local_addr().to_string().as_str())
+        );
+
+        handle.stop().await;
+        assert_eq!(
+            state.get_server_status().expect("status after stop").state,
+            "stopped"
+        );
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[tokio::test]
+    async fn http_api_manages_core_and_plugin_logs_with_core_read_isolation() {
+        let temp_vault = unique_temp_dir("logs-http");
+        let router = build_logging_test_router(&temp_vault);
+
+        let (enable_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/config/set",
+            Some(json!({
+                "scope": { "kind": "module", "name": "logging" },
+                "key": "enabled",
+                "value": true
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(enable_status, StatusCode::OK);
+
+        let (host_emit_status, host_emit_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/logs/event",
+            Some(json!({
+                "level": "info",
+                "subsystem": "ui",
+                "event": "shell.ready",
+                "message": "Shell initialized"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(host_emit_status, StatusCode::OK);
+        assert_eq!(host_emit_body["recorded"], json!(true));
+
+        let (allow_ext_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/external-allowed",
+            Some(json!({ "allowed": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(allow_ext_status, StatusCode::OK);
+
+        let (plugin_emit_status, plugin_emit_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/emit",
+            Some(json!({
+                "pluginId": "ext-echo",
+                "level": "warn",
+                "event": "echo.warn",
+                "message": "Authorization: Bearer super-secret-token"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_emit_status, StatusCode::OK);
+        assert_eq!(plugin_emit_body["recorded"], json!(true));
+
+        for path in ["/api/plugins/logs/get", "/api/plugins/logs/clear"] {
+            let (denied_status, _) = send_json(
+                &router,
+                Method::POST,
+                path,
+                Some(json!({ "pluginId": "ext-echo" })),
+                &[],
+            )
+            .await;
+            assert_eq!(denied_status, StatusCode::FORBIDDEN, "denied for {path}");
+        }
+
+        let (core_read_status, snapshot) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/get",
+            Some(json!({ "pluginId": "app-log" })),
+            &[],
+        )
+        .await;
+        assert_eq!(core_read_status, StatusCode::OK);
+        assert_eq!(snapshot["enabled"], json!(true));
+        let lines = snapshot["lines"].as_array().expect("lines array");
+        assert!(lines.iter().any(|entry| {
+            entry["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("[PLUGIN:ext-echo] echo.warn"))
+        }));
+        assert!(lines.iter().all(|entry| {
+            entry["text"]
+                .as_str()
+                .is_none_or(|text| !text.contains("super-secret-token"))
+        }));
+
+        let (core_clear_status, cleared) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/clear",
+            Some(json!({ "pluginId": "app-log" })),
+            &[],
+        )
+        .await;
+        assert_eq!(core_clear_status, StatusCode::OK);
+        assert_eq!(cleared["totalEntries"], json!(0));
+
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    fn build_logging_test_router(temp_vault: &std::path::Path) -> axum::Router {
+        let config_path = temp_vault.join(".stratomicon").join("config.nom");
+        let external_dir = temp_vault
+            .join(".stratomicon")
+            .join("plugins")
+            .join("ext-echo");
+        assert!(fs::create_dir_all(&external_dir).is_ok());
+        assert!(fs::write(
+            external_dir.join("plugin.nom"),
+            "plugin \"ext-echo\" {\n    name \"External echo\"\n    version \"0.1.0\"\n    origin \"external\"\n}\n",
+        )
+        .is_ok());
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        assert!(state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .is_ok());
+        assert!(state.configure_config_path(&config_path).is_ok());
+        assert!(state.open_vault(temp_vault.to_str(), true).is_ok());
+        build_router(state)
+    }
+
+    #[tokio::test]
+    async fn http_api_manages_vault_registry_create_open_rename_move_reveal_and_remove() {
+        let workspace = unique_temp_dir("vault-registry");
+        let config_path = workspace.join("config.nom");
+        let collections_dir = workspace.join("collections");
+        let archive_dir = workspace.join("archive");
+        let existing_dir = collections_dir.join("Existing");
+        fs::create_dir_all(&existing_dir).expect("existing dir");
+        fs::create_dir_all(&archive_dir).expect("archive dir");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_config_path(&config_path)
+            .expect("config.nom must attach");
+        let router = build_router(state);
+
+        let (missing_status, missing_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({
+                "rawPath": collections_dir.join("Missing").to_str().expect("utf8"),
+                "mustExist": true,
+                "seedIfEmpty": false
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
+        assert_eq!(missing_body["code"], json!("vault_not_found"));
+
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({
+                "rawPath": existing_dir.to_str().expect("utf8"),
+                "mustExist": true,
+                "seedIfEmpty": false
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+
+        let (create_status, created) = send_json(
+            &router,
+            Method::POST,
+            "/api/vaults/create",
+            Some(json!({
+                "parentPath": collections_dir.to_str().expect("utf8"),
+                "vaultName": "Enki",
+                "seedIfEmpty": false
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(create_status, StatusCode::OK);
+        let enki_id = created["vault"]["id"].as_str().expect("id").to_owned();
+        assert_eq!(created["vault"]["name"], json!("Enki"));
+
+        let (list_status, listed) = send_json(&router, Method::GET, "/api/vaults", None, &[]).await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(listed["vaults"].as_array().expect("vaults").len(), 2);
+
+        verify_http_vault_rename_move_reveal_remove(&router, &enki_id, &archive_dir).await;
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    async fn verify_http_vault_rename_move_reveal_remove(
+        router: &Router,
+        vault_id: &str,
+        archive_dir: &Path,
+    ) {
+        let (rename_status, renamed) = send_json(
+            router,
+            Method::POST,
+            "/api/vaults/rename",
+            Some(json!({ "vaultId": vault_id, "newName": "EnkiPrime" })),
+            &[],
+        )
+        .await;
+        assert_eq!(rename_status, StatusCode::OK);
+        assert_eq!(renamed["vault"]["id"], json!(vault_id));
+        assert_eq!(renamed["vault"]["name"], json!("EnkiPrime"));
+
+        let (move_status, moved) = send_json(
+            router,
+            Method::POST,
+            "/api/vaults/move",
+            Some(json!({
+                "vaultId": vault_id,
+                "newParentPath": archive_dir.to_str().expect("utf8")
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(move_status, StatusCode::OK);
+        assert_eq!(moved["vault"]["id"], json!(vault_id));
+        assert!(archive_dir.join("EnkiPrime").is_dir());
+
+        let (reveal_status, reveal_body) = send_json(
+            router,
+            Method::POST,
+            "/api/vaults/reveal",
+            Some(json!({ "vaultId": vault_id })),
+            &[],
+        )
+        .await;
+        assert_eq!(reveal_status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(reveal_body["code"], json!("external_open_unsupported"));
+
+        let (remove_status, after_remove) = send_json(
+            router,
+            Method::POST,
+            "/api/vaults/remove",
+            Some(json!({ "vaultId": vault_id })),
+            &[],
+        )
+        .await;
+        assert_eq!(remove_status, StatusCode::OK);
+        assert_eq!(after_remove["vaults"].as_array().expect("vaults").len(), 1);
+        assert!(archive_dir.join("EnkiPrime").is_dir());
+    }
+
+    #[tokio::test]
+    async fn http_api_toggles_plugin_enablement_and_external_policy_while_mcp_excludes_mutations() {
+        let temp_vault = unique_temp_dir("plugin-toggles");
+        let router = build_logging_test_router(&temp_vault);
+
+        // External plugin starts inactive until /api/plugins/external-allowed turns it on.
+        let (list_status, initial_plugins) =
+            send_json(&router, Method::GET, "/api/plugins", None, &[]).await;
+        assert_eq!(list_status, StatusCode::OK);
+        let initial_ext = initial_plugins
+            .as_array()
+            .expect("plugins array")
+            .iter()
+            .find(|entry| entry["id"] == json!("ext-echo"))
+            .expect("ext-echo listed");
+        assert_eq!(initial_ext["active"], json!(false));
+        assert_eq!(initial_ext["status"], json!("disabled_by_external_policy"));
+        assert_eq!(initial_ext["wasmMode"], json!("none"));
+
+        let (allow_status, allowed_plugins) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/external-allowed",
+            Some(json!({ "allowed": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(allow_status, StatusCode::OK);
+        let active_ext = allowed_plugins
+            .as_array()
+            .expect("plugins array")
+            .iter()
+            .find(|entry| entry["id"] == json!("ext-echo"))
+            .expect("ext-echo listed");
+        assert_eq!(active_ext["active"], json!(true));
+        assert_eq!(active_ext["status"], json!("active"));
+
+        // Core pdf disables cleanly and blocks its assets with 403.
+        let (disable_status, disabled_pdf) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/enabled",
+            Some(json!({ "pluginId": "pdf", "enabled": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(disable_status, StatusCode::OK);
+        assert_eq!(disabled_pdf["enabled"], json!(false));
+        assert_eq!(disabled_pdf["active"], json!(false));
+        assert_eq!(disabled_pdf["status"], json!("disabled"));
+        assert_eq!(disabled_pdf["wasmMode"], json!("optional"));
+
+        let (asset_status, _, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+            &[],
+        )
+        .await;
+        assert_eq!(asset_status, StatusCode::FORBIDDEN);
+
+        // Required core plugin app-log rejects disablement with 403.
+        let (req_status, req_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/enabled",
+            Some(json!({ "pluginId": "app-log", "enabled": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(req_status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            req_body["code"],
+            json!("required_plugin_cannot_be_disabled")
+        );
+
+        // MCP tools/list must never expose plugin enablement or external-policy toggles.
+        let (mcp_status, mcp_tools) = send_json(
+            &router,
+            Method::POST,
+            "/mcp",
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })),
+            &[],
+        )
+        .await;
+        assert_eq!(mcp_status, StatusCode::OK);
+        let tool_names: Vec<&str> = mcp_tools["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(!tool_names.contains(&"set_plugin_enabled"));
+        assert!(!tool_names.contains(&"set_allow_external_plugins"));
+        assert!(!tool_names.contains(&"set_file_handler"));
+
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[tokio::test]
+    async fn http_file_handlers_endpoints_match_ipc_schema_and_route_external_open() {
+        let workspace = unique_temp_dir("http-file-handlers");
+        let config_path = workspace.join("config.nom");
+        let vault_dir = workspace.join("vault");
+        let nested_dir = vault_dir.join("notes").join("daily");
+        fs::create_dir_all(&nested_dir).expect("nested dir");
+        fs::write(nested_dir.join("spec.pdf"), b"%PDF-1.7\n%%EOF").expect("write pdf");
+        fs::write(nested_dir.join("archive.bin"), b"\0BIN").expect("write bin");
+        let core_plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("core");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let _ = state
+            .configure_config_path(&config_path)
+            .expect("config.nom init");
+        let _ = state
+            .configure_core_plugins_dir(&core_plugins_dir)
+            .expect("core plugins");
+        let _ = state
+            .open_vault(Some(vault_dir.to_str().expect("utf8")), false)
+            .expect("open vault");
+        let router = build_router(state);
+
+        let (list_status, list_body) =
+            send_json(&router, Method::GET, "/api/file-handlers", None, &[]).await;
+        assert_eq!(list_status, StatusCode::OK);
+        let pdf_entry = list_body
+            .as_array()
+            .expect("file handlers array")
+            .iter()
+            .find(|entry| entry["extension"] == json!(".pdf"))
+            .expect(".pdf entry");
+        assert_eq!(pdf_entry["isBinary"], json!(true));
+        assert_eq!(pdf_entry["defaultPluginId"], json!("pdf"));
+        assert_eq!(pdf_entry["effectiveHandler"], json!("plugin:pdf"));
+        assert_eq!(
+            pdf_entry["availablePlugins"][0]["handlerId"],
+            json!("plugin:pdf")
+        );
+
+        let (bin_status, bin_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/open",
+            Some(json!({ "relativePath": "notes/daily/archive.bin" })),
+            &[],
+        )
+        .await;
+        assert_eq!(bin_status, StatusCode::OK);
+        assert_eq!(bin_body["kind"], json!("binary_unsupported"));
+        assert_eq!(bin_body["folderPath"], json!("notes/daily"));
+        assert_eq!(bin_body["extension"], json!(".bin"));
+        assert_eq!(bin_body["isKnownExtension"], json!(true));
+
+        let (set_status, set_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/file-handlers/set",
+            Some(json!({ "extension": ".pdf", "handler": "external" })),
+            &[],
+        )
+        .await;
+        assert_eq!(set_status, StatusCode::OK);
+        let updated_pdf = set_body
+            .as_array()
+            .expect("updated array")
+            .iter()
+            .find(|entry| entry["extension"] == json!(".pdf"))
+            .expect(".pdf entry");
+        assert_eq!(updated_pdf["effectiveHandler"], json!("external"));
+
+        let (open_status, open_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/open",
+            Some(json!({ "relativePath": "notes/daily/spec.pdf" })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+        assert_eq!(open_body["kind"], json!("external_open"));
+        assert_eq!(open_body["folderPath"], json!("notes/daily"));
+        assert_eq!(open_body["extension"], json!(".pdf"));
+
+        verify_http_file_handler_validation_errors(&router).await;
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    async fn verify_http_file_handler_validation_errors(router: &axum::Router) {
+        let (bad_ext_status, bad_ext_body) = send_json(
+            router,
+            Method::POST,
+            "/api/file-handlers/set",
+            Some(json!({ "extension": ".nom", "handler": "external" })),
+            &[],
+        )
+        .await;
+        assert_eq!(bad_ext_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_ext_body["code"],
+            json!("unsupported_file_handler_extension")
+        );
+
+        let (bad_handler_status, bad_handler_body) = send_json(
+            router,
+            Method::POST,
+            "/api/file-handlers/set",
+            Some(json!({ "extension": ".pdf", "handler": "plugin:missing" })),
+            &[],
+        )
+        .await;
+        assert_eq!(bad_handler_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_handler_body["code"],
+            json!("invalid_file_handler_selection")
+        );
+    }
+
+    fn copy_dir_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(destination)?;
+        for entry_result in fs::read_dir(source)? {
+            let entry = entry_result?;
+            let from = entry.path();
+            let to = destination.join(entry.file_name());
+            if from.is_dir() {
+                copy_dir_tree(&from, &to)?;
+            } else if from.is_file() {
+                fs::copy(&from, &to)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_mock_external_config_and_revoke(router: &axum::Router) {
+        let (own_cfg_status, own_cfg_body) = send_json(
+            router,
+            Method::POST,
+            "/api/plugins/config/set",
+            Some(json!({
+                "key": "ping_count",
+                "pluginId": "mock-external",
+                "value": 2
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(own_cfg_status, StatusCode::OK);
+        assert_eq!(own_cfg_body["ping_count"], json!(2));
+
+        let (core_cfg_status, core_cfg_body) = send_json(
+            router,
+            Method::POST,
+            "/api/plugins/config/set",
+            Some(json!({
+                "key": "allow_external",
+                "pluginId": "mock-external",
+                "scope": { "kind": "module", "name": "plugins" },
+                "value": false
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(core_cfg_status, StatusCode::FORBIDDEN);
+        assert_eq!(core_cfg_body["code"], json!("config_scope_forbidden"));
+
+        let (revoke_status, revoke_body) = send_json(
+            router,
+            Method::POST,
+            "/api/plugins/external-allowed",
+            Some(json!({ "allowed": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(revoke_status, StatusCode::OK);
+        let relocked_mock = revoke_body
+            .as_array()
+            .expect("plugins array")
+            .iter()
+            .find(|entry| entry["id"] == json!("mock-external"))
+            .expect("mock-external after disable");
+        assert_eq!(
+            relocked_mock["status"],
+            json!("disabled_by_external_policy")
+        );
+        assert_eq!(relocked_mock["active"], json!(false));
+
+        let (reblocked_asset_status, _, _) = send_raw(
+            router,
+            Method::GET,
+            "/api/plugins/mock-external/assets/ui/mock-external.js",
+            &[],
+        )
+        .await;
+        assert_eq!(reblocked_asset_status, StatusCode::FORBIDDEN);
+
+        let (teardown_status, teardown_body) = send_json(
+            router,
+            Method::POST,
+            "/api/vault/close",
+            Some(json!({})),
+            &[],
+        )
+        .await;
+        assert_eq!(teardown_status, StatusCode::OK);
+        assert_eq!(teardown_body["externalPluginsPath"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn http_api_exposes_external_plugins_path_and_gates_mock_external_plugin() {
+        let workspace = unique_temp_dir("mock-external-http");
+        let config_path = workspace.join("config.nom");
+        let vault_dir = workspace.join("vault");
+        let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("examples")
+            .join("mock-external");
+        copy_dir_tree(
+            &mock_source,
+            &vault_dir
+                .join(".stratomicon")
+                .join("plugins")
+                .join("mock-external"),
+        )
+        .expect("copy mock external into vault");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let _ = state
+            .configure_config_path(&config_path)
+            .expect("config.nom init");
+        let _ = state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let router = build_router(state);
+
+        let (closed_status, closed_body) =
+            send_json(&router, Method::GET, "/api/runtime/status", None, &[]).await;
+        assert_eq!(closed_status, StatusCode::OK);
+        assert_eq!(closed_body["externalPluginsPath"], Value::Null);
+
+        let vault_str = vault_dir.to_str().expect("utf8 path");
+        let (open_status, open_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": false })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+        let opened_vault_path = open_body["vaultPath"].as_str().expect("vaultPath string");
+        let expected_external_path = format!("{opened_vault_path}/.stratomicon/plugins");
+
+        let (status_code, status_body) =
+            send_json(&router, Method::GET, "/api/runtime/status", None, &[]).await;
+        assert_eq!(status_code, StatusCode::OK);
+        assert_eq!(
+            status_body["externalPluginsPath"],
+            json!(expected_external_path)
+        );
+
+        let (list_code, list_body) =
+            send_json(&router, Method::GET, "/api/plugins", None, &[]).await;
+        assert_eq!(list_code, StatusCode::OK);
+        let locked_mock = list_body
+            .as_array()
+            .expect("plugins array")
+            .iter()
+            .find(|entry| entry["id"] == json!("mock-external"))
+            .expect("mock-external must appear on startup");
+        assert_eq!(locked_mock["origin"], json!("external"));
+        assert_eq!(locked_mock["status"], json!("disabled_by_external_policy"));
+        assert_eq!(locked_mock["active"], json!(false));
+
+        let (blocked_asset_status, _, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/mock-external/assets/ui/mock-external.js",
+            &[],
+        )
+        .await;
+        assert_eq!(blocked_asset_status, StatusCode::FORBIDDEN);
+
+        let (allow_status, allow_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/external-allowed",
+            Some(json!({ "allowed": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(allow_status, StatusCode::OK);
+        let active_mock = allow_body
+            .as_array()
+            .expect("plugins array")
+            .iter()
+            .find(|entry| entry["id"] == json!("mock-external"))
+            .expect("mock-external after enable");
+        assert_eq!(active_mock["status"], json!("active"));
+        assert_eq!(active_mock["active"], json!(true));
+
+        let (asset_status, _, asset_bytes) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/mock-external/assets/ui/mock-external.js",
+            &[],
+        )
+        .await;
+        assert_eq!(asset_status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&asset_bytes).contains("Mock external plugin is active."));
+
+        verify_mock_external_config_and_revoke(&router).await;
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn http_move_vault_file_plugin_permissions_and_reveal_endpoints_behave_as_specified() {
+        let workspace = unique_temp_dir("move-reveal-http");
+        let vault_dir = workspace.join("vault");
+        let (router, vault_str) = setup_seeded_router(&vault_dir);
+
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+
+        fs::create_dir_all(vault_dir.join("notes")).expect("notes dir");
+        fs::create_dir_all(vault_dir.join("archive")).expect("archive dir");
+        fs::write(vault_dir.join("notes").join("draft.txt"), "hello").expect("seed txt");
+
+        let (move_nom_status, moved_nom) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/files/move",
+            Some(json!({
+                "pluginId": "app-base",
+                "oldRelativePath": "Welcome to Stratomicon.nom",
+                "newRelativePath": "archive/Welcome HTTP.nom"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(move_nom_status, StatusCode::OK);
+        assert_eq!(moved_nom["isNom"], json!(true));
+        assert_eq!(moved_nom["documentId"], json!("doc-welcome"));
+        assert_eq!(
+            moved_nom["newRelativePath"],
+            json!("archive/Welcome HTTP.nom")
+        );
+
+        let (denied_status, denied_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/files/move",
+            Some(json!({
+                "pluginId": "pdf",
+                "oldRelativePath": "notes/draft.txt",
+                "newRelativePath": "archive/draft.txt"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(denied_status, StatusCode::FORBIDDEN);
+        assert_eq!(denied_body["code"], json!("plugin_permission_denied"));
+
+        let (move_txt_status, moved_txt) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/move",
+            Some(json!({
+                "oldRelativePath": "notes/draft.txt",
+                "newRelativePath": "archive/final.txt"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(move_txt_status, StatusCode::OK);
+        assert_eq!(moved_txt["isNom"], json!(false));
+        assert_eq!(moved_txt["newRelativePath"], json!("archive/final.txt"));
+
+        let (reveal_status, reveal_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/reveal",
+            Some(json!({ "relativePath": "archive/final.txt" })),
+            &[],
+        )
+        .await;
+        assert_eq!(reveal_status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(reveal_body["code"], json!("external_open_unsupported"));
+
+        let (invalid_reveal_status, invalid_reveal_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/reveal",
+            Some(json!({ "relativePath": "../escape.txt" })),
+            &[],
+        )
+        .await;
+        assert_eq!(invalid_reveal_status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            invalid_reveal_body["code"],
+            json!("invalid_relative_vault_path")
+        );
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    async fn assert_http_rename_folder_error_statuses(router: &Router) {
+        let error_cases = [
+            (
+                "/api/folders/rename",
+                json!({ "oldRelativePath": "journal", "newName": "archive" }),
+                StatusCode::CONFLICT,
+                "folder_already_exists",
+            ),
+            (
+                "/api/folders/rename",
+                json!({ "oldRelativePath": "journal", "newName": "README" }),
+                StatusCode::CONFLICT,
+                "target_path_is_file",
+            ),
+            (
+                "/api/folders/rename",
+                json!({ "oldRelativePath": "missing", "newName": "renamed" }),
+                StatusCode::NOT_FOUND,
+                "folder_not_found",
+            ),
+            (
+                "/api/folders/rename",
+                json!({ "oldRelativePath": "journal", "newName": "bad/name" }),
+                StatusCode::BAD_REQUEST,
+                "invalid_folder_name",
+            ),
+            (
+                "/api/plugins/folders/rename",
+                json!({ "pluginId": "pdf", "oldRelativePath": "journal", "newName": "blocked" }),
+                StatusCode::FORBIDDEN,
+                "plugin_permission_denied",
+            ),
+        ];
+
+        for (route, payload, expected_status, expected_code) in error_cases {
+            let (status, body) = send_json(router, Method::POST, route, Some(payload), &[]).await;
+            assert_eq!(status, expected_status, "status for {expected_code}");
+            assert_eq!(body["code"], json!(expected_code));
+        }
+    }
+
+    #[tokio::test]
+    async fn http_rename_folder_endpoints_enforce_permissions_and_collision_statuses() {
+        let workspace = unique_temp_dir("rename-folder-http");
+        let vault_dir = workspace.join("vault");
+        let (router, vault_str) = setup_seeded_router(&vault_dir);
+
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+
+        fs::create_dir_all(vault_dir.join("notes")).expect("notes dir");
+        fs::create_dir_all(vault_dir.join("archive")).expect("archive dir");
+        fs::write(vault_dir.join("README"), "root readme").expect("seed README");
+
+        let (plugin_ok_status, renamed_projects) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/folders/rename",
+            Some(json!({
+                "pluginId": "app-base",
+                "oldRelativePath": "projects",
+                "newName": "initiatives"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_ok_status, StatusCode::OK);
+        assert_eq!(renamed_projects["oldRelativePath"], json!("projects"));
+        assert_eq!(renamed_projects["newRelativePath"], json!("initiatives"));
+        assert_eq!(renamed_projects["movedDocumentCount"], json!(1));
+        assert!(renamed_projects["folders"]
+            .as_array()
+            .expect("folders array")
+            .contains(&json!("initiatives")));
+
+        let (host_ok_status, renamed_notes) = send_json(
+            &router,
+            Method::POST,
+            "/api/folders/rename",
+            Some(json!({
+                "oldRelativePath": "notes",
+                "newName": "journal"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(host_ok_status, StatusCode::OK);
+        assert_eq!(renamed_notes["newRelativePath"], json!("journal"));
+
+        assert_http_rename_folder_error_statuses(&router).await;
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+}
