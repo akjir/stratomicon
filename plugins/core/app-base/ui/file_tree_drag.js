@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Pointer-based drag-and-drop controller and geometry hit-tester for moving files onto folders in the sidepanel.
  */

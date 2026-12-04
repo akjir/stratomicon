@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Local vault file discovery, four-way dispatch, raw-text persistence, binary reading,
 //! and strict path containment for non-`.nom` vault files and plugin assets.
 

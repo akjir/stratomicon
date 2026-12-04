@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Minimal App Shell bootstrapper mounting the 6-region GUI framework and loading active UI plugins.
  */

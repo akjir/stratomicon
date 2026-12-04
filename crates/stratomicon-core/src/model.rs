@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure domain models for `.nom` documents, building blocks, templates, and query results.
 
 use std::collections::HashSet;

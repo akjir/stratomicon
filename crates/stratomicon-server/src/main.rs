@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Entry point binary for the Stratomicon HTTP API and MCP server.
 
 #![forbid(unsafe_code)]

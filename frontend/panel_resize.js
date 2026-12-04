@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Skeleton-owned horizontal drag and keyboard resize controller for symmetric Left and Right panels.
  *

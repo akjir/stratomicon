@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! End-to-end integration tests for the `stratomicon-server` `axum` HTTP REST API,
 //! security guards, asset/file delivery, and transport parity contract.
 

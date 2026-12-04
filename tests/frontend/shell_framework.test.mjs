@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Integration tests for the 6-region App Shell skeleton, panels, tabs, and chrome.
  */

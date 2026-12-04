@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Stateful core diagnostic logger with bounded memory buffer, rolling 20% pruning,
 //! dated daily file persistence, 7-day / 5-file retention pruning, and secure deletion.
 

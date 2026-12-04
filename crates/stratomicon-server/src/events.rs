@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Bounded Server-Sent Events (SSE) stream bridge backed by shared `stratomicon-protocol` event DTOs.
 
 use std::convert::Infallible;

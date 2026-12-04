@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Single-pass O(N) inline parser and safe DOM renderer for `.nom` inline syntax.
  */

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Integration tests for App Shell plugin viewport scoping, settings navigation, and implicit slots.
  */

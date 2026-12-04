@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Serializable IPC transfer objects backed by shared `stratomicon-protocol` wire contracts.
 
 use serde::Serialize;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Serializable HTTP and SSE transfer objects backed by shared `stratomicon-protocol` contracts.
 
 pub use stratomicon_protocol::{

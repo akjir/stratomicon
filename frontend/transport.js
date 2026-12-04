@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Thin frontend-to-core transport adapter selecting Tauri IPC or optional HTTP calls.
  */

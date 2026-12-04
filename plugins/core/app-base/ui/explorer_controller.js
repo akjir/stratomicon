@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Left/right panel views, file tree, quick switcher, create/folder/move drawers, and scrolling for `app-base`.
  */

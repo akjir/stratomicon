@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Deterministic file-handler matching, extension collection, and precedence resolution for plugins.
 //!
 //! # File Handler Precedence Rule

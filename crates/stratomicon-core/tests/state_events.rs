@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Integration tests verifying `CoreApi`'s single-vault state machine, clean vault teardown,
 //! bounded domain event bus, replay/resync semantics, and external change reconciliation.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Vault lifecycle, registry, runtime status, and embedded server IPC commands.
 
 use std::env;

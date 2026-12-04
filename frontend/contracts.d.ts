@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Ambient TypeScript type contracts for Stratomicon wire DTOs, transport adapters,
  * the 6-region App Shell host, and UI plugin contexts.

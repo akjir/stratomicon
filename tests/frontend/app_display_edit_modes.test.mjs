@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Integration tests for orthogonal Display/Edit and Raw toggles, read-only Display mode,
  * selectable/copyable text and link display text, and read-only Raw source mode.

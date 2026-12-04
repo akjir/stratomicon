@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Vault registry, lifecycle, runtime status, and server status HTTP routes.
 
 use axum::body::Bytes;

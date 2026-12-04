@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+
 """Automated Stratomicon hygiene, boundary, DAG, and contract parity checker.
 
 Enforces mechanical AGENTS.md, rust-standards, and javascript-standards rules
@@ -28,7 +31,12 @@ TEXT_EXTENSIONS = {
     ".toml",
     ".json",
     ".ts",
+    ".kt",
 }
+SPDX_SLASH_HEADER = "// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright (C) 2026 Stefan Stark\n"
+SPDX_HASH_HEADER = "# SPDX-License-Identifier: GPL-3.0-or-later\n# Copyright (C) 2026 Stefan Stark\n"
+SLASH_HEADER_EXTENSIONS = {".rs", ".js", ".mjs", ".ts", ".kt"}
+HASH_HEADER_EXTENSIONS = {".sh", ".py"}
 CORE_LIB_CRATES = (
     "crates/stratomicon-library/src",
     "crates/stratomicon-plugin/src",
@@ -114,6 +122,28 @@ def check_file_hygiene(files: list[pathlib.Path], errors: list[str]) -> None:
         for line_no, line in enumerate(text.splitlines(), 1):
             if line.endswith((" ", "\t")):
                 errors.append(f"{rel}:{line_no}: trailing whitespace")
+
+
+def check_license_headers(files: list[pathlib.Path], errors: list[str]) -> None:
+    """Enforces the 2-line SPDX GPL-3.0-or-later header on source and script files."""
+    for path in files:
+        suffix = path.suffix
+        if suffix not in SLASH_HEADER_EXTENSIONS and suffix not in HASH_HEADER_EXTENSIONS:
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if suffix in SLASH_HEADER_EXTENSIONS:
+            valid = text.startswith(SPDX_SLASH_HEADER + "\n")
+        elif text.startswith("#!"):
+            first_newline = text.find("\n")
+            remainder = text[first_newline + 1 :] if first_newline >= 0 else ""
+            valid = remainder.startswith(SPDX_HASH_HEADER + "\n")
+        else:
+            valid = text.startswith(SPDX_HASH_HEADER + "\n")
+        if not valid:
+            errors.append(
+                f"{rel}: missing or invalid SPDX GPL-3.0-or-later license header (P-LICENSE-HEADER)"
+            )
 
 
 def check_agents_budget(errors: list[str]) -> None:
@@ -289,6 +319,7 @@ def main() -> int:
 
     check_agents_budget(errors)
     check_file_hygiene(files, errors)
+    check_license_headers(files, errors)
     check_rust_rules(files, errors, advisories)
     check_js_rules(files, errors, advisories)
     check_tauri_command_parity(files, errors)

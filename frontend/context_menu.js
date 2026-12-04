@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Reusable safe-DOM custom context menu controller owned by the Stratomicon App Shell.
  */

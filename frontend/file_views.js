@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Safe-DOM non-`.nom` vault file views: raw text editor, binary unsupported fallback, and plugin host container.
  */

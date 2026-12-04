@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Hover-reveal block reorder handle builder and pointer-based vertical drag controller.
  */

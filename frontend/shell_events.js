@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Core event stream dispatcher, config snapshot applier, and resync controller for the App Shell.
  */

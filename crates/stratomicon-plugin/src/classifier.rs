@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure file dispatch classifier implementing Stratomicon's four-stage vault file routing chain.
 //!
 //! Routing precedence:

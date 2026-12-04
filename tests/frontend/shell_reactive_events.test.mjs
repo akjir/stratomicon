@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Integration tests for reactive CoreApi event propagation across app-base, app-log, and external plugins.
  */

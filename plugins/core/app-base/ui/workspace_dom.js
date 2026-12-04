@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Safe-DOM builders for the core `app-base` plugin's viewport, left/right panel views, and quick switcher.
  */

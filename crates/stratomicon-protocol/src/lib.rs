@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Shared transport-agnostic wire DTOs converting between JSON and `stratomicon-core` models.
 //!
 //! Used by both `stratomicon-app` (Tauri IPC across desktop and Android) and `stratomicon-server`

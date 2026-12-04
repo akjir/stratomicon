@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Isolated library crate providing Stratomicon's domain logic, `.nom` processing, `SQLite`
 //! indexing, file dispatch classification, plugin runtime integration, and local vault operations
 //! through a single public facade ([`CoreApi`]).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! `axum` HTTP router exposing the Stratomicon REST API and Streamable HTTP MCP transport.
 
 mod config_logs;

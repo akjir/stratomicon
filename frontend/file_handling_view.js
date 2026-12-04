@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Safe-DOM File handling settings view mapping known non-`.nom` extensions to active plugins,
  * external OS launch, or built-in fallback.

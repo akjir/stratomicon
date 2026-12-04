@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Local vault filesystem coordinator unifying canonical `.nom` files and the `SQLite` index.
 
 use std::fs;

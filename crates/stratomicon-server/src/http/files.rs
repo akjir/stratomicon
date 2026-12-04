@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Non-`.nom` vault file routing, raw asset access, file handler preferences, and sync rules HTTP routes.
 
 use axum::body::Bytes;

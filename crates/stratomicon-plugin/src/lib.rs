@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Transport-agnostic plugin runtime, `plugin.nom` manifest parser, equal directory and `.nomp`
 //! archive package loader, `SemVer` 2.0.0 precedence, trust and risk model, file dispatch
 //! classifier, sync rule contracts, and sandboxed WebAssembly engine.

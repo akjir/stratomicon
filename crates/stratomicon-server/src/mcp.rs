@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Model Context Protocol (MCP) JSON-RPC 2.0 dispatcher over [`ServerState`].
 
 use serde_json::{json, Map as JsonMap, Value as JsonValue};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure `std` UTC ISO-8601 timestamp formatting and Gregorian civil calendar arithmetic.
 
 use std::time::{SystemTime, UNIX_EPOCH};

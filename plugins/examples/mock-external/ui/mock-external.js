@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Minimal external mock plugin for verifying vault discovery, warning gating, activation,
  * scoped config persistence, plugin-attributed logging, and clean teardown.

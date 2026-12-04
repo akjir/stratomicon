@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure `std` RFC 4648 Base64 encoding helper.
 
 /// Standard RFC 4648 Base64 alphabet.

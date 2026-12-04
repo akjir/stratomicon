@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Declarative sync rules and programmatic hook contracts for plugins.
 //!
 //! # Architecture Contract for Future `crates/stratomicon-sync`

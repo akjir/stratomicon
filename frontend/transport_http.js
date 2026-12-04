@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * HTTP and SSE frontend-to-core transport adapter for embedded or standalone `stratomicon-server`.
  */

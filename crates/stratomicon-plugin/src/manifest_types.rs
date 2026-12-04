@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Declarative data model and validation helpers for `plugin.nom` plugin manifests.
 
 use std::collections::HashSet;

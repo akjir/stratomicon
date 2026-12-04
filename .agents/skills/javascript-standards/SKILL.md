@@ -18,7 +18,7 @@ Load on demand:
 
 ## 2. ES-Module Layout & Idioms (`P-DIRECTIVES-ORDER`)
 ES modules (strict mode, no `window`/global pollution), 4-space indent, 5-part order:
-1. Module `/** ... */` JSDoc.
+1. Module `/** ... */` JSDoc (below license header + blank line).
 2. Sorted `import`s (built-in/external, blank line, relative `./`/`../` ASCII-sorted; named imports; no `export * from`).
 3. Sorted `UPPER_SNAKE_CASE` constants and hoisted static `Set`/`Map`/`RegExp`.
 4. Sorted classes (`export` first): `#field` + constructor (fixed property order), sorted getters/setters, public methods, private methods.

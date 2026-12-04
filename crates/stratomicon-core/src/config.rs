@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Scoped plain-text `config.nom` domain model, defaults, and atomic disk persistence.
 
 use std::collections::BTreeMap;

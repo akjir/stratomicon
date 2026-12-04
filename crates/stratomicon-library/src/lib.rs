@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure, zero-dependency foundational primitives shared across Stratomicon workspace crates.
 //!
 //! This crate sits at the bottom of the workspace DAG and strictly contains `std`-only utilities

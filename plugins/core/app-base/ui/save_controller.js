@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Serialized persistence, autosave scheduling, dirty checks, and status reporting for `app-base`.
  */

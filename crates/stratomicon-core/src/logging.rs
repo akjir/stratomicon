@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure structured diagnostic logging domain types, single-pass `O(N)` secret sanitizer,
 //! deterministic line formatting, and `@meta` header serialization (zero disk I/O).
 

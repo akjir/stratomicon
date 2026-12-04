@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Risk classification, trust policy, and WASM sandbox resource limits.
 
 use std::collections::BTreeSet;

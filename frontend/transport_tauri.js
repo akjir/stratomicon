@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Tauri v2 IPC and event-channel transport adapter for desktop and mobile WebView runtimes.
  */

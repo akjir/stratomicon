@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Starter vault fixtures seeded into empty local vault directories.
 
 use std::fs;

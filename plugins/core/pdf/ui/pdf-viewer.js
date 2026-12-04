@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Vanilla HTML Web Component for Stratomicon's core `pdf` plugin.
  * Communicates exclusively through `context.transport` without direct Tauri IPC access.

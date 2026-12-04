@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Shared wire DTOs for loaded plugin descriptors and trust policy status.
 
 use serde::Serialize;

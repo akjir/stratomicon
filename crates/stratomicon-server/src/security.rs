@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure security validators for origins, bearer authentication, URI decoding, and static files.
 
 use std::fs::{self, File};

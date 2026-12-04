@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Safe-DOM unified Plugins settings panel with global policy switches, search filtering,
  * alphabetical sorting, and TierTask-style expandable plugin rows.

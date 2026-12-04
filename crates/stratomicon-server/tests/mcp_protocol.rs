@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Integration tests for Stratomicon's Model Context Protocol (MCP) server over
 //! Streamable HTTP (`/mcp`) and stdio transports.
 

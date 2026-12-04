@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Tauri IPC state management, serializable responses, and sanitized boundary errors.
 
 use std::collections::BTreeMap;

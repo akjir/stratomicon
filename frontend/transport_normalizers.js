@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Typed transport error and pure payload, picker, and path normalizers shared by transport adapters.
  */

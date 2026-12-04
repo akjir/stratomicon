@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Plugin lifecycle, trust policy, WASM approval, and command invocation IPC commands.
 
 use serde_json::Value as JsonValue;

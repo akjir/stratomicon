@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Integration tests verifying `stratomicon-server` embedded vs. standalone vault-switching
 //! policies, `MutationSource` attribution, core listener cleanup, and `GET /api/events` SSE replay.
 

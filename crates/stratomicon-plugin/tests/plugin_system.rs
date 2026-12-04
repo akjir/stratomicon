@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Integration tests covering manifest parsing, risk and trust policy, 4-way file classification,
 //! declarative and programmatic sync contracts, and end-to-end WASM execution.
 

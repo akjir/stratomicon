@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Vault file routing, file handler preferences, raw-text, binary, and sync-rule IPC commands.
 
 use stratomicon_core::ResolvedSyncRules;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure, `std`-only relative path segment validation, extension splitting, and target path composition.
 
 /// Maximum permitted UTF-8 byte length for a single vault folder name segment.

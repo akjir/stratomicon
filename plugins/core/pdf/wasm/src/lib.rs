@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Dependency-free Rust WebAssembly PDF metadata inspector for Stratomicon's core `pdf` plugin.
 //!
 //! Exposes the versioned Stratomicon guest ABI (`v1`) over WebAssembly linear memory without WASI,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Titlebar opt-in workspace tabs strip and tab-list popover controller for the App Shell.
  */

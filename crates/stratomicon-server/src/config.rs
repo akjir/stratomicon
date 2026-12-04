@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! CLI argument and environment variable configuration for `stratomicon-server`.
 
 use std::env;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Single-pass inline syntax parser, interlink extractor, and identifier validator.
 
 use stratomicon_library::{

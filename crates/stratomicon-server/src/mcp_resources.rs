@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! MCP resource (`stratomicon://`), resource template, and prompt handlers.
 
 use serde_json::{json, Value as JsonValue};

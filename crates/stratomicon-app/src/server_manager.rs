@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Desktop-only embedded HTTP/MCP server lifecycle controller for `stratomicon-app`.
 //!
 //! On Android (`target_os = "android"`), `stratomicon-server` is excluded at compile time and

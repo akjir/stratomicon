@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Sandboxed WebAssembly runtime abstraction and versioned host-guest ABI (`v1`).
 //!
 //! All WASM execution is encapsulated behind [`WasmEngine`]. The default [`WasmiEngine`] uses the

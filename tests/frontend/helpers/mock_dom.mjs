@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Shared Mock DOM harness for vanilla JavaScript frontend unit and integration tests.
  */

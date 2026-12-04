@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! File handler routing, sync rules lookup, and non-`.nom` vault file operations on [`CoreApi`].
 
 use std::collections::{BTreeMap, BTreeSet};

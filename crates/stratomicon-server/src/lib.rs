@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! HTTP API and Model Context Protocol (MCP) server wrapping `stratomicon-core`'s [`CoreApi`].
 
 #![forbid(unsafe_code)]

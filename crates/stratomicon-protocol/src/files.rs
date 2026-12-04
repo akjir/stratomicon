@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Shared wire DTOs for vault files, file handler preferences, and opened file dispatch.
 
 use serde::Serialize;

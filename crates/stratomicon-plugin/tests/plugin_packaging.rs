@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Red-Green-Refactor integration tests for `.nomp` runtime plugin packages, `SemVer` 2.0.0
 //! version precedence, directory-vs-archive parity, and ZIP security bounds.
 

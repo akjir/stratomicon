@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Safe-DOM diagnostic log console builder, line filter/classifier helpers, and viewer controller
  * for the core `app-log` plugin.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Known-vault registry persistence (`config.nom` `section "vaults"`) and safe directory mutations.
 
 use std::collections::BTreeMap;

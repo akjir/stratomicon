@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Compile-time embedded Core plugin assets and atomic runtime materialization.
 //!
 //! Ensures packaged mobile (Android) and standalone desktop builds can always materialize and

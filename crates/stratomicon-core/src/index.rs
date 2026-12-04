@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Disposable `SQLite` index layer with `rayon` parallel `.nom` scanning.
 
 use std::collections::{HashMap, HashSet};

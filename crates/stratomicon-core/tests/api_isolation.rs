@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! External integration tests verifying that consumers interact strictly through [`CoreApi`].
 
 #![forbid(unsafe_code)]

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Viewport rendering for `.nom` Display/Raw views, document header chrome, and non-`.nom` vault file panes.
  */

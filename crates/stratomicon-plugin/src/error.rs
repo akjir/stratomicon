@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Typed domain error definitions for `stratomicon-plugin`.
 
 use std::error::Error;

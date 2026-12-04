@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Immutable compile-time Core plugin whitelist pairing authorized first-party plugin IDs
 //! with their canonical SHA-256 package digests computed during `stratomicon-app` compilation.
 

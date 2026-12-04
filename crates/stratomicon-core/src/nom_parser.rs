@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Single-pass parser converting `.nom` source text into [`NomDocument`].
 
 use crate::error::CoreError;

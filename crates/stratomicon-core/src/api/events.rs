@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Reactive domain event subscriptions, replay, and external file reconciliation on [`CoreApi`].
 
 use crate::api::CoreApi;

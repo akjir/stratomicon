@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Integration tests for Display inline editing, focus/blur and debounced auto-save, and filename-as-title renames.
  */

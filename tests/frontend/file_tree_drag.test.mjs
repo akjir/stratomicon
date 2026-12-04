@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Unit and integration tests for sidepanel drag-and-drop file moves, inline rename with hidden extensions,
  * context-menu action boundaries, and desktop system explorer reveal.

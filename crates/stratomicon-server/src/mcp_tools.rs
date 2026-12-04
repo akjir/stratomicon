@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! MCP tool schema catalog and tool execution dispatch over [`ServerState`].
 //!
 //! Privileged user trust mutations (`set_global_wasm_enabled`, `set_plugin_wasm_approval`)

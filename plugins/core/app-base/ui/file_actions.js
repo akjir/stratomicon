@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Vault file and folder move, sidepanel inline rename (with hidden file extensions),
  * and desktop explorer reveal actions for `app-base`.

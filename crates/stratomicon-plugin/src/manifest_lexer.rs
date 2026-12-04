@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Single-pass quote-aware and comment-aware lexer for `plugin.nom` manifests.
 //!
 //! Follows the Draft v0.1 `.nom` lexical grammar (`#` line comments, `{`, `}`,

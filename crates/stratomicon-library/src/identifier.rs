@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Canonical Stratomicon lowercase ASCII identifier validation and filename slug helpers.
 
 /// Maximum permitted byte length for a Stratomicon identifier.

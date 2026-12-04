@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Unified read-only runtime plugin package source supporting equal unpacked directories
 //! and `.nomp` ZIP archives without temporary disk extraction.
 

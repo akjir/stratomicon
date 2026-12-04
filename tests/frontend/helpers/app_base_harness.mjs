@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Shared test harness for mounting Stratomicon with the core `app-base` workspace plugin
  * and an in-memory fake CoreApi transport.

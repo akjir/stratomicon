@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Plugin discovery, policy, command invocation, and asset delivery HTTP routes.
 
 use axum::body::Bytes;

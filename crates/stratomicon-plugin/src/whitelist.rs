@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! First-party Core plugin SHA-256 allowlist, verification diagnostics, and load reporting.
 
 use std::collections::BTreeMap;

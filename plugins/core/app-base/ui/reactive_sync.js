@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Vault lifecycle snapshots, external-change conflict banners, disk reloads, and reactive CoreEvent handlers.
  */

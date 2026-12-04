@@ -101,4 +101,4 @@ Run fast inner-loop checks (rules, formatting, frontend tests, and static JS typ
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0` (declared in [`Cargo.toml`](Cargo.toml)).
+Licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [`LICENSE`](LICENSE) for details.

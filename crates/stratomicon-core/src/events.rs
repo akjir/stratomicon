@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Bounded, `std`-only domain event bus for `stratomicon-core` state transitions.
 
 use std::collections::VecDeque;

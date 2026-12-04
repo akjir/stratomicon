@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Shared wire DTOs for vault snapshots, vault registries, index statistics, and runtime status.
 
 use serde::Serialize;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Runtime plugin discovery (equal unpacked directories and `.nomp` ZIP archives),
 //! `SemVer` 2.0.0 version precedence, deterministic file-handler routing, bounded asset reading,
 //! and sandboxed command/hook invocation.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Plugin registry loading, trust policy persistence, asset reads, and WASM mediation on [`CoreApi`].
 
 use std::collections::BTreeMap;

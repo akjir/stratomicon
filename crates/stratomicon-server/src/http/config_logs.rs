@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Core and plugin configuration and diagnostic logging HTTP routes.
 
 use std::collections::BTreeMap;

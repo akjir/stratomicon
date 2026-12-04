@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure runtime state, descriptor types, and lexical path validation.
 
 use crate::error::CoreError;

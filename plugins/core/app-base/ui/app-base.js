@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Mandatory core `app-base` visual workspace plugin for Stratomicon.
  * Registers Explorer & Search (Left panel), Obsidian-style Backlinks / Outgoing links / Outline (Right panel),

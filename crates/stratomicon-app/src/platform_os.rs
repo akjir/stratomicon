@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Native OS file/folder choosers and external application handoff backed by Tauri v2 plugins.
 //!
 //! # Platform Support

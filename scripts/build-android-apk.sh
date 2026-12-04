@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+
 set -euo pipefail
 
 # Android APK builder for Stratomicon (Tauri v2 + Gradle).

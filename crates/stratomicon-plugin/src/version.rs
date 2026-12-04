@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Strict Semantic Versioning 2.0.0 parsing and precedence ordering for runtime plugins.
 
 use std::cmp::Ordering;

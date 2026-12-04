@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Pure DOM-free Obsidian-style tab, navigation history, and hierarchical vault file tree model.
  */

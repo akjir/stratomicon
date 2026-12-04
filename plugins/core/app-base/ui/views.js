@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Shared safe-DOM view helpers for file trees, tab strips, quick switcher, inspector panels, and inline toolbars.
  */

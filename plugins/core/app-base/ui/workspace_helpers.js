@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Pure formatting, DOM focus, and layout helpers shared across core `app-base` UI controllers.
  */

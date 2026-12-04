@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Build script for the `stratomicon-app` Tauri v2 shell.
 //!
 //! Watches frontend and bundled Core plugin assets and computes exact canonical SHA-256 digests

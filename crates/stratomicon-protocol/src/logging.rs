@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Shared wire DTOs for structured diagnostic logging snapshots and records.
 
 use serde::Serialize;

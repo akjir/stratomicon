@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Pure `std` FIPS 180-4 SHA-256 cryptographic digest and constant-time comparison helpers.
 
 /// Lowercase hexadecimal ASCII lookup table.

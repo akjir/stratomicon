@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 /**
  * Integration tests for Display resting blocks, templates, drag handles, heading blocks, and scroll-fill states.
  */

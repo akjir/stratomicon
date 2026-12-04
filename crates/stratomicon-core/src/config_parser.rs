@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Single-pass `O(N)` quote-aware lexer, parser, and canonical serializer for `config.nom`.
 
 use std::collections::BTreeMap;

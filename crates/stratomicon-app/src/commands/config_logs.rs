@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
 //! Configuration and diagnostic log IPC commands.
 
 use std::collections::BTreeMap;
