@@ -24,8 +24,9 @@ use crate::dto::{
     ConfigSnapshotDto, CreateDocumentRequestDto, DocumentDetailDto, DocumentFilterDto,
     DocumentSummaryDto, FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto,
     LogSnapshotDto, MovedVaultFileDto, NomDocumentDto, OpenedVaultFileDto, PluginDescriptorDto,
-    RawTextFileDetailDto, RenamedFolderDto, RuntimeStatusDto, VaultBinaryFileDto,
-    VaultFileEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
+    RuntimeStatusDto, VaultBinaryFileDto, VaultFileEntryDto, VaultMutationResultDto,
+    VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 use crate::server_manager::{build_server_status, EmbeddedServerManager, EmbeddedServerStatusDto};
 
@@ -822,6 +823,23 @@ impl AppState {
         Ok(DocumentDetailDto::from(detail))
     }
 
+    /// Saves raw `.nom` text to an existing vault `.nom` file even when syntax or validation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when no vault is open, the path is invalid or missing, or disk persistence fails.
+    pub fn save_raw_nom_file(
+        &self,
+        relative_path: &str,
+        raw_source: &str,
+    ) -> Result<RawNomSaveResultDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let result = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.save_raw_nom_file(relative_path, raw_source)
+        })?;
+        Ok(RawNomSaveResultDto::from(result))
+    }
+
     /// Saves an unmodified plain-text non-`.nom` vault file atomically.
     ///
     /// # Errors
@@ -1011,6 +1029,21 @@ impl AppState {
     pub fn stop_server(&self) -> Result<EmbeddedServerStatusDto, IpcError> {
         self.lock_server()?.stop()?;
         self.get_server_status()
+    }
+
+    /// Validates raw `.nom` text against grammar, bounds, and vault document-ID uniqueness without disk writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when no vault is open, `relative_path` is invalid, or state locking fails.
+    pub fn validate_raw_nom(
+        &self,
+        relative_path: Option<&str>,
+        raw_source: &str,
+    ) -> Result<RawNomValidationDto, IpcError> {
+        let core = self.lock_core()?;
+        let diagnostic = core.validate_raw_nom(relative_path, raw_source)?;
+        Ok(RawNomValidationDto::from(diagnostic))
     }
 
     /// Locks the managed core API instance, mapping mutex poisoning cleanly to [`IpcError::StateUnavailable`].
@@ -2226,6 +2259,58 @@ mod tests {
                 .expect_err("pdf without file:write must be denied")
                 .code(),
             "plugin_permission_denied"
+        );
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn app_state_saves_validates_and_reopens_invalid_nom_file_until_fixed() {
+        let workspace = unique_temp_vault("invalid-nom-ipc");
+        let vault_dir = workspace.join("vault");
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let snapshot = state
+            .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+            .expect("open seeded vault");
+        let target_doc = snapshot.documents[0].clone();
+        let original = state
+            .get_document(&target_doc.id)
+            .expect("load seeded document");
+
+        let broken_source =
+            "document \"doc-broken\" {\n  kind \"note\"\n  block \"blk-1\" text {\n    body \"unterminated\n  }\n}\n";
+        let validation = state
+            .validate_raw_nom(Some(&original.relative_path), broken_source)
+            .expect("validate_raw_nom must succeed");
+        assert!(!validation.valid);
+        let diag = validation
+            .diagnostic
+            .expect("broken source must report diagnostic");
+        assert_eq!(diag.start_line, 4);
+
+        let saved_invalid = state
+            .save_raw_nom_file(&original.relative_path, broken_source)
+            .expect("saving faulty .nom must succeed");
+        let saved_json =
+            serde_json::to_value(&saved_invalid).expect("serialize RawNomSaveResultDto");
+        assert_eq!(saved_json["status"], Value::String("invalid".into()));
+        assert_eq!(saved_json["diagnostic"]["startLine"], Value::from(4));
+
+        let reopened = state
+            .open_vault_file(&original.relative_path, None)
+            .expect("opening broken .nom must return InvalidNom");
+        let reopened_json = serde_json::to_value(&reopened).expect("serialize OpenedVaultFileDto");
+        assert_eq!(reopened_json["kind"], Value::String("invalid_nom".into()));
+        assert_eq!(reopened_json["rawNom"], Value::String(broken_source.into()));
+
+        let recovered = state
+            .save_raw_nom_file(&original.relative_path, &original.raw_nom)
+            .expect("saving repaired .nom must succeed");
+        let recovered_json = serde_json::to_value(&recovered).expect("serialize recovered result");
+        assert_eq!(recovered_json["status"], Value::String("valid".into()));
+        assert_eq!(
+            recovered_json["detail"]["document"]["id"],
+            Value::String(original.document.id)
         );
 
         let _ = fs::remove_dir_all(&workspace);

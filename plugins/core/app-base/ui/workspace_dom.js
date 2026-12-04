@@ -5,6 +5,8 @@
  * Safe-DOM builders for the core `app-base` plugin's viewport, left/right panel views, and quick switcher.
  */
 
+import { buildRawEditorDom } from "./raw_editor.js";
+
 const DISPLAY_BLOCK_ACTIONS = [
     ["text", "Text"],
     ["heading", "Heading"],
@@ -585,12 +587,8 @@ export function buildViewportDom(documentObject, container, createIcon) {
     rawErrorBanner.hidden = true;
     rawPane.appendChild(rawErrorBanner);
 
-    const rawNomEditor = documentObject.createElement("textarea");
-    rawNomEditor.id = "raw-nom-editor";
-    rawNomEditor.className = "raw-nom-editor";
-    rawNomEditor.setAttribute("spellcheck", "false");
-    rawNomEditor.setAttribute("aria-label", "Raw .nom source");
-    rawPane.appendChild(rawNomEditor);
+    const rawEditorElements = buildRawEditorDom(documentObject);
+    rawPane.appendChild(rawEditorElements.rawEditorFrame);
     canvas.appendChild(rawPane);
     workspaceBody.appendChild(canvas);
     workspaceScroll.appendChild(workspaceBody);
@@ -655,8 +653,14 @@ export function buildViewportDom(documentObject, container, createIcon) {
         pluginHostPane,
         rawByteCount,
         rawCursorPosition,
+        rawEditorBackdrop: rawEditorElements.rawEditorBackdrop,
+        rawEditorFrame: rawEditorElements.rawEditorFrame,
+        rawEditorHighlights: rawEditorElements.rawEditorHighlights,
+        rawEditorStage: rawEditorElements.rawEditorStage,
         rawErrorBanner,
-        rawNomEditor,
+        rawLineNumbers: rawEditorElements.rawLineNumbers,
+        rawLineNumbersList: rawEditorElements.rawLineNumbersList,
+        rawNomEditor: rawEditorElements.rawNomEditor,
         rawNote,
         rawPane,
         rawTextFilePane,

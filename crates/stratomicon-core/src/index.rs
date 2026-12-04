@@ -477,21 +477,25 @@ impl VaultIndex {
 
     /// Scans `vault_root` for `.nom` files in parallel using `rayon` and rebuilds the index from scratch.
     ///
+    /// Invalid `.nom` files (syntax, validation, UTF-8, size, or duplicate-ID conflicts after the
+    /// first lexicographical path) are skipped from `SQLite` indexing so vaults stay openable and
+    /// malformed files remain repairable in Raw mode while preserving deterministic rebuild parity.
+    ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] on filesystem errors, `.nom` parse failures, duplicate IDs,
-    /// file-count limit breaches, or `SQLite` failures.
+    /// Returns [`CoreError`] on directory traversal errors, file-count limit breaches, or `SQLite` failures.
     pub fn rebuild_from_vault_directory(
         &mut self,
         vault_root: &Path,
     ) -> Result<IndexStats, CoreError> {
         let discovered_files = discover_nom_files(vault_root)?;
-        let parsed_records: Vec<IndexedFileRecord> = discovered_files
+        let parsed_options: Vec<Option<IndexedFileRecord>> = discovered_files
             .par_iter()
-            .map(read_and_parse_discovered_file)
-            .collect::<Result<Vec<IndexedFileRecord>, CoreError>>()?;
+            .map(read_and_parse_discovered_file_lenient)
+            .collect();
 
-        self.rebuild_from_records(&parsed_records)
+        let valid_records = deduplicate_parsed_records(parsed_options);
+        self.rebuild_from_records(&valid_records)
     }
 
     /// Inserts or replaces a single document's rows inside the `SQLite` index.
@@ -671,6 +675,20 @@ where
         output.push(item.map_err(wrap_sqlite_error)?);
     }
     Ok(output)
+}
+
+/// Retains valid parsed records in deterministic path order, skipping duplicate document IDs.
+fn deduplicate_parsed_records(
+    parsed_options: Vec<Option<IndexedFileRecord>>,
+) -> Vec<IndexedFileRecord> {
+    let mut seen_ids = HashSet::with_capacity(parsed_options.len());
+    let mut valid_records = Vec::with_capacity(parsed_options.len());
+    for record in parsed_options.into_iter().flatten() {
+        if seen_ids.insert(record.document.id.clone()) {
+            valid_records.push(record);
+        }
+    }
+    valid_records
 }
 
 /// Discovers all non-hidden `.nom` files under `vault_root` using an explicit directory stack.
@@ -895,22 +913,19 @@ fn query_count(connection: &Connection, sql: &str) -> Result<usize, CoreError> {
     Ok(usize::try_from(count).unwrap_or(0))
 }
 
-/// Reads a single discovered `.nom` file with a pre-read size bound and parses it deterministically.
-fn read_and_parse_discovered_file(
+/// Reads and parses a single discovered `.nom` file, returning `None` when the file is malformed.
+fn read_and_parse_discovered_file_lenient(
     discovered: &DiscoveredNomFile,
-) -> Result<IndexedFileRecord, CoreError> {
-    let metadata = fs::metadata(&discovered.absolute_path)?;
+) -> Option<IndexedFileRecord> {
+    let metadata = fs::metadata(&discovered.absolute_path).ok()?;
     let file_length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
     if file_length > MAX_NOM_FILE_BYTES {
-        return Err(CoreError::NomFileTooLarge {
-            length: file_length,
-            max_length: MAX_NOM_FILE_BYTES,
-        });
+        return None;
     }
 
-    let source = fs::read_to_string(&discovered.absolute_path)?;
-    let document = parse_nom_document(&source)?;
-    Ok(IndexedFileRecord {
+    let source = fs::read_to_string(&discovered.absolute_path).ok()?;
+    let document = parse_nom_document(&source).ok()?;
+    Some(IndexedFileRecord {
         document,
         relative_path: discovered.relative_path.clone(),
     })
@@ -1148,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_index_rejects_duplicate_document_ids_across_files() {
+    fn sqlite_index_rejects_duplicate_document_ids_and_skips_invalid_or_duplicate_files_on_disk() {
         let temp_root = unique_temp_dir("dup");
         let database_path = temp_root.join(".stratomicon").join(INDEX_FILE_NAME);
         let document = NomDocument {
@@ -1161,12 +1176,36 @@ mod tests {
         let raw = serialize_nom_document(&document).expect("doc must serialize");
         fs::write(temp_root.join("one.nom"), &raw).expect("first file must write");
         fs::write(temp_root.join("two.nom"), &raw).expect("second file must write");
+        fs::write(temp_root.join("broken.nom"), "BROKEN_SYNTAX\n").expect("broken file must write");
 
         let mut index = VaultIndex::open(database_path).expect("index must open");
+        let duplicate_records = vec![
+            IndexedFileRecord {
+                document: document.clone(),
+                relative_path: RelativeNomPath::parse("one.nom").expect("valid path"),
+            },
+            IndexedFileRecord {
+                document,
+                relative_path: RelativeNomPath::parse("two.nom").expect("valid path"),
+            },
+        ];
         assert!(matches!(
-            index.rebuild_from_vault_directory(&temp_root),
+            index.rebuild_from_records(&duplicate_records),
             Err(CoreError::DuplicateDocumentId)
         ));
+
+        let stats = index
+            .rebuild_from_vault_directory(&temp_root)
+            .expect("directory rebuild must skip malformed and duplicate-ID .nom files");
+        assert_eq!(stats.document_count, 1);
+        assert_eq!(
+            index
+                .find_relative_path("doc-duplicate")
+                .expect("lookup must succeed")
+                .map(|path| path.as_str().to_owned()),
+            Some("one.nom".to_owned()),
+            "first lexicographical path must deterministically win duplicate ID"
+        );
 
         let _ = fs::remove_dir_all(&temp_root);
     }

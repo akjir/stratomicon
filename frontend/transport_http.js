@@ -23,6 +23,8 @@ import {
     normalizeOpenedVaultFile,
     normalizePluginDescriptor,
     normalizePluginList,
+    normalizeRawNomSaveResult,
+    normalizeRawNomValidation,
     normalizeRawTextFileDetail,
     normalizeRenamedFolder,
     normalizeRuntimeStatus,
@@ -376,6 +378,13 @@ export function createHttpTransport(configuration) {
             });
             return normalizeDocumentDetail(payload, "http");
         },
+        async saveRawNomFile(relativePath, rawSource) {
+            const payload = await sendJson("POST", "/api/documents/save-raw-file", {
+                rawSource,
+                relativePath,
+            });
+            return normalizeRawNomSaveResult(payload, "http");
+        },
         async saveRawTextFile(relativePath, content) {
             const payload = await sendJson("POST", "/api/files/save-raw-text", {
                 content,
@@ -449,6 +458,13 @@ export function createHttpTransport(configuration) {
         },
         async toggleMaximizeWindow() {
             return { ...BROWSER_WINDOW_STATE };
+        },
+        async validateRawNom(rawSource, relativePath = null) {
+            const payload = await sendJson("POST", "/api/documents/validate-raw", {
+                rawSource,
+                relativePath,
+            });
+            return normalizeRawNomValidation(payload, "http");
         },
     };
 

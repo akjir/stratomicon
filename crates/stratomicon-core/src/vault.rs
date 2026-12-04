@@ -13,8 +13,9 @@ use stratomicon_library::{
 
 use crate::error::CoreError;
 use crate::files::{
-    discover_vault_files, ensure_safe_move_target, prepare_contained_folder_rename,
-    rename_directory_on_disk, RenamedFolder, VaultFileEntry,
+    discover_vault_files, ensure_safe_move_target, extract_file_name,
+    prepare_contained_folder_rename, rename_directory_on_disk, resolve_contained_vault_file,
+    OpenedVaultFile, RenamedFolder, VaultFileEntry,
 };
 use crate::index::{DocumentFilter, VaultIndex, INDEX_FILE_NAME};
 use crate::inline::is_valid_identifier;
@@ -22,11 +23,13 @@ use crate::model::{
     instantiate_from_template, slugify_identifier, BacklinkEntry, BlockPayload, DocumentKind,
     DocumentSummary, IndexStats, NomDocument, OutgoingLinkEntry, QueryBlockResult,
 };
+use crate::nom_diagnostic::{build_nom_diagnostic, NomDiagnostic};
 use crate::nom_lexer::MAX_NOM_FILE_BYTES;
-use crate::nom_parser::parse_nom_document;
+use crate::nom_parser::{find_document_id_span, parse_nom_document, parse_nom_document_detailed};
 use crate::nom_serializer::serialize_nom_document;
 use crate::runtime::{
-    RelativeFolderPath, RelativeNomPath, VaultPath, INTERNAL_METADATA_DIRECTORY, NOM_EXTENSION,
+    RelativeFolderPath, RelativeNomPath, RelativeVaultPath, VaultPath, INTERNAL_METADATA_DIRECTORY,
+    NOM_EXTENSION,
 };
 use crate::starter_vault::seed_starter_vault;
 
@@ -92,6 +95,11 @@ pub(crate) enum ExternalNomReconcile {
         /// Normalized relative `.nom` file path.
         relative_path: String,
     },
+    /// A `.nom` file on disk failed parsing or collided on document ID and was removed from the index.
+    Invalidated {
+        /// Normalized relative `.nom` file path.
+        relative_path: String,
+    },
     /// An existing document identifier appeared at a different `.nom` path.
     Moved {
         /// Stable document identifier.
@@ -109,6 +117,29 @@ pub(crate) enum ExternalNomReconcile {
         document_id: String,
         /// Normalized relative `.nom` file path.
         relative_path: String,
+    },
+}
+
+/// Outcome returned after saving raw `.nom` text directly to an existing vault `.nom` file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RawNomSaveResult {
+    /// File was saved to disk with syntax, validation, or duplicate-ID errors and removed from `SQLite`.
+    Invalid {
+        /// Structured syntax or validation diagnostic with highlight coordinates.
+        diagnostic: NomDiagnostic,
+        /// Exact raw `.nom` text written to disk.
+        raw_nom: String,
+        /// Normalized relative `.nom` file path inside the vault.
+        relative_path: String,
+        /// Aggregate `SQLite` index statistics reflecting the updated vault state.
+        stats: IndexStats,
+        /// Document display title derived from the `.nom` filename stem.
+        title: String,
+    },
+    /// File parsed cleanly, serialized canonically, persisted to disk, and updated `SQLite`.
+    Valid {
+        /// Complete resolved `.nom` document detail.
+        detail: Box<DocumentDetail>,
     },
 }
 
@@ -342,19 +373,69 @@ impl VaultService {
         self.get_document(document_id)
     }
 
+    /// Opens any existing `.nom` file by relative path, returning [`OpenedVaultFile::NativeNom`]
+    /// when valid or [`OpenedVaultFile::InvalidNom`] with a highlightable diagnostic when malformed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the path is unsafe, missing, symlinked, oversized, or unreadable.
+    pub(crate) fn open_nom_file(
+        &self,
+        relative_path: &RelativeNomPath,
+    ) -> Result<OpenedVaultFile, CoreError> {
+        let vault_path = RelativeVaultPath::parse(relative_path.as_str())?;
+        let absolute_path = resolve_contained_vault_file(&self.root_directory, &vault_path)?;
+        let raw_nom = read_bounded_nom_file(&absolute_path)?;
+        let size_bytes = u64::try_from(raw_nom.len()).unwrap_or(u64::MAX);
+
+        match self.validate_nom_for_path(Some(relative_path), &raw_nom)? {
+            Ok(document) => {
+                let backlinks = self.index.get_backlinks(&document.id)?;
+                let outgoing_links = self.index.get_outgoing_links(&document.id)?;
+                let query_results = self.evaluate_query_blocks(&document)?;
+                let stats = self.index.get_stats()?;
+                Ok(OpenedVaultFile::NativeNom {
+                    detail: Box::new(DocumentDetail {
+                        backlinks,
+                        document,
+                        outgoing_links,
+                        query_results,
+                        raw_nom,
+                        relative_path: relative_path.as_str().to_owned(),
+                        stats,
+                        title: relative_path.title().to_owned(),
+                    }),
+                    relative_path: relative_path.as_str().to_owned(),
+                })
+            }
+            Err(diagnostic) => Ok(OpenedVaultFile::InvalidNom {
+                diagnostic,
+                file_name: extract_file_name(relative_path.as_str()),
+                raw_nom,
+                relative_path: relative_path.as_str().to_owned(),
+                size_bytes,
+                title: relative_path.title().to_owned(),
+            }),
+        }
+    }
+
     /// Reconciles an externally created, modified, moved, or deleted `.nom` file against the index.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when reading, parsing, or updating the `SQLite` index fails.
+    /// Returns [`CoreError`] when reading or updating the `SQLite` index fails.
     pub(crate) fn reconcile_external_nom_file(
         &mut self,
         relative_path: &RelativeNomPath,
     ) -> Result<ExternalNomReconcile, CoreError> {
         let absolute_path = self.absolute_path_for(relative_path);
         if absolute_path.is_file() {
-            let raw_nom = read_bounded_nom_file(&absolute_path)?;
-            let document = parse_nom_document(&raw_nom)?;
+            let Ok(raw_nom) = read_bounded_nom_file(&absolute_path) else {
+                return self.invalidate_indexed_path(relative_path);
+            };
+            let Ok(document) = self.validate_nom_for_path(Some(relative_path), &raw_nom)? else {
+                return self.invalidate_indexed_path(relative_path);
+            };
             let previous_path = self.index.find_relative_path(&document.id)?;
             if let Some(previous_id_at_path) = self
                 .index
@@ -520,6 +601,82 @@ impl VaultService {
         self.save_document(&parsed)
     }
 
+    /// Persists raw `.nom` source text to an existing vault `.nom` file even when syntax or
+    /// validation fails, returning either the canonical valid document or a highlightable diagnostic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the path is unsafe, missing, symlinked, exceeds size bounds,
+    /// or disk/index persistence fails.
+    pub fn save_raw_nom_file(
+        &mut self,
+        relative_path: &str,
+        raw_source: &str,
+    ) -> Result<RawNomSaveResult, CoreError> {
+        let validated = RelativeNomPath::parse(relative_path)?;
+        let vault_path = RelativeVaultPath::parse(validated.as_str())?;
+        let absolute_path = resolve_contained_vault_file(&self.root_directory, &vault_path)?;
+        if raw_source.len() > MAX_NOM_FILE_BYTES {
+            return Err(CoreError::NomFileTooLarge {
+                length: raw_source.len(),
+                max_length: MAX_NOM_FILE_BYTES,
+            });
+        }
+
+        let previous_id_at_path = self.index.find_document_id_by_path(validated.as_str())?;
+        match self.validate_nom_for_path(Some(&validated), raw_source)? {
+            Ok(document) => {
+                let serialized = serialize_nom_document(&document)?;
+                write_file_atomically(&absolute_path, &serialized)?;
+                if let Some(previous_id) = previous_id_at_path {
+                    if previous_id != document.id {
+                        self.index.delete_document(&previous_id)?;
+                    }
+                }
+                self.index.upsert_document(&validated, &document)?;
+                let detail = self.get_document(&document.id)?;
+                Ok(RawNomSaveResult::Valid {
+                    detail: Box::new(detail),
+                })
+            }
+            Err(diagnostic) => {
+                write_file_atomically(&absolute_path, raw_source)?;
+                if let Some(previous_id) = previous_id_at_path {
+                    self.index.delete_document(&previous_id)?;
+                }
+                let stats = self.index.get_stats()?;
+                Ok(RawNomSaveResult::Invalid {
+                    diagnostic,
+                    raw_nom: raw_source.to_owned(),
+                    relative_path: validated.as_str().to_owned(),
+                    stats,
+                    title: validated.title().to_owned(),
+                })
+            }
+        }
+    }
+
+    /// Validates raw `.nom` text without modifying disk or `SQLite`, returning a [`NomDiagnostic`]
+    /// on syntax, validation, or duplicate-ID failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `relative_path` is invalid or `SQLite` lookup fails.
+    pub fn validate_raw_nom(
+        &self,
+        relative_path: Option<&str>,
+        raw_source: &str,
+    ) -> Result<Option<NomDiagnostic>, CoreError> {
+        let validated_path = match relative_path {
+            Some(raw_path) => Some(RelativeNomPath::parse(raw_path)?),
+            None => None,
+        };
+        match self.validate_nom_for_path(validated_path.as_ref(), raw_source)? {
+            Ok(_) => Ok(None),
+            Err(diagnostic) => Ok(Some(diagnostic)),
+        }
+    }
+
     /// Returns a full list snapshot and index stats for the currently open vault.
     ///
     /// # Errors
@@ -611,6 +768,45 @@ impl VaultService {
             }
         }
         Ok(results)
+    }
+
+    /// Removes any previously indexed document at `relative_path` after external corruption.
+    fn invalidate_indexed_path(
+        &mut self,
+        relative_path: &RelativeNomPath,
+    ) -> Result<ExternalNomReconcile, CoreError> {
+        if let Some(existing_id) = self
+            .index
+            .find_document_id_by_path(relative_path.as_str())?
+        {
+            self.index.delete_document(&existing_id)?;
+        }
+        Ok(ExternalNomReconcile::Invalidated {
+            relative_path: relative_path.as_str().to_owned(),
+        })
+    }
+
+    /// Validates raw `.nom` text and checks for duplicate document IDs against other vault files.
+    fn validate_nom_for_path(
+        &self,
+        relative_path: Option<&RelativeNomPath>,
+        raw_source: &str,
+    ) -> Result<Result<NomDocument, NomDiagnostic>, CoreError> {
+        let document = match parse_nom_document_detailed(raw_source) {
+            Ok(parsed) => parsed,
+            Err(diagnostic) => return Ok(Err(diagnostic)),
+        };
+
+        if let Some(existing_path) = self.index.find_relative_path(&document.id)? {
+            let same_file = relative_path.is_some_and(|current| current == &existing_path);
+            if !same_file {
+                let id_span = find_document_id_span(raw_source);
+                let diagnostic =
+                    build_nom_diagnostic(raw_source, &CoreError::DuplicateDocumentId, id_span);
+                return Ok(Err(diagnostic));
+            }
+        }
+        Ok(Ok(document))
     }
 
     /// Looks up the relative path for `document_id`, returning [`CoreError::DocumentNotFound`] if absent.

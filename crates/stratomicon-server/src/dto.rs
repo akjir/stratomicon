@@ -9,8 +9,9 @@ pub use stratomicon_protocol::{
     CoreEventEnvelopeDto, CreateDocumentRequestDto, CustomBlockEntryDto, DocumentDetailDto,
     DocumentFilterDto, DocumentSummaryDto, FileHandlerPluginOptionDto, FileHandlerPreferenceDto,
     IndexStatsDto, LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto,
-    MovedVaultFileDto, NomBlockDto, NomDocumentDto, OpenedVaultFileDto, OutgoingLinkEntryDto,
-    PluginDescriptorDto, PropertyEntryDto, QueryBlockResultDto, RawTextFileDetailDto,
-    RenamedFolderDto, RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultEntryDto,
-    VaultFileEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+    MovedVaultFileDto, NomBlockDto, NomDiagnosticDto, NomDocumentDto, OpenedVaultFileDto,
+    OutgoingLinkEntryDto, PluginDescriptorDto, PropertyEntryDto, QueryBlockResultDto,
+    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
+    RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultEntryDto, VaultFileEntryDto,
+    VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };

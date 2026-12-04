@@ -294,7 +294,7 @@ export function renderQuickSwitcherList(container, candidates, selectedIndex, on
  * Renders an Obsidian-style hierarchical folder/file tree with collapsible folders, drag targets, and inline rename.
  * @param {HTMLElement} container File tree container element.
  * @param {VaultTreeRoot} tree Root vault file tree.
- * @param {{ activeDocumentId: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
+ * @param {{ activeDocumentId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
  * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectDocument: (documentId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  */
 export function renderVaultFileTree(container, tree, viewState, callbacks) {
@@ -703,22 +703,27 @@ function buildTreeInlineRenameRow(documentObject, rowSpec, callbacks) {
 }
 
 /**
- * Builds one non-`.nom` vault file leaf button or inline rename row with hidden extension display.
+ * Builds one non-`.nom` or invalid `.nom` vault file leaf button or inline rename row with hidden extension display.
  * @param {Document} documentObject DOM document factory.
- * @param {{ displayName?: string, extension: string, fileName: string, relativePath: string }} fileEntry Non-`.nom` file tree item.
- * @param {{ activeVaultFilePath?: string | null, renamingFilePath?: string | null }} viewState Tree visual state.
+ * @param {{ displayName?: string, extension: string, fileName: string, isInvalidNom?: boolean, relativePath: string }} fileEntry Vault file tree item.
+ * @param {{ activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, renamingFilePath?: string | null }} viewState Tree visual state.
  * @param {{ onCancelRename?: () => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartRename?: (relativePath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  * @returns {HTMLButtonElement | HTMLDivElement}
  */
 function buildTreeVaultFileElement(documentObject, fileEntry, viewState, callbacks) {
     const displayName = fileEntry.displayName || fileEntry.fileName;
-    const isActive = fileEntry.relativePath === (viewState.activeVaultFilePath ?? null);
+    const isInvalidNom = Boolean(fileEntry.isInvalidNom);
+    const isActive =
+        fileEntry.relativePath === (viewState.activeVaultFilePath ?? null) ||
+        fileEntry.relativePath === (viewState.activeInvalidNomPath ?? null);
+    const badgeClassName = isInvalidNom ? "tree-ext-badge tree-error-badge" : "tree-ext-badge";
+    const badgeText = isInvalidNom ? "ERR" : fileEntry.extension || "FILE";
     if (viewState.renamingFilePath === fileEntry.relativePath) {
         return buildTreeInlineRenameRow(
             documentObject,
             {
-                badgeClassName: "tree-ext-badge",
-                badgeText: fileEntry.extension || "FILE",
+                badgeClassName,
+                badgeText,
                 initialName: displayName,
                 isActive,
                 relativePath: fileEntry.relativePath,
@@ -729,11 +734,23 @@ function buildTreeVaultFileElement(documentObject, fileEntry, viewState, callbac
 
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className = isActive ? "tree-file-item tree-file-item-active" : "tree-file-item";
+    const classes = ["tree-file-item"];
+    if (isActive) {
+        classes.push("tree-file-item-active");
+    }
+    if (isInvalidNom) {
+        classes.push("tree-file-item-invalid-nom");
+    }
+    button.className = classes.join(" ");
     button.setAttribute("role", "treeitem");
     button.setAttribute("data-vault-file-path", fileEntry.relativePath);
     button.setAttribute("data-relative-path", fileEntry.relativePath);
-    button.title = fileEntry.relativePath;
+    if (isInvalidNom) {
+        button.setAttribute("data-invalid-nom", "true");
+    }
+    button.title = isInvalidNom
+        ? `${fileEntry.relativePath} (invalid .nom syntax)`
+        : fileEntry.relativePath;
 
     const label = documentObject.createElement("span");
     label.className = "tree-file-label";
@@ -741,8 +758,8 @@ function buildTreeVaultFileElement(documentObject, fileEntry, viewState, callbac
     button.appendChild(label);
 
     const badge = documentObject.createElement("span");
-    badge.className = "tree-ext-badge";
-    badge.textContent = fileEntry.extension || "FILE";
+    badge.className = badgeClassName;
+    badge.textContent = badgeText;
     button.appendChild(badge);
 
     attachTreeFileDragAndKeyListeners(

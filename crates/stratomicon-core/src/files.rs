@@ -21,6 +21,7 @@ use stratomicon_plugin::{
 
 use crate::error::CoreError;
 use crate::model::DocumentSummary;
+use crate::nom_diagnostic::NomDiagnostic;
 use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
 use crate::vault::DocumentDetail;
 
@@ -120,6 +121,21 @@ pub enum OpenedVaultFile {
         size_bytes: u64,
         /// Effective declarative sync rules resolved for this path.
         sync_rules: ResolvedSyncRules,
+    },
+    /// `.nom` file with syntax, validation, or duplicate-ID errors opened directly in Raw mode.
+    InvalidNom {
+        /// Structured syntax or validation diagnostic with exact highlight coordinates.
+        diagnostic: NomDiagnostic,
+        /// Base file name without folder prefix.
+        file_name: String,
+        /// Exact raw `.nom` text read from disk.
+        raw_nom: String,
+        /// Normalized relative `.nom` vault path.
+        relative_path: String,
+        /// File size in bytes on disk.
+        size_bytes: u64,
+        /// Document display title derived from the `.nom` filename stem.
+        title: String,
     },
     /// Native `.nom` document loaded via `stratomicon-core`'s canonical document pipeline.
     NativeNom {
@@ -381,6 +397,55 @@ pub(crate) fn move_non_nom_vault_file(
         document_id: None,
         file_name: extract_file_name(target.as_str()),
         is_nom: false,
+        new_relative_path: target.as_str().to_owned(),
+        old_relative_path: source.as_str().to_owned(),
+        size_bytes,
+    })
+}
+
+/// Moves or renames an unindexed invalid `.nom` file strictly inside `vault_root`.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when either path is non-`.nom`, the source is missing or symlinked,
+/// the target already exists or escapes containment, or the rename fails.
+pub(crate) fn move_unindexed_nom_vault_file(
+    vault_root: &Path,
+    source: &RelativeVaultPath,
+    target: &RelativeVaultPath,
+) -> Result<MovedVaultFile, CoreError> {
+    if !has_nom_extension(source.as_str()) || !has_nom_extension(target.as_str()) {
+        return Err(CoreError::InvalidRelativeNomPath);
+    }
+
+    let source_absolute = resolve_contained_vault_file(vault_root, source)?;
+    if source == target {
+        let size_bytes = fs::metadata(&source_absolute)?.len();
+        return Ok(MovedVaultFile {
+            document: None,
+            document_id: None,
+            file_name: extract_file_name(target.as_str()),
+            is_nom: true,
+            new_relative_path: target.as_str().to_owned(),
+            old_relative_path: source.as_str().to_owned(),
+            size_bytes,
+        });
+    }
+
+    let target_absolute = ensure_safe_move_target(
+        vault_root,
+        &source_absolute,
+        source.as_str(),
+        target.as_str(),
+    )?;
+    fs::rename(&source_absolute, &target_absolute)?;
+    let size_bytes = fs::metadata(&target_absolute)?.len();
+
+    Ok(MovedVaultFile {
+        document: None,
+        document_id: None,
+        file_name: extract_file_name(target.as_str()),
+        is_nom: true,
         new_relative_path: target.as_str().to_owned(),
         old_relative_path: source.as_str().to_owned(),
         size_bytes,

@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Single-pass parser converting `.nom` source text into [`NomDocument`].
+//! Single-pass parser converting `.nom` source text into [`NomDocument`] with exact error spans.
+
+use std::collections::HashSet;
 
 use crate::error::CoreError;
+use crate::inline::is_valid_identifier;
 use crate::model::{
     BlockPayload, CalloutTone, ChecklistItem, CustomBlockEntry, DocumentKind, NomBlock,
     NomDocument, PropertyEntry, QueryBlock, DEFAULT_QUERY_LIMIT, MAX_BLOCKS_PER_DOCUMENT,
     MAX_HEADING_LEVEL, MAX_QUERY_LIMIT, MAX_STATEMENTS_PER_BLOCK, MIN_HEADING_LEVEL,
 };
-use crate::nom_lexer::{tokenize_nom, Token, TokenKind};
+use crate::nom_diagnostic::{build_nom_diagnostic, NomDiagnostic, SourceSpan};
+use crate::nom_lexer::{tokenize_nom_with_spans, Token, TokenKind};
 
 /// Maximum permitted arguments per statement inside a `.nom` document or block.
 pub const MAX_ARGS_PER_STATEMENT: usize = 32;
@@ -17,24 +21,197 @@ pub const MAX_ARGS_PER_STATEMENT: usize = 32;
 /// Maximum permitted brace nesting depth (`document` containing `block`).
 pub const MAX_BLOCK_DEPTH: usize = 2;
 
+/// Mutable accumulator populated while parsing top-level directives inside `document { ... }`.
+struct DocumentBuilder {
+    blocks: Vec<NomBlock>,
+    header_span: SourceSpan,
+    id: String,
+    kind: Option<DocumentKind>,
+    seen_block_ids: HashSet<String>,
+    tags: Vec<String>,
+    template_id: Option<String>,
+}
+
+impl DocumentBuilder {
+    /// Creates an empty builder for a document with the given validated ID and header span.
+    fn new(id: String, header_span: SourceSpan) -> Self {
+        Self {
+            blocks: Vec::new(),
+            header_span,
+            id,
+            kind: None,
+            seen_block_ids: HashSet::new(),
+            tags: Vec::new(),
+            template_id: None,
+        }
+    }
+
+    /// Applies one top-level document directive statement.
+    fn apply_statement(&mut self, statement: &RawStatement) -> Result<(), ParseError> {
+        match statement.keyword.as_str() {
+            "kind" => {
+                let (raw_kind, arg_span) = single_quoted_arg(statement)?;
+                let parsed = DocumentKind::from_str_name(&raw_kind).ok_or(ParseError::new(
+                    CoreError::NomInvalidValue {
+                        line: statement.line,
+                    },
+                    arg_span,
+                ))?;
+                self.kind = Some(parsed);
+                Ok(())
+            }
+            "tags" => {
+                self.tags = all_quoted_args(statement)?;
+                Ok(())
+            }
+            "template" => {
+                let (template_id, arg_span) = single_quoted_arg(statement)?;
+                if !is_valid_identifier(&template_id) {
+                    return Err(ParseError::new(CoreError::InvalidIdentifier, arg_span));
+                }
+                self.template_id = Some(template_id);
+                Ok(())
+            }
+            "title" => {
+                // Accept and ignore legacy `title "..."` directives for backward compatibility.
+                let _ = single_quoted_arg(statement)?;
+                Ok(())
+            }
+            _ => Err(ParseError::new(
+                CoreError::NomUnexpectedToken {
+                    line: statement.line,
+                },
+                statement.span,
+            )),
+        }
+    }
+
+    /// Finalizes and validates the parsed [`NomDocument`].
+    fn build(self) -> Result<NomDocument, ParseError> {
+        let kind = self.kind.ok_or(ParseError::new(
+            CoreError::NomMissingField { field: "kind" },
+            self.header_span,
+        ))?;
+
+        let document = NomDocument {
+            blocks: self.blocks,
+            id: self.id,
+            kind,
+            tags: self.tags,
+            template_id: self.template_id,
+        };
+        document
+            .validate()
+            .map_err(|error| ParseError::new(error, self.header_span))?;
+        Ok(document)
+    }
+}
+
+/// Mutable accumulator populated while parsing directives inside a `heading` block.
+struct HeadingBuilder {
+    continuous: bool,
+    header_span: SourceSpan,
+    level: Option<u8>,
+    numbered: bool,
+    text: Option<String>,
+}
+
+impl HeadingBuilder {
+    /// Creates an empty heading builder with spec defaults (`numbered = false`, `continuous = true`).
+    const fn new(header_span: SourceSpan) -> Self {
+        Self {
+            continuous: true,
+            header_span,
+            level: None,
+            numbered: false,
+            text: None,
+        }
+    }
+
+    /// Applies one directive statement to this heading block under construction.
+    fn apply_statement(&mut self, statement: &RawStatement) -> Result<(), ParseError> {
+        match statement.keyword.as_str() {
+            "continuous" => {
+                self.continuous = parse_bool_arg(statement)?;
+                Ok(())
+            }
+            "level" => {
+                self.level = Some(parse_heading_level_arg(statement)?);
+                Ok(())
+            }
+            "numbered" => {
+                self.numbered = parse_bool_arg(statement)?;
+                Ok(())
+            }
+            "text" => {
+                let (value, _) = single_quoted_arg(statement)?;
+                self.text = Some(value);
+                Ok(())
+            }
+            _ => Err(ParseError::new(
+                CoreError::NomUnexpectedToken {
+                    line: statement.line,
+                },
+                statement.span,
+            )),
+        }
+    }
+
+    /// Finalizes the heading block payload ensuring required `level` and `text` directives exist.
+    fn build(self) -> Result<BlockPayload, ParseError> {
+        let level = self.level.ok_or(ParseError::new(
+            CoreError::NomMissingField { field: "level" },
+            self.header_span,
+        ))?;
+        let text = self.text.ok_or(ParseError::new(
+            CoreError::NomMissingField { field: "text" },
+            self.header_span,
+        ))?;
+        Ok(BlockPayload::Heading {
+            continuous: self.continuous,
+            level,
+            numbered: self.numbered,
+            text,
+        })
+    }
+}
+
+/// Internal parser failure pairing a typed [`CoreError`] with its source byte [`SourceSpan`].
+#[derive(Debug)]
+struct ParseError {
+    error: CoreError,
+    span: SourceSpan,
+}
+
+impl ParseError {
+    /// Creates a new spanned parser error.
+    const fn new(error: CoreError, span: SourceSpan) -> Self {
+        Self { error, span }
+    }
+}
+
 /// Parsed raw directive statement inside a document or block.
 struct RawStatement {
     arguments: Vec<Token>,
     keyword: String,
+    keyword_span: SourceSpan,
     line: usize,
+    span: SourceSpan,
 }
 
 /// Cursor walking a slice of lexed `.nom` tokens in a single pass.
 struct TokenCursor<'a> {
     position: usize,
+    source_len: usize,
     tokens: &'a [Token],
 }
 
 impl<'a> TokenCursor<'a> {
     /// Creates a new cursor positioned at index zero.
-    const fn new(tokens: &'a [Token]) -> Self {
+    const fn new(tokens: &'a [Token], source_len: usize) -> Self {
         Self {
             position: 0,
+            source_len,
             tokens,
         }
     }
@@ -44,21 +221,27 @@ impl<'a> TokenCursor<'a> {
         &mut self,
         token: &Token,
         arguments: &mut Vec<Token>,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<bool, ParseError> {
         match token.kind {
             TokenKind::Bare(_) | TokenKind::Quoted(_) => {
                 if arguments.len() >= MAX_ARGS_PER_STATEMENT {
-                    return Err(CoreError::NomMaxArgsExceeded {
-                        max_arguments: MAX_ARGS_PER_STATEMENT,
-                    });
+                    return Err(ParseError::new(
+                        CoreError::NomMaxArgsExceeded {
+                            max_arguments: MAX_ARGS_PER_STATEMENT,
+                        },
+                        token.span,
+                    ));
                 }
                 arguments.push(token.clone());
                 self.position += 1;
                 Ok(true)
             }
-            TokenKind::LeftBrace => Err(CoreError::NomMaxDepthExceeded {
-                max_depth: MAX_BLOCK_DEPTH,
-            }),
+            TokenKind::LeftBrace => Err(ParseError::new(
+                CoreError::NomMaxDepthExceeded {
+                    max_depth: MAX_BLOCK_DEPTH,
+                },
+                token.span,
+            )),
             TokenKind::Newline => {
                 self.position += 1;
                 Ok(false)
@@ -68,46 +251,58 @@ impl<'a> TokenCursor<'a> {
     }
 
     /// Consumes the next token expecting a bare keyword or identifier.
-    fn expect_bare(&mut self) -> Result<(String, usize), CoreError> {
+    fn expect_bare(&mut self) -> Result<(String, usize, SourceSpan), ParseError> {
         let token = self.next_required()?;
         match &token.kind {
-            TokenKind::Bare(value) => Ok((value.clone(), token.line)),
+            TokenKind::Bare(value) => Ok((value.clone(), token.line, token.span)),
             TokenKind::LeftBrace
             | TokenKind::Newline
             | TokenKind::Quoted(_)
-            | TokenKind::RightBrace => Err(CoreError::NomUnexpectedToken { line: token.line }),
+            | TokenKind::RightBrace => Err(ParseError::new(
+                CoreError::NomUnexpectedToken { line: token.line },
+                token.span,
+            )),
         }
     }
 
     /// Consumes the next token expecting an opening brace `{`.
-    fn expect_left_brace(&mut self) -> Result<(), CoreError> {
+    fn expect_left_brace(&mut self) -> Result<SourceSpan, ParseError> {
         let token = self.next_required()?;
         if token.kind == TokenKind::LeftBrace {
-            Ok(())
+            Ok(token.span)
         } else {
-            Err(CoreError::NomUnexpectedToken { line: token.line })
+            Err(ParseError::new(
+                CoreError::NomUnexpectedToken { line: token.line },
+                token.span,
+            ))
         }
     }
 
     /// Consumes the next token expecting a quoted string literal.
-    fn expect_quoted(&mut self) -> Result<(String, usize), CoreError> {
+    fn expect_quoted(&mut self) -> Result<(String, usize, SourceSpan), ParseError> {
         let token = self.next_required()?;
         match &token.kind {
-            TokenKind::Quoted(value) => Ok((value.clone(), token.line)),
+            TokenKind::Quoted(value) => Ok((value.clone(), token.line, token.span)),
             TokenKind::Bare(_)
             | TokenKind::LeftBrace
             | TokenKind::Newline
-            | TokenKind::RightBrace => Err(CoreError::NomUnexpectedToken { line: token.line }),
+            | TokenKind::RightBrace => Err(ParseError::new(
+                CoreError::NomUnexpectedToken { line: token.line },
+                token.span,
+            )),
         }
     }
 
     /// Consumes the next token expecting a closing brace `}`.
-    fn expect_right_brace(&mut self) -> Result<(), CoreError> {
+    fn expect_right_brace(&mut self) -> Result<SourceSpan, ParseError> {
         let token = self.next_required()?;
         if token.kind == TokenKind::RightBrace {
-            Ok(())
+            Ok(token.span)
         } else {
-            Err(CoreError::NomUnexpectedToken { line: token.line })
+            Err(ParseError::new(
+                CoreError::NomUnexpectedToken { line: token.line },
+                token.span,
+            ))
         }
     }
 
@@ -118,12 +313,28 @@ impl<'a> TokenCursor<'a> {
             .map_or(1, |token| token.line)
     }
 
+    /// Returns a visible span for premature end-of-input errors based on the last meaningful token.
+    fn eof_span(&self) -> SourceSpan {
+        let mut cursor_index = self.position;
+        while cursor_index > 0 {
+            cursor_index -= 1;
+            let token = &self.tokens[cursor_index];
+            if token.kind != TokenKind::Newline {
+                return token.span;
+            }
+        }
+        SourceSpan::new(self.source_len, self.source_len)
+    }
+
     /// Consumes and returns the next token or errors on premature end of input.
-    fn next_required(&mut self) -> Result<&'a Token, CoreError> {
+    fn next_required(&mut self) -> Result<&'a Token, ParseError> {
         let Some(token) = self.tokens.get(self.position) else {
-            return Err(CoreError::NomUnexpectedToken {
-                line: self.last_line(),
-            });
+            return Err(ParseError::new(
+                CoreError::NomUnexpectedToken {
+                    line: self.last_line(),
+                },
+                self.eof_span(),
+            ));
         };
         self.position += 1;
         Ok(token)
@@ -139,18 +350,30 @@ impl<'a> TokenCursor<'a> {
         &mut self,
         keyword: String,
         line: usize,
-    ) -> Result<RawStatement, CoreError> {
+        keyword_span: SourceSpan,
+    ) -> Result<RawStatement, ParseError> {
         let mut arguments = Vec::new();
         while let Some(token) = self.peek() {
             if !self.consume_statement_token(token, &mut arguments)? {
+                let full_span = arguments
+                    .last()
+                    .map_or(keyword_span, |last| keyword_span.merge(last.span));
                 return Ok(RawStatement {
                     arguments,
                     keyword,
+                    keyword_span,
                     line,
+                    span: full_span,
                 });
             }
         }
-        Err(CoreError::NomUnexpectedToken { line })
+        let full_span = arguments
+            .last()
+            .map_or(keyword_span, |last| keyword_span.merge(last.span));
+        Err(ParseError::new(
+            CoreError::NomUnexpectedToken { line },
+            full_span,
+        ))
     }
 
     /// Skips any consecutive line-break tokens at the cursor.
@@ -161,135 +384,22 @@ impl<'a> TokenCursor<'a> {
     }
 }
 
-/// Mutable accumulator populated while parsing top-level directives inside `document { ... }`.
-struct DocumentBuilder {
-    blocks: Vec<NomBlock>,
-    id: String,
-    kind: Option<DocumentKind>,
-    tags: Vec<String>,
-    template_id: Option<String>,
-}
-
-impl DocumentBuilder {
-    /// Creates an empty builder for a document with the given ID.
-    const fn new(id: String) -> Self {
-        Self {
-            blocks: Vec::new(),
-            id,
-            kind: None,
-            tags: Vec::new(),
-            template_id: None,
+/// Locates the source byte span of the `document "<id>"` literal for duplicate-ID diagnostics.
+#[must_use]
+pub(crate) fn find_document_id_span(source: &str) -> SourceSpan {
+    let Ok(tokens) = tokenize_nom_with_spans(source) else {
+        return SourceSpan::new(0, 0);
+    };
+    if let (Some(first), Some(second)) = (tokens.first(), tokens.get(1)) {
+        if matches!(&first.kind, TokenKind::Bare(keyword) if keyword == "document")
+            && matches!(second.kind, TokenKind::Quoted(_))
+        {
+            return second.span;
         }
     }
-
-    /// Applies one top-level document directive statement.
-    fn apply_statement(&mut self, statement: &RawStatement) -> Result<(), CoreError> {
-        match statement.keyword.as_str() {
-            "kind" => {
-                let raw_kind = single_quoted_arg(statement)?;
-                let parsed =
-                    DocumentKind::from_str_name(&raw_kind).ok_or(CoreError::NomInvalidValue {
-                        line: statement.line,
-                    })?;
-                self.kind = Some(parsed);
-                Ok(())
-            }
-            "tags" => {
-                self.tags = all_quoted_args(statement)?;
-                Ok(())
-            }
-            "template" => {
-                self.template_id = Some(single_quoted_arg(statement)?);
-                Ok(())
-            }
-            "title" => {
-                // Accept and ignore legacy `title "..."` directives for backward compatibility.
-                let _ = single_quoted_arg(statement)?;
-                Ok(())
-            }
-            _ => Err(CoreError::NomUnexpectedToken {
-                line: statement.line,
-            }),
-        }
-    }
-
-    /// Finalizes and validates the parsed [`NomDocument`].
-    fn build(self) -> Result<NomDocument, CoreError> {
-        let kind = self
-            .kind
-            .ok_or(CoreError::NomMissingField { field: "kind" })?;
-
-        let document = NomDocument {
-            blocks: self.blocks,
-            id: self.id,
-            kind,
-            tags: self.tags,
-            template_id: self.template_id,
-        };
-        document.validate()?;
-        Ok(document)
-    }
-}
-
-/// Mutable accumulator populated while parsing directives inside a `heading` block.
-struct HeadingBuilder {
-    continuous: bool,
-    level: Option<u8>,
-    numbered: bool,
-    text: Option<String>,
-}
-
-impl HeadingBuilder {
-    /// Creates an empty heading builder with spec defaults (`numbered = false`, `continuous = true`).
-    const fn new() -> Self {
-        Self {
-            continuous: true,
-            level: None,
-            numbered: false,
-            text: None,
-        }
-    }
-
-    /// Applies one directive statement to this heading block under construction.
-    fn apply_statement(&mut self, statement: &RawStatement) -> Result<(), CoreError> {
-        match statement.keyword.as_str() {
-            "continuous" => {
-                self.continuous = parse_bool_arg(statement)?;
-                Ok(())
-            }
-            "level" => {
-                self.level = Some(parse_heading_level_arg(statement)?);
-                Ok(())
-            }
-            "numbered" => {
-                self.numbered = parse_bool_arg(statement)?;
-                Ok(())
-            }
-            "text" => {
-                self.text = Some(single_quoted_arg(statement)?);
-                Ok(())
-            }
-            _ => Err(CoreError::NomUnexpectedToken {
-                line: statement.line,
-            }),
-        }
-    }
-
-    /// Finalizes the heading block payload ensuring required `level` and `text` directives exist.
-    fn build(self) -> Result<BlockPayload, CoreError> {
-        let level = self
-            .level
-            .ok_or(CoreError::NomMissingField { field: "level" })?;
-        let text = self
-            .text
-            .ok_or(CoreError::NomMissingField { field: "text" })?;
-        Ok(BlockPayload::Heading {
-            continuous: self.continuous,
-            level,
-            numbered: self.numbered,
-            text,
-        })
-    }
+    tokens
+        .first()
+        .map_or(SourceSpan::new(0, 0), |token| token.span)
 }
 
 /// Parses a complete `.nom` plain-text document into a validated [`NomDocument`].
@@ -299,32 +409,21 @@ impl HeadingBuilder {
 /// Returns [`CoreError`] when lexical scanning, grammar rules, bounds, or
 /// document invariants fail.
 pub fn parse_nom_document(source: &str) -> Result<NomDocument, CoreError> {
-    let tokens = tokenize_nom(source)?;
-    let mut cursor = TokenCursor::new(&tokens);
+    parse_nom_document_spanned(source).map_err(|parse_error| parse_error.error)
+}
 
-    let (keyword, line) = cursor.expect_bare()?;
-    if keyword != "document" {
-        return Err(CoreError::NomUnexpectedToken { line });
-    }
-    let (document_id, _) = cursor.expect_quoted()?;
-    cursor.expect_left_brace()?;
-
-    let mut builder = DocumentBuilder::new(document_id);
-    parse_document_body(&mut cursor, &mut builder)?;
-    cursor.expect_right_brace()?;
-    cursor.skip_newlines();
-
-    if let Some(trailing) = cursor.peek() {
-        return Err(CoreError::NomUnexpectedToken {
-            line: trailing.line,
-        });
-    }
-
-    builder.build()
+/// Parses a complete `.nom` document returning a structured [`NomDiagnostic`] with highlight range on failure.
+///
+/// # Errors
+///
+/// Returns [`NomDiagnostic`] with exact line, column, and UTF-16 offset coordinates on failure.
+pub fn parse_nom_document_detailed(source: &str) -> Result<NomDocument, NomDiagnostic> {
+    parse_nom_document_spanned(source)
+        .map_err(|parse_error| build_nom_diagnostic(source, &parse_error.error, parse_error.span))
 }
 
 /// Extracts all arguments of a statement as quoted strings.
-fn all_quoted_args(statement: &RawStatement) -> Result<Vec<String>, CoreError> {
+fn all_quoted_args(statement: &RawStatement) -> Result<Vec<String>, ParseError> {
     let mut values = Vec::with_capacity(statement.arguments.len());
     for token in &statement.arguments {
         match &token.kind {
@@ -333,7 +432,10 @@ fn all_quoted_args(statement: &RawStatement) -> Result<Vec<String>, CoreError> {
             | TokenKind::LeftBrace
             | TokenKind::Newline
             | TokenKind::RightBrace => {
-                return Err(CoreError::NomUnexpectedToken { line: token.line });
+                return Err(ParseError::new(
+                    CoreError::NomUnexpectedToken { line: token.line },
+                    token.span,
+                ));
             }
         }
     }
@@ -341,13 +443,16 @@ fn all_quoted_args(statement: &RawStatement) -> Result<Vec<String>, CoreError> {
 }
 
 /// Extracts all arguments of a statement as string representations (quoted or bare).
-fn all_string_args(statement: &RawStatement) -> Result<Vec<String>, CoreError> {
+fn all_string_args(statement: &RawStatement) -> Result<Vec<String>, ParseError> {
     let mut values = Vec::with_capacity(statement.arguments.len());
     for token in &statement.arguments {
         match &token.kind {
             TokenKind::Bare(value) | TokenKind::Quoted(value) => values.push(value.clone()),
             TokenKind::LeftBrace | TokenKind::Newline | TokenKind::RightBrace => {
-                return Err(CoreError::NomUnexpectedToken { line: token.line });
+                return Err(ParseError::new(
+                    CoreError::NomUnexpectedToken { line: token.line },
+                    token.span,
+                ));
             }
         }
     }
@@ -358,97 +463,102 @@ fn all_string_args(statement: &RawStatement) -> Result<Vec<String>, CoreError> {
 fn apply_query_statement(
     query: &mut QueryBlock,
     statement: &RawStatement,
-) -> Result<(), CoreError> {
+) -> Result<(), ParseError> {
     match statement.keyword.as_str() {
         "filter_kind" => {
-            let raw = single_quoted_arg(statement)?;
-            query.filter_kind = Some(DocumentKind::from_str_name(&raw).ok_or(
+            let (raw, arg_span) = single_quoted_arg(statement)?;
+            query.filter_kind = Some(DocumentKind::from_str_name(&raw).ok_or(ParseError::new(
                 CoreError::NomInvalidValue {
                     line: statement.line,
                 },
-            )?);
+                arg_span,
+            ))?);
             Ok(())
         }
         "filter_property" => {
-            let (key, value) = two_quoted_args(statement)?;
+            let (key, key_span, value) = two_quoted_args(statement)?;
+            if !is_valid_identifier(&key) {
+                return Err(ParseError::new(CoreError::InvalidIdentifier, key_span));
+            }
             query.filter_property_key = Some(key);
             query.filter_property_value = Some(value);
             Ok(())
         }
         "filter_tag" => {
-            query.filter_tag = Some(single_quoted_arg(statement)?);
+            let (tag, _) = single_quoted_arg(statement)?;
+            query.filter_tag = Some(tag);
             Ok(())
         }
         "filter_template" => {
-            query.filter_template = Some(single_quoted_arg(statement)?);
+            let (template_id, arg_span) = single_quoted_arg(statement)?;
+            if !is_valid_identifier(&template_id) {
+                return Err(ParseError::new(CoreError::InvalidIdentifier, arg_span));
+            }
+            query.filter_template = Some(template_id);
             Ok(())
         }
         "heading" => {
-            query.heading = single_quoted_arg(statement)?;
+            let (heading, _) = single_quoted_arg(statement)?;
+            query.heading = heading;
             Ok(())
         }
         "limit" => {
             query.limit = parse_limit_arg(statement)?;
             Ok(())
         }
-        _ => Err(CoreError::NomUnexpectedToken {
-            line: statement.line,
-        }),
+        _ => Err(ParseError::new(
+            CoreError::NomUnexpectedToken {
+                line: statement.line,
+            },
+            statement.span,
+        )),
     }
-}
-
-/// Parses a single `block "<id>" <type> { ... }` construct.
-fn parse_block(cursor: &mut TokenCursor<'_>) -> Result<NomBlock, CoreError> {
-    let (block_id, _) = cursor.expect_quoted()?;
-    let (block_type, _) = cursor.expect_bare()?;
-    cursor.expect_left_brace()?;
-
-    let statements = read_block_statements(cursor)?;
-    cursor.expect_right_brace()?;
-
-    let payload = build_block_payload(&block_type, statements)?;
-    Ok(NomBlock {
-        id: block_id,
-        payload,
-    })
 }
 
 /// Converts raw block statements into a typed [`BlockPayload`].
 fn build_block_payload(
     block_type: &str,
+    block_type_span: SourceSpan,
+    header_span: SourceSpan,
     statements: Vec<RawStatement>,
-) -> Result<BlockPayload, CoreError> {
+) -> Result<BlockPayload, ParseError> {
     match block_type {
         "callout" => build_callout_payload(statements),
         "checklist" => build_checklist_payload(statements),
-        "heading" => build_heading_payload(&statements),
+        "heading" => build_heading_payload(header_span, &statements),
         "properties" => build_properties_payload(statements),
         "query" => build_query_payload(&statements),
         "text" => build_text_payload(statements),
-        _ => build_custom_payload(block_type, statements),
+        _ => build_custom_payload(block_type, block_type_span, statements),
     }
 }
 
 /// Builds a `callout` block payload from its parsed statements.
-fn build_callout_payload(statements: Vec<RawStatement>) -> Result<BlockPayload, CoreError> {
+fn build_callout_payload(statements: Vec<RawStatement>) -> Result<BlockPayload, ParseError> {
     let mut body = String::new();
     let mut heading = String::new();
     let mut tone = CalloutTone::Info;
 
     for statement in statements {
         match statement.keyword.as_str() {
-            "body" => body = single_quoted_arg(&statement)?,
-            "heading" => heading = single_quoted_arg(&statement)?,
+            "body" => body = single_quoted_arg(&statement)?.0,
+            "heading" => heading = single_quoted_arg(&statement)?.0,
             "tone" => {
-                let raw_tone = single_quoted_arg(&statement)?;
-                tone = CalloutTone::from_str_name(&raw_tone).ok_or(CoreError::NomInvalidValue {
-                    line: statement.line,
-                })?;
+                let (raw_tone, arg_span) = single_quoted_arg(&statement)?;
+                tone = CalloutTone::from_str_name(&raw_tone).ok_or(ParseError::new(
+                    CoreError::NomInvalidValue {
+                        line: statement.line,
+                    },
+                    arg_span,
+                ))?;
             }
             _ => {
-                return Err(CoreError::NomUnexpectedToken {
-                    line: statement.line,
-                });
+                return Err(ParseError::new(
+                    CoreError::NomUnexpectedToken {
+                        line: statement.line,
+                    },
+                    statement.span,
+                ));
             }
         }
     }
@@ -461,7 +571,7 @@ fn build_callout_payload(statements: Vec<RawStatement>) -> Result<BlockPayload, 
 }
 
 /// Builds a `checklist` block payload from its parsed statements.
-fn build_checklist_payload(statements: Vec<RawStatement>) -> Result<BlockPayload, CoreError> {
+fn build_checklist_payload(statements: Vec<RawStatement>) -> Result<BlockPayload, ParseError> {
     let mut items = Vec::with_capacity(statements.len());
     for statement in statements {
         items.push(parse_checklist_item(&statement)?);
@@ -472,10 +582,23 @@ fn build_checklist_payload(statements: Vec<RawStatement>) -> Result<BlockPayload
 /// Builds a lossless custom block payload for unrecognized block types.
 fn build_custom_payload(
     block_type: &str,
+    block_type_span: SourceSpan,
     statements: Vec<RawStatement>,
-) -> Result<BlockPayload, CoreError> {
+) -> Result<BlockPayload, ParseError> {
+    if !is_valid_identifier(block_type) {
+        return Err(ParseError::new(
+            CoreError::InvalidIdentifier,
+            block_type_span,
+        ));
+    }
     let mut entries = Vec::with_capacity(statements.len());
     for statement in statements {
+        if !is_valid_identifier(&statement.keyword) {
+            return Err(ParseError::new(
+                CoreError::InvalidIdentifier,
+                statement.keyword_span,
+            ));
+        }
         let arguments = all_string_args(&statement)?;
         entries.push(CustomBlockEntry {
             arguments,
@@ -489,8 +612,11 @@ fn build_custom_payload(
 }
 
 /// Builds a `heading` block payload from its parsed statements.
-fn build_heading_payload(statements: &[RawStatement]) -> Result<BlockPayload, CoreError> {
-    let mut builder = HeadingBuilder::new();
+fn build_heading_payload(
+    header_span: SourceSpan,
+    statements: &[RawStatement],
+) -> Result<BlockPayload, ParseError> {
+    let mut builder = HeadingBuilder::new(header_span);
     for statement in statements {
         builder.apply_statement(statement)?;
     }
@@ -498,10 +624,16 @@ fn build_heading_payload(statements: &[RawStatement]) -> Result<BlockPayload, Co
 }
 
 /// Builds a `properties` block payload from its parsed statements.
-fn build_properties_payload(statements: Vec<RawStatement>) -> Result<BlockPayload, CoreError> {
+fn build_properties_payload(statements: Vec<RawStatement>) -> Result<BlockPayload, ParseError> {
     let mut entries = Vec::with_capacity(statements.len());
     for statement in statements {
-        let value = single_quoted_arg(&statement)?;
+        if !is_valid_identifier(&statement.keyword) {
+            return Err(ParseError::new(
+                CoreError::InvalidIdentifier,
+                statement.keyword_span,
+            ));
+        }
+        let (value, _) = single_quoted_arg(&statement)?;
         entries.push(PropertyEntry {
             key: statement.keyword,
             value,
@@ -511,7 +643,7 @@ fn build_properties_payload(statements: Vec<RawStatement>) -> Result<BlockPayloa
 }
 
 /// Builds a `query` block payload from its parsed statements.
-fn build_query_payload(statements: &[RawStatement]) -> Result<BlockPayload, CoreError> {
+fn build_query_payload(statements: &[RawStatement]) -> Result<BlockPayload, ParseError> {
     let mut query = QueryBlock {
         filter_kind: None,
         filter_property_key: None,
@@ -530,48 +662,93 @@ fn build_query_payload(statements: &[RawStatement]) -> Result<BlockPayload, Core
 }
 
 /// Builds a `text` block payload from its parsed statements.
-fn build_text_payload(statements: Vec<RawStatement>) -> Result<BlockPayload, CoreError> {
+fn build_text_payload(statements: Vec<RawStatement>) -> Result<BlockPayload, ParseError> {
     let mut body = String::new();
     for statement in statements {
         if statement.keyword != "body" {
-            return Err(CoreError::NomUnexpectedToken {
-                line: statement.line,
-            });
+            return Err(ParseError::new(
+                CoreError::NomUnexpectedToken {
+                    line: statement.line,
+                },
+                statement.span,
+            ));
         }
-        body = single_quoted_arg(&statement)?;
+        body = single_quoted_arg(&statement)?.0;
     }
     Ok(BlockPayload::Text { body })
 }
 
-/// Parses a single bare boolean (`true` or `false`) directive argument.
-fn parse_bool_arg(statement: &RawStatement) -> Result<bool, CoreError> {
-    if statement.arguments.len() != 1 {
-        return Err(CoreError::NomUnexpectedToken {
-            line: statement.line,
-        });
+/// Parses a single `block "<id>" <type> { ... }` construct.
+fn parse_block(
+    cursor: &mut TokenCursor<'_>,
+    block_keyword_span: SourceSpan,
+    seen_block_ids: &mut HashSet<String>,
+) -> Result<NomBlock, ParseError> {
+    let (block_id, _, block_id_span) = cursor.expect_quoted()?;
+    if !is_valid_identifier(&block_id) {
+        return Err(ParseError::new(CoreError::InvalidIdentifier, block_id_span));
     }
-    match &statement.arguments[0].kind {
+    if !seen_block_ids.insert(block_id.clone()) {
+        return Err(ParseError::new(
+            CoreError::NomDuplicateBlockId,
+            block_id_span,
+        ));
+    }
+
+    let (block_type, _, block_type_span) = cursor.expect_bare()?;
+    let header_span = block_keyword_span.merge(block_type_span);
+    let _ = cursor.expect_left_brace()?;
+
+    let statements = read_block_statements(cursor)?;
+    let _ = cursor.expect_right_brace()?;
+
+    let payload = build_block_payload(&block_type, block_type_span, header_span, statements)?;
+    Ok(NomBlock {
+        id: block_id,
+        payload,
+    })
+}
+
+/// Parses a single bare boolean (`true` or `false`) directive argument.
+fn parse_bool_arg(statement: &RawStatement) -> Result<bool, ParseError> {
+    if statement.arguments.len() != 1 {
+        return Err(ParseError::new(
+            CoreError::NomUnexpectedToken {
+                line: statement.line,
+            },
+            statement.span,
+        ));
+    }
+    let argument = &statement.arguments[0];
+    match &argument.kind {
         TokenKind::Bare(flag) if flag == "true" => Ok(true),
         TokenKind::Bare(flag) if flag == "false" => Ok(false),
         TokenKind::Bare(_)
         | TokenKind::LeftBrace
         | TokenKind::Newline
         | TokenKind::Quoted(_)
-        | TokenKind::RightBrace => Err(CoreError::NomInvalidValue {
-            line: statement.line,
-        }),
+        | TokenKind::RightBrace => Err(ParseError::new(
+            CoreError::NomInvalidValue {
+                line: statement.line,
+            },
+            argument.span,
+        )),
     }
 }
 
 /// Parses a single `item <true|false> "<text>"` statement.
-fn parse_checklist_item(statement: &RawStatement) -> Result<ChecklistItem, CoreError> {
+fn parse_checklist_item(statement: &RawStatement) -> Result<ChecklistItem, ParseError> {
     if statement.keyword != "item" || statement.arguments.len() != 2 {
-        return Err(CoreError::NomUnexpectedToken {
-            line: statement.line,
-        });
+        return Err(ParseError::new(
+            CoreError::NomUnexpectedToken {
+                line: statement.line,
+            },
+            statement.span,
+        ));
     }
 
-    let done = match &statement.arguments[0].kind {
+    let flag_token = &statement.arguments[0];
+    let done = match &flag_token.kind {
         TokenKind::Bare(flag) if flag == "true" => true,
         TokenKind::Bare(flag) if flag == "false" => false,
         TokenKind::Bare(_)
@@ -579,18 +756,25 @@ fn parse_checklist_item(statement: &RawStatement) -> Result<ChecklistItem, CoreE
         | TokenKind::Newline
         | TokenKind::Quoted(_)
         | TokenKind::RightBrace => {
-            return Err(CoreError::NomInvalidValue {
-                line: statement.line,
-            });
+            return Err(ParseError::new(
+                CoreError::NomInvalidValue {
+                    line: statement.line,
+                },
+                flag_token.span,
+            ));
         }
     };
 
-    let text = match &statement.arguments[1].kind {
+    let text_token = &statement.arguments[1];
+    let text = match &text_token.kind {
         TokenKind::Quoted(value) => value.clone(),
         TokenKind::Bare(_) | TokenKind::LeftBrace | TokenKind::Newline | TokenKind::RightBrace => {
-            return Err(CoreError::NomUnexpectedToken {
-                line: statement.line,
-            });
+            return Err(ParseError::new(
+                CoreError::NomUnexpectedToken {
+                    line: statement.line,
+                },
+                text_token.span,
+            ));
         }
     };
 
@@ -601,7 +785,7 @@ fn parse_checklist_item(statement: &RawStatement) -> Result<ChecklistItem, CoreE
 fn parse_document_body(
     cursor: &mut TokenCursor<'_>,
     builder: &mut DocumentBuilder,
-) -> Result<(), CoreError> {
+) -> Result<(), ParseError> {
     loop {
         cursor.skip_newlines();
         let Some(token) = cursor.peek() else {
@@ -619,75 +803,143 @@ fn parse_document_body(
 fn parse_document_item(
     cursor: &mut TokenCursor<'_>,
     builder: &mut DocumentBuilder,
-) -> Result<(), CoreError> {
-    let (keyword, line) = cursor.expect_bare()?;
+) -> Result<(), ParseError> {
+    let (keyword, line, keyword_span) = cursor.expect_bare()?;
     if keyword == "block" {
         if builder.blocks.len() >= MAX_BLOCKS_PER_DOCUMENT {
-            return Err(CoreError::NomMaxBlocksExceeded {
-                max_blocks: MAX_BLOCKS_PER_DOCUMENT,
-            });
+            return Err(ParseError::new(
+                CoreError::NomMaxBlocksExceeded {
+                    max_blocks: MAX_BLOCKS_PER_DOCUMENT,
+                },
+                keyword_span,
+            ));
         }
-        let block = parse_block(cursor)?;
+        let block = parse_block(cursor, keyword_span, &mut builder.seen_block_ids)?;
         builder.blocks.push(block);
         return Ok(());
     }
 
-    let statement = cursor.read_statement_arguments(keyword, line)?;
+    let statement = cursor.read_statement_arguments(keyword, line, keyword_span)?;
     builder.apply_statement(&statement)
 }
 
 /// Parses a `level <1..=6>` directive argument for a `heading` building block.
-fn parse_heading_level_arg(statement: &RawStatement) -> Result<u8, CoreError> {
+fn parse_heading_level_arg(statement: &RawStatement) -> Result<u8, ParseError> {
     if statement.arguments.len() != 1 {
-        return Err(CoreError::NomUnexpectedToken {
-            line: statement.line,
-        });
+        return Err(ParseError::new(
+            CoreError::NomUnexpectedToken {
+                line: statement.line,
+            },
+            statement.span,
+        ));
     }
-    let TokenKind::Bare(raw_level) = &statement.arguments[0].kind else {
-        return Err(CoreError::NomInvalidHeadingLevel {
-            line: statement.line,
-        });
+    let argument = &statement.arguments[0];
+    let TokenKind::Bare(raw_level) = &argument.kind else {
+        return Err(ParseError::new(
+            CoreError::NomInvalidHeadingLevel {
+                line: statement.line,
+            },
+            argument.span,
+        ));
     };
-    let parsed = raw_level
-        .parse::<u8>()
-        .map_err(|_| CoreError::NomInvalidHeadingLevel {
-            line: statement.line,
-        })?;
+    let parsed = raw_level.parse::<u8>().map_err(|_| {
+        ParseError::new(
+            CoreError::NomInvalidHeadingLevel {
+                line: statement.line,
+            },
+            argument.span,
+        )
+    })?;
     if !(MIN_HEADING_LEVEL..=MAX_HEADING_LEVEL).contains(&parsed) {
-        return Err(CoreError::NomInvalidHeadingLevel {
-            line: statement.line,
-        });
+        return Err(ParseError::new(
+            CoreError::NomInvalidHeadingLevel {
+                line: statement.line,
+            },
+            argument.span,
+        ));
     }
     Ok(parsed)
 }
 
 /// Parses a `limit <1..=200>` statement argument.
-fn parse_limit_arg(statement: &RawStatement) -> Result<u32, CoreError> {
+fn parse_limit_arg(statement: &RawStatement) -> Result<u32, ParseError> {
     if statement.arguments.len() != 1 {
-        return Err(CoreError::NomUnexpectedToken {
-            line: statement.line,
-        });
+        return Err(ParseError::new(
+            CoreError::NomUnexpectedToken {
+                line: statement.line,
+            },
+            statement.span,
+        ));
     }
-    let TokenKind::Bare(raw_number) = &statement.arguments[0].kind else {
-        return Err(CoreError::NomInvalidValue {
-            line: statement.line,
-        });
+    let argument = &statement.arguments[0];
+    let TokenKind::Bare(raw_number) = &argument.kind else {
+        return Err(ParseError::new(
+            CoreError::NomInvalidValue {
+                line: statement.line,
+            },
+            argument.span,
+        ));
     };
-    let parsed = raw_number
-        .parse::<u32>()
-        .map_err(|_| CoreError::NomInvalidValue {
-            line: statement.line,
-        })?;
+    let parsed = raw_number.parse::<u32>().map_err(|_| {
+        ParseError::new(
+            CoreError::NomInvalidValue {
+                line: statement.line,
+            },
+            argument.span,
+        )
+    })?;
     if parsed == 0 || parsed > MAX_QUERY_LIMIT {
-        return Err(CoreError::NomInvalidValue {
-            line: statement.line,
-        });
+        return Err(ParseError::new(
+            CoreError::NomInvalidValue {
+                line: statement.line,
+            },
+            argument.span,
+        ));
     }
     Ok(parsed)
 }
 
+/// Core single-pass parser returning either a validated [`NomDocument`] or a spanned [`ParseError`].
+fn parse_nom_document_spanned(source: &str) -> Result<NomDocument, ParseError> {
+    let tokens = tokenize_nom_with_spans(source)
+        .map_err(|lex_error| ParseError::new(lex_error.error, lex_error.span))?;
+    let mut cursor = TokenCursor::new(&tokens, source.len());
+
+    let (keyword, line, keyword_span) = cursor.expect_bare()?;
+    if keyword != "document" {
+        return Err(ParseError::new(
+            CoreError::NomUnexpectedToken { line },
+            keyword_span,
+        ));
+    }
+    let (document_id, _, document_id_span) = cursor.expect_quoted()?;
+    if !is_valid_identifier(&document_id) {
+        return Err(ParseError::new(
+            CoreError::InvalidIdentifier,
+            document_id_span,
+        ));
+    }
+    let _ = cursor.expect_left_brace()?;
+
+    let mut builder = DocumentBuilder::new(document_id, keyword_span.merge(document_id_span));
+    parse_document_body(&mut cursor, &mut builder)?;
+    let _ = cursor.expect_right_brace()?;
+    cursor.skip_newlines();
+
+    if let Some(trailing) = cursor.peek() {
+        return Err(ParseError::new(
+            CoreError::NomUnexpectedToken {
+                line: trailing.line,
+            },
+            trailing.span,
+        ));
+    }
+
+    builder.build()
+}
+
 /// Reads all statements inside a `block { ... }` body enforcing [`MAX_STATEMENTS_PER_BLOCK`].
-fn read_block_statements(cursor: &mut TokenCursor<'_>) -> Result<Vec<RawStatement>, CoreError> {
+fn read_block_statements(cursor: &mut TokenCursor<'_>) -> Result<Vec<RawStatement>, ParseError> {
     let mut statements = Vec::new();
     loop {
         cursor.skip_newlines();
@@ -698,63 +950,87 @@ fn read_block_statements(cursor: &mut TokenCursor<'_>) -> Result<Vec<RawStatemen
             break;
         }
         if token.kind == TokenKind::LeftBrace {
-            return Err(CoreError::NomMaxDepthExceeded {
-                max_depth: MAX_BLOCK_DEPTH,
-            });
+            return Err(ParseError::new(
+                CoreError::NomMaxDepthExceeded {
+                    max_depth: MAX_BLOCK_DEPTH,
+                },
+                token.span,
+            ));
         }
         if statements.len() >= MAX_STATEMENTS_PER_BLOCK {
-            return Err(CoreError::NomMaxStatementsExceeded {
-                max_statements: MAX_STATEMENTS_PER_BLOCK,
-            });
+            return Err(ParseError::new(
+                CoreError::NomMaxStatementsExceeded {
+                    max_statements: MAX_STATEMENTS_PER_BLOCK,
+                },
+                token.span,
+            ));
         }
-        let (keyword, line) = cursor.expect_bare()?;
-        let statement = cursor.read_statement_arguments(keyword, line)?;
+        let (keyword, line, keyword_span) = cursor.expect_bare()?;
+        let statement = cursor.read_statement_arguments(keyword, line, keyword_span)?;
         statements.push(statement);
     }
     Ok(statements)
 }
 
-/// Extracts exactly one quoted string argument from a statement.
-fn single_quoted_arg(statement: &RawStatement) -> Result<String, CoreError> {
+/// Extracts exactly one quoted string argument and its span from a statement.
+fn single_quoted_arg(statement: &RawStatement) -> Result<(String, SourceSpan), ParseError> {
     if statement.arguments.len() != 1 {
-        return Err(CoreError::NomUnexpectedToken {
-            line: statement.line,
-        });
-    }
-    match &statement.arguments[0].kind {
-        TokenKind::Quoted(value) => Ok(value.clone()),
-        TokenKind::Bare(_) | TokenKind::LeftBrace | TokenKind::Newline | TokenKind::RightBrace => {
-            Err(CoreError::NomUnexpectedToken {
+        return Err(ParseError::new(
+            CoreError::NomUnexpectedToken {
                 line: statement.line,
-            })
+            },
+            statement.span,
+        ));
+    }
+    let argument = &statement.arguments[0];
+    match &argument.kind {
+        TokenKind::Quoted(value) => Ok((value.clone(), argument.span)),
+        TokenKind::Bare(_) | TokenKind::LeftBrace | TokenKind::Newline | TokenKind::RightBrace => {
+            Err(ParseError::new(
+                CoreError::NomUnexpectedToken {
+                    line: statement.line,
+                },
+                argument.span,
+            ))
         }
     }
 }
 
-/// Extracts exactly two quoted string arguments from a statement.
-fn two_quoted_args(statement: &RawStatement) -> Result<(String, String), CoreError> {
+/// Extracts exactly two quoted string arguments (returning the first key's span) from a statement.
+fn two_quoted_args(statement: &RawStatement) -> Result<(String, SourceSpan, String), ParseError> {
     if statement.arguments.len() != 2 {
-        return Err(CoreError::NomUnexpectedToken {
-            line: statement.line,
-        });
+        return Err(ParseError::new(
+            CoreError::NomUnexpectedToken {
+                line: statement.line,
+            },
+            statement.span,
+        ));
     }
-    let first = match &statement.arguments[0].kind {
+    let first_token = &statement.arguments[0];
+    let first = match &first_token.kind {
         TokenKind::Quoted(value) => value.clone(),
         TokenKind::Bare(_) | TokenKind::LeftBrace | TokenKind::Newline | TokenKind::RightBrace => {
-            return Err(CoreError::NomUnexpectedToken {
-                line: statement.line,
-            });
+            return Err(ParseError::new(
+                CoreError::NomUnexpectedToken {
+                    line: statement.line,
+                },
+                first_token.span,
+            ));
         }
     };
-    let second = match &statement.arguments[1].kind {
+    let second_token = &statement.arguments[1];
+    let second = match &second_token.kind {
         TokenKind::Quoted(value) => value.clone(),
         TokenKind::Bare(_) | TokenKind::LeftBrace | TokenKind::Newline | TokenKind::RightBrace => {
-            return Err(CoreError::NomUnexpectedToken {
-                line: statement.line,
-            });
+            return Err(ParseError::new(
+                CoreError::NomUnexpectedToken {
+                    line: statement.line,
+                },
+                second_token.span,
+            ));
         }
     };
-    Ok((first, second))
+    Ok((first, first_token.span, second))
 }
 
 #[cfg(test)]
@@ -808,6 +1084,12 @@ document "doc-welcome" {
     }
 }
 "#;
+
+    fn extract_utf16_slice(source: &str, diagnostic: &NomDiagnostic) -> String {
+        let units: Vec<u16> = source.encode_utf16().collect();
+        String::from_utf16(&units[diagnostic.start_offset..diagnostic.end_offset])
+            .expect("UTF-16 range must decode cleanly")
+    }
 
     #[test]
     fn parser_parses_document_header_and_core_blocks() {
@@ -1136,5 +1418,83 @@ document "doc-headings" {
             parse_nom_document(unknown_directive),
             Err(CoreError::NomUnexpectedToken { line: 6 })
         ));
+    }
+
+    #[test]
+    fn detailed_parser_pinpoints_exact_ranges_across_syntax_and_semantic_errors() {
+        let cases: Vec<(&str, &str, usize, &str)> = vec![
+            (
+                "document \"doc-1\" {\n    kind \"invalid_kind\"\n}\n",
+                "nom_invalid_value",
+                2,
+                "\"invalid_kind\"",
+            ),
+            (
+                "document \"doc-1\" {\n    kind \"note\";\n}\n",
+                "nom_unexpected_token",
+                2,
+                ";",
+            ),
+            (
+                "document \"doc-1\" {\n    kind \"note\"\n    unknown_dir \"val\"\n}\n",
+                "nom_unexpected_token",
+                3,
+                "unknown_dir \"val\"",
+            ),
+            (
+                "document \"doc-1\" {\n    block \"b1\" text {\n        body \"ok\"\n    }\n}\n",
+                "nom_missing_field",
+                1,
+                "document \"doc-1\"",
+            ),
+            (
+                "document \"Bad ID\" {\n    kind \"note\"\n}\n",
+                "invalid_identifier",
+                1,
+                "\"Bad ID\"",
+            ),
+            (
+                "document \"doc-1\" {\n    kind \"note\"\n    block \"b1\" text {\n        body \"a\"\n    }\n    block \"b1\" text {\n        body \"b\"\n    }\n}\n",
+                "nom_duplicate_block_id",
+                6,
+                "\"b1\"",
+            ),
+            (
+                "document \"doc-1\" {\n    kind \"note\"\n    block \"b1\" heading {\n        level 99\n        text \"Hi\"\n    }\n}\n",
+                "nom_invalid_heading_level",
+                4,
+                "99",
+            ),
+            (
+                "document \"doc-1\" {\n    kind \"note\"\n    block \"b1\" text {\n        body \"unterminated\n    }\n}\n",
+                "nom_control_character",
+                4,
+                "\"unterminated",
+            ),
+            (
+                "document \"doc-1\" {\n    kind \"note\"\n    block \"b1\" properties {\n        BadKey \"val\"\n    }\n}\n",
+                "invalid_identifier",
+                4,
+                "BadKey",
+            ),
+            (
+                "document \"doc-1\" {\n    kind \"note\"\n",
+                "nom_unexpected_token",
+                2,
+                "\"note\"",
+            ),
+        ];
+
+        for (source, expected_code, expected_line, expected_slice) in cases {
+            let diagnostic =
+                parse_nom_document_detailed(source).expect_err("invalid .nom must return error");
+            assert_eq!(diagnostic.code, expected_code, "code for:\n{source}");
+            assert_eq!(diagnostic.start_line, expected_line, "line for:\n{source}");
+            assert_eq!(
+                extract_utf16_slice(source, &diagnostic),
+                expected_slice,
+                "highlighted slice mismatch for:\n{source}"
+            );
+        }
     }
 }

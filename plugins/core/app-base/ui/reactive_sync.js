@@ -62,9 +62,12 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     }
     const { state } = runtime;
     clearReactiveRefreshTimer(runtime);
+    controllers.save.clearRawValidationTimer();
     hideExternalChangeBanner(runtime);
     runtime.fileDragController?.cancel();
     state.vaultGeneration += 1;
+    state.activeInvalidNom = null;
+    state.activeNomDiagnostic = null;
     state.renamingFilePath = null;
     state.renamingFolderPath = null;
     state.isCommittingRename = false;
@@ -81,10 +84,18 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
         state.allDocuments.find((entry) => entry.id === "doc-welcome") ??
         state.allDocuments[0] ??
         null;
+    const firstInvalidNom =
+        preferred === null
+            ? state.vaultFiles.find((entry) => entry?.isNom && !entry.documentId) ?? null
+            : null;
     if (preferred !== null) {
         state.activeDetail = null;
         state.draftDocument = null;
         await controllers.navigation.openDocumentById(preferred.id, null);
+    } else if (firstInvalidNom !== null) {
+        state.activeDetail = null;
+        state.draftDocument = null;
+        await controllers.navigation.openVaultFileByPath(firstInvalidNom.relativePath);
     } else {
         await controllers.navigation.loadActiveTabFromBackend(false);
     }
@@ -207,8 +218,13 @@ function handleCoreFileChanged(runtime, controllers, envelope) {
     const { state } = runtime;
     const relativePath = envelope?.event?.relativePath ?? null;
     const changeKind = envelope?.event?.changeKind ?? null;
+    const isOwnUiSave = envelope?.source === "ui";
     const isActiveFile =
         relativePath !== null && state.activeVaultFile?.relativePath === relativePath;
+    const isActiveInvalidNom =
+        relativePath !== null && state.activeInvalidNom?.relativePath === relativePath;
+    const isActiveNomDoc =
+        relativePath !== null && state.activeDetail?.relativePath === relativePath;
     if (isActiveFile && changeKind === "deleted") {
         controllers.save.clearAutoSaveTimer();
         controllers.renderer.disposeActivePluginHost();
@@ -219,7 +235,20 @@ function handleCoreFileChanged(runtime, controllers, envelope) {
         scheduleReactiveSync(runtime, controllers);
         return;
     }
-    scheduleReactiveSync(runtime, controllers, { refreshActiveFile: isActiveFile });
+    if (isActiveInvalidNom && changeKind === "deleted") {
+        controllers.save.clearAutoSaveTimer();
+        controllers.save.clearRawValidationTimer();
+        state.activeInvalidNom = null;
+        state.activeNomDiagnostic = null;
+        hideExternalChangeBanner(runtime);
+        controllers.renderer.renderActiveWorkspace();
+        scheduleReactiveSync(runtime, controllers);
+        return;
+    }
+    scheduleReactiveSync(runtime, controllers, {
+        refreshActiveDoc: (isActiveInvalidNom || isActiveNomDoc) && !isOwnUiSave,
+        refreshActiveFile: isActiveFile && !isOwnUiSave,
+    });
 }
 
 /**
@@ -236,7 +265,11 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
         typeof oldRelativePath === "string" &&
         typeof newRelativePath === "string" &&
         state.activeVaultFile?.relativePath === oldRelativePath;
-    const isOwnUiMove = envelope?.source === "ui" && isActiveFile;
+    const isActiveInvalidNom =
+        typeof oldRelativePath === "string" &&
+        typeof newRelativePath === "string" &&
+        state.activeInvalidNom?.relativePath === oldRelativePath;
+    const isOwnUiMove = envelope?.source === "ui" && (isActiveFile || isActiveInvalidNom);
 
     if (typeof oldRelativePath === "string" && typeof newRelativePath === "string") {
         const tabsChanged = updateVaultFilePathInWorkspace(
@@ -258,12 +291,21 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
             }
             state.activeVaultFile = nextActiveFile;
             controllers.navigation.pushTabsToShell();
+        } else if (isActiveInvalidNom) {
+            state.activeInvalidNom = {
+                ...state.activeInvalidNom,
+                fileName: extractVaultFileName(newRelativePath),
+                relativePath: newRelativePath,
+                title: extractTitleFromRelativePath(newRelativePath),
+            };
+            controllers.renderer.syncDocumentChrome(false);
         } else if (tabsChanged) {
             controllers.navigation.pushTabsToShell();
         }
     }
 
     scheduleReactiveSync(runtime, controllers, {
+        refreshActiveDoc: isActiveInvalidNom && !isOwnUiMove,
         refreshActiveFile: isActiveFile && !isOwnUiMove,
     });
 }
@@ -307,16 +349,51 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
         oldRelativePath,
         newRelativePath
     );
+    const activeInvalidNomInside = rewriteActiveInvalidNomForFolderRename(
+        runtime,
+        oldRelativePath,
+        newRelativePath
+    );
 
-    if (activeFileInside || tabsChanged) {
+    if (activeFileInside || activeInvalidNomInside || tabsChanged) {
         controllers.navigation.pushTabsToShell();
     }
 
     scheduleReactiveSync(runtime, controllers, {
-        refreshActiveDoc: activeDocInside && !isOwnUiRename,
+        refreshActiveDoc: (activeDocInside || activeInvalidNomInside) && !isOwnUiRename,
         refreshActiveFile: activeFileInside && !isOwnUiRename,
         refreshActiveLinks: !activeDocInside && state.activeDetail !== null && !isOwnUiRename,
     });
+}
+
+/**
+ * Rewrites `state.activeInvalidNom.relativePath` and viewport path chrome when inside a renamed folder.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} oldRelativePath Previous normalized relative folder path.
+ * @param {string} newRelativePath Updated normalized relative folder path.
+ * @returns {boolean}
+ */
+function rewriteActiveInvalidNomForFolderRename(runtime, oldRelativePath, newRelativePath) {
+    const { elements, state } = runtime;
+    if (state.activeInvalidNom === null) {
+        return false;
+    }
+    const rewrittenPath = rewriteFolderPrefix(
+        state.activeInvalidNom.relativePath,
+        oldRelativePath,
+        newRelativePath
+    );
+    if (rewrittenPath === null) {
+        return false;
+    }
+    state.activeInvalidNom = {
+        ...state.activeInvalidNom,
+        relativePath: rewrittenPath,
+    };
+    if (elements.viewport) {
+        elements.viewport.docPathButton.textContent = rewrittenPath;
+    }
+    return true;
 }
 
 /**
@@ -392,7 +469,8 @@ function handleCoreIndexRebuilt(runtime, controllers, envelope) {
         controllers.save.refreshStatsBar();
     }
     scheduleReactiveSync(runtime, controllers, {
-        refreshActiveDoc: runtime.state.activeDetail !== null,
+        refreshActiveDoc:
+            runtime.state.activeDetail !== null || runtime.state.activeInvalidNom !== null,
     });
 }
 
@@ -407,7 +485,7 @@ async function handleIndexRebuiltEvent(runtime, controllers, payload) {
     runtime.state.stats = payload.stats;
     controllers.save.refreshStatsBar();
     await controllers.save.refreshCatalogAndStats();
-    if (runtime.state.activeDetail !== null) {
+    if (runtime.state.activeDetail !== null || runtime.state.activeInvalidNom !== null) {
         await controllers.navigation.loadActiveTabFromBackend(false);
     }
 }
@@ -493,6 +571,7 @@ function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("plugins:changed", () => handlePluginsChangedEvent(runtime, controllers)),
         shell.on("core:vault:closing", () => {
             controllers.save.clearAutoSaveTimer();
+            controllers.save.clearRawValidationTimer();
             clearReactiveRefreshTimer(runtime);
         }),
         shell.on("core:vault:closed", () => {
@@ -527,7 +606,7 @@ function registerCoreEventHandlers(runtime, controllers, disposers) {
         }),
         shell.on("core:resync", () => {
             scheduleReactiveSync(runtime, controllers, {
-                refreshActiveDoc: state.activeDetail !== null,
+                refreshActiveDoc: state.activeDetail !== null || state.activeInvalidNom !== null,
                 refreshActiveFile: state.activeVaultFile !== null,
             });
         })
@@ -544,13 +623,33 @@ function registerCoreEventHandlers(runtime, controllers, disposers) {
 async function reloadActiveDocumentFromDisk(runtime, controllers, reloadOptions = {}) {
     const { autocomplete, state, transport } = runtime;
     const force = Boolean(reloadOptions.force);
-    if (state.activeDetail === null) {
-        return;
-    }
     if (!force && state.inFlightSavePromise !== null) {
         return;
     }
+    if (state.activeInvalidNom !== null) {
+        const invalidPath = state.activeInvalidNom.relativePath;
+        const isDirty = state.editMode && controllers.save.isRawDirty();
+        if (isDirty && !force) {
+            showExternalChangeBanner(
+                runtime,
+                "This document changed outside the editor. Unsaved local edits are preserved.",
+                {
+                    deleted: false,
+                    documentId: null,
+                    relativePath: invalidPath,
+                }
+            );
+            return;
+        }
+        hideExternalChangeBanner(runtime);
+        await controllers.navigation.loadVaultFileIntoActiveTab(invalidPath);
+        return;
+    }
+    if (state.activeDetail === null) {
+        return;
+    }
     const activeId = state.activeDetail.document.id;
+    const activeRelativePath = state.activeDetail.relativePath;
     const isDirty = !state.editMode
         ? false
         : state.rawMode
@@ -563,7 +662,7 @@ async function reloadActiveDocumentFromDisk(runtime, controllers, reloadOptions 
             {
                 deleted: false,
                 documentId: activeId,
-                relativePath: state.activeDetail.relativePath,
+                relativePath: activeRelativePath,
             }
         );
         return;
@@ -574,8 +673,11 @@ async function reloadActiveDocumentFromDisk(runtime, controllers, reloadOptions 
             return;
         }
         controllers.save.clearAutoSaveTimer();
+        controllers.save.clearRawValidationTimer();
         autocomplete.close();
         state.activeDetail = refreshed;
+        state.activeInvalidNom = null;
+        state.activeNomDiagnostic = null;
         state.draftDocument = cloneDocument(refreshed.document);
         state.draftTitle = null;
         state.stats = refreshed.stats;
@@ -586,6 +688,18 @@ async function reloadActiveDocumentFromDisk(runtime, controllers, reloadOptions 
         controllers.save.refreshStatsBar();
         controllers.renderer.renderActiveWorkspace({ syncRawText: true });
     } catch (error) {
+        if (typeof transport.openVaultFile === "function") {
+            try {
+                const opened = await transport.openVaultFile(activeRelativePath);
+                if (opened.kind === "invalid_nom") {
+                    hideExternalChangeBanner(runtime);
+                    await controllers.navigation.loadVaultFileIntoActiveTab(activeRelativePath);
+                    return;
+                }
+            } catch {
+                // Fall through to report the reload failure.
+            }
+        }
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
 }
@@ -631,6 +745,7 @@ async function reloadActiveVaultFileFromDisk(runtime, controllers, reloadOptions
 function resetWorkspaceForVaultClose(runtime, controllers) {
     const { autocomplete, state } = runtime;
     controllers.save.clearAutoSaveTimer();
+    controllers.save.clearRawValidationTimer();
     controllers.inline.clearPendingInlineBlur();
     clearReactiveRefreshTimer(runtime);
     runtime.fileDragController?.cancel();
@@ -643,6 +758,8 @@ function resetWorkspaceForVaultClose(runtime, controllers) {
     state.renamingFolderPath = null;
     state.isCommittingRename = false;
     state.activeDetail = null;
+    state.activeInvalidNom = null;
+    state.activeNomDiagnostic = null;
     state.draftDocument = null;
     state.draftTitle = null;
     state.activeVaultFile = null;

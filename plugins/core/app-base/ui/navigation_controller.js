@@ -6,6 +6,7 @@
  */
 
 import { cloneDocument } from "./editor_model.js";
+import { isRawModeLocked } from "./raw_editor.js";
 import {
     extractVaultFileName,
     formatErrorMessage,
@@ -104,8 +105,11 @@ function buildExternalFallbackFile(opened) {
 function clearEmptyTabWorkspaceState(runtime, controllers) {
     const { autocomplete, elements, state } = runtime;
     controllers.save.clearAutoSaveTimer();
+    controllers.save.clearRawValidationTimer();
     autocomplete.close();
     state.activeDetail = null;
+    state.activeInvalidNom = null;
+    state.activeNomDiagnostic = null;
     state.draftDocument = null;
     state.draftTitle = null;
     state.highlightedBlockId = null;
@@ -162,6 +166,51 @@ async function deleteDocumentById(runtime, controllers, targetId) {
 }
 
 /**
+ * Opens an invalid `.nom` file directly inside forced Raw mode with its error highlighted and Raw locked.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {OpenedInvalidNomFile} opened Invalid `.nom` payload returned by `openVaultFile`.
+ */
+function displayOpenedInvalidNom(runtime, controllers, opened) {
+    const { autocomplete, elements, state } = runtime;
+    controllers.save.clearAutoSaveTimer();
+    controllers.save.clearRawValidationTimer();
+    controllers.renderer.disposeActivePluginHost();
+    autocomplete.close();
+    state.activeDetail = null;
+    state.activeVaultFile = null;
+    state.rawTextEditor = null;
+    state.draftDocument = null;
+    state.draftTitle = null;
+    state.inlineTarget = null;
+    state.inlineOriginDocument = null;
+    state.inlineAutoSaved = false;
+    state.highlightedBlockId = null;
+    state.activeInvalidNom = opened;
+    state.activeNomDiagnostic = opened.diagnostic;
+    const activeTab = getActiveTab(state.workspace);
+    state.editMode = Boolean(activeTab?.editMode);
+    state.rawMode = true;
+    controllers.reactive.hideExternalChangeBanner();
+    if (elements.viewport) {
+        elements.viewport.deleteConfirmGroup.hidden = true;
+        elements.viewport.deleteDocButton.hidden = false;
+        elements.viewport.moveFileForm.hidden = true;
+    }
+    for (const folderPath of collectAncestorFolders(opened.relativePath)) {
+        state.collapsedFolders.delete(folderPath);
+    }
+    controllers.renderer.renderActiveWorkspace({
+        scrollToError: true,
+        syncRawText: true,
+    });
+    controllers.save.setNotice(
+        `Opened invalid .nom file in Raw mode: ${opened.diagnostic.message}`,
+        "error"
+    );
+}
+
+/**
  * Activates a non-`.nom` vault file view in the viewport and clears any `.nom` document draft state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -170,8 +219,11 @@ async function deleteDocumentById(runtime, controllers, targetId) {
 function displayOpenedVaultFile(runtime, controllers, opened) {
     const { autocomplete, state } = runtime;
     controllers.save.clearAutoSaveTimer();
+    controllers.save.clearRawValidationTimer();
     autocomplete.close();
     state.activeDetail = null;
+    state.activeInvalidNom = null;
+    state.activeNomDiagnostic = null;
     state.draftDocument = null;
     state.draftTitle = null;
     state.inlineTarget = null;
@@ -392,8 +444,11 @@ async function loadActiveTabFromBackend(runtime, controllers, announceBlock = fa
     try {
         const detail = await transport.getDocument(activeTab.documentId);
         controllers.save.clearAutoSaveTimer();
+        controllers.save.clearRawValidationTimer();
         autocomplete.close();
         state.activeDetail = detail;
+        state.activeInvalidNom = null;
+        state.activeNomDiagnostic = null;
         state.draftDocument = cloneDocument(detail.document);
         state.highlightedBlockId = activeTab.highlightedBlockId;
         state.editMode = Boolean(activeTab.editMode);
@@ -424,6 +479,25 @@ async function loadActiveTabFromBackend(runtime, controllers, announceBlock = fa
             }
         }
     } catch (error) {
+        const fallbackPath =
+            state.documentLookup.get(activeTab.documentId)?.relativePath ??
+            (state.activeDetail?.document?.id === activeTab.documentId
+                ? state.activeDetail.relativePath
+                : null);
+        if (fallbackPath !== null && typeof transport.openVaultFile === "function") {
+            try {
+                const opened = await transport.openVaultFile(fallbackPath);
+                if (opened.kind === "invalid_nom") {
+                    activeTab.documentId = null;
+                    activeTab.vaultFilePath = opened.relativePath;
+                    activeTab.rawMode = true;
+                    displayOpenedInvalidNom(runtime, controllers, opened);
+                    return;
+                }
+            } catch {
+                // Fall through to report the original load failure.
+            }
+        }
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
 }
@@ -443,6 +517,10 @@ async function loadVaultFileIntoActiveTab(runtime, controllers, relativePath) {
         const opened = await runtime.transport.openVaultFile(relativePath);
         if (opened.kind === "native_nom") {
             await openDocumentById(runtime, controllers, opened.detail.document.id, null);
+            return;
+        }
+        if (opened.kind === "invalid_nom") {
+            displayOpenedInvalidNom(runtime, controllers, opened);
             return;
         }
         if (opened.kind === "external_open") {
@@ -478,6 +556,8 @@ async function openDocumentById(runtime, controllers, documentId, blockId, openO
     const inNewTab = Boolean(openOptions.inNewTab);
     const isSwitchingDocument =
         inNewTab ||
+        state.activeInvalidNom !== null ||
+        state.activeVaultFile !== null ||
         (state.activeDetail !== null && state.activeDetail.document.id !== documentId);
     if (isSwitchingDocument && !(await controllers.save.ensureActiveChangesSaved())) {
         return;
@@ -574,6 +654,21 @@ async function openVaultFileByPath(runtime, controllers, relativePath, openOptio
                 null,
                 openOptions
             );
+            return;
+        }
+        if (opened.kind === "invalid_nom") {
+            if (!(await controllers.save.ensureActiveChangesSaved())) {
+                return;
+            }
+            shell.activateViewport("nom-workspace");
+            const result = openVaultFileInWorkspace(state.workspace, relativePath, {
+                inNewTab: Boolean(openOptions.inNewTab),
+            });
+            if (!result.opened) {
+                controllers.save.setNotice("Maximum number of open tabs reached.", "error");
+                return;
+            }
+            displayOpenedInvalidNom(runtime, controllers, opened);
             return;
         }
         if (opened.kind === "external_open") {
@@ -679,12 +774,13 @@ async function setEditMode(runtime, controllers, nextEditMode) {
     if (
         typeof nextEditMode !== "boolean" ||
         nextEditMode === state.editMode ||
-        state.activeDetail === null
+        (state.activeDetail === null && state.activeInvalidNom === null)
     ) {
         return;
     }
     if (!nextEditMode) {
         controllers.save.clearAutoSaveTimer();
+        controllers.save.clearRawValidationTimer();
         controllers.inline.clearPendingInlineBlur();
         autocomplete.close();
         if (!(await controllers.save.ensureActiveChangesSaved())) {
@@ -712,7 +808,7 @@ async function setEditMode(runtime, controllers, nextEditMode) {
 
 /**
  * Toggles the active `.nom` document between rendered view (`false`) and Raw `.nom` source (`true`).
- * Preserves the active Display/Edit mode and auto-saves dirty changes when Edit mode is active.
+ * Refuses to deactivate Raw mode while a `.nom` syntax or validation error exists.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {boolean} nextRawMode Target raw source flag.
@@ -723,15 +819,28 @@ async function setRawMode(runtime, controllers, nextRawMode) {
     if (
         typeof nextRawMode !== "boolean" ||
         nextRawMode === state.rawMode ||
-        state.activeDetail === null
+        (state.activeDetail === null && state.activeInvalidNom === null)
     ) {
         return;
     }
     controllers.save.clearAutoSaveTimer();
+    controllers.save.clearRawValidationTimer();
     controllers.inline.clearPendingInlineBlur();
     autocomplete.close();
 
     if (state.editMode && !(await controllers.save.ensureActiveChangesSaved())) {
+        return;
+    }
+    if (
+        !nextRawMode &&
+        (isRawModeLocked(state, controllers.save.isRawDirty()) || state.activeDetail === null)
+    ) {
+        state.rawMode = true;
+        controllers.renderer.renderActiveWorkspace({
+            scrollToError: true,
+            syncRawText: false,
+        });
+        controllers.save.setNotice("Fix .nom syntax errors before leaving Raw mode.", "error");
         return;
     }
 

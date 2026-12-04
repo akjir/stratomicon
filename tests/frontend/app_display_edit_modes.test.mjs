@@ -323,7 +323,7 @@ test("Raw toggle works independently in Display (read-only copyable) and Edit (e
         rawEditor.dispatchEvent({ type: "input" });
         rawEditor.dispatchEvent({ type: "focusout" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveRawNom.length, 0);
+        assert.equal(transport.calls.saveRawNomFile.length, 0);
         assert.equal(rawEditor.value, originalRaw);
 
         // Right-click on read-only Raw textarea offers Copy and Select all without formatting actions
@@ -353,23 +353,45 @@ test("Raw toggle works independently in Display (read-only copyable) and Edit (e
         assert.equal(rawEditor.getAttribute("aria-readonly"), "false");
         assert.equal(rawEditor.classList.contains("raw-nom-editor-readonly"), false);
 
-        // Syntax error blocks leaving Edit mode to Display while preserving raw buffer
-        rawEditor.value = "BROKEN_SYNTAX";
+        // Faulty .nom can be saved when switching Edit -> Display, keeping Raw locked and error highlighted
+        rawEditor.value = 'document "doc-welcome" {\n    BROKEN_SYNTAX\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
         modeToggleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(modeToggleButton.textContent, "Display");
-        assert.equal(modeToggleButton.dataset.mode, "edit");
+        assert.equal(transport.calls.saveRawNomFile.length, 1);
+        assert.equal(modeToggleButton.textContent, "Edit");
+        assert.equal(modeToggleButton.dataset.mode, "display");
+        assert.equal(rawPane.hidden, false, "Invalid .nom must remain in Raw mode");
+        assert.equal(rawEditor.readOnly, true);
+        assert.equal(modeRawButton.disabled, true, "Raw toggle must stay locked while error exists");
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, false);
-        assert.equal(rawEditor.value, "BROKEN_SYNTAX");
+        assert.equal(
+            documentObject.getElementById("raw-editor-highlights").querySelector(".raw-error-mark")
+                ?.textContent,
+            "BROKEN_SYNTAX"
+        );
+        assert.equal(rawEditor.value, 'document "doc-welcome" {\n    BROKEN_SYNTAX\n}\n');
 
-        // Fixing syntax and clicking Display saves and enters read-only Raw view
+        // Attempting to turn Raw OFF while faulty keeps Raw locked
+        modeRawButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rawPane.hidden, false);
+        assert.equal(displayPane.hidden, true);
+
+        // Switching back to Edit, fixing syntax, and clicking Display saves cleanly and unlocks Raw
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n    tags "saved"\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
         modeToggleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveRawNom.length, 2);
+        assert.equal(transport.calls.saveRawNomFile.length, 2);
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
+        assert.equal(
+            documentObject.getElementById("raw-editor-highlights").querySelector(".raw-error-mark"),
+            null
+        );
+        assert.equal(modeRawButton.disabled, false, "Fixing .nom errors must unlock Raw toggle");
         assert.equal(rawPane.hidden, false);
         assert.equal(modeToggleButton.textContent, "Edit");
         assert.equal(modeToggleButton.dataset.mode, "display");

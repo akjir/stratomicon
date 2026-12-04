@@ -1754,4 +1754,112 @@ mod tests {
 
         let _ = fs::remove_dir_all(&workspace);
     }
+
+    #[tokio::test]
+    async fn http_raw_nom_endpoints_validate_save_faulty_open_and_recover() {
+        let workspace = unique_temp_dir("invalid-nom-http");
+        let vault_dir = workspace.join("vault");
+        let (router, vault_str) = setup_seeded_router(&vault_dir);
+
+        let (open_status, snapshot) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+        let first_doc = &snapshot["documents"][0];
+        let relative_path = first_doc["relativePath"].as_str().expect("relativePath");
+        let doc_id = first_doc["id"].as_str().expect("doc id");
+        let (get_status, original) = send_json(
+            &router,
+            Method::GET,
+            &format!("/api/documents/{doc_id}"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(get_status, StatusCode::OK);
+        let original_raw = original["rawNom"].as_str().expect("original rawNom");
+
+        let broken_raw =
+            "document \"doc-broken\" {\n  kind \"note\"\n  block \"blk-1\" text {\n    body \"ok\"\n  }\n}\n  broken_tail\n";
+        let (validate_status, validation) = send_json(
+            &router,
+            Method::POST,
+            "/api/documents/validate-raw",
+            Some(json!({
+                "relativePath": relative_path,
+                "rawSource": broken_raw
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(validate_status, StatusCode::OK);
+        assert_eq!(validation["valid"], json!(false));
+        assert_eq!(validation["diagnostic"]["startLine"], json!(7));
+
+        let (save_invalid_status, saved_invalid) = send_json(
+            &router,
+            Method::POST,
+            "/api/documents/save-raw-file",
+            Some(json!({
+                "relativePath": relative_path,
+                "rawSource": broken_raw
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(save_invalid_status, StatusCode::OK);
+        assert_eq!(saved_invalid["status"], json!("invalid"));
+        assert_eq!(saved_invalid["relativePath"], json!(relative_path));
+        assert_eq!(saved_invalid["diagnostic"]["startLine"], json!(7));
+
+        let (open_file_status, reopened) = send_json(
+            &router,
+            Method::POST,
+            "/api/files/open",
+            Some(json!({ "relativePath": relative_path })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_file_status, StatusCode::OK);
+        assert_eq!(reopened["kind"], json!("invalid_nom"));
+        assert_eq!(reopened["rawNom"], json!(broken_raw));
+        assert_eq!(reopened["diagnostic"]["startLine"], json!(7));
+
+        let (save_valid_status, recovered) = send_json(
+            &router,
+            Method::POST,
+            "/api/documents/save-raw-file",
+            Some(json!({
+                "relativePath": relative_path,
+                "rawSource": original_raw
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(save_valid_status, StatusCode::OK);
+        assert_eq!(recovered["status"], json!("valid"));
+        assert_eq!(recovered["detail"]["document"]["id"], json!(doc_id));
+
+        let (revalidate_status, revalidated) = send_json(
+            &router,
+            Method::POST,
+            "/api/documents/validate-raw",
+            Some(json!({
+                "relativePath": relative_path,
+                "rawSource": original_raw
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(revalidate_status, StatusCode::OK);
+        assert_eq!(revalidated["valid"], json!(true));
+        assert!(revalidated["diagnostic"].is_null());
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }

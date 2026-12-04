@@ -7,6 +7,7 @@
 
 import { computeHeadingNumbers } from "./editor_model.js";
 import { inlineToDisplayText } from "./inline.js";
+import { isRawModeLocked } from "./raw_editor.js";
 import { collectFolderPaths, parentFolderPath } from "./workspace_model.js";
 
 /**
@@ -384,6 +385,7 @@ function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
         },
         {
             checked: state.rawMode,
+            disabled: isRawModeLocked(state),
             label: "Raw .nom view",
             onSelect: () => actions.setRawMode(!state.rawMode),
         }
@@ -538,9 +540,11 @@ function buildWorkspaceMenuItems(context) {
         { label: "New tab", onSelect: () => actions.newTab(), shortcut: "Ctrl+T" },
         { label: "Go to file", onSelect: () => actions.openQuickSwitcher(), shortcut: "Ctrl+O" }
     );
-    if (state.activeDetail !== null) {
+    const hasNomFile = state.activeDetail !== null || state.activeInvalidNom !== null;
+    if (hasNomFile) {
+        const rawLocked = isRawModeLocked(state);
         items.push({ type: "separator" });
-        if (state.editMode && !state.rawMode) {
+        if (state.activeDetail !== null && state.editMode && !state.rawMode) {
             items.push({
                 label: "Add heading",
                 onSelect: () => actions.addBlock("heading", null),
@@ -560,7 +564,8 @@ function buildWorkspaceMenuItems(context) {
                 onSelect: () => actions.setEditMode(true),
             },
             {
-                checked: state.rawMode,
+                checked: state.rawMode || rawLocked,
+                disabled: rawLocked,
                 label: "Raw .nom view",
                 onSelect: () => actions.setRawMode(!state.rawMode),
             }

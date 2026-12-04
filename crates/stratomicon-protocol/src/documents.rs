@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use stratomicon_core::{
     BacklinkEntry, BlockPayload, CalloutTone, ChecklistItem, CoreError, CreateDocumentRequest,
     CustomBlockEntry, DocumentDetail, DocumentFilter, DocumentKind, DocumentSummary, NomBlock,
-    NomDocument, OutgoingLinkEntry, PropertyEntry, QueryBlock, QueryBlockResult,
-    DEFAULT_QUERY_LIMIT, MAX_HEADING_LEVEL, MIN_HEADING_LEVEL,
+    NomDiagnostic, NomDocument, OutgoingLinkEntry, PropertyEntry, QueryBlock, QueryBlockResult,
+    RawNomSaveResult, DEFAULT_QUERY_LIMIT, MAX_HEADING_LEVEL, MIN_HEADING_LEVEL,
 };
 
 use crate::vault::IndexStatsDto;
@@ -477,6 +477,43 @@ impl TryFrom<NomBlockDto> for NomBlock {
     }
 }
 
+/// Serializable structured `.nom` syntax or validation diagnostic with UTF-16 highlight coordinates.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NomDiagnosticDto {
+    /// Stable machine-readable error code matching [`CoreError::code`].
+    pub code: String,
+    /// One-based exclusive end column in UTF-16 code units.
+    pub end_column: usize,
+    /// One-based end line number.
+    pub end_line: usize,
+    /// Exclusive end offset in UTF-16 code units within the raw `.nom` source.
+    pub end_offset: usize,
+    /// Sanitized Sentence-case human-readable diagnostic message.
+    pub message: String,
+    /// One-based inclusive start column in UTF-16 code units.
+    pub start_column: usize,
+    /// One-based start line number.
+    pub start_line: usize,
+    /// Inclusive start offset in UTF-16 code units within the raw `.nom` source.
+    pub start_offset: usize,
+}
+
+impl From<NomDiagnostic> for NomDiagnosticDto {
+    fn from(diagnostic: NomDiagnostic) -> Self {
+        Self {
+            code: diagnostic.code,
+            end_column: diagnostic.end_column,
+            end_line: diagnostic.end_line,
+            end_offset: diagnostic.end_offset,
+            message: diagnostic.message,
+            start_column: diagnostic.start_column,
+            start_line: diagnostic.start_line,
+            start_offset: diagnostic.start_offset,
+        }
+    }
+}
+
 /// Serializable canonical `.nom` document DTO.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -610,6 +647,74 @@ impl From<QueryBlockResult> for QueryBlockResultDto {
                 .into_iter()
                 .map(DocumentSummaryDto::from)
                 .collect(),
+        }
+    }
+}
+
+/// Tagged save outcome returned by `save_raw_nom_file` across IPC and HTTP boundaries.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum RawNomSaveResultDto {
+    /// File was saved to disk with syntax, validation, or duplicate-ID errors and excluded from `SQLite`.
+    #[serde(rename_all = "camelCase")]
+    Invalid {
+        /// Structured syntax or validation diagnostic with highlight coordinates.
+        diagnostic: NomDiagnosticDto,
+        /// Exact raw `.nom` text written to disk.
+        raw_nom: String,
+        /// Normalized relative `.nom` path inside the vault.
+        relative_path: String,
+        /// Aggregate `SQLite` index statistics reflecting the updated vault state.
+        stats: IndexStatsDto,
+        /// Document display title derived from the `.nom` filename stem.
+        title: String,
+    },
+    /// File parsed cleanly, serialized canonically, persisted to disk, and updated `SQLite`.
+    #[serde(rename_all = "camelCase")]
+    Valid {
+        /// Complete resolved document detail.
+        detail: Box<DocumentDetailDto>,
+    },
+}
+
+impl From<RawNomSaveResult> for RawNomSaveResultDto {
+    fn from(result: RawNomSaveResult) -> Self {
+        match result {
+            RawNomSaveResult::Invalid {
+                diagnostic,
+                raw_nom,
+                relative_path,
+                stats,
+                title,
+            } => Self::Invalid {
+                diagnostic: NomDiagnosticDto::from(diagnostic),
+                raw_nom,
+                relative_path,
+                stats: IndexStatsDto::from(stats),
+                title,
+            },
+            RawNomSaveResult::Valid { detail } => Self::Valid {
+                detail: Box::new(DocumentDetailDto::from(*detail)),
+            },
+        }
+    }
+}
+
+/// Serializable live validation outcome returned by `validate_raw_nom` without touching disk.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawNomValidationDto {
+    /// Optional structured syntax or validation diagnostic when invalid.
+    pub diagnostic: Option<NomDiagnosticDto>,
+    /// True when the raw `.nom` text passed parsing, validation, and document-ID uniqueness checks.
+    pub valid: bool,
+}
+
+impl From<Option<NomDiagnostic>> for RawNomValidationDto {
+    fn from(diagnostic: Option<NomDiagnostic>) -> Self {
+        Self {
+            valid: diagnostic.is_none(),
+            diagnostic: diagnostic.map(NomDiagnosticDto::from),
         }
     }
 }
@@ -768,5 +873,34 @@ mod tests {
                 "protocol DTO must reject invalid heading level {invalid_level}"
             );
         }
+    }
+
+    #[test]
+    fn nom_diagnostic_and_raw_validation_dtos_serialize_expected_camel_case_fields() {
+        let diagnostic = NomDiagnostic {
+            code: "nom_unexpected_token".into(),
+            end_column: 11,
+            end_line: 3,
+            end_offset: 32,
+            message: "Unexpected token in .nom source (line 3)".into(),
+            start_column: 5,
+            start_line: 3,
+            start_offset: 26,
+        };
+        let validation = RawNomValidationDto::from(Some(diagnostic));
+        let encoded = serde_json::to_value(&validation).expect("validation DTO must serialize");
+        assert_eq!(encoded["valid"], false);
+        assert_eq!(encoded["diagnostic"]["code"], "nom_unexpected_token");
+        assert_eq!(encoded["diagnostic"]["startLine"], 3);
+        assert_eq!(encoded["diagnostic"]["startColumn"], 5);
+        assert_eq!(encoded["diagnostic"]["endLine"], 3);
+        assert_eq!(encoded["diagnostic"]["endColumn"], 11);
+        assert_eq!(encoded["diagnostic"]["startOffset"], 26);
+        assert_eq!(encoded["diagnostic"]["endOffset"], 32);
+
+        let valid_encoded =
+            serde_json::to_value(RawNomValidationDto::from(None)).expect("valid DTO serializes");
+        assert_eq!(valid_encoded["valid"], true);
+        assert!(valid_encoded["diagnostic"].is_null());
     }
 }

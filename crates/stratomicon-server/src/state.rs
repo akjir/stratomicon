@@ -24,8 +24,9 @@ use crate::dto::{
     ConfigSnapshotDto, CreateDocumentRequestDto, DocumentDetailDto, DocumentFilterDto,
     DocumentSummaryDto, FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto,
     LogSnapshotDto, MovedVaultFileDto, NomDocumentDto, OpenedVaultFileDto, PluginDescriptorDto,
-    RawTextFileDetailDto, RenamedFolderDto, RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto,
-    VaultFileEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
+    RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultFileEntryDto,
+    VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 use crate::error::ServerError;
 use crate::events::EventStreamSetup;
@@ -1048,6 +1049,23 @@ impl ServerState {
         Ok(DocumentDetailDto::from(detail))
     }
 
+    /// Saves raw `.nom` text to an existing vault `.nom` file even when syntax or validation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when no vault is open, the path is invalid or missing, or disk persistence fails.
+    pub fn save_raw_nom_file(
+        &self,
+        relative_path: &str,
+        raw_source: &str,
+    ) -> Result<RawNomSaveResultDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let result = core.with_mutation_source(self.source, |api| {
+            api.save_raw_nom_file(relative_path, raw_source)
+        })?;
+        Ok(RawNomSaveResultDto::from(result))
+    }
+
     /// Saves an unmodified plain-text non-`.nom` vault file atomically.
     ///
     /// # Errors
@@ -1191,6 +1209,21 @@ impl ServerState {
         self.ensure_remote_vault_switch_allowed(&core)?;
         let status = core.with_mutation_source(self.source, |api| api.set_vault_path(raw_path))?;
         Ok(RuntimeStatusDto::from(status))
+    }
+
+    /// Validates raw `.nom` text against grammar, bounds, and vault document-ID uniqueness without disk writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when no vault is open, `relative_path` is invalid, or state locking fails.
+    pub fn validate_raw_nom(
+        &self,
+        relative_path: Option<&str>,
+        raw_source: &str,
+    ) -> Result<RawNomValidationDto, ServerError> {
+        let core = self.lock_core()?;
+        let diagnostic = core.validate_raw_nom(relative_path, raw_source)?;
+        Ok(RawNomValidationDto::from(diagnostic))
     }
 
     /// Verifies a supplied bearer token against the configured auth token in constant time.

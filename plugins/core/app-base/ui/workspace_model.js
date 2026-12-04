@@ -34,6 +34,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   extension: string,
  *   extensionSuffix: string,
  *   fileName: string,
+ *   isInvalidNom?: boolean,
  *   isVaultFile: true,
  *   relativePath: string,
  *   sizeBytes: number,
@@ -129,6 +130,8 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
 /**
  * @typedef {{
  *   activeDetail: DocumentDetail | null,
+ *   activeInvalidNom: OpenedInvalidNomFile | null,
+ *   activeNomDiagnostic: NomDiagnostic | null,
  *   activePluginHost: { dispose: () => void } | null,
  *   activeVaultFile: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null,
  *   allDocuments: Array<DocumentSummary>,
@@ -158,8 +161,11 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   quickSwitcherCandidates: Array<DocumentSummary>,
  *   quickSwitcherIndex: number,
  *   quickSwitcherOpen: boolean,
+ *   rawLineNumbersCache: { errorEndLine: number, errorStartLine: number, lineCount: number },
  *   rawMode: boolean,
  *   rawTextEditor: { getContent: () => string, isDirty: () => boolean, markSaved: (savedContent: string, savedSizeBytes?: number) => void, textarea: HTMLTextAreaElement } | null,
+ *   rawValidationSeq: number,
+ *   rawValidationTimerId: ReturnType<typeof setTimeout> | null,
  *   reactiveRefreshTimerId: ReturnType<typeof setTimeout> | null,
  *   renamingFilePath: string | null,
  *   renamingFolderPath: string | null,
@@ -319,6 +325,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  * @typedef {{
  *   clearAutoSaveTimer: () => void,
  *   clearRawError: () => void,
+ *   clearRawValidationTimer: () => void,
  *   commitTitleRename: () => Promise<boolean>,
  *   ensureActiveChangesSaved: () => Promise<boolean>,
  *   flushPendingAutoSave: () => Promise<void>,
@@ -333,7 +340,9 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   saveRawDocument: (saveOptions?: { fromAutoSave?: boolean }) => Promise<boolean>,
  *   saveStructuredDocument: (documentPayload: NomDocument, successMessage: string, undoDocument?: NomDocument | null) => Promise<boolean>,
  *   scheduleAutoSave: () => void,
+ *   scheduleRawValidation: () => void,
  *   setNotice: (message: string, tone?: string, undoDocument?: NomDocument | null) => void,
+ *   syncRawEditorVisuals: (options?: { scrollToError?: boolean }) => void,
  *   waitForInFlightSave: () => Promise<void>,
  * }} AppBaseSaveController
  */
@@ -416,8 +425,13 @@ export function buildVaultFileTree(documents, folders = [], vaultFiles = []) {
         ensureFolderChain(root, normalizedFolder.split("/"), folderMap);
     }
 
+    /** @type {Set<string>} */
+    const indexedNomPaths = new Set();
     for (const summary of documents ?? []) {
         const normalizedPath = normalizeRelativePath(summary.relativePath);
+        if (normalizedPath.length > 0) {
+            indexedNomPaths.add(normalizedPath);
+        }
         const segments = normalizedPath.length > 0 ? normalizedPath.split("/") : [];
         const folderSegments = segments.slice(0, Math.max(0, segments.length - 1));
         const parentNode = ensureFolderChain(root, folderSegments, folderMap);
@@ -425,11 +439,15 @@ export function buildVaultFileTree(documents, folders = [], vaultFiles = []) {
     }
 
     for (const fileEntry of vaultFiles ?? []) {
-        if (!fileEntry || fileEntry.isNom) {
+        if (!fileEntry) {
             continue;
         }
         const normalizedPath = normalizeRelativePath(fileEntry.relativePath);
         if (normalizedPath.length === 0) {
+            continue;
+        }
+        const isInvalidNom = Boolean(fileEntry.isNom) && !fileEntry.documentId;
+        if (fileEntry.isNom && (!isInvalidNom || indexedNomPaths.has(normalizedPath))) {
             continue;
         }
         const segments = normalizedPath.split("/");
@@ -439,9 +457,10 @@ export function buildVaultFileTree(documents, folders = [], vaultFiles = []) {
         const { displayName, extensionSuffix } = splitFileNameStemExtension(fileName);
         parentNode.files.push({
             displayName,
-            extension: extractExtensionBadge(fileName),
+            extension: isInvalidNom ? "ERR" : extractExtensionBadge(fileName),
             extensionSuffix,
             fileName,
+            isInvalidNom,
             isVaultFile: true,
             relativePath: normalizedPath,
             sizeBytes: Number.isFinite(fileEntry.sizeBytes) ? fileEntry.sizeBytes : 0,

@@ -34,12 +34,19 @@ export function createFakeTransport(transportOptions = {}) {
         revealFileInExplorer: [],
         saveDocument: [],
         saveRawNom: [],
+        saveRawNomFile: [],
         saveRawTextFile: [],
+        validateRawNom: [],
     };
     const folders = new Set(["projects", "templates"]);
     const rawFiles = createInitialRawFiles(transportOptions);
+    const invalidNomFiles = createInitialInvalidNomFiles(transportOptions);
+    const unindexedDocBackups = new Map();
     for (const rawPath of rawFiles.keys()) {
         recordAncestorFolders(folders, rawPath);
+    }
+    for (const invalidPath of invalidNomFiles.keys()) {
+        recordAncestorFolders(folders, invalidPath);
     }
     for (const extraFolder of transportOptions.extraFolders ?? []) {
         recordFolderPathAndAncestors(folders, extraFolder);
@@ -137,6 +144,9 @@ export function createFakeTransport(transportOptions = {}) {
         },
         async getDocument(documentId) {
             const detail = docs.get(documentId);
+            if (!detail) {
+                throw createCodedError("document_not_found", "Document was not found.");
+            }
             return buildResolvedDetail(detail);
         },
         async getPlatformCapabilities() {
@@ -168,6 +178,13 @@ export function createFakeTransport(transportOptions = {}) {
                     isNom: true,
                     relativePath: entry.relativePath,
                     sizeBytes: entry.rawNom.length,
+                })),
+                ...[...invalidNomFiles.values()].map((entry) => ({
+                    documentId: null,
+                    fileName: entry.fileName,
+                    isNom: true,
+                    relativePath: entry.relativePath,
+                    sizeBytes: entry.sizeBytes,
                 })),
                 ...[...rawFiles.values()].map((entry) => ({
                     documentId: null,
@@ -211,6 +228,19 @@ export function createFakeTransport(transportOptions = {}) {
             };
         },
         async openVaultFile(relativePath) {
+            const invalidEntry = invalidNomFiles.get(relativePath);
+            if (invalidEntry) {
+                return JSON.parse(JSON.stringify(invalidEntry));
+            }
+            for (const docEntry of docs.values()) {
+                if (docEntry.relativePath === relativePath) {
+                    return {
+                        detail: buildResolvedDetail(docEntry),
+                        kind: "native_nom",
+                        relativePath,
+                    };
+                }
+            }
             const entry = rawFiles.get(relativePath);
             if (!entry) {
                 throw new Error(`Missing raw file ${relativePath}.`);
@@ -264,12 +294,85 @@ export function createFakeTransport(transportOptions = {}) {
         },
         async saveRawNom(documentId, rawSource) {
             calls.saveRawNom.push({ documentId, rawSource });
-            if (rawSource.includes("BROKEN_SYNTAX")) {
-                throw new Error("Document syntax contains an unexpected token. (line 2)");
+            const diagnostic = diagnoseFakeNom(rawSource);
+            if (diagnostic !== null) {
+                throw createCodedError(diagnostic.code, diagnostic.message);
             }
             const existing = docs.get(documentId);
             existing.rawNom = rawSource;
             return buildResolvedDetail(existing);
+        },
+        async saveRawNomFile(relativePath, rawSource) {
+            calls.saveRawNomFile.push({ rawSource, relativePath });
+            const diagnostic = diagnoseFakeNom(rawSource);
+            let existingDoc = null;
+            for (const entry of docs.values()) {
+                if (entry.relativePath === relativePath) {
+                    existingDoc = entry;
+                    break;
+                }
+            }
+            if (diagnostic !== null) {
+                if (existingDoc !== null) {
+                    unindexedDocBackups.set(relativePath, existingDoc);
+                    docs.delete(existingDoc.document.id);
+                }
+                const invalidEntry = {
+                    diagnostic,
+                    fileName: relativePath.split("/").pop() ?? relativePath,
+                    kind: "invalid_nom",
+                    rawNom: rawSource,
+                    relativePath,
+                    sizeBytes: Buffer.byteLength(rawSource, "utf8"),
+                    title: extractStemFromPath(relativePath),
+                };
+                invalidNomFiles.set(relativePath, invalidEntry);
+                return {
+                    diagnostic,
+                    rawNom: rawSource,
+                    relativePath,
+                    stats: buildStats(),
+                    status: "invalid",
+                    title: invalidEntry.title,
+                };
+            }
+            invalidNomFiles.delete(relativePath);
+            let targetDoc = existingDoc ?? unindexedDocBackups.get(relativePath) ?? null;
+            unindexedDocBackups.delete(relativePath);
+            const idMatch = rawSource.match(/document\s+"([^"]+)"/);
+            const parsedId = idMatch ? idMatch[1] : null;
+            if (targetDoc === null) {
+                const resolvedId = parsedId ?? `doc-recovered-${createdCounter}`;
+                createdCounter += 1;
+                targetDoc = {
+                    backlinks: [],
+                    document: {
+                        blocks: [{ body: "Recovered content", id: "blk-1", type: "text" }],
+                        id: resolvedId,
+                        kind: "note",
+                        tags: [],
+                        templateId: null,
+                    },
+                    outgoingLinks: [],
+                    queryResults: [],
+                    rawNom: rawSource,
+                    relativePath,
+                    title: extractStemFromPath(relativePath),
+                };
+            } else {
+                if (parsedId && parsedId !== targetDoc.document.id) {
+                    docs.delete(targetDoc.document.id);
+                    targetDoc.document.id = parsedId;
+                }
+                targetDoc.rawNom = rawSource;
+                targetDoc.relativePath = relativePath;
+                targetDoc.title = extractStemFromPath(relativePath);
+            }
+            docs.set(targetDoc.document.id, targetDoc);
+            return {
+                detail: buildResolvedDetail(targetDoc),
+                status: "valid",
+            };
         },
         async saveRawTextFile(relativePath, content) {
             calls.saveRawTextFile.push({ content, relativePath });
@@ -277,6 +380,14 @@ export function createFakeTransport(transportOptions = {}) {
             existing.content = content;
             existing.sizeBytes = Buffer.byteLength(content, "utf8");
             return JSON.parse(JSON.stringify(existing));
+        },
+        async validateRawNom(rawSource, relativePath = null) {
+            calls.validateRawNom.push({ rawSource, relativePath });
+            const diagnostic = diagnoseFakeNom(rawSource);
+            return {
+                diagnostic,
+                valid: diagnostic === null,
+            };
         },
     };
 }
@@ -544,6 +655,82 @@ function createInitialRawFiles(transportOptions) {
         ]);
     }
     return new Map(rawFileEntries);
+}
+
+/**
+ * Seeds optional pre-existing malformed `.nom` vault files for testing forced Raw mode on open.
+ * @param {{ invalidNomFiles?: Array<{ diagnostic?: NomDiagnostic, rawNom: string, relativePath: string }> }} transportOptions Optional fixture entries.
+ * @returns {Map<string, object>}
+ */
+function createInitialInvalidNomFiles(transportOptions) {
+    const map = new Map();
+    for (const item of transportOptions.invalidNomFiles ?? []) {
+        const rawNom = String(item.rawNom ?? "");
+        const relativePath = String(item.relativePath ?? "");
+        const diagnostic =
+            item.diagnostic ??
+            diagnoseFakeNom(rawNom) ?? {
+                code: "nom_unexpected_token",
+                endColumn: Math.max(2, rawNom.split("\n")[0].length + 1),
+                endLine: 1,
+                endOffset: rawNom.split("\n")[0].length,
+                message: "Unexpected token in .nom source. (line 1)",
+                startColumn: 1,
+                startLine: 1,
+                startOffset: 0,
+            };
+        map.set(relativePath, {
+            diagnostic,
+            fileName: relativePath.split("/").pop() ?? relativePath,
+            kind: "invalid_nom",
+            rawNom,
+            relativePath,
+            sizeBytes: Buffer.byteLength(rawNom, "utf8"),
+            title: extractStemFromPath(relativePath),
+        });
+    }
+    return map;
+}
+
+/**
+ * Produces a realistic structured [`NomDiagnostic`] for fake transport `.nom` test fixtures.
+ * @param {string} rawSource Candidate raw `.nom` text.
+ * @returns {NomDiagnostic | null}
+ */
+function diagnoseFakeNom(rawSource) {
+    const source = String(rawSource ?? "");
+    const brokenIndex = source.indexOf("BROKEN_SYNTAX");
+    if (brokenIndex !== -1) {
+        const prefix = source.slice(0, brokenIndex);
+        const lines = prefix.split("\n");
+        const startLine = lines.length;
+        const startColumn = lines[lines.length - 1].length + 1;
+        const tokenLength = "BROKEN_SYNTAX".length;
+        return {
+            code: "nom_unexpected_token",
+            endColumn: startColumn + tokenLength,
+            endLine: startLine,
+            endOffset: brokenIndex + tokenLength,
+            message: `Document syntax contains an unexpected token. (line ${startLine})`,
+            startColumn,
+            startLine,
+            startOffset: brokenIndex,
+        };
+    }
+    if (source.trim().length === 0 || !source.includes("document ")) {
+        const firstLineLength = source.split("\n")[0].length;
+        return {
+            code: "nom_expected_document",
+            endColumn: Math.max(2, firstLineLength + 1),
+            endLine: 1,
+            endOffset: firstLineLength,
+            message: "Expected top-level document block. (line 1)",
+            startColumn: 1,
+            startLine: 1,
+            startOffset: 0,
+        };
+    }
+    return null;
 }
 
 /**

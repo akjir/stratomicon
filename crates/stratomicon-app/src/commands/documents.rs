@@ -8,7 +8,7 @@ use tauri::State;
 use crate::commands;
 use crate::dto::{
     CreateDocumentRequestDto, DocumentDetailDto, DocumentFilterDto, DocumentSummaryDto,
-    IndexStatsDto, NomDocumentDto, RenamedFolderDto,
+    IndexStatsDto, NomDocumentDto, RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -152,5 +152,31 @@ pub(crate) fn save_raw_nom(
 ) -> Result<DocumentDetailDto, IpcError> {
     let response = state.save_raw_nom(document_id, raw_source)?;
     commands::log_debug("nom", "Handled save_raw_nom IPC request.");
+    Ok(response)
+}
+
+/// Handles the `save_raw_nom_file` IPC command, allowing faulty `.nom` persistence with diagnostics.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn save_raw_nom_file(
+    relative_path: &str,
+    raw_source: &str,
+    state: State<'_, AppState>,
+) -> Result<RawNomSaveResultDto, IpcError> {
+    let response = state.save_raw_nom_file(relative_path, raw_source)?;
+    commands::log_debug("nom", "Handled save_raw_nom_file IPC request.");
+    Ok(response)
+}
+
+/// Handles the `validate_raw_nom` IPC command without writing to disk.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn validate_raw_nom(
+    relative_path: Option<String>,
+    raw_source: &str,
+    state: State<'_, AppState>,
+) -> Result<RawNomValidationDto, IpcError> {
+    let response = state.validate_raw_nom(relative_path.as_deref(), raw_source)?;
+    commands::log_debug("nom", "Handled validate_raw_nom IPC request.");
     Ok(response)
 }

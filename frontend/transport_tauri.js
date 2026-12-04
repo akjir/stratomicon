@@ -27,6 +27,8 @@ import {
     normalizePlatformCapabilities,
     normalizePluginDescriptor,
     normalizePluginList,
+    normalizeRawNomSaveResult,
+    normalizeRawNomValidation,
     normalizeRawTextFileDetail,
     normalizeRenamedFolder,
     normalizeRuntimeStatus,
@@ -376,6 +378,13 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizeDocumentDetail(payload, "tauri");
         },
+        async saveRawNomFile(relativePath, rawSource) {
+            const payload = await invokeCommand("save_raw_nom_file", {
+                rawSource,
+                relativePath,
+            });
+            return normalizeRawNomSaveResult(payload, "tauri");
+        },
         async saveRawTextFile(relativePath, content) {
             const payload = await invokeCommand("save_raw_text_file", {
                 content,
@@ -446,6 +455,13 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         async toggleMaximizeWindow() {
             const payload = await invokeCommand("window_toggle_maximize");
             return normalizeWindowState(payload, "tauri");
+        },
+        async validateRawNom(rawSource, relativePath = null) {
+            const payload = await invokeCommand("validate_raw_nom", {
+                rawSource,
+                relativePath,
+            });
+            return normalizeRawNomValidation(payload, "tauri");
         },
     };
 

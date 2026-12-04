@@ -10,7 +10,7 @@ use stratomicon_core::{
     VaultBinaryFile, VaultFileEntry,
 };
 
-use crate::documents::DocumentDetailDto;
+use crate::documents::{DocumentDetailDto, NomDiagnosticDto};
 
 /// Serializable active plugin handler choice for a known file extension.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -150,6 +150,22 @@ pub enum OpenedVaultFileDto {
         /// Effective declarative sync rules for this path.
         sync_rules: ResolvedSyncRules,
     },
+    /// `.nom` file with syntax, validation, or duplicate-ID errors opened directly in Raw mode.
+    #[serde(rename_all = "camelCase")]
+    InvalidNom {
+        /// Structured syntax or validation diagnostic with exact highlight coordinates.
+        diagnostic: NomDiagnosticDto,
+        /// Base file name without folder prefix.
+        file_name: String,
+        /// Exact raw `.nom` text read from disk.
+        raw_nom: String,
+        /// Normalized relative `.nom` vault path.
+        relative_path: String,
+        /// File size in bytes on disk.
+        size_bytes: u64,
+        /// Document display title derived from the `.nom` filename stem.
+        title: String,
+    },
     /// Native Stratomicon `.nom` document payload.
     #[serde(rename_all = "camelCase")]
     NativeNom {
@@ -238,6 +254,21 @@ impl From<OpenedVaultFile> for OpenedVaultFileDto {
                 relative_path,
                 size_bytes,
                 sync_rules,
+            },
+            OpenedVaultFile::InvalidNom {
+                diagnostic,
+                file_name,
+                raw_nom,
+                relative_path,
+                size_bytes,
+                title,
+            } => Self::InvalidNom {
+                diagnostic: NomDiagnosticDto::from(diagnostic),
+                file_name,
+                raw_nom,
+                relative_path,
+                size_bytes,
+                title,
             },
             OpenedVaultFile::NativeNom {
                 detail,

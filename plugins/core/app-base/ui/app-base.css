@@ -138,6 +138,16 @@
     flex-shrink: 0;
 }
 
+.tree-error-badge {
+    color: var(--danger);
+    background: var(--danger-soft);
+    border-color: var(--danger);
+}
+
+.tree-file-item-invalid-nom .tree-file-label {
+    color: var(--danger);
+}
+
 .tree-file-item-renaming,
 .tree-folder-row.tree-folder-row-renaming {
     padding: 2px 6px 2px 8px;
@@ -471,6 +481,21 @@ body.is-dragging-file {
     min-width: 48px;
     min-height: 26px;
     text-align: center;
+}
+
+.mode-raw-locked,
+.mode-raw-locked:disabled {
+    border-color: var(--danger);
+    color: var(--danger);
+    background: var(--danger-soft);
+    cursor: not-allowed;
+    opacity: 0.92;
+}
+
+.pill-error {
+    color: var(--danger);
+    background: var(--danger-soft);
+    border-color: var(--danger);
 }
 
 /* New tab centered screen modeled after Obsidian */
@@ -1351,6 +1376,147 @@ body.is-dragging-block {
 
 .raw-nom-editor-readonly:focus {
     border-color: var(--border);
+    box-shadow: none;
+}
+
+.raw-editor-frame {
+    flex: 1 1 0;
+    min-height: 220px;
+    display: flex;
+    align-items: stretch;
+    overflow: hidden;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface);
+}
+
+.raw-editor-frame:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.raw-editor-frame-readonly {
+    background: var(--surface-alt);
+    border-color: var(--border-subtle);
+}
+
+.raw-editor-frame-readonly:focus-within {
+    border-color: var(--border);
+    box-shadow: none;
+}
+
+.raw-editor-frame-error,
+.raw-editor-frame-readonly.raw-editor-frame-error {
+    border-color: var(--danger);
+}
+
+.raw-editor-frame-error:focus-within {
+    border-color: var(--danger);
+    box-shadow: 0 0 0 2px var(--danger-soft);
+}
+
+.raw-line-numbers {
+    flex: 0 0 auto;
+    min-width: 44px;
+    overflow: hidden;
+    background: var(--surface-alt);
+    border-right: 1px solid var(--border-subtle);
+    user-select: none;
+    -webkit-user-select: none;
+    pointer-events: none;
+}
+
+.raw-line-numbers-list {
+    padding: 7px 8px 7px 6px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 21px;
+    text-align: right;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    will-change: transform;
+}
+
+.raw-line-number {
+    height: 21px;
+    padding: 0 3px;
+    border-radius: 3px;
+}
+
+.raw-line-number-error {
+    color: var(--danger);
+    background: var(--danger-soft);
+    font-weight: 700;
+}
+
+.raw-editor-stage {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+}
+
+.raw-editor-backdrop {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 0;
+}
+
+.raw-editor-highlights {
+    width: max-content;
+    min-width: 100%;
+    padding: 7px 9px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 21px;
+    white-space: pre;
+    tab-size: 4;
+    color: transparent;
+    will-change: transform;
+}
+
+.raw-highlight-spacer {
+    width: 1px;
+}
+
+.raw-highlight-error-line {
+    min-height: 21px;
+    background: var(--danger-soft);
+}
+
+.raw-error-mark {
+    background: rgba(228, 104, 104, 0.34);
+    color: transparent;
+    border-radius: 2px;
+    box-shadow: inset 0 -2px 0 var(--danger);
+}
+
+html[data-theme="light"] .raw-error-mark {
+    background: rgba(198, 57, 57, 0.24);
+}
+
+.raw-editor-frame .raw-nom-editor {
+    position: relative;
+    z-index: 1;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    min-height: 0;
+    height: 100%;
+    line-height: 21px;
+    white-space: pre;
+    overflow: auto;
+    tab-size: 4;
+    caret-color: var(--text);
+}
+
+.raw-editor-frame .raw-nom-editor:focus {
+    border: none;
     box-shadow: none;
 }
 

@@ -313,6 +313,43 @@ interface DocumentDetail {
     title: string;
 }
 
+/** Structured `.nom` syntax or validation diagnostic with UTF-16 editor highlight coordinates. */
+interface NomDiagnostic {
+    code: string;
+    endColumn: number;
+    endLine: number;
+    endOffset: number;
+    message: string;
+    startColumn: number;
+    startLine: number;
+    startOffset: number;
+}
+
+/** Faulty `.nom` save result persisted to disk and excluded from SQLite until repaired. */
+interface RawNomSaveInvalidResult {
+    diagnostic: NomDiagnostic;
+    rawNom: string;
+    relativePath: string;
+    stats: IndexStats;
+    status: "invalid";
+    title: string;
+}
+
+/** Valid `.nom` save result persisted to disk and indexed in SQLite. */
+interface RawNomSaveValidResult {
+    detail: DocumentDetail;
+    status: "valid";
+}
+
+/** Tagged save outcome returned by `saveRawNomFile`. */
+type RawNomSaveResult = RawNomSaveInvalidResult | RawNomSaveValidResult;
+
+/** Live validation outcome returned by `validateRawNom` without modifying disk. */
+interface RawNomValidation {
+    diagnostic: NomDiagnostic | null;
+    valid: boolean;
+}
+
 /** Vault file tree entry DTO covering `.nom` and non-`.nom` files. */
 interface VaultFileEntry {
     documentId: string | null;
@@ -371,6 +408,17 @@ interface MovedVaultFile {
     newRelativePath: string;
     oldRelativePath: string;
     sizeBytes: number;
+}
+
+/** Classified `openVaultFile` DTO for malformed or duplicate-ID `.nom` files. */
+interface OpenedInvalidNomFile {
+    diagnostic: NomDiagnostic;
+    fileName: string;
+    kind: "invalid_nom";
+    rawNom: string;
+    relativePath: string;
+    sizeBytes: number;
+    title: string;
 }
 
 /** Classified `openVaultFile` DTO for native `.nom` files. */
@@ -435,6 +483,7 @@ interface OpenedExternalOpenFile {
 type OpenedVaultFile =
     | OpenedBinaryUnsupportedFile
     | OpenedExternalOpenFile
+    | OpenedInvalidNomFile
     | OpenedNativeNomFile
     | OpenedPluginHandledFile
     | OpenedRawTextFile;
@@ -715,6 +764,7 @@ interface StratomiconTransport {
     saveFile: (options?: FilePickerOptions) => Promise<string | null>;
     saveRawConfigNom: (rawSource: string) => Promise<ConfigSnapshot>;
     saveRawNom: (documentId: string, rawSource: string) => Promise<DocumentDetail>;
+    saveRawNomFile: (relativePath: string, rawSource: string) => Promise<RawNomSaveResult>;
     saveRawTextFile: (relativePath: string, content: string) => Promise<RawTextFileDetail>;
     setAllowExternalPlugins: (allowed: boolean) => Promise<PluginDescriptor[]>;
     setConfigOption: (
@@ -735,6 +785,10 @@ interface StratomiconTransport {
         options?: { retryDelayMs?: number; since?: number }
     ) => () => void;
     toggleMaximizeWindow: () => Promise<WindowState>;
+    validateRawNom: (
+        rawSource: string,
+        relativePath?: string | null
+    ) => Promise<RawNomValidation>;
 }
 
 /** Context menu action or separator item descriptor. */

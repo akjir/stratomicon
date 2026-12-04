@@ -79,6 +79,23 @@ struct SaveRawNomBody {
     raw_source: String,
 }
 
+/// Request wrapper for `POST /api/documents/save-raw-file`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRawNomFileBody {
+    raw_source: String,
+    relative_path: String,
+}
+
+/// Request wrapper for `POST /api/documents/validate-raw`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ValidateRawNomBody {
+    raw_source: String,
+    #[serde(default)]
+    relative_path: Option<String>,
+}
+
 /// Builds the sub-router for document, folder, and index HTTP endpoints.
 pub(super) fn router() -> Router<ServerState> {
     Router::new()
@@ -86,6 +103,11 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/documents/create", post(handle_create_document))
         .route("/api/documents/save", post(handle_save_document))
         .route("/api/documents/save-raw", post(handle_save_raw_nom))
+        .route(
+            "/api/documents/save-raw-file",
+            post(handle_save_raw_nom_file),
+        )
+        .route("/api/documents/validate-raw", post(handle_validate_raw_nom))
         .route("/api/documents/move", post(handle_move_document))
         .route("/api/documents/delete", post(handle_delete_document))
         .route("/api/documents/{document_id}", get(handle_get_document))
@@ -229,4 +251,27 @@ async fn handle_save_raw_nom(
     let detail = state.save_raw_nom(&payload.document_id, &payload.raw_source)?;
     super::log_debug("nom", "Handled POST /api/documents/save-raw.");
     Ok(Json(detail).into_response())
+}
+
+/// Handles `POST /api/documents/save-raw-file`, allowing faulty `.nom` saves with diagnostics.
+async fn handle_save_raw_nom_file(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SaveRawNomFileBody = super::parse_json_body(&body)?;
+    let outcome = state.save_raw_nom_file(&payload.relative_path, &payload.raw_source)?;
+    super::log_debug("nom", "Handled POST /api/documents/save-raw-file.");
+    Ok(Json(outcome).into_response())
+}
+
+/// Handles `POST /api/documents/validate-raw`.
+async fn handle_validate_raw_nom(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: ValidateRawNomBody = super::parse_json_body(&body)?;
+    let validation =
+        state.validate_raw_nom(payload.relative_path.as_deref(), &payload.raw_source)?;
+    super::log_debug("nom", "Handled POST /api/documents/validate-raw.");
+    Ok(Json(validation).into_response())
 }

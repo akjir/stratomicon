@@ -91,6 +91,17 @@ function createMockCoreState() {
     }
 
     const rawTextFiles = new Map([["notes.txt", "Initial note"]]);
+    const invalidNomFiles = new Map();
+    const buildBrokenDiagnostic = () => ({
+        code: "nom_unexpected_token",
+        endColumn: 13,
+        endLine: 2,
+        endOffset: 24,
+        message: "Unexpected token in .nom source (line 2)",
+        startColumn: 1,
+        startLine: 2,
+        startOffset: 12,
+    });
     const plugins = [
         {
             description: "Core PDF viewer",
@@ -469,6 +480,20 @@ function createMockCoreState() {
             };
         },
         openVaultFile(relativePath) {
+            if (invalidNomFiles.has(relativePath)) {
+                const rawNom = invalidNomFiles.get(relativePath);
+                return {
+                    ok: {
+                        diagnostic: buildBrokenDiagnostic(),
+                        fileName: relativePath.split("/").pop(),
+                        kind: "invalid_nom",
+                        rawNom,
+                        relativePath,
+                        sizeBytes: rawNom.length,
+                        title: stemFromPath(relativePath),
+                    },
+                };
+            }
             if (relativePath === "notes.txt") {
                 const content = rawTextFiles.get("notes.txt");
                 return {
@@ -560,6 +585,48 @@ function createMockCoreState() {
             }
             existing.rawNom = rawSource;
             return { ok: { ...existing, stats: buildStats() } };
+        },
+        saveRawNomFile(relativePath, rawSource) {
+            if (rawSource.includes("BROKEN_SYNTAX")) {
+                invalidNomFiles.set(relativePath, rawSource);
+                return {
+                    ok: {
+                        diagnostic: buildBrokenDiagnostic(),
+                        rawNom: rawSource,
+                        relativePath,
+                        stats: buildStats(),
+                        status: "invalid",
+                        title: stemFromPath(relativePath),
+                    },
+                };
+            }
+            invalidNomFiles.delete(relativePath);
+            const existing =
+                [...documents.values()].find((entry) => entry.relativePath === relativePath) ??
+                documents.get("doc-welcome");
+            existing.rawNom = rawSource;
+            return {
+                ok: {
+                    detail: { ...existing, stats: buildStats() },
+                    status: "valid",
+                },
+            };
+        },
+        validateRawNom(rawSource) {
+            if (rawSource.includes("BROKEN_SYNTAX")) {
+                return {
+                    ok: {
+                        diagnostic: buildBrokenDiagnostic(),
+                        valid: false,
+                    },
+                };
+            }
+            return {
+                ok: {
+                    diagnostic: null,
+                    valid: true,
+                },
+            };
         },
         saveRawTextFile(relativePath, content) {
             rawTextFiles.set(relativePath, content);
@@ -791,6 +858,16 @@ async function startLoopbackBackend() {
             writeOutcome(response, state.saveRawNom(payload.documentId, payload.rawSource));
             return;
         }
+        if (request.method === "POST" && request.url === "/api/documents/save-raw-file") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.saveRawNomFile(payload.relativePath, payload.rawSource));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/documents/validate-raw") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.validateRawNom(payload.rawSource, payload.relativePath));
+            return;
+        }
         if (request.method === "POST" && request.url === "/api/documents/move") {
             const payload = await readJsonBody(request);
             writeOutcome(response, state.moveDocument(payload.documentId, payload.newRelativePath));
@@ -929,6 +1006,8 @@ function createMockTauriGlobal() {
                     save_document: () => state.saveDocument(payload?.document),
                     save_raw_config_nom: () => state.saveRawConfigNom(payload?.rawSource),
                     save_raw_nom: () => state.saveRawNom(payload?.documentId, payload?.rawSource),
+                    save_raw_nom_file: () =>
+                        state.saveRawNomFile(payload?.relativePath, payload?.rawSource),
                     save_raw_text_file: () =>
                         state.saveRawTextFile(payload?.relativePath, payload?.content),
                     set_allow_external_plugins: () =>
@@ -943,6 +1022,8 @@ function createMockTauriGlobal() {
                     set_vault_path: () => state.setVaultPath(payload?.rawPath),
                     start_server: () => state.startServer(),
                     stop_server: () => state.stopServer(),
+                    validate_raw_nom: () =>
+                        state.validateRawNom(payload?.rawSource, payload?.relativePath),
                 };
                 const handler = handlers[command];
                 if (!handler) {
@@ -1021,6 +1102,34 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
         assert.deepEqual(
             await tauri.saveRawNom("doc-created", "document \"doc-created\" {}"),
             await httpAdapter.saveRawNom("doc-created", "document \"doc-created\" {}")
+        );
+        const brokenSource = "document \"doc-welcome\" {\nBROKEN_SYNTAX\n}\n";
+        assert.deepEqual(
+            await tauri.validateRawNom(brokenSource, "Welcome.nom"),
+            await httpAdapter.validateRawNom(brokenSource, "Welcome.nom")
+        );
+        const savedInvalidTauri = await tauri.saveRawNomFile("Welcome.nom", brokenSource);
+        const savedInvalidHttp = await httpAdapter.saveRawNomFile("Welcome.nom", brokenSource);
+        assert.deepEqual(savedInvalidTauri, savedInvalidHttp);
+        assert.equal(savedInvalidTauri.status, "invalid");
+        assert.equal(savedInvalidTauri.diagnostic.startLine, 2);
+        const reopenedInvalidTauri = await tauri.openVaultFile("Welcome.nom");
+        const reopenedInvalidHttp = await httpAdapter.openVaultFile("Welcome.nom");
+        assert.deepEqual(reopenedInvalidTauri, reopenedInvalidHttp);
+        assert.equal(reopenedInvalidTauri.kind, "invalid_nom");
+        const savedValidTauri = await tauri.saveRawNomFile(
+            "Welcome.nom",
+            "document \"doc-welcome\" {\n    kind \"note\"\n}\n"
+        );
+        const savedValidHttp = await httpAdapter.saveRawNomFile(
+            "Welcome.nom",
+            "document \"doc-welcome\" {\n    kind \"note\"\n}\n"
+        );
+        assert.deepEqual(savedValidTauri, savedValidHttp);
+        assert.equal(savedValidTauri.status, "valid");
+        assert.deepEqual(
+            await tauri.validateRawNom("document \"doc-welcome\" {\n    kind \"note\"\n}\n", "Welcome.nom"),
+            await httpAdapter.validateRawNom("document \"doc-welcome\" {\n    kind \"note\"\n}\n", "Welcome.nom")
         );
         assert.deepEqual(await tauri.rebuildIndex(), await httpAdapter.rebuildIndex());
         assert.deepEqual(

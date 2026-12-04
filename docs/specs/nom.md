@@ -167,3 +167,9 @@ Documents are independent after creation:
 - Location: `<vault>/.stratomicon/index.sqlite3`.
 - Role: Strictly disposable local index for search, outgoing links, incoming backlinks, tag/property filtering, and `query` blocks.
 - Source of truth: Canonical `.nom` files on disk. Deleting the SQLite database and rebuilding from `.nom` files via parallel `rayon` parsing reproduces identical state.
+
+## 7. Diagnostics, Faulty Raw Saves, and Resilient Indexing
+
+- **Structured diagnostics (`NomDiagnostic`):** Single-pass lexing and parsing preserve exact byte spans converted to 1-based line/column and UTF-16 offset coordinates (`code`, `message`, `start_line`, `start_column`, `end_line`, `end_column`, `start_offset`, `end_offset`) for editor highlighting across ASCII, Unicode, surrogate pairs, and CRLF inputs.
+- **Faulty raw saves (`save_raw_nom_file` / `validate_raw_nom`):** Raw `.nom` editing permits saving files with syntax, validation, or duplicate-ID errors directly to disk as exact raw text (`RawNomSaveResult::Invalid`). Invalid `.nom` files are excluded from `SQLite` until repaired and emit `CoreEvent::VaultFileChanged` (`Modified`) rather than `DocumentDeleted`. Repairing and saving returns `RawNomSaveResult::Valid`, canonicalizes the file, and re-indexes it in `SQLite`.
+- **Resilient vault indexing and opening:** Parallel `rayon` vault rebuilds deterministically skip malformed `.nom` files and duplicate-ID `.nom` files after the first lexicographical path, preserving exact rebuild parity between live editing and full rebuilds. Unindexed `.nom` files remain visible in `list_vault_files` (`is_nom = true`, `document_id = None`), can be moved or renamed via `move_vault_file`, and classify as `OpenedVaultFile::InvalidNom` on `open_vault_file` so the workspace opens them directly in locked Raw mode with their error range highlighted.

@@ -15,11 +15,23 @@ import {
     validateDraftDocument,
 } from "./editor_model.js";
 import {
+    isRawModeLocked,
+    parseFallbackDiagnosticFromError,
+    scrollRawErrorIntoView,
+    syncRawErrorHighlight,
+    syncRawLineNumbers,
+} from "./raw_editor.js";
+import {
     computeCursorLineColumn,
+    extractVaultFileName,
     formatByteCount,
     formatErrorMessage,
+    updateModeButtons,
 } from "./workspace_helpers.js";
-import { collectAncestorFolders } from "./workspace_model.js";
+import { collectAncestorFolders, getActiveTab } from "./workspace_model.js";
+
+const RAW_VALIDATION_DEBOUNCE_MS = 80;
+const TEXT_ENCODER = new TextEncoder();
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
@@ -38,6 +50,7 @@ export function createSaveController(runtime, controllers) {
     return {
         clearAutoSaveTimer: () => clearAutoSaveTimer(runtime),
         clearRawError: () => clearRawError(runtime),
+        clearRawValidationTimer: () => clearRawValidationTimer(runtime),
         commitTitleRename: () => commitTitleRename(runtime, controllers),
         ensureActiveChangesSaved: () => ensureActiveChangesSaved(runtime, controllers),
         flushPendingAutoSave: () => flushPendingAutoSave(runtime, controllers),
@@ -60,8 +73,10 @@ export function createSaveController(runtime, controllers) {
                 undoDocument
             ),
         scheduleAutoSave: () => scheduleAutoSave(runtime, controllers),
+        scheduleRawValidation: () => scheduleRawValidation(runtime, controllers),
         setNotice: (message, tone = "info", undoDocument = null) =>
             setNotice(runtime, controllers, message, tone, undoDocument),
+        syncRawEditorVisuals: (options = {}) => syncRawEditorVisuals(runtime, options),
         waitForInFlightSave: () => waitForInFlightSave(runtime),
     };
 }
@@ -118,16 +133,30 @@ function clearAutoSaveTimer(runtime) {
 }
 
 /**
- * Hides and clears the Raw `.nom` syntax error banner.
+ * Hides and clears the Raw `.nom` syntax error banner and error highlight.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  */
 function clearRawError(runtime) {
+    runtime.state.activeNomDiagnostic = null;
     const viewport = runtime.elements.viewport;
     if (!viewport) {
         return;
     }
     viewport.rawErrorBanner.hidden = true;
     viewport.rawErrorBanner.textContent = "";
+    syncRawEditorVisuals(runtime);
+}
+
+/**
+ * Cancels any pending debounced Raw `.nom` live-validation timer and invalidates in-flight checks.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ */
+function clearRawValidationTimer(runtime) {
+    if (runtime.state.rawValidationTimerId !== null) {
+        clearTimeout(runtime.state.rawValidationTimerId);
+        runtime.state.rawValidationTimerId = null;
+    }
+    runtime.state.rawValidationSeq += 1;
 }
 
 /**
@@ -186,11 +215,17 @@ async function ensureActiveChangesSaved(runtime, controllers) {
         }
         return true;
     }
-    if (state.activeDetail === null || !state.editMode) {
+    if (
+        (state.activeDetail === null && state.activeInvalidNom === null) ||
+        !state.editMode
+    ) {
         return true;
     }
     if (state.rawMode) {
         return ensureRawChangesSaved(runtime, controllers);
+    }
+    if (state.activeDetail === null) {
+        return true;
     }
     if (state.inlineTarget?.kind === "title") {
         if (!isTitleDirty(runtime)) {
@@ -248,13 +283,19 @@ async function flushPendingAutoSave(runtime, controllers) {
         }
         return;
     }
-    if (state.activeDetail === null || !state.editMode) {
+    if (
+        (state.activeDetail === null && state.activeInvalidNom === null) ||
+        !state.editMode
+    ) {
         return;
     }
     if (state.rawMode) {
         if (isRawDirty(runtime)) {
             await saveRawDocument(runtime, controllers, { fromAutoSave: true });
         }
+        return;
+    }
+    if (state.activeDetail === null) {
         return;
     }
     if (state.inlineTarget === null) {
@@ -291,13 +332,22 @@ function getActiveDocumentTitle(runtime) {
 }
 
 /**
+ * Returns the relative vault path of the currently active valid or invalid `.nom` file.
+ * @param {import("./workspace_model.js").AppBaseState} state Shared workspace state.
+ * @returns {string | null}
+ */
+function getActiveNomRelativePath(state) {
+    return state.activeDetail?.relativePath ?? state.activeInvalidNom?.relativePath ?? null;
+}
+
+/**
  * Returns true when the Raw `.nom` editor contains text differing from the last saved source.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @returns {boolean}
  */
 function isRawDirty(runtime) {
     return (
-        runtime.state.activeDetail !== null &&
+        (runtime.state.activeDetail !== null || runtime.state.activeInvalidNom !== null) &&
         runtime.elements.viewport !== null &&
         runtime.elements.viewport.rawNomEditor.value !== runtime.state.lastSavedRawSource
     );
@@ -383,55 +433,195 @@ async function persistInlineAutoSave(
 }
 
 /**
- * Runs the serialized backend save for a Raw `.nom` source buffer.
+ * Applies a persisted faulty `.nom` save outcome, keeping Raw mode locked with the error highlighted.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {string} targetDocumentId Active document ID.
+ * @param {RawNomSaveInvalidResult} outcome Backend invalid-save outcome payload.
+ * @param {string} submittedSource Raw `.nom` text submitted to the backend.
+ * @param {boolean} fromAutoSave Whether invoked from debounced autosave or blur.
+ * @returns {Promise<boolean>}
+ */
+async function applyInvalidRawSave(runtime, controllers, outcome, submittedSource, fromAutoSave) {
+    const { elements, state } = runtime;
+    const expectedGeneration = state.vaultGeneration;
+    state.activeDetail = null;
+    state.draftDocument = null;
+    state.draftTitle = null;
+    state.inlineTarget = null;
+    state.inlineOriginDocument = null;
+    state.inlineAutoSaved = false;
+    state.activeInvalidNom = {
+        diagnostic: outcome.diagnostic,
+        fileName: extractVaultFileName(outcome.relativePath),
+        kind: "invalid_nom",
+        rawNom: outcome.rawNom,
+        relativePath: outcome.relativePath,
+        sizeBytes: TEXT_ENCODER.encode(outcome.rawNom).length,
+        title: outcome.title,
+    };
+    state.activeNomDiagnostic = outcome.diagnostic;
+    state.stats = outcome.stats;
+    state.lastSavedRawSource = submittedSource;
+    state.rawMode = true;
+    const activeTab = getActiveTab(state.workspace);
+    if (activeTab !== null) {
+        activeTab.documentId = null;
+        activeTab.vaultFilePath = outcome.relativePath;
+        activeTab.highlightedBlockId = null;
+    }
+    controllers.reactive.hideExternalChangeBanner();
+    await refreshCatalogAndStats(runtime, controllers);
+    if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+        return false;
+    }
+    refreshStatsBar(runtime);
+    controllers.renderer.renderActiveWorkspace({
+        scrollToError: !fromAutoSave,
+        syncRawText: false,
+    });
+    if (elements.viewport && elements.viewport.rawNomEditor.value !== submittedSource) {
+        scheduleRawValidation(runtime, controllers);
+        scheduleAutoSave(runtime, controllers);
+    }
+    setNotice(
+        runtime,
+        controllers,
+        `Saved .nom file with errors: ${outcome.diagnostic.message}`,
+        "error"
+    );
+    return true;
+}
+
+/**
+ * Applies a persisted valid `.nom` save outcome, clearing diagnostics and unlocking Raw mode.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {DocumentDetail} saved Saved canonical document detail.
+ * @param {string} submittedSource Raw `.nom` text submitted to the backend.
+ * @param {boolean} fromAutoSave Whether invoked from debounced autosave or blur.
+ * @returns {Promise<boolean>}
+ */
+async function applyValidRawSave(runtime, controllers, saved, submittedSource, fromAutoSave) {
+    const { elements, state } = runtime;
+    const expectedGeneration = state.vaultGeneration;
+    const wasInvalid = state.activeInvalidNom !== null;
+    state.activeDetail = saved;
+    state.activeInvalidNom = null;
+    state.activeNomDiagnostic = null;
+    state.draftDocument = cloneDocument(saved.document);
+    state.stats = saved.stats;
+    state.inlineTarget = null;
+    state.inlineOriginDocument = null;
+    state.inlineAutoSaved = false;
+    state.lastSavedRawSource = submittedSource;
+    const activeTab = getActiveTab(state.workspace);
+    if (activeTab !== null && activeTab.vaultFilePath === saved.relativePath) {
+        activeTab.documentId = saved.document.id;
+        activeTab.vaultFilePath = null;
+        if (activeTab.history[activeTab.historyIndex] !== saved.document.id) {
+            const truncated =
+                activeTab.historyIndex >= 0
+                    ? activeTab.history.slice(0, activeTab.historyIndex + 1)
+                    : [];
+            truncated.push(saved.document.id);
+            activeTab.history = truncated;
+            activeTab.historyIndex = truncated.length - 1;
+        }
+    }
+    clearRawError(runtime);
+    controllers.reactive.hideExternalChangeBanner();
+    await refreshCatalogAndStats(runtime, controllers);
+    if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+        return false;
+    }
+    refreshStatsBar(runtime);
+    if (fromAutoSave && state.rawMode) {
+        if (wasInvalid) {
+            controllers.renderer.renderActiveWorkspace({ syncRawText: false });
+        } else {
+            controllers.renderer.syncDocumentChrome(false);
+            controllers.explorer.syncRightPanelViews();
+            syncRawEditorVisuals(runtime);
+        }
+        if (elements.viewport && elements.viewport.rawNomEditor.value !== submittedSource) {
+            scheduleRawValidation(runtime, controllers);
+            scheduleAutoSave(runtime, controllers);
+        }
+    } else {
+        state.lastSavedRawSource = saved.rawNom;
+        controllers.renderer.renderActiveWorkspace({ syncRawText: true });
+    }
+    setNotice(runtime, controllers, "Parsed and saved canonical .nom file.", "success");
+    return true;
+}
+
+/**
+ * Runs the serialized backend save for a Raw `.nom` source buffer (allowing faulty `.nom` saves).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} targetRelativePath Vault-relative `.nom` file path.
  * @param {boolean} fromAutoSave Whether invoked from autosave rather than explicit switch/save.
  * @returns {Promise<boolean>}
  */
-async function persistRawDocumentSnapshot(runtime, controllers, targetDocumentId, fromAutoSave) {
+async function persistRawDocumentSnapshot(runtime, controllers, targetRelativePath, fromAutoSave) {
     const { elements, state, transport } = runtime;
-    if (state.activeDetail?.document?.id !== targetDocumentId || !elements.viewport) {
+    if (getActiveNomRelativePath(state) !== targetRelativePath || !elements.viewport) {
         return false;
     }
     const submittedSource = elements.viewport.rawNomEditor.value;
     if (!isRawDirty(runtime)) {
-        clearRawError(runtime);
+        if (state.activeInvalidNom === null && state.activeNomDiagnostic === null) {
+            clearRawError(runtime);
+        }
         return true;
+    }
+
+    if (typeof transport.saveRawNomFile === "function") {
+        try {
+            const outcome = await transport.saveRawNomFile(targetRelativePath, submittedSource);
+            if (runtime.disposed || getActiveNomRelativePath(state) !== targetRelativePath) {
+                return false;
+            }
+            if (outcome.status === "invalid") {
+                return applyInvalidRawSave(
+                    runtime,
+                    controllers,
+                    outcome,
+                    submittedSource,
+                    fromAutoSave
+                );
+            }
+            return applyValidRawSave(
+                runtime,
+                controllers,
+                outcome.detail,
+                submittedSource,
+                fromAutoSave
+            );
+        } catch (error) {
+            const message = formatErrorMessage(error);
+            showRawError(runtime, message);
+            setNotice(runtime, controllers, message, "error");
+            return false;
+        }
+    }
+
+    const targetDocumentId = state.activeDetail?.document?.id ?? null;
+    if (targetDocumentId === null) {
+        return false;
     }
     try {
         const saved = await transport.saveRawNom(targetDocumentId, submittedSource);
-        if (state.activeDetail?.document?.id !== targetDocumentId) {
+        if (runtime.disposed || state.activeDetail?.document?.id !== targetDocumentId) {
             return false;
         }
-        state.activeDetail = saved;
-        state.draftDocument = cloneDocument(saved.document);
-        state.stats = saved.stats;
-        state.inlineTarget = null;
-        state.inlineOriginDocument = null;
-        state.inlineAutoSaved = false;
-        state.lastSavedRawSource = submittedSource;
-        clearRawError(runtime);
-        controllers.reactive.hideExternalChangeBanner();
-        await refreshCatalogAndStats(runtime, controllers);
-        refreshStatsBar(runtime);
-        if (fromAutoSave && state.rawMode) {
-            controllers.renderer.syncDocumentChrome(false);
-            controllers.explorer.syncRightPanelViews();
-            if (elements.viewport && elements.viewport.rawNomEditor.value !== submittedSource) {
-                scheduleAutoSave(runtime, controllers);
-            }
-        } else {
-            state.lastSavedRawSource = saved.rawNom;
-            controllers.renderer.renderActiveWorkspace({ syncRawText: true });
-        }
-        setNotice(runtime, controllers, "Parsed and saved canonical .nom file.", "success");
-        return true;
+        return applyValidRawSave(runtime, controllers, saved, submittedSource, fromAutoSave);
     } catch (error) {
-        const message = formatErrorMessage(error);
-        showRawError(runtime, message);
-        setNotice(runtime, controllers, message, "error");
+        const fallbackDiagnostic = parseFallbackDiagnosticFromError(error, submittedSource);
+        state.activeNomDiagnostic = fallbackDiagnostic;
+        state.rawMode = true;
+        syncRawEditorVisuals(runtime, { scrollToError: true });
+        setNotice(runtime, controllers, fallbackDiagnostic.message, "error");
         return false;
     }
 }
@@ -669,7 +859,53 @@ async function saveActiveRawTextFile(runtime, controllers, saveOptions = {}) {
 }
 
 /**
- * Persists the active Raw `.nom` editor buffer through the backend parser and serializer.
+ * Runs one debounced live validation call against `stratomicon-core` without touching disk.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {number} requestSeq Monotonic sequence token guarding against stale responses.
+ * @returns {Promise<void>}
+ */
+async function runLiveRawValidation(runtime, requestSeq) {
+    const { elements, state, transport } = runtime;
+    const viewport = elements.viewport;
+    if (
+        runtime.disposed ||
+        state.rawValidationSeq !== requestSeq ||
+        !state.rawMode ||
+        !viewport ||
+        typeof transport.validateRawNom !== "function"
+    ) {
+        return;
+    }
+    const targetPath = getActiveNomRelativePath(state);
+    if (targetPath === null) {
+        return;
+    }
+    const submittedText = viewport.rawNomEditor.value ?? "";
+    const expectedGeneration = state.vaultGeneration;
+    try {
+        const validation = await transport.validateRawNom(submittedText, targetPath);
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== expectedGeneration ||
+            state.rawValidationSeq !== requestSeq ||
+            getActiveNomRelativePath(state) !== targetPath ||
+            !elements.viewport ||
+            elements.viewport.rawNomEditor.value !== submittedText
+        ) {
+            return;
+        }
+        state.activeNomDiagnostic = validation.valid ? null : validation.diagnostic;
+        if (state.activeNomDiagnostic !== null) {
+            state.rawMode = true;
+        }
+        syncRawEditorVisuals(runtime, { scrollToError: false });
+    } catch {
+        // Ignore transient validation errors; saving performs authoritative persistence and diagnostics.
+    }
+}
+
+/**
+ * Persists the active Raw `.nom` editor buffer through the backend (allowing faulty `.nom` saves).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {{ fromAutoSave?: boolean }} saveOptions Save invocation metadata.
@@ -678,12 +914,13 @@ async function saveActiveRawTextFile(runtime, controllers, saveOptions = {}) {
 async function saveRawDocument(runtime, controllers, saveOptions = {}) {
     const fromAutoSave = Boolean(saveOptions.fromAutoSave);
     clearAutoSaveTimer(runtime);
-    if (runtime.state.activeDetail === null || !runtime.elements.viewport) {
+    clearRawValidationTimer(runtime);
+    const targetRelativePath = getActiveNomRelativePath(runtime.state);
+    if (targetRelativePath === null || !runtime.elements.viewport) {
         return false;
     }
-    const targetDocumentId = runtime.state.activeDetail.document.id;
     return runSerializedSave(runtime, () =>
-        persistRawDocumentSnapshot(runtime, controllers, targetDocumentId, fromAutoSave)
+        persistRawDocumentSnapshot(runtime, controllers, targetRelativePath, fromAutoSave)
     );
 }
 
@@ -735,6 +972,28 @@ function scheduleAutoSave(runtime, controllers) {
 }
 
 /**
+ * Schedules a fast debounced live validation check for the active Raw `.nom` editor buffer.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function scheduleRawValidation(runtime, controllers) {
+    clearRawValidationTimer(runtime);
+    if (
+        typeof runtime.transport.validateRawNom !== "function" ||
+        !runtime.elements.viewport ||
+        getActiveNomRelativePath(runtime.state) === null
+    ) {
+        return;
+    }
+    const requestSeq = runtime.state.rawValidationSeq;
+    runtime.state.rawValidationTimerId = setTimeout(() => {
+        runtime.state.rawValidationTimerId = null;
+        void runLiveRawValidation(runtime, requestSeq);
+    }, RAW_VALIDATION_DEBOUNCE_MS);
+    void controllers;
+}
+
+/**
  * Publishes a status bar notice with an optional undo callback for block removals.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -770,6 +1029,47 @@ function showRawError(runtime, message) {
     }
     viewport.rawErrorBanner.textContent = message;
     viewport.rawErrorBanner.hidden = false;
+}
+
+/**
+ * Synchronizes line numbers, error-range highlights, error banner, and Raw lock button state.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {{ scrollToError?: boolean }} [options] Optional scroll behavior.
+ */
+function syncRawEditorVisuals(runtime, options = {}) {
+    const { documentObject, elements, state } = runtime;
+    const viewport = elements.viewport;
+    if (!viewport) {
+        return;
+    }
+    const text = viewport.rawNomEditor.value ?? "";
+    const diagnostic = state.activeNomDiagnostic;
+    if (diagnostic !== null) {
+        viewport.rawErrorBanner.textContent = diagnostic.message;
+        viewport.rawErrorBanner.hidden = false;
+    } else {
+        viewport.rawErrorBanner.hidden = true;
+        viewport.rawErrorBanner.textContent = "";
+    }
+    syncRawLineNumbers(documentObject, viewport, text, diagnostic, state.rawLineNumbersCache);
+    syncRawErrorHighlight(documentObject, viewport, text, diagnostic);
+    const rawLocked = isRawModeLocked(state, isRawDirty(runtime));
+    updateModeButtons(viewport, state.editMode, state.rawMode, rawLocked);
+    if (viewport.rawNote) {
+        const readOnly = !state.editMode;
+        if (rawLocked) {
+            viewport.rawNote.textContent = readOnly
+                ? "Invalid .nom syntax. Raw mode is locked until errors are fixed. Switch to Edit mode to repair."
+                : "Invalid .nom syntax. Saving is allowed; Raw mode unlocks once all errors are fixed.";
+        } else {
+            viewport.rawNote.textContent = readOnly
+                ? "Read-only .nom source. Switch to Edit mode to make changes."
+                : "Canonical plain-text .nom file on disk. Changes parse and save automatically.";
+        }
+    }
+    if (options.scrollToError && diagnostic !== null) {
+        scrollRawErrorIntoView(viewport, diagnostic);
+    }
 }
 
 /**

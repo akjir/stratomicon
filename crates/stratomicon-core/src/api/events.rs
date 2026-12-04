@@ -106,6 +106,16 @@ impl CoreApi {
                     relative_path,
                 }
             }
+            ExternalNomReconcile::Invalidated { relative_path } => {
+                self.emit_event(CoreEvent::VaultFileChanged {
+                    change_kind: VaultFileChangeKind::Modified,
+                    relative_path: relative_path.clone(),
+                });
+                ExternalFileReconcileOutcome::FileChanged {
+                    change_kind: VaultFileChangeKind::Modified,
+                    relative_path,
+                }
+            }
             ExternalNomReconcile::Moved {
                 document_id,
                 new_relative_path,

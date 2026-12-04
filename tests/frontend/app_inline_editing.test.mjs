@@ -170,7 +170,7 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         assert.equal(transport.calls.saveDocument.length, 5);
         assert.equal(transport.calls.saveDocument[4].blocks.length, 3);
 
-        // 6. Mode switch to Raw preserves unsaved edits on parse error and auto-saves on blur
+        // 6. Mode switch to Raw saves faulty .nom while locking Raw mode and marking the error until fixed
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
@@ -180,20 +180,23 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         rawEditor.dispatchEvent({ type: "input" });
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        assert.equal(transport.calls.saveRawNomFile.length, 1);
         assert.equal(
             documentObject.getElementById("raw-pane").hidden,
             false,
-            "Invalid raw .nom must stay in Raw mode instead of discarding edits"
+            "Invalid raw .nom must stay locked in Raw mode instead of switching to rendered view"
         );
+        assert.equal(documentObject.getElementById("mode-raw-button").disabled, true);
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, false);
         assert.equal(rawEditor.value, "BROKEN_SYNTAX");
 
-        rawEditor.value = "document \"doc-welcome\" {\n    kind \"note\";\n    title \"Saved raw\";\n}\n";
+        rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
         rawEditor.dispatchEvent({ relatedTarget: documentObject.getElementById("workspace-scroll"), type: "focusout" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveRawNom.length, 2);
+        assert.equal(transport.calls.saveRawNomFile.length, 2);
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
+        assert.equal(documentObject.getElementById("mode-raw-button").disabled, false);
 
         // 7. Two-step Delete protects against accidental clicks
         const deleteButton = documentObject.getElementById("delete-doc-button");
@@ -570,7 +573,7 @@ test("Debounced auto-save persists Display inline edits, Raw .nom edits, and non
         rawEditor.value = "document \"doc-welcome\" {\n    kind \"note\";\n    title \"Auto raw\";\n}\n";
         rawEditor.dispatchEvent({ type: "input" });
         await waitMs(45);
-        assert.equal(transport.calls.saveRawNom.length, 1);
+        assert.equal(transport.calls.saveRawNomFile.length, 1);
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 

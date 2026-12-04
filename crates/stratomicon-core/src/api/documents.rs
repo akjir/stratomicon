@@ -9,13 +9,14 @@ use stratomicon_plugin::PluginPermission;
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
-use crate::events::CoreEvent;
+use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::files::RenamedFolder;
 use crate::index::DocumentFilter;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::model::{DocumentSummary, IndexStats, NomDocument};
+use crate::nom_diagnostic::NomDiagnostic;
 use crate::runtime::RelativeFolderPath;
-use crate::vault::{CreateDocumentRequest, DocumentDetail};
+use crate::vault::{CreateDocumentRequest, DocumentDetail, RawNomSaveResult};
 
 impl CoreApi {
     /// Creates a new `.nom` document in the open vault and returns its resolved detail view.
@@ -304,5 +305,78 @@ impl CoreApi {
             relative_path: detail.relative_path.clone(),
         });
         Ok(detail)
+    }
+
+    /// Saves raw `.nom` text to an existing vault `.nom` file even when syntax or validation fails,
+    /// returning either the valid canonical document or a highlightable [`NomDiagnostic`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is invalid or missing, or persistence fails.
+    pub fn save_raw_nom_file(
+        &mut self,
+        relative_path: &str,
+        raw_source: &str,
+    ) -> Result<RawNomSaveResult, CoreError> {
+        let outcome = self
+            .vault_mut()?
+            .save_raw_nom_file(relative_path, raw_source)?;
+        match &outcome {
+            RawNomSaveResult::Invalid {
+                diagnostic,
+                relative_path: saved_path,
+                ..
+            } => {
+                let mut fields = BTreeMap::new();
+                fields.insert("path".to_owned(), saved_path.clone());
+                fields.insert("code".to_owned(), diagnostic.code.clone());
+                fields.insert("line".to_owned(), diagnostic.start_line.to_string());
+                fields.insert("bytes".to_owned(), raw_source.len().to_string());
+                let recorded = self.logger.record(
+                    LogLevel::Warn,
+                    &LogSource::CoreSubsystem(LogSubsystem::Nom),
+                    "document.save_raw_invalid",
+                    &fields,
+                    None,
+                );
+                self.emit_log_update_if_recorded(recorded);
+                self.emit_event(CoreEvent::VaultFileChanged {
+                    change_kind: VaultFileChangeKind::Modified,
+                    relative_path: saved_path.clone(),
+                });
+            }
+            RawNomSaveResult::Valid { detail } => {
+                let mut fields = BTreeMap::new();
+                fields.insert("id".to_owned(), detail.document.id.clone());
+                fields.insert("path".to_owned(), detail.relative_path.clone());
+                fields.insert("bytes".to_owned(), raw_source.len().to_string());
+                let recorded = self.logger.record(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Nom),
+                    "document.save_raw",
+                    &fields,
+                    None,
+                );
+                self.emit_log_update_if_recorded(recorded);
+                self.emit_event(CoreEvent::DocumentUpdated {
+                    document_id: detail.document.id.clone(),
+                    relative_path: detail.relative_path.clone(),
+                });
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Validates raw `.nom` text against grammar, bounds, and vault document-ID uniqueness without disk writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, `relative_path` is invalid, or index lookup fails.
+    pub fn validate_raw_nom(
+        &self,
+        relative_path: Option<&str>,
+        raw_source: &str,
+    ) -> Result<Option<NomDiagnostic>, CoreError> {
+        self.vault()?.validate_raw_nom(relative_path, raw_source)
     }
 }

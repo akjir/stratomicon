@@ -23,7 +23,8 @@ pub use config::{
 pub use documents::{
     BacklinkEntryDto, BlockPayloadDto, ChecklistItemDto, CreateDocumentRequestDto,
     CustomBlockEntryDto, DocumentDetailDto, DocumentFilterDto, DocumentSummaryDto, NomBlockDto,
-    NomDocumentDto, OutgoingLinkEntryDto, PropertyEntryDto, QueryBlockResultDto,
+    NomDiagnosticDto, NomDocumentDto, OutgoingLinkEntryDto, PropertyEntryDto, QueryBlockResultDto,
+    RawNomSaveResultDto, RawNomValidationDto,
 };
 pub use events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use files::{

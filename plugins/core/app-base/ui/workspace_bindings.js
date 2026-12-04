@@ -5,6 +5,7 @@
  * DOM event listener wiring for the Files explorer, Search panel, and central Workspace viewport.
  */
 
+import { syncRawEditorScroll } from "./raw_editor.js";
 import { syncAutoSizeTextareas } from "./views.js";
 import { focusAndPlaceCaret } from "./workspace_helpers.js";
 
@@ -243,14 +244,22 @@ function bindViewportBodyListeners(runtime, controllers, viewportDisposers) {
         "input",
         () => {
             if (!state.editMode) {
-                if (state.activeDetail !== null) {
+                if (state.activeDetail !== null || state.activeInvalidNom !== null) {
                     viewport.rawNomEditor.value = state.lastSavedRawSource;
                 }
                 return;
             }
             controllers.save.refreshRawMetrics();
+            controllers.save.syncRawEditorVisuals();
+            controllers.save.scheduleRawValidation();
             controllers.save.scheduleAutoSave();
         },
+        viewportDisposers
+    );
+    addListener(
+        viewport.rawNomEditor,
+        "scroll",
+        () => syncRawEditorScroll(viewport),
         viewportDisposers
     );
     addListener(
@@ -347,7 +356,7 @@ function bindViewportHeaderListeners(runtime, controllers, viewportDisposers) {
         viewport.externalChangeReloadButton,
         "click",
         () => {
-            if (state.activeDetail !== null) {
+            if (state.activeDetail !== null || state.activeInvalidNom !== null) {
                 void controllers.reactive.reloadActiveDocumentFromDisk({ force: true });
             } else if (state.activeVaultFile !== null) {
                 void controllers.reactive.reloadActiveVaultFileFromDisk({ force: true });

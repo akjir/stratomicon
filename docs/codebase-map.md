@@ -51,14 +51,14 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `api/plugins.rs`: Core/external plugin loading, policy persistence, asset reads, and WASM execution mediation.
 - `api/logging.rs`: Core/plugin diagnostic logging, secret redaction, and file retention triggers.
 - `api/events.rs`: `EventBus` subscriptions, replay, mutation source scoping, and `reconcile_external_file_change`.
-- `nom_lexer.rs`, `nom_parser.rs`, `nom_serializer.rs`, `inline.rs`, `model.rs`: `.nom` format model, parser, serializer, and inline interlink parser.
+- `nom_diagnostic.rs`, `nom_lexer.rs`, `nom_parser.rs`, `nom_serializer.rs`, `inline.rs`, `model.rs`: `.nom` format model, spanned lexer/parser, UTF-16 syntax diagnostics, serializer, and inline interlink parser.
 - `index.rs`, `vault.rs`, `vault_registry.rs`, `starter_vault.rs`: `rayon`-parallel `SQLite` index, vault filesystem service, and vault registry.
 - `config.rs`, `config_parser.rs`: `config.nom` store and parser/serializer.
 - `files.rs`, `events.rs`, `logging.rs`, `logging_store.rs`, `runtime.rs`, `error.rs`: File helpers, reactive event bus, diagnostic logger store, session state machine, and `CoreError`.
 
 ### `crates/stratomicon-protocol/src/` (Shared wire DTOs)
 - `config.rs`: `ConfigScopeDto`, `ConfigSnapshotDto`, and JSON/config value converters.
-- `documents.rs`: `NomDocumentDto`, `NomBlockDto`, `BlockPayloadDto`, `DocumentDetailDto`, `DocumentSummaryDto`, `DocumentFilterDto`, `CreateDocumentRequestDto`, link and query DTOs.
+- `documents.rs`: `NomDocumentDto`, `NomBlockDto`, `BlockPayloadDto`, `DocumentDetailDto`, `DocumentSummaryDto`, `DocumentFilterDto`, `CreateDocumentRequestDto`, `NomDiagnosticDto`, `RawNomSaveResultDto`, `RawNomValidationDto`, link and query DTOs.
 - `events.rs`: `CoreEventDto`, `CoreEventEnvelopeDto`.
 - `files.rs`: `MovedVaultFileDto`, `RenamedFolderDto`, `OpenedVaultFileDto`, `VaultFileEntryDto`, `VaultBinaryFileDto`, `RawTextFileDetailDto`, file handler DTOs.
 - `logging.rs`: `LogSnapshotDto`, `LogLineEntryDto`, `LogMetadataDto`, `LogRecordResponseDto`.
@@ -97,7 +97,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `plugins/core/app-base/ui/`:
   - `app-base.js`: Mandatory workspace plugin entry (`activate`) wiring regions and controllers.
   - `save_controller.js`, `inline_controller.js`, `navigation_controller.js`, `explorer_controller.js`, `file_actions.js`, `reactive_sync.js`: Domain UI controllers and vault file/folder move, inline rename, and desktop explorer reveal actions.
-  - `workspace_renderer.js`, `workspace_bindings.js`, `workspace_dom.js`, `workspace_model.js`, `workspace_helpers.js`: Rendering, event wiring, DOM builders, tab/tree model, and pure helpers.
+  - `workspace_renderer.js`, `workspace_bindings.js`, `workspace_dom.js`, `workspace_model.js`, `workspace_helpers.js`, `raw_editor.js`: Rendering, event wiring, DOM builders, tab/tree model, pure helpers, and Raw `.nom` line numbers, error highlight overlay, and Raw lock logic.
   - `display_view.js`, `block_editors.js`, `editor_model.js`, `block_drag.js`, `file_tree_drag.js`, `inline.js`, `autocomplete.js`, `views.js`, `context_menu_items.js`: Block display/editing, block/file drag controllers, inline parsing, and side-panel views.
 - `plugins/core/app-log/ui/`: `app-log.js`, `log_settings_view.js`, `log_viewer.js`, `app-log.css`.
 - `plugins/core/pdf/`: `ui/pdf-viewer.js`, `ui/pdf-viewer.css`, and excluded `wasm/` crate (`scripts/build-plugin-wasm.sh`).

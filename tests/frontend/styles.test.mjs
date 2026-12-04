@@ -891,3 +891,60 @@ test("app-base.css configures auto-growing text and callout edit textareas witho
         ".callout-body-area must match .callout-body reading metrics"
     );
 });
+
+test("app-base.css styles synchronized Raw line numbers, error highlight overlay, locked Raw toggle, and invalid tree badge", () => {
+    const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    const frameBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.raw-editor-frame\s*\{([^}]*)\}/,
+        ".raw-editor-frame"
+    );
+    assert.ok(
+        frameBody.includes("display: flex;") && frameBody.includes("flex: 1 1 0;"),
+        ".raw-editor-frame must flex-fill remaining raw pane height"
+    );
+
+    const gutterListBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.raw-line-numbers-list\s*\{([^}]*)\}/,
+        ".raw-line-numbers-list"
+    );
+    const highlightsBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.raw-editor-highlights\s*\{([^}]*)\}/,
+        ".raw-editor-highlights"
+    );
+    const framedEditorBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.raw-editor-frame\s+\.raw-nom-editor\s*\{([^}]*)\}/,
+        ".raw-editor-frame .raw-nom-editor"
+    );
+    assert.ok(
+        gutterListBody.includes("line-height: 21px;") &&
+            highlightsBody.includes("line-height: 21px;") &&
+            framedEditorBody.includes("line-height: 21px;"),
+        "gutter, highlight overlay, and framed textarea must share identical 21px line height"
+    );
+    assert.ok(
+        highlightsBody.includes("white-space: pre;") &&
+            framedEditorBody.includes("white-space: pre;") &&
+            framedEditorBody.includes("background: transparent;"),
+        "highlight overlay and framed textarea must align nowrap preformatted text cleanly"
+    );
+
+    for (const requiredSelector of [
+        ".raw-line-number-error",
+        ".raw-highlight-error-line",
+        ".raw-error-mark",
+        ".raw-editor-frame-error",
+        ".mode-raw-locked",
+        ".pill-error",
+        ".tree-error-badge",
+    ]) {
+        assert.ok(
+            appBaseStyles.includes(requiredSelector),
+            `app-base.css must define ${requiredSelector}`
+        );
+    }
+});

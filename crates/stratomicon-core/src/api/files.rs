@@ -20,7 +20,7 @@ use crate::files::{
     RawTextFileDetail, VaultBinaryFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
 };
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
-use crate::runtime::RelativeVaultPath;
+use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::vault::VaultService;
 
 /// Handler value clearing an explicit extension override so automatic default routing applies.
@@ -106,21 +106,29 @@ impl CoreApi {
             if !target_is_nom {
                 return Err(CoreError::InvalidRelativeNomPath);
             }
-            let document_id = self
-                .vault()?
-                .find_document_id_by_path(source.as_str())?
-                .ok_or(CoreError::DocumentNotFound)?;
-            let detail = self.move_document(&document_id, target.as_str())?;
-            let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
-            return Ok(MovedVaultFile {
-                document_id: Some(detail.document.id.clone()),
-                file_name: files::extract_file_name(&detail.relative_path),
-                is_nom: true,
-                new_relative_path: detail.relative_path.clone(),
-                old_relative_path: source.as_str().to_owned(),
-                size_bytes,
-                document: Some(Box::new(detail)),
-            });
+            if let Some(document_id) = self.vault()?.find_document_id_by_path(source.as_str())? {
+                let detail = self.move_document(&document_id, target.as_str())?;
+                let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
+                return Ok(MovedVaultFile {
+                    document_id: Some(detail.document.id.clone()),
+                    file_name: files::extract_file_name(&detail.relative_path),
+                    is_nom: true,
+                    new_relative_path: detail.relative_path.clone(),
+                    old_relative_path: source.as_str().to_owned(),
+                    size_bytes,
+                    document: Some(Box::new(detail)),
+                });
+            }
+
+            let vault_root = self.vault()?.root_directory().to_path_buf();
+            let moved = files::move_unindexed_nom_vault_file(&vault_root, &source, &target)?;
+            if moved.old_relative_path != moved.new_relative_path {
+                self.emit_event(CoreEvent::VaultFileMoved {
+                    new_relative_path: moved.new_relative_path.clone(),
+                    old_relative_path: moved.old_relative_path.clone(),
+                });
+            }
+            return Ok(moved);
         }
         if target_is_nom {
             return Err(CoreError::InvalidRelativeVaultPath);
@@ -476,19 +484,13 @@ fn build_file_handler_entry(
     }
 }
 
-/// Loads a canonical `.nom` document from the active vault service for `open_vault_file`.
+/// Loads a `.nom` document (valid or invalid) from the active vault service for `open_vault_file`.
 fn open_native_nom_file(
     vault: &VaultService,
     normalized_path: &str,
 ) -> Result<OpenedVaultFile, CoreError> {
-    let document_id = vault
-        .find_document_id_by_path(normalized_path)?
-        .ok_or(CoreError::DocumentNotFound)?;
-    let detail = vault.get_document(&document_id)?;
-    Ok(OpenedVaultFile::NativeNom {
-        detail: Box::new(detail),
-        relative_path: normalized_path.to_owned(),
-    })
+    let nom_path = RelativeNomPath::parse(normalized_path)?;
+    vault.open_nom_file(&nom_path)
 }
 
 /// Parses a stored `section "file_handling"` string into a recognized override token.

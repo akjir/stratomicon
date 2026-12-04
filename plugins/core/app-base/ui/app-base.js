@@ -89,6 +89,7 @@ export function activate(context) {
         dispose() {
             runtime.disposed = true;
             controllers.save.clearAutoSaveTimer();
+            controllers.save.clearRawValidationTimer();
             controllers.inline.clearPendingInlineBlur();
             controllers.reactive.clearReactiveRefreshTimer();
             controllers.renderer.disposeActivePluginHost();
@@ -290,6 +291,8 @@ function createWorkspaceRuntime(context) {
     /** @type {AppBaseState} */
     const state = {
         activeDetail: null,
+        activeInvalidNom: null,
+        activeNomDiagnostic: null,
         activePluginHost: null,
         activeVaultFile: null,
         allDocuments: [],
@@ -319,8 +322,11 @@ function createWorkspaceRuntime(context) {
         quickSwitcherCandidates: [],
         quickSwitcherIndex: 0,
         quickSwitcherOpen: false,
+        rawLineNumbersCache: { errorEndLine: 0, errorStartLine: 0, lineCount: 0 },
         rawMode: false,
         rawTextEditor: null,
+        rawValidationSeq: 0,
+        rawValidationTimerId: null,
         reactiveRefreshTimerId: null,
         renamingFilePath: null,
         renamingFolderPath: null,
@@ -409,6 +415,18 @@ function handleGlobalKeydown(runtime, controllers, event) {
     } else if (key === "n") {
         event.preventDefault();
         controllers.explorer.openCreateDrawer("");
+    } else if (key === "s") {
+        if (
+            state.editMode &&
+            state.rawMode &&
+            (state.activeDetail !== null || state.activeInvalidNom !== null)
+        ) {
+            event.preventDefault();
+            void controllers.save.saveRawDocument({ fromAutoSave: false });
+        } else if (state.activeVaultFile?.kind === "raw_text") {
+            event.preventDefault();
+            void controllers.save.saveActiveRawTextFile({ fromAutoSave: false });
+        }
     }
 }
 

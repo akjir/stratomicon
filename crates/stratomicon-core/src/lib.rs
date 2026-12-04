@@ -38,6 +38,7 @@ mod inline;
 mod logging;
 mod logging_store;
 mod model;
+mod nom_diagnostic;
 mod nom_lexer;
 mod nom_parser;
 mod nom_serializer;
@@ -82,8 +83,9 @@ pub use crate::model::{
     DocumentSummary, IndexStats, NomBlock, NomDocument, OutgoingLinkEntry, PropertyEntry,
     QueryBlock, QueryBlockResult, DEFAULT_QUERY_LIMIT, MAX_HEADING_LEVEL, MIN_HEADING_LEVEL,
 };
+pub use crate::nom_diagnostic::NomDiagnostic;
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
-pub use crate::vault::{CreateDocumentRequest, DocumentDetail, VaultSnapshot};
+pub use crate::vault::{CreateDocumentRequest, DocumentDetail, RawNomSaveResult, VaultSnapshot};
 pub use crate::vault_registry::{
     VaultEntry, VaultMutationResult, VaultRegistrySnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,
 };

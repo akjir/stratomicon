@@ -11,9 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{
     BlockPayload, CalloutTone, ConfigScope, ConfigValue, ConflictResolutionPolicy, CoreApi,
-    CoreError, CreateDocumentRequest, DocumentFilter, DocumentKind, FileDispatchResult, NomBlock,
-    NomDocument, OpenedVaultFile, PluginError, PluginOrigin, PluginStatus, RiskLevel,
-    RuntimeHealth, RuntimeMode, RuntimeStatus, SyncStrategy,
+    CoreError, CreateDocumentRequest, DocumentFilter, DocumentKind, ExternalFileReconcileOutcome,
+    FileDispatchResult, MutationSource, NomBlock, NomDocument, OpenedVaultFile, PluginError,
+    PluginOrigin, PluginStatus, RawNomSaveResult, RiskLevel, RuntimeHealth, RuntimeMode,
+    RuntimeStatus, SyncStrategy, VaultFileChangeKind,
 };
 
 fn unique_temp_vault(label: &str) -> PathBuf {
@@ -1882,4 +1883,153 @@ fn rename_folder_enforces_vault_state_plugin_file_write_permission_and_collision
     assert!(vault_dir.join("entries/scratch.txt").is_file());
 
     let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn invalid_nom_save_open_validate_and_rebuild_parity() {
+    let vault_dir = unique_temp_vault("invalid-nom-lifecycle");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let initial = core
+        .open_vault(vault_str, true)
+        .expect("starter vault must open");
+    let initial_count = initial.stats.document_count;
+
+    let broken_source = "document \"doc-welcome\" {\n    kind \"note\"\n    block \"b1\" heading {\n        level 99\n        text \"Broken\"\n    }\n}\n";
+    let pre_diag = core
+        .validate_raw_nom(Some("Welcome to Stratomicon.nom"), broken_source)
+        .expect("validate_raw_nom must succeed")
+        .expect("invalid heading level must produce diagnostic");
+    assert_eq!(pre_diag.code, "nom_invalid_heading_level");
+    assert_eq!(pre_diag.start_line, 4);
+    assert_eq!(pre_diag.end_line, 4);
+
+    let invalid_save = core
+        .save_raw_nom_file("Welcome to Stratomicon.nom", broken_source)
+        .expect("faulty .nom save must succeed");
+    assert!(matches!(
+        invalid_save,
+        RawNomSaveResult::Invalid {
+            ref diagnostic,
+            ref raw_nom,
+            ref relative_path,
+            stats,
+            ref title,
+        } if relative_path == "Welcome to Stratomicon.nom"
+            && title == "Welcome to Stratomicon"
+            && raw_nom == broken_source
+            && diagnostic.code == "nom_invalid_heading_level"
+            && diagnostic.start_line == 4
+            && stats.document_count == initial_count - 1
+    ));
+    assert_eq!(
+        fs::read_to_string(vault_dir.join("Welcome to Stratomicon.nom")).expect("read disk file"),
+        broken_source,
+        "faulty .nom bytes must be persisted unmodified on disk"
+    );
+
+    let listed = core.list_vault_files().expect("list_vault_files must work");
+    let broken_entry = listed
+        .iter()
+        .find(|entry| entry.relative_path == "Welcome to Stratomicon.nom")
+        .expect("invalid .nom file must appear in vault files");
+    assert!(broken_entry.is_nom);
+    assert!(broken_entry.document_id.is_none());
+
+    let opened_invalid = core
+        .open_vault_file("Welcome to Stratomicon.nom", None)
+        .expect("opening invalid .nom must return InvalidNom");
+    assert!(matches!(
+        opened_invalid,
+        OpenedVaultFile::InvalidNom { ref diagnostic, ref raw_nom, .. }
+            if diagnostic.code == "nom_invalid_heading_level" && raw_nom == broken_source
+    ));
+
+    let rebuilt_stats = core
+        .rebuild_index()
+        .expect("rebuild_index must skip invalid .nom");
+    assert_eq!(rebuilt_stats.document_count, initial_count - 1);
+    let reopened = core
+        .open_vault(vault_str, false)
+        .expect("vault with invalid .nom must reopen cleanly");
+    assert_eq!(reopened.stats, rebuilt_stats);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn invalid_nom_move_duplicate_id_fix_and_external_corruption_reconcile() {
+    let vault_dir = unique_temp_vault("invalid-nom-repair");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let initial = core
+        .open_vault(vault_str, true)
+        .expect("starter vault must open");
+    let initial_count = initial.stats.document_count;
+
+    let _ = core
+        .save_raw_nom_file("Welcome to Stratomicon.nom", "BROKEN_SYNTAX\n")
+        .expect("faulty .nom save must succeed");
+    let moved_invalid = core
+        .move_vault_file("Welcome to Stratomicon.nom", "Broken Welcome.nom")
+        .expect("invalid .nom file must move cleanly");
+    assert!(moved_invalid.is_nom);
+    assert!(moved_invalid.document_id.is_none());
+    assert!(vault_dir.join("Broken Welcome.nom").is_file());
+
+    let remaining_docs = core
+        .list_documents(&DocumentFilter::default())
+        .expect("list valid docs");
+    let other_doc_id = remaining_docs
+        .first()
+        .expect("at least one valid doc remains")
+        .id
+        .clone();
+    let dup_source = format!("document \"{other_doc_id}\" {{\n    kind \"note\"\n}}\n");
+    let dup_save = core
+        .save_raw_nom_file("Broken Welcome.nom", &dup_source)
+        .expect("duplicate ID raw save must persist and return Invalid");
+    assert!(matches!(
+        dup_save,
+        RawNomSaveResult::Invalid { ref diagnostic, .. }
+            if diagnostic.code == "duplicate_document_id" && diagnostic.start_line == 1
+    ));
+
+    let fixed_source = "document \"doc-welcome\" {\n    kind \"note\"\n    block \"b1\" heading {\n        level 2\n        text \"Fixed\"\n    }\n}\n";
+    assert!(
+        core.validate_raw_nom(Some("Broken Welcome.nom"), fixed_source)
+            .expect("validate fixed .nom")
+            .is_none(),
+        "valid .nom must return no diagnostic"
+    );
+    let valid_save = core
+        .save_raw_nom_file("Broken Welcome.nom", fixed_source)
+        .expect("fixed raw save must succeed");
+    assert!(matches!(
+        valid_save,
+        RawNomSaveResult::Valid { ref detail }
+            if detail.document.id == "doc-welcome" && detail.stats.document_count == initial_count
+    ));
+
+    fs::write(vault_dir.join("Broken Welcome.nom"), "BROKEN_EXTERNAL")
+        .expect("write external corruption");
+    let reconcile = core
+        .reconcile_external_file_change("Broken Welcome.nom", MutationSource::FileWatcher)
+        .expect("reconcile corrupted .nom must not fail");
+    assert!(matches!(
+        reconcile,
+        ExternalFileReconcileOutcome::FileChanged {
+            change_kind: VaultFileChangeKind::Modified,
+            ..
+        }
+    ));
+    let reopened_after_external = core
+        .open_vault_file("Broken Welcome.nom", None)
+        .expect("corrupted file must open as InvalidNom");
+    assert!(matches!(
+        reopened_after_external,
+        OpenedVaultFile::InvalidNom { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
 }

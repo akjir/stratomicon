@@ -579,6 +579,57 @@ export function normalizeMovedVaultFile(payload, transportKind) {
 }
 
 /**
+ * Validates a structured `.nom` syntax or validation diagnostic payload.
+ * @param {unknown} payload Raw deserialized diagnostic.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {NomDiagnostic}
+ */
+export function normalizeNomDiagnostic(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid .nom diagnostic payload.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    const valid =
+        typeof record.code === "string" &&
+        record.code.length > 0 &&
+        typeof record.message === "string" &&
+        record.message.length > 0 &&
+        Number.isFinite(record.startLine) &&
+        /** @type {number} */ (record.startLine) >= 1 &&
+        Number.isFinite(record.startColumn) &&
+        /** @type {number} */ (record.startColumn) >= 1 &&
+        Number.isFinite(record.endLine) &&
+        /** @type {number} */ (record.endLine) >= 1 &&
+        Number.isFinite(record.endColumn) &&
+        /** @type {number} */ (record.endColumn) >= 1 &&
+        Number.isFinite(record.startOffset) &&
+        /** @type {number} */ (record.startOffset) >= 0 &&
+        Number.isFinite(record.endOffset) &&
+        /** @type {number} */ (record.endOffset) >= 0;
+    if (!valid) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid .nom diagnostic payload.",
+            transportKind
+        );
+    }
+    return {
+        code: /** @type {string} */ (record.code),
+        endColumn: /** @type {number} */ (record.endColumn),
+        endLine: /** @type {number} */ (record.endLine),
+        endOffset: /** @type {number} */ (record.endOffset),
+        message: /** @type {string} */ (record.message),
+        startColumn: /** @type {number} */ (record.startColumn),
+        startLine: /** @type {number} */ (record.startLine),
+        startOffset: /** @type {number} */ (record.startOffset),
+    };
+}
+
+/**
  * Validates the four-way classified vault file payload returned by `openVaultFile`.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
@@ -600,6 +651,33 @@ export function normalizeOpenedVaultFile(payload, transportKind) {
             "Backend returned an invalid vault file payload.",
             transportKind
         );
+    }
+
+    if (record.kind === "invalid_nom") {
+        if (typeof record.rawNom !== "string" || !Number.isFinite(record.sizeBytes)) {
+            throw new TransportError(
+                "invalid_response",
+                "Backend returned an invalid malformed .nom payload.",
+                transportKind
+            );
+        }
+        const title =
+            typeof record.title === "string" && record.title.length > 0
+                ? record.title
+                : extractTitleFromRelativePath(record.relativePath);
+        const fileName =
+            typeof record.fileName === "string" && record.fileName.length > 0
+                ? record.fileName
+                : record.relativePath.split("/").pop() ?? record.relativePath;
+        return {
+            diagnostic: normalizeNomDiagnostic(record.diagnostic, transportKind),
+            fileName,
+            kind: "invalid_nom",
+            rawNom: record.rawNom,
+            relativePath: record.relativePath,
+            sizeBytes: /** @type {number} */ (record.sizeBytes),
+            title,
+        };
     }
 
     if (record.kind === "native_nom") {
@@ -837,6 +915,94 @@ export function normalizePluginList(payload, transportKind) {
         );
     }
     return payload.map((entry) => normalizePluginDescriptor(entry, transportKind));
+}
+
+/**
+ * Validates a tagged raw `.nom` save result returned by `saveRawNomFile`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {RawNomSaveResult}
+ */
+export function normalizeRawNomSaveResult(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid raw .nom save payload.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    if (record.status === "valid") {
+        return {
+            detail: normalizeDocumentDetail(record.detail, transportKind),
+            status: "valid",
+        };
+    }
+    if (record.status === "invalid") {
+        if (typeof record.rawNom !== "string" || typeof record.relativePath !== "string") {
+            throw new TransportError(
+                "invalid_response",
+                "Backend returned an invalid raw .nom save payload.",
+                transportKind
+            );
+        }
+        const title =
+            typeof record.title === "string" && record.title.length > 0
+                ? record.title
+                : extractTitleFromRelativePath(record.relativePath);
+        return {
+            diagnostic: normalizeNomDiagnostic(record.diagnostic, transportKind),
+            rawNom: record.rawNom,
+            relativePath: record.relativePath,
+            stats: normalizeIndexStats(record.stats, transportKind),
+            status: "invalid",
+            title,
+        };
+    }
+    throw new TransportError(
+        "invalid_response",
+        "Backend returned an unrecognized raw .nom save status.",
+        transportKind
+    );
+}
+
+/**
+ * Validates a live raw `.nom` validation response returned by `validateRawNom`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {RawNomValidation}
+ */
+export function normalizeRawNomValidation(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid raw .nom validation payload.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    if (typeof record.valid !== "boolean") {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid raw .nom validation payload.",
+            transportKind
+        );
+    }
+    const diagnostic =
+        record.diagnostic !== null && record.diagnostic !== undefined
+            ? normalizeNomDiagnostic(record.diagnostic, transportKind)
+            : null;
+    if (!record.valid && diagnostic === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid raw .nom validation payload.",
+            transportKind
+        );
+    }
+    return {
+        diagnostic,
+        valid: record.valid,
+    };
 }
 
 /**

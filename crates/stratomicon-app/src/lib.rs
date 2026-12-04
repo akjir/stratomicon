@@ -136,6 +136,8 @@ pub fn try_run() -> Result<(), tauri::Error> {
             commands::documents::rename_folder,
             commands::documents::save_document,
             commands::documents::save_raw_nom,
+            commands::documents::save_raw_nom_file,
+            commands::documents::validate_raw_nom,
             commands::files::get_sync_rules_for,
             commands::files::list_file_handlers,
             commands::files::list_vault_files,

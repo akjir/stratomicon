@@ -270,6 +270,7 @@ fn read_file_resource(
         })]),
         OpenedVaultFileDto::BinaryUnsupported { .. }
         | OpenedVaultFileDto::ExternalOpen { .. }
+        | OpenedVaultFileDto::InvalidNom { .. }
         | OpenedVaultFileDto::PluginHandled { .. } => ok_json_resource(uri, &opened),
     }
 }

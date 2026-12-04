@@ -230,6 +230,9 @@ async function createEmptyFileInFolder(runtime, controllers, folderPath = "") {
         setActiveTabRawMode(state.workspace, false);
 
         state.activeDetail = created;
+        state.activeInvalidNom = null;
+        state.activeNomDiagnostic = null;
+        controllers.save.clearRawValidationTimer();
         state.draftDocument = cloneDocument(created.document);
         state.draftTitle = created.title || extractTitleFromRelativePath(created.relativePath);
         state.inlineOriginDocument = cloneDocument(created.document);
@@ -305,6 +308,9 @@ async function handleCreateDocumentSubmit(runtime, controllers, event) {
         setActiveTabEditMode(state.workspace, true);
         setActiveTabRawMode(state.workspace, false);
         state.activeDetail = created;
+        state.activeInvalidNom = null;
+        state.activeNomDiagnostic = null;
+        controllers.save.clearRawValidationTimer();
         state.draftDocument = cloneDocument(created.document);
         state.draftTitle = null;
         state.inlineOriginDocument = cloneDocument(created.document);
@@ -468,6 +474,7 @@ function renderFileTree(runtime, controllers) {
         state.fileTree,
         {
             activeDocumentId: state.activeDetail?.document?.id ?? null,
+            activeInvalidNomPath: state.activeInvalidNom?.relativePath ?? null,
             activeVaultFilePath: state.activeVaultFile?.relativePath ?? null,
             collapsedFolders: state.collapsedFolders,
             renamingFilePath: state.renamingFilePath,

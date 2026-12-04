@@ -6,7 +6,7 @@
  * and desktop explorer reveal actions for `app-base`.
  */
 
-import { cloneDocument } from "./editor_model.js";
+import { cloneDocument, extractTitleFromRelativePath } from "./editor_model.js";
 import {
     buildMovedVaultFilePath,
     buildRenamedVaultFilePath,
@@ -204,6 +204,7 @@ export async function moveVaultFileToPath(
 
     const isMovingActiveResource =
         state.activeDetail?.relativePath === oldRelativePath ||
+        state.activeInvalidNom?.relativePath === oldRelativePath ||
         state.activeVaultFile?.relativePath === oldRelativePath;
     if (isMovingActiveResource && !(await controllers.save.ensureActiveChangesSaved())) {
         return false;
@@ -227,7 +228,7 @@ export async function moveVaultFileToPath(
         controllers.save.refreshStatsBar();
         if (state.activeVaultFile !== null) {
             controllers.renderer.renderActiveVaultFilePane();
-        } else if (state.activeDetail !== null) {
+        } else if (state.activeDetail !== null || state.activeInvalidNom !== null) {
             controllers.renderer.renderActiveWorkspace({ syncRawText: true });
         } else {
             controllers.navigation.pushTabsToShell();
@@ -272,6 +273,7 @@ export async function renameVaultFolder(
 
     const isRenamingActiveResource =
         isPathInsideFolder(state.activeDetail?.relativePath, oldFolderPath) ||
+        isPathInsideFolder(state.activeInvalidNom?.relativePath, oldFolderPath) ||
         isPathInsideFolder(state.activeVaultFile?.relativePath, oldFolderPath);
     if (isRenamingActiveResource && !(await controllers.save.ensureActiveChangesSaved())) {
         return false;
@@ -305,7 +307,7 @@ export async function renameVaultFolder(
         controllers.save.refreshStatsBar();
         if (state.activeVaultFile !== null) {
             controllers.renderer.renderActiveVaultFilePane();
-        } else if (state.activeDetail !== null) {
+        } else if (state.activeDetail !== null || state.activeInvalidNom !== null) {
             controllers.renderer.renderActiveWorkspace({ syncRawText: true });
         } else {
             controllers.navigation.pushTabsToShell();
@@ -503,6 +505,23 @@ function syncWorkspaceAfterFolderRename(runtime, oldFolderPath, newFolderPath) {
         }
     }
 
+    if (state.activeInvalidNom !== null) {
+        const rewrittenInvalidPath = rewriteFolderPrefix(
+            state.activeInvalidNom.relativePath,
+            oldFolderPath,
+            newFolderPath
+        );
+        if (rewrittenInvalidPath !== null) {
+            state.activeInvalidNom = {
+                ...state.activeInvalidNom,
+                relativePath: rewrittenInvalidPath,
+            };
+            if (elements.viewport) {
+                elements.viewport.docPathButton.textContent = rewrittenInvalidPath;
+            }
+        }
+    }
+
     if (state.activeDetail !== null) {
         const rewrittenDocPath = rewriteFolderPrefix(
             state.activeDetail.relativePath,
@@ -547,6 +566,14 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
     }
 
     updateVaultFilePathInWorkspace(state.workspace, moved.oldRelativePath, moved.newRelativePath);
+    if (state.activeInvalidNom?.relativePath === moved.oldRelativePath) {
+        state.activeInvalidNom = {
+            ...state.activeInvalidNom,
+            fileName: moved.fileName,
+            relativePath: moved.newRelativePath,
+            title: extractTitleFromRelativePath(moved.newRelativePath),
+        };
+    }
     if (state.activeVaultFile?.relativePath === moved.oldRelativePath) {
         const nextActiveFile = {
             ...state.activeVaultFile,

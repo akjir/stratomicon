@@ -399,15 +399,17 @@ export function syncWorkspaceScrollFill(viewportElements, shouldFill) {
 }
 
 /**
- * Updates action label, mode dataset, and Raw `aria-pressed` state on the workspace mode controls.
+ * Updates action label, mode dataset, and Raw `aria-pressed` / locked state on workspace mode controls.
  * Shows `"Edit"` while in Display mode and `"Display"` while in Edit mode.
- * @param {Record<string, HTMLElement>} viewportElements Viewport DOM references.
+ * @param {Record<string, any>} viewportElements Viewport DOM references.
  * @param {boolean} editMode Whether Edit mode is active (`false` for Display mode).
  * @param {boolean} rawMode Whether Raw `.nom` source mode is active.
+ * @param {boolean} [rawLocked] Whether Raw mode cannot be deactivated because a `.nom` error persists.
  */
-export function updateModeButtons(viewportElements, editMode, rawMode) {
+export function updateModeButtons(viewportElements, editMode, rawMode, rawLocked = false) {
     const isEdit = Boolean(editMode);
     const isRaw = Boolean(rawMode);
+    const isLocked = Boolean(rawLocked);
     const toggleButton = viewportElements.modeToggleButton;
     toggleButton.textContent = isEdit ? "Display" : "Edit";
     toggleButton.dataset.mode = isEdit ? "edit" : "display";
@@ -416,7 +418,14 @@ export function updateModeButtons(viewportElements, editMode, rawMode) {
         isEdit ? "Switch to Display mode" : "Switch to Edit mode"
     );
     toggleButton.title = isEdit ? "Switch to Display mode" : "Switch to Edit mode";
-    viewportElements.modeRawButton.setAttribute("aria-pressed", String(isRaw));
+    const rawButton = viewportElements.modeRawButton;
+    rawButton.setAttribute("aria-pressed", String(isRaw));
+    rawButton.disabled = isLocked;
+    rawButton.setAttribute("aria-disabled", String(isLocked));
+    rawButton.classList?.toggle("mode-raw-locked", isLocked);
+    rawButton.title = isLocked
+        ? "Raw mode is locked while .nom syntax errors exist"
+        : "Toggle raw .nom source";
 }
 
 /**
