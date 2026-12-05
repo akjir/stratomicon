@@ -1,11 +1,11 @@
 # NOM Base Format Specification (Working Draft)
 
 **Version:** 1.0.0-draft
-**Status:** Working draft (NOM Base format only)
+**Status:** Working draft (NOM Base format only; all base design decisions locked)
 **File Extension:** `.nom`
 **Character Encoding:** UTF-8
 
-This working draft defines the universal, rule-blind **NOM Base** (`1.0.0`) plain-text data format. It is strictly implementation-agnostic and specifies only the foundational format grammar, four-level structural model, versioned Entity headers, optional header flags, Top-Level Block `created`/`modified` revision fields, universal identifiers and canonical addressing, resource bounds, canonical serialization, Top-Level Block synchronization boundary, and the extensibility contract for higher-level specifications.
+This working draft defines the universal, rule-blind **NOM Base** (`1.0.0`) plain-text data format. It is strictly implementation-agnostic and specifies only the foundational format grammar, four-level structural model, mandatory Base62 Entity IDs and safe-ASCII sibling Block IDs, versioned Entity headers, identifier-only header flags, mandatory Entity and Top-Level Block `created`/`modified` timestamps, the root `deleted` tombstone block, canonical addressing, resource bounds, canonical serialization, deterministic reconciliation, and the extensibility contract for higher-level specifications.
 
 Every concrete entity type (for example, `document`, `template`, `ruleset`, or other custom entities) defines its own separate specification built on top of `NOM Base`. Entity-specific directives, header flags, field types, inline syntax, and domain semantics are explicitly out of scope here.
 
@@ -24,11 +24,11 @@ Every concrete entity type (for example, `document`, `template`, `ruleset`, or o
   - [5. Base Primitives, Validation, and Resource Bounds](#5-base-primitives-validation-and-resource-bounds)
   - [6. Canonical Base Serialization](#6-canonical-base-serialization)
 - [Part B: Base-Level Synchronization and Revisions](#part-b-base-level-synchronization-and-revisions)
-  - [7. Sync Boundary, Revision Model, and Reconciliation Contract](#7-sync-boundary-revision-model-and-reconciliation-contract)
+  - [7. Sync Boundaries, Revisions, Tombstones, and Reconciliation](#7-sync-boundaries-revisions-tombstones-and-reconciliation)
 - [Part C: Separation of NOM Base and Entity Specifications](#part-c-separation-of-nom-base-and-entity-specifications)
   - [8. Layering, Graceful Degradation, and Extension Boundaries](#8-layering-graceful-degradation-and-extension-boundaries)
-- [Appendix A: Base Error Index and Rule ID Index](#appendix-a-base-error-index-and-rule-id-index)
-- [Appendix B: Open Design Decisions Before v1.0 Freeze *(Informative)*](#appendix-b-open-design-decisions-before-v10-freeze-informative)
+- [Appendix A: Base Error Index, Sync Outcomes, and Rule ID Index](#appendix-a-base-error-index-sync-outcomes-and-rule-id-index)
+- [Appendix B: Minimal Canonical Examples *(Informative)*](#appendix-b-minimal-canonical-examples-informative)
 
 ## 1. Scope, Terminology, and Conformance
 
@@ -38,22 +38,23 @@ This specification is organized into three normative parts:
 
 | Part | Guiding Question | Scope |
 | :--- | :--- | :--- |
-| [Part A: NOM Base Model and Syntax](#part-a-nom-base-model-and-syntax) (Sections 2 to 6) | Which `.nom` byte sequences are structurally valid, what four-level node tree and canonical addresses do they denote, and how are they serialized deterministically? | Four-level hierarchy, versioned Entity headers, header flags, lexical tokens, security filtering, rule-blind grammar, universal IDs, colon-chained addressing, base bounds, and canonical output |
-| [Part B: Base-Level Synchronization and Revisions](#part-b-base-level-synchronization-and-revisions) (Section 7) | What is the atomic sync boundary inside a `.nom` file, how do `created` and `modified` revisions behave, and how do conflicting Top-Level Blocks reconcile deterministically? | Top-Level Block sync unit, mandatory `created`/`modified` UTC revision rules, rule-blind default reconciliation, and transport/storage independence |
+| [Part A: NOM Base Model and Syntax](#part-a-nom-base-model-and-syntax) (Sections 2 to 6) | Which `.nom` byte sequences are structurally valid, what four-level node tree and canonical addresses do they denote, and how are they serialized deterministically? | Four-level hierarchy, versioned Entity headers, identifier-only header flags, root `deleted` block, lexical security filtering, single-pass grammar, Base62 Entity IDs, safe-ASCII Block IDs, colon-chained addressing, base bounds, and canonical output |
+| [Part B: Base-Level Synchronization and Revisions](#part-b-base-level-synchronization-and-revisions) (Section 7) | What are the sync boundaries inside a `.nom` file, how do `created`/`modified` revisions, block ordering, and `deleted` tombstones behave, and how do concurrent copies reconcile? | Top-Level Block content sync, Entity metadata and block-order sync, `deleted <days>` tombstone retention and expiry pruning, `DeletionConflict`, rule-blind fallback, and transport/storage independence |
 | [Part C: Separation of NOM Base and Entity Specifications](#part-c-separation-of-nom-base-and-entity-specifications) (Section 8) | How does `NOM Base` stay independent of concrete entity schemas while guaranteeing interoperability and graceful degradation? | Layer 1 vs. Layer 2 responsibility split, graceful degradation for unknown directives/flags/versions, and extension constraints |
 
 ### 1.1 Purpose, Scope, and Design Principles
 
-1. **Four-Level Base Model:** Syntactically, every non-comment statement in a `.nom` file is a **Directive**. Semantically, `NOM Base` distinguishes exactly four levels (**File**, **Entity**, **Block**, **Field**) recognized solely by `{ ... }` brace nesting without external schema knowledge. There is no separate `Item` construct: repeatable or structured sub-units are represented either as Fields or as recursively nested Blocks.
+1. **Four-Level Base Model:** Syntactically, every non-comment statement in a `.nom` file is a **Directive**. Semantically, `NOM Base` distinguishes four levels (**File**, **Entity**, **Block**, **Field**) recognized solely by `{ ... }` brace nesting without external schema knowledge, plus one reserved root `deleted` tombstone block at the end of every file. There is no separate `Item` construct: repeatable or structured sub-units are represented either as Fields or as recursively nested Blocks.
 2. **Uniform Fixed Prefixes with Open Extensions:**
-   - Every **Entity** header begins with `<directive> <id> <version>` followed by zero or more optional header flags before `{`.
-   - Every **Block** header (both Top-Level Blocks and nested Sub-Blocks) begins with `<directive> <id>` followed by zero or more optional header flags before `{`.
-   - Every **Top-Level Block** (direct Block child of the Entity) always carries the mandatory base Fields `created` and `modified`. Nested Sub-Blocks do not carry these base Fields.
+   - Every **File** starts with `NOM 1.0.0`, followed by exact cardinality `1` **Entity**, followed by exact cardinality `1` root `deleted <retention_days> { ... }` block.
+   - Every **Entity** header begins with `<directive> <entity_id> <entity_version>` followed by zero or more optional identifier-only header flags before `{`, and always carries mandatory `created` and `modified` UTC Fields (`modified >= created`).
+   - Every **Block** header (both Top-Level Blocks and nested Sub-Blocks) begins with `<directive> <block_id>` followed by zero or more optional identifier-only header flags before `{`.
+   - Every **Top-Level Block** (direct Block child of the Entity) always carries mandatory `created` and `modified` UTC Fields (`modified >= created`). Nested Sub-Blocks carry no base `created`/`modified` semantics.
    - All optional header flags and all remaining directives/Fields are defined solely by external Entity Specifications.
 3. **Rule-Blind Parsing and Graceful Degradation:** A conforming Base Reader parses, validates structural invariants, resolves canonical addresses, and round-trips any valid `.nom` file without knowing the semantics of any specific Entity, Block, flag, or Entity version.
 4. **Single-Pass Linear Grammar:** Conforming scanners and parsers tokenize and parse `.nom` files in a single `O(N)` linear pass without regular expressions or backtracking.
 5. **Two-Layer Validation:**
-   - **Layer 1 (NOM Base, Mandatory):** UTF-8 and control/BiDi security filtering, lexical tokens, `NOM <version>` header, four-level `{ ... }` framing, Entity `<version>` syntax, node ID syntax and scope uniqueness, Top-Level Block `created`/`modified` presence and syntax, and base resource bounds.
+   - **Layer 1 (NOM Base, Mandatory):** UTF-8 and control/BiDi security filtering, lexical tokens, `NOM 1.0.0` header, single Entity and trailing `deleted <days>` framing, Entity `<version>` syntax, Base62 `<entity_id>` and safe-ASCII `<block_id>` validation, scope uniqueness, Entity and Top-Level Block `created`/`modified` presence and `modified >= created` ordering, and base resource bounds.
    - **Layer 2 (External Entity Specifications, Layered):** Concrete Entity, Block, flag, and Field vocabularies, supported Entity version semantics, required domain fields, value types, nesting constraints, cross-node references, and entity-specific merge strategies.
 6. **No Empty Directives:** Field directives with zero arguments are rejected (`MissingDirectiveArgument`). Optional absent values MUST be omitted rather than written as bare directive names.
 7. **Strict Entity Neutrality:** This specification defines zero concrete entity types. Each entity type (such as `document`, `template`, `ruleset`, or any other domain or meta-schema entity) is defined in its own separate specification.
@@ -64,14 +65,14 @@ This specification is organized into three normative parts:
 
 The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `NOT RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in BCP 14 ([RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174)) when, and only when, they appear in all capitals.
 
-Normative sections remain binding in full even where declarative statements do not repeat uppercase BCP 14 keywords. Sections marked `*(Informative)*` and `[OPEN DECISION]` notes clarify intent or track unresolved choices and do not override normative rules.
+Normative sections remain binding in full even where declarative statements do not repeat uppercase BCP 14 keywords. Sections marked `*(Informative)*` clarify intent or illustrate behavior and do not override normative rules.
 
 #### Stable Rule Identifiers (`NOM-META-002`)
 
-Cohesive normative rules carry chapter-independent identifiers of the form `NOM-<AREA>-<NNN>` (for example, `NOM-LEX-001` or `NOM-SYNC-002`), indexed in [Appendix A.2](#a2-normative-rule-id-index-nom-trace-001):
+Cohesive normative rules carry chapter-independent identifiers of the form `NOM-<AREA>-<NNN>` (for example, `NOM-LEX-001` or `NOM-SYNC-002`), indexed in [Appendix A.3](#a3-normative-rule-id-index-nom-trace-001):
 
 - Moving or renumbering sections in future revisions MUST NOT alter locked Rule IDs once v1.0 freezes, and Rule IDs MUST NOT be reassigned to unrelated semantics.
-- Error index entries ([Appendix A.1](#a1-base-error-codes-nom-err-001)) and future conformance test suites reference Rule IDs alongside section links.
+- Error index entries ([Appendix A.1](#a1-base-error-codes-nom-err-001)), sync outcomes ([Appendix A.2](#a2-synchronization-outcomes-nom-err-002)), and future conformance test suites reference Rule IDs alongside section links.
 
 ### 1.3 Conformance Roles
 
@@ -81,10 +82,10 @@ An implementation conforms to one or more roles below and MUST satisfy every nor
 
 | Role | Responsibility | Required Normative Sections |
 | :--- | :--- | :--- |
-| **Base Reader (Parser)** | Decode a `.nom` UTF-8 byte stream into the four-level base tree without storage side effects, external schema dependencies, or wall-clock mutations. | Sections 1 to 5; Appendix A.1 |
-| **Canonical Serializer** | Emit a decoded base tree in byte-exact canonical `NOM 1.0.0` UTF-8 form and validate output resource bounds before publication. | Sections 2, 4, 5, 6; Appendix A.1 |
+| **Base Reader (Parser)** | Decode a `.nom` UTF-8 byte stream into the four-level base tree and `deleted` block without storage side effects, external schema dependencies, or wall-clock pruning. | Sections 1 to 5; Appendix A.1 |
+| **Canonical Serializer** | Emit a decoded base model in byte-exact canonical `NOM 1.0.0` UTF-8 form and validate output resource bounds before publication. | Sections 2, 4, 5, 6; Appendix A.1 |
 | **Vault Address Resolver** | Enforce vault-wide Entity ID uniqueness across a collection of `.nom` files and resolve `<entity_id>[:<block_id>]*` addresses independently of filesystem paths or Entity Specifications. | All **Base Reader** sections, plus Section 4.2 to 4.3 |
-| **Reconciler** | Reconcile concurrent `.nom` snapshots purely at the Top-Level Block boundary using `created`/`modified` UTC revisions, an optional common baseline `B`, and deterministic tie-breaking. | All **Base Reader** and **Canonical Serializer** sections, plus Section 7 |
+| **Reconciler** | Reconcile concurrent `.nom` snapshots across Entity metadata/block order, Top-Level Block contents, and `deleted` tombstones using `created`/`modified` UTC revisions, an optional common baseline `B`, and deterministic tie-breaking. | All **Base Reader** and **Canonical Serializer** sections, plus Section 7; Appendix A.2 |
 | **Entity-Spec Validator *(Extension Role)*** | Apply one or more external Layer 2 Entity Specifications (keyed by `<entity_directive>` and `<entity_version>`) on top of valid Layer 1 base trees while preserving graceful degradation for unrecognized entities. | All **Base Reader** sections, plus Section 8 |
 
 ### 1.4 Version Headers and Compatibility Contract
@@ -93,63 +94,67 @@ An implementation conforms to one or more roles below and MUST satisfy every nor
 
 `NOM` separates base format versioning from entity-schema versioning across two explicit version positions:
 
-1. **Base Format Version (`NOM <version>` at Depth `0`):** Every conforming `.nom` file MUST start at depth `0` with the header Field `NOM <version>` (preceded only by optional blank lines and `#` comments). For this specification, `<version>` is the unquoted bare word `1.0.0`:
+1. **Base Format Version (`NOM <version>` at Depth `0`):** Every conforming `.nom` file MUST start at depth `0` with the exact uppercase header Field `NOM <version>` (preceded only by optional blank lines and `#` comments). For this specification, `<version>` is the unquoted bare word `1.0.0`:
 
 | Initial Depth-`0` Statement | Required Behavior | Storage Effect During Load | Normative Reference |
 | :--- | :--- | :--- | :--- |
-| `NOM 1.0.0` (exact case, single unquoted argument) | Parse directly under [Part A](#part-a-nom-base-model-and-syntax). | None (strictly read-only) | [Section 3.4](#34-rule-blind-structural-framing-nom-gram-001), [Section 5.1](#51-base-value-primitives-nom-type-001) |
-| Empty/comment-only input, first statement not `NOM <version>`, or bare `NOM` with zero arguments | Reject with `MissingVersionHeader`. | None | [Section 5.2](#52-validation-contract-and-deterministic-error-precedence-nom-val-001) |
+| `NOM 1.0.0` (exact uppercase `NOM`, single unquoted argument `1.0.0`) | Parse directly under [Part A](#part-a-nom-base-model-and-syntax). | None (strictly read-only) | [Section 3.4](#34-rule-blind-structural-framing-nom-gram-001), [Section 5.1](#51-base-value-primitives-nom-type-001) |
+| Empty/comment-only input, first statement not `NOM <version>` (including lowercase `nom 1.0.0`), or bare `NOM` with zero arguments | Reject with `MissingVersionHeader`. | None | [Section 5.2](#52-validation-contract-and-deterministic-error-precedence-nom-val-001) |
 | Any `<version>` other than unquoted `1.0.0` (including quoted `"1.0.0"`, unknown versions, or extra header arguments) | Reject with `UnsupportedVersion`. | None | [Section 5.1](#51-base-value-primitives-nom-type-001) |
 
 2. **Entity Specification Version (`<entity_version>` on Entity Header):** Every Entity header MUST declare an unquoted semantic version `<MAJOR>.<MINOR>.<PATCH>` immediately after `<entity_id>`.
-   - **Layer 1 (Base Reader):** Validates only syntactic `<MAJOR>.<MINOR>.<PATCH>` conformance (`InvalidVersion` if quoted or malformed) and preserves the version verbatim without checking whether any specific Entity version is supported.
+   - **Layer 1 (Base Reader):** Validates syntactic `<MAJOR>.<MINOR>.<PATCH>` conformance (`InvalidVersion` if quoted or malformed) and preserves the version verbatim without checking whether any specific Entity version is supported.
    - **Layer 2 (Entity-Spec Validator):** Uses `(<entity_directive>, <entity_version>)` to select and enforce the corresponding external Entity Specification, allowing entity schemas to evolve independently of `NOM 1.0.0`.
-
-> [!NOTE]
-> Header keyword casing (`NOM 1.0.0` vs. lowercase `nom 1.0.0`) is tracked in [Appendix B (OD-04)](#appendix-b-open-design-decisions-before-v10-freeze-informative). This draft uses `NOM 1.0.0` verbatim.
 
 ### 1.5 Introductory Base Example *(Informative)*
 
-The following domain-neutral example illustrates all four base levels (`File`, versioned `Entity` with optional flag, Top-Level `Block` with optional flag plus mandatory `created` and `modified` Fields, nested `Sub-Block` with optional flag and no base timestamps, and `Field` statements) using abstract placeholder directive names:
+The following domain-neutral example illustrates a complete canonical `NOM 1.0.0` file: uppercase `NOM 1.0.0` header, single versioned `Entity` (10-char Base62 ID, optional flag, mandatory `created`/`modified`), two Top-Level Blocks (safe-ASCII IDs, optional flag, mandatory `created`/`modified`), a nested Sub-Block (safe-ASCII ID, optional flag, no base timestamps), and the mandatory trailing `deleted` block:
 
 ```text
 NOM 1.0.0
 
-# Level 1: Single Entity root node (<directive> <id> <version> [<flag>...] {)
-entity_type alpha 1.0.0 pinned {
+# Level 1: Single Entity root node (<directive> <entity_id> <version> [<flag>...] {)
+entity_type 8jKaCdOkD2 1.0.0 pinned {
+    created 2026-12-05 09:00:00
+    modified 2026-12-05 12:05:00
     label "Example"
 
-    # Level 2 (Top-Level Block): sync unit with mandatory created and modified Fields
+    # Level 2a (Top-Level Block): sync unit with mandatory created and modified Fields
     block_type intro featured {
         created 2026-12-05 11:30:00
         modified 2026-12-05 12:00:00
         summary "Rule-blind NOM Base format."
 
-        # Level 2 (nested Sub-Block): <directive> <id> [<flag>...] {, no base created/modified
+        # Level 2b (nested Sub-Block): <directive> <block_id> [<flag>...] {, no base timestamps
         sub_type part-1 locked {
             value "Nested blocks replace a separate Item level."
             rank 1
         }
     }
 
-    block_type link_set {
+    block_type 4x9p2m {
         created 2026-12-05 12:05:00
         modified 2026-12-05 12:05:00
-        target alpha:intro:part-1
+        target 8jKaCdOkD2:intro:part-1
     }
+}
+
+# Mandatory trailing root tombstone block with explicit retention days (1..=3650, default 30)
+deleted 30 {
+    block old-sec 2026-12-05 11:50:00
 }
 ```
 
 Canonical addresses present in this file:
 
-- `alpha` (Entity, version `1.0.0`, flags `[pinned]`)
-- `alpha:intro` (Top-Level Block, sync unit, flags `[featured]`)
-- `alpha:intro:part-1` (Nested Sub-Block, flags `[locked]`, synced as part of `alpha:intro`)
-- `alpha:link_set` (Top-Level Block, sync unit, flags `[]`)
+- `8jKaCdOkD2` (Entity, version `1.0.0`, flags `[pinned]`)
+- `8jKaCdOkD2:intro` (Top-Level Block, sync unit, flags `[featured]`)
+- `8jKaCdOkD2:intro:part-1` (Nested Sub-Block, flags `[locked]`, synced as part of `8jKaCdOkD2:intro`)
+- `8jKaCdOkD2:4x9p2m` (Top-Level Block, sync unit, flags `[]`)
 
 ## Part A: NOM Base Model and Syntax
 
-Part A defines which UTF-8 byte sequences are valid `NOM 1.0.0` base files, the four-level node tree and canonical addresses they denote, base validation bounds, and canonical byte serialization. Part A rules depend neither on wall-clock time `now`, nor on filesystem paths, nor on any external Entity Specification.
+Part A defines which UTF-8 byte sequences are valid `NOM 1.0.0` base files, the four-level node tree and `deleted` model they denote, base validation bounds, and canonical byte serialization. Part A rules depend neither on wall-clock time `now`, nor on filesystem paths, nor on any external Entity Specification.
 
 ## 2. Four-Level Base Model and Invariants
 
@@ -159,46 +164,58 @@ Implementations MUST keep the four processing stages below strictly distinct:
 
 | Stage | Purpose | Mutates Stored Bytes or Revisions? | Governing Sections |
 | :--- | :--- | :--- | :--- |
-| **1. Base Decoding (Layer 1)** | Validate UTF-8/security rules, parse the four-level tree, verify Entity version syntax, header framing, ID syntax, sibling uniqueness, Top-Level Block `created`/`modified` presence and syntax, and base resource bounds. | **No.** Strictly deterministic, path-independent, rule-blind, and wall-clock-free. | [Sections 2 to 5](#2-four-level-base-model-and-invariants) |
+| **1. Base Decoding (Layer 1)** | Validate UTF-8/security rules, parse the four-level tree and `deleted` block, verify Entity version syntax, Base62 `<entity_id>`, safe-ASCII `<block_id>`, sibling/tombstone uniqueness, Entity and Top-Level Block `created`/`modified` (`modified >= created`), and base resource bounds. | **No.** Strictly deterministic, path-independent, rule-blind, and wall-clock-free (never prunes expired `deleted` records). | [Sections 2 to 5](#2-four-level-base-model-and-invariants) |
 | **2. Entity-Spec Validation (Layer 2, Optional)** | Validate a decoded base tree against the external Entity Specification matching `(<entity_directive>, <entity_version>)` when available. | **No.** Read-only validation; unrecognized entities, flags, or versions degrade gracefully without Layer 1 errors. | [Section 8](#8-layering-graceful-degradation-and-extension-boundaries) |
 | **3. Vault Address Resolution** | Verify vault-wide Entity ID uniqueness across `.nom` files and resolve `<entity_id>[:<block_id>]*` addresses. | **No.** Never writes `.nom` files or synthesizes replacement IDs. | [Section 4](#4-universal-identifiers-and-canonical-addressing) |
-| **4. Mutation and Reconciliation** | Apply edits or reconcile concurrent snapshots, preserve `created`, advance enclosing Top-Level Block `modified` revisions, validate complete candidates, and emit canonical bytes. | **Yes.** Produces updated bytes only after full validation succeeds. | [Sections 6 and 7](#6-canonical-base-serialization) |
+| **4. Mutation, Reconciliation, and Save** | Apply edits or reconcile concurrent snapshots, advance Entity or Top-Level Block `modified`, record/prune `deleted` tombstones on save, validate complete candidates, and emit canonical bytes. | **Yes.** Produces updated bytes only after full validation succeeds. | [Sections 6 and 7](#6-canonical-base-serialization) |
 
-A conforming Base Reader MUST NEVER generate missing IDs, synthesize missing `created`/`modified` timestamps, repair malformed versions, discard unrecognized directives or header flags, advance `modified`, or modify storage during loading.
+A conforming Base Reader MUST NEVER generate missing IDs, synthesize missing `created`/`modified` timestamps, prune expired `deleted` entries, repair malformed versions, discard unrecognized directives or header flags, advance `modified`, or modify storage during loading.
 
-### 2.2 The Four Semantic Levels (`NOM-MODEL-002`)
+### 2.2 The Four Semantic Levels and Root `deleted` Block (`NOM-MODEL-002`)
 
-Syntactically, every non-empty, non-comment statement in a `.nom` file is a **Directive**. Semantically, `NOM Base` partitions every valid `.nom` file into exactly four levels determined solely by `{ ... }` brace nesting:
+Syntactically, every non-empty, non-comment statement in a `.nom` file is a **Directive**. Semantically, `NOM Base` partitions every valid `.nom` file into four hierarchical levels plus one reserved root `deleted` block at the end of the file:
 
-| Level | Term | Cardinality and Syntax Form | Mandatory ID and Uniqueness Scope | Mandatory Base Fields | Independent Sync Unit? |
+| Level | Term | Cardinality and Syntax Form | Mandatory ID and Uniqueness Scope | Mandatory Base Fields | Sync Role |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `0` | **File** | Physical UTF-8 `.nom` file; begins with `NOM 1.0.0`, followed by **exact cardinality `1` Entity**. | None (file container only) | `NOM 1.0.0` (header Field) | **No** (file container only) |
-| `1` | **Entity** | Single root block node: `<entity_directive> <entity_id> <entity_version> [<flag>...] { ... }`. Contains Fields and Top-Level Blocks. | **Yes.** Unique vault-wide across all `.nom` files in the same Vault. | None (version is in header) | **No** (container for Top-Level Blocks; see [OD-02](#appendix-b-open-design-decisions-before-v10-freeze-informative)) |
-| `2a` | **Top-Level Block** | Direct Block child of Entity (depth `1` inside Entity): `<block_directive> <block_id> [<flag>...] { ... }`. Contains Fields and nested Sub-Blocks. | **Yes.** Unique among direct Block children of the Entity. | `created <utc-timestamp>` and `modified <utc-timestamp>` | **Yes** (sole atomic base sync unit) |
-| `2b` | **Nested Sub-Block** | Block nested inside another Block (depth `>= 2` inside Entity): `<block_directive> <block_id> [<flag>...] { ... }`. Contains Fields and further nested Sub-Blocks. | **Yes.** Unique among direct Block children of its immediate parent Block. | None (no base `created` or `modified`) | **No** (syncs as part of its enclosing Top-Level Block) |
-| `3` | **Field** | Single-line key-value statement without `{ ... }`: `<field_name> <arg1> [<arg2> ...]` at File (header only), Entity, or Block level. | **No.** | None | **No** (belongs to its enclosing Top-Level Block or Entity) |
+| `0` | **File** | Physical UTF-8 `.nom` file: `NOM 1.0.0`, followed by **exact cardinality `1` Entity**, followed by **exact cardinality `1` `deleted` block**. | None (file container only) | `NOM 1.0.0` (header Field) | File container only |
+| `1` | **Entity** | Single root data block: `<entity_directive> <entity_id> <entity_version> [<flag>...] { ... }` (`<entity_directive>` != `deleted`). Contains direct Entity Fields and Top-Level Blocks. | **Yes.** 10-char Base62 `<entity_id>`, unique vault-wide across all `.nom` files. | `created <utc-timestamp>` and `modified <utc-timestamp>` (`modified >= created`) | Entity `modified` tracks Entity version, Entity flags, direct Entity Fields, and Top-Level Block ordering only (never Top-Level Block content edits). |
+| `2a` | **Top-Level Block** | Direct Block child of Entity (depth `1` inside Entity): `<block_directive> <block_id> [<flag>...] { ... }`. Contains Fields and nested Sub-Blocks. | **Yes.** Safe-ASCII `<block_id>` (`1..=64`), unique among direct Block children of the Entity and disjoint from `deleted`. | `created <utc-timestamp>` and `modified <utc-timestamp>` (`modified >= created`) | **Primary content sync unit** (reconciled independently per `<block_id>`). |
+| `2b` | **Nested Sub-Block** | Block nested inside another Block (depth `>= 2` inside Entity): `<block_directive> <block_id> [<flag>...] { ... }`. Contains Fields and further nested Sub-Blocks. | **Yes.** Safe-ASCII `<block_id>` (`1..=64`), unique among direct Block children of its immediate parent Block. | None (`created`/`modified` ignored by `NOM Base` as ordinary Layer 2 Fields) | Syncs as part of its enclosing Top-Level Block. |
+| `3` | **Field** | Single-line key-value statement without `{ ... }`: `<field_name> <arg1> [<arg2> ...]` at File (header only), Entity, Block, or `deleted` level. | **No.** | None | Belongs to its enclosing Entity, Top-Level Block, or `deleted` block. |
+| `0` (trailing) | **`deleted` Block** | Mandatory trailing root block: `deleted <retention_days> { ... }` (`1..=3650`, default `30`). Contains `0..=4_096` `block <block_id> <utc-timestamp>` records. | None (references deleted Top-Level Block `<block_id>`s) | Explicit `<retention_days>` in header | Tracks recent Top-Level Block deletions across offline/baseline-free sync until retention expiry on save. |
 
 **Elimination of a Separate Item Concept:** `NOM Base` defines no separate `Item` level. Higher-level Entity Specifications express repeatable or structured sub-units either as repeatable Fields (`<field_name> <args...>`) or as recursively nested Sub-Blocks (`<block_directive> <block_id> [<flag>...] { ... }`).
 
 ### 2.3 Decoded Base Tree and Structural Equality (`NOM-MODEL-003`)
 
-A decoded `NOM 1.0.0` file maps losslessly to a four-level base tree:
+A decoded `NOM 1.0.0` file maps losslessly to a normalized base model:
 
-- **`FileNode`:** `(nomVersion, entity)` where `nomVersion == "1.0.0"` and `entity` is a single `EntityNode`.
-- **`EntityNode`:** `(directive, id, version, flags, children)` where `version` is the decoded `<MAJOR>.<MINOR>.<PATCH>` Entity Specification version, `flags` is an ordered list of zero or more unquoted header flag tokens, and `children` is an ordered list of child statements (`FieldNode` or Top-Level `BlockNode`).
-- **`BlockNode`:** `(directive, id, flags, depth, created, modified, children)` where `flags` is an ordered list of zero or more unquoted header flag tokens, `depth >= 1` (`depth == 1` denotes a Top-Level Block with mandatory normalized UTC instants `created` and `modified`; `depth >= 2` denotes a nested Sub-Block with `created = absent` and `modified = absent`), and `children` is an ordered list of child statements (`FieldNode` or nested `BlockNode`).
+- **`FileNode`:** `(nomVersion, entity, deleted)` where `nomVersion == "1.0.0"`, `entity` is a single `EntityNode`, and `deleted` is a single `DeletedBlock`.
+- **`EntityNode`:** `(directive, id, version, flags, created, modified, fields, blocks)` where:
+  - `id` is a 10-char Base62 `<entity_id>`;
+  - `version` is a `<MAJOR>.<MINOR>.<PATCH>` Entity Specification version;
+  - `flags` is an ordered list of unique identifier-only header flags;
+  - `created` and `modified` are normalized UTC instants (`modified >= created`);
+  - `fields` is the ordered list of non-base direct Entity `FieldNode`s;
+  - `blocks` is the ordered list of Top-Level `BlockNode`s (preserving logical reading/declaration order).
+- **`BlockNode`:** `(directive, id, flags, depth, created, modified, children)` where:
+  - `id` is a safe-ASCII `<block_id>` (`[A-Za-z0-9_-]{1,64}`);
+  - `flags` is an ordered list of unique identifier-only header flags;
+  - `depth >= 1` (`depth == 1` denotes a Top-Level Block with mandatory normalized UTC instants `created` and `modified` satisfying `modified >= created`; `depth >= 2` denotes a nested Sub-Block with `created = absent` and `modified = absent`, where any `created`/`modified` Field inside `children` is preserved verbatim as an ordinary `FieldNode`);
+  - `children` is the ordered list of non-base child statements (`FieldNode` or nested `BlockNode`).
 - **`FieldNode`:** `(name, arguments)` where `arguments` is a non-empty ordered list of `ArgumentToken` values (`BareWord(raw)` or `QuotedString(decoded)`).
+- **`DeletedBlock`:** `(retentionDays, records)` where `retentionDays` is an integer in `1..=3650` and `records` is a map/list of unique `(blockId, deletedAtUtc)` entries sorted by ascending ASCII `blockId`.
 
-**Structural Equality:** Two `.nom` representations denote equal base trees when their decoded `FileNode` models are identical, ignoring:
+**Structural Equality:** Two `.nom` representations denote equal base models when their decoded `FileNode` models are identical, ignoring:
 
 - `#` comments and blank lines;
-- horizontal whitespace count (`' '` and `'\t'`) outside quoted strings;
+- horizontal whitespace count (`' '` and `'\t'`) outside `"..."`;
 - line ending style (`LF` vs. `CRLF`);
-- input string quote style (`"..."` vs. `'...'`, if single-quoted strings are enabled) once decoded to exact Unicode scalar sequences without Unicode normalization (`NFC` or `NFD`);
-- equivalent timestamp shorthands (`YYYY-MM-DD` vs. `YYYY-MM-DD 00:00:00`, `HH:MM` vs. `HH:MM:00`) on Top-Level Block `created` and `modified` Fields;
-- input position of `created` and `modified` relative to other direct Fields inside a Top-Level Block (since `created` and `modified` are base metadata extracted into canonical leading positions on serialization).
+- equivalent timestamp shorthands (`YYYY-MM-DD` vs. `YYYY-MM-DD 00:00:00`, `HH:MM` vs. `HH:MM:00`) on Entity `created`/`modified`, Top-Level Block `created`/`modified`, and `deleted` record timestamps;
+- input position of base `created` and `modified` relative to other direct Fields inside the Entity or a Top-Level Block;
+- input declaration order of `block` entries inside `deleted` (canonically sorted by ascending ASCII `<block_id>`).
 
-Header `flags` order and statement order among non-base Fields and Blocks ARE significant at the base layer and MUST be preserved unless an external Entity Specification explicitly defines canonical reordering.
+Header `flags` order, Top-Level Block order inside the Entity, and statement order among non-base Fields and Sub-Blocks ARE significant at the base layer and MUST be preserved unless an external Entity Specification explicitly defines canonical reordering for non-base Fields or Sub-Blocks.
 
 ## 3. Lexical Syntax and Structural Grammar
 
@@ -211,70 +228,73 @@ Header `flags` order and statement order among non-base Fields and Blocks ARE si
 
 ### 3.2 Whitespace, Line Terminators, and Comments (`NOM-LEX-002`)
 
-- **Horizontal Whitespace:** Outside quoted strings and comments, only ASCII Space (`U+0020`, `' '`) and ASCII Horizontal Tab (`U+0009`, `'\t'`) separate tokens on a line. Reject any non-ASCII Unicode whitespace (such as `U+00A0` NBSP) outside quoted strings and comments with `UnexpectedToken`. Inside `#` comments, non-ASCII Unicode whitespace is valid comment text (subject to `NOM-LEX-001`).
-- **Line Terminators:** Every block header, field directive, and closing brace is terminated by `LF` (`\n`) or `CRLF` (`\r\n`), with `EOF` also accepted on the final closing `}` line or on a trailing empty/comment line. Reject standalone `CR` (`\r`) not immediately followed by `LF` outside escaped `\r` inside `"..."` with `UnexpectedToken`. Ignore blank lines (containing only optional horizontal whitespace and an optional `#` comment) anywhere in the input.
-- **Comments:** `#` (`U+0023`) outside a quoted string starts a line or inline comment extending to (excluding) the next `LF`, `CRLF`, or `EOF`. A `#` immediately following a bare word terminates that bare word and starts a comment. `#` inside quoted strings is literal content. Multi-line block comments do not exist. Comments remain subject to `NOM-LEX-001` UTF-8, control, and BiDi checks.
+- **Horizontal Whitespace:** Outside `"..."` strings and `#` comments, only ASCII Space (`U+0020`, `' '`) and ASCII Horizontal Tab (`U+0009`, `'\t'`) separate tokens on a line. Reject any non-ASCII Unicode whitespace (such as `U+00A0` NBSP) outside strings and comments with `UnexpectedToken`. Inside `#` comments, non-ASCII Unicode whitespace is valid comment text (subject to `NOM-LEX-001`).
+- **Line Terminators:** Every block header, field directive, and closing brace is terminated by `LF` (`\n`) or `CRLF` (`\r\n`), with `EOF` also accepted on the final closing `}` line of the trailing `deleted` block or on a trailing empty/comment line. Reject standalone `CR` (`\r`) not immediately followed by `LF` outside escaped `\r` inside `"..."` with `UnexpectedToken`. Ignore blank lines (containing only optional horizontal whitespace and an optional `#` comment) anywhere in the input.
+- **Comments:** `#` (`U+0023`) outside `"..."` starts a line or inline comment extending to (excluding) the next `LF`, `CRLF`, or `EOF`. A `#` immediately following a bare word terminates that bare word and starts a comment. `#` inside `"..."` is literal content. Multi-line block comments do not exist. Comments remain subject to `NOM-LEX-001` UTF-8, control, and BiDi checks.
 
 ### 3.3 Delimiters, Directive Names, and Argument Lexical Forms (`NOM-LEX-003`)
 
 #### Reserved Punctuation
 
-Outside quoted strings, five ASCII characters carry syntactic meaning: `{` (opens block), `}` (closes block), `#` (starts comment), `"` (delimits double-quoted string), and `'` (delimits single-quoted literal string; see [OD-04](#appendix-b-open-design-decisions-before-v10-freeze-informative)). Semicolons (`;`) are NOT statement terminators; a `;` outside quotes is part of a bare word.
+Outside `"..."`, exactly **four** ASCII characters carry syntactic meaning: `{` (`U+007B`, opens block), `}` (`U+007D`, closes block), `#` (`U+0023`, starts comment), and `"` (`U+0022`, delimits double-quoted string). Single quotes (`'`) are NOT string delimiters and semicolons (`;`) are NOT statement terminators; both are ordinary bare-word characters outside `"..."`.
 
-#### Directive Names (Entity, Block, and Field Names)
+#### Directive Names and Header Flags
 
-The leading token of every statement is a **Directive Name**:
+The leading token of every statement (`<directive_name>`) and every optional header flag (`<header_flag>`) follow the identical identifier syntax:
 
-- MUST be an unquoted bare word (`InvalidDirectiveName` if quoted or malformed).
+- MUST be an unquoted bare word (`InvalidDirectiveName` for malformed statement names; `InvalidBlockHeader` for malformed or quoted header flags).
 - **Start character:** ASCII letter (`a-z`, `A-Z`) or underscore (`_`).
 - **Continuation characters:** ASCII letters (`a-z`, `A-Z`), digits (`0-9`), underscore (`_`), or hyphen (`-`).
-- **Case sensitivity:** Exact case-sensitive ASCII match (`NOM` differs from `nom`; `created` differs from `Created`; `modified` differs from `Modified`).
+- **Case sensitivity:** Exact case-sensitive ASCII match (`NOM` differs from `nom`; `created` differs from `Created`; `modified` differs from `Modified`; `deleted` differs from `Deleted`).
 
 #### Argument Lexical Forms
 
-Arguments following a directive name take one of three lexical forms. A quote opening or closing mid-token without separating horizontal whitespace (such as `foo"bar"` or `"foo"bar`) MUST fail with `UnexpectedToken`:
+Arguments following a directive name take one of two lexical forms. A `"` opening or closing mid-token without separating horizontal whitespace (such as `foo"bar"` or `"foo"bar`) MUST fail with `UnexpectedToken`:
 
-1. **Bare Word (Unquoted Token):** One or more contiguous UTF-8 characters excluding `' '`, `'\t'`, `\r`, `\n`, disallowed controls and BiDi overrides/isolates (`NOM-LEX-001`), non-ASCII Unicode whitespace, and `{`, `}`, `#`, `"`, `'`. Used for versions (`1.0.0`), node IDs, header flags, canonical addresses (`A:B:C`), timestamps (`2026-12-05`, `12:00:00`), keywords, booleans, and numbers.
+1. **Bare Word (Unquoted Token):** One or more contiguous UTF-8 characters excluding `' '`, `'\t'`, `\r`, `\n`, disallowed controls and BiDi overrides/isolates (`NOM-LEX-001`), non-ASCII Unicode whitespace, and `{`, `}`, `#`, `"`. Used for versions (`1.0.0`), Entity IDs, Block IDs, header flags, retention day counts, canonical addresses (`8jKaCdOkD2:intro:part-1`), timestamps (`2026-12-05`, `12:00:00`), keywords, booleans, and numbers.
 2. **Double-Quoted String (`"..."`):** Enclosed in `"`. May contain horizontal whitespace, `#`, `{`, `}`, and `'`. Raw unescaped `\r`, `\n`, or `EOF` before the closing `"` MUST fail with `UnterminatedString`. Backslash (`\`) introduces one of five escape sequences:
    - `\"` -> `U+0022` (`"`), `\\` -> `U+005C` (`\`), `\n` -> `U+000A` (`LF`), `\r` -> `U+000D` (`CR`), `\t` -> `U+0009` (`HT`).
    - Any other backslash escape sequence MUST fail with `InvalidEscapeSequence`.
-3. **Single-Quoted String (`'...'`, *Provisional, see OD-04*):** Enclosed in `'`. Literal single-line string where `\` and `"` are literal characters with zero escape processing. Raw `\r`, `\n`, or `EOF` before the closing `'` MUST fail with `UnterminatedString`.
 
 ### 3.4 Rule-Blind Structural Framing (`NOM-GRAM-001`)
 
-The Base Reader classifies every statement solely by brace presence and current nesting depth without consulting any external Entity Specification:
+The Base Reader classifies every statement solely by brace presence, root position, and nesting depth without consulting any external Entity Specification:
 
-1. **Brace Classification (Rule-Blind):**
-   - Statement ending with `{` at **depth `0`** (after the version header) -> **Entity** (Level 1).
-   - Statement ending with `{` at **depth `>= 1`** -> **Block** (Level 2; depth `1` inside Entity is a **Top-Level Block**, depth `>= 2` is a nested **Sub-Block**).
-   - Statement without `{` -> **Field** (Level 3).
-2. **Depth `0` (File Level) Invariants:**
-   - First non-empty, non-comment statement MUST be the version header Field `NOM <version>` (`MissingVersionHeader` / `UnsupportedVersion`).
-   - Exactly **one** Entity block MUST follow (`MissingEntity` if zero entities exist before `EOF`; `MultipleEntities` if a second `{` block opens at depth `0`).
-   - Any other Field directive at depth `0` after the initial `NOM` header (including a second `NOM` line) MUST fail with `UnexpectedRootDirective`.
+1. **Depth `0` (File Level) Sequence:**
+   - **Statement 1 (Mandatory Version Header):** Must be exact uppercase `NOM 1.0.0` (`MissingVersionHeader` / `UnsupportedVersion`).
+   - **Root Block 1 (Mandatory Single Entity):** Must be an Entity block `<entity_directive> <entity_id> <entity_version> [<flag>...] { ... }` where `<entity_directive> != "deleted"` (`MissingEntity` if `EOF` or `deleted` appears before an Entity).
+   - **Root Block 2 (Mandatory Trailing `deleted` Block):** Must be `deleted <retention_days> { ... }` (`MissingDeletedBlock` if `EOF` follows the Entity; `MultipleEntities` if a second non-`deleted` block opens at depth `0`).
+   - **Trailing Root Restrictions:** After the closing `}` of `deleted`, only blank lines and `#` comments are permitted until `EOF` (`DuplicateDirective` on a second `deleted` block, `MultipleEntities` on another block, `UnexpectedRootDirective` on any root Field after the initial `NOM` header).
    - Any `}` at depth `0` MUST fail with `UnexpectedClosingBrace`.
-3. **Entity Header Framing (Depth `0` -> Body Depth `1`):**
-   - Syntax: `<entity_directive> <entity_id> <entity_version> [<flag>...] {` on a single physical line.
+2. **Entity Header Framing (Root Block 1, Depth `0` -> Body Depth `1`):**
+   - Syntax: `<entity_directive> <entity_id> <entity_version> [<flag>...] {` on one physical line.
    - Mandatory fixed prefix:
-     1. `<entity_directive>`: valid unquoted Directive Name (`InvalidDirectiveName` otherwise).
-     2. `<entity_id>`: valid unquoted `<entity_id>` (`InvalidBlockHeader` if missing; `InvalidIdentifier` if quoted or malformed).
+     1. `<entity_directive>`: valid unquoted Directive Name (`InvalidDirectiveName` otherwise; cannot be `deleted`).
+     2. `<entity_id>`: valid unquoted 10-char Base62 `[0-9A-Za-z]{10}` (`InvalidBlockHeader` if missing; `InvalidIdentifier` if quoted or malformed).
      3. `<entity_version>`: valid unquoted `<MAJOR>.<MINOR>.<PATCH>` SemVer token (`InvalidBlockHeader` if missing; `InvalidVersion` if quoted or malformed).
-   - Optional trailing flags (`[<flag>...]`): zero or more unquoted `<header-flag>` bare words before `{` (`InvalidBlockHeader` if quoted; total header tokens after `<entity_directive>` bounded by `MAX_ARGS_PER_STMT`). Semantics and allowed flag names belong exclusively to the matching external Entity Specification.
-4. **Block Header Framing (Depth `>= 1`, Both Top-Level Blocks and Nested Sub-Blocks):**
-   - Syntax: `<block_directive> <block_id> [<flag>...] {` on a single physical line.
+   - Optional trailing flags (`[<flag>...]`): zero or more unique unquoted identifier-only `<header_flag>` tokens (`[a-zA-Z_][a-zA-Z0-9_-]*`) before `{` (`InvalidBlockHeader` if quoted, malformed, or duplicated on the same header; total header tokens after `<entity_directive>` bounded by `MAX_ARGS_PER_STMT`).
+   - Mandatory body Fields: MUST declare exact cardinality `1` `created <utc-timestamp>` and exact cardinality `1` `modified <utc-timestamp>` with `modified >= created` (`MissingRequiredDirective` if absent; `DuplicateDirective` if repeated; `InvalidTimestamp` if malformed or `modified < created`).
+3. **Block Header Framing (Depth `>= 1` Inside Entity, Top-Level Blocks and Nested Sub-Blocks):**
+   - Syntax: `<block_directive> <block_id> [<flag>...] {` on one physical line.
    - Mandatory fixed prefix:
      1. `<block_directive>`: valid unquoted Directive Name (`InvalidDirectiveName` otherwise).
-     2. `<block_id>`: valid unquoted `<block_id>` (`InvalidBlockHeader` if missing; `InvalidIdentifier` if quoted or malformed).
-   - Optional trailing flags (`[<flag>...]`): zero or more unquoted `<header-flag>` bare words before `{` (`InvalidBlockHeader` if quoted; total header tokens after `<block_directive>` bounded by `MAX_ARGS_PER_STMT`). Semantics and allowed flag names belong exclusively to the matching external Entity Specification.
-5. **Brace Delimiter and Nesting Rules (Entity and Block Levels):**
-   - `{` MUST be separated from the preceding token by at least one horizontal whitespace character (`InvalidBlockHeader` if attached, such as `block_type intro{`).
+     2. `<block_id>`: valid unquoted safe-ASCII `[A-Za-z0-9_-]{1,64}` (`InvalidBlockHeader` if missing; `InvalidIdentifier` if quoted or malformed; `LimitExceeded` if `> 64` bytes).
+   - Optional trailing flags (`[<flag>...]`): zero or more unique unquoted identifier-only `<header_flag>` tokens (`[a-zA-Z_][a-zA-Z0-9_-]*`) before `{` (`InvalidBlockHeader` if quoted, malformed, or duplicated; total header tokens after `<block_directive>` bounded by `MAX_ARGS_PER_STMT`).
+   - **Top-Level Block body (depth `1` inside Entity):** MUST declare exact cardinality `1` `created <utc-timestamp>` and exact cardinality `1` `modified <utc-timestamp>` with `modified >= created` (`MissingRequiredDirective`, `DuplicateDirective`, `InvalidTimestamp`).
+   - **Nested Sub-Block body (depth `>= 2` inside Entity):** Carries no mandatory base Fields; any `created` or `modified` Field inside a Sub-Block is ignored by `NOM Base` and preserved verbatim as an ordinary Layer 2 Field.
+4. **Root `deleted` Block Framing (Root Block 2, Depth `0` -> Body Depth `1`):**
+   - Syntax: `deleted <retention_days> {` on one physical line, zero or more `block <block_id> <utc-timestamp>` lines, and `}` on its own logical line.
+   - `<retention_days>` MUST be explicitly written (never omitted/implicit): unquoted canonical positive integer in `1..=3650` (`InvalidBlockHeader` if omitted or extra header arguments exist; `InvalidNumber` if quoted, `0`, signed, leading-zero, or non-integer; `LimitExceeded` if raw length `> 24` or value `> 3650`).
+   - Nested `{ ... }` blocks inside `deleted` MUST fail with `UnexpectedBlock`.
+   - Any Field inside `deleted` whose directive name is not `block` MUST fail with `UnknownDirective`.
+   - Each `block` entry takes `<block_id>` (`InvalidIdentifier` / `LimitExceeded`) followed by `<utc-timestamp>` (`1..2` unquoted tokens; `UnexpectedToken` on `1` arg or `>= 4` args; `InvalidTimestamp` if timestamp is quoted or malformed).
+   - Maximum `MAX_DELETED_RECORDS` (`4_096`) `block` entries (`LimitExceeded` on the 4,097th entry).
+5. **Brace Delimiter and Nesting Rules (All Blocks):**
+   - `{` MUST be separated from the preceding token by at least one horizontal whitespace character (`InvalidBlockHeader` if attached, such as `block_type intro{` or `deleted 30{`).
    - Only optional horizontal whitespace and an optional `#` comment may follow `{` before the line terminator, or follow `}` before the line terminator or `EOF` (`UnexpectedToken` if non-comment tokens follow `{` or `}`, forbidding single-line `{ ... }` blocks).
    - Reaching `EOF` while open block depth `> 0` MUST fail with `UnclosedBlock`.
-   - Opening `{` at `depth == MAX_NESTING_DEPTH` MUST fail with `LimitExceeded` (after checking attached `{` -> `InvalidBlockHeader`).
-6. **Top-Level Block Mandatory Fields vs. Nested Sub-Blocks:**
-   - Every Top-Level Block (depth `1` inside the Entity) MUST declare exactly one `created <utc-timestamp>` Field and exactly one `modified <utc-timestamp>` Field before its closing `}` (`MissingRequiredDirective` if either is omitted; `DuplicateDirective` if either is repeated).
-   - Nested Sub-Blocks (depth `>= 2` inside the Entity) do NOT carry base `created` or `modified` Fields.
-7. **Field Framing:**
+   - Opening `{` inside an Entity at `depth == MAX_NESTING_DEPTH` MUST fail with `LimitExceeded` (after checking attached `{` -> `InvalidBlockHeader`).
+6. **Field Framing:**
    - Syntax: `<field_name> <arg1> [<arg2> ...]` (`1..=MAX_ARGS_PER_STMT` arguments).
    - A standalone identifier with zero arguments and no opening `{` MUST fail with `MissingDirectiveArgument`.
 
@@ -282,16 +302,18 @@ The Base Reader classifies every statement solely by brace presence and current 
 
 ```ebnf
 (* Level 0: File Container *)
-file             = { empty-line } version-header { empty-line } entity-block
+file             = { empty-line } version-header
+                   { empty-line } entity-block
+                   { empty-line } deleted-block
                    [ { empty-line } trailing-empty ] ;
 
 version-header   = ws* "NOM" ws+ nom-version ws* [ comment ] newline ;
 nom-version      = "1.0.0" ;
 
-(* Level 1: Single Entity Root Node *)
+(* Level 1: Single Entity Root Node (directive-name != "deleted") *)
 entity-block     = ws* directive-name ws+ entity-id ws+ semver { ws+ header-flag } ws+ "{" ws* [ comment ] newline
                    { empty-line | entity-member }
-                   ws* "}" ws* [ comment ] ( newline | eof ) ;
+                   ws* "}" ws* [ comment ] newline ;
 
 entity-member    = field-stmt | block-node ;
 
@@ -302,41 +324,49 @@ block-node       = ws* directive-name ws+ block-id { ws+ header-flag } ws+ "{" w
 
 block-member     = field-stmt | block-node ;
 
+(* Trailing Root Deleted Block (Depth 0 -> Depth 1, no nested blocks) *)
+deleted-block    = ws* "deleted" ws+ retention-days ws+ "{" ws* [ comment ] newline
+                   { empty-line | deleted-entry }
+                   ws* "}" ws* [ comment ] ( newline | eof ) ;
+
+deleted-entry    = ws* "block" ws+ block-id ws+ utc-timestamp ws* [ comment ] newline ;
+retention-days   = "1".."9" { digit } ; (* value 1..=3650 *)
+
 (* Level 3: Single-Line Field Statement *)
 field-stmt       = ws* directive-name ws+ argument { ws+ argument } ws* [ comment ] newline ;
 
-(* Identifiers, Versions, Header Flags, and Lexical Tokens *)
+(* Identifiers, Versions, Header Flags, Timestamps, and Lexical Tokens *)
 directive-name   = dir-start { dir-continue } ;
+header-flag      = directive-name ;
 dir-start        = "a".."z" | "A".."Z" | "_" ;
 dir-continue     = dir-start | "0".."9" | "-" ;
 
 semver           = semver-int "." semver-int "." semver-int ;
-semver-int       = "0" | ( "1".."9" { "0".."9" } ) ;
+semver-int       = "0" | ( "1".."9" { digit } ) ;
 
-(* Distinct non-terminals permit independent Entity vs. Block ID constraints under OD-01 *)
-entity-id        = node-id ;
-block-id         = node-id ;
-node-id          = id-char { id-char } ;
-id-char          = ? any UTF-8 scalar valid under NOM-LEX-001 except
-                     ' ', '\t', '\r', '\n', non-ASCII Unicode whitespace,
-                     '{', '}', '"', '\'', '#', ':', '[', ']', '|' ? ;
+entity-id        = base62-random base62-time ;
+base62-random    = base62-char base62-char base62-char base62-char base62-char base62-char ;
+base62-time      = base62-char base62-char base62-char base62-char ;
+base62-char      = "0".."9" | "A".."Z" | "a".."z" ;
 
-(* Provisional header flag form; charset refinement tracked in OD-04 *)
-header-flag      = bare-word ;
+block-id         = block-id-char { block-id-char } ; (* 1..=64 ASCII bytes *)
+block-id-char    = "0".."9" | "A".."Z" | "a".."z" | "_" | "-" ;
 
-argument         = double-string | single-string | bare-word ;
+utc-timestamp    = date [ ws+ clock ] ;
+date             = digit digit digit digit "-" digit digit "-" digit digit ;
+clock            = digit digit ":" digit digit [ ":" digit digit ] ;
+digit            = "0".."9" ;
+
+argument         = double-string | bare-word ;
 
 bare-word        = bare-char { bare-char } ;
 bare-char        = ? any UTF-8 scalar valid under NOM-LEX-001 except
                      ' ', '\t', '\r', '\n', non-ASCII Unicode whitespace,
-                     '{', '}', '"', '\'', '#' ? ;
+                     '{', '}', '"', '#' ? ;
 
 double-string    = '"' { double-char | escape-seq } '"' ;
 double-char      = ? any UTF-8 scalar valid under NOM-LEX-001 except '"', '\\', '\r', '\n' ? ;
 escape-seq       = "\\" ( '"' | "\\" | "n" | "r" | "t" ) ;
-
-single-string    = "'" { single-char } "'" ;
-single-char      = ? any UTF-8 scalar valid under NOM-LEX-001 except '\'', '\r', '\n' ? ;
 
 (* Whitespace & Comments *)
 empty-line       = ws* [ comment ] newline ;
@@ -348,26 +378,34 @@ newline          = "\n" | "\r\n" ;
 
 ## 4. Universal Identifiers and Canonical Addressing
 
-### 4.1 Node Identifier Syntax and Immutability (`NOM-ID-001`)
+### 4.1 Hybrid Node Identifiers and Entity ID Generation (`NOM-ID-001`)
 
-Every **Entity** (Level 1) and every **Block** (Level 2) MUST carry an explicit identifier (`<entity_id>` or `<block_id>`) immediately following its directive name:
+`NOM Base` uses a hybrid identifier design tailored to each scope's collision profile:
 
-- **Lexical Form:** Unquoted bare word of `1..=MAX_ID_LENGTH` (`64`) UTF-8 bytes (or shorter / fixed-length ASCII formats per scope if locked under [OD-01](#appendix-b-open-design-decisions-before-v10-freeze-informative)).
-- **Forbidden Characters:** MUST NOT contain whitespace (ASCII or Unicode), disallowed controls or BiDi overrides/isolates (`NOM-LEX-001`), lexical delimiters (`{`, `}`, `"`, `'`, `#`), or reserved canonical addressing / delimiter characters (`:`, `[`, `]`, `|`).
-- **Comparison:** Exact, case-sensitive unsigned UTF-8 byte equality (`A` and `a` are distinct identifiers unless restricted under [OD-01](#appendix-b-open-design-decisions-before-v10-freeze-informative)).
-- **Read-Only Preservation:** Loading a valid `.nom` file MUST preserve all existing Entity IDs and Block IDs verbatim and MUST NOT auto-generate or rewrite identifiers during parsing.
-- **Lifetime Immutability:** An Entity's `<entity_id>` and a Block's `<block_id>` remain stable across edits, file moves, renames, and synchronization.
-
-> [!IMPORTANT]
-> **[OPEN DECISION OD-01: ID Generation Policy and Shorter Block IDs]**
-> Because `<entity_id>` is vault-wide while `<block_id>` is sibling-local, generated Block IDs can be significantly shorter than Entity IDs (reducing canonical address length while preserving collision safety). Whether `NOM 1.0.0` mandates generated IDs, keeps the grammar permissive with shorter generated defaults, or uses a hybrid Entity/Block policy remains open in [Appendix B (OD-01)](#appendix-b-open-design-decisions-before-v10-freeze-informative).
+1. **Entity Identifier (`<entity_id>`, Vault-Wide, Mandatory Generated Base62):**
+   - **Base62 Alphabet:** The `62` ASCII alphanumeric characters in canonical index order `0..61`:
+     `0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz` (`0-9`, `A-Z`, `a-z`).
+   - **Syntax:** Exact 10-character unquoted Base62 bare word matching `[0-9A-Za-z]{10}` (`InvalidIdentifier` if quoted or malformed).
+   - **Generation Algorithm (`<6xBase62Random><4xBase62Time>`):** Generate a new `<entity_id>` ONLY when creating a new Entity (never during read-only loading):
+     1. **6-Character Cryptographic Random Segment (`<6xBase62Random>`):** Select `6` independent characters uniformly at random from the 62-character Base62 alphabet using a cryptographically secure random number generator (`62^6 = 56,800,235,584` combinations).
+     2. **4-Character Rolling UTC Seconds Segment (`<4xBase62Time>`):** Compute `unixUtcSeconds = floor(nowUtcMilliseconds / 1000)` and `timeValue = unixUtcSeconds mod 14776336` (`62^4 = 14,776,336`, spanning a rolling ~171-day cycle at 1-second resolution). Encode `timeValue` in Base62 as `4` characters, most significant digit first, left-padded with `0`.
+     3. **Concatenation and Uniqueness Check:** Concatenate `<6xBase62Random><4xBase62Time>`. Reject any candidate already present in the Vault and retry until unique.
+2. **Block Identifier (`<block_id>`, Sibling-Local, Safe ASCII):**
+   - **Syntax:** Unquoted bare word of `1..=MAX_BLOCK_ID_LENGTH` (`64`) ASCII bytes matching `[A-Za-z0-9_-]{1,64}` (`InvalidIdentifier` if quoted or containing any character outside `[A-Za-z0-9_-]`, including `.`, `/`, `\`, `:`, whitespace, or non-ASCII; `LimitExceeded` if `> 64` bytes).
+   - **Case Sensitivity:** Exact case-sensitive ASCII byte equality (`Intro` and `intro`, or `4x9p2m` and `4X9p2m`, are distinct IDs).
+   - **Authoring Defaults:** Authoring tools SHOULD generate compact collision-resistant Base62 `<block_id>` values (for example, `6` random Base62 characters, avoiding collisions with existing siblings and retained `deleted` records) when creating blocks automatically, while hand-authored files and Layer 2 Entity Specifications may use any valid `[A-Za-z0-9_-]{1,64}` token (or tighten `<block_id>` further per Entity Specification).
+3. **Read-Only Preservation and Lifetime Immutability:**
+   - Loading a valid `.nom` file MUST preserve every existing `<entity_id>` and `<block_id>` verbatim and MUST NOT auto-generate or rewrite identifiers during parsing.
+   - Both `<entity_id>` and `<block_id>` remain immutable across edits, file moves, renames, and synchronization.
 
 ### 4.2 Uniqueness Scopes (`NOM-ID-002`)
 
 Identifier uniqueness is enforced at two distinct scopes:
 
 1. **Entity Scope (Vault-Wide):** Within a Vault, no two `.nom` files may declare the same `<entity_id>`. Vault-level resolution MUST detect duplicate Entity IDs deterministically (`DuplicateEntityId`).
-2. **Block Scope (Sibling-Local):** Within a single parent node (the Entity or a parent Block), every direct child Block MUST have a unique `<block_id>` (`DuplicateIdentifier` on duplicate sibling Block IDs, regardless of whether the two sibling Blocks share the same `<block_directive>` or use different directive names).
+2. **Block Scope (Sibling-Local + Tombstone Disjointness):**
+   - Within a single parent node (the Entity or a parent Block), every direct child Block MUST have a unique `<block_id>` (`DuplicateIdentifier` on duplicate sibling Block IDs, regardless of `<block_directive>`).
+   - At Top-Level Block scope (direct children of the Entity), `<block_id>` MUST be unique across the union of live Top-Level Blocks and `deleted` records (`DuplicateIdentifier` if a `<block_id>` appears twice in `deleted` or simultaneously as a live Top-Level Block and a `deleted` entry).
    - Identical Block IDs under **different** parent nodes (different Entities, parent-vs-child nesting, or cousin sub-trees) are valid and unambiguous.
 
 ### 4.3 Canonical Node Addressing (`NOM-ADDR-001`)
@@ -378,70 +416,75 @@ Every Entity and Block in a Vault has a unique, deterministic, rule-independent 
 node-address = entity-id { ":" block-id } ;
 ```
 
-Because `:` is forbidden inside every `<entity_id>` and `<block_id>` (`NOM-ID-001`), splitting a `<node-address>` on `:` yields a unique path from Entity to target node in `O(L)` time:
+Because `:` is forbidden inside both `<entity_id>` and `<block_id>` (`NOM-ID-001`), splitting a `<node-address>` on `:` yields a unique path from Entity to target node in `O(L)` time:
 
 | Canonical Address | Target Node | Validity Rule |
 | :--- | :--- | :--- |
-| `A` | Entity `A` | Valid if exactly one `.nom` file in the Vault has Entity ID `A`. |
-| `A:A` | Top-Level Block `A` inside Entity `A` | Valid. Entity ID and child Block ID may reuse the same string. |
-| `A:A:A` | Sub-Block `A` inside Top-Level Block `A` inside Entity `A` | Valid. Parent and child Block IDs may reuse the same string. |
-| `B:A:A` | Sub-Block `A` inside Top-Level Block `A` inside Entity `B` | Valid simultaneously with `A:A:A` and uniquely distinguishable. |
-| Two files both declaring `<dir> A <ver> { ... }` | Ambiguous Entity `A` | **Invalid** (`DuplicateEntityId`). |
+| `8jKaCdOkD2` | Entity `8jKaCdOkD2` | Valid if exactly one `.nom` file in the Vault has Entity ID `8jKaCdOkD2`. |
+| `8jKaCdOkD2:intro` | Top-Level Block `intro` inside Entity `8jKaCdOkD2` | Valid. |
+| `8jKaCdOkD2:intro:intro` | Sub-Block `intro` inside Top-Level Block `intro` | Valid. Parent and child Block IDs may reuse the same string. |
+| `4x9p2mOkD2:intro:intro` | Sub-Block `intro` inside Entity `4x9p2mOkD2` | Valid simultaneously with `8jKaCdOkD2:intro:intro` and uniquely distinguishable. |
+| Two files both declaring `<dir> 8jKaCdOkD2 <ver> { ... }` | Ambiguous Entity `8jKaCdOkD2` | **Invalid** (`DuplicateEntityId`). |
 | Two sibling blocks `<dir1> A { ... }` and `<dir2> A { ... }` under the same parent | Ambiguous sibling `A` | **Invalid** (`DuplicateIdentifier`). |
+| Live Top-Level Block `A` and `deleted` entry `block A <ts>` in the same file | Live/tombstone collision `A` | **Invalid** (`DuplicateIdentifier`). |
 
 **Invariants of Canonical Addressing:**
 
 1. **Filesystem Path Independence:** Moving or renaming a `.nom` file within a Vault changes only its filesystem path; canonical addresses targeting its Entity or Blocks remain valid.
 2. **Directive-Type and Version Independence:** Canonical addresses contain only IDs, never directive names, header flags, or versions. Extending or upgrading Entity Specifications never invalidates existing addresses.
-3. **Rule-Blind Resolution:** Any conforming Vault Address Resolver resolves every valid `<node-address>` purely from `NOM Base` Level 1 / Level 2 structure without knowing any Entity Specification.
+3. **Rule-Blind Resolution:** Any conforming Vault Address Resolver resolves every valid `<node-address>` purely from `NOM Base` without knowing any Entity Specification.
 
 ## 5. Base Primitives, Validation, and Resource Bounds
 
 ### 5.1 Base Value Primitives (`NOM-TYPE-001`)
 
-To remain rule-blind, `NOM Base` interprets only the minimal primitives required for file/entity versioning and Top-Level Block timestamps; all other Field arguments and header flags remain preserved as typed lexical tokens (`BareWord` or `QuotedString`) for external Entity Specifications:
+To remain rule-blind, `NOM Base` interprets only the minimal primitives required for file/entity versioning, timestamps, and retention days; all other Field arguments and header flags remain preserved as typed lexical tokens (`BareWord` or `QuotedString`) for external Entity Specifications:
 
-- **Unicode Scalar Length Measurement:** Whenever a character-length bound applies to decoded string content, measure length in **decoded Unicode scalar values** (`U+0000..U+10FFFF` excluding UTF-16 surrogates `U+D800..U+DFFF`) without applying `NFC`/`NFD` normalization. Byte-size limits (`MAX_FILE_BYTES`, `MAX_TOKEN_BYTES`, `MAX_ID_LENGTH`, `MAX_VERSION_LENGTH`) measure raw UTF-8 bytes.
+- **Unicode Scalar Length Measurement:** Whenever a character-length bound applies to decoded string content, measure length in **decoded Unicode scalar values** (`U+0000..U+10FFFF` excluding UTF-16 surrogates `U+D800..U+DFFF`) without applying `NFC`/`NFD` normalization. Byte-size limits (`MAX_FILE_BYTES`, `MAX_TOKEN_BYTES`, `MAX_BLOCK_ID_LENGTH`, `MAX_VERSION_LENGTH`) measure raw UTF-8 bytes.
 - **Semantic Version (`<semver>`):** Unquoted bare word `<MAJOR>.<MINOR>.<PATCH>` (`<= MAX_VERSION_LENGTH = 32` ASCII bytes) where each segment is a canonical non-negative ASCII integer (`0` or `[1-9][0-9]*` without leading zeros). Used by `NOM <version>` (restricted to `1.0.0`) and Entity `<entity_version>` (any syntactically valid `<MAJOR>.<MINOR>.<PATCH>` at Layer 1).
-- **UTC Timestamp (`<utc-timestamp>`, used by Top-Level Block `created` and `modified`):** Proleptic Gregorian ISO-8601 UTC instant written as `1` or `2` unquoted bare words:
+- **Retention Days (`<retention_days>`):** Unquoted canonical positive ASCII integer (`[1-9][0-9]*`, no sign, no leading zeros) in `1..=MAX_DELETED_RETENTION_DAYS` (`3_650`; raw token length `<= MAX_NUMBER_LENGTH = 24`). Used exclusively on the root `deleted <retention_days> {` header (`InvalidNumber` if quoted, `0`, signed, leading-zero, or non-integer; `LimitExceeded` if raw length `> 24` or value `> 3_650`).
+- **UTC Timestamp (`<utc-timestamp>`):** Proleptic Gregorian ISO-8601 UTC instant written as `1` or `2` unquoted bare words, used by Entity `created`/`modified`, Top-Level Block `created`/`modified`, and `deleted` `block` records:
   - `YYYY-MM-DD` (defaults clock to `00:00:00`), or
   - `YYYY-MM-DD HH:MM[:SS]` (omitted `:SS` defaults to `:00`).
-  - Valid calendar range: `0001-01-01 00:00:00` through `9999-12-31 23:59:59` UTC inclusive, honoring proleptic Gregorian leap-year rules (`divisible by 4`, except century years not `divisible by 400`). Parsing performs zero time-zone conversion. Quoted leading tokens, malformed dates/clocks, extra arguments, or out-of-range instants MUST fail with `InvalidTimestamp` (or `UnexpectedToken` on `>= 3` arguments).
+  - Valid calendar range: `0001-01-01 00:00:00` through `9999-12-31 23:59:59` UTC inclusive, honoring proleptic Gregorian leap-year rules (`divisible by 4`, except century years not `divisible by 400`). Parsing performs zero time-zone conversion. Quoted leading tokens, malformed dates/clocks, or out-of-range instants MUST fail with `InvalidTimestamp` (`UnexpectedToken` on excess arguments).
 
 ### 5.2 Validation Contract and Deterministic Error Precedence (`NOM-VAL-001`)
 
 A conforming Base Reader MUST reject invalid `.nom` input deterministically with a structured error code ([Appendix A.1](#a1-base-error-codes-nom-err-001)) and 1-based line/column span, evaluating checks in this exact precedence order:
 
-1. **Stage 1: File Size and Lexical/Security Gate:** Check `MAX_FILE_BYTES` before reading byte `MAX_FILE_BYTES + 1` (`LimitExceeded`). Validate UTF-8 encoding, leading BOM prohibition, null bytes, standalone `CR`, disallowed C0/C1 controls, Unicode BiDi overrides/isolates, non-ASCII horizontal whitespace outside quotes/comments, mid-token attached quotes (`UnexpectedToken`), string termination (`UnterminatedString`), escape sequences (`InvalidEscapeSequence`), and `MAX_TOKEN_BYTES` (`LimitExceeded`).
-2. **Stage 2: Structural Framing and Base Bounds Gate:** Enforce `MAX_LINE_COUNT`, `MAX_NESTING_DEPTH`, `MAX_BLOCKS_PER_FILE`, `MAX_STMTS_PER_BLOCK`, and `MAX_ARGS_PER_STMT` **before** scanning or allocating the `(N+1)`-th element (`LimitExceeded`). Verify `NOM <version>` (`MissingVersionHeader` / `UnsupportedVersion`), single root Entity (`MissingEntity` / `MultipleEntities`), depth-0 root directive prohibition (`UnexpectedRootDirective`), directive name syntax (`InvalidDirectiveName`), attached `{` and mandatory header argument counts and unquoted `<header-flag>` forms (`InvalidBlockHeader`), unmatched `}` (`UnexpectedClosingBrace`), trailing tokens after `{` or `}` (`UnexpectedToken`), zero-argument Fields (`MissingDirectiveArgument`), and unclosed blocks at `EOF` (`UnclosedBlock`).
-3. **Stage 3: Base Identity, Entity Version, and Top-Level Block Timestamp Checks:** Validate `<entity_id>` and `<block_id>` syntax and `MAX_ID_LENGTH` (`InvalidIdentifier` / `LimitExceeded`), `<entity_version>` syntax and `MAX_VERSION_LENGTH` (`InvalidVersion` / `LimitExceeded`), sibling-local Block ID uniqueness (`DuplicateIdentifier`), and Top-Level Block mandatory singleton `created` and `modified` Fields (`DuplicateDirective`, `InvalidTimestamp`, and `MissingRequiredDirective` upon closing `}`).
+1. **Stage 1: File Size and Lexical/Security Gate:** Check `MAX_FILE_BYTES` before reading byte `MAX_FILE_BYTES + 1` (`LimitExceeded`). Validate UTF-8 encoding, leading BOM prohibition, null bytes, standalone `CR`, disallowed C0/C1 controls, Unicode BiDi overrides/isolates, non-ASCII horizontal whitespace outside `"..."`/comments, mid-token attached `"` (`UnexpectedToken`), string termination (`UnterminatedString`), escape sequences (`InvalidEscapeSequence`), and `MAX_TOKEN_BYTES` (`LimitExceeded`).
+2. **Stage 2: Structural Framing and Base Bounds Gate:** Enforce `MAX_LINE_COUNT`, `MAX_NESTING_DEPTH`, `MAX_BLOCKS_PER_FILE`, `MAX_STMTS_PER_BLOCK` (and `MAX_DELETED_RECORDS` inside `deleted`), and `MAX_ARGS_PER_STMT` **before** scanning or allocating the `(N+1)`-th element (`LimitExceeded`). Verify exact `NOM 1.0.0` (`MissingVersionHeader` / `UnsupportedVersion`), root sequence of exact `1` Entity (`MissingEntity` / `MultipleEntities`) followed by exact `1` `deleted <retention_days>` block (`MissingDeletedBlock` / `DuplicateDirective`), depth-0 root directive prohibition (`UnexpectedRootDirective`), directive name syntax (`InvalidDirectiveName`), attached `{`, header argument counts, unique identifier-only `<header_flag>` tokens (`InvalidBlockHeader`), forbidden nested blocks inside `deleted` (`UnexpectedBlock`), allowed `block` directive inside `deleted` (`UnknownDirective`), unmatched `}` (`UnexpectedClosingBrace`), trailing tokens after `{` or `}` (`UnexpectedToken`), zero-argument Fields (`MissingDirectiveArgument`), and unclosed blocks at `EOF` (`UnclosedBlock`).
+3. **Stage 3: Base Identity, Version, Retention, and Timestamp Invariants:** Validate 10-char Base62 `<entity_id>` and safe-ASCII `<block_id>` (`InvalidIdentifier` / `LimitExceeded`), `<entity_version>` (`InvalidVersion` / `LimitExceeded`), `<retention_days>` (`InvalidNumber` / `LimitExceeded`), mandatory singleton `created` and `modified` with `modified >= created` on both the Entity and every Top-Level Block (`DuplicateDirective`, `InvalidTimestamp`, `MissingRequiredDirective` upon closing `}`), `deleted` entry timestamps (`InvalidTimestamp`), and intra-file sibling and live-vs-`deleted` Block ID uniqueness (`DuplicateIdentifier`).
 4. **Stage 4: Vault-Wide and Layer 2 Checks (Outside Single-File Base Parsing):**
    - Vault Address Resolver enforces vault-wide Entity ID uniqueness (`DuplicateEntityId`).
    - Entity-Spec Validators (when an external Entity Specification matches `(<entity_directive>, <entity_version>)`) apply Layer 2 semantic checks without altering Stage 1 to 3 verdicts.
 
 ### 5.3 Base Resource Bounds (`NOM-VAL-002`)
 
-Enforce every resource bound below **before** allocating the `(N+1)`-th element (`LimitExceeded` on violation). Values below are provisional draft limits for `NOM 1.0.0` (tunable prior to v1.0 freeze; external Entity Specifications MAY tighten bounds further, never relax base ceilings):
+Enforce every resource bound below **before** allocating the `(N+1)`-th element (`LimitExceeded` on violation). External Entity Specifications MAY tighten bounds further, never relax base ceilings:
 
-| Bound Name | Draft Limit | Scope and Counting Rule |
+| Bound Name | Limit | Scope and Counting Rule |
 | :--- | :--- | :--- |
 | `MAX_FILE_BYTES` | `4_194_304` (`4 MiB`) | Maximum input or canonical serialized `.nom` file size in UTF-8 bytes. |
 | `MAX_LINE_COUNT` | `65_536` | Maximum physical lines per `.nom` file (input or canonical output). |
-| `MAX_NESTING_DEPTH` | `8` | Maximum open `{ ... }` brace nesting depth (`0` File, `1` Entity, `2` Top-Level Block, `3..8` nested Sub-Blocks). |
-| `MAX_BLOCKS_PER_FILE` | `4_096` | Maximum total Block nodes inside a single Entity (Top-Level Blocks plus all nested Sub-Blocks). |
-| `MAX_STMTS_PER_BLOCK` | `2_048` | Maximum direct child statements (Fields + direct child Blocks) inside an Entity or any Block. |
+| `MAX_NESTING_DEPTH` | `8` | Maximum open `{ ... }` brace nesting depth inside the Entity (`0` File, `1` Entity, `2` Top-Level Block, `3..8` nested Sub-Blocks). |
+| `MAX_BLOCKS_PER_FILE` | `4_096` | Maximum total Block nodes inside the Entity (Top-Level Blocks plus all nested Sub-Blocks). |
+| `MAX_STMTS_PER_BLOCK` | `2_048` | Maximum direct child statements (Fields + direct child Blocks) inside the Entity or any Block. |
+| `MAX_DELETED_RECORDS` | `4_096` | Maximum `block` tombstone entries inside the root `deleted` block. |
+| `MAX_DELETED_RETENTION_DAYS` | `3_650` | Maximum `<retention_days>` integer on `deleted <retention_days> {` (`1..=3650`, default `30`). |
 | `MAX_ARGS_PER_STMT` | `64` | Maximum arguments on a single Field directive statement, or header tokens after `<directive_name>` before `{` on an Entity or Block header. |
-| `MAX_ID_LENGTH` | `64` | Maximum UTF-8 byte length of any `<entity_id>` or `<block_id>` (see [OD-01](#appendix-b-open-design-decisions-before-v10-freeze-informative) for shorter Block ID formats). |
+| `MAX_BLOCK_ID_LENGTH` | `64` | Maximum ASCII byte length of any `<block_id>` (`1..=64`). (`<entity_id>` is fixed at exactly `10` ASCII bytes.) |
 | `MAX_VERSION_LENGTH` | `32` | Maximum ASCII byte length of `<entity_version>` (`<MAJOR>.<MINOR>.<PATCH>`). |
+| `MAX_NUMBER_LENGTH` | `24` | Maximum raw ASCII characters in a base integer token (`<retention_days>`). |
 | `MAX_TOKEN_BYTES` | `65_536` (`64 KiB`) | Maximum raw UTF-8 byte length of a single bare-word or quoted string token. |
 
 ## 6. Canonical Base Serialization
 
 ### 6.1 Canonical Serialization Contract (`NOM-SER-001`)
 
-Two independently implemented Canonical Serializers MUST emit **byte-for-byte identical UTF-8 output and identical SHA-256 digests** for the same decoded base tree (under identical Layer 2 ordering rules, when present):
+Two independently implemented Canonical Serializers MUST emit **byte-for-byte identical UTF-8 output and identical SHA-256 digests** for the same decoded base model (under identical Layer 2 ordering rules, when present):
 
-- Re-parsing canonical output MUST reproduce an equal base tree (`NOM-MODEL-003`) with identical IDs, Entity version, header flags, canonical addresses, `created` instants, and `modified` revisions.
+- Re-parsing canonical output MUST reproduce an equal base model (`NOM-MODEL-003`) with identical Entity ID, Block IDs, Entity version, header flags, canonical addresses, `created`/`modified` timestamps, and `deleted` state.
 - Validate the complete serialized byte stream against all `NOM-VAL-002` bounds before publication. If canonical escaping or indentation causes any bound to be exceeded, fail with `LimitExceeded` without truncating data.
 
 ### 6.2 Byte-Level Formatting (`NOM-SER-002`)
@@ -451,85 +494,129 @@ Every Canonical Serializer MUST obey these exact byte-level rules:
 1. **UTF-8, Comments, and Line Terminators:**
    - Encode in UTF-8 **without** a BOM.
    - Emit **zero `#` comments** anywhere in canonical output.
-   - Terminate every line (including the final Entity closing `}`) with a single `LF` (`\n`), with zero trailing spaces (`0x20`) or tabs (`0x09`).
-2. **Headers and Blank-Line Placement:**
+   - Terminate every line (including the final closing `}` of `deleted`) with a single `LF` (`\n`), with zero trailing spaces (`0x20`) or tabs (`0x09`).
+2. **Root Layout and Blank-Line Placement:**
    - Emit `NOM 1.0.0\n` at byte offset `0` with zero preceding blank lines.
    - Emit exactly one blank line (`\n`) between `NOM 1.0.0` and the root Entity header `<entity_directive> <entity_id> <entity_version>[ <flag>...] {`.
-   - Emit every Block header as `<block_directive> <block_id>[ <flag>...] {`.
-   - Inside the Entity body, precede every Top-Level Block with exactly one blank line when preceded by an Entity-level Field or another Top-Level Block (zero leading blank line immediately after the Entity opening `{`, zero trailing blank line immediately before the Entity closing `}`).
-   - Emit zero blank lines inside Block bodies.
+   - Inside the Entity body, precede every Top-Level Block with exactly one blank line (`\n`) (zero leading blank line immediately after `{`, zero trailing blank line immediately before `}`).
+   - Emit zero blank lines inside Block bodies or inside `deleted`.
+   - Emit exactly one blank line (`\n`) between the Entity's closing `}` and the mandatory trailing `deleted <retention_days> {` header. Always emit `deleted <retention_days> {\n...\n}\n` even when `0` entries exist.
 3. **Indentation and Single-Space Separation:**
-   - Indent with **`4` ASCII spaces (`0x20`) per open brace depth** (`0` spaces for `NOM 1.0.0` and Entity header/closer; `4` spaces for Entity children and Top-Level Block headers/closers; `8` spaces for Top-Level Block children; `4 * depth` for nested Sub-Blocks). Never emit `\t` for indentation.
-   - Separate every token (directive name, node ID, version, header flags, opening `{`, arguments) by **exactly `1` ASCII space (`0x20`)**. Perform zero dynamic column alignment.
+   - Indent with **`4` ASCII spaces (`0x20`) per open brace depth** (`0` spaces at depth `0` for `NOM 1.0.0`, Entity header/closer, and `deleted` header/closer; `4` spaces for Entity children, Top-Level Block headers/closers, and `deleted` entries; `8` spaces for Top-Level Block children; `4 * depth` for nested Sub-Blocks). Never emit `\t` for indentation.
+   - Separate every token (directive name, ID, version, retention days, header flags, opening `{`, arguments) by **exactly `1` ASCII space (`0x20`)**. Perform zero dynamic column alignment.
 4. **String Escaping and Timestamp Precision:**
    - Emit all `QuotedString` arguments using double quotes `"..."`, escaping **only** `"` (`\"`), `\` (`\\`), `LF` (`\n`), `CR` (`\r`), and `HT` (`\t`), emitting all other decoded Unicode scalar values unescaped without Unicode normalization.
-   - Emit `BareWord` arguments and `<header-flag>` tokens verbatim.
-   - Emit Top-Level Block `created` and `modified` UTC timestamps uniformly as **`YYYY-MM-DD HH:MM:SS`** (`19` ASCII characters, zero-padded seconds).
+   - Emit `BareWord` arguments and `<header_flag>` tokens verbatim.
+   - Emit all base UTC timestamps (Entity `created`/`modified`, Top-Level Block `created`/`modified`, and `deleted` entry timestamps) uniformly as **`YYYY-MM-DD HH:MM:SS`** (`19` ASCII characters, zero-padded seconds).
 
 ### 6.3 Statement and Flag Order Preservation (`NOM-SER-003`)
 
-- Inside every Top-Level Block, Canonical Serialization MUST emit `created YYYY-MM-DD HH:MM:SS` first and `modified YYYY-MM-DD HH:MM:SS` second, followed by all remaining Fields and nested Sub-Blocks in declared order.
-- At the base layer, Canonical Serialization MUST preserve the declared order of header `<flag>` tokens, direct Entity Fields, Top-Level Blocks, nested Sub-Blocks, and non-base Block Fields.
-- An external Entity Specification MAY define a deterministic canonical order for header flags, non-base Fields, or Blocks within its own entity type; when no such specification applies, declared order is authoritative.
+- **Inside the Entity:** Emit `created YYYY-MM-DD HH:MM:SS` first, `modified YYYY-MM-DD HH:MM:SS` second, then remaining direct Entity Fields in declared order, then Top-Level Blocks in declared logical order.
+- **Inside each Top-Level Block:** Emit `created YYYY-MM-DD HH:MM:SS` first, `modified YYYY-MM-DD HH:MM:SS` second, then all remaining Fields and nested Sub-Blocks in declared order.
+- **Inside `deleted`:** Always emit `block <block_id> YYYY-MM-DD HH:MM:SS` entries sorted by ascending ASCII `<block_id>`.
+- **Header Flags and Layer 2 Overrides:** Preserve declared `<header_flag>` order and non-base Field/Sub-Block order at the base layer. An external Entity Specification MAY define a deterministic canonical order for header flags or non-base Fields/Sub-Blocks within its own entity type; Top-Level Block order remains user/sync-ordered unless explicitly overridden by a Layer 2 Entity Specification.
 
 ## Part B: Base-Level Synchronization and Revisions
 
-Part B defines the universal synchronization boundary, `created`/`modified` revision rules, and deterministic rule-blind reconciliation semantics at the format level, independent of any concrete storage engine or network protocol.
+Part B defines the synchronization boundaries, `created`/`modified` revision rules, `deleted` tombstone lifecycle, and deterministic reconciliation pipeline at the format level, independent of any concrete storage engine or network protocol.
 
-## 7. Sync Boundary, Revision Model, and Reconciliation Contract
+## 7. Sync Boundaries, Revisions, Tombstones, and Reconciliation
 
-### 7.1 Top-Level Block Sync Boundary (`NOM-SYNC-001`)
+### 7.1 Dual Sync Granularity: Entity Metadata/Order vs. Top-Level Block Content (`NOM-SYNC-001`)
 
-Synchronization inside a `.nom` file operates strictly at the **Top-Level Block** boundary (Level 2a nodes that are direct Block children of the Level 1 Entity):
+Synchronization inside a `.nom` file operates cleanly across three decoupled layers within the single Entity file:
 
-- **File (Level 0):** Container unit for storage or transport, NOT the merge granularity. Concurrent edits to distinct Top-Level Blocks inside the same `.nom` file reconcile cleanly without whole-file overwrite.
-- **Entity (Level 1):** Container holding Entity version, Entity header flags, direct Entity-level Fields, and Top-Level Blocks (see [OD-02](#appendix-b-open-design-decisions-before-v10-freeze-informative) regarding Entity-level metadata and Top-Level Block order).
-- **Top-Level Block (Level 2a, depth `1` inside Entity):** The sole atomic base sync unit, identified uniquely within its Entity by `<block_id>` (canonically `<entity_id>:<block_id>`).
-- **Nested Sub-Blocks (Level 2b, depth `>= 2` inside Entity) and Fields (Level 3):** Never synchronized independently at the base layer. Every Field and Sub-Block belongs to its enclosing Top-Level Block.
+1. **Top-Level Block Content (Level 2a, Primary Content Sync Unit):** Each Top-Level Block is reconciled independently by `<block_id>` using its own `created` and `modified` timestamps. Nested Sub-Blocks (Level 2b) and Block Fields (Level 3) belong strictly to their enclosing Top-Level Block.
+2. **Entity-Level Metadata and Top-Level Block Order (Level 1):** The Entity's `<entity_version>`, header flags, direct Entity Fields, and the logical sequence of Top-Level Blocks are tracked by the Entity's own `created` and `modified` timestamps.
+   - **Strict Isolation Invariant:** Editing content, flags, Fields, or nested Sub-Blocks **inside** an existing Top-Level Block MUST NOT advance Entity `modified`. Conversely, reordering Top-Level Blocks or editing direct Entity Fields advances Entity `modified` and MUST NOT advance any Top-Level Block's `modified`.
+3. **Tombstone Container (`deleted <retention_days> { ... }`):** Tracks recently deleted Top-Level Block IDs and deletion timestamps across devices without advancing live block revisions.
 
 ### 7.2 The `created` and `modified` Revision Elements (`NOM-SYNC-002`)
 
-Every Top-Level Block carries two mandatory base UTC timestamp Fields (`NOM-TYPE-001`):
+Both the **Entity** and every **Top-Level Block** carry mandatory singleton `created` and `modified` UTC timestamp Fields satisfying `modified >= created` (`NOM-TYPE-001`):
 
-1. **Mandatory Singleton Presence on Top-Level Blocks:**
-   - `created <utc-timestamp>`: Required (`1` per Top-Level Block). Records the immutable UTC creation instant of the Top-Level Block. Ordinary edits MUST NOT alter `created`.
-   - `modified <utc-timestamp>`: Required (`1` per Top-Level Block). Records the latest UTC revision instant of the Top-Level Block.
-   - Omitting either `created` or `modified` inside a Top-Level Block fails with `MissingRequiredDirective`; repeating either fails with `DuplicateDirective`.
-2. **Sub-Tree Revision Bubbling:** Any mutation to a Top-Level Block's header `<flag>` list, any direct Field of the Top-Level Block, OR any addition, edit, flag change, reordering, or removal of a nested Sub-Block (at any nesting depth) inside that Top-Level Block MUST advance the enclosing Top-Level Block's `modified` UTC revision:
-   - **Initial Creation:** Set `created = now_utc` and `modified = created`.
-   - **Local Mutation Revision:**
+1. **Creation:** When creating a new Entity or Top-Level Block, set `created = now_utc` and `modified = created`. Ordinary edits MUST NEVER alter `created`.
+2. **Entity-Level Mutation Bubbling:** Any change to `<entity_version>`, Entity header flags, direct Entity Fields, or the ordering of existing Top-Level Blocks MUST advance Entity `modified`:
+   ```text
+   new_modified = max(now_utc, previous_modified + 1 second, created)
+   ```
+3. **Top-Level Block Sub-Tree Mutation Bubbling:** Any change to a Top-Level Block's header flags, direct Fields, or any nested Sub-Block (including Sub-Block flags, Fields, additions, removals, or reordering at any nesting depth) MUST advance that enclosing Top-Level Block's `modified`:
+   ```text
+   new_modified = max(now_utc, previous_modified + 1 second, created)
+   ```
+   (Overflow past `9999-12-31 23:59:59` UTC MUST fail with `InvalidTimestamp`.)
+4. **Deterministic Merge Revision (Clock-Free):** Whenever reconciliation produces a merged Entity-level state or Top-Level Block payload that differs from the greatest existing input version's payload, compute without reading wall-clock `now`:
+   ```text
+   merged_modified = max_{X in Inputs}(X.modified) + 1 second
+   ```
+   **Idempotence:** If the merged payload equals the greatest existing input version's payload, preserve that input's `modified` timestamp unchanged.
+5. **Sub-Block Neutrality:** Nested Sub-Blocks carry no base `created` or `modified` tracking; any `created` or `modified` Field inside a Sub-Block is treated strictly as ordinary Layer 2 data.
+
+### 7.3 The `deleted` Tombstone Lifecycle and Save-Time Expiry Pruning (`NOM-SYNC-003`)
+
+Every `.nom` file ends with `deleted <retention_days> { ... }` (`1..=3650`, default `30` on newly created files):
+
+1. **Recording a Top-Level Block Deletion:** When a live Top-Level Block `<block_id>` is deleted, remove the live block from the Entity and insert `block <block_id> <deleted_at>` into `deleted`, where:
+   ```text
+   deleted_at = max(now_utc, block.modified + 1 second)
+   ```
+   (and advance Entity `modified` because the Entity's block list changed).
+2. **Save-Time Expiry Pruning (Never on Read-Only Load):**
+   - Read-only loading (`NOM-MODEL-001`) MUST preserve all `deleted` records verbatim regardless of age.
+   - During save / mutation / sync publication at captured instant `now_utc`, remove every entry in `deleted` satisfying:
      ```text
-     new_modified = max(now_utc, previous_modified + 1 second, created)
+     now_utc - deleted_at >= retention_days * 86_400 seconds
      ```
-     (failing with `InvalidTimestamp` on overflow past `9999-12-31 23:59:59` UTC).
-   - **Deterministic Merge Revision (When Merged Payload Differs From Greatest Input):**
-     ```text
-     merged_modified = max_{X in Inputs}(X.modified) + 1 second
-     ```
-     computed strictly without wall-clock `now` so concurrent merges across devices remain commutative and convergent.
-   - **Idempotence:** If a merged Top-Level Block payload equals the greatest existing input version's payload, preserve that input's `modified` timestamp unchanged.
-3. **Absence on Nested Sub-Blocks:** Nested Sub-Blocks (depth `>= 2` inside Entity) carry no base `created` or `modified` Fields. They are never tracked as independent sync revisions; all changes within them bubble strictly to the enclosing Top-Level Block's `modified` Field.
+     (retaining entries where `deleted_at > now_utc` or `now_utc - deleted_at < retention_days * 86_400`).
+   - Once an entry has expired and been removed from `deleted`, any older offline copy still carrying that Top-Level Block is no longer suppressed by a tombstone and reconciles as a newly added block during future synchronization.
+3. **No ID Reuse Against Active Tombstones:** Authoring tools creating a new Top-Level Block MUST NOT assign a `<block_id>` currently present in `deleted` (and any manual reuse of a tombstoned `<block_id>` requires removing it from `deleted` first; simultaneous presence fails with `DuplicateIdentifier`).
 
-### 7.3 Rule-Blind Default Block Reconciliation (`NOM-SYNC-003`)
+### 7.4 Deterministic Reconciliation Pipeline (`NOM-SYNC-004`)
 
-Given an optional common baseline `B`, local file `L`, and remote file `R` sharing the same `<entity_id>`, a conforming Reconciler merges each Top-Level Block ID `<block_id>` present in `B`, `L`, or `R` commutatively (`merge(B, L, R) == merge(B, R, L)`):
+Given an optional common baseline `B`, local snapshot `L`, and remote snapshot `R`, a conforming Reconciler executes the six commutative steps below (`merge(B, L, R) == merge(B, R, L)`):
 
-1. **Three-Way Fast Paths (When `B` Contains `<block_id>`):**
-   - If `L[id]` and `R[id]` have equal normalized sub-tree payloads (`NOM-MODEL-003`, excluding `modified`), keep the version with the greater `modified` (or equal).
-   - Else if `L[id]`'s payload equals `B[id]`'s payload, accept `R[id]` (or remove if absent in `R`; see [OD-03](#appendix-b-open-design-decisions-before-v10-freeze-informative)).
-   - Else if `R[id]`'s payload equals `B[id]`'s payload, accept `L[id]` (or remove if absent in `L`; see [OD-03](#appendix-b-open-design-decisions-before-v10-freeze-informative)).
-2. **One-Sided Additions (`id` Absent in `B`, Present on Exactly One Side):** Preserve the newly added Top-Level Block automatically.
-3. **True Concurrent Modification (`L[id] != R[id]`, Both Differ From `B[id]` or `B` Absent):**
-   - **With Applicable Entity-Spec Merge Rule:** Delegate block-internal merging to the strategy defined by the active external Entity Specification for `<block_directive>` (preserving `created` from `B` when present, or from winning block `W` when `B` is absent).
-   - **Rule-Blind Base Fallback (Graceful Degradation / Default):** Select the winning Top-Level Block deterministically and commutatively:
-     1. Later `modified` UTC timestamp wins.
-     2. At equal `modified`, compare the canonical serialized UTF-8 bytes of the Top-Level Block (including its directive name, header flags, `created`, remaining Fields, and nested Sub-Blocks) **excluding** the `modified` Field line (`NOM-SER-002`); the lexicographically greater unsigned UTF-8 byte sequence wins.
-     Input order `(L, R)` vs. `(R, L)` MUST NEVER influence winner selection.
+1. **Step 1: Identity Gate:** Verify `L.entity.id == R.entity.id` (and `B.entity.id == L.entity.id` when `B` is present). Abort without modifying storage with `EntityMismatch` if Entity IDs differ.
+2. **Step 2: Tombstone Combination and `DeletionConflict` Screening:**
+   - **Retention Days:** Reconcile `retentionDays` via three-way baseline `B` (`L == R -> L`, `L == B -> R`, `R == B -> L`); on concurrent divergence or absent `B`, take `max(L.retentionDays, R.retentionDays)` (fail-safe: never shorten retention silently).
+   - **Combined Tombstones:** Union `L.deleted.records` and `R.deleted.records` by `<block_id>`, keeping the later UTC `deleted_at` when both sides contain the same `<block_id>`. When `B` contains a Top-Level Block `<block_id>` absent from one side's live blocks and absent from that side's `deleted` (for example, after expiry or external edit), evaluate presence conservatively: if untouched on the surviving side relative to `B` and not expired, synthesize its deletion record; if modified on the surviving side, classify as `DeletionConflict`.
+   - **Live vs. Tombstone Screening:** For every `<block_id>` live on one side (`S`) and present in the opposing side's `deleted` (`T`):
+     - If `B` contains `<block_id>` and `S[id]`'s normalized payload (excluding `modified`) equals `B[id]`'s payload -> deletion wins cleanly (discard live copy, retain tombstone).
+     - Else if `B` is absent and `S[id].modified <= T.deleted_at` -> deletion wins cleanly (discard live copy, retain tombstone).
+     - Otherwise (live block was edited relative to `B`, newly created relative to `B`, or `S[id].modified > T.deleted_at` without `B`) -> classify as **`DeletionConflict`** and withhold publication until explicit user resolution:
+       - **`Delete`:** Remove live block, retain tombstone with `deleted_at = max(now_utc, S[id].modified + 1s, T.deleted_at + 1s)`.
+       - **`Keep`:** Retain live block with `modified = max(now_utc, S[id].modified + 1s, T.deleted_at + 1s)` and remove `<block_id>` from `deleted`.
+3. **Step 3: Entity Metadata Reconciliation (`version`, `flags`, Direct Fields):**
+   - Compare `(version, flags, direct_fields)` across `(B, L, R)` (excluding `created` and `modified`).
+   - Apply three-way fast paths when `B` is present (`L == R -> L`, `L == B -> R`, `R == B -> L`).
+   - On true concurrent Entity metadata divergence (or `B` absent), select Entity metadata winner `W_E` by:
+     1. Later Entity `modified` UTC timestamp.
+     2. Equal Entity `modified`: lexicographically greater unsigned UTF-8 bytes of the canonical Entity header + direct Fields (excluding Entity `modified` and Top-Level Blocks).
+   - Keep `Entity.created` from `B` when present, else from `W_E`.
+4. **Step 4: Independent Surviving Top-Level Block Content Reconciliation:**
+   - For each surviving Top-Level Block `<block_id>` present on only one side (including blocks whose prior tombstone already expired and was pruned): preserve verbatim.
+   - For each surviving Top-Level Block `<block_id>` present on both `L` and `R`:
+     - Apply three-way fast paths when `B` contains `<block_id>` (`L == R`, `L == B -> R`, `R == B -> L`, comparing normalized sub-tree payloads excluding `modified`).
+     - On true concurrent modification (both differ from `B[id]`, or `B` absent):
+       - **With Active Layer 2 Entity-Spec Merge Rule:** Delegate block-internal merging to the external Entity Specification's strategy for `<block_directive>` (preserving `created` from `B` or winner `W`).
+       - **Rule-Blind Base Fallback (Graceful Degradation / Default):** Select winning block `W` by:
+         1. Later block `modified` UTC timestamp.
+         2. Equal block `modified`: lexicographically greater unsigned UTF-8 bytes of the canonical Top-Level Block (directive name, `<block_id>`, header flags, `created`, remaining Fields, and nested Sub-Blocks) **excluding** the `modified` Field line (`NOM-SER-002`).
+     - Assign block `modified` via `NOM-SYNC-002` Step 4 (idempotent reuse or clock-free `max(inputs) + 1s`).
+5. **Step 5: Surviving Top-Level Block Order Reconciliation (3-Way Winner-Anchored List Merge):**
+   - Let `S` be the set of surviving live Top-Level Block IDs after Steps 2 and 4.
+   - When `B` is present, let `B_shared`, `L_shared`, and `R_shared` be the relative orders of IDs in `B ∩ S` as listed in `B`, `L`, and `R` respectively:
+     - If `L_shared == R_shared`: base order is `L_shared`.
+     - Else if `L_shared == B_shared`: base order is `R_shared` (only R reordered).
+     - Else if `R_shared == B_shared`: base order is `L_shared` (only L reordered).
+     - Else (true concurrent reorder): select winning order `W_ord` by later Entity `modified`, breaking ties by lexicographically greater ordered ID list (`L.order` vs. `R.order`), and take `W_ord` filtered to `S`.
+   - When `B` is absent: select winning order `W_ord` by later Entity `modified` (tie-breaking by lexicographically greater ordered ID list) and filter to `S`.
+   - Append all surviving IDs in `S` not yet placed (newly added blocks) sorted deterministically by ascending `(block.created, block_id)`.
+   - Assign final `Entity.modified` via `NOM-SYNC-002` Step 4 by comparing final `(version, flags, direct_fields, block_order)` against the greatest existing input Entity (never bumping `Entity.modified` solely because Top-Level Block content changed).
+6. **Step 6: Save-Time Pruning and Complete Candidate Validation:**
+   - On publication/save, prune expired `deleted` records per `NOM-SYNC-003` Step 2.
+   - Validate the complete canonical output against `NOM-VAL-001` and `NOM-VAL-002` before writing bytes; abort without mutation on any error or unresolved `DeletionConflict`.
 
-> [!NOTE]
-> Handling of concurrent edits to Entity version/flags/direct Fields, Top-Level Block reordering, and baseline-free block deletions is tracked in [Appendix B (OD-02 and OD-03)](#appendix-b-open-design-decisions-before-v10-freeze-informative).
-
-### 7.4 Transport and Storage Independence (`NOM-SYNC-004`)
+### 7.5 Transport and Storage Independence (`NOM-SYNC-005`)
 
 - Reconciliation is a pure, side-effect-free function over decoded snapshots `(B, L, R)` producing either a validated canonical `NOM 1.0.0` candidate or a structured conflict/error outcome.
 - This specification imposes no requirement on how a host system implements local file locking, atomic disk writes, baseline persistence, or network transport protocols. Those bindings belong to separate transport/storage profiles external to `NOM Base`.
@@ -544,12 +631,12 @@ Part C defines the contract between `NOM Base` (Layer 1) and all higher-level En
 
 | Concern | Layer 1: NOM Base (This Specification) | Layer 2: External Entity Specifications (Separate Documents) |
 | :--- | :--- | :--- |
-| **Encoding, Security & Lexical Tokens** | Defined normatively (`NOM-LEX-001` to `NOM-LEX-003`). | Inherited unchanged. |
-| **Four-Level Hierarchy & Header Prefixes** | Defined normatively (`NOM-MODEL-002`, `NOM-GRAM-001`): `NOM <version>`, Entity `<name> <id> <version> [<flag>...]`, Block `<name> <id> [<flag>...]`. | Defines concrete Entity, Block, flag, and Field vocabularies, Entity version semantics, and permitted nesting shapes. |
-| **Identifiers & Canonical Addressing** | Defined normatively (`NOM-ID-001` to `NOM-ADDR-001`). | Inherited unchanged; may specify reference syntax pointing to `<node-address>` values. |
-| **Field Types & Cardinality** | Preserves header flags and Field tokens (`BareWord` / `QuotedString`); enforces only `NOM <version>`, `<entity_version>`, and Top-Level Block `created`/`modified`. | Defines required/optional domain Fields, header flags, multiplicity, value types, inline syntax, defaults, and cross-node invariants. |
+| **Encoding, Security & Lexical Tokens** | Defined normatively (`NOM-LEX-001` to `NOM-LEX-003`; double-quoted strings only). | Inherited unchanged. |
+| **Four-Level Hierarchy, Prefixes & `deleted`** | Defined normatively (`NOM-MODEL-002`, `NOM-GRAM-001`): `NOM 1.0.0`, Entity `<name> <entity_id> <version> [<flag>...]`, Block `<name> <block_id> [<flag>...]`, trailing `deleted <days>`. | Defines concrete Entity, Block, flag, and Field vocabularies, Entity version semantics, and permitted nesting shapes. |
+| **Identifiers & Canonical Addressing** | Defined normatively (`NOM-ID-001` to `NOM-ADDR-001`): 10-char Base62 `<entity_id>`, safe-ASCII `[A-Za-z0-9_-]{1,64}` `<block_id>`, `<entity_id>[:<block_id>]*`. | Inherited unchanged; may tighten `<block_id>` constraints and specify reference syntax targeting `<node-address>` values. |
+| **Field Types & Cardinality** | Preserves header flags and Field tokens (`BareWord` / `QuotedString`); enforces `NOM 1.0.0`, `<entity_version>`, Entity and Top-Level Block `created`/`modified` (`modified >= created`), and `deleted` entries. Ignores `created`/`modified` inside Sub-Blocks. | Defines required/optional domain Fields, header flags, multiplicity, value types, inline syntax, defaults, and cross-node invariants. |
 | **Resource Bounds** | Defines absolute base ceilings (`NOM-VAL-002`). | May tighten bounds per Entity, Block, or Field. |
-| **Synchronization** | Top-Level Block boundary, `created`/`modified` bubbling, three-way fast paths, and deterministic fallback (`NOM-SYNC-001` to `NOM-SYNC-003`). | May define specialized block-internal merge rules for specific `<block_directive>` types. |
+| **Synchronization** | Dual Entity/Top-Level Block sync, block-order merge, `deleted <days>` tombstones, `DeletionConflict`, and deterministic fallback (`NOM-SYNC-001` to `NOM-SYNC-004`). | May define specialized block-internal merge rules for specific `<block_directive>` types. |
 
 Each concrete entity type (such as `document`, `template`, `ruleset`, or any other domain or meta-schema entity) is specified in its own Layer 2 document and NEVER hardcoded into Layer 1.
 
@@ -559,19 +646,19 @@ Any conforming Base Reader, Canonical Serializer, Vault Address Resolver, or Rec
 
 - Parsing MUST succeed without dropping unknown directives, header flags, Blocks, or Fields.
 - Canonical node addresses (`<entity_id>[:<block_id>]*`) MUST resolve identically regardless of whether Layer 2 specifications are loaded.
-- Canonical serialization MUST round-trip the complete base tree (including Entity version and header flags) losslessly.
-- Reconciliation MUST fall back cleanly to rule-blind Top-Level Block merging (`NOM-SYNC-003`).
+- Canonical serialization MUST round-trip the complete base model (including Entity version, header flags, block order, and `deleted` block) losslessly.
+- Reconciliation MUST fall back cleanly to rule-blind Entity, block-order, Top-Level Block, and tombstone merging (`NOM-SYNC-004`).
 
 ### 8.3 Extension Constraints (`NOM-EXT-003`)
 
 Every external Layer 2 Entity Specification conforming to `NOM 1.0.0` MUST obey these non-negotiable invariants:
 
-1. **No Syntax Forking:** MUST NOT alter lexical delimiters, escape rules, comment rules, line terminators, fixed header prefixes (`<name> <id> <version>` on Entity; `<name> <id>` on Block), or the four-level `{ ... }` structural grammar.
+1. **No Syntax Forking:** MUST NOT alter lexical delimiters (`{`, `}`, `#`, `"`), escape rules, comment rules, line terminators, fixed header prefixes, trailing `deleted <days>` framing, or the four-level `{ ... }` structural grammar.
 2. **No Security or Bound Weakening:** MUST NOT accept byte sequences rejected by `NOM-LEX-001` or exceed any `NOM-VAL-002` base ceiling.
 3. **No Address Incompatibility:** MUST NOT permit `<entity_id>` or `<block_id>` values violating `NOM-ID-001` or introduce alternative addressing that breaks `<entity_id>[:<block_id>]*` uniqueness (`NOM-ID-002`, `NOM-ADDR-001`).
-4. **No Sync-Boundary Violation:** MUST NOT redefine the base sync boundary away from Top-Level Blocks or alter Top-Level Block `created`/`modified` revision semantics (`NOM-SYNC-001`, `NOM-SYNC-002`).
+4. **No Sync-Boundary Violation:** MUST NOT redefine base sync boundaries, violate Entity vs. Top-Level Block `modified` isolation, or alter `created`/`modified` (`modified >= created`) or `deleted` tombstone semantics (`NOM-SYNC-001` to `NOM-SYNC-004`).
 
-## Appendix A: Base Error Index and Rule ID Index
+## Appendix A: Base Error Index, Sync Outcomes, and Rule ID Index
 
 ### A.1 Base Error Codes (`NOM-ERR-001`)
 
@@ -579,29 +666,42 @@ Conforming Base Readers and Serializers MUST report structured error codes paire
 
 | Error Code | Summary Meaning | Authoritative Rule IDs |
 | :--- | :--- | :--- |
-| `MissingVersionHeader` | Empty/comment-only file, first depth-`0` statement is not `NOM <version>`, or bare `NOM` with zero arguments. | `NOM-COMPAT-001`, `NOM-GRAM-001`, `NOM-VAL-001` |
+| `MissingVersionHeader` | Empty/comment-only file, first depth-`0` statement is not uppercase `NOM <version>`, or bare `NOM` with zero arguments. | `NOM-COMPAT-001`, `NOM-GRAM-001`, `NOM-VAL-001` |
 | `UnsupportedVersion` | Initial `NOM <version>` specifies a version other than unquoted `1.0.0`, quotes the version, or supplies extra arguments. | `NOM-COMPAT-001`, `NOM-TYPE-001` |
 | `InvalidVersion` | Entity `<entity_version>` is quoted or is not a valid unquoted `<MAJOR>.<MINOR>.<PATCH>` semantic version. | `NOM-COMPAT-001`, `NOM-TYPE-001`, `NOM-VAL-001` |
-| `MissingEntity` | Valid `NOM 1.0.0` header is not followed by an Entity block before `EOF`. | `NOM-MODEL-002`, `NOM-GRAM-001` |
-| `MultipleEntities` | More than one Entity block is opened at depth `0` in the same `.nom` file. | `NOM-MODEL-002`, `NOM-GRAM-001` |
-| `UnexpectedRootDirective` | Any Field directive at depth `0` after the initial `NOM <version>` header (including a duplicate `NOM` line). | `NOM-GRAM-001`, `NOM-VAL-001` |
+| `MissingEntity` | Valid `NOM 1.0.0` header is not followed by an Entity block before `deleted` or `EOF`. | `NOM-MODEL-002`, `NOM-GRAM-001` |
+| `MultipleEntities` | More than one Entity block (or another non-`deleted` block) is opened at depth `0` in the same `.nom` file. | `NOM-MODEL-002`, `NOM-GRAM-001` |
+| `MissingDeletedBlock` | Entity block is not followed by the mandatory trailing root `deleted <retention_days> { ... }` block before `EOF`. | `NOM-MODEL-002`, `NOM-GRAM-001` |
+| `UnexpectedRootDirective` | Any Field directive at depth `0` after the initial `NOM 1.0.0` header (including a duplicate `NOM` line). | `NOM-GRAM-001`, `NOM-VAL-001` |
+| `UnexpectedBlock` | Nested `{ ... }` block opened inside `deleted`, where nested blocks are forbidden. | `NOM-GRAM-001`, `NOM-VAL-001` |
+| `UnknownDirective` | Any Field inside `deleted` whose directive name is not `block`. | `NOM-GRAM-001`, `NOM-VAL-001` |
 | `InvalidDirectiveName` | Quoted or malformed leading directive identifier (`[^a-zA-Z_]` start or disallowed character). | `NOM-LEX-003`, `NOM-VAL-001` |
-| `InvalidBlockHeader` | Attached `{` without whitespace, missing `<entity_id>` / `<entity_version>` on Entity, missing `<block_id>` on Block, or quoted `<header-flag>` token. | `NOM-GRAM-001`, `NOM-VAL-001` |
-| `InvalidIdentifier` | Quoted `<entity_id>`/`<block_id>` or identifier containing forbidden delimiters (`:`, `{`, `}`, `"`, `'`, `#`, `[`, `]`, `|`) or invalid characters. | `NOM-ID-001`, `NOM-VAL-001` |
+| `InvalidBlockHeader` | Attached `{` without whitespace, missing `<entity_id>`/`<entity_version>` on Entity, missing `<block_id>` on Block, missing/extra header args on `deleted`, or quoted/malformed/duplicate `<header_flag>`. | `NOM-GRAM-001`, `NOM-VAL-001` |
+| `InvalidIdentifier` | Quoted or malformed 10-char Base62 `<entity_id>`, or quoted/malformed safe-ASCII `[A-Za-z0-9_-]` `<block_id>`. | `NOM-ID-001`, `NOM-VAL-001` |
+| `InvalidNumber` | Quoted, `0`, signed, leading-zero, or non-integer `<retention_days>` on `deleted`. | `NOM-TYPE-001`, `NOM-VAL-001` |
 | `MissingDirectiveArgument` | Standalone Field directive with zero arguments and no opening `{`. | `NOM-GRAM-001`, `NOM-VAL-001` |
-| `UnexpectedToken` | Invalid UTF-8, leading BOM, null/C0/C1 control char, BiDi override/isolate, standalone `CR`, non-ASCII horizontal whitespace outside quotes/comments, attached mid-token quote, trailing non-comment tokens after `{`/`}`, or `>= 3` arguments on `created`/`modified`. | `NOM-LEX-001` to `NOM-LEX-003`, `NOM-GRAM-001`, `NOM-TYPE-001` |
-| `UnterminatedString` | Quoted string reaches raw `\r`, `\n`, or `EOF` before its closing quote. | `NOM-LEX-003` |
+| `UnexpectedToken` | Invalid UTF-8, leading BOM, null/C0/C1 control char, BiDi override/isolate, standalone `CR`, non-ASCII horizontal whitespace outside `"..."`/comments, attached mid-token `"`, trailing non-comment tokens after `{`/`}`, or wrong argument count on `created`/`modified`/`deleted block`. | `NOM-LEX-001` to `NOM-LEX-003`, `NOM-GRAM-001`, `NOM-TYPE-001` |
+| `UnterminatedString` | Double-quoted string reaches raw `\r`, `\n`, or `EOF` before its closing `"`. | `NOM-LEX-003` |
 | `InvalidEscapeSequence` | Unknown backslash escape sequence inside `"..."` outside `\"`, `\\`, `\n`, `\r`, `\t`. | `NOM-LEX-003` |
 | `UnclosedBlock` | `EOF` reached while open brace nesting depth `> 0`. | `NOM-GRAM-001` |
 | `UnexpectedClosingBrace` | `}` encountered at depth `0`. | `NOM-GRAM-001` |
-| `DuplicateIdentifier` | Two direct child Blocks under the same parent (Entity or parent Block) declare the same `<block_id>`. | `NOM-ID-002`, `NOM-VAL-001` |
+| `DuplicateIdentifier` | Duplicate sibling `<block_id>` under the same parent, duplicate `<block_id>` inside `deleted`, or live Top-Level Block colliding with a `deleted` entry. | `NOM-ID-002`, `NOM-VAL-001` |
 | `DuplicateEntityId` | Two `.nom` files in the same Vault declare the same vault-wide `<entity_id>`. | `NOM-ID-002`, `NOM-VAL-001` |
-| `DuplicateDirective` | Repeated base singleton Field (`created` or `modified`) inside the same Top-Level Block. | `NOM-SYNC-002`, `NOM-VAL-001` |
-| `MissingRequiredDirective` | Top-Level Block closes without declaring both mandatory `created` and `modified` Fields. | `NOM-GRAM-001`, `NOM-SYNC-002`, `NOM-VAL-001` |
-| `InvalidTimestamp` | Malformed, quoted, or out-of-range UTC `<utc-timestamp>` on Top-Level Block `created` or `modified` (or revision overflow past `9999-12-31 23:59:59`). | `NOM-TYPE-001`, `NOM-SYNC-002` |
+| `DuplicateDirective` | Repeated base singleton (`created` or `modified` inside the Entity or same Top-Level Block, or repeated root `deleted` block). | `NOM-GRAM-001`, `NOM-SYNC-002`, `NOM-VAL-001` |
+| `MissingRequiredDirective` | Entity or Top-Level Block closes without declaring both mandatory `created` and `modified` Fields. | `NOM-GRAM-001`, `NOM-SYNC-002`, `NOM-VAL-001` |
+| `InvalidTimestamp` | Malformed, quoted, or out-of-range UTC `<utc-timestamp>` on `created`/`modified`/`deleted block`, `modified < created` on Entity or Top-Level Block, or revision overflow past `9999-12-31 23:59:59`. | `NOM-TYPE-001`, `NOM-SYNC-002`, `NOM-VAL-001` |
 | `LimitExceeded` | Any base `MAX_*` bound in `NOM-VAL-002` is exceeded on input, merge, or canonical output. | `NOM-VAL-002`, `NOM-SER-001` |
 
-### A.2 Normative Rule ID Index (`NOM-TRACE-001`)
+### A.2 Synchronization Outcomes (`NOM-ERR-002`)
+
+These outcomes represent synchronization conflicts rather than malformed `.nom` syntax; while unresolved, publication is withheld:
+
+| Outcome Code | Summary Meaning | Authoritative Rule IDs |
+| :--- | :--- | :--- |
+| `EntityMismatch` | Reconciler inputs carry different `<entity_id>` values (`L.entity.id != R.entity.id` or `B.entity.id != L.entity.id`). | `NOM-SYNC-004` |
+| `DeletionConflict` | A modified live Top-Level Block conflicts with an opposing non-expired `deleted` record; requires explicit `Delete` or `Keep` resolution. | `NOM-SYNC-003`, `NOM-SYNC-004` |
+
+### A.3 Normative Rule ID Index (`NOM-TRACE-001`)
 
 | Rule ID | Normative Rule Title | Authoritative Section |
 | :--- | :--- | :--- |
@@ -610,14 +710,14 @@ Conforming Base Readers and Serializers MUST report structured error codes paire
 | `NOM-CONF-001` | Role Obligations | [Section 1.3](#role-obligations-nom-conf-001) |
 | `NOM-COMPAT-001` | Version Handling Contract | [Section 1.4](#version-handling-contract-nom-compat-001) |
 | `NOM-MODEL-001` | Processing Stages: Decoding, Extension Validation, Addressing, and Mutation | [Section 2.1](#21-processing-stages-decoding-extension-validation-addressing-and-mutation-nom-model-001) |
-| `NOM-MODEL-002` | The Four Semantic Levels | [Section 2.2](#22-the-four-semantic-levels-nom-model-002) |
+| `NOM-MODEL-002` | The Four Semantic Levels and Root `deleted` Block | [Section 2.2](#22-the-four-semantic-levels-and-root-deleted-block-nom-model-002) |
 | `NOM-MODEL-003` | Decoded Base Tree and Structural Equality | [Section 2.3](#23-decoded-base-tree-and-structural-equality-nom-model-003) |
 | `NOM-LEX-001` | Character Encoding and Security Filtering | [Section 3.1](#31-character-encoding-and-security-filtering-nom-lex-001) |
 | `NOM-LEX-002` | Whitespace, Line Terminators, and Comments | [Section 3.2](#32-whitespace-line-terminators-and-comments-nom-lex-002) |
 | `NOM-LEX-003` | Delimiters, Directive Names, and Argument Lexical Forms | [Section 3.3](#33-delimiters-directive-names-and-argument-lexical-forms-nom-lex-003) |
 | `NOM-GRAM-001` | Rule-Blind Structural Framing | [Section 3.4](#34-rule-blind-structural-framing-nom-gram-001) |
 | `NOM-GRAM-002` | Formal Base Grammar (EBNF) | [Section 3.5](#35-formal-base-grammar-ebnf-nom-gram-002) |
-| `NOM-ID-001` | Node Identifier Syntax and Immutability | [Section 4.1](#41-node-identifier-syntax-and-immutability-nom-id-001) |
+| `NOM-ID-001` | Hybrid Node Identifiers and Entity ID Generation | [Section 4.1](#41-hybrid-node-identifiers-and-entity-id-generation-nom-id-001) |
 | `NOM-ID-002` | Uniqueness Scopes | [Section 4.2](#42-uniqueness-scopes-nom-id-002) |
 | `NOM-ADDR-001` | Canonical Node Addressing | [Section 4.3](#43-canonical-node-addressing-nom-addr-001) |
 | `NOM-TYPE-001` | Base Value Primitives | [Section 5.1](#51-base-value-primitives-nom-type-001) |
@@ -626,62 +726,65 @@ Conforming Base Readers and Serializers MUST report structured error codes paire
 | `NOM-SER-001` | Canonical Serialization Contract | [Section 6.1](#61-canonical-serialization-contract-nom-ser-001) |
 | `NOM-SER-002` | Byte-Level Formatting | [Section 6.2](#62-byte-level-formatting-nom-ser-002) |
 | `NOM-SER-003` | Statement and Flag Order Preservation | [Section 6.3](#63-statement-and-flag-order-preservation-nom-ser-003) |
-| `NOM-SYNC-001` | Top-Level Block Sync Boundary | [Section 7.1](#71-top-level-block-sync-boundary-nom-sync-001) |
+| `NOM-SYNC-001` | Dual Sync Granularity: Entity Metadata/Order vs. Top-Level Block Content | [Section 7.1](#71-dual-sync-granularity-entity-metadataorder-vs-top-level-block-content-nom-sync-001) |
 | `NOM-SYNC-002` | The `created` and `modified` Revision Elements | [Section 7.2](#72-the-created-and-modified-revision-elements-nom-sync-002) |
-| `NOM-SYNC-003` | Rule-Blind Default Block Reconciliation | [Section 7.3](#73-rule-blind-default-block-reconciliation-nom-sync-003) |
-| `NOM-SYNC-004` | Transport and Storage Independence | [Section 7.4](#74-transport-and-storage-independence-nom-sync-004) |
+| `NOM-SYNC-003` | The `deleted` Tombstone Lifecycle and Save-Time Expiry Pruning | [Section 7.3](#73-the-deleted-tombstone-lifecycle-and-save-time-expiry-pruning-nom-sync-003) |
+| `NOM-SYNC-004` | Deterministic Reconciliation Pipeline | [Section 7.4](#74-deterministic-reconciliation-pipeline-nom-sync-004) |
+| `NOM-SYNC-005` | Transport and Storage Independence | [Section 7.5](#75-transport-and-storage-independence-nom-sync-005) |
 | `NOM-EXT-001` | NOM Base vs. External Entity Specifications | [Section 8.1](#81-nom-base-vs-external-entity-specifications-nom-ext-001) |
 | `NOM-EXT-002` | Graceful Degradation | [Section 8.2](#82-graceful-degradation-nom-ext-002) |
 | `NOM-EXT-003` | Extension Constraints | [Section 8.3](#83-extension-constraints-nom-ext-003) |
 | `NOM-ERR-001` | Base Error Codes | [Appendix A.1](#a1-base-error-codes-nom-err-001) |
-| `NOM-TRACE-001` | Normative Rule ID Index | [Appendix A.2](#a2-normative-rule-id-index-nom-trace-001) |
+| `NOM-ERR-002` | Synchronization Outcomes | [Appendix A.2](#a2-synchronization-outcomes-nom-err-002) |
+| `NOM-TRACE-001` | Normative Rule ID Index | [Appendix A.3](#a3-normative-rule-id-index-nom-trace-001) |
 
-## Appendix B: Open Design Decisions Before v1.0 Freeze *(Informative)*
+## Appendix B: Minimal Canonical Examples *(Informative)*
 
-These four base-format questions remain open before promoting this draft into the normative `NOM 1.0.0` specification:
+### B.1 Minimal Empty Entity File
 
-### OD-01: Node ID Format, Shorter Block IDs, and Generation Policy
+```text
+NOM 1.0.0
 
-Entity IDs are **vault-wide** across potentially thousands of files created offline, whereas Block IDs are strictly **sibling-local** under one parent (`<= 2_048` siblings). Generated Block IDs can therefore be much shorter than Entity IDs, keeping colon-chained addresses compact:
+entity_type 8jKaCdOkD2 1.0.0 {
+    created 2026-12-05 09:00:00
+    modified 2026-12-05 09:00:00
+}
 
-| Scope | Candidate Generated Base62 Length | Key Space | Concurrent 2-Device Same-Parent Collision | Example Address (`Entity:Block:SubBlock`) |
-| :--- | :--- | :--- | :--- | :--- |
-| `<entity_id>` (Vault-wide) | `10` chars (`<6xRandom><4xTime>`) | `56.8B` / sec (`8.39e17` total) | `~1 in 56.8B` (same second) | `8jKaCdOkD2` |
-| `<block_id>` (Sibling-local) | `6` chars (`<6xRandom>` or `<4xRandom><2xTime>`) | `56.8B` (`14.8M` / sec if timed) | `~1 in 56.8B` (pure random) | `8jKaCdOkD2:4x9p2m:7pQr9m` (24 chars) |
-| `<block_id>` (Sibling-local, compact) | `5` chars (`<5xRandom>`) | `916M` | `~1 in 916M` | `8jKaCdOkD2:4x9p2:7pQr9` (22 chars) |
-| `<block_id>` (Sibling-local, ultra-short) | `4` chars (`<4xRandom>`) | `14.8M` | `~1 in 14.8M` | `8jKaCdOkD2:4x9p:7pQr` (20 chars) |
+deleted 30 {
+}
+```
 
-Policy options to choose from:
+### B.2 Entity With Header Flags, Top-Level Blocks, Nested Sub-Block, and Tombstones
 
-| Option | Rule | Pros | Cons |
-| :--- | :--- | :--- | :--- |
-| **A. Free Valid String + Shorter Generated Defaults *(Current Draft)*** | Parser accepts any valid unquoted ID (`1..=64` bytes, no whitespace or reserved delimiters); authoring tools generate e.g. 10-char Base62 for Entities and 4 to 6-char Base62 for Blocks by default. | Hand-authored `.nom` files, specifications, and readable anchors (`alpha:intro:part-1`) work natively while tool-created IDs stay short and collision-resistant. | Two offline users manually typing the same custom ID can collide on first sync. |
-| **B. Mandatory Generated IDs (Asymmetric Lengths)** | `<entity_id>` MUST match e.g. `[0-9A-Za-z]{10}`; `<block_id>` MUST match a shorter fixed length such as `[0-9A-Za-z]{6}` (or `{4}`/`{5}`). | Guaranteed offline collision safety and compact fixed-width addresses; trivially URI-safe. | Manual authoring of human-readable IDs (`alpha:intro`) is disallowed. |
-| **C. Hybrid Split (Generated Entity ID, Free Block ID)** | `<entity_id>` requires a fixed generated machine format (protecting the vault-wide namespace); `<block_id>` allows any valid sibling-scoped string (with short generated default in tools). | Eliminates vault-wide offline collisions while keeping per-file block anchors readable (`8jKaCdOkD2:intro`). | Two different ID grammars at the base layer. |
+```text
+NOM 1.0.0
 
-Additional sub-questions for OD-01:
+entity_type 8jKaCdOkD2 1.0.0 pinned readonly {
+    created 2026-12-05 09:00:00
+    modified 2026-12-05 12:10:00
+    category "reference"
 
-- **Charset:** Restrict `<entity_id>` / `<block_id>` to safe ASCII (`[A-Za-z0-9._-]+`, excluding `/` and `\`) or allow arbitrary non-delimiter Unicode scalars?
-- **Case Sensitivity:** Keep exact case-sensitive IDs (`A` != `a`, required for Base62) or restrict to lowercase?
+    block_type intro {
+        created 2026-12-05 09:00:00
+        modified 2026-12-05 11:30:00
+        text "First Top-Level Block."
 
-### OD-02: Sync Revision Ownership for Entity Header, Direct Entity Fields, and Block Order
+        comment c1 {
+            author "Alice"
+            created 2026-12-05 11:30:00
+            body "Sub-Block created Field is ordinary Layer 2 data."
+        }
+    }
 
-An Entity carries `<entity_version>`, optional header `<flag>` tokens, optional direct Entity-level Fields (outside any Top-Level Block), and an ordered sequence of Top-Level Blocks:
+    block_type 4x9p2m featured {
+        created 2026-12-05 12:00:00
+        modified 2026-12-05 12:00:00
+        ref 8jKaCdOkD2:intro:c1
+    }
+}
 
-- **Entity Metadata (Version, Flags, Direct Fields):** If two copies concurrently modify Entity header flags, Entity version, or a direct Entity-level Field, determine how the conflict resolves:
-  - *Choice 2A:* Permit an optional `modified <utc-timestamp>` Field directly on the Entity (tracking only Entity-level header/Fields and Top-Level Block order, never bumped by edits inside Top-Level Blocks).
-  - *Choice 2B:* Keep Entity without a base `modified` Field (reconciling direct Entity metadata strictly via 3-way baseline `B` plus deterministic byte tie-break, or advising Entity Specifications to place mutable metadata inside Top-Level Blocks).
-- **Top-Level Block Order:** Determine whether concurrent reordering of Top-Level Blocks resolves via an Entity-level revision or via deterministic three-way ordered-list merging.
-
-### OD-03: Deleted Top-Level Blocks Without a Shared Baseline
-
-- When a common baseline `B` is available (`B`, `L`, `R` all present), deleting a Top-Level Block on one side while untouched on the other resolves cleanly via three-way diffing without storing tombstones in `.nom`.
-- **Open question:** When reconciling without a shared baseline `B`, should `NOM Base` remain tombstone-free (relying on external baselines or explicit conflict surfacing) or reserve an optional base deletion-record mechanism?
-
-### OD-04: Remaining Lexical and Validation Refinements
-
-1. **Header casing:** Confirm uppercase `NOM 1.0.0` (as drafted) vs. lowercase `nom 1.0.0`.
-2. **Header flag token syntax:** Confirm `<header-flag>` as general unquoted `bare-word` (current draft) vs. identifier-only `[a-zA-Z_][a-zA-Z0-9_-]*` vs. allowing quoted header arguments.
-3. **Single-quoted strings (`'...'`):** Confirm whether literal single-quoted strings `'...'` are included in the base lexer or double-quoted `"..."` strings only.
-4. **Timestamp ordering (`modified < created`):** Decide whether a Top-Level Block with `modified < created` is rejected at Layer 1 (`InvalidTimestamp`) or accepted verbatim on read-only load (with local mutations enforcing `modified >= created`).
-5. **Sub-Block `created`/`modified` Field names:** Confirm whether `created` and `modified` inside nested Sub-Blocks are merely ignored by `NOM Base` (treated as ordinary Layer 2 Fields, current draft) or reserved/forbidden at Layer 1.
+deleted 90 {
+    block 7pQr9m 2026-12-05 12:08:00
+    block old-block 2026-12-05 12:10:00
+}
+```
