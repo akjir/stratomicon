@@ -25,9 +25,10 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 ### `crates/stratomicon-library/src/` (DAG rank 0, `std`-only)
 - `base64.rs`: RFC 4648 Base64 encoding.
 - `identifier.rs`: Canonical lowercase identifier and HTML custom-element tag validation.
+- `nom_id.rs`: `NOM Base 1.0.0` Base62 Entity/Vault ID and Block ID generators/validators, directive validation, and canonical node address parsing.
 - `path.rs`: Pure vault-relative path segment, control/BiDi, unsafe-pattern, MIME type, and folder name validation, stem/extension splitting, and file/folder move/rename path composition.
 - `sha256.rs`: FIPS 180-4 SHA-256, `CanonicalDigestHasher`, and constant-time comparison.
-- `time.rs`: UTC ISO-8601 and calendar date arithmetic.
+- `time.rs`: UTC ISO-8601, strict `NOM-TYPE-001` `NomUtcTimestamp`, and calendar date arithmetic.
 - `uri.rs`: Strict UTF-8 percent-decoding, truthy environment flag parsing, and UTF-8 boundary truncation.
 
 ### `crates/stratomicon-plugin/src/` (Transport-agnostic plugin runtime)
@@ -53,9 +54,10 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `api/plugins.rs`: Core/external plugin loading, policy persistence, asset reads, and WASM execution mediation.
 - `api/logging.rs`: Core/plugin diagnostic logging, secret redaction, and file retention triggers.
 - `api/events.rs`: `EventBus` subscriptions, replay, mutation source scoping, and `reconcile_external_file_change`.
-- `nom_diagnostic.rs`, `nom_lexer.rs`, `nom_parser.rs`, `nom_serializer.rs`, `inline.rs`, `model.rs`: `.nom` format model, spanned lexer/parser, UTF-16 syntax diagnostics, serializer, and inline interlink parser.
-- `index.rs`, `vault.rs`, `vault_registry.rs`, `starter_vault.rs`: `rayon`-parallel `SQLite` index, vault filesystem service, and vault registry.
-- `config.rs`, `config_parser.rs`, `config_types.rs`: Pure I/O-free config domain types (`config_types.rs`), `config.nom` store, and parser/serializer.
+- `nom_base/{mod,model,parser,serializer}.rs`: Rule-blind `NOM Base 1.0.0` Layer 1 AST, single-pass `O(N)` parser, and canonical byte serializer.
+- `nom_diagnostic.rs`, `nom_lexer.rs`, `nom_parser.rs`, `nom_serializer.rs`, `inline.rs`, `model.rs`: Deprecated legacy pre-1.0 `.nom` document processing modules kept temporarily until full `NOM Base 1.0.0` document migration.
+- `index.rs`, `vault.rs`, `vault_registry.rs`, `starter_vault.rs`: `rayon`-parallel `SQLite` index, vault filesystem service, and Base62 vault registry.
+- `config.rs`, `config_nom.rs`, `config_types.rs`, `config_parser.rs`: `STRAT-CONFIG 0.8.0` codec on `nom_base` (`config_nom.rs`), pure config model (`config_types.rs`), `config.nom` store with one-time legacy pre-1.0 migration (`config.rs`, deprecated `config_parser.rs`).
 - `files.rs`, `fs_util.rs`, `events.rs`, `logging.rs`, `logging_store.rs`, `runtime.rs`, `error.rs`: File helpers, shared atomic UTF-8 file persistence (`fs_util.rs`), reactive event bus, diagnostic logger store, session state machine, and `CoreError`.
 
 ### `crates/stratomicon-protocol/src/` (Shared wire DTOs)

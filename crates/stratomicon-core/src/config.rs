@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Scoped plain-text `config.nom` disk persistence coordinator ([`ConfigStore`]).
+//! Scoped plain-text `config.nom` (`STRAT-CONFIG 0.8.0` on `NOM Base 1.0.0`) persistence coordinator ([`ConfigStore`]).
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::config_parser::parse_config_nom;
+use stratomicon_library::NomUtcTimestamp;
+
+use crate::config_nom::{
+    looks_like_nom_base_file, ConfigTier, StoredConfigFile, StoredPluginPolicy, StoredVaultRecord,
+};
+use crate::config_parser::parse_config_nom as parse_legacy_config_nom;
 use crate::error::CoreError;
 use crate::fs_util::write_utf8_atomically;
 
@@ -19,19 +24,25 @@ pub use crate::config_types::{
     MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH, MIN_EDITOR_TAB_WIDTH,
 };
 
-/// Internal `CoreApi` coordinator combining in-memory [`ConfigDocument`] with optional disk persistence.
+/// Internal `CoreApi` coordinator combining `NOM Base 1.0.0` [`StoredConfigFile`], resolved
+/// [`ConfigDocument`], and optional atomic disk persistence.
 pub(crate) struct ConfigStore {
     config_path: Option<PathBuf>,
     document: ConfigDocument,
+    stored: StoredConfigFile,
 }
 
 impl ConfigStore {
-    /// Creates a new in-memory [`ConfigStore`] initialized with built-in defaults.
+    /// Creates a new in-memory [`ConfigStore`] initialized with minimal `STRAT-CONFIG 0.8.0` state
+    /// and resolved built-in defaults.
     #[must_use]
     pub(crate) fn new() -> Self {
+        let stored = StoredConfigFile::new_minimal(ConfigTier::Device, NomUtcTimestamp::now());
+        let document = stored.to_effective_document();
         Self {
             config_path: None,
-            document: ConfigDocument::with_defaults(),
+            document,
+            stored,
         }
     }
 
@@ -54,7 +65,8 @@ impl ConfigStore {
         self.config_path.as_deref()
     }
 
-    /// Attaches `path` as the active `config.nom` file, loading existing options or writing defaults.
+    /// Attaches `path` as the active `config.nom` file, loading `STRAT-CONFIG 0.8.0`, migrating
+    /// legacy pre-1.0 files atomically, or initializing a minimal canonical `NOM 1.0.0` file.
     ///
     /// # Errors
     ///
@@ -62,23 +74,33 @@ impl ConfigStore {
     pub(crate) fn configure_path(&mut self, path: &Path) -> Result<ConfigSnapshot, CoreError> {
         validate_config_file_path(path)?;
         let loaded = if path.exists() {
-            let raw = read_bounded_config_text(path)?;
-            let mut parsed = parse_config_nom(&raw)?;
-            parsed.merge_defaults();
-            parsed
+            let bytes = read_bounded_config_bytes(path)?;
+            if looks_like_nom_base_file(&bytes) {
+                StoredConfigFile::parse_strict_bytes(&bytes, Some(ConfigTier::Device))?
+            } else {
+                let raw_legacy = String::from_utf8(bytes)
+                    .map_err(|_| CoreError::ConfigInvalidValue { line: 1 })?;
+                let legacy_doc = parse_legacy_config_nom(&raw_legacy)?;
+                let migrated =
+                    StoredConfigFile::from_legacy_document(&legacy_doc, NomUtcTimestamp::now())?;
+                let canonical = migrated.to_canonical_nom()?;
+                write_config_atomically(path, &canonical)?;
+                migrated
+            }
         } else {
-            let defaults = ConfigDocument::with_defaults();
-            let canonical = defaults.to_nom_string();
+            let initial = StoredConfigFile::new_minimal(ConfigTier::Device, NomUtcTimestamp::now());
+            let canonical = initial.to_canonical_nom()?;
             write_config_atomically(path, &canonical)?;
-            defaults
+            initial
         };
 
-        self.document = loaded;
+        self.document = loaded.to_effective_document();
+        self.stored = loaded;
         self.config_path = Some(path.to_path_buf());
         Ok(self.snapshot())
     }
 
-    /// Returns a read-only reference to the active [`ConfigDocument`].
+    /// Returns a read-only reference to the effective resolved [`ConfigDocument`].
     #[must_use]
     pub(crate) const fn document(&self) -> &ConfigDocument {
         &self.document
@@ -94,7 +116,7 @@ impl ConfigStore {
         }
     }
 
-    /// Removes one option from `scope` and atomically persists `config.nom` when attached.
+    /// Removes one option from `scope` and atomically persists canonical `NOM 1.0.0` `config.nom`.
     ///
     /// # Errors
     ///
@@ -104,79 +126,140 @@ impl ConfigStore {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<ConfigSnapshot, CoreError> {
-        let mut candidate = self.document.clone();
-        let _ = candidate.remove(scope, key)?;
-        self.commit_document(candidate)
+        let mut candidate = self.stored.clone();
+        let _ = candidate.remove_option(scope, key, NomUtcTimestamp::now())?;
+        self.commit_stored(candidate)
     }
 
-    /// Replaces all options in `scope` and atomically persists `config.nom` when attached.
+    /// Parses and atomically persists raw `STRAT-CONFIG 0.8.0` (`NOM Base 1.0.0`) source text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on syntax, framing, duplicate scope, bound, or persistence failures.
+    pub(crate) fn save_raw_nom(&mut self, raw_source: &str) -> Result<ConfigSnapshot, CoreError> {
+        let parsed = StoredConfigFile::parse_strict_raw(raw_source, Some(ConfigTier::Device))?;
+        self.commit_stored(parsed)
+    }
+
+    /// Persists one `file-handling` `handler <ext>` Nested Sub-Block atomically.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when validation, bounds, or disk persistence fails.
-    pub(crate) fn replace_section(
+    pub(crate) fn set_file_handler(
         &mut self,
-        scope: ConfigScope,
-        options: BTreeMap<String, ConfigValue>,
+        ext_key: &str,
+        override_spec: Option<(&str, Option<&str>)>,
     ) -> Result<ConfigSnapshot, CoreError> {
-        let mut candidate = self.document.clone();
-        candidate.replace_section(scope, options)?;
-        self.commit_document(candidate)
+        let mut candidate = self.stored.clone();
+        candidate.set_file_handler(ext_key, override_spec, NomUtcTimestamp::now())?;
+        self.commit_stored(candidate)
     }
 
-    /// Parses and atomically persists raw `config.nom` source text.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when parsing, validation, or disk persistence fails.
-    pub(crate) fn save_raw_nom(&mut self, raw_source: &str) -> Result<ConfigSnapshot, CoreError> {
-        let mut parsed = parse_config_nom(raw_source)?;
-        parsed.merge_defaults();
-        self.commit_document(parsed)
-    }
-
-    /// Sets one option in `scope` and atomically persists `config.nom` when attached.
+    /// Sets one option in `scope` and atomically persists canonical `NOM 1.0.0` `config.nom`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when validation, bounds, or disk persistence fails.
     pub(crate) fn set_option(
         &mut self,
-        scope: ConfigScope,
+        scope: &ConfigScope,
         key: &str,
         value: ConfigValue,
     ) -> Result<ConfigSnapshot, CoreError> {
-        let mut candidate = self.document.clone();
-        candidate.set(scope, key, value)?;
-        self.commit_document(candidate)
+        self.set_option_with_quota(scope, key, value, false)
     }
 
-    /// Produces a complete [`ConfigSnapshot`] from current state.
+    /// Sets one option in `scope`, optionally enforcing External plugin `MAX_PLUGIN_CONFIG_BYTES`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation, quota, bounds, or disk persistence fails.
+    pub(crate) fn set_option_with_quota(
+        &mut self,
+        scope: &ConfigScope,
+        key: &str,
+        value: ConfigValue,
+        enforce_external_quota: bool,
+    ) -> Result<ConfigSnapshot, CoreError> {
+        let mut candidate = self.stored.clone();
+        candidate.set_option(
+            scope,
+            key,
+            value,
+            enforce_external_quota,
+            NomUtcTimestamp::now(),
+        )?;
+        self.commit_stored(candidate)
+    }
+
+    /// Persists the structured `plugins` section (`plugin <id>` sub-blocks) atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation, bounds, or disk persistence fails.
+    pub(crate) fn set_plugin_policies(
+        &mut self,
+        allow_external: bool,
+        wasm_enabled: bool,
+        policies: &BTreeMap<String, StoredPluginPolicy>,
+    ) -> Result<ConfigSnapshot, CoreError> {
+        let mut candidate = self.stored.clone();
+        candidate.set_plugin_policies(
+            allow_external,
+            wasm_enabled,
+            policies,
+            NomUtcTimestamp::now(),
+        )?;
+        self.commit_stored(candidate)
+    }
+
+    /// Persists the ordered `vaults` section (`vault <10-char Base62>` sub-blocks) atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation, bounds, or disk persistence fails.
+    pub(crate) fn set_vault_registry(
+        &mut self,
+        vaults: &[StoredVaultRecord],
+        active_id: Option<&str>,
+    ) -> Result<ConfigSnapshot, CoreError> {
+        let mut candidate = self.stored.clone();
+        candidate.set_vault_registry(vaults, active_id, NomUtcTimestamp::now())?;
+        self.commit_stored(candidate)
+    }
+
+    /// Produces a complete [`ConfigSnapshot`] with resolved effective document and canonical `NOM 1.0.0`.
     #[must_use]
     pub(crate) fn snapshot(&self) -> ConfigSnapshot {
+        let raw_nom = self
+            .stored
+            .to_canonical_nom()
+            .unwrap_or_else(|_| self.document.to_nom_string());
         ConfigSnapshot {
             config_path: self
                 .config_path
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             document: self.document.clone(),
-            raw_nom: self.document.to_nom_string(),
+            raw_nom,
         }
     }
 
+    /// Returns a read-only reference to the underlying `NOM Base 1.0.0` [`StoredConfigFile`].
+    #[must_use]
+    pub(crate) const fn stored(&self) -> &StoredConfigFile {
+        &self.stored
+    }
+
     /// Persists `candidate` atomically when a disk path is attached, then commits in-memory state.
-    fn commit_document(&mut self, candidate: ConfigDocument) -> Result<ConfigSnapshot, CoreError> {
-        let raw_nom = candidate.to_nom_string();
-        if raw_nom.len() > MAX_CONFIG_FILE_BYTES {
-            return Err(CoreError::ConfigFileTooLarge {
-                length: raw_nom.len(),
-                max_length: MAX_CONFIG_FILE_BYTES,
-            });
-        }
+    fn commit_stored(&mut self, candidate: StoredConfigFile) -> Result<ConfigSnapshot, CoreError> {
+        let raw_nom = candidate.to_canonical_nom()?;
         if let Some(path) = self.config_path.as_deref() {
             write_config_atomically(path, &raw_nom)?;
         }
-        self.document = candidate;
+        self.document = candidate.to_effective_document();
+        self.stored = candidate;
         Ok(ConfigSnapshot {
             config_path: self
                 .config_path
@@ -188,8 +271,8 @@ impl ConfigStore {
     }
 }
 
-/// Reads a `config.nom` file under [`MAX_CONFIG_FILE_BYTES`] without unbounded allocation.
-fn read_bounded_config_text(path: &Path) -> Result<String, CoreError> {
+/// Reads raw `config.nom` bytes under [`MAX_CONFIG_FILE_BYTES`] without unbounded allocation.
+fn read_bounded_config_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
     let metadata = fs::metadata(path)?;
     let file_size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
     if file_size > MAX_CONFIG_FILE_BYTES {
@@ -210,8 +293,7 @@ fn read_bounded_config_text(path: &Path) -> Result<String, CoreError> {
             max_length: MAX_CONFIG_FILE_BYTES,
         });
     }
-
-    String::from_utf8(bytes).map_err(|_| CoreError::ConfigInvalidValue { line: 1 })
+    Ok(bytes)
 }
 
 /// Rejects invalid config paths containing null bytes, empty strings, or traversal segments.
@@ -248,12 +330,14 @@ fn write_config_atomically(path: &Path, content: &str) -> Result<(), CoreError> 
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use stratomicon_library::is_valid_entity_id;
+
     use crate::config_types::NomFormatOptions;
 
     use super::*;
 
     #[test]
-    fn config_store_creates_loads_and_persists_atomic_config_nom() {
+    fn config_store_creates_loads_and_persists_atomic_strat_config_0_8_0() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
@@ -269,6 +353,10 @@ mod tests {
             .configure_path(&config_path)
             .expect("initial config creation must succeed");
         assert!(config_path.is_file());
+        assert!(initial.raw_nom.starts_with("NOM 1.0.0\n\nconfig "));
+        assert!(initial
+            .raw_nom
+            .contains("    config_spec 0.8.0\n    tier device\n"));
         assert_eq!(
             initial
                 .document
@@ -283,13 +371,6 @@ mod tests {
             Some(true)
         );
         assert_eq!(
-            initial.document.get_bool(
-                &ConfigScope::module("app").expect("scope"),
-                "right_panel_open"
-            ),
-            Some(true)
-        );
-        assert_eq!(
             initial
                 .document
                 .get_bool(&ConfigScope::module("server").expect("scope"), "auto_start"),
@@ -298,51 +379,97 @@ mod tests {
 
         let _ = store
             .set_option(
-                ConfigScope::module("server").expect("scope"),
+                &ConfigScope::module("server").expect("scope"),
                 "auto_start",
                 ConfigValue::Bool(true),
             )
             .expect("setting server.auto_start must persist");
         let _ = store
             .set_option(
-                ConfigScope::module("app").expect("scope"),
+                &ConfigScope::module("app").expect("scope"),
                 "left_panel_open",
                 ConfigValue::Bool(false),
             )
             .expect("setting app.left_panel_open must persist");
         let updated = store
             .set_option(
-                ConfigScope::module("app").expect("scope"),
+                &ConfigScope::module("app").expect("scope"),
                 "right_panel_open",
                 ConfigValue::Bool(false),
             )
             .expect("setting app.right_panel_open must persist");
-        assert_eq!(
-            updated
-                .document
-                .get_bool(&ConfigScope::module("server").expect("scope"), "auto_start"),
-            Some(true)
-        );
-        assert_eq!(
-            updated.document.get_bool(
-                &ConfigScope::module("app").expect("scope"),
-                "left_panel_open"
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            updated.document.get_bool(
-                &ConfigScope::module("app").expect("scope"),
-                "right_panel_open"
-            ),
-            Some(false)
-        );
+        assert!(updated.raw_nom.contains("auto_start true\n"));
+        assert!(updated.raw_nom.contains("left_panel_open false\n"));
+        assert!(updated.raw_nom.contains("right_panel_open false\n"));
 
         let mut reloaded = ConfigStore::new();
         let loaded = reloaded
             .configure_path(&config_path)
             .expect("reloading saved config.nom must succeed");
         assert_eq!(loaded.document, updated.document);
+        assert_eq!(loaded.raw_nom, updated.raw_nom);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn config_store_migrates_legacy_pre_1_0_config_nom_on_load() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "stratomicon-config-migrate-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let config_path = temp_dir.join(CONFIG_FILE_NAME);
+
+        let legacy_raw = concat!(
+            "# Legacy config\n\n",
+            "config {\n",
+            "    section \"global\" {\n",
+            "        option \"theme\" \"light\"\n",
+            "    }\n",
+            "    section \"file_handling\" {\n",
+            "        option \"pdf\" \"plugin:pdf\"\n",
+            "    }\n",
+            "    section \"vaults\" {\n",
+            "        option \"active_id\" \"vlt-a1b2c3d4e5f6\"\n",
+            "        option_list \"vault_ids\" \"vlt-a1b2c3d4e5f6\"\n",
+            "        option \"vlt-a1b2c3d4e5f6\" \"/tmp/migrated-vault\"\n",
+            "    }\n",
+            "    plugin \"pdf\" {\n",
+            "        option \"default_zoom\" 135\n",
+            "    }\n",
+            "}\n",
+        );
+        fs::write(&config_path, legacy_raw).expect("write legacy config");
+
+        let mut store = ConfigStore::new();
+        let migrated = store
+            .configure_path(&config_path)
+            .expect("legacy migration must succeed");
+        assert!(migrated.raw_nom.starts_with("NOM 1.0.0\n\nconfig "));
+        assert!(migrated
+            .raw_nom
+            .contains("    config_spec 0.8.0\n    tier device\n"));
+        assert!(migrated.raw_nom.contains("theme light\n"));
+        assert!(migrated.raw_nom.contains("file-handling "));
+        assert!(migrated.raw_nom.contains(
+            "handler pdf {\n            action plugin\n            plugin_id pdf\n        }\n"
+        ));
+        assert!(migrated.raw_nom.contains("pdf_config "));
+        assert!(migrated.raw_nom.contains("default_zoom 135\n"));
+
+        let (active_id, vaults) = store.stored().read_vault_entries();
+        assert_eq!(vaults.len(), 1);
+        assert!(is_valid_entity_id(&vaults[0].id));
+        assert_eq!(active_id.as_deref(), Some(vaults[0].id.as_str()));
+        assert_eq!(vaults[0].path, "/tmp/migrated-vault");
+
+        let on_disk = fs::read_to_string(&config_path).expect("read migrated disk file");
+        assert_eq!(on_disk, migrated.raw_nom);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

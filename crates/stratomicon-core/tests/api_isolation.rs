@@ -504,11 +504,13 @@ fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope
     let pdf_scope = ConfigScope::plugin("pdf").expect("pdf scope");
     let other_plugin_scope = ConfigScope::plugin("silent-plugin").expect("other plugin scope");
 
-    // Host/user can update module options and persist to config.nom
     let updated = core
         .set_config_option(server_scope.clone(), "auto_start", ConfigValue::Bool(true))
         .expect("host config update must succeed");
-    assert!(updated.raw_nom.contains("option \"auto_start\" true\n"));
+    assert!(
+        updated.raw_nom.starts_with("NOM 1.0.0\n\nconfig ")
+            && updated.raw_nom.contains("auto_start true\n")
+    );
 
     // Core pdf plugin holds config:read and config:write: can read server/global and write own scope
     let read_server_auto = core
@@ -573,6 +575,102 @@ fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope
     );
 
     let _ = fs::remove_dir_all(&temp_vault);
+}
+
+#[test]
+fn external_plugin_config_enforces_least_privilege_read_and_sha256_wasm_pinning() {
+    let workspace = unique_temp_vault("config-least-priv-sha256");
+    let config_file = workspace.join("app").join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("sample-ext");
+    fs::create_dir_all(&plugin_dir).expect("external plugin dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        concat!(
+            "plugin \"sample-ext\" {\n",
+            "    name \"Sample external\"\n",
+            "    version \"0.1.0\"\n",
+            "    origin \"external\"\n",
+            "    permissions \"config:read\" \"config:write\" \"wasm:execute\"\n",
+            "    wasm {\n",
+            "        path \"./mod.wasm\"\n",
+            "        mode \"required\"\n",
+            "        commands \"ping\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("manifest");
+    fs::write(plugin_dir.join("mod.wasm"), b"\0asm\x01\0\0\0").expect("initial wasm");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("config init");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("vault open");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+    let approved = core
+        .set_plugin_wasm_approval("sample-ext", true)
+        .expect("approve wasm");
+    assert!(approved.active && approved.wasm_approved);
+
+    let saved_raw = core.get_config().raw_nom;
+    assert!(saved_raw.contains("        plugin sample-ext {\n"));
+    assert!(saved_raw.contains("            wasm_approved true\n"));
+    assert!(saved_raw.contains("            wasm_sha256 \""));
+
+    let global_scope = ConfigScope::module("global").expect("global");
+    let editor_scope = ConfigScope::module("editor").expect("editor");
+    let server_scope = ConfigScope::module("server").expect("server");
+    let vaults_scope = ConfigScope::module("vaults").expect("vaults");
+    let own_scope = ConfigScope::plugin("sample-ext").expect("own");
+    assert!(core
+        .plugin_get_config_option("sample-ext", &global_scope, "theme")
+        .is_ok());
+    assert!(core
+        .plugin_get_config_option("sample-ext", &editor_scope, "tab_width")
+        .is_ok());
+    assert!(core
+        .plugin_set_config_option(
+            "sample-ext",
+            &own_scope,
+            "mode",
+            ConfigValue::String("compact".into())
+        )
+        .is_ok());
+    assert!(matches!(
+        core.plugin_get_config_option("sample-ext", &server_scope, "bind_address"),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    assert!(matches!(
+        core.plugin_get_config_section("sample-ext", &vaults_scope),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    fs::write(plugin_dir.join("mod.wasm"), b"\0asm\x01\0\0\0tampered").expect("tamper wasm");
+    let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = reloaded
+        .configure_config_path(&config_file)
+        .expect("reload config");
+    let _ = reloaded
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("reopen vault");
+    let after_tamper = reloaded
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "sample-ext")
+        .expect("sample-ext listed");
+    assert!(!after_tamper.wasm_approved);
+    assert_eq!(after_tamper.status, PluginStatus::PendingWasmApproval);
+
+    let _ = fs::remove_dir_all(&workspace);
 }
 
 #[test]
@@ -868,7 +966,8 @@ fn core_api_manages_known_vaults_create_open_rename_move_remove_and_persistence(
     assert_eq!(registry_after_open.vaults.len(), 1);
     let existing_entry = registry_after_open.vaults[0].clone();
     assert_eq!(existing_entry.name, "ExistingFolder");
-    assert!(existing_entry.id.starts_with("vlt-"));
+    assert_eq!(existing_entry.id.len(), 10);
+    assert!(existing_entry.id.bytes().all(|b| b.is_ascii_alphanumeric()));
     assert_eq!(
         registry_after_open.active_vault_id.as_deref(),
         Some(existing_entry.id.as_str())
@@ -1229,7 +1328,7 @@ fn file_handling_preferences_route_plugins_external_none_auto_and_persist_across
         .any(|event| matches!(
             event,
             CoreEvent::ConfigChanged { scope, keys }
-                if scope == &ConfigScope::Module("file_handling".to_owned())
+                if scope == &ConfigScope::Module("file-handling".to_owned())
                     && keys.iter().any(|key| key == "pdf")
         )));
 

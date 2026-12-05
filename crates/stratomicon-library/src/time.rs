@@ -3,6 +3,7 @@
 
 //! Pure `std` UTC ISO-8601 timestamp formatting and Gregorian civil calendar arithmetic.
 
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Number of days in one 400-year Gregorian cycle.
@@ -10,6 +11,9 @@ const DAYS_PER_ERA: i64 = 146_097;
 
 /// Offset shifting Unix epoch (`1970-01-01`) to March 1 of proleptic year `0000`.
 const EPOCH_TO_CIVIL_OFFSET_DAYS: i64 = 719_468;
+
+/// Maximum `NOM Base 1.0.0` UTC timestamp (`9999-12-31T23:59:59Z`) in seconds relative to `1970-01-01T00:00:00Z`.
+const MAX_NOM_UTC_SECONDS: i64 = 253_402_300_799;
 
 /// Number of milliseconds in one 24-hour UTC day.
 const MILLIS_PER_DAY: u64 = 86_400_000;
@@ -22,6 +26,165 @@ const MILLIS_PER_MINUTE: u64 = 60_000;
 
 /// Number of milliseconds in one second.
 const MILLIS_PER_SECOND: u64 = 1_000;
+
+/// Minimum `NOM Base 1.0.0` UTC timestamp (`0001-01-01T00:00:00Z`) in seconds relative to `1970-01-01T00:00:00Z`.
+const MIN_NOM_UTC_SECONDS: i64 = -62_135_596_800;
+
+/// Exact ASCII byte length of a `NOM Base 1.0.0` UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub const NOM_UTC_TIMESTAMP_LEN: usize = 20;
+
+/// Number of uniform seconds in one 24-hour UTC day (`NOM-TYPE-001`, no leap seconds).
+pub const SECONDS_PER_DAY: i64 = 86_400;
+
+/// Strict `NOM Base 1.0.0` second-precision proleptic Gregorian UTC timestamp (`0001..=9999`).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct NomUtcTimestamp {
+    /// Day of month (`1..=31`).
+    pub day: u8,
+    /// Hour of day (`0..=23`).
+    pub hour: u8,
+    /// Minute within hour (`0..=59`).
+    pub minute: u8,
+    /// Month of year (`1..=12`).
+    pub month: u8,
+    /// Second within minute (`0..=59`).
+    pub second: u8,
+    /// Proleptic Gregorian year (`1..=9999`).
+    pub year: u16,
+}
+
+impl NomUtcTimestamp {
+    /// Converts signed UTC seconds relative to `1970-01-01T00:00:00Z` into a [`NomUtcTimestamp`].
+    #[must_use]
+    pub fn from_utc_seconds(utc_seconds: i64) -> Option<Self> {
+        if !(MIN_NOM_UTC_SECONDS..=MAX_NOM_UTC_SECONDS).contains(&utc_seconds) {
+            return None;
+        }
+        let days = utc_seconds.div_euclid(SECONDS_PER_DAY);
+        let seconds_in_day = utc_seconds.rem_euclid(SECONDS_PER_DAY);
+        let (year_i32, month, day) = civil_from_days(days);
+        let year = u16::try_from(year_i32).ok()?;
+        let hour = u8::try_from(seconds_in_day / 3_600).ok()?;
+        let minute = u8::try_from((seconds_in_day % 3_600) / 60).ok()?;
+        let second = u8::try_from(seconds_in_day % 60).ok()?;
+        Some(Self {
+            day,
+            hour,
+            minute,
+            month,
+            second,
+            year,
+        })
+    }
+
+    /// Captures the current system wall-clock UTC instant clamped into `0001..=9999`.
+    #[must_use]
+    pub fn now() -> Self {
+        let current = UtcTimestamp::now();
+        let clamped_year = current.year.clamp(1, 9_999);
+        let year = u16::try_from(clamped_year).unwrap_or(1970);
+        Self {
+            day: current.day,
+            hour: current.hour,
+            minute: current.minute,
+            month: current.month,
+            second: current.second,
+            year,
+        }
+    }
+
+    /// Parses a strict `NOM Base 1.0.0` 20-byte `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp (`NOM-TYPE-001`).
+    #[must_use]
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        let bytes = raw.as_bytes();
+        if bytes.len() != NOM_UTC_TIMESTAMP_LEN {
+            return None;
+        }
+        if bytes[4] != b'-'
+            || bytes[7] != b'-'
+            || bytes[10] != b'T'
+            || bytes[13] != b':'
+            || bytes[16] != b':'
+            || bytes[19] != b'Z'
+        {
+            return None;
+        }
+
+        let year_i32 = parse_exact_digits(&raw[0..4])?;
+        if !(1..=9_999).contains(&year_i32) {
+            return None;
+        }
+        let year = u16::try_from(year_i32).ok()?;
+        let month = u8::try_from(parse_exact_digits(&raw[5..7])?).ok()?;
+        let day = u8::try_from(parse_exact_digits(&raw[8..10])?).ok()?;
+        let hour = u8::try_from(parse_exact_digits(&raw[11..13])?).ok()?;
+        let minute = u8::try_from(parse_exact_digits(&raw[14..16])?).ok()?;
+        let second = u8::try_from(parse_exact_digits(&raw[17..19])?).ok()?;
+
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+        let max_day = days_in_month(year_i32, month);
+        if day < 1 || day > max_day || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+
+        Some(Self {
+            day,
+            hour,
+            minute,
+            month,
+            second,
+            year,
+        })
+    }
+
+    /// Computes `max(now, previous + 1 second)` per `NOM-SYNC-005`, returning `None` on overflow.
+    #[must_use]
+    pub fn advance_for_mutation(previous: Self, now: Self) -> Option<Self> {
+        let bumped = previous.advance_one_second()?;
+        if now.to_utc_seconds() >= bumped.to_utc_seconds() {
+            Some(now)
+        } else {
+            Some(bumped)
+        }
+    }
+
+    /// Advances this timestamp by exactly one uniform UTC second (`NOM-SYNC-004`), returning `None` on overflow.
+    #[must_use]
+    pub fn advance_one_second(self) -> Option<Self> {
+        let next = self.to_utc_seconds().checked_add(1)?;
+        Self::from_utc_seconds(next)
+    }
+
+    /// Formats this timestamp as exact 20-byte `YYYY-MM-DDTHH:MM:SSZ`.
+    #[must_use]
+    pub fn format_rfc3339_utc(self) -> String {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+
+    /// Returns exact signed UTC seconds relative to `1970-01-01T00:00:00Z` on uniform `86_400`-second days.
+    #[must_use]
+    pub fn to_utc_seconds(self) -> i64 {
+        let days = days_from_civil(i32::from(self.year), self.month, self.day);
+        let time_seconds =
+            i64::from(self.hour) * 3_600 + i64::from(self.minute) * 60 + i64::from(self.second);
+        days * SECONDS_PER_DAY + time_seconds
+    }
+}
+
+impl Display for NomUtcTimestamp {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        write!(
+            formatter,
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+}
 
 /// Broken-down UTC timestamp with millisecond precision.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -259,6 +422,58 @@ mod tests {
                 parse_utc_date_days(candidate),
                 None,
                 "expected invalid date `{candidate}`"
+            );
+        }
+    }
+
+    #[test]
+    fn nom_utc_timestamp_enforces_strict_bounds_leap_years_and_advancement() {
+        let min_ts = NomUtcTimestamp::parse_strict("0001-01-01T00:00:00Z").expect("min valid");
+        assert_eq!(min_ts.to_utc_seconds(), MIN_NOM_UTC_SECONDS);
+        assert_eq!(
+            NomUtcTimestamp::from_utc_seconds(MIN_NOM_UTC_SECONDS),
+            Some(min_ts)
+        );
+        assert_eq!(min_ts.format_rfc3339_utc(), "0001-01-01T00:00:00Z");
+
+        let max_ts = NomUtcTimestamp::parse_strict("9999-12-31T23:59:59Z").expect("max valid");
+        assert_eq!(max_ts.to_utc_seconds(), MAX_NOM_UTC_SECONDS);
+        assert_eq!(
+            NomUtcTimestamp::from_utc_seconds(MAX_NOM_UTC_SECONDS),
+            Some(max_ts)
+        );
+        assert_eq!(max_ts.advance_one_second(), None);
+
+        let sample = NomUtcTimestamp::parse_strict("2024-02-29T23:59:59Z").expect("leap instant");
+        let next = sample.advance_one_second().expect("advance leap day");
+        assert_eq!(next.format_rfc3339_utc(), "2024-03-01T00:00:00Z");
+
+        let earlier = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("earlier");
+        let skewed_now = NomUtcTimestamp::parse_strict("2026-12-05T11:00:00Z").expect("skewed");
+        assert_eq!(
+            NomUtcTimestamp::advance_for_mutation(earlier, skewed_now)
+                .expect("skewed advance")
+                .format_rfc3339_utc(),
+            "2026-12-05T12:00:01Z"
+        );
+
+        for invalid in [
+            "",
+            "0000-01-01T00:00:00Z",
+            "2026-12-05t12:00:00Z",
+            "2026-12-05T12:00:00z",
+            "2026-12-05 12:00:00Z",
+            "2026-12-05T12:00:00.000Z",
+            "2026-12-05T12:00:00+00:00",
+            "2026-12-05T12:00:60Z",
+            "2026-12-05T24:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+        ] {
+            assert_eq!(
+                NomUtcTimestamp::parse_strict(invalid),
+                None,
+                "expected invalid NOM UTC timestamp `{invalid}`"
             );
         }
     }

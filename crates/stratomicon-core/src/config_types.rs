@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 
+use stratomicon_library::is_valid_entity_id;
+
 use crate::error::CoreError;
 use crate::inline::is_valid_identifier;
 
@@ -107,6 +109,13 @@ impl ConfigDocument {
         server.insert("mcp_enabled".to_owned(), ConfigValue::Bool(true));
         sections.insert(ConfigScope::Module("server".to_owned()), server);
 
+        let mut sync = BTreeMap::new();
+        sync.insert(
+            "tombstone_retention_days".to_owned(),
+            ConfigValue::Integer(30),
+        );
+        sections.insert(ConfigScope::Module("sync".to_owned()), sync);
+
         Self { sections }
     }
 
@@ -206,7 +215,7 @@ impl ConfigDocument {
     /// Returns [`CoreError`] when `scope` or `key` fails identifier validation.
     pub fn remove(&mut self, scope: &ConfigScope, key: &str) -> Result<bool, CoreError> {
         scope.validate()?;
-        if !is_valid_identifier(key) {
+        if !is_valid_option_key_for_scope(scope, key) {
             return Err(CoreError::ConfigInvalidKey);
         }
 
@@ -222,36 +231,6 @@ impl ConfigDocument {
             self.sections.remove(scope);
         }
         Ok(removed)
-    }
-
-    /// Replaces all options inside `scope`, removing the scope when `options` is empty.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when the scope, keys, values, or section caps fail validation.
-    pub(crate) fn replace_section(
-        &mut self,
-        scope: ConfigScope,
-        options: BTreeMap<String, ConfigValue>,
-    ) -> Result<(), CoreError> {
-        scope.validate()?;
-        if options.is_empty() {
-            self.sections.remove(&scope);
-            return Ok(());
-        }
-        if options.len() > MAX_CONFIG_OPTIONS_PER_SCOPE {
-            return Err(CoreError::ConfigMaxOptionsExceeded {
-                max_options: MAX_CONFIG_OPTIONS_PER_SCOPE,
-            });
-        }
-        validate_section_options(&options)?;
-        if !self.sections.contains_key(&scope) && self.sections.len() >= MAX_CONFIG_SCOPES {
-            return Err(CoreError::ConfigMaxScopesExceeded {
-                max_scopes: MAX_CONFIG_SCOPES,
-            });
-        }
-        self.sections.insert(scope, options);
-        Ok(())
     }
 
     /// Returns a read-only view of all configured module and plugin scopes.
@@ -272,7 +251,7 @@ impl ConfigDocument {
         value: ConfigValue,
     ) -> Result<(), CoreError> {
         scope.validate()?;
-        if !is_valid_identifier(key) {
+        if !is_valid_option_key_for_scope(&scope, key) {
             return Err(CoreError::ConfigInvalidKey);
         }
         value.validate()?;
@@ -310,7 +289,7 @@ impl ConfigDocument {
                     max_options: MAX_CONFIG_OPTIONS_PER_SCOPE,
                 });
             }
-            validate_section_options(options)?;
+            validate_section_options(scope, options)?;
         }
         Ok(())
     }
@@ -326,13 +305,21 @@ pub enum ConfigScope {
 }
 
 impl ConfigScope {
-    /// Constructs a validated module configuration scope (`section "<name>"`).
+    /// Constructs a validated module configuration scope (`<module>` in `STRAT-CONFIG 0.8.0`).
+    ///
+    /// Normalizes legacy `"file_handling"` to canonical `"file-handling"`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::ConfigInvalidScope`] if `name` is not a valid lowercase identifier.
     pub fn module(name: impl Into<String>) -> Result<Self, CoreError> {
-        let scope = Self::Module(name.into());
+        let raw = name.into();
+        let normalized = if raw == "file_handling" {
+            "file-handling".to_owned()
+        } else {
+            raw
+        };
+        let scope = Self::Module(normalized);
         scope.validate()?;
         Ok(scope)
     }
@@ -464,10 +451,21 @@ fn validate_config_string(text: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Returns true when `key` is a valid option key inside `scope` (accepting Base62 vault IDs in `vaults`).
+fn is_valid_option_key_for_scope(scope: &ConfigScope, key: &str) -> bool {
+    if matches!(scope, ConfigScope::Module(name) if name == "vaults") && is_valid_entity_id(key) {
+        return true;
+    }
+    is_valid_identifier(key)
+}
+
 /// Validates every option key and value inside a single scope map.
-fn validate_section_options(options: &BTreeMap<String, ConfigValue>) -> Result<(), CoreError> {
+fn validate_section_options(
+    scope: &ConfigScope,
+    options: &BTreeMap<String, ConfigValue>,
+) -> Result<(), CoreError> {
     for (key, value) in options {
-        if !is_valid_identifier(key) {
+        if !is_valid_option_key_for_scope(scope, key) {
             return Err(CoreError::ConfigInvalidKey);
         }
         value.validate()?;

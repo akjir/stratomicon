@@ -7,13 +7,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use stratomicon_library::{constant_time_eq_bytes, NomUtcTimestamp};
 use stratomicon_plugin::{
     CorePluginLoadReport, CorePluginWhitelist, PluginDescriptor, PluginError, PluginOrigin,
     PluginPermission,
 };
 
 use crate::api::CoreApi;
-use crate::config::{ConfigDocument, ConfigScope, ConfigStore, ConfigValue};
+use crate::config::{ConfigDocument, ConfigScope, ConfigStore};
+use crate::config_nom::StoredPluginPolicy;
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::files::{self, MAX_PLUGIN_ASSET_BYTES};
@@ -203,6 +205,7 @@ impl CoreApi {
         }
         if let Some(staged) = staged_external {
             self.plugins.apply_staged_external_plugins(staged);
+            let _ = self.sync_plugins_policy_from_config();
         }
         self.record_plugin_policy_log("plugins.external.policy", None, allowed);
         self.emit_event(CoreEvent::PluginsChanged);
@@ -274,9 +277,10 @@ impl CoreApi {
         Ok(descriptor)
     }
 
-    /// Synchronizes [`stratomicon_plugin::PluginTrustPolicy`] from `section "plugins"` in `config.nom`.
+    /// Synchronizes [`stratomicon_plugin::PluginTrustPolicy`] from `plugins` (`STRAT-CONFIG 0.8.0`).
     ///
-    /// Returns `true` when any trust policy setting changed compared to previous in-memory state.
+    /// Enforces SHA-256 hash pinning whenever both persisted `wasm_sha256` and loaded
+    /// `package_sha256` are present. Returns `true` when any trust policy setting changed.
     pub(super) fn sync_plugins_policy_from_config(&mut self) -> bool {
         let plugins_scope = ConfigScope::Module("plugins".to_owned());
         let document = self.config.document();
@@ -286,14 +290,28 @@ impl CoreApi {
         let wasm_enabled = document
             .get_bool(&plugins_scope, "wasm_enabled")
             .unwrap_or(true);
-        let disabled: Vec<String> = document
-            .get_string_list(&plugins_scope, "disabled")
-            .map(<[String]>::to_vec)
-            .unwrap_or_default();
-        let approved_external_wasm: Vec<String> = document
-            .get_string_list(&plugins_scope, "approved_external_wasm")
-            .map(<[String]>::to_vec)
-            .unwrap_or_default();
+        let stored_policies = self.config.stored().read_plugin_policies();
+        let loaded_digests: BTreeMap<String, String> = self
+            .plugins
+            .list_plugins()
+            .into_iter()
+            .filter_map(|descriptor| {
+                descriptor
+                    .package_sha256
+                    .map(|digest| (descriptor.id, digest))
+            })
+            .collect();
+
+        let mut disabled = Vec::new();
+        let mut approved_external_wasm = Vec::new();
+        for (plugin_id, policy) in &stored_policies {
+            if policy.enabled == Some(false) {
+                disabled.push(plugin_id.clone());
+            }
+            if is_stored_wasm_approval_valid(policy, loaded_digests.get(plugin_id)) {
+                approved_external_wasm.push(plugin_id.clone());
+            }
+        }
 
         let previous = self.plugins.policy().clone();
         let policy = self.plugins.policy_mut();
@@ -323,9 +341,15 @@ impl CoreApi {
         self.plugins
             .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         let own_scope = ConfigScope::plugin(plugin_id)?;
+        let enforce_external_quota = !self.plugins.is_core_plugin(plugin_id);
         let mut changed_keys = Vec::with_capacity(mutations.len());
         for entry in mutations {
-            let key = apply_single_wasm_config_mutation(&mut self.config, &own_scope, entry)?;
+            let key = apply_single_wasm_config_mutation(
+                &mut self.config,
+                &own_scope,
+                enforce_external_quota,
+                entry,
+            )?;
             changed_keys.push(key);
         }
         self.emit_event(CoreEvent::ConfigChanged {
@@ -351,30 +375,50 @@ impl CoreApi {
         self.emit_log_update_if_recorded(recorded_any);
     }
 
-    /// Persists the active [`stratomicon_plugin::PluginTrustPolicy`] into `section "plugins"` in `config.nom`.
+    /// Persists the active [`stratomicon_plugin::PluginTrustPolicy`] into `plugins` (`STRAT-CONFIG 0.8.0`).
     fn persist_plugins_policy_to_config(&mut self) -> Result<(), CoreError> {
         let plugins_scope = ConfigScope::Module("plugins".to_owned());
         let policy = self.plugins.policy();
-        let mut options = self.config.document().get_section(&plugins_scope);
-        options.insert(
-            "allow_external".to_owned(),
-            ConfigValue::Bool(policy.allow_external_plugins()),
-        );
-        options.insert(
-            "approved_external_wasm".to_owned(),
-            ConfigValue::StringList(policy.approved_external_wasm_ids()),
-        );
-        options.insert(
-            "disabled".to_owned(),
-            ConfigValue::StringList(policy.disabled_plugin_ids()),
-        );
-        options.insert(
-            "wasm_enabled".to_owned(),
-            ConfigValue::Bool(policy.global_wasm_enabled()),
-        );
+        let allow_external = policy.allow_external_plugins();
+        let wasm_enabled = policy.global_wasm_enabled();
+        let disabled_ids = policy.disabled_plugin_ids();
+        let approved_ids = policy.approved_external_wasm_ids();
+
+        let existing_policies = self.config.stored().read_plugin_policies();
+        let loaded_digests: BTreeMap<String, String> = self
+            .plugins
+            .list_plugins()
+            .into_iter()
+            .filter_map(|descriptor| {
+                descriptor
+                    .package_sha256
+                    .map(|digest| (descriptor.id, digest))
+            })
+            .collect();
+
+        let now = NomUtcTimestamp::now();
+        let mut next_policies: BTreeMap<String, StoredPluginPolicy> = BTreeMap::new();
+        for plugin_id in disabled_ids {
+            next_policies.entry(plugin_id).or_default().enabled = Some(false);
+        }
+        for plugin_id in approved_ids {
+            let previous = existing_policies.get(&plugin_id);
+            let digest = loaded_digests
+                .get(&plugin_id)
+                .cloned()
+                .or_else(|| previous.and_then(|entry| entry.wasm_sha256.clone()));
+            let approved_at = previous
+                .and_then(|entry| entry.wasm_approved_at)
+                .or(Some(now));
+            let entry = next_policies.entry(plugin_id).or_default();
+            entry.wasm_approved = true;
+            entry.wasm_sha256 = digest;
+            entry.wasm_approved_at = approved_at;
+        }
+
         let _ = self
             .config
-            .replace_section(plugins_scope.clone(), options)?;
+            .set_plugin_policies(allow_external, wasm_enabled, &next_policies)?;
         self.emit_event(CoreEvent::ConfigChanged {
             keys: vec![
                 "allow_external".to_owned(),
@@ -406,7 +450,11 @@ impl CoreApi {
         {
             enriched.insert(
                 "config".to_owned(),
-                build_plugin_config_payload(self.config.document(), plugin_id),
+                build_plugin_config_payload(
+                    self.config.document(),
+                    plugin_id,
+                    self.plugins.is_core_plugin(plugin_id),
+                ),
             );
         }
 
@@ -462,6 +510,7 @@ impl CoreApi {
 fn apply_single_wasm_config_mutation(
     store: &mut ConfigStore,
     own_scope: &ConfigScope,
+    enforce_external_quota: bool,
     entry: &JsonValue,
 ) -> Result<String, CoreError> {
     let Some(object) = entry.as_object() else {
@@ -482,30 +531,53 @@ fn apply_single_wasm_config_mutation(
         .get("value")
         .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
     let parsed_value = crate::api::config::config_value_from_json(raw_value)?;
-    let _ = store.set_option(own_scope.clone(), key, parsed_value)?;
+    let _ = store.set_option_with_quota(own_scope, key, parsed_value, enforce_external_quota)?;
     Ok(key.to_owned())
 }
 
-/// Converts a [`ConfigDocument`] into a read-only JSON snapshot for WASM guests.
-fn build_plugin_config_payload(document: &ConfigDocument, plugin_id: &str) -> JsonValue {
+/// Converts a [`ConfigDocument`] into a least-privilege read-only JSON snapshot for WASM guests (`STRAT-CONFIG-010`).
+fn build_plugin_config_payload(
+    document: &ConfigDocument,
+    plugin_id: &str,
+    is_core_plugin: bool,
+) -> JsonValue {
     let mut modules = JsonMap::new();
     let mut own_plugin = JsonMap::new();
     for (scope, options) in document.sections() {
-        let serialized_section = crate::api::config::config_section_to_json(options);
         match scope {
-            ConfigScope::Module(module_name) => {
+            ConfigScope::Module(module_name)
+                if is_core_plugin || matches!(module_name.as_str(), "global" | "editor") =>
+            {
+                let serialized_section = crate::api::config::config_section_to_json(options);
                 modules.insert(module_name.clone(), JsonValue::Object(serialized_section));
             }
             ConfigScope::Plugin(id) if id == plugin_id => {
-                own_plugin = serialized_section;
+                own_plugin = crate::api::config::config_section_to_json(options);
             }
-            ConfigScope::Plugin(_) => {}
+            ConfigScope::Module(_) | ConfigScope::Plugin(_) => {}
         }
     }
     let mut root = JsonMap::new();
     root.insert("modules".to_owned(), JsonValue::Object(modules));
     root.insert("plugin".to_owned(), JsonValue::Object(own_plugin));
     JsonValue::Object(root)
+}
+
+/// Returns true when a stored `wasm_approved` policy matches any loaded plugin SHA-256 digest.
+fn is_stored_wasm_approval_valid(
+    policy: &StoredPluginPolicy,
+    loaded_package_sha256: Option<&String>,
+) -> bool {
+    if !policy.wasm_approved {
+        return false;
+    }
+    match (policy.wasm_sha256.as_deref(), loaded_package_sha256) {
+        (Some(pinned), Some(actual)) => {
+            constant_time_eq_bytes(pinned.as_bytes(), actual.as_bytes())
+        }
+        (None, Some(_)) => false,
+        (_, None) => true,
+    }
 }
 
 /// Parses and records one guest-emitted JSON log object under `LogSource::Plugin(plugin_id)`.

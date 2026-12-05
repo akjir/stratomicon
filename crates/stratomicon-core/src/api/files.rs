@@ -35,8 +35,8 @@ const FILE_HANDLER_NONE: &str = "none";
 /// Prefix identifying an explicit plugin file handler (`plugin:<plugin_id>`).
 const FILE_HANDLER_PLUGIN_PREFIX: &str = "plugin:";
 
-/// `config.nom` module section storing local non-synced file handling overrides per extension.
-const FILE_HANDLING_CONFIG_SECTION: &str = "file_handling";
+/// `config.nom` module section storing local non-synced file handling overrides per extension (`STRAT-CONFIG 0.8.0`).
+const FILE_HANDLING_CONFIG_SECTION: &str = "file-handling";
 
 impl CoreApi {
     /// Resolves effective declarative sync rules for a validated relative vault file path.
@@ -413,16 +413,22 @@ impl CoreApi {
             validate_file_handler_selection(&self.plugins, &normalized_extension, handler)?;
         let scope = ConfigScope::Module(FILE_HANDLING_CONFIG_SECTION.to_owned());
         let logged_handler = if let Some(handler_value) = validated_override {
-            let _ = self.config.set_option(
-                scope.clone(),
-                &config_key,
-                ConfigValue::String(handler_value.clone()),
-            )?;
+            let parsed_spec = if handler_value == FILE_HANDLER_EXTERNAL {
+                (FILE_HANDLER_EXTERNAL, None)
+            } else if handler_value == FILE_HANDLER_NONE {
+                (FILE_HANDLER_NONE, None)
+            } else {
+                let target_plugin = handler_value
+                    .strip_prefix(FILE_HANDLER_PLUGIN_PREFIX)
+                    .ok_or(CoreError::InvalidFileHandlerSelection)?;
+                ("plugin", Some(target_plugin))
+            };
+            let _ = self
+                .config
+                .set_file_handler(&config_key, Some(parsed_spec))?;
             handler_value
         } else {
-            let mut options = self.config.document().get_section(&scope);
-            let _ = options.remove(&config_key);
-            let _ = self.config.replace_section(scope.clone(), options)?;
+            let _ = self.config.set_file_handler(&config_key, None)?;
             FILE_HANDLER_AUTO.to_owned()
         };
 

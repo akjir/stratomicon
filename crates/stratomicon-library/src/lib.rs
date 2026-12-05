@@ -12,6 +12,7 @@
 
 pub mod base64;
 pub mod identifier;
+pub mod nom_id;
 pub mod path;
 pub mod sha256;
 pub mod time;
@@ -20,6 +21,13 @@ pub mod uri;
 pub use crate::base64::encode_base64;
 pub use crate::identifier::{
     is_valid_custom_element_tag, is_valid_identifier, sanitize_slug_token, MAX_IDENTIFIER_BYTES,
+};
+pub use crate::nom_id::{
+    generate_base62_id, generate_base62_id_from_seed, generate_block_id, generate_entity_id,
+    generate_unique_block_id, generate_unique_entity_id, is_valid_block_id,
+    is_valid_directive_name, is_valid_entity_id, parse_node_address, NodeAddressError,
+    NOM_DEFAULT_BLOCK_ID_LEN, NOM_ENTITY_ID_LEN, NOM_MAX_ADDRESS_BYTES, NOM_MAX_ADDRESS_DEPTH,
+    NOM_MAX_BLOCK_ID_LEN, NOM_MAX_DIRECTIVE_LEN,
 };
 pub use crate::path::{
     compose_moved_relative_path, compose_renamed_folder_relative_path,
@@ -33,5 +41,8 @@ pub use crate::sha256::{
     CanonicalDigestHasher, Sha256, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS, PLUGIN_PACKAGE_HASH_DOMAIN,
     SHA256_DIGEST_BYTES, SHA256_HEX_LEN,
 };
-pub use crate::time::{civil_from_days, days_from_civil, parse_utc_date_days, UtcTimestamp};
+pub use crate::time::{
+    civil_from_days, days_from_civil, parse_utc_date_days, NomUtcTimestamp, UtcTimestamp,
+    NOM_UTC_TIMESTAMP_LEN, SECONDS_PER_DAY,
+};
 pub use crate::uri::{is_truthy_env_flag, percent_decode_utf8, truncate_utf8, PercentDecodeError};

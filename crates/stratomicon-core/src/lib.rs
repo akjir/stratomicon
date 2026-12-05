@@ -29,6 +29,10 @@
 
 mod api;
 mod config;
+mod config_nom;
+#[deprecated(
+    note = "Legacy pre-1.0 config.nom parser; kept temporarily for one-time migration into STRAT-CONFIG 0.8.0"
+)]
 mod config_parser;
 mod config_types;
 mod error;
@@ -36,13 +40,32 @@ mod events;
 mod files;
 mod fs_util;
 mod index;
+#[deprecated(
+    note = "Legacy pre-1.0 NOM inline helper; kept temporarily until full NOM Base 1.0.0 document migration"
+)]
 mod inline;
 mod logging;
 mod logging_store;
+#[deprecated(
+    note = "Legacy pre-1.0 NOM document model; kept temporarily until full NOM Base 1.0.0 document migration"
+)]
 mod model;
+mod nom_base;
+#[deprecated(
+    note = "Legacy pre-1.0 NOM diagnostic type; kept temporarily until full NOM Base 1.0.0 document migration"
+)]
 mod nom_diagnostic;
+#[deprecated(
+    note = "Legacy pre-1.0 NOM lexer; kept temporarily until full NOM Base 1.0.0 document migration"
+)]
 mod nom_lexer;
+#[deprecated(
+    note = "Legacy pre-1.0 NOM parser; kept temporarily until full NOM Base 1.0.0 document migration"
+)]
 mod nom_parser;
+#[deprecated(
+    note = "Legacy pre-1.0 NOM serializer; kept temporarily until full NOM Base 1.0.0 document migration"
+)]
 mod nom_serializer;
 mod runtime;
 mod starter_vault;

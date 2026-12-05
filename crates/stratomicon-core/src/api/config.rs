@@ -59,11 +59,13 @@ impl CoreApi {
         Ok(self.config.document().get(scope, key).cloned())
     }
 
-    /// Reads one configuration option on behalf of `plugin_id` after enforcing `config:read`.
+    /// Reads one configuration option on behalf of `plugin_id` after enforcing `config:read`
+    /// and least-privilege scope rules (`STRAT-CONFIG-010`).
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the plugin is missing, lacks `config:read`, or inputs are invalid.
+    /// Returns [`CoreError`] when the plugin is missing, lacks `config:read`, targets a forbidden
+    /// scope, or inputs are invalid.
     pub fn plugin_get_config_option(
         &self,
         plugin_id: &str,
@@ -72,14 +74,17 @@ impl CoreApi {
     ) -> Result<Option<ConfigValue>, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::ConfigRead)?;
+        ensure_readable_plugin_config_scope(&self.plugins, plugin_id, scope)?;
         self.get_config_option(scope, key)
     }
 
-    /// Reads all options in `scope` on behalf of `plugin_id` after enforcing `config:read`.
+    /// Reads all options in `scope` on behalf of `plugin_id` after enforcing `config:read`
+    /// and least-privilege scope rules (`STRAT-CONFIG-010`).
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the plugin is missing, lacks `config:read`, or `scope` is invalid.
+    /// Returns [`CoreError`] when the plugin is missing, lacks `config:read`, targets a forbidden
+    /// scope, or `scope` is invalid.
     pub fn plugin_get_config_section(
         &self,
         plugin_id: &str,
@@ -87,7 +92,7 @@ impl CoreApi {
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::ConfigRead)?;
-        scope.validate()?;
+        ensure_readable_plugin_config_scope(&self.plugins, plugin_id, scope)?;
         Ok(self.config.document().get_section(scope))
     }
 
@@ -139,7 +144,10 @@ impl CoreApi {
         self.plugins
             .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(&self.plugins, plugin_id, scope)?;
-        let _ = self.config.set_option(scope.clone(), key, value)?;
+        let enforce_external_quota = !self.plugins.is_core_plugin(plugin_id);
+        let _ = self
+            .config
+            .set_option_with_quota(scope, key, value, enforce_external_quota)?;
         if matches!(scope, ConfigScope::Module(name) if name == "logging") {
             self.sync_logger_from_config();
         }
@@ -203,7 +211,7 @@ impl CoreApi {
         key: &str,
         value: ConfigValue,
     ) -> Result<ConfigSnapshot, CoreError> {
-        let snapshot = self.config.set_option(scope.clone(), key, value)?;
+        let snapshot = self.config.set_option(&scope, key, value)?;
         self.sync_logger_from_config();
         let plugins_changed = self.sync_plugins_policy_from_config();
         self.emit_event(CoreEvent::ConfigChanged {
@@ -263,6 +271,27 @@ fn config_value_to_json(value: &ConfigValue) -> JsonValue {
                 .map(|item| JsonValue::String(item.clone()))
                 .collect(),
         ),
+    }
+}
+
+/// Verifies that a plugin config read complies with least-privilege rules (`STRAT-CONFIG-010`).
+///
+/// External plugins may read only their own `ConfigScope::Plugin(plugin_id)` and the safe public
+/// host sections (`global`, `editor`). Verified Core plugins may read Core module sections and
+/// their own plugin scope.
+fn ensure_readable_plugin_config_scope(
+    plugins: &PluginRegistry,
+    plugin_id: &str,
+    scope: &ConfigScope,
+) -> Result<(), CoreError> {
+    scope.validate()?;
+    match scope {
+        ConfigScope::Plugin(target_id) if target_id == plugin_id => Ok(()),
+        ConfigScope::Module(_) if plugins.is_core_plugin(plugin_id) => Ok(()),
+        ConfigScope::Module(module_name) if matches!(module_name.as_str(), "global" | "editor") => {
+            Ok(())
+        }
+        ConfigScope::Module(_) | ConfigScope::Plugin(_) => Err(CoreError::ConfigScopeForbidden),
     }
 }
 

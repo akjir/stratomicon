@@ -162,7 +162,11 @@ export function createShellEventController(options) {
             await pluginManager.reconcileUiPlugins(plugins);
             await settingsController.refreshFileHandlers();
             emit("plugins:changed", { plugins });
-        } else if (scopeName === "file_handling" || keys.length === 0) {
+        } else if (
+            scopeName === "file-handling"
+            || scopeName === "file_handling"
+            || keys.length === 0
+        ) {
             await settingsController.refreshFileHandlers();
         }
         emit("core:config:changed", envelope);

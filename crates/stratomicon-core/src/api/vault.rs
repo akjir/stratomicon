@@ -114,7 +114,7 @@ impl CoreApi {
             .vault
             .as_ref()
             .map(|service| service.vault_path().as_str());
-        vault_registry::read_registry_from_config(self.config.document(), open_path)
+        vault_registry::read_registry_from_config(&self.config, open_path)
     }
 
     /// Moves a registered vault directory into `new_parent_path` while preserving its stable vault ID.
@@ -199,6 +199,7 @@ impl CoreApi {
         let external_count = self
             .plugins
             .load_external_plugins_dir(&external_plugins_dir)?;
+        let _ = self.sync_plugins_policy_from_config();
 
         self.vault = Some(service);
         self.session.mark_vault_open(opened_vault_path);
@@ -445,6 +446,7 @@ impl CoreApi {
         let _ = self
             .plugins
             .load_external_plugins_dir(&external_plugins_dir)?;
+        let _ = self.sync_plugins_policy_from_config();
         self.vault = Some(service);
         self.session.mark_vault_open(opened_vault_path);
         self.emit_event(CoreEvent::VaultOpened {

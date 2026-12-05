@@ -3,24 +3,16 @@
 
 //! Known-vault registry persistence (`config.nom` `section "vaults"`) and safe directory mutations.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use stratomicon_library::sha256::sha256_hex;
+use stratomicon_library::{generate_unique_entity_id, is_valid_folder_name};
 
-use stratomicon_library::is_valid_folder_name;
-
-use crate::config::{ConfigDocument, ConfigScope, ConfigStore, ConfigValue};
+use crate::config::ConfigStore;
+use crate::config_nom::StoredVaultRecord;
 use crate::error::CoreError;
-use crate::inline::is_valid_identifier;
 use crate::runtime::VaultPath;
 use crate::vault::VaultSnapshot;
-
-/// Option key storing the last active vault identifier inside `section "vaults"`.
-const ACTIVE_VAULT_ID_KEY: &str = "active_id";
 
 /// Maximum depth permitted during recursive fallback directory copies across devices.
 const MAX_COPY_DEPTH: usize = 64;
@@ -33,18 +25,6 @@ pub const MAX_KNOWN_VAULTS: usize = 64;
 
 /// Maximum permitted byte length for a single vault folder name.
 pub const MAX_VAULT_NAME_BYTES: usize = 128;
-
-/// Prefix applied to generated stable vault identifiers so keys never collide with reserved names.
-const VAULT_ID_PREFIX: &str = "vlt-";
-
-/// Option list key storing ordered vault identifiers inside `section "vaults"`.
-const VAULT_IDS_KEY: &str = "vault_ids";
-
-/// Module scope name inside `config.nom` storing registered vaults.
-const VAULTS_MODULE_SCOPE: &str = "vaults";
-
-/// Monotonic counter diversifying generated vault identifiers within the same nanosecond.
-static VAULT_ID_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Metadata describing one registered local Stratomicon vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -154,29 +134,25 @@ pub(crate) fn move_directory_with_fallback(source: &Path, target: &Path) -> Resu
     }
 }
 
-/// Reads the registered vault list and active vault ID from `document` (`section "vaults"`).
+/// Reads the registered vault list and active vault ID directly from `store` (`STRAT-CONFIG 0.8.0`).
 #[must_use]
 pub(crate) fn read_registry_from_config(
-    document: &ConfigDocument,
+    store: &ConfigStore,
     open_vault_path: Option<&str>,
 ) -> VaultRegistrySnapshot {
-    let scope = ConfigScope::Module(VAULTS_MODULE_SCOPE.to_owned());
-    let section = document.get_section(&scope);
-    let ordered_ids = collect_ordered_vault_ids(&section);
-
-    let mut vaults = Vec::with_capacity(ordered_ids.len());
-    for vault_id in ordered_ids {
-        if let Some(ConfigValue::String(raw_path)) = section.get(&vault_id) {
-            if let Ok(parsed) = VaultPath::parse(raw_path) {
-                vaults.push(VaultEntry::from_id_and_path(
-                    vault_id,
-                    parsed.as_str().to_owned(),
-                ));
-            }
+    let (saved_active_id, stored_records) = store.stored().read_vault_entries();
+    let mut vaults = Vec::with_capacity(stored_records.len());
+    for record in stored_records {
+        if let Ok(parsed) = VaultPath::parse(&record.path) {
+            vaults.push(VaultEntry::from_id_and_path(
+                record.id,
+                parsed.as_str().to_owned(),
+            ));
         }
     }
 
-    let active_vault_id = resolve_active_vault_id(&section, &vaults, open_vault_path);
+    let active_vault_id =
+        resolve_active_vault_id(saved_active_id.as_deref(), &vaults, open_vault_path);
     VaultRegistrySnapshot {
         active_vault_id,
         active_vault_path: open_vault_path.map(ToOwned::to_owned),
@@ -193,7 +169,7 @@ pub(crate) fn register_active_vault(
     store: &mut ConfigStore,
     normalized_path: &str,
 ) -> Result<VaultEntry, CoreError> {
-    let mut snapshot = read_registry_from_config(store.document(), Some(normalized_path));
+    let mut snapshot = read_registry_from_config(store, Some(normalized_path));
     if let Some(existing) = snapshot
         .vaults
         .iter()
@@ -210,7 +186,7 @@ pub(crate) fn register_active_vault(
         });
     }
 
-    let new_id = generate_vault_id(normalized_path, &snapshot.vaults);
+    let new_id = generate_vault_id(&snapshot.vaults)?;
     let created = VaultEntry::from_id_and_path(new_id.clone(), normalized_path.to_owned());
     snapshot.vaults.push(created.clone());
     write_registry_to_config(store, &snapshot.vaults, Some(&new_id))?;
@@ -227,7 +203,7 @@ pub(crate) fn remove_vault_entry(
     vault_id: &str,
     open_vault_path: Option<&str>,
 ) -> Result<VaultRegistrySnapshot, CoreError> {
-    let mut snapshot = read_registry_from_config(store.document(), open_vault_path);
+    let mut snapshot = read_registry_from_config(store, open_vault_path);
     let original_len = snapshot.vaults.len();
     snapshot.vaults.retain(|entry| entry.id != vault_id);
     if snapshot.vaults.len() == original_len {
@@ -250,7 +226,7 @@ pub(crate) fn remove_vault_entry(
         });
 
     write_registry_to_config(store, &snapshot.vaults, next_active_id)?;
-    Ok(read_registry_from_config(store.document(), open_vault_path))
+    Ok(read_registry_from_config(store, open_vault_path))
 }
 
 /// Splits a normalized vault path into `(display_name, parent_directory_path)`.
@@ -278,7 +254,7 @@ pub(crate) fn update_vault_entry_path(
     new_normalized_path: &str,
     open_vault_path: Option<&str>,
 ) -> Result<VaultEntry, CoreError> {
-    let mut snapshot = read_registry_from_config(store.document(), open_vault_path);
+    let mut snapshot = read_registry_from_config(store, open_vault_path);
     let Some(target) = snapshot
         .vaults
         .iter_mut()
@@ -323,7 +299,7 @@ pub(crate) fn validate_vault_name(raw_name: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_owned())
 }
 
-/// Writes `vaults` and optional `active_id` atomically into `section "vaults"` of `config.nom`.
+/// Writes `vaults` and optional `active_id` atomically into `vaults` (`STRAT-CONFIG 0.8.0`).
 ///
 /// # Errors
 ///
@@ -339,48 +315,15 @@ pub(crate) fn write_registry_to_config(
         });
     }
 
-    let scope = ConfigScope::Module(VAULTS_MODULE_SCOPE.to_owned());
-    let mut section = BTreeMap::new();
-    let mut ids = Vec::with_capacity(vaults.len());
-
-    for entry in vaults {
-        ids.push(entry.id.clone());
-        section.insert(entry.id.clone(), ConfigValue::String(entry.path.clone()));
-    }
-    section.insert(VAULT_IDS_KEY.to_owned(), ConfigValue::StringList(ids));
-
-    if let Some(active) = active_id {
-        if vaults.iter().any(|entry| entry.id == active) {
-            section.insert(
-                ACTIVE_VAULT_ID_KEY.to_owned(),
-                ConfigValue::String(active.to_owned()),
-            );
-        }
-    }
-
-    let _ = store.replace_section(scope, section)?;
+    let records: Vec<StoredVaultRecord> = vaults
+        .iter()
+        .map(|entry| StoredVaultRecord {
+            id: entry.id.clone(),
+            path: entry.path.clone(),
+        })
+        .collect();
+    let _ = store.set_vault_registry(&records, active_id)?;
     Ok(())
-}
-
-/// Collects ordered, deduplicated valid vault IDs from `section "vaults"`.
-fn collect_ordered_vault_ids(section: &BTreeMap<String, ConfigValue>) -> Vec<String> {
-    let mut ordered = Vec::new();
-    if let Some(ConfigValue::StringList(raw_ids)) = section.get(VAULT_IDS_KEY) {
-        for candidate in raw_ids {
-            if is_vault_entry_key(candidate)
-                && section.contains_key(candidate)
-                && !ordered.contains(candidate)
-            {
-                ordered.push(candidate.clone());
-            }
-        }
-    }
-    for key in section.keys() {
-        if is_vault_entry_key(key) && !ordered.contains(key) {
-            ordered.push(key.clone());
-        }
-    }
-    ordered
 }
 
 /// Copies a single directory entry during a bounded cross-device fallback move.
@@ -428,34 +371,18 @@ fn copy_directory_recursively(
     Ok(())
 }
 
-/// Generates a collision-free stable vault ID (`vlt-<12 hex chars>`) using SHA-256.
-fn generate_vault_id(normalized_path: &str, existing: &[VaultEntry]) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |duration| duration.as_nanos());
-
-    for attempt in 0..1_000_u64 {
-        let sequence = VAULT_ID_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let seed = format!("{normalized_path}|{nanos}|{sequence}|{attempt}");
-        let digest = sha256_hex(seed.as_bytes());
-        let candidate = format!("{VAULT_ID_PREFIX}{}", &digest[..12]);
-        if !existing.iter().any(|entry| entry.id == candidate) {
-            return candidate;
-        }
-    }
-
-    let fallback_seq = VAULT_ID_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    format!("{VAULT_ID_PREFIX}{fallback_seq:012x}")
-}
-
-/// Returns true when `key` is a valid vault-entry key inside `section "vaults"`.
-fn is_vault_entry_key(key: &str) -> bool {
-    key != ACTIVE_VAULT_ID_KEY && key != VAULT_IDS_KEY && is_valid_identifier(key)
+/// Generates a collision-free 10-character Base62 stable vault ID (`NOM-ID-001`).
+fn generate_vault_id(existing: &[VaultEntry]) -> Result<String, CoreError> {
+    generate_unique_entity_id(|candidate| existing.iter().any(|entry| entry.id == candidate)).ok_or(
+        CoreError::VaultLimitExceeded {
+            max_vaults: MAX_KNOWN_VAULTS,
+        },
+    )
 }
 
 /// Resolves the active vault ID from open vault path first, falling back to saved `active_id`.
 fn resolve_active_vault_id(
-    section: &BTreeMap<String, ConfigValue>,
+    saved_active_id: Option<&str>,
     vaults: &[VaultEntry],
     open_vault_path: Option<&str>,
 ) -> Option<String> {
@@ -465,12 +392,12 @@ fn resolve_active_vault_id(
             .find(|entry| entry.path == open_path)
             .map(|entry| entry.id.clone());
     }
-    match section.get(ACTIVE_VAULT_ID_KEY) {
-        Some(ConfigValue::String(saved_id)) if vaults.iter().any(|entry| entry.id == *saved_id) => {
-            Some(saved_id.clone())
-        }
-        _ => None,
-    }
+    saved_active_id.and_then(|saved| {
+        vaults
+            .iter()
+            .any(|entry| entry.id == saved)
+            .then(|| saved.to_owned())
+    })
 }
 
 /// Returns true when an `fs::rename` I/O error likely reflects a cross-device filesystem move.
