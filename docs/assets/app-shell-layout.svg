@@ -1,0 +1,269 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 710" width="1120" height="710" role="img" aria-labelledby="title desc">
+  <title id="title">Stratomicon Six-Region App Shell and Plugin Slot Map</title>
+  <desc id="desc">Visual diagram of Stratomicon's six-region App Shell (Status bar, Left panel, Right panel, Ribbon, Viewport, Titlebar), Settings modal, responsive mobile drawer rules, ownership colors, and plugin registration APIs.</desc>
+  <defs>
+    <style>
+      .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
+      .chrome-box { fill: #161b22; stroke: #2a3442; stroke-width: 1.2; }
+      .workspace-box { fill: #0f1318; stroke: #2a3442; stroke-width: 1.2; }
+      .slot-active { fill: rgba(94, 159, 248, 0.11); stroke: #5e9ff8; stroke-width: 1.25; }
+      .slot-global { fill: rgba(70, 190, 138, 0.11); stroke: #46be8a; stroke-width: 1.25; }
+      .slot-core { fill: rgba(227, 170, 79, 0.13); stroke: #e3aa4f; stroke-width: 1.25; stroke-dasharray: 5 3; }
+      .slot-shell { fill: #1c232d; stroke: #3b4758; stroke-width: 1.1; }
+      .slot-nested { fill: #161b22; stroke: #5e9ff8; stroke-width: 1.1; stroke-dasharray: 4 3; }
+      .resize-bar { fill: #5e9ff8; opacity: 0.72; }
+      .title-lg { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 17px; font-weight: 700; fill: #e8edf4; }
+      .title-sm { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13px; font-weight: 700; fill: #e8edf4; }
+      .label-md { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 12px; font-weight: 600; fill: #e8edf4; }
+      .label-muted { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #93a1b5; }
+      .mono { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #cfe2ff; }
+      .mono-green { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #9be7c4; }
+      .mono-amber { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #f4d08c; }
+      .mono-muted { font-family: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace; font-size: 10px; fill: #93a1b5; }
+      .badge-num { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 11px; font-weight: 700; fill: #0f1318; }
+      .pill-active { fill: #5e9ff8; }
+      .pill-global { fill: #46be8a; }
+      .pill-core { fill: #e3aa4f; }
+      .pill-shell { fill: #93a1b5; }
+    </style>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="8" y="8" width="1104" height="694" rx="12" class="bg-canvas" />
+
+  <!-- Header Title + Ownership Legend -->
+  <text x="28" y="38" class="title-lg">Stratomicon App Shell (Regions 1 to 6) and Plugin Surface Map</text>
+
+  <g transform="translate(28, 50)">
+    <rect x="0" y="0" width="14" height="14" rx="3" class="slot-active" />
+    <text x="20" y="11" class="label-muted">Active Viewport plugin scope (Regions 2, 3, 5, 6)</text>
+
+    <rect x="302" y="0" width="14" height="14" rx="3" class="slot-global" />
+    <text x="322" y="11" class="label-muted">Global plugin surface (Regions 1, 4, Settings)</text>
+
+    <rect x="590" y="0" width="14" height="14" rx="3" class="slot-core" />
+    <text x="610" y="11" class="label-muted">Core-only slot (ribbon_bottom)</text>
+
+    <rect x="804" y="0" width="14" height="14" rx="3" class="slot-shell" />
+    <text x="824" y="11" class="label-muted">Shell-owned chrome (always available)</text>
+  </g>
+
+  <!-- App Window Frame -->
+  <rect x="28" y="78" width="1064" height="474" rx="8" class="chrome-box" />
+
+  <!-- ================= REGION 6: TITLEBAR (38px visual -> 54px diagram) ================= -->
+  <g id="region-6-titlebar">
+    <rect x="28" y="78" width="1064" height="54" rx="8" class="chrome-box" />
+    <rect x="28" y="116" width="1064" height="16" fill="#161b22" />
+    <line x1="28" y1="132" x2="1092" y2="132" stroke="#2a3442" stroke-width="1.2" />
+
+    <!-- Left panel toggle cell (aligned over Ribbon) -->
+    <rect x="34" y="84" width="54" height="42" rx="5" class="slot-shell" />
+    <text x="61" y="103" text-anchor="middle" class="label-md">[| ]</text>
+    <text x="61" y="119" text-anchor="middle" class="mono-muted">toggle</text>
+
+    <!-- Left panel header (active plugin views) -->
+    <rect x="94" y="84" width="222" height="42" rx="5" class="slot-active" />
+    <text x="104" y="101" class="label-md">left_panel.header</text>
+    <text x="104" y="118" class="mono">[icon1] [icon2]  + OS drag</text>
+
+    <!-- Titlebar center -->
+    <rect x="322" y="84" width="444" height="42" rx="5" class="slot-active" />
+    <circle cx="337" cy="105" r="9" class="pill-active" />
+    <text x="337" y="109" text-anchor="middle" class="badge-num">6</text>
+    <text x="353" y="101" class="label-md">Titlebar center (titlebar)</text>
+    <text x="353" y="118" class="mono">tabs:true -> [Tab][+] [v] | tabs:false -> title + slot</text>
+    <!-- Right panel toggle inside titlebar center right edge -->
+    <rect x="716" y="89" width="44" height="32" rx="4" class="slot-shell" />
+    <text x="738" y="109" text-anchor="middle" class="label-md">[ |]</text>
+
+    <!-- Right panel header -->
+    <rect x="772" y="84" width="194" height="42" rx="5" class="slot-active" />
+    <text x="782" y="101" class="label-md">right_panel.header</text>
+    <text x="782" y="118" class="mono">[icon1] [icon2] + drag</text>
+
+    <!-- Pinned desktop window controls -->
+    <rect x="972" y="84" width="114" height="42" rx="5" class="slot-shell" />
+    <text x="1029" y="103" text-anchor="middle" class="label-md">_    []    X</text>
+    <text x="1029" y="119" text-anchor="middle" class="mono-muted">desktop 114px</text>
+  </g>
+
+  <!-- ================= MIDDLE GRID: 4 | 2 | 5 | 3 ================= -->
+
+  <!-- REGION 4: RIBBON -->
+  <g id="region-4-ribbon">
+    <rect x="28" y="132" width="66" height="378" class="chrome-box" />
+    <circle cx="61" cy="148" r="9" class="pill-global" />
+    <text x="61" y="152" text-anchor="middle" class="badge-num">4</text>
+    <text x="61" y="169" text-anchor="middle" class="label-md">Ribbon</text>
+    <text x="61" y="182" text-anchor="middle" class="mono-muted">42px</text>
+
+    <!-- Top global ribbon actions -->
+    <rect x="35" y="192" width="52" height="142" rx="5" class="slot-global" />
+    <text x="61" y="212" text-anchor="middle" class="mono-green">ribbon</text>
+    <rect x="46" y="224" width="30" height="24" rx="4" class="chrome-box" />
+    <text x="61" y="240" text-anchor="middle" class="label-muted">App</text>
+    <rect x="46" y="254" width="30" height="24" rx="4" class="chrome-box" />
+    <text x="61" y="270" text-anchor="middle" class="label-muted">App</text>
+    <text x="61" y="300" text-anchor="middle" class="mono-muted">order,</text>
+    <text x="61" y="314" text-anchor="middle" class="mono-muted">id sort</text>
+
+    <!-- Core-only ribbon_bottom -->
+    <rect x="35" y="344" width="52" height="58" rx="5" class="slot-core" />
+    <text x="61" y="362" text-anchor="middle" class="mono-amber">bottom</text>
+    <text x="61" y="378" text-anchor="middle" class="label-muted">Core</text>
+    <text x="61" y="392" text-anchor="middle" class="label-muted">only</text>
+
+    <!-- Shell-owned Vault + Settings -->
+    <rect x="35" y="410" width="52" height="92" rx="5" class="slot-shell" />
+    <rect x="43" y="418" width="36" height="34" rx="4" class="chrome-box" />
+    <text x="61" y="439" text-anchor="middle" class="label-muted">Vault</text>
+    <rect x="43" y="460" width="36" height="34" rx="4" class="chrome-box" />
+    <text x="61" y="481" text-anchor="middle" class="label-muted">Gear</text>
+  </g>
+
+  <!-- REGION 2: LEFT PANEL -->
+  <g id="region-2-left-panel">
+    <rect x="94" y="132" width="222" height="378" class="chrome-box" />
+    <circle cx="111" cy="150" r="9" class="pill-active" />
+    <text x="111" y="154" text-anchor="middle" class="badge-num">2</text>
+    <text x="126" y="154" class="title-sm">Left panel</text>
+    <text x="206" y="154" class="mono-muted">180..640px</text>
+
+    <!-- Left panel body -->
+    <rect x="104" y="168" width="202" height="266" rx="6" class="slot-active" />
+    <text x="116" y="190" class="label-md">left_panel (body)</text>
+    <text x="116" y="210" class="mono">registerPanelView("left", ...)</text>
+    <text x="116" y="234" class="label-muted">Scoped to active Viewport plugin.</text>
+    <text x="116" y="252" class="label-muted">Remembers last active view per</text>
+    <text x="116" y="268" class="label-muted">plugin across viewport switches.</text>
+    <text x="116" y="294" class="label-muted">If active plugin registers zero</text>
+    <text x="116" y="310" class="label-muted">views and zero footers:</text>
+    <text x="116" y="328" class="mono">• panel + header + handle hide</text>
+    <text x="116" y="346" class="mono">• toggle [| ] disables</text>
+    <text x="116" y="364" class="mono">• config open state preserved</text>
+    <text x="116" y="394" class="label-muted">Default width: 260px (session-only)</text>
+    <text x="116" y="410" class="label-muted">Open state: app.left_panel_open</text>
+
+    <!-- Left panel optional footer -->
+    <rect x="104" y="444" width="202" height="56" rx="6" class="slot-active" />
+    <text x="116" y="464" class="label-md">left_panel_footer (optional)</text>
+    <text x="116" y="482" class="mono">registerPanelFooter("left", ...)</text>
+    <text x="116" y="494" class="label-muted">Auto-hidden when empty</text>
+  </g>
+
+  <!-- Left Resize Handle -->
+  <rect x="316" y="132" width="6" height="378" class="resize-bar" />
+
+  <!-- REGION 5: CENTRAL VIEWPORT -->
+  <g id="region-5-viewport">
+    <rect x="322" y="132" width="444" height="378" class="workspace-box" />
+    <circle cx="341" cy="152" r="9" class="pill-active" />
+    <text x="341" y="156" text-anchor="middle" class="badge-num">5</text>
+    <text x="357" y="156" class="title-sm">Viewport (plugin-replaceable surface)</text>
+    <text x="688" y="156" class="mono-muted">min 280px</text>
+
+    <!-- Viewport host surface -->
+    <rect x="336" y="170" width="416" height="328" rx="6" class="slot-active" />
+    <text x="350" y="194" class="label-md">viewport (#viewport-host)</text>
+    <text x="350" y="214" class="mono">registerViewport({ id, title, tabs, default, order, mount })</text>
+
+    <text x="350" y="242" class="label-muted">• Exactly one Viewport is mounted at a time.</text>
+    <text x="350" y="260" class="label-muted">• Its owning plugin exclusively populates Regions 2, 3, and 6:</text>
+    <text x="364" y="278" class="mono">left_panel, left_panel_footer, right_panel,</text>
+    <text x="364" y="294" class="mono">right_panel_footer, titlebar (tabs / title / slot)</text>
+    <text x="350" y="314" class="label-muted">• Switching viewports runs the previous cleanup handle and resets</text>
+    <text x="364" y="330" class="label-muted">Titlebar tabs before mounting the next viewport.</text>
+
+    <!-- Nested Web Component file viewer host -->
+    <rect x="352" y="348" width="384" height="100" rx="6" class="slot-nested" />
+    <text x="366" y="370" class="label-md">File-Handler Web Component Surface (lazy mount)</text>
+    <text x="366" y="390" class="mono">file_handler + ui.tag_name (e.g. &lt;stratomicon-pdf-viewer&gt;)</text>
+    <text x="366" y="410" class="label-muted">Mounted lazily via shell.fileViews.mountPluginHostView using</text>
+    <text x="366" y="428" class="label-muted">own manifest permissions (scoped transport, config, log).</text>
+
+    <!-- Resize cue -->
+    <text x="544" y="476" text-anchor="middle" class="label-muted">&lt;-- Skeleton resize handles clamp panels to keep Viewport &gt;= 280px --&gt;</text>
+  </g>
+
+  <!-- Right Resize Handle -->
+  <rect x="766" y="132" width="6" height="378" class="resize-bar" />
+
+  <!-- REGION 3: RIGHT PANEL -->
+  <g id="region-3-right-panel">
+    <rect x="772" y="132" width="320" height="378" class="chrome-box" />
+    <circle cx="790" cy="150" r="9" class="pill-active" />
+    <text x="790" y="154" text-anchor="middle" class="badge-num">3</text>
+    <text x="806" y="154" class="title-sm">Right panel</text>
+    <text x="996" y="154" class="mono-muted">180..640px</text>
+
+    <!-- Right panel body -->
+    <rect x="784" y="168" width="296" height="266" rx="6" class="slot-active" />
+    <text x="796" y="190" class="label-md">right_panel (body)</text>
+    <text x="796" y="210" class="mono">registerPanelView("right", spec)</text>
+    <text x="796" y="234" class="label-muted">Symmetric to Left panel with identical</text>
+    <text x="796" y="250" class="label-muted">active-plugin scoping, icon-tab header,</text>
+    <text x="796" y="266" class="label-muted">and automatic disable when unused.</text>
+    <text x="796" y="294" class="label-muted">Header shares the top chrome band with</text>
+    <text x="796" y="310" class="label-muted">pinned desktop window controls (114px)</text>
+    <text x="796" y="326" class="label-muted">when Right panel is open.</text>
+    <text x="796" y="354" class="mono">Resize: drag, Arrow keys (16/48px),</text>
+    <text x="796" y="370" class="mono">Home/End, Enter/dblclick reset, Esc</text>
+    <text x="796" y="394" class="label-muted">Default width: 264px (session-only)</text>
+    <text x="796" y="410" class="label-muted">Open state: app.right_panel_open</text>
+
+    <!-- Right panel optional footer -->
+    <rect x="784" y="444" width="296" height="56" rx="6" class="slot-active" />
+    <text x="796" y="464" class="label-md">right_panel_footer (optional)</text>
+    <text x="796" y="482" class="mono">registerPanelFooter("right", ...)</text>
+    <text x="796" y="494" class="label-muted">Auto-hidden when empty</text>
+  </g>
+
+  <!-- ================= REGION 1: STATUS BAR ================= -->
+  <g id="region-1-status-bar">
+    <rect x="28" y="510" width="1064" height="42" rx="0" class="chrome-box" />
+    <circle cx="46" cy="531" r="9" class="pill-global" />
+    <text x="46" y="535" text-anchor="middle" class="badge-num">1</text>
+    <text x="62" y="535" class="label-md">Status bar</text>
+
+    <!-- Shell status message + Undo -->
+    <rect x="138" y="518" width="224" height="26" rx="4" class="slot-shell" />
+    <text x="148" y="535" class="mono-muted">shell.setStatus (active owner/Core)</text>
+
+    <!-- Plugin left slot -->
+    <rect x="370" y="518" width="218" height="26" rx="4" class="slot-global" />
+    <text x="380" y="535" class="mono-green">status_bar (align: "left")</text>
+
+    <!-- Plugin right slot -->
+    <rect x="652" y="518" width="232" height="26" rx="4" class="slot-global" />
+    <text x="662" y="535" class="mono-green">status_bar (align: "right")</text>
+
+    <!-- Shell transport badge -->
+    <rect x="892" y="518" width="190" height="26" rx="4" class="slot-shell" />
+    <text x="987" y="535" text-anchor="middle" class="mono-muted">| Tauri IPC / HTTP · v0.1.0</text>
+  </g>
+
+  <!-- ================= BOTTOM ANNOTATIONS: SETTINGS + MOBILE ================= -->
+  <g id="supplementary-surfaces" transform="translate(28, 568)">
+    <!-- Settings Modal -->
+    <rect x="0" y="0" width="524" height="118" rx="8" class="chrome-box" />
+    <text x="16" y="24" class="title-sm">Settings Modal (settings, opened from Region 4 bottom)</text>
+    <rect x="16" y="36" width="236" height="68" rx="5" class="slot-shell" />
+    <text x="26" y="54" class="label-md">Top list (alphabetical)</text>
+    <text x="26" y="72" class="label-muted">Shell tabs: Appearance, File handling,</text>
+    <text x="26" y="88" class="label-muted">Local server, Plugins + Core plugin tabs</text>
+
+    <rect x="264" y="36" width="244" height="68" rx="5" class="slot-global" />
+    <text x="274" y="54" class="label-md">Plugin options (External plugins)</text>
+    <text x="274" y="72" class="mono-green">registerSettingsSection(spec)</text>
+    <text x="274" y="88" class="label-muted">Hidden if empty; adds gear icon in Plugins</text>
+
+    <!-- Compact / Android Mode -->
+    <rect x="540" y="0" width="524" height="118" rx="8" class="chrome-box" />
+    <text x="556" y="24" class="title-sm">Compact Mode (&lt;= 900px) and Android Mobile Rules</text>
+    <text x="556" y="48" class="label-muted">• Left and Right panels start collapsed without mutating config.nom open state.</text>
+    <text x="556" y="66" class="label-muted">• Opening one side panel automatically closes the opposite panel (slide-over drawer).</text>
+    <text x="556" y="84" class="label-muted">• Tapping the central Viewport dismisses any open drawer; resize handles hide.</text>
+    <text x="556" y="102" class="label-muted">• Desktop window controls and OS titlebar drag regions are omitted automatically.</text>
+  </g>
+</svg>

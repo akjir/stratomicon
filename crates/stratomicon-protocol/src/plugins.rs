@@ -50,6 +50,8 @@ pub struct PluginDescriptorDto {
     pub ui_slots: Vec<UiSlotSpec>,
     /// Semantic version string.
     pub version: String,
+    /// True when WASM is approved for this plugin (explicit opt-in for external plugins, implicit for Core WASM).
+    pub wasm_approved: bool,
     /// True when the compiled `.wasm` file is available on disk or in memory.
     pub wasm_artifact_available: bool,
     /// Declared WASM command identifiers.
@@ -88,6 +90,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
             ui: descriptor.ui,
             ui_slots: descriptor.ui_slots,
             version: descriptor.version,
+            wasm_approved: descriptor.wasm_approved,
             wasm_artifact_available: descriptor.wasm_artifact_available,
             wasm_commands: descriptor.wasm_commands,
             wasm_declared: descriptor.wasm_declared,

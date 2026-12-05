@@ -153,10 +153,7 @@ impl CoreApi {
 
     /// Returns true when `plugin_id` is currently registered in the active plugin registry.
     fn is_registered_plugin(&self, plugin_id: &str) -> bool {
-        self.plugins
-            .list_plugins()
-            .iter()
-            .any(|descriptor| descriptor.id == plugin_id)
+        self.plugins.contains_plugin(plugin_id)
     }
 
     /// Enforces that `plugin_id` is a verified Core plugin holding `permission`.

@@ -92,8 +92,8 @@ UI-only state (active viewport, open tabs, panel layout, scroll position, select
 
 `stratomicon-server` tracks its `ServerHostMode`:
 
-- **`Standalone`:** Headless CLI binary (`stratomicon-server`). Remote active-vault operations (`POST /api/vault/open`, `POST /api/vault/close`, `POST /api/runtime/vault-path`, `POST /api/vaults/create`, and MCP `open_vault`) are permitted.
-- **`Embedded`:** In-process HTTP/MCP server managed by desktop `stratomicon-app` sharing the live `Arc<Mutex<CoreApi>>`. Remote active-vault switching is **blocked by default** (`409 Conflict`, error code `vault_switch_locked_by_app`) so external scripts or AI agents cannot disrupt an active editing session.
+- **`Standalone`:** Headless CLI binary (`stratomicon-server`). Remote vault lifecycle operations (`POST /api/vault/open`, `POST /api/vault/close`, `POST /api/runtime/vault-path`, `POST /api/vaults/create`, `POST /api/vaults/move`, `POST /api/vaults/rename`, and MCP `open_vault`) are permitted.
+- **`Embedded`:** In-process HTTP/MCP server managed by desktop `stratomicon-app` sharing the live `Arc<Mutex<CoreApi>>`. Remote vault lifecycle mutations (open, close, switch, create, move, rename, and `set_vault_path`) are **blocked by default** (`409 Conflict`, error code `vault_switch_locked_by_app`) so external scripts or AI agents cannot disrupt an active editing session.
 - **Explicit opt-in:** Setting `section "server" { option "allow_remote_vault_switch" true }` in `config.nom` permits remote active-vault switching in embedded desktop mode. When enabled, `CoreApi` performs full teardown and emits `vault_closing`, `vault_closed`, and `vault_opened` so the desktop GUI transitions cleanly.
 
 ## 4. Transport Push Delivery
@@ -110,7 +110,7 @@ Both transports deliver identical normalized `CoreEventEnvelope` payloads throug
   - On `vault_closed` / `vault_opened`: unloads external UI plugins belonging to the outgoing vault (calling `dispose()` and removing plugin `<link>` stylesheets), loads external UI plugins of the incoming vault, refreshes the known-vault registry, and emits `core:vault:closed` / `vault:opened`.
   - On `vault_registry_changed`: refreshes the Vault switcher popover and Manage vaults modal.
   - On `config_changed`: applies live shell preference updates (`global.theme`, `global.language`, `app.left_panel_open`, `app.right_panel_open`, `app.window_frame`, `server.*`).
-  - On `plugins_changed`: refreshes plugin descriptors and reconciles external UI plugins.
+  - On `plugins_changed`: refreshes plugin descriptors, reconciles active UI plugins, and emits `plugins:changed` with `{ plugins }`.
   - Forwards every envelope onto the shell bus under `core:event` and specific topics (`core:document:created`, `core:document:updated`, `core:document:moved`, `core:document:deleted`, `core:folder:created`, `core:folder:renamed`, `core:file:changed`, `core:file:moved`, `core:index:rebuilt`, `core:config:changed`, `core:plugins:changed`, `core:logs:updated`, `core:logs:cleared`, `core:vault:closed`, `core:vault:opened`, `core:resync`).
 - **Core Base Plugin (`plugins/core/app-base/`):**
   - Subscribes to `core:*` vault, document, folder, file, index, and resync events.

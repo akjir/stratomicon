@@ -43,7 +43,7 @@ Structured event lines follow a single-line plain-text format:
   - UI plugins call `context.log.debug/info/warn/error/event(...)` (routed through `transport.pluginLogEvent(plugin.id, ...)`).
   - Sandboxed WASM plugins may return an optional `"logs"` array in their command JSON response, which `CoreApi::invoke_plugin_command` validates and records under `PLUGIN:<plugin_id>`.
   - Plugin emission is bounded by per-entry length, field count, and per-plugin rate limits, and passes through the same secret sanitizer as Core entries.
-- **Reading and clearing (Core-only):** Reading full diagnostic logs (`log:read`) and clearing logs (`log:manage`) are restricted exclusively to verified Core plugins (validated by `stratomicon-app`'s compile-time SHA-256 whitelist) and the host shell. External plugins declaring `log:read` or `log:manage` are rejected at load time (`PluginError::OriginMismatch`), and unauthorized runtime calls fail with `PluginError::PermissionDenied`.
+- **Reading and clearing (Core-only):** Reading full diagnostic logs (`log:read`) and clearing logs (`log:manage`) are restricted exclusively to verified Core plugins (validated by `stratomicon-app`'s compile-time SHA-256 whitelist) and the host shell. External plugins declaring `log:read` or `log:manage` are rejected at load time (`PluginError::OriginMismatch`), and unauthorized runtime calls fail with `PluginError::PermissionDenied`. Invalid severity or subsystem tokens return typed `CoreError::InvalidLogLevel` (`invalid_log_level`) and `CoreError::InvalidLogSubsystem` (`invalid_log_subsystem`) errors consistently across Tauri IPC and HTTP.
 
 ## 5. Secret Sanitization
 
@@ -64,9 +64,9 @@ Every event name, field key, field value, and message passes through a single-pa
 
 ## 7. Core `app-log` Viewer Plugin and Bottom Ribbon Slot
 
-`plugins/core/app-log/` is a mandatory pure vanilla JS/CSS first-party Core plugin (`origin "core"`, `required true`, `permissions "config:read" "log:read" "log:manage"`, zero WASM) that cannot be disabled by user plugin toggles:
+`plugins/core/app-log/` is a mandatory pure vanilla JS/CSS first-party Core plugin (`origin "core"`, `required true`, `permissions "config:read" "config:write" "log:read" "log:manage"`, zero WASM) that cannot be disabled by user plugin toggles:
 
-- Declares `ui_slot "diagnostics-settings"` with `region "settings"` and registers the **Diagnostics** settings page via `shell.registerSettingsSection`. Without `app-log`, no Diagnostics or logging controls appear in Settings.
+- Declares `ui_slot "diagnostics-settings"` with `region "settings"` and registers the **Diagnostics** settings page via `shell.registerSettingsSection`, updating `section "logging"` strictly through capability-gated `context.config.setOption(..., { kind: "module", name: "logging" })` (`CoreApi::plugin_set_config_option`). Without `app-log`, no Diagnostics or logging controls appear in Settings.
 - Declares `ui_slot "log-ribbon"` with `region "ribbon_bottom"` (Core-only) and mounts its Ribbon button directly above the Vault switcher only while `logging.enabled` is true.
 - Declares `ui_slot "log-viewer"` with `region "viewport"` (`tabs false`) rendering the diagnostic console with session metadata, live entry/warning/error stats, minimum level filter, Core subsystem pills, dynamic plugin pills, free-text search, Refresh, Copy filtered, Copy all, Scroll to bottom (auto-follow), and Clear log. Because `app-log` contributes no side-panel views, both side panels hide and their toggle buttons disable while the log console is active without modifying persisted open/closed panel state.
 - Switching `logging.enabled` back to `false` removes the bottom Ribbon icon and returns the central Viewport to the default workspace view.

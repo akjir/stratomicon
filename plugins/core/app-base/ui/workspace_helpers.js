@@ -245,6 +245,28 @@ export function formatErrorMessage(error) {
 }
 
 /**
+ * Returns true when `segment` contains forbidden cross-platform filename, control, or BiDi characters.
+ * @param {string} segment Candidate trimmed filename or folder segment.
+ * @returns {boolean}
+ */
+export function hasInvalidPathSegmentCharacter(segment) {
+    for (let index = 0; index < segment.length; index += 1) {
+        const character = segment[index];
+        const code = segment.charCodeAt(index);
+        if (
+            FORBIDDEN_VAULT_FILE_CHARACTERS.has(character) ||
+            BIDI_CONTROL_CHARACTERS.has(character) ||
+            code < 0x20 ||
+            code === 0x7f ||
+            (code >= 0x80 && code <= 0x9f)
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * Returns true when `relativePath` equals `folderPath` or resides directly or deeply inside it.
  * @param {unknown} relativePath Candidate vault-relative file or folder path.
  * @param {unknown} folderPath Normalized relative folder path.
@@ -260,6 +282,17 @@ export function isPathInsideFolder(relativePath, folderPath) {
         normalizedPath === normalizedFolder ||
         normalizedPath.startsWith(`${normalizedFolder}/`)
     );
+}
+
+/**
+ * Returns true when `segment` matches a Windows reserved DOS device name (with or without extension).
+ * @param {string} segment Candidate trimmed filename or folder segment.
+ * @returns {boolean}
+ */
+export function isWindowsReservedDeviceName(segment) {
+    const dotIndex = segment.indexOf(".");
+    const baseName = dotIndex === -1 ? segment : segment.slice(0, dotIndex);
+    return WINDOWS_RESERVED_DEVICE_NAMES.has(baseName.toUpperCase());
 }
 
 /**
@@ -456,21 +489,19 @@ export function validateVaultFileNameStem(rawStem) {
             valid: false,
         };
     }
-    for (let index = 0; index < trimmed.length; index += 1) {
-        const character = trimmed[index];
-        const code = trimmed.charCodeAt(index);
-        if (
-            FORBIDDEN_VAULT_FILE_CHARACTERS.has(character) ||
-            code < 0x20 ||
-            code === 0x7f ||
-            (code >= 0x80 && code <= 0x9f)
-        ) {
-            return {
-                message: "File name contains invalid filename characters.",
-                trimmed,
-                valid: false,
-            };
-        }
+    if (hasInvalidPathSegmentCharacter(trimmed)) {
+        return {
+            message: "File name contains invalid filename characters.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (isWindowsReservedDeviceName(trimmed)) {
+        return {
+            message: "File name uses a reserved system name.",
+            trimmed,
+            valid: false,
+        };
     }
     if (TEXT_ENCODER.encode(trimmed).length > MAX_VAULT_FILE_STEM_BYTES) {
         return {
@@ -540,39 +571,6 @@ export function validateVaultFolderName(rawName) {
         trimmed,
         valid: true,
     };
-}
-
-/**
- * Returns true when `segment` contains forbidden cross-platform filename, control, or BiDi characters.
- * @param {string} segment Candidate trimmed filename or folder segment.
- * @returns {boolean}
- */
-function hasInvalidPathSegmentCharacter(segment) {
-    for (let index = 0; index < segment.length; index += 1) {
-        const character = segment[index];
-        const code = segment.charCodeAt(index);
-        if (
-            FORBIDDEN_VAULT_FILE_CHARACTERS.has(character) ||
-            BIDI_CONTROL_CHARACTERS.has(character) ||
-            code < 0x20 ||
-            code === 0x7f ||
-            (code >= 0x80 && code <= 0x9f)
-        ) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * Returns true when `segment` matches a Windows reserved DOS device name (with or without extension).
- * @param {string} segment Candidate trimmed filename or folder segment.
- * @returns {boolean}
- */
-function isWindowsReservedDeviceName(segment) {
-    const dotIndex = segment.indexOf(".");
-    const baseName = dotIndex === -1 ? segment : segment.slice(0, dotIndex);
-    return WINDOWS_RESERVED_DEVICE_NAMES.has(baseName.toUpperCase());
 }
 
 /**

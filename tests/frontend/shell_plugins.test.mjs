@@ -533,7 +533,16 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
         optionsButton.dispatchEvent({ type: "click" });
 
         assert.equal(doc.getElementById("settings-active-title").textContent, "Custom options");
-        assert.equal(doc.getElementById("settings-pane-custom-options").hidden, false);
+        assert.equal(
+            doc.getElementById("settings-pane-custom-options"),
+            null,
+            "external plugins must not claim custom global DOM IDs"
+        );
+        const externalPane = doc
+            .getElementById("settings-plugin-panes")
+            .querySelector('[data-plugin-id="custom-options"]');
+        assert.ok(externalPane);
+        assert.equal(externalPane.hidden, false);
         assert.equal(activateCount, 1);
 
         doc.getElementById("custom-option-save").dispatchEvent({ type: "click" });
@@ -544,7 +553,12 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
 
         // Disposing the only non-Core plugin hides Plugin options even though Core Backups stays active.
         disposeCustomSettings();
-        assert.equal(doc.getElementById("settings-tab-custom-options"), null);
+        assert.equal(
+            doc
+                .getElementById("settings-plugin-nav-list")
+                .querySelector('[data-settings-tab="custom-options"]'),
+            null
+        );
         assert.equal(doc.getElementById("settings-plugin-nav-section").hidden, true);
         assert.equal(doc.getElementById("settings-active-title").textContent, "Appearance");
         assert.equal(doc.getElementById("settings-pane-appearance").hidden, false);

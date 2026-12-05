@@ -79,6 +79,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.workspace = createTabWorkspace();
     controllers.explorer.rebuildLookupAndSelectors();
     controllers.save.refreshStatsBar();
+    void controllers.save.refreshEditorConfig();
 
     const preferred =
         state.allDocuments.find((entry) => entry.id === "doc-welcome") ??
@@ -569,6 +570,18 @@ function registerCoreEventHandlers(runtime, controllers, disposers) {
             handleIndexRebuiltEvent(runtime, controllers, payload)
         ),
         shell.on("plugins:changed", () => handlePluginsChangedEvent(runtime, controllers)),
+        shell.on("config:changed", (payload) => {
+            const editorSection = payload?.modules?.editor;
+            if (editorSection && typeof editorSection === "object") {
+                controllers.save.applyEditorConfig(editorSection);
+            }
+        }),
+        shell.on("core:config:changed", (envelope) => {
+            const scopeName = envelope?.event?.scope?.name ?? null;
+            if (scopeName === null || scopeName === "editor") {
+                void controllers.save.refreshEditorConfig();
+            }
+        }),
         shell.on("core:vault:closing", () => {
             controllers.save.clearAutoSaveTimer();
             controllers.save.clearRawValidationTimer();
@@ -605,6 +618,7 @@ function registerCoreEventHandlers(runtime, controllers, disposers) {
             handleCoreIndexRebuilt(runtime, controllers, envelope);
         }),
         shell.on("core:resync", () => {
+            void controllers.save.refreshEditorConfig();
             scheduleReactiveSync(runtime, controllers, {
                 refreshActiveDoc: state.activeDetail !== null || state.activeInvalidNom !== null,
                 refreshActiveFile: state.activeVaultFile !== null,
@@ -779,6 +793,7 @@ function resetWorkspaceForVaultClose(runtime, controllers) {
     state.workspace = createTabWorkspace();
     controllers.explorer.rebuildLookupAndSelectors();
     controllers.save.refreshStatsBar();
+    controllers.save.applyEditorConfig(null);
     controllers.renderer.renderActiveWorkspace({ syncRawText: true });
 }
 

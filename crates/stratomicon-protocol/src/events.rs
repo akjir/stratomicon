@@ -7,7 +7,7 @@ use serde::Serialize;
 use stratomicon_core::{CoreEvent, CoreEventEnvelope};
 
 use crate::config::ConfigScopeDto;
-use crate::vault::IndexStatsDto;
+use crate::documents::IndexStatsDto;
 
 /// Serializable tagged domain event payload streamed over Tauri IPC and HTTP SSE.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

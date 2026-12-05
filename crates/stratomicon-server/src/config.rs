@@ -8,6 +8,8 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
+use stratomicon_library::is_truthy_env_flag;
+
 use crate::error::ServerError;
 
 /// Environment variable configuring an optional bearer token for HTTP and MCP endpoints.
@@ -280,17 +282,6 @@ fn apply_single_cli_flag(
             message: "Unrecognized command-line argument.",
         }),
     }
-}
-
-/// Returns true when an environment variable value is an explicit truthy flag (`1`, `true`, `yes`, `on`).
-fn is_truthy_env_flag(raw_value: Option<&str>) -> bool {
-    let Some(trimmed) = raw_value.map(str::trim) else {
-        return false;
-    };
-    trimmed == "1"
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("yes")
-        || trimmed.eq_ignore_ascii_case("on")
 }
 
 /// Reads an optional non-empty filesystem path from the environment lookup closure.

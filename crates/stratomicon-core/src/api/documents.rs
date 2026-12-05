@@ -28,7 +28,8 @@ impl CoreApi {
         &mut self,
         request: &CreateDocumentRequest,
     ) -> Result<DocumentDetail, CoreError> {
-        let detail = self.vault_mut()?.create_document(request)?;
+        let tab_width = self.config.document().editor_format_options().tab_width;
+        let detail = self.vault_mut()?.create_document(request, tab_width)?;
         let mut fields = BTreeMap::new();
         fields.insert("id".to_owned(), detail.document.id.clone());
         fields.insert("path".to_owned(), detail.relative_path.clone());
@@ -256,7 +257,8 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when no vault is open, validation fails, or persistence fails.
     pub fn save_document(&mut self, document: &NomDocument) -> Result<DocumentDetail, CoreError> {
-        let detail = self.vault_mut()?.save_document(document)?;
+        let tab_width = self.config.document().editor_format_options().tab_width;
+        let detail = self.vault_mut()?.save_document(document, tab_width)?;
         let mut fields = BTreeMap::new();
         fields.insert("id".to_owned(), detail.document.id.clone());
         fields.insert(
@@ -288,7 +290,10 @@ impl CoreApi {
         document_id: &str,
         raw_source: &str,
     ) -> Result<DocumentDetail, CoreError> {
-        let detail = self.vault_mut()?.save_raw_nom(document_id, raw_source)?;
+        let tab_width = self.config.document().editor_format_options().tab_width;
+        let detail = self
+            .vault_mut()?
+            .save_raw_nom(document_id, raw_source, tab_width)?;
         let mut fields = BTreeMap::new();
         fields.insert("id".to_owned(), detail.document.id.clone());
         fields.insert("bytes".to_owned(), raw_source.len().to_string());
@@ -318,9 +323,10 @@ impl CoreApi {
         relative_path: &str,
         raw_source: &str,
     ) -> Result<RawNomSaveResult, CoreError> {
-        let outcome = self
-            .vault_mut()?
-            .save_raw_nom_file(relative_path, raw_source)?;
+        let format_options = self.config.document().editor_format_options();
+        let outcome =
+            self.vault_mut()?
+                .save_raw_nom_file(relative_path, raw_source, format_options)?;
         match &outcome {
             RawNomSaveResult::Invalid {
                 diagnostic,
@@ -349,7 +355,12 @@ impl CoreApi {
                 let mut fields = BTreeMap::new();
                 fields.insert("id".to_owned(), detail.document.id.clone());
                 fields.insert("path".to_owned(), detail.relative_path.clone());
-                fields.insert("bytes".to_owned(), raw_source.len().to_string());
+                fields.insert("bytes".to_owned(), detail.raw_nom.len().to_string());
+                fields.insert(
+                    "auto_format".to_owned(),
+                    format_options.auto_format.to_string(),
+                );
+                fields.insert("tab_width".to_owned(), format_options.tab_width.to_string());
                 let recorded = self.logger.record(
                     LogLevel::Info,
                     &LogSource::CoreSubsystem(LogSubsystem::Nom),

@@ -103,8 +103,10 @@ export function createInitialShellState(documentObject) {
         leftPanelOpen: true,
         leftViews: [],
         loadedPlugins: new Map(),
+        loadingPlugins: new Set(),
         openingVaultPath: null,
         platformCapabilities: null,
+        pluginDescriptors: new Map(),
         ribbonActions: [],
         ribbonBottomActions: [],
         rightFooterItems: [],
@@ -125,7 +127,7 @@ export function createInitialShellState(documentObject) {
 
 /**
  * Builds the plugin-attributed diagnostic logging helper attached to every UI plugin context.
- * @param {StratomiconTransport | null} transport Active backend transport adapter.
+ * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null} transport Active backend or plugin-scoped transport adapter.
  * @param {string} pluginId Verified plugin identifier.
  * @returns {Readonly<PluginLogApi>}
  */
@@ -347,10 +349,10 @@ export function queryShellElements(documentObject) {
  */
 export function removeOrphanPluginStylesheets(documentObject, activePluginIds) {
     const head = documentObject?.head;
-    if (!head || !Array.isArray(head.childNodes)) {
+    if (!head || !head.childNodes) {
         return;
     }
-    for (const node of [...head.childNodes]) {
+    for (const node of Array.from(head.childNodes)) {
         const element = /** @type {Element} */ (node);
         const pluginId = element?.getAttribute?.("data-plugin-style") ?? null;
         if (typeof pluginId !== "string" || pluginId.length === 0 || activePluginIds.has(pluginId)) {

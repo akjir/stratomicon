@@ -8,6 +8,7 @@
 pub mod core_bundle;
 pub mod core_whitelist;
 pub mod dto;
+pub mod error;
 pub mod ipc;
 pub mod platform_os;
 pub mod protocol;
@@ -24,13 +25,15 @@ use std::sync::Arc;
 use stratomicon_core::{
     CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, RuntimeMode, CONFIG_FILE_NAME,
 };
+use stratomicon_library::is_truthy_env_flag;
 use tauri::http::Response as HttpResponse;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core_bundle::materialize_embedded_core_plugins;
 use crate::core_whitelist::build_core_plugin_whitelist;
 use crate::dto::CoreEventEnvelopeDto;
-use crate::ipc::{AppState, IpcError};
+use crate::error::IpcError;
+use crate::ipc::AppState;
 use crate::protocol::{resolve_protocol_response, PLUGIN_PROTOCOL_SCHEME};
 
 /// Canonical Tauri IPC event channel carrying normalized [`CoreEventEnvelopeDto`] payloads.
@@ -101,14 +104,11 @@ pub fn try_run() -> Result<(), tauri::Error> {
         })
         .register_uri_scheme_protocol(PLUGIN_PROTOCOL_SCHEME, |context, request| {
             let state = context.app_handle().state::<AppState>();
-            let resolved = resolve_protocol_response(state.inner(), request.uri().path());
-            HttpResponse::builder()
-                .status(resolved.status_code)
-                .header("Content-Type", resolved.content_type)
-                .header("X-Content-Type-Options", "nosniff")
-                .header("Access-Control-Allow-Origin", "*")
-                .body(resolved.body)
-                .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+            let origin_header = request
+                .headers()
+                .get("origin")
+                .and_then(|value| value.to_str().ok());
+            build_plugin_protocol_http_response(state.inner(), request.uri().path(), origin_header)
         })
         .invoke_handler(tauri::generate_handler![
             commands::config_logs::clear_logs,
@@ -143,7 +143,10 @@ pub fn try_run() -> Result<(), tauri::Error> {
             commands::files::list_vault_files,
             commands::files::move_vault_file,
             commands::files::open_vault_file,
+            commands::files::plugin_get_sync_rules_for,
             commands::files::plugin_move_vault_file,
+            commands::files::plugin_read_vault_file_base64,
+            commands::files::plugin_save_raw_text_file,
             commands::files::read_vault_file_base64,
             commands::files::save_raw_text_file,
             commands::files::set_file_handler,
@@ -280,17 +283,6 @@ fn initialize_embedded_server(app_handle: &AppHandle) {
     }
 }
 
-/// Returns true when an environment variable value is an explicit truthy flag (`1`, `true`, `yes`, `on`).
-fn is_truthy_env_flag(raw_value: Option<&str>) -> bool {
-    let Some(trimmed) = raw_value.map(str::trim) else {
-        return false;
-    };
-    trimmed == "1"
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("yes")
-        || trimmed.eq_ignore_ascii_case("on")
-}
-
 /// Loads Core plugins from `source`, force-rematerializing once when a cached bundle was corrupted.
 fn load_verified_core_plugins(
     state: &AppState,
@@ -380,6 +372,37 @@ fn resolve_core_plugins_source(app_handle: &AppHandle) -> Option<CorePluginsSour
     }
 }
 
+/// Builds a sanitized HTTP response for a `stratomicon-plugin://` request with validated CORS.
+fn build_plugin_protocol_http_response(
+    state: &AppState,
+    uri_path: &str,
+    raw_origin: Option<&str>,
+) -> HttpResponse<Vec<u8>> {
+    let resolved = resolve_protocol_response(state, uri_path);
+    let mut builder = HttpResponse::builder()
+        .status(resolved.status_code)
+        .header("Content-Type", resolved.content_type)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Vary", "Origin");
+    if let Some(allowed_origin) = allowed_plugin_protocol_origin(raw_origin) {
+        builder = builder.header("Access-Control-Allow-Origin", allowed_origin);
+    }
+    builder
+        .body(resolved.body)
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+}
+
+/// Returns the validated Tauri `WebView` origin permitted to receive CORS headers for
+/// `stratomicon-plugin://` assets, rejecting external web origins.
+fn allowed_plugin_protocol_origin(raw_origin: Option<&str>) -> Option<&'static str> {
+    match raw_origin.map(str::trim) {
+        Some("tauri://localhost") => Some("tauri://localhost"),
+        Some("http://tauri.localhost") => Some("http://tauri.localhost"),
+        Some("https://tauri.localhost") => Some("https://tauri.localhost"),
+        _ => None,
+    }
+}
+
 /// Returns the static list of bundled core plugin exclusion patterns based on `STRATOMICON_DISABLE_APP_PLUGINS`.
 fn resolve_excluded_core_plugins(
     disable_app_plugins_value: Option<&str>,
@@ -396,6 +419,37 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn plugin_protocol_cors_allows_only_tauri_webview_origins() {
+        assert_eq!(
+            allowed_plugin_protocol_origin(Some("tauri://localhost")),
+            Some("tauri://localhost")
+        );
+        assert_eq!(
+            allowed_plugin_protocol_origin(Some("http://tauri.localhost")),
+            Some("http://tauri.localhost")
+        );
+        assert_eq!(
+            allowed_plugin_protocol_origin(Some("https://tauri.localhost")),
+            Some("https://tauri.localhost")
+        );
+        for blocked in [
+            None,
+            Some(""),
+            Some("*"),
+            Some("null"),
+            Some("https://evil.example"),
+            Some("http://tauri.localhost.evil.com"),
+            Some("http://127.0.0.1:3847"),
+        ] {
+            assert_eq!(
+                allowed_plugin_protocol_origin(blocked),
+                None,
+                "expected CORS rejection for `{blocked:?}`"
+            );
+        }
+    }
 
     #[test]
     fn debug_log_value_matches_case_insensitively() {

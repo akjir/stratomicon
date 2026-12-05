@@ -71,4 +71,10 @@ plugin "app-base" {
         align "right"
         order 10
     }
+
+    ui_slot "editor-settings" {
+        region "settings"
+        title "Editor"
+        order 20
+    }
 }

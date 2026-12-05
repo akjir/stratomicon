@@ -115,20 +115,21 @@ pub(crate) fn plugin_log_event(
     )
 }
 
-/// Handles the `plugin_remove_config_option` IPC command enforcing `config:write` on own scope.
+/// Handles the `plugin_remove_config_option` IPC command enforcing `config:write` on writable scope.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn plugin_remove_config_option(
     plugin_id: &str,
+    scope: Option<ConfigScopeDto>,
     key: &str,
     state: State<'_, AppState>,
 ) -> Result<JsonValue, IpcError> {
-    let response = state.plugin_remove_config_option(plugin_id, key)?;
+    let response = state.plugin_remove_config_option(plugin_id, scope, key)?;
     commands::log_debug("plugin", "Handled plugin_remove_config_option IPC request.");
     Ok(response)
 }
 
-/// Handles the `plugin_set_config_option` IPC command enforcing `config:write` on own scope.
+/// Handles the `plugin_set_config_option` IPC command enforcing `config:write` on writable scope.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn plugin_set_config_option(
@@ -143,27 +144,36 @@ pub(crate) fn plugin_set_config_option(
     Ok(response)
 }
 
-/// Handles the `remove_config_option` IPC command.
+/// Handles the `remove_config_option` IPC command and reapplies window frame mode when needed.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn remove_config_option(
     scope: ConfigScopeDto,
     key: &str,
+    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ConfigSnapshotDto, IpcError> {
+    let is_window_frame = (scope.kind == "module" || scope.kind == "section")
+        && scope.name == "app"
+        && key == "window_frame";
     let response = state.remove_config_option(scope, key)?;
+    if is_window_frame {
+        platform_window::apply_configured_window_frame(&app_handle, state.inner());
+    }
     commands::log_debug("core", "Handled remove_config_option IPC request.");
     Ok(response)
 }
 
-/// Handles the `save_raw_config_nom` IPC command.
+/// Handles the `save_raw_config_nom` IPC command and applies desktop window frame updates live.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn save_raw_config_nom(
     raw_source: &str,
+    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ConfigSnapshotDto, IpcError> {
     let response = state.save_raw_config_nom(raw_source)?;
+    platform_window::apply_configured_window_frame(&app_handle, state.inner());
     commands::log_debug("core", "Handled save_raw_config_nom IPC request.");
     Ok(response)
 }

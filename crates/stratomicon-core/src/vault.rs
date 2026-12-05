@@ -11,22 +11,26 @@ use stratomicon_library::{
     compose_renamed_folder_relative_path, is_valid_folder_name, rewrite_relative_path_prefix,
 };
 
+use crate::config_types::NomFormatOptions;
 use crate::error::CoreError;
 use crate::files::{
     discover_vault_files, ensure_safe_move_target, extract_file_name,
     prepare_contained_folder_rename, rename_directory_on_disk, resolve_contained_vault_file,
     OpenedVaultFile, RenamedFolder, VaultFileEntry,
 };
+use crate::fs_util::write_utf8_atomically;
 use crate::index::{DocumentFilter, VaultIndex, INDEX_FILE_NAME};
 use crate::inline::is_valid_identifier;
 use crate::model::{
-    instantiate_from_template, slugify_identifier, BacklinkEntry, BlockPayload, DocumentKind,
-    DocumentSummary, IndexStats, NomDocument, OutgoingLinkEntry, QueryBlockResult,
+    instantiate_from_template, slugify_identifier, BlockPayload, DocumentKind, DocumentSummary,
+    IndexStats, NomDocument, QueryBlockResult,
 };
+
+pub use crate::model::DocumentDetail;
 use crate::nom_diagnostic::{build_nom_diagnostic, NomDiagnostic};
 use crate::nom_lexer::MAX_NOM_FILE_BYTES;
 use crate::nom_parser::{find_document_id_span, parse_nom_document, parse_nom_document_detailed};
-use crate::nom_serializer::serialize_nom_document;
+use crate::nom_serializer::{format_nom_source, serialize_nom_document_with_indent};
 use crate::runtime::{
     RelativeFolderPath, RelativeNomPath, RelativeVaultPath, VaultPath, INTERNAL_METADATA_DIRECTORY,
     NOM_EXTENSION,
@@ -52,27 +56,6 @@ pub struct CreateDocumentRequest {
     /// Optional template document ID whose building blocks should be cloned.
     pub template_id: Option<String>,
     /// Requested document name used to derive the `.nom` filename when `relative_path` is omitted.
-    pub title: String,
-}
-
-/// Complete resolved view of one document including canonical `.nom` text, links, and query outputs.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DocumentDetail {
-    /// Incoming backlinks referencing this document from anywhere in the vault.
-    pub backlinks: Vec<BacklinkEntry>,
-    /// Parsed structured `.nom` document.
-    pub document: NomDocument,
-    /// Outgoing interlinks emitted by this document with live target resolution.
-    pub outgoing_links: Vec<OutgoingLinkEntry>,
-    /// Evaluated `SQLite` results for every `query` building block in this document.
-    pub query_results: Vec<QueryBlockResult>,
-    /// Exact canonical `.nom` plain-text representation stored on disk.
-    pub raw_nom: String,
-    /// Normalized relative `.nom` file path inside the vault.
-    pub relative_path: String,
-    /// Aggregate `SQLite` index statistics reflecting the latest vault state.
-    pub stats: IndexStats,
-    /// Document title derived from the `.nom` filename stem.
     pub title: String,
 }
 
@@ -194,7 +177,7 @@ impl VaultService {
         })
     }
 
-    /// Creates a new `.nom` file on disk (optionally from a template) and indexes it.
+    /// Creates a new `.nom` file on disk using `indent_width` space indentation and indexes it.
     ///
     /// # Errors
     ///
@@ -202,6 +185,7 @@ impl VaultService {
     pub fn create_document(
         &mut self,
         request: &CreateDocumentRequest,
+        indent_width: usize,
     ) -> Result<DocumentDetail, CoreError> {
         let relative_path = self.resolve_create_path(request)?;
         let absolute_path = self.absolute_path_for(&relative_path);
@@ -215,7 +199,7 @@ impl VaultService {
         };
         let document_id = self.allocate_unique_document_id(prefix, relative_path.title())?;
         let document = self.build_new_document(request, &document_id)?;
-        let serialized = serialize_nom_document(&document)?;
+        let serialized = serialize_nom_document_with_indent(&document, indent_width)?;
         write_file_atomically(&absolute_path, &serialized)?;
         self.index.upsert_document(&relative_path, &document)?;
         self.get_document(&document.id)
@@ -569,22 +553,26 @@ impl VaultService {
         })
     }
 
-    /// Validates, serializes, and atomically writes an edited [`NomDocument`] to disk and updates the index.
+    /// Validates, serializes with `indent_width` spaces, and atomically writes an edited [`NomDocument`].
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when the document does not exist, fails validation, or cannot be saved.
-    pub fn save_document(&mut self, document: &NomDocument) -> Result<DocumentDetail, CoreError> {
+    pub fn save_document(
+        &mut self,
+        document: &NomDocument,
+        indent_width: usize,
+    ) -> Result<DocumentDetail, CoreError> {
         document.validate()?;
         let relative_path = self.require_relative_path(&document.id)?;
         let absolute_path = self.absolute_path_for(&relative_path);
-        let serialized = serialize_nom_document(document)?;
+        let serialized = serialize_nom_document_with_indent(document, indent_width)?;
         write_file_atomically(&absolute_path, &serialized)?;
         self.index.upsert_document(&relative_path, document)?;
         self.get_document(&document.id)
     }
 
-    /// Parses raw `.nom` text, verifies ID preservation, writes canonical `.nom` to disk, and updates the index.
+    /// Parses raw `.nom` text, verifies ID preservation, and writes canonical `.nom` using `indent_width` spaces.
     ///
     /// # Errors
     ///
@@ -593,16 +581,16 @@ impl VaultService {
         &mut self,
         document_id: &str,
         raw_source: &str,
+        indent_width: usize,
     ) -> Result<DocumentDetail, CoreError> {
         let parsed = parse_nom_document(raw_source)?;
         if parsed.id != document_id {
             return Err(CoreError::DocumentIdMismatch);
         }
-        self.save_document(&parsed)
+        self.save_document(&parsed, indent_width)
     }
 
-    /// Persists raw `.nom` source text to an existing vault `.nom` file even when syntax or
-    /// validation fails, returning either the canonical valid document or a highlightable diagnostic.
+    /// Persists raw `.nom` source text applying `format_options` when the document is valid.
     ///
     /// # Errors
     ///
@@ -612,6 +600,7 @@ impl VaultService {
         &mut self,
         relative_path: &str,
         raw_source: &str,
+        format_options: NomFormatOptions,
     ) -> Result<RawNomSaveResult, CoreError> {
         let validated = RelativeNomPath::parse(relative_path)?;
         let vault_path = RelativeVaultPath::parse(validated.as_str())?;
@@ -626,8 +615,12 @@ impl VaultService {
         let previous_id_at_path = self.index.find_document_id_by_path(validated.as_str())?;
         match self.validate_nom_for_path(Some(&validated), raw_source)? {
             Ok(document) => {
-                let serialized = serialize_nom_document(&document)?;
-                write_file_atomically(&absolute_path, &serialized)?;
+                let output_source = if format_options.auto_format {
+                    format_nom_source(raw_source, format_options.tab_width)?
+                } else {
+                    raw_source.to_owned()
+                };
+                write_file_atomically(&absolute_path, &output_source)?;
                 if let Some(previous_id) = previous_id_at_path {
                     if previous_id != document.id {
                         self.index.delete_document(&previous_id)?;
@@ -1019,21 +1012,14 @@ fn validate_descendant_folder_paths(
 
 /// Writes UTF-8 content to `target_path` via a temporary sibling file and atomic rename.
 fn write_file_atomically(target_path: &Path, content: &str) -> Result<(), CoreError> {
-    let Some(parent_directory) = target_path.parent() else {
-        return Err(CoreError::InvalidRelativeNomPath);
-    };
-    fs::create_dir_all(parent_directory)?;
-
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let temporary_path = parent_directory.join(format!(".stratomicon-tmp-{stamp}.nom"));
-    fs::write(&temporary_path, content)?;
-    if let Err(error) = fs::rename(&temporary_path, target_path) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(CoreError::Io(error));
-    }
-    Ok(())
+    write_utf8_atomically(
+        target_path,
+        "stratomicon-tmp",
+        ".nom",
+        content,
+        true,
+        CoreError::InvalidRelativeNomPath,
+    )
 }
 
 #[cfg(test)]
@@ -1093,12 +1079,15 @@ mod tests {
             .expect("vault must open");
 
         let created = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
-                relative_path: Some("tasks/Ship SQLite rebuild.nom".into()),
-                template_id: Some("tpl-task".into()),
-                title: String::new(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Note,
+                    relative_path: Some("tasks/Ship SQLite rebuild.nom".into()),
+                    template_id: Some("tpl-task".into()),
+                    title: String::new(),
+                },
+                4,
+            )
             .expect("creating from template must succeed");
 
         assert_eq!(created.document.template_id.as_deref(), Some("tpl-task"));
@@ -1119,7 +1108,7 @@ mod tests {
             },
         });
         let saved = service
-            .save_document(&edited)
+            .save_document(&edited, 4)
             .expect("saving structured document must succeed");
         assert_eq!(saved.document.blocks.len(), edited.blocks.len());
 
@@ -1148,7 +1137,7 @@ mod tests {
 
         let updated_raw = moved.raw_nom.replace("Welcome", "Home");
         let saved_raw = service
-            .save_raw_nom(&moved.document.id, &updated_raw)
+            .save_raw_nom(&moved.document.id, &updated_raw, 4)
             .expect("raw .nom edit must succeed");
         assert!(saved_raw.raw_nom.contains("Home"));
 
@@ -1258,45 +1247,57 @@ mod tests {
             .expect("empty vault must open");
 
         let note = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
-                relative_path: None,
-                template_id: None,
-                title: "  Meeting Notes (Q4)  ".into(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Note,
+                    relative_path: None,
+                    template_id: None,
+                    title: "  Meeting Notes (Q4)  ".into(),
+                },
+                4,
+            )
             .expect("note without explicit path must derive readable filename");
         assert_eq!(note.relative_path, "Meeting Notes (Q4).nom");
         assert_eq!(note.title, "Meeting Notes (Q4)");
 
         let sanitized = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
-                relative_path: None,
-                template_id: None,
-                title: "Plan: A/B *Draft*? <v1>".into(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Note,
+                    relative_path: None,
+                    template_id: None,
+                    title: "Plan: A/B *Draft*? <v1>".into(),
+                },
+                4,
+            )
             .expect("forbidden filename characters must sanitize cleanly");
         assert_eq!(sanitized.relative_path, "Plan A B Draft v1.nom");
         assert_eq!(sanitized.title, "Plan A B Draft v1");
 
         let untitled = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
-                relative_path: None,
-                template_id: None,
-                title: "   ...   ".into(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Note,
+                    relative_path: None,
+                    template_id: None,
+                    title: "   ...   ".into(),
+                },
+                4,
+            )
             .expect("empty or dot-only title must fall back to Untitled");
         assert_eq!(untitled.relative_path, "Untitled.nom");
         assert_eq!(untitled.title, "Untitled");
 
         let template = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Template,
-                relative_path: None,
-                template_id: None,
-                title: "Weekly Review".into(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Template,
+                    relative_path: None,
+                    template_id: None,
+                    title: "Weekly Review".into(),
+                },
+                4,
+            )
             .expect("template without explicit path must place file under templates/");
         assert_eq!(template.relative_path, "templates/Weekly Review.nom");
         assert_eq!(template.title, "Weekly Review");
@@ -1334,7 +1335,7 @@ mod tests {
 
         let mismatched = "document \"doc-different\" {\n    kind \"note\"\n}\n";
         assert!(matches!(
-            service.save_raw_nom("doc-welcome", mismatched),
+            service.save_raw_nom("doc-welcome", mismatched, 4),
             Err(CoreError::DocumentIdMismatch)
         ));
 
@@ -1372,7 +1373,7 @@ mod tests {
         );
 
         let saved_template = service
-            .save_document(&task_template)
+            .save_document(&task_template, 4)
             .expect("saving updated template must succeed");
         assert_eq!(saved_template.document.blocks.len(), 4);
 
@@ -1399,7 +1400,7 @@ mod tests {
             .raw_nom
             .replace("Quality gate", "Updated gate");
         service
-            .save_raw_nom("tpl-task", &updated_template_raw)
+            .save_raw_nom("tpl-task", &updated_template_raw, 4)
             .expect("saving raw template must succeed");
         assert_eq!(
             service
@@ -1420,7 +1421,7 @@ mod tests {
             },
         });
         let saved_note = service
-            .save_document(&independent_note)
+            .save_document(&independent_note, 4)
             .expect("note must save independent block structure");
         let saved_note_ids: Vec<&str> = saved_note
             .document
@@ -1477,12 +1478,15 @@ mod tests {
 
         // Creating a blank note inside the new folder yields a valid empty .nom file (0 blocks).
         let empty_doc = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
-                relative_path: Some("inbox/daily/untitled.nom".into()),
-                template_id: None,
-                title: "Untitled".into(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Note,
+                    relative_path: Some("inbox/daily/untitled.nom".into()),
+                    template_id: None,
+                    title: "Untitled".into(),
+                },
+                4,
+            )
             .expect("creating empty note in new folder must succeed");
         assert_eq!(empty_doc.relative_path, "inbox/daily/untitled.nom");
         assert!(
@@ -1530,12 +1534,15 @@ mod tests {
         .expect("write sibling file");
 
         let nested_doc = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
-                relative_path: Some("projects/q4/Plan.nom".into()),
-                template_id: None,
-                title: String::new(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Note,
+                    relative_path: Some("projects/q4/Plan.nom".into()),
+                    template_id: None,
+                    title: String::new(),
+                },
+                4,
+            )
             .expect("create nested doc");
         let mut nested_with_link = nested_doc.document.clone();
         nested_with_link.blocks.push(NomBlock {
@@ -1545,16 +1552,19 @@ mod tests {
             },
         });
         let _ = service
-            .save_document(&nested_with_link)
+            .save_document(&nested_with_link, 4)
             .expect("save nested link");
 
         let sibling_doc = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
-                relative_path: Some("projects-extra/Untouched.nom".into()),
-                template_id: None,
-                title: String::new(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Note,
+                    relative_path: Some("projects-extra/Untouched.nom".into()),
+                    template_id: None,
+                    title: String::new(),
+                },
+                4,
+            )
             .expect("create prefix sibling doc");
         (nested_doc.document.id, sibling_doc.document.id)
     }
@@ -1738,12 +1748,15 @@ mod tests {
         fs::write(temp_vault.join("nested/readme.txt"), "nested readme")
             .expect("write nested readme.txt");
         let _ = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
-                relative_path: Some("Welcome.nom".into()),
-                template_id: None,
-                title: String::new(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Note,
+                    relative_path: Some("Welcome.nom".into()),
+                    template_id: None,
+                    title: String::new(),
+                },
+                4,
+            )
             .expect("create Welcome.nom");
 
         // Folder collisions (exact and case-insensitive).
@@ -1801,12 +1814,15 @@ mod tests {
             .expect("create deep folder under 1024 bytes");
         let deep_doc_path = format!("{deep_folder}/Note.nom");
         let _ = service
-            .create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
-                relative_path: Some(deep_doc_path),
-                template_id: None,
-                title: String::new(),
-            })
+            .create_document(
+                &CreateDocumentRequest {
+                    kind: DocumentKind::Note,
+                    relative_path: Some(deep_doc_path),
+                    template_id: None,
+                    title: String::new(),
+                },
+                4,
+            )
             .expect("create deep doc");
         let long_replacement = "y".repeat(180);
         assert!(matches!(

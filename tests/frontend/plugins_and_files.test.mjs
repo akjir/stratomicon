@@ -711,3 +711,79 @@ test("plugins overview displays external plugins path and locks startup-detected
     assert.ok(emptyPathElement, "must display fallback path hint when no vault is open");
     assert.ok(emptyPathElement.textContent.includes(".stratomicon/plugins"));
 });
+
+test("external WASM approval button uses explicit wasmApproved state and hides while external plugins are locked", () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+
+    const lockedWasmPlugin = {
+        active: false,
+        description: "External WASM locked by policy",
+        enabled: true,
+        fileHandlers: [],
+        id: "locked-wasm",
+        name: "Locked WASM",
+        origin: "external",
+        permissions: ["wasm:execute"],
+        required: false,
+        riskLabel: "High (WASM)",
+        riskLevel: "high",
+        status: "disabled_by_external_policy",
+        uiSlots: [],
+        version: "0.1.0",
+        wasmApproved: false,
+        wasmDeclared: true,
+        wasmEnabled: false,
+        wasmMode: "required",
+    };
+
+    renderPluginsOverview(container, [lockedWasmPlugin], {
+        allowExternalPlugins: false,
+        expandedPluginIds: new Set(["locked-wasm"]),
+        globalWasmEnabled: true,
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+    });
+    assert.equal(
+        container.querySelector('[data-action="revoke-wasm"]'),
+        null,
+        "locked external WASM plugin must never expose an active Revoke WASM button"
+    );
+    assert.equal(
+        container.querySelector('[data-action="approve-wasm"]'),
+        null,
+        "locked external WASM plugin must hide Approve WASM until external plugins are allowed"
+    );
+
+    const unapprovedGlobalOff = {
+        ...lockedWasmPlugin,
+        id: "unapproved-wasm",
+        name: "Unapproved WASM",
+        status: "disabled_by_wasm",
+        wasmApproved: false,
+    };
+    const approvedGlobalOff = {
+        ...lockedWasmPlugin,
+        id: "approved-wasm",
+        name: "Approved WASM",
+        status: "disabled_by_wasm",
+        wasmApproved: true,
+    };
+    renderPluginsOverview(container, [unapprovedGlobalOff, approvedGlobalOff], {
+        allowExternalPlugins: true,
+        expandedPluginIds: new Set(["unapproved-wasm", "approved-wasm"]),
+        globalWasmEnabled: false,
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+    });
+    const unapprovedCard = container.querySelector('[data-plugin-id="unapproved-wasm"]');
+    const approvedCard = container.querySelector('[data-plugin-id="approved-wasm"]');
+    assert.ok(
+        unapprovedCard.querySelector('[data-action="approve-wasm"]'),
+        "unapproved external WASM plugin must show Approve WASM even when global WASM is off"
+    );
+    assert.ok(
+        approvedCard.querySelector('[data-action="revoke-wasm"]'),
+        "explicitly approved external WASM plugin must show Revoke WASM"
+    );
+});

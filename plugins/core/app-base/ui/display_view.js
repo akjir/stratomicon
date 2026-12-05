@@ -227,7 +227,7 @@ function buildBlockEditorHeader(
  * @param {string} documentId Active document ID.
  * @param {Map<string, string | null>} headingNumberMap Precomputed hierarchical heading labels.
  * @param {Map<string, Array<DocumentSummary>>} queryResultMap Evaluated SQLite query outputs.
- * @param {{ editingTarget: AppBaseInlineTarget | null, highlightedBlockId: string | null, templates: Array<DocumentSummary> }} viewState Active display state.
+ * @param {{ editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, readOnly?: boolean, templates: Array<DocumentSummary> }} viewState Active display state.
  * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
  * @param {AppBaseDisplayCallbacks} callbacks Display and inline editing callbacks.
  * @returns {{ card: HTMLElement, focusTarget: HTMLElement | null }}

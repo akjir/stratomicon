@@ -40,11 +40,7 @@ impl CoreApi {
             vault_path: previous_path.clone(),
         });
 
-        let had_external_plugins = self
-            .plugins
-            .list_plugins()
-            .iter()
-            .any(|descriptor| descriptor.origin == PluginOrigin::External);
+        let had_external_plugins = self.plugins.has_origin(PluginOrigin::External);
         self.plugins.clear_origin(PluginOrigin::External);
         self.vault = None;
         self.session.mark_vault_closed();

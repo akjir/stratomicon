@@ -44,6 +44,7 @@ struct PluginConfigGetBody {
 struct PluginConfigRemoveBody {
     key: String,
     plugin_id: String,
+    scope: Option<ConfigScopeDto>,
 }
 
 /// Request wrapper for `POST /api/plugins/config/set`.
@@ -214,7 +215,8 @@ async fn handle_plugin_remove_config_option(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginConfigRemoveBody = super::parse_json_body(&body)?;
-    let section = state.plugin_remove_config_option(&payload.plugin_id, &payload.key)?;
+    let section =
+        state.plugin_remove_config_option(&payload.plugin_id, payload.scope, &payload.key)?;
     super::log_debug("plugin", "Handled POST /api/plugins/config/remove.");
     Ok(Json(section).into_response())
 }

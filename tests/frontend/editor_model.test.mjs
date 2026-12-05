@@ -340,6 +340,13 @@ test("extractTitleFromRelativePath, validateDocumentFilenameTitle, and buildRena
         "del\x7fchar",
         "c1\u0085char",
         "null\0byte",
+        "bidi\u202Eoverride",
+        "bidi\u2066isolate",
+        "trailing.",
+        "CON",
+        "nul",
+        "COM1",
+        "lpt9.backup",
         "a".repeat(201),
         "ü".repeat(101),
     ]) {

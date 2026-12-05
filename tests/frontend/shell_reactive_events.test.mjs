@@ -84,7 +84,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             id: "app-base",
             name: "Workspace",
             origin: "core",
-            permissions: [],
+            permissions: ["config:read", "config:write", "file:read", "file:write"],
             required: true,
             riskLevel: "medium",
             status: "active",
@@ -100,7 +100,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             id: "app-log",
             name: "Diagnostic logs",
             origin: "core",
-            permissions: ["config:read", "log:read", "log:manage"],
+            permissions: ["config:read", "config:write", "log:read", "log:manage"],
             required: false,
             riskLevel: "medium",
             status: "active",
@@ -263,6 +263,15 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         },
         async pluginGetLogs() {
             return structuredClone(logSnapshot);
+        },
+        async pluginSetConfigOption(pluginId, key, value, scope = null) {
+            const targetName = scope?.name ?? pluginId;
+            configWrites.push({ key, scope: scope ?? { kind: "plugin", name: pluginId }, value });
+            if (configState.modules[targetName]) {
+                configState.modules[targetName][key] = value;
+                return structuredClone(configState.modules[targetName]);
+            }
+            return { [key]: value };
         },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return `mock-plugin://${pluginId}/${assetPath}`;

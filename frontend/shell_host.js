@@ -596,6 +596,14 @@ export function createShellHost(options) {
         onVaultActivated: activateVaultSnapshot,
     });
 
+    const isModalOpen = () =>
+        Boolean(
+            (elements.settingsModal && !elements.settingsModal.hidden) ||
+                (elements.vaultModal && !elements.vaultModal.hidden) ||
+                (elements.externalPluginsWarningModal &&
+                    !elements.externalPluginsWarningModal.hidden)
+        );
+
     const pluginManager = createShellPluginManager({
         activateDefaultViewport,
         activatePanelView,
@@ -609,6 +617,7 @@ export function createShellHost(options) {
         getActivePluginId,
         globalObject,
         importPluginModule,
+        isModalOpen,
         isPanelAvailable,
         on,
         openVaultPath,

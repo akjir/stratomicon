@@ -572,6 +572,7 @@ interface PluginDescriptor {
     ui?: UiSpec | null;
     uiSlots: UiSlotSpec[];
     version?: string;
+    wasmApproved?: boolean;
     wasmArtifactAvailable?: boolean;
     wasmCommands?: string[];
     wasmDeclared?: boolean;
@@ -726,6 +727,7 @@ interface StratomiconTransport {
         key?: string | null
     ) => Promise<unknown>;
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
     pluginLogEvent: (
         pluginId: string,
         level: string,
@@ -738,12 +740,22 @@ interface StratomiconTransport {
         oldRelativePath: string,
         newRelativePath: string
     ) => Promise<MovedVaultFile>;
-    pluginRemoveConfigOption: (pluginId: string, key: string) => Promise<unknown>;
+    pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
+    pluginRemoveConfigOption: (
+        pluginId: string,
+        key: string,
+        scope?: ConfigScope | null
+    ) => Promise<unknown>;
     pluginRenameFolder: (
         pluginId: string,
         oldRelativePath: string,
         newName: string
     ) => Promise<RenamedFolder>;
+    pluginSaveRawTextFile: (
+        pluginId: string,
+        relativePath: string,
+        content: string
+    ) => Promise<RawTextFileDetail>;
     pluginSetConfigOption: (
         pluginId: string,
         key: string,
@@ -786,6 +798,84 @@ interface StratomiconTransport {
     ) => () => void;
     toggleMaximizeWindow: () => Promise<WindowState>;
     validateRawNom: (
+        rawSource: string,
+        relativePath?: string | null
+    ) => Promise<RawNomValidation>;
+}
+
+/** Capability-scoped transport proxy exposed to UI plugins and file-handler Web Components. */
+interface ScopedPluginTransport {
+    call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
+    createDocument?: (request: CreateDocumentRequest) => Promise<DocumentDetail>;
+    createFolder?: (relativePath: string) => Promise<string[]>;
+    deleteDocument?: (documentId: string) => Promise<IndexStats>;
+    getDocument?: (documentId: string) => Promise<DocumentDetail>;
+    getSyncRulesFor?: (relativePath: string) => Promise<ResolvedSyncRules>;
+    hasEventStream?: boolean;
+    invokePluginCommand: (
+        pluginId: string,
+        command: string,
+        payload?: Record<string, unknown>
+    ) => Promise<unknown>;
+    kind: "http" | "tauri" | string;
+    listDocuments?: (filter?: DocumentFilter) => Promise<DocumentSummary[]>;
+    listFolders?: () => Promise<string[]>;
+    listPlugins?: () => Promise<PluginDescriptor[]>;
+    listVaultFiles?: () => Promise<VaultFileEntry[]>;
+    moveDocument?: (documentId: string, newRelativePath: string) => Promise<DocumentDetail>;
+    openFileExternally?: (relativePath: string) => Promise<null>;
+    openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
+    pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginGetConfig: (
+        pluginId: string,
+        scope: ConfigScope,
+        key?: string | null
+    ) => Promise<unknown>;
+    pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
+    pluginLogEvent: (
+        pluginId: string,
+        level: string,
+        event: string,
+        fields?: Record<string, unknown>,
+        message?: string | null
+    ) => Promise<LogRecordResponse>;
+    pluginMoveVaultFile: (
+        pluginId: string,
+        oldRelativePath: string,
+        newRelativePath: string
+    ) => Promise<MovedVaultFile>;
+    pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
+    pluginRemoveConfigOption: (
+        pluginId: string,
+        key: string,
+        scope?: ConfigScope | null
+    ) => Promise<unknown>;
+    pluginRenameFolder: (
+        pluginId: string,
+        oldRelativePath: string,
+        newName: string
+    ) => Promise<RenamedFolder>;
+    pluginSaveRawTextFile: (
+        pluginId: string,
+        relativePath: string,
+        content: string
+    ) => Promise<RawTextFileDetail>;
+    pluginSetConfigOption: (
+        pluginId: string,
+        key: string,
+        value: ConfigValue,
+        scope?: ConfigScope | null
+    ) => Promise<unknown>;
+    readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
+    resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
+    resolveVaultFileUrl?: (relativePath: string) => string | null;
+    revealFileInExplorer?: (relativePath: string) => Promise<null>;
+    saveDocument?: (document: NomDocument) => Promise<DocumentDetail>;
+    saveRawNom?: (documentId: string, rawSource: string) => Promise<DocumentDetail>;
+    saveRawNomFile?: (relativePath: string, rawSource: string) => Promise<RawNomSaveResult>;
+    saveRawTextFile?: (relativePath: string, content: string) => Promise<RawTextFileDetail>;
+    validateRawNom?: (
         rawSource: string,
         relativePath?: string | null
     ) => Promise<RawNomValidation>;
@@ -834,7 +924,7 @@ interface ShellTabsState {
     canGoForward?: boolean;
     onActivate?: (tabId: string) => void;
     onClose?: (tabId: string) => void;
-    onContextMenu?: (tabId: string, clientX: number, clientY: number) => void;
+    onContextMenu?: (tabId: string, event: MouseEvent) => void;
     onGoBack?: () => void;
     onGoForward?: () => void;
     onNewTab?: () => void;
@@ -859,9 +949,10 @@ interface PluginFileHostContext {
     };
     handler: FileHandlerSpec;
     hasWasm: boolean;
+    log: Readonly<PluginLogApi>;
     pluginId: string;
     syncRules: ResolvedSyncRules | null;
-    transport: StratomiconTransport;
+    transport: Readonly<ScopedPluginTransport>;
     wasmEnabled: boolean;
 }
 
@@ -875,7 +966,8 @@ interface ShellFileViewsApi {
         options: {
             importModule?: (url: string) => Promise<unknown>;
             onOpenExternally: (path: string) => void;
-            transport: StratomiconTransport;
+            plugin?: PluginDescriptor | null;
+            transport: Readonly<ScopedPluginTransport> | StratomiconTransport;
         }
     ) => Promise<{ dispose: () => void }>;
     renderBinaryUnsupportedView: (
@@ -927,8 +1019,8 @@ interface ShellFileViewsApi {
 /** Plugin-scoped `config.nom` helper attached to `pluginContext.config`. */
 interface PluginConfigApi {
     get: (scope: ConfigScope, key?: string | null) => Promise<unknown>;
-    removeOption: (key: string) => Promise<unknown>;
-    setOption: (key: string, value: ConfigValue) => Promise<unknown>;
+    removeOption: (key: string, scope?: ConfigScope | null) => Promise<unknown>;
+    setOption: (key: string, value: ConfigValue, scope?: ConfigScope | null) => Promise<unknown>;
 }
 
 /** Plugin-scoped vault file mutation helper attached to `pluginContext.files`. */
@@ -982,6 +1074,7 @@ interface ShellPluginApi {
     getTheme: () => string;
     getVaultSnapshot: () => VaultSnapshot | null;
     isContextMenuOpen: () => boolean;
+    isModalOpen?: () => boolean;
     isNodeInContextMenu: (node: Node | null | undefined) => boolean;
     isPanelAvailable: (side: "left" | "right") => boolean;
     isPanelOpen: (side: "left" | "right") => boolean;
@@ -1077,7 +1170,7 @@ interface ShellPluginContext {
     log: Readonly<PluginLogApi>;
     plugin: PluginDescriptor;
     shell: ShellPluginApi;
-    transport: StratomiconTransport;
+    transport: Readonly<ScopedPluginTransport>;
 }
 
 /** Registered side-panel view descriptor tracked by the App Shell host. */
@@ -1126,6 +1219,7 @@ interface ShellViewportEntry {
     id: string;
     mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
     order: number;
+    origin?: string;
     pluginId: string;
     tabs: boolean;
     title: string;
@@ -1135,6 +1229,7 @@ interface ShellViewportEntry {
 interface ShellLoadedPluginHandle {
     dispose: (() => void) | { dispose: () => void } | null;
     origin: string;
+    registrationDisposers?: Set<() => void>;
     styleLink: HTMLLinkElement | null;
 }
 
@@ -1152,8 +1247,10 @@ interface ShellHostState {
     leftPanelOpen: boolean;
     leftViews: ShellPanelViewEntry[];
     loadedPlugins: Map<string, ShellLoadedPluginHandle>;
+    loadingPlugins: Set<string>;
     openingVaultPath: string | null;
     platformCapabilities: PlatformCapabilities | null;
+    pluginDescriptors: Map<string, PluginDescriptor>;
     ribbonActions: ShellRibbonActionEntry[];
     ribbonBottomActions: ShellRibbonActionEntry[];
     rightFooterItems: ShellSlotItemEntry[];
@@ -1221,7 +1318,10 @@ interface ShellVaultController {
 
 /** UI plugin manager interface returned by `createShellPluginManager`. */
 interface ShellPluginManager {
-    createShellApiForPlugin: (plugin: PluginDescriptor) => ShellPluginApi;
+    createShellApiForPlugin: (
+        plugin: PluginDescriptor,
+        registrationDisposers?: Set<() => void>
+    ) => ShellPluginApi;
     loadUiPlugins: (plugins: PluginDescriptor[]) => Promise<void>;
     reconcileUiPlugins: (plugins: PluginDescriptor[]) => Promise<void>;
     unloadAllPlugins: () => void;
@@ -1243,6 +1343,7 @@ interface ShellPluginManagerContext {
     getActivePluginId: () => string | null;
     globalObject: StratomiconGlobalObject;
     importPluginModule: (url: string) => Promise<unknown>;
+    isModalOpen?: () => boolean;
     isPanelAvailable: (side: "left" | "right") => boolean;
     on: (eventName: string, handler: (payload?: any) => void) => () => void;
     openVaultPath: (

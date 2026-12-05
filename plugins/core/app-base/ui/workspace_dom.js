@@ -560,32 +560,78 @@ export function buildViewportDom(documentObject, container, createIcon) {
 
     const rawToolbar = documentObject.createElement("div");
     rawToolbar.className = "raw-toolbar";
-    const rawNote = documentObject.createElement("span");
-    rawNote.className = "muted-note";
-    rawNote.id = "raw-mode-note";
-    rawNote.textContent = "Read-only .nom source. Switch to Edit mode to make changes.";
+
+    const rawToolbarLeft = documentObject.createElement("div");
+    rawToolbarLeft.className = "raw-toolbar-left";
+
+    const rawReadOnlyBadge = documentObject.createElement("span");
+    rawReadOnlyBadge.className = "pill";
+    rawReadOnlyBadge.id = "raw-readonly-badge";
+    rawReadOnlyBadge.textContent = "Read-only";
+
+    const rawEditActions = documentObject.createElement("div");
+    rawEditActions.className = "inline-group raw-edit-actions";
+    rawEditActions.id = "raw-edit-actions";
+    rawEditActions.hidden = true;
+
+    const rawSaveButton = buildTextButton(
+        documentObject,
+        "Save",
+        "btn btn-subtle btn-xs raw-save-btn",
+        "button",
+        "raw-save-button"
+    );
+    rawSaveButton.title = "Save raw .nom source (Ctrl+S)";
+    rawSaveButton.disabled = true;
+
+    const rawFormatButton = buildTextButton(
+        documentObject,
+        "Format",
+        "btn btn-subtle btn-xs",
+        "button",
+        "raw-format-button"
+    );
+    rawFormatButton.title = "Format and indent .nom source (Shift+Alt+F)";
+
+    const rawRevertButton = buildTextButton(
+        documentObject,
+        "Revert",
+        "btn btn-subtle btn-xs",
+        "button",
+        "raw-revert-button"
+    );
+    rawRevertButton.title = "Discard unsaved raw changes";
+    rawRevertButton.disabled = true;
+
+    const rawDirtyBadge = documentObject.createElement("span");
+    rawDirtyBadge.className = "pill raw-dirty-pill";
+    rawDirtyBadge.id = "raw-dirty-badge";
+    rawDirtyBadge.textContent = "Saved";
+
+    rawEditActions.append(rawSaveButton, rawFormatButton, rawRevertButton, rawDirtyBadge);
+    rawToolbarLeft.append(rawReadOnlyBadge, rawEditActions);
+
     const rawMetrics = documentObject.createElement("div");
-    rawMetrics.className = "inline-group";
+    rawMetrics.className = "inline-group raw-toolbar-right";
+    const rawIndentButton = buildTextButton(
+        documentObject,
+        "Spaces: 4",
+        "pill raw-metric-button",
+        "button",
+        "raw-indent-button"
+    );
+    rawIndentButton.title = "Open Editor settings for tab width and auto-formatting";
     const rawCursorPosition = documentObject.createElement("span");
-    rawCursorPosition.className = "pill";
+    rawCursorPosition.className = "pill raw-metric-tabular";
     rawCursorPosition.id = "raw-cursor-position";
     rawCursorPosition.textContent = "Line 1, Col 1";
     const rawByteCount = documentObject.createElement("span");
-    rawByteCount.className = "pill";
+    rawByteCount.className = "pill raw-metric-tabular";
     rawByteCount.id = "raw-byte-count";
     rawByteCount.textContent = "0 B";
-    rawMetrics.appendChild(rawCursorPosition);
-    rawMetrics.appendChild(rawByteCount);
-    rawToolbar.appendChild(rawNote);
-    rawToolbar.appendChild(rawMetrics);
+    rawMetrics.append(rawIndentButton, rawCursorPosition, rawByteCount);
+    rawToolbar.append(rawToolbarLeft, rawMetrics);
     rawPane.appendChild(rawToolbar);
-
-    const rawErrorBanner = documentObject.createElement("div");
-    rawErrorBanner.className = "error-banner";
-    rawErrorBanner.id = "raw-error-banner";
-    rawErrorBanner.setAttribute("role", "alert");
-    rawErrorBanner.hidden = true;
-    rawPane.appendChild(rawErrorBanner);
 
     const rawEditorElements = buildRawEditorDom(documentObject);
     rawPane.appendChild(rawEditorElements.rawEditorFrame);
@@ -651,18 +697,33 @@ export function buildViewportDom(documentObject, container, createIcon) {
         newTabSwitcherButton,
         newTabTemplateButton,
         pluginHostPane,
+        rawAutoFormatIndicator: rawEditorElements.rawAutoFormatIndicator,
         rawByteCount,
         rawCursorPosition,
+        rawDirtyBadge,
+        rawEditActions,
         rawEditorBackdrop: rawEditorElements.rawEditorBackdrop,
+        rawEditorBody: rawEditorElements.rawEditorBody,
         rawEditorFrame: rawEditorElements.rawEditorFrame,
         rawEditorHighlights: rawEditorElements.rawEditorHighlights,
         rawEditorStage: rawEditorElements.rawEditorStage,
-        rawErrorBanner,
+        rawEditorTopBar: rawEditorElements.rawEditorTopBar,
+        rawErrorBanner: rawEditorElements.rawErrorBanner,
+        rawErrorJumpButton: rawEditorElements.rawErrorJumpButton,
+        rawErrorLocation: rawEditorElements.rawErrorLocation,
+        rawErrorMessage: rawEditorElements.rawErrorMessage,
+        rawFormatButton,
+        rawIndentButton,
         rawLineNumbers: rawEditorElements.rawLineNumbers,
         rawLineNumbersList: rawEditorElements.rawLineNumbersList,
         rawNomEditor: rawEditorElements.rawNomEditor,
-        rawNote,
+        rawNote: rawEditorElements.rawNote,
         rawPane,
+        rawReadOnlyBadge,
+        rawRevertButton,
+        rawSaveButton,
+        rawStatusDot: rawEditorElements.rawStatusDot,
+        rawStatusStrip: rawEditorElements.rawStatusStrip,
         rawTextFilePane,
         vaultFilePane,
         viewHeaderActions,

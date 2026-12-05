@@ -357,12 +357,21 @@ function buildPluginRowCard(documentObject, plugin, cardOptions) {
     }
     details.appendChild(detailGrid);
 
-    if (plugin.origin === "external" && plugin.wasmDeclared) {
+    if (
+        plugin.origin === "external" &&
+        plugin.wasmDeclared &&
+        cardOptions.allowExternalPlugins &&
+        plugin.status !== "disabled_by_external_policy"
+    ) {
         const actionRow = documentObject.createElement("div");
         actionRow.className = "plugin-detail-actions";
         actionRow.setAttribute("data-no-expand", "true");
 
-        const isPending = plugin.status === "pending_wasm_approval";
+        const isApproved =
+            typeof plugin.wasmApproved === "boolean"
+                ? plugin.wasmApproved
+                : plugin.status !== "pending_wasm_approval";
+        const isPending = !isApproved;
         const wasmButton = documentObject.createElement("button");
         wasmButton.type = "button";
         wasmButton.className = isPending ? "btn btn-primary btn-xs" : "btn btn-subtle btn-xs";

@@ -2698,3 +2698,153 @@ test("Tauri transport resolves stratomicon-plugin origin for Android, Windows, H
         "stratomicon-plugin://localhost/plugins/app-base/ui/app-base.js"
     );
 });
+
+test("Transport adapters enforce parity for plugin-scoped file, sync-rules, config-remove, and WASM admin blocklist", async () => {
+    const syncPayload = {
+        pluginId: "pdf",
+        rules: {
+            memoryAuthority: "disk_first",
+            onConflict: "keep_both",
+            strategy: "binary_atomic",
+            watchExternalChanges: "reload",
+        },
+    };
+    const filePayload = {
+        bytesBase64: "JVBERi0xLjc=",
+        fileName: "manual.pdf",
+        mimeType: "application/pdf",
+        relativePath: "docs/manual.pdf",
+        sizeBytes: 8,
+    };
+    const savedPayload = {
+        content: "Updated",
+        fileName: "notes.txt",
+        kind: "raw_text",
+        relativePath: "notes.txt",
+        sizeBytes: 7,
+    };
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, args) {
+                if (command === "plugin_get_sync_rules_for") {
+                    assert.deepEqual(args, { pluginId: "pdf", relativePath: "docs/manual.pdf" });
+                    return syncPayload;
+                }
+                if (command === "plugin_read_vault_file_base64") {
+                    assert.deepEqual(args, { pluginId: "pdf", relativePath: "docs/manual.pdf" });
+                    return filePayload;
+                }
+                if (command === "plugin_save_raw_text_file") {
+                    assert.deepEqual(args, {
+                        content: "Updated",
+                        pluginId: "app-base",
+                        relativePath: "notes.txt",
+                    });
+                    return savedPayload;
+                }
+                if (command === "plugin_remove_config_option") {
+                    assert.deepEqual(args, {
+                        key: "show_line_numbers",
+                        pluginId: "app-base",
+                        scope: { kind: "module", name: "editor" },
+                    });
+                    return {};
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init = {}) {
+            const parsedUrl = new URL(url);
+            const parsedBody = init.body ? JSON.parse(init.body) : null;
+            if (parsedUrl.pathname === "/api/plugins/sync-rules" && init.method === "POST") {
+                assert.deepEqual(parsedBody, {
+                    pluginId: "pdf",
+                    relativePath: "docs/manual.pdf",
+                });
+                return { ok: true, async json() { return syncPayload; } };
+            }
+            if (parsedUrl.pathname === "/api/plugins/files/read-base64" && init.method === "POST") {
+                assert.deepEqual(parsedBody, {
+                    pluginId: "pdf",
+                    relativePath: "docs/manual.pdf",
+                });
+                return { ok: true, async json() { return filePayload; } };
+            }
+            if (parsedUrl.pathname === "/api/plugins/files/save-raw-text" && init.method === "POST") {
+                assert.deepEqual(parsedBody, {
+                    content: "Updated",
+                    pluginId: "app-base",
+                    relativePath: "notes.txt",
+                });
+                return { ok: true, async json() { return savedPayload; } };
+            }
+            if (parsedUrl.pathname === "/api/plugins/config/remove" && init.method === "POST") {
+                assert.deepEqual(parsedBody, {
+                    key: "show_line_numbers",
+                    pluginId: "app-base",
+                    scope: { kind: "module", name: "editor" },
+                });
+                return { ok: true, async json() { return {}; } };
+            }
+            throw new Error(`Unexpected HTTP call: ${init.method} ${parsedUrl.pathname}`);
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        assert.deepEqual(
+            await adapter.pluginGetSyncRulesFor("pdf", "docs/manual.pdf"),
+            syncPayload
+        );
+        assert.deepEqual(
+            await adapter.call("plugin_get_sync_rules_for", {
+                pluginId: "pdf",
+                relativePath: "docs/manual.pdf",
+            }),
+            syncPayload
+        );
+        assert.deepEqual(
+            await adapter.pluginReadVaultFileBase64("pdf", "docs/manual.pdf"),
+            filePayload
+        );
+        assert.deepEqual(
+            await adapter.call("plugin_read_vault_file_base64", {
+                pluginId: "pdf",
+                relativePath: "docs/manual.pdf",
+            }),
+            filePayload
+        );
+        assert.deepEqual(
+            await adapter.pluginSaveRawTextFile("app-base", "notes.txt", "Updated"),
+            savedPayload
+        );
+        assert.deepEqual(
+            await adapter.call("plugin_save_raw_text_file", {
+                content: "Updated",
+                pluginId: "app-base",
+                relativePath: "notes.txt",
+            }),
+            savedPayload
+        );
+        assert.deepEqual(
+            await adapter.pluginRemoveConfigOption("app-base", "show_line_numbers", {
+                kind: "module",
+                name: "editor",
+            }),
+            {}
+        );
+
+        await assert.rejects(
+            () => adapter.call("set_global_wasm_enabled", { enabled: true }),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+        await assert.rejects(
+            () => adapter.call("set_plugin_wasm_approval", { approved: true, pluginId: "tiertask" }),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+    }
+});

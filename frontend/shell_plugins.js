@@ -13,6 +13,12 @@ import {
     renderRawTextFileView,
 } from "./file_views.js";
 import {
+    createScopedPluginConfigApi,
+    createScopedPluginFilesApi,
+    createScopedPluginTransport,
+    isReservedShellEventTopic,
+} from "./plugin_sandbox.js";
+import {
     canUseCoreBottomRibbon,
     createPluginLogApi,
     formatShellError,
@@ -38,6 +44,7 @@ export function createShellPluginManager(context) {
         emit,
         ensureActiveViewport,
         getActivePluginId,
+        isModalOpen,
         isPanelAvailable,
         on,
         openVaultPath,
@@ -55,16 +62,76 @@ export function createShellPluginManager(context) {
         vaultController,
     } = context;
 
-    const createShellApiForPlugin = (plugin) => {
+    const createShellApiForPlugin = (plugin, registrationDisposers = new Set()) => {
         const pluginId = plugin.id;
-        return {
-            activateDefaultViewport: context.activateDefaultViewport,
-            activatePanelView: context.activatePanelView,
-            activateViewport: context.activateViewport,
-            closeSettings: () => settingsController.closeSettings(),
+        const isCore = plugin.origin === "core";
+        const ownedSettingsSectionIds = new Set();
+        const trackDisposer = (disposer) => {
+            if (typeof disposer !== "function") {
+                return () => {};
+            }
+            let disposed = false;
+            const wrapped = () => {
+                if (disposed) {
+                    return;
+                }
+                disposed = true;
+                registrationDisposers.delete(wrapped);
+                disposer();
+            };
+            registrationDisposers.add(wrapped);
+            return wrapped;
+        };
+        const isOwnerOrCore = () => isCore || getActivePluginId() === pluginId;
+        const requireCoreShellAction = (actionName) => {
+            if (!isCore) {
+                throw new Error(
+                    `Only verified Core plugins may invoke host shell action ${actionName}.`
+                );
+            }
+        };
+
+        const registerPanelFooter = createPanelFooterRegistrar(context, pluginId);
+        const registerPanelView = createPanelViewRegistrar(context, plugin);
+        const registerRibbonAction = createRibbonActionRegistrar(context, plugin);
+        const registerStatusItem = createStatusItemRegistrar(context, pluginId);
+        const registerTitlebarItem = createTitlebarItemRegistrar(context, pluginId);
+        const registerViewport = createViewportRegistrar(context, plugin);
+
+        return Object.freeze({
+            activateDefaultViewport(excludedViewportId = null) {
+                if (!isOwnerOrCore()) {
+                    return false;
+                }
+                return context.activateDefaultViewport(excludedViewportId);
+            },
+            activatePanelView(side, viewId) {
+                if (!isOwnerOrCore()) {
+                    return false;
+                }
+                return context.activatePanelView(side, viewId);
+            },
+            activateViewport(viewportId) {
+                const target = state.viewports.find((entry) => entry.id === viewportId) ?? null;
+                if (!target || (!isCore && target.pluginId !== pluginId)) {
+                    return false;
+                }
+                return context.activateViewport(viewportId);
+            },
+            closeSettings() {
+                if (!isOwnerOrCore()) {
+                    return;
+                }
+                settingsController.closeSettings();
+            },
             createIcon: (iconName, extraClass = "") =>
                 createShellIcon(documentObject, iconName, extraClass),
-            emit,
+            emit(eventName, payload) {
+                if (isReservedShellEventTopic(eventName)) {
+                    throw new Error(`Plugins may not emit reserved shell event topic ${String(eventName)}.`);
+                }
+                emit(eventName, payload);
+            },
             fileViews: buildFileViewsApi(plugin, state, settingsController, emit),
             getActivePanelViewId(side) {
                 const activePluginId = getActivePluginId();
@@ -81,26 +148,65 @@ export function createShellPluginManager(context) {
             getTheme: () => state.theme,
             getVaultSnapshot: () => state.vaultSnapshot,
             isContextMenuOpen: () => contextMenu.isOpen(),
+            isModalOpen: () => (typeof isModalOpen === "function" ? Boolean(isModalOpen()) : false),
             isNodeInContextMenu: (node) => contextMenu.containsNode(node),
             isPanelAvailable: (side) => isPanelAvailable(side),
             isPanelOpen: (side) => (side === "left" ? state.leftPanelOpen : state.rightPanelOpen),
-            on,
-            openSettings: (tabId) => settingsController.openSettings(tabId),
-            openVault: openVaultPath,
-            openVaultSwitcher: () => vaultController.openQuickSwitcher(),
-            rebuildIndex: triggerRebuildIndex,
-            registerPanelFooter: createPanelFooterRegistrar(context, pluginId),
-            registerPanelView: createPanelViewRegistrar(context, pluginId),
-            registerRibbonAction: createRibbonActionRegistrar(context, plugin),
-            registerSettingsSection: (spec) =>
-                settingsController.registerPluginSection(pluginId, spec, {
-                    isCore: plugin.origin === "core",
-                }),
-            registerStatusItem: createStatusItemRegistrar(context, pluginId),
-            registerTitlebarItem: createTitlebarItemRegistrar(context, pluginId),
-            registerViewport: createViewportRegistrar(context, pluginId),
-            setPanelOpen: (side, isOpen) => setPanelOpen(side, isOpen),
-            setStatus,
+            on(eventName, handler) {
+                return trackDisposer(on(eventName, handler));
+            },
+            openSettings(tabId) {
+                if (
+                    tabId !== undefined &&
+                    !isCore &&
+                    !ownedSettingsSectionIds.has(tabId)
+                ) {
+                    return;
+                }
+                settingsController.openSettings(tabId);
+            },
+            openVault(rawPath, openOptions) {
+                requireCoreShellAction("openVault");
+                return openVaultPath(rawPath, openOptions);
+            },
+            openVaultSwitcher() {
+                requireCoreShellAction("openVaultSwitcher");
+                vaultController.openQuickSwitcher();
+            },
+            rebuildIndex() {
+                requireCoreShellAction("rebuildIndex");
+                return triggerRebuildIndex();
+            },
+            registerPanelFooter: (side, spec) => trackDisposer(registerPanelFooter(side, spec)),
+            registerPanelView: (side, spec) => trackDisposer(registerPanelView(side, spec)),
+            registerRibbonAction: (spec) => trackDisposer(registerRibbonAction(spec)),
+            registerSettingsSection(spec) {
+                const rawId = typeof spec?.id === "string" ? spec.id.trim() : "";
+                const resolvedId = rawId.length > 0 ? rawId : pluginId;
+                const disposeSection = settingsController.registerPluginSection(pluginId, spec, {
+                    isCore,
+                });
+                ownedSettingsSectionIds.add(resolvedId);
+                return trackDisposer(() => {
+                    ownedSettingsSectionIds.delete(resolvedId);
+                    disposeSection();
+                });
+            },
+            registerStatusItem: (spec) => trackDisposer(registerStatusItem(spec)),
+            registerTitlebarItem: (spec) => trackDisposer(registerTitlebarItem(spec)),
+            registerViewport: (spec) => trackDisposer(registerViewport(spec)),
+            setPanelOpen(side, isOpen) {
+                if (!isOwnerOrCore()) {
+                    return;
+                }
+                setPanelOpen(side, isOpen);
+            },
+            setStatus(message, tone = "info", undoHandler = null) {
+                if (!isOwnerOrCore()) {
+                    return;
+                }
+                setStatus(message, tone, undoHandler);
+            },
             setTabsState(nextTabsState) {
                 if (getActivePluginId() !== pluginId) {
                     return;
@@ -108,7 +214,10 @@ export function createShellPluginManager(context) {
                 state.tabsState = nextTabsState;
                 renderTabsBar();
             },
-            setTheme,
+            setTheme(nextTheme) {
+                requireCoreShellAction("setTheme");
+                setTheme(nextTheme);
+            },
             setTitlebarTitle(title) {
                 if (getActivePluginId() !== pluginId) {
                     return;
@@ -118,10 +227,16 @@ export function createShellPluginManager(context) {
                 }
             },
             showContextMenu(clientX, clientY, items) {
+                if (!isOwnerOrCore()) {
+                    return;
+                }
                 contextMenu.open(clientX, clientY, items);
             },
-            toggleTheme,
-        };
+            toggleTheme() {
+                requireCoreShellAction("toggleTheme");
+                toggleTheme();
+            },
+        });
     };
 
     const refreshSurfacesAfterUnload = () => {
@@ -139,8 +254,14 @@ export function createShellPluginManager(context) {
         state.loadedPlugins.delete(pluginId);
         state.activeLeftViewsByPlugin.delete(pluginId);
         state.activeRightViewsByPlugin.delete(pluginId);
-        runCleanup(handle.dispose);
-        removeStylesheetLink(handle.styleLink);
+        try {
+            runCleanup(handle.dispose);
+        } catch {
+            // Always run host-tracked teardown even when plugin dispose() throws.
+        } finally {
+            runAllTrackedDisposers(handle.registrationDisposers);
+            removeStylesheetLink(handle.styleLink);
+        }
         return true;
     };
 
@@ -161,12 +282,14 @@ export function createShellPluginManager(context) {
             unloadPluginById(pluginId);
         }
         state.loadedPlugins.clear();
+        state.loadingPlugins.clear();
         state.activeLeftViewsByPlugin.clear();
         state.activeRightViewsByPlugin.clear();
         refreshSurfacesAfterUnload();
     };
 
     const loadUiPlugins = async (plugins) => {
+        syncPluginDescriptors(state, plugins);
         const candidates = sortPluginsForLoad(plugins);
         for (const plugin of candidates) {
             await loadSingleUiPlugin(context, plugin, createShellApiForPlugin);
@@ -176,6 +299,7 @@ export function createShellPluginManager(context) {
 
     const reconcileUiPlugins = async (plugins) => {
         const pluginList = Array.isArray(plugins) ? plugins : [];
+        syncPluginDescriptors(state, pluginList);
         const activeUiIds = new Set();
         const activeAnyIds = new Set();
         for (const plugin of pluginList) {
@@ -234,7 +358,8 @@ function attachPluginStylesheet(documentObject, transport, plugin) {
 }
 
 /**
- * Builds the frozen `shell.fileViews` helper object, granting external-handler mutation only to Core plugins.
+ * Builds the frozen `shell.fileViews` helper object, ensuring mounted file-handler Web Components
+ * receive strictly their own verified plugin descriptor and scoped transport.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {ShellHostState} state Shared shell host state.
  * @param {ShellSettingsController} settingsController Shell settings controller.
@@ -246,7 +371,14 @@ function buildFileViewsApi(plugin, state, settingsController, emit) {
     const fileViewsApi = {
         extractVaultFolderPath,
         formatVaultFileSize,
-        mountPluginHostView,
+        mountPluginHostView(container, openedFile, mountOptions) {
+            const targetDescriptor = state.pluginDescriptors.get(openedFile.pluginId) ?? null;
+            return mountPluginHostView(container, openedFile, {
+                ...mountOptions,
+                plugin: targetDescriptor,
+                transport: state.transport ?? mountOptions.transport,
+            });
+        },
         renderBinaryUnsupportedView,
         renderRawTextFileView,
     };
@@ -263,35 +395,6 @@ function buildFileViewsApi(plugin, state, settingsController, emit) {
         };
     }
     return Object.freeze(fileViewsApi);
-}
-
-/**
- * Builds the frozen plugin-scoped configuration helper attached to `pluginContext.config`.
- * @param {ShellHostState} state Shared shell host state.
- * @param {string} pluginId Verified plugin identifier.
- * @returns {Readonly<PluginConfigApi>}
- */
-function buildPluginConfigApi(state, pluginId) {
-    return Object.freeze({
-        get: (scope, key = null) => state.transport.pluginGetConfig(pluginId, scope, key),
-        removeOption: (key) => state.transport.pluginRemoveConfigOption(pluginId, key),
-        setOption: (key, value) => state.transport.pluginSetConfigOption(pluginId, key, value),
-    });
-}
-
-/**
- * Builds the frozen plugin-scoped file mutation helper attached to `pluginContext.files`.
- * @param {ShellHostState} state Shared shell host state.
- * @param {string} pluginId Verified plugin identifier.
- * @returns {Readonly<PluginFilesApi>}
- */
-function buildPluginFilesApi(state, pluginId) {
-    return Object.freeze({
-        moveVaultFile: (oldRelativePath, newRelativePath) =>
-            state.transport.pluginMoveVaultFile(pluginId, oldRelativePath, newRelativePath),
-        renameFolder: (oldRelativePath, newName) =>
-            state.transport.pluginRenameFolder(pluginId, oldRelativePath, newName),
-    });
 }
 
 /**
@@ -328,13 +431,15 @@ function createPanelFooterRegistrar(context, pluginId) {
 }
 
 /**
- * Creates the `registerPanelView` handler bound to a single plugin ID.
+ * Creates the `registerPanelView` handler bound to a single verified plugin descriptor.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
- * @param {string} pluginId Verified plugin identifier.
+ * @param {PluginDescriptor} plugin Verified plugin descriptor.
  * @returns {ShellPluginApi["registerPanelView"]}
  */
-function createPanelViewRegistrar(context, pluginId) {
+function createPanelViewRegistrar(context, plugin) {
     const { documentObject, renderSidePanel, state, syncPanelLayout } = context;
+    const isCore = plugin.origin === "core";
+    const pluginId = plugin.id;
     return (side, spec) => {
         const targetList = side === "left" ? state.leftViews : state.rightViews;
         const container = documentObject.createElement("div");
@@ -343,7 +448,7 @@ function createPanelViewRegistrar(context, pluginId) {
             : "side-panel-pane";
         container.setAttribute("data-plugin-id", pluginId);
         container.setAttribute("data-panel-view-id", spec.id);
-        if (spec.paneElementId) {
+        if (isCore && spec.paneElementId) {
             container.id = spec.paneElementId;
         }
         const cleanup = runMount(spec.mount, container);
@@ -355,7 +460,7 @@ function createPanelViewRegistrar(context, pluginId) {
             onActivate: spec.onActivate ?? null,
             order: Number.isFinite(spec.order) ? spec.order : 100,
             pluginId,
-            tabElementId: spec.tabElementId ?? null,
+            tabElementId: isCore ? (spec.tabElementId ?? null) : null,
             title: spec.title || spec.id,
         };
         targetList.push(entry);
@@ -378,6 +483,7 @@ function createPanelViewRegistrar(context, pluginId) {
  */
 function createRibbonActionRegistrar(context, plugin) {
     const { renderRibbonActions, state } = context;
+    const isCore = plugin.origin === "core";
     return (spec) => {
         /** @type {"top" | "bottom"} */
         const placement = spec?.placement === "bottom" ? "bottom" : "top";
@@ -388,7 +494,7 @@ function createRibbonActionRegistrar(context, plugin) {
         }
         const targetList = placement === "bottom" ? state.ribbonBottomActions : state.ribbonActions;
         const entry = {
-            elementId: spec.elementId ?? null,
+            elementId: isCore ? (spec.elementId ?? null) : null,
             icon: spec.icon ?? "plug",
             id: spec.id,
             isActive: spec.isActive ?? null,
@@ -470,25 +576,43 @@ function createTitlebarItemRegistrar(context, pluginId) {
 }
 
 /**
- * Creates the `registerViewport` handler bound to a single plugin ID.
+ * Creates the `registerViewport` handler enforcing unique viewport IDs and Core default precedence.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
- * @param {string} pluginId Verified plugin identifier.
+ * @param {PluginDescriptor} plugin Verified plugin descriptor.
  * @returns {ShellPluginApi["registerViewport"]}
  */
-function createViewportRegistrar(context, pluginId) {
+function createViewportRegistrar(context, plugin) {
     const { activateViewport, ensureActiveViewport, state } = context;
+    const isCore = plugin.origin === "core";
+    const pluginId = plugin.id;
     return (spec) => {
+        const viewportId = typeof spec?.id === "string" ? spec.id.trim() : "";
+        if (viewportId.length === 0) {
+            throw new Error("Viewport ID must be a non-empty string.");
+        }
+        if (state.viewports.some((existing) => existing.id === viewportId)) {
+            throw new Error(`Viewport ID ${viewportId} is already registered.`);
+        }
         const entry = {
             default: Boolean(spec.default),
-            id: spec.id,
+            id: viewportId,
             mount: spec.mount,
             order: Number.isFinite(spec.order) ? spec.order : 100,
+            origin: plugin.origin ?? "external",
             pluginId,
             tabs: Boolean(spec.tabs),
-            title: spec.title || spec.id,
+            title: spec.title || viewportId,
         };
         state.viewports.push(entry);
-        if (entry.default || state.activeViewportId === null) {
+
+        const activeViewport =
+            state.viewports.find((existing) => existing.id === state.activeViewportId) ?? null;
+        const canClaimDefault =
+            entry.default &&
+            (activeViewport === null ||
+                (!activeViewport.default && isCore) ||
+                (isCore && activeViewport.origin !== "core"));
+        if (state.activeViewportId === null || canClaimDefault) {
             activateViewport(entry.id);
         }
         return () => {
@@ -506,10 +630,10 @@ function createViewportRegistrar(context, pluginId) {
 }
 
 /**
- * Dynamically imports and activates a single eligible UI plugin module.
+ * Dynamically imports and activates a single eligible UI plugin module under a scoped capability context.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
- * @param {(pluginDescriptor: PluginDescriptor) => ShellPluginApi} createShellApiForPlugin Shell API factory.
+ * @param {(pluginDescriptor: PluginDescriptor, disposers: Set<() => void>) => ShellPluginApi} createShellApiForPlugin Shell API factory.
  * @returns {Promise<void>}
  */
 async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
@@ -522,7 +646,11 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
         state,
     } = context;
 
-    if (state.loadedPlugins.has(plugin.id) || !shouldActivateUiPlugin(plugin)) {
+    if (
+        state.loadedPlugins.has(plugin.id) ||
+        state.loadingPlugins.has(plugin.id) ||
+        !shouldActivateUiPlugin(plugin)
+    ) {
         return;
     }
     const entryUrl =
@@ -533,36 +661,62 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
         return;
     }
 
+    state.loadingPlugins.add(plugin.id);
     const styleLink = attachPluginStylesheet(documentObject, state.transport, plugin);
+    const registrationDisposers = new Set();
     try {
         const loadedModule = /** @type {{ activate?: (context: ShellPluginContext) => Promise<{ dispose?: (() => void) | { dispose: () => void } } | null | undefined> | { dispose?: (() => void) | { dispose: () => void } } | null | undefined } | null} */ (
             await importPluginModule(entryUrl)
         );
         if (!loadedModule || typeof loadedModule.activate !== "function") {
+            removeStylesheetLink(styleLink);
             return;
         }
+        const scopedTransport = createScopedPluginTransport(state.transport, plugin);
         const pluginContext = Object.freeze({
             autoSaveDebounceMs,
-            config: buildPluginConfigApi(state, plugin.id),
+            config: createScopedPluginConfigApi(scopedTransport, plugin),
             documentObject,
-            files: buildPluginFilesApi(state, plugin.id),
+            files: createScopedPluginFilesApi(scopedTransport, plugin),
             globalObject,
             importPluginModule,
-            log: createPluginLogApi(state.transport, plugin.id),
+            log: createPluginLogApi(scopedTransport, plugin.id),
             plugin,
-            shell: createShellApiForPlugin(plugin),
-            transport: state.transport,
+            shell: createShellApiForPlugin(plugin, registrationDisposers),
+            transport: scopedTransport,
         });
         const activated = await loadedModule.activate(pluginContext);
         state.loadedPlugins.set(plugin.id, {
             dispose: activated?.dispose ?? null,
             origin: plugin.origin ?? "external",
+            registrationDisposers,
             styleLink,
         });
     } catch (error) {
+        runAllTrackedDisposers(registrationDisposers);
         removeStylesheetLink(styleLink);
         setStatus(`Failed to load UI plugin ${plugin.id}: ${formatShellError(error)}`, "error");
+    } finally {
+        state.loadingPlugins.delete(plugin.id);
     }
+}
+
+/**
+ * Invokes every host-tracked registration disposer in reverse order, isolating individual failures.
+ * @param {Set<() => void> | undefined} registrationDisposers Tracked disposer bucket.
+ */
+function runAllTrackedDisposers(registrationDisposers) {
+    if (!registrationDisposers || registrationDisposers.size === 0) {
+        return;
+    }
+    for (const disposer of [...registrationDisposers].reverse()) {
+        try {
+            disposer();
+        } catch {
+            // Continue detaching remaining host registrations cleanly.
+        }
+    }
+    registrationDisposers.clear();
 }
 
 /**
@@ -584,5 +738,22 @@ function removeArrayEntry(targetList, entry) {
 function removeStylesheetLink(styleLink) {
     if (styleLink && styleLink.parentNode) {
         styleLink.parentNode.removeChild(styleLink);
+    }
+}
+
+/**
+ * Refreshes the verified descriptor map stored on shell host state from the latest plugin list.
+ * @param {ShellHostState} state Shared shell host state.
+ * @param {Array<PluginDescriptor> | null | undefined} plugins Latest plugin descriptor list.
+ */
+function syncPluginDescriptors(state, plugins) {
+    if (!Array.isArray(plugins)) {
+        return;
+    }
+    state.pluginDescriptors.clear();
+    for (const descriptor of plugins) {
+        if (descriptor && typeof descriptor.id === "string" && descriptor.id.length > 0) {
+            state.pluginDescriptors.set(descriptor.id, descriptor);
+        }
     }
 }

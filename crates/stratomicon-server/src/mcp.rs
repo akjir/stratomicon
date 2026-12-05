@@ -11,26 +11,13 @@ use crate::mcp_resources::{
 use crate::mcp_tools::{call_tool, list_tool_definitions};
 use crate::state::ServerState;
 
+pub use crate::error::{
+    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, MCP_RESOURCE_NOT_FOUND,
+};
+
 /// JSON-RPC 2.0 protocol version string.
 const JSONRPC_VERSION: &str = "2.0";
-
-/// JSON-RPC 2.0 error code for internal server errors.
-pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
-
-/// JSON-RPC 2.0 error code for invalid method parameters.
-pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
-
-/// JSON-RPC 2.0 error code for malformed JSON-RPC request objects.
-pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
-
-/// JSON-RPC 2.0 error code for unrecognized method names.
-pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
-
-/// JSON-RPC 2.0 error code for invalid JSON payloads.
-pub const JSONRPC_PARSE_ERROR: i64 = -32700;
-
-/// MCP application-defined error code for missing resource URIs.
-pub const MCP_RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Maximum number of JSON-RPC requests allowed in a single MCP batch payload.
 pub const MAX_MCP_BATCH_SIZE: usize = 32;

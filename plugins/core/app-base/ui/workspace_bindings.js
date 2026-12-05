@@ -5,9 +5,14 @@
  * DOM event listener wiring for the Files explorer, Search panel, and central Workspace viewport.
  */
 
-import { syncRawEditorScroll } from "./raw_editor.js";
+import { RAW_EDITOR_LINE_HEIGHT_PX, syncRawEditorScroll } from "./raw_editor.js";
+import {
+    applyRawCloseBraceEdit,
+    applyRawEnterEdit,
+    applyRawTabEdit,
+} from "./raw_editor_editing.js";
 import { syncAutoSizeTextareas } from "./views.js";
-import { focusAndPlaceCaret } from "./workspace_helpers.js";
+import { computeCursorLineColumn, focusAndPlaceCaret } from "./workspace_helpers.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
@@ -224,7 +229,7 @@ function bindAutoSizeResizeSync(runtime, viewportDisposers) {
  * @param {Array<() => void>} viewportDisposers Disposer bucket cleared on viewport unmount.
  */
 function bindViewportBodyListeners(runtime, controllers, viewportDisposers) {
-    const { elements, state } = runtime;
+    const { elements } = runtime;
     const viewport = elements.viewport;
     bindAutoSizeResizeSync(runtime, viewportDisposers);
     for (const addButton of viewport.displayAddBlockButtons) {
@@ -238,7 +243,61 @@ function bindViewportBodyListeners(runtime, controllers, viewportDisposers) {
             viewportDisposers
         );
     }
+    bindRawEditorListeners(runtime, controllers, viewportDisposers);
+}
+
+/**
+ * Wires manual Raw `.nom` toolbar actions, live validation input, keyboard editing, and scroll sync.
+ * Raw `.nom` Edit mode never auto-saves on debounce or blur; persistence runs only on Save.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Array<() => void>} viewportDisposers Disposer bucket cleared on viewport unmount.
+ */
+function bindRawEditorListeners(runtime, controllers, viewportDisposers) {
+    const { elements, shell, state } = runtime;
+    const viewport = elements.viewport;
     const refreshMetrics = () => controllers.save.refreshRawMetrics();
+
+    addListener(
+        viewport.rawSaveButton,
+        "click",
+        () => void controllers.save.saveRawDocument({ fromAutoSave: false }),
+        viewportDisposers
+    );
+    addListener(
+        viewport.rawFormatButton,
+        "click",
+        () => {
+            controllers.save.formatRawBuffer();
+        },
+        viewportDisposers
+    );
+    addListener(
+        viewport.rawRevertButton,
+        "click",
+        () => {
+            controllers.save.revertRawDocument();
+        },
+        viewportDisposers
+    );
+    addListener(
+        viewport.rawErrorJumpButton,
+        "click",
+        () => {
+            controllers.save.jumpToRawError();
+        },
+        viewportDisposers
+    );
+    addListener(
+        viewport.rawIndentButton,
+        "click",
+        () => {
+            if (typeof shell.openSettings === "function") {
+                shell.openSettings("editor");
+            }
+        },
+        viewportDisposers
+    );
     addListener(
         viewport.rawNomEditor,
         "input",
@@ -252,8 +311,13 @@ function bindViewportBodyListeners(runtime, controllers, viewportDisposers) {
             controllers.save.refreshRawMetrics();
             controllers.save.syncRawEditorVisuals();
             controllers.save.scheduleRawValidation();
-            controllers.save.scheduleAutoSave();
         },
+        viewportDisposers
+    );
+    addListener(
+        viewport.rawNomEditor,
+        "keydown",
+        (event) => handleRawEditorKeydown(runtime, controllers, event),
         viewportDisposers
     );
     addListener(
@@ -262,19 +326,147 @@ function bindViewportBodyListeners(runtime, controllers, viewportDisposers) {
         () => syncRawEditorScroll(viewport),
         viewportDisposers
     );
-    addListener(
-        viewport.rawNomEditor,
-        "focusout",
-        () => {
-            if (state.editMode && state.rawMode && controllers.save.isRawDirty()) {
-                void controllers.save.saveRawDocument({ fromAutoSave: true });
-            }
-        },
-        viewportDisposers
-    );
     addListener(viewport.rawNomEditor, "keyup", refreshMetrics, viewportDisposers);
     addListener(viewport.rawNomEditor, "click", refreshMetrics, viewportDisposers);
     addListener(viewport.rawNomEditor, "select", refreshMetrics, viewportDisposers);
+}
+
+/**
+ * Applies a programmatic Raw `.nom` keyboard edit while preserving scroll stability and refreshing diagnostics.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {import("./raw_editor_editing.js").RawTextEditResult} edit Computed text and selection update.
+ * @param {boolean} keepCaretVisible Whether to scroll the caret line into view when outside viewport bounds.
+ */
+function applyRawKeyboardEdit(runtime, controllers, edit, keepCaretVisible) {
+    const viewport = runtime.elements.viewport;
+    if (!viewport || !edit) {
+        return;
+    }
+    const textarea = viewport.rawNomEditor;
+    const previousScrollTop = Number.isFinite(textarea.scrollTop) ? textarea.scrollTop : 0;
+    const previousScrollLeft = Number.isFinite(textarea.scrollLeft) ? textarea.scrollLeft : 0;
+    if (edit.changed && textarea.value !== edit.nextText) {
+        textarea.value = edit.nextText;
+    }
+    if (typeof textarea.setSelectionRange === "function") {
+        textarea.setSelectionRange(edit.selectionStart, edit.selectionEnd);
+    }
+    textarea.scrollTop = previousScrollTop;
+    textarea.scrollLeft = previousScrollLeft;
+    if (keepCaretVisible) {
+        ensureRawCaretVisible(viewport, edit.nextText, edit.selectionStart);
+    }
+    controllers.save.refreshRawMetrics();
+    controllers.save.syncRawEditorVisuals();
+    controllers.save.scheduleRawValidation();
+}
+
+/**
+ * Scrolls the Raw `.nom` textarea vertically only when the updated caret line moves outside view bounds.
+ * @param {Record<string, any>} viewport Viewport DOM references.
+ * @param {string} text Updated raw `.nom` source text.
+ * @param {number} caretOffset Updated caret offset.
+ */
+function ensureRawCaretVisible(viewport, text, caretOffset) {
+    const textarea = viewport.rawNomEditor;
+    const viewportHeight = Number.isFinite(textarea.clientHeight) ? textarea.clientHeight : 0;
+    if (viewportHeight <= 0) {
+        return;
+    }
+    const caretLine = computeCursorLineColumn(text, caretOffset).line;
+    const lineTopPx = (caretLine - 1) * RAW_EDITOR_LINE_HEIGHT_PX;
+    const lineBottomPx = lineTopPx + RAW_EDITOR_LINE_HEIGHT_PX;
+    const currentTop = Number.isFinite(textarea.scrollTop) ? textarea.scrollTop : 0;
+    if (lineTopPx < currentTop) {
+        textarea.scrollTop = lineTopPx;
+    } else if (lineBottomPx > currentTop + viewportHeight) {
+        textarea.scrollTop = Math.max(
+            0,
+            lineBottomPx - viewportHeight + RAW_EDITOR_LINE_HEIGHT_PX
+        );
+    }
+    syncRawEditorScroll(viewport);
+}
+
+/**
+ * Handles `Tab`, `Shift+Tab`, smart `Enter`, closing-brace outdent, and `Shift+Alt+F` inside `#raw-nom-editor`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {KeyboardEvent} event Keydown event fired on `#raw-nom-editor`.
+ */
+function handleRawEditorKeydown(runtime, controllers, event) {
+    const { elements, state } = runtime;
+    const viewport = elements.viewport;
+    if (
+        !viewport ||
+        !state.editMode ||
+        !state.rawMode ||
+        viewport.rawNomEditor.readOnly ||
+        event.isComposing
+    ) {
+        return;
+    }
+    const textarea = viewport.rawNomEditor;
+    const currentText = textarea.value ?? "";
+    const selectionStart = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : 0;
+    const selectionEnd = Number.isFinite(textarea.selectionEnd)
+        ? textarea.selectionEnd
+        : selectionStart;
+    const key = String(event.key ?? "");
+
+    if (
+        key.toLowerCase() === "f" &&
+        event.shiftKey &&
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey
+    ) {
+        event.preventDefault();
+        controllers.save.formatRawBuffer();
+        return;
+    }
+    if (key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        const edit = applyRawTabEdit(
+            currentText,
+            selectionStart,
+            selectionEnd,
+            state.editorConfig.tabWidth,
+            Boolean(event.shiftKey)
+        );
+        if (edit.changed) {
+            applyRawKeyboardEdit(runtime, controllers, edit, false);
+        }
+        return;
+    }
+    if (key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        const edit = applyRawEnterEdit(
+            currentText,
+            selectionStart,
+            selectionEnd,
+            state.editorConfig.tabWidth,
+            state.editorConfig.autoIndent
+        );
+        if (edit !== null) {
+            event.preventDefault();
+            applyRawKeyboardEdit(runtime, controllers, edit, true);
+        }
+        return;
+    }
+    if (key === "}" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        const edit = applyRawCloseBraceEdit(
+            currentText,
+            selectionStart,
+            selectionEnd,
+            state.editorConfig.tabWidth,
+            state.editorConfig.autoIndent
+        );
+        if (edit !== null) {
+            event.preventDefault();
+            applyRawKeyboardEdit(runtime, controllers, edit, false);
+        }
+    }
 }
 
 /**

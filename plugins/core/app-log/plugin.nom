@@ -5,7 +5,7 @@ plugin "app-log" {
     description "Core diagnostic log viewer rendering core subsystem and plugin logs in the main viewport when diagnostic logging is enabled."
     origin "core"
     required true
-    permissions "config:read" "log:read" "log:manage"
+    permissions "config:read" "config:write" "log:read" "log:manage"
 
     ui {
         entry "ui/app-log.js"

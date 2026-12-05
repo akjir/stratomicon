@@ -16,11 +16,19 @@ import {
 } from "./editor_model.js";
 import {
     isRawModeLocked,
+    jumpToRawDiagnostic,
     parseFallbackDiagnosticFromError,
     scrollRawErrorIntoView,
+    syncRawEditorTabSize,
     syncRawErrorHighlight,
+    syncRawErrorOverlay,
     syncRawLineNumbers,
 } from "./raw_editor.js";
+import {
+    formatRawNomText,
+    normalizeEditorConfig,
+    resolvePreservedCursorOffset,
+} from "./raw_editor_editing.js";
 import {
     computeCursorLineColumn,
     extractVaultFileName,
@@ -48,19 +56,24 @@ const TEXT_ENCODER = new TextEncoder();
  */
 export function createSaveController(runtime, controllers) {
     return {
+        applyEditorConfig: (rawSection) => applyEditorConfig(runtime, rawSection),
         clearAutoSaveTimer: () => clearAutoSaveTimer(runtime),
         clearRawError: () => clearRawError(runtime),
         clearRawValidationTimer: () => clearRawValidationTimer(runtime),
         commitTitleRename: () => commitTitleRename(runtime, controllers),
         ensureActiveChangesSaved: () => ensureActiveChangesSaved(runtime, controllers),
         flushPendingAutoSave: () => flushPendingAutoSave(runtime, controllers),
+        formatRawBuffer: () => formatRawBuffer(runtime, controllers),
         getActiveDocumentTitle: () => getActiveDocumentTitle(runtime),
         isRawDirty: () => isRawDirty(runtime),
         isStructuredDirty: () => isStructuredDirty(runtime),
         isTitleDirty: () => isTitleDirty(runtime),
+        jumpToRawError: () => jumpToRawError(runtime),
         refreshCatalogAndStats: () => refreshCatalogAndStats(runtime, controllers),
+        refreshEditorConfig: () => refreshEditorConfig(runtime),
         refreshRawMetrics: () => refreshRawMetrics(runtime),
         refreshStatsBar: () => refreshStatsBar(runtime),
+        revertRawDocument: () => revertRawDocument(runtime, controllers),
         saveActiveRawTextFile: (saveOptions) =>
             saveActiveRawTextFile(runtime, controllers, saveOptions),
         saveRawDocument: (saveOptions) => saveRawDocument(runtime, controllers, saveOptions),
@@ -79,6 +92,17 @@ export function createSaveController(runtime, controllers) {
         syncRawEditorVisuals: (options = {}) => syncRawEditorVisuals(runtime, options),
         waitForInFlightSave: () => waitForInFlightSave(runtime),
     };
+}
+
+/**
+ * Applies normalized `section "editor"` options from `config.nom` and refreshes Raw editor visuals.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {Record<string, unknown> | null | undefined} rawSection Raw `editor` config section.
+ */
+function applyEditorConfig(runtime, rawSection) {
+    runtime.state.editorConfig = normalizeEditorConfig(rawSection);
+    runtime.editorSettings?.sync();
+    syncRawEditorVisuals(runtime);
 }
 
 /**
@@ -142,8 +166,7 @@ function clearRawError(runtime) {
     if (!viewport) {
         return;
     }
-    viewport.rawErrorBanner.hidden = true;
-    viewport.rawErrorBanner.textContent = "";
+    syncRawErrorOverlay(viewport, null);
     syncRawEditorVisuals(runtime);
 }
 
@@ -252,7 +275,7 @@ async function ensureActiveChangesSaved(runtime, controllers) {
 }
 
 /**
- * Saves pending Raw `.nom` edits when leaving a raw document view.
+ * Guards leaving a dirty Raw Edit buffer without auto-saving so changes only persist via Save.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<boolean>}
@@ -261,15 +284,65 @@ async function ensureRawChangesSaved(runtime, controllers) {
     if (!isRawDirty(runtime)) {
         return true;
     }
-    const saved = await saveRawDocument(runtime, controllers, { fromAutoSave: false });
-    if (!saved) {
-        setNotice(runtime, controllers, "Fix .nom syntax errors before switching documents.", "error");
+    setNotice(
+        runtime,
+        controllers,
+        "Unsaved raw .nom changes. Press Save or Revert before leaving.",
+        "error"
+    );
+    return false;
+}
+
+/**
+ * Formats and indents the active Raw `.nom` editor buffer in place using the configured tab width.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {boolean}
+ */
+function formatRawBuffer(runtime, controllers) {
+    const { elements, state } = runtime;
+    const viewport = elements.viewport;
+    if (
+        !viewport ||
+        !state.editMode ||
+        !state.rawMode ||
+        (state.activeDetail === null && state.activeInvalidNom === null)
+    ) {
+        return false;
     }
-    return saved;
+    const textarea = viewport.rawNomEditor;
+    const currentText = textarea.value ?? "";
+    const tabWidth = state.editorConfig.tabWidth;
+    const formatted = formatRawNomText(currentText, tabWidth);
+    if (formatted === currentText) {
+        setNotice(runtime, controllers, "Raw .nom source is already formatted.", "info");
+        return false;
+    }
+    const previousCaret = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : 0;
+    const previousScrollTop = Number.isFinite(textarea.scrollTop) ? textarea.scrollTop : 0;
+    const previousScrollLeft = Number.isFinite(textarea.scrollLeft) ? textarea.scrollLeft : 0;
+    const preservedOffset = resolvePreservedCursorOffset(currentText, previousCaret, formatted);
+    textarea.value = formatted;
+    if (typeof textarea.setSelectionRange === "function") {
+        textarea.setSelectionRange(preservedOffset, preservedOffset);
+    }
+    textarea.scrollTop = previousScrollTop;
+    textarea.scrollLeft = previousScrollLeft;
+    refreshRawMetrics(runtime);
+    syncRawEditorVisuals(runtime);
+    scheduleRawValidation(runtime, controllers);
+    setNotice(
+        runtime,
+        controllers,
+        `Formatted raw .nom source (${tabWidth}-space indent). Press Save to persist.`,
+        "info"
+    );
+    return true;
 }
 
 /**
  * Immediately runs any scheduled autosave appropriate for the currently active pane.
+ * Skips Raw `.nom` Edit mode, which persists strictly through explicit Save actions.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
@@ -285,14 +358,9 @@ async function flushPendingAutoSave(runtime, controllers) {
     }
     if (
         (state.activeDetail === null && state.activeInvalidNom === null) ||
-        !state.editMode
+        !state.editMode ||
+        state.rawMode
     ) {
-        return;
-    }
-    if (state.rawMode) {
-        if (isRawDirty(runtime)) {
-            await saveRawDocument(runtime, controllers, { fromAutoSave: true });
-        }
         return;
     }
     if (state.activeDetail === null) {
@@ -481,8 +549,8 @@ async function applyInvalidRawSave(runtime, controllers, outcome, submittedSourc
     });
     if (elements.viewport && elements.viewport.rawNomEditor.value !== submittedSource) {
         scheduleRawValidation(runtime, controllers);
-        scheduleAutoSave(runtime, controllers);
     }
+    refreshRawMetrics(runtime);
     setNotice(
         runtime,
         controllers,
@@ -493,18 +561,22 @@ async function applyInvalidRawSave(runtime, controllers, outcome, submittedSourc
 }
 
 /**
- * Applies a persisted valid `.nom` save outcome, clearing diagnostics and unlocking Raw mode.
+ * Applies a persisted valid `.nom` save outcome, updating formatted source while preserving cursor position.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {DocumentDetail} saved Saved canonical document detail.
  * @param {string} submittedSource Raw `.nom` text submitted to the backend.
- * @param {boolean} fromAutoSave Whether invoked from debounced autosave or blur.
+ * @param {boolean} fromAutoSave Whether invoked from legacy auto-save path.
  * @returns {Promise<boolean>}
  */
 async function applyValidRawSave(runtime, controllers, saved, submittedSource, fromAutoSave) {
     const { elements, state } = runtime;
     const expectedGeneration = state.vaultGeneration;
-    const wasInvalid = state.activeInvalidNom !== null;
+    const textarea = elements.viewport?.rawNomEditor ?? null;
+    const previousCaret = Number.isFinite(textarea?.selectionStart) ? textarea.selectionStart : 0;
+    const previousScrollTop = Number.isFinite(textarea?.scrollTop) ? textarea.scrollTop : 0;
+    const previousScrollLeft = Number.isFinite(textarea?.scrollLeft) ? textarea.scrollLeft : 0;
+
     state.activeDetail = saved;
     state.activeInvalidNom = null;
     state.activeNomDiagnostic = null;
@@ -513,7 +585,7 @@ async function applyValidRawSave(runtime, controllers, saved, submittedSource, f
     state.inlineTarget = null;
     state.inlineOriginDocument = null;
     state.inlineAutoSaved = false;
-    state.lastSavedRawSource = submittedSource;
+    state.lastSavedRawSource = saved.rawNom;
     const activeTab = getActiveTab(state.workspace);
     if (activeTab !== null && activeTab.vaultFilePath === saved.relativePath) {
         activeTab.documentId = saved.document.id;
@@ -535,23 +607,37 @@ async function applyValidRawSave(runtime, controllers, saved, submittedSource, f
         return false;
     }
     refreshStatsBar(runtime);
-    if (fromAutoSave && state.rawMode) {
-        if (wasInvalid) {
-            controllers.renderer.renderActiveWorkspace({ syncRawText: false });
-        } else {
-            controllers.renderer.syncDocumentChrome(false);
-            controllers.explorer.syncRightPanelViews();
-            syncRawEditorVisuals(runtime);
-        }
-        if (elements.viewport && elements.viewport.rawNomEditor.value !== submittedSource) {
-            scheduleRawValidation(runtime, controllers);
-            scheduleAutoSave(runtime, controllers);
-        }
+
+    const userTypedDuringSave =
+        textarea !== null && textarea.value !== submittedSource && textarea.value !== saved.rawNom;
+    if (userTypedDuringSave) {
+        controllers.renderer.renderActiveWorkspace({ syncRawText: false });
+        scheduleRawValidation(runtime, controllers);
     } else {
-        state.lastSavedRawSource = saved.rawNom;
         controllers.renderer.renderActiveWorkspace({ syncRawText: true });
+        if (textarea !== null && state.rawMode) {
+            const preservedOffset = resolvePreservedCursorOffset(
+                submittedSource,
+                previousCaret,
+                saved.rawNom
+            );
+            if (typeof textarea.setSelectionRange === "function") {
+                textarea.setSelectionRange(preservedOffset, preservedOffset);
+            }
+            textarea.scrollTop = previousScrollTop;
+            textarea.scrollLeft = previousScrollLeft;
+            refreshRawMetrics(runtime);
+        }
     }
-    setNotice(runtime, controllers, "Parsed and saved canonical .nom file.", "success");
+
+    const wasFormatted = saved.rawNom !== submittedSource;
+    setNotice(
+        runtime,
+        controllers,
+        wasFormatted ? "Formatted and saved .nom file." : "Saved .nom file.",
+        "success"
+    );
+    void fromAutoSave;
     return true;
 }
 
@@ -776,21 +862,107 @@ async function refreshCatalogAndStats(runtime, controllers) {
 }
 
 /**
- * Updates the cursor line/column and UTF-8 byte count indicators in the Raw `.nom` footer.
+ * Loads `section "editor"` from `config.nom` via plugin config API or transport and applies it.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @returns {Promise<void>}
+ */
+async function refreshEditorConfig(runtime) {
+    let section = null;
+    let hasSource = false;
+    try {
+        if (typeof runtime.configApi?.get === "function") {
+            hasSource = true;
+            const fetched = await runtime.configApi.get({ kind: "module", name: "editor" });
+            if (fetched && typeof fetched === "object") {
+                section = /** @type {Record<string, unknown>} */ (fetched);
+            }
+        }
+    } catch {
+        return;
+    }
+    if (!hasSource || runtime.disposed) {
+        return;
+    }
+    applyEditorConfig(runtime, section);
+}
+
+/**
+ * Focuses the Raw `.nom` textarea and selects the current diagnostic range, if any.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @returns {boolean}
+ */
+function jumpToRawError(runtime) {
+    const jumped = jumpToRawDiagnostic(runtime.elements.viewport, runtime.state.activeNomDiagnostic);
+    if (jumped) {
+        refreshRawMetrics(runtime);
+    }
+    return jumped;
+}
+
+/**
+ * Updates the cursor line/column, selection count, byte count, and active line gutter highlight.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  */
 function refreshRawMetrics(runtime) {
-    const viewport = runtime.elements.viewport;
+    const { documentObject, elements, state } = runtime;
+    const viewport = elements.viewport;
     if (!viewport) {
         return;
     }
-    const text = viewport.rawNomEditor.value ?? "";
-    const cursorOffset = Number.isFinite(viewport.rawNomEditor.selectionStart)
-        ? viewport.rawNomEditor.selectionStart
-        : 0;
+    const textarea = viewport.rawNomEditor;
+    const text = textarea.value ?? "";
+    const cursorOffset = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : 0;
+    const selectionEnd = Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : cursorOffset;
+    const selectedLength = Math.max(0, selectionEnd - cursorOffset);
     const position = computeCursorLineColumn(text, cursorOffset);
-    viewport.rawCursorPosition.textContent = `Line ${position.line}, Col ${position.column}`;
+    viewport.rawCursorPosition.textContent =
+        selectedLength > 0
+            ? `Line ${position.line}, Col ${position.column} (${selectedLength} sel)`
+            : `Line ${position.line}, Col ${position.column}`;
     viewport.rawByteCount.textContent = formatByteCount(text);
+    syncRawLineNumbers(
+        documentObject,
+        viewport,
+        text,
+        state.activeNomDiagnostic,
+        state.rawLineNumbersCache,
+        position.line
+    );
+}
+
+/**
+ * Discards unsaved Raw `.nom` edits, restoring `lastSavedRawSource` and its saved diagnostic state.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {boolean}
+ */
+function revertRawDocument(runtime, controllers) {
+    const { elements, state } = runtime;
+    const viewport = elements.viewport;
+    if (
+        !viewport ||
+        !state.editMode ||
+        !state.rawMode ||
+        (state.activeDetail === null && state.activeInvalidNom === null) ||
+        !isRawDirty(runtime)
+    ) {
+        return false;
+    }
+    clearRawValidationTimer(runtime);
+    const textarea = viewport.rawNomEditor;
+    const previousText = textarea.value ?? "";
+    const previousCaret = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : 0;
+    const restoredText = state.lastSavedRawSource;
+    const preservedOffset = resolvePreservedCursorOffset(previousText, previousCaret, restoredText);
+    textarea.value = restoredText;
+    if (typeof textarea.setSelectionRange === "function") {
+        textarea.setSelectionRange(preservedOffset, preservedOffset);
+    }
+    state.activeNomDiagnostic = state.activeInvalidNom?.diagnostic ?? null;
+    refreshRawMetrics(runtime);
+    syncRawEditorVisuals(runtime, { scrollToError: state.activeNomDiagnostic !== null });
+    setNotice(runtime, controllers, "Reverted unsaved raw .nom changes.", "info");
+    return true;
 }
 
 /**
@@ -1027,12 +1199,11 @@ function showRawError(runtime, message) {
     if (!viewport) {
         return;
     }
-    viewport.rawErrorBanner.textContent = message;
-    viewport.rawErrorBanner.hidden = false;
+    syncRawErrorOverlay(viewport, null, message);
 }
 
 /**
- * Synchronizes line numbers, error-range highlights, error banner, and Raw lock button state.
+ * Synchronizes line numbers, error highlights, zero-shift error overlay, toolbar state, and Raw lock state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {{ scrollToError?: boolean }} [options] Optional scroll behavior.
  */
@@ -1044,31 +1215,97 @@ function syncRawEditorVisuals(runtime, options = {}) {
     }
     const text = viewport.rawNomEditor.value ?? "";
     const diagnostic = state.activeNomDiagnostic;
-    if (diagnostic !== null) {
-        viewport.rawErrorBanner.textContent = diagnostic.message;
-        viewport.rawErrorBanner.hidden = false;
-    } else {
-        viewport.rawErrorBanner.hidden = true;
-        viewport.rawErrorBanner.textContent = "";
-    }
-    syncRawLineNumbers(documentObject, viewport, text, diagnostic, state.rawLineNumbersCache);
+    const dirty = isRawDirty(runtime);
+    const cursorOffset = Number.isFinite(viewport.rawNomEditor.selectionStart)
+        ? viewport.rawNomEditor.selectionStart
+        : 0;
+    const activeLine = computeCursorLineColumn(text, cursorOffset).line;
+
+    syncRawEditorTabSize(viewport, state.editorConfig.tabWidth);
+    syncRawErrorOverlay(viewport, diagnostic);
+    syncRawLineNumbers(
+        documentObject,
+        viewport,
+        text,
+        diagnostic,
+        state.rawLineNumbersCache,
+        activeLine
+    );
     syncRawErrorHighlight(documentObject, viewport, text, diagnostic);
-    const rawLocked = isRawModeLocked(state, isRawDirty(runtime));
+
+    const rawLocked = isRawModeLocked(state, dirty);
     updateModeButtons(viewport, state.editMode, state.rawMode, rawLocked);
+    syncRawToolbarControls(viewport, state, dirty, rawLocked);
+
+    if (options.scrollToError && diagnostic !== null) {
+        scrollRawErrorIntoView(viewport, diagnostic);
+    }
+}
+
+/**
+ * Updates Raw Edit Save/Format/Revert buttons, dirty pill, indent chip, and in-frame status hint.
+ * @param {Record<string, any>} viewport Viewport DOM references.
+ * @param {import("./workspace_model.js").AppBaseState} state Shared workspace state.
+ * @param {boolean} dirty Whether the raw buffer differs from `lastSavedRawSource`.
+ * @param {boolean} rawLocked Whether Raw mode is locked by an active error.
+ */
+function syncRawToolbarControls(viewport, state, dirty, rawLocked) {
+    const readOnly = !state.editMode;
+    const { autoFormat, tabWidth } = state.editorConfig;
+
+    if (viewport.rawEditActions) {
+        viewport.rawEditActions.hidden = readOnly;
+    }
+    if (viewport.rawReadOnlyBadge) {
+        viewport.rawReadOnlyBadge.hidden = !readOnly;
+    }
+    if (viewport.rawSaveButton) {
+        viewport.rawSaveButton.disabled = readOnly || !dirty;
+        viewport.rawSaveButton.className =
+            !readOnly && dirty
+                ? "btn btn-primary btn-xs raw-save-btn"
+                : "btn btn-subtle btn-xs raw-save-btn";
+    }
+    if (viewport.rawFormatButton) {
+        viewport.rawFormatButton.disabled = readOnly;
+    }
+    if (viewport.rawRevertButton) {
+        viewport.rawRevertButton.disabled = readOnly || !dirty;
+    }
+    if (viewport.rawDirtyBadge) {
+        viewport.rawDirtyBadge.textContent = dirty ? "Unsaved" : "Saved";
+        viewport.rawDirtyBadge.classList?.toggle("raw-dirty-pill-unsaved", dirty);
+    }
+    if (viewport.rawIndentButton) {
+        viewport.rawIndentButton.textContent =
+            tabWidth === 1 ? "Spaces: 1" : `Spaces: ${tabWidth}`;
+    }
+    if (viewport.rawAutoFormatIndicator) {
+        viewport.rawAutoFormatIndicator.hidden = readOnly;
+        viewport.rawAutoFormatIndicator.textContent = autoFormat
+            ? "Auto-format on"
+            : "Auto-format off";
+    }
+    if (viewport.rawStatusDot) {
+        viewport.rawStatusDot.classList?.toggle("raw-status-dot-readonly", readOnly);
+        viewport.rawStatusDot.classList?.toggle("raw-status-dot-dirty", !readOnly && dirty);
+    }
     if (viewport.rawNote) {
-        const readOnly = !state.editMode;
         if (rawLocked) {
             viewport.rawNote.textContent = readOnly
                 ? "Invalid .nom syntax. Raw mode is locked until errors are fixed. Switch to Edit mode to repair."
-                : "Invalid .nom syntax. Saving is allowed; Raw mode unlocks once all errors are fixed.";
+                : "Invalid .nom syntax. Fix errors or press Save (Ctrl+S) to persist raw text.";
+        } else if (readOnly) {
+            viewport.rawNote.textContent =
+                "Read-only .nom source. Switch to Edit mode to make changes.";
+        } else if (dirty) {
+            viewport.rawNote.textContent =
+                "Unsaved raw .nom changes. Press Save (Ctrl+S) to persist.";
         } else {
-            viewport.rawNote.textContent = readOnly
-                ? "Read-only .nom source. Switch to Edit mode to make changes."
-                : "Canonical plain-text .nom file on disk. Changes parse and save automatically.";
+            viewport.rawNote.textContent = autoFormat
+                ? "Valid .nom source. Press Save (Ctrl+S) to format and write changes."
+                : "Valid .nom source. Press Save (Ctrl+S) to write changes.";
         }
-    }
-    if (options.scrollToError && diagnostic !== null) {
-        scrollRawErrorIntoView(viewport, diagnostic);
     }
 }
 

@@ -663,10 +663,16 @@ fn parse_plugin_item(
             Ok(())
         }
         "sync" => {
+            if builder.sync.is_some() {
+                return Err(PluginError::ManifestUnexpectedToken { line });
+            }
             builder.sync = Some(parse_sync_block(cursor)?);
             Ok(())
         }
         "ui" => {
+            if builder.ui.is_some() {
+                return Err(PluginError::ManifestUnexpectedToken { line });
+            }
             builder.ui = Some(parse_ui_block(cursor)?);
             Ok(())
         }
@@ -680,6 +686,9 @@ fn parse_plugin_item(
             Ok(())
         }
         "wasm" => {
+            if builder.wasm.is_some() {
+                return Err(PluginError::ManifestUnexpectedToken { line });
+            }
             builder.wasm = Some(parse_wasm_block(cursor)?);
             Ok(())
         }
@@ -1120,6 +1129,8 @@ plugin "deep" {
             ".hidden/mod.wasm",
             "C:/plugin/mod.wasm",
             "ui/bad\0.js",
+            "ui/bad\u{0085}.js",
+            "ui/bad\u{202E}.js",
         ] {
             assert!(
                 matches!(
@@ -1127,6 +1138,44 @@ plugin "deep" {
                     Err(PluginError::InvalidRelativePath)
                 ),
                 "expected rejection for `{unsafe_path:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_rejects_duplicate_singleton_sections() {
+        for duplicate_manifest in [
+            r#"
+plugin "dup-ui" {
+    name "Dup UI"
+    version "0.1.0"
+    ui { entry "ui/a.js" }
+    ui { entry "ui/b.js" }
+}
+"#,
+            r#"
+plugin "dup-sync" {
+    name "Dup Sync"
+    version "0.1.0"
+    sync { strategy "ignore" }
+    sync { strategy "binary_atomic" }
+}
+"#,
+            r#"
+plugin "dup-wasm" {
+    name "Dup WASM"
+    version "0.1.0"
+    wasm { path "a.wasm" mode "optional" }
+    wasm { path "b.wasm" mode "optional" }
+}
+"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_plugin_manifest(duplicate_manifest),
+                    Err(PluginError::ManifestUnexpectedToken { .. })
+                ),
+                "duplicate singleton block must be rejected"
             );
         }
     }

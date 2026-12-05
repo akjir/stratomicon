@@ -288,7 +288,7 @@ test("Display mode renders selectable links that copy display text and omits mut
     }
 });
 
-test("Raw toggle works independently in Display (read-only copyable) and Edit (editable auto-save) modes", async () => {
+test("Raw toggle works independently in Display (read-only copyable) and Edit (manual-save) modes", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
     const { copied, globalObject } = createClipboardGlobal();
@@ -353,12 +353,26 @@ test("Raw toggle works independently in Display (read-only copyable) and Edit (e
         assert.equal(rawEditor.getAttribute("aria-readonly"), "false");
         assert.equal(rawEditor.classList.contains("raw-nom-editor-readonly"), false);
 
-        // Faulty .nom can be saved when switching Edit -> Display, keeping Raw locked and error highlighted
+        // Unsaved Raw Edit changes refuse silent auto-save when switching Edit -> Display
         rawEditor.value = 'document "doc-welcome" {\n    BROKEN_SYNTAX\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
+        const rawSaveButton = documentObject.getElementById("raw-save-button");
+        assert.equal(rawSaveButton.disabled, false, "Save button must enable when Raw buffer is dirty");
         modeToggleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        assert.equal(
+            transport.calls.saveRawNomFile.length,
+            0,
+            "Switching modes in Raw Edit mode must not silently auto-save"
+        );
+        assert.equal(modeToggleButton.dataset.mode, "edit");
+
+        // Clicking Save persists faulty .nom, locking Raw and highlighting the error, then Edit -> Display works
+        rawSaveButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         assert.equal(transport.calls.saveRawNomFile.length, 1);
+        modeToggleButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         assert.equal(modeToggleButton.textContent, "Edit");
         assert.equal(modeToggleButton.dataset.mode, "display");
         assert.equal(rawPane.hidden, false, "Invalid .nom must remain in Raw mode");
@@ -378,11 +392,13 @@ test("Raw toggle works independently in Display (read-only copyable) and Edit (e
         assert.equal(rawPane.hidden, false);
         assert.equal(displayPane.hidden, true);
 
-        // Switching back to Edit, fixing syntax, and clicking Display saves cleanly and unlocks Raw
+        // Switching back to Edit, fixing syntax, clicking Save, and clicking Display saves cleanly and unlocks Raw
         modeToggleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n    tags "saved"\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
+        rawSaveButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         modeToggleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(transport.calls.saveRawNomFile.length, 2);

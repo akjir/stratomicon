@@ -353,7 +353,7 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
         assert.equal(rawEditor.value, updatedBroken);
         assert.equal(modeRawButton.disabled, true);
 
-        // 5. Fix syntax -> live validation clears highlight and unlocks Raw mode before auto-save fires
+        // 5. Fix syntax -> live validation clears highlight without auto-saving; leaving requires manual Save
         assert.equal(rawEditor.readOnly, false, "Reopened file preserves active tab Edit mode");
         rawEditor.value = 'document "doc-broken" {\n    kind "note"\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
@@ -362,20 +362,34 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
         assert.equal(
             transport.calls.saveRawNomFile.length,
             1,
-            "Live validation must run before debounced auto-save fires"
+            "Live validation must evaluate syntax without auto-saving"
         );
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
         assert.equal(highlights.querySelector(".raw-error-mark"), null);
         assert.equal(modeRawButton.disabled, false, "Fixing error must unlock Raw mode");
 
+        // Attempting to leave Raw mode before pressing Save guards unsaved edits without auto-saving
         modeRawButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
             transport.calls.saveRawNomFile.length,
-            2,
-            "Leaving Raw mode must save the repaired .nom file"
+            1,
+            "Leaving dirty Raw Edit buffer must not silently auto-save"
         );
-        assert.equal(rawPane.hidden, true, "Clicking unlocked Raw must exit Raw mode");
+        assert.equal(rawPane.hidden, false);
+
+        // Pressing Save persists the repaired .nom file, then leaving Raw exits cleanly
+        documentObject.getElementById("raw-save-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            transport.calls.saveRawNomFile.length,
+            2,
+            "Pressing Save must persist the repaired .nom file"
+        );
+
+        modeRawButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rawPane.hidden, true, "Clicking unlocked Raw after Save must exit Raw mode");
         assert.equal(displayPane.hidden, false);
         assert.equal(documentObject.getElementById("doc-kind-badge").textContent, "Note");
         const recoveredTreeItem = documentObject
@@ -383,6 +397,286 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
             .querySelectorAll(".tree-file-item")
             .find((item) => item.dataset.docId === "doc-broken");
         assert.ok(recoveredTreeItem, "Repaired .nom must return to indexed tree entries without ERR badge");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump, Tab/Shift+Tab/Enter/brace indent, Format, Revert, and Raw context menu", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        autoSaveDebounceMs: 20,
+        documentObject,
+        globalObject: createTestGlobal(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const rawFrame = documentObject.getElementById("raw-editor-frame");
+        const topBar = documentObject.getElementById("raw-editor-top-bar");
+        const errorBanner = documentObject.getElementById("raw-error-banner");
+        const errorLocation = documentObject.getElementById("raw-error-location");
+        const errorJumpButton = documentObject.getElementById("raw-error-jump-button");
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        const saveButton = documentObject.getElementById("raw-save-button");
+        const formatButton = documentObject.getElementById("raw-format-button");
+        const revertButton = documentObject.getElementById("raw-revert-button");
+        const dirtyBadge = documentObject.getElementById("raw-dirty-badge");
+        const lineNumbersList = documentObject.getElementById("raw-line-numbers-list");
+
+        // Error overlay lives inside fixed-height #raw-editor-top-bar inside #raw-editor-frame (zero layout shift)
+        assert.equal(errorBanner.parentNode, topBar);
+        assert.equal(topBar.parentNode, rawFrame);
+        assert.equal(errorBanner.hidden, true);
+        assert.equal(saveButton.disabled, true);
+        assert.equal(revertButton.disabled, true);
+        assert.equal(dirtyBadge.textContent, "Saved");
+
+        // Tab inserts 4 spaces by default and prevents focus loss; Shift+Tab outdents back to clean
+        const kindOffset = rawEditor.value.indexOf("kind");
+        rawEditor.setSelectionRange(kindOffset, kindOffset);
+        let tabPrevented = false;
+        rawEditor.dispatchEvent({
+            key: "Tab",
+            preventDefault() {
+                tabPrevented = true;
+            },
+            type: "keydown",
+        });
+        assert.equal(tabPrevented, true);
+        assert.equal(rawEditor.value, 'document "doc-welcome" {\n        kind "note"\n}\n');
+        assert.equal(rawEditor.selectionStart, kindOffset + 4);
+        assert.equal(dirtyBadge.textContent, "Unsaved");
+        assert.equal(saveButton.disabled, false);
+        assert.equal(revertButton.disabled, false);
+
+        rawEditor.dispatchEvent({
+            key: "Tab",
+            preventDefault() {},
+            shiftKey: true,
+            type: "keydown",
+        });
+        assert.equal(rawEditor.value, 'document "doc-welcome" {\n    kind "note"\n}\n');
+        assert.equal(rawEditor.selectionStart, kindOffset);
+        assert.equal(dirtyBadge.textContent, "Saved");
+        assert.equal(saveButton.disabled, true);
+
+        // Brace-aware Enter and closing brace outdent work with active-line gutter highlight
+        const braceText = 'document "doc-welcome" {';
+        rawEditor.value = braceText;
+        rawEditor.setSelectionRange(braceText.length, braceText.length);
+        rawEditor.dispatchEvent({
+            key: "Enter",
+            preventDefault() {},
+            type: "keydown",
+        });
+        assert.equal(rawEditor.value, 'document "doc-welcome" {\n    ');
+        assert.equal(
+            lineNumbersList.childNodes[1].classList.contains("raw-line-number-active"),
+            true,
+            "Active caret line must highlight in the gutter"
+        );
+
+        rawEditor.dispatchEvent({
+            key: "}",
+            preventDefault() {},
+            type: "keydown",
+        });
+        assert.equal(rawEditor.value, 'document "doc-welcome" {\n}');
+
+        // Live validation flags errors inside the top bar overlay without saving to disk
+        rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n    BROKEN_SYNTAX\n}\n';
+        rawEditor.dispatchEvent({ type: "input" });
+        await waitMs(110);
+        assert.equal(transport.calls.saveRawNomFile.length, 0);
+        assert.equal(errorBanner.hidden, false);
+        assert.equal(errorLocation.textContent, "Line 3, Col 5");
+        assert.equal(errorJumpButton.hidden, false);
+
+        // Clicking Go to error selects the exact broken token and shows selection count
+        errorJumpButton.dispatchEvent({ type: "click" });
+        assert.equal(
+            rawEditor.value.slice(rawEditor.selectionStart, rawEditor.selectionEnd),
+            "BROKEN_SYNTAX"
+        );
+        assert.ok(
+            documentObject.getElementById("raw-cursor-position").textContent.includes("(13 sel)")
+        );
+
+        // Raw Edit right-click context menu exposes Save, Format .nom, Revert changes, Go to error, Editor settings
+        rawEditor.dispatchEvent({ clientX: 240, clientY: 180, type: "contextmenu" });
+        const menuLabels = documentObject.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item")
+            .map((item) => item.textContent);
+        assert.ok(menuLabels.some((label) => label.includes("Save")));
+        assert.ok(menuLabels.some((label) => label.includes("Format .nom")));
+        assert.ok(menuLabels.some((label) => label.includes("Revert changes")));
+        assert.ok(menuLabels.some((label) => label.includes("Go to error")));
+        assert.ok(menuLabels.some((label) => label.includes("Editor settings")));
+
+        // Format button and Shift+Alt+F format messy .nom cleanly in-buffer without saving yet
+        const messySource = 'document "doc-welcome" {\nkind   "note"\nblock "b1" text { body "Hi" }\n}';
+        rawEditor.value = messySource;
+        rawEditor.dispatchEvent({ type: "input" });
+        formatButton.dispatchEvent({ type: "click" });
+        assert.equal(
+            rawEditor.value,
+            'document "doc-welcome" {\n    kind "note"\n\n    block "b1" text {\n        body "Hi"\n    }\n}\n'
+        );
+        assert.equal(transport.calls.saveRawNomFile.length, 0);
+
+        rawEditor.value = messySource;
+        rawEditor.dispatchEvent({
+            altKey: true,
+            key: "F",
+            preventDefault() {},
+            shiftKey: true,
+            type: "keydown",
+        });
+        assert.equal(
+            rawEditor.value,
+            'document "doc-welcome" {\n    kind "note"\n\n    block "b1" text {\n        body "Hi"\n    }\n}\n'
+        );
+        assert.equal(transport.calls.saveRawNomFile.length, 0);
+
+        // Revert restores lastSavedRawSource and clears dirty state
+        revertButton.dispatchEvent({ type: "click" });
+        assert.equal(rawEditor.value, 'document "doc-welcome" {\n    kind "note"\n}\n');
+        assert.equal(dirtyBadge.textContent, "Saved");
+        assert.equal(saveButton.disabled, true);
+        assert.equal(revertButton.disabled, true);
+
+        // Ctrl+S persists and auto-formats valid raw .nom edits while visibilitychange does not
+        rawEditor.value = 'document "doc-welcome" {\nkind   "note"\ntags "ctrl"\n}\n';
+        rawEditor.dispatchEvent({ type: "input" });
+        documentObject.visibilityState = "hidden";
+        documentObject.dispatchEvent({ type: "visibilitychange" });
+        documentObject.visibilityState = "visible";
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveRawNomFile.length, 0);
+
+        documentObject.dispatchEvent({
+            ctrlKey: true,
+            key: "s",
+            preventDefault() {},
+            type: "keydown",
+        });
+        await flushMicrotasks();
+        assert.equal(transport.calls.saveRawNomFile.length, 1);
+        assert.equal(
+            rawEditor.value,
+            'document "doc-welcome" {\n    kind "note"\n    tags "ctrl"\n}\n'
+        );
+        assert.equal(dirtyBadge.textContent, "Saved");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Editor settings configure tab width, auto-format on save, and smart auto-indent via config.nom", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        autoSaveDebounceMs: 20,
+        documentObject,
+        globalObject: createTestGlobal(),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const rawFrame = documentObject.getElementById("raw-editor-frame");
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        const indentButton = documentObject.getElementById("raw-indent-button");
+        const autoFormatIndicator = documentObject.getElementById("raw-autoformat-indicator");
+        const saveButton = documentObject.getElementById("raw-save-button");
+
+        assert.equal(indentButton.textContent, "Spaces: 4");
+        assert.equal(autoFormatIndicator.textContent, "Auto-format on");
+        assert.equal(rawFrame.style.getPropertyValue("--raw-tab-size"), "4");
+
+        // Clicking Spaces: 4 opens Settings directly to the Editor tab
+        indentButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("settings-modal").hidden, false);
+        const editorTab = documentObject.getElementById("settings-tab-editor");
+        const editorPane = documentObject.getElementById("settings-pane-editor");
+        assert.ok(editorTab, "Settings modal must expose the Editor section tab");
+        assert.equal(editorPane.hidden, false);
+
+        // Change tab width to 2 spaces -> persists to config.nom and updates Raw editor live
+        const tabWidthSelect = documentObject.getElementById("settings-editor-tab-width");
+        tabWidthSelect.value = "2";
+        tabWidthSelect.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+
+        assert.deepEqual(transport.calls.pluginSetConfigOption[0], {
+            key: "tab_width",
+            pluginId: "app-base",
+            scope: { kind: "module", name: "editor" },
+            value: 2,
+        });
+        assert.equal(indentButton.textContent, "Spaces: 2");
+        assert.equal(rawFrame.style.getPropertyValue("--raw-tab-size"), "2");
+
+        // Tab inserts 2 spaces and Save auto-formats using 2-space indentation
+        const messySource = 'document "doc-welcome" {\nkind "note"\nblock "b1" text {\nbody "Hi"\n}\n}\n';
+        rawEditor.value = messySource;
+        rawEditor.setSelectionRange(rawEditor.value.indexOf("kind"), rawEditor.value.indexOf("kind"));
+        rawEditor.dispatchEvent({ key: "Tab", preventDefault() {}, type: "keydown" });
+        assert.ok(rawEditor.value.includes('\n  kind "note"'));
+
+        saveButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            rawEditor.value,
+            'document "doc-welcome" {\n  kind "note"\n\n  block "b1" text {\n    body "Hi"\n  }\n}\n'
+        );
+
+        // Disable auto-format on save -> Save preserves raw unformatted text verbatim
+        const autoFormatToggle = documentObject.getElementById("settings-editor-auto-format");
+        autoFormatToggle.checked = false;
+        autoFormatToggle.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.equal(autoFormatIndicator.textContent, "Auto-format off");
+
+        const unformattedRaw = 'document "doc-welcome" {\nkind   "note"\n}\n';
+        rawEditor.value = unformattedRaw;
+        rawEditor.dispatchEvent({ type: "input" });
+        saveButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(rawEditor.value, unformattedRaw);
+
+        // Disable smart auto-indent -> Enter does not intercept default newline insertion
+        const autoIndentToggle = documentObject.getElementById("settings-editor-auto-indent");
+        autoIndentToggle.checked = false;
+        autoIndentToggle.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+
+        rawEditor.value = 'document "doc-welcome" {';
+        rawEditor.setSelectionRange(rawEditor.value.length, rawEditor.value.length);
+        let enterPrevented = false;
+        rawEditor.dispatchEvent({
+            key: "Enter",
+            preventDefault() {
+                enterPrevented = true;
+            },
+            type: "keydown",
+        });
+        assert.equal(enterPrevented, false);
     } finally {
         app.dispose();
     }

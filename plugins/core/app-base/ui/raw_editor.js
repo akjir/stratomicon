@@ -6,12 +6,15 @@
  * scroll synchronization, and Raw mode lock state.
  */
 
+import { normalizeTabWidth } from "./raw_editor_editing.js";
+
 export const RAW_EDITOR_LINE_HEIGHT_PX = 21;
 
 const LINE_NUMBER_IN_MESSAGE_PATTERN = /\(line\s+(\d+)\)/i;
 
 /**
  * @typedef {{
+ *   activeLine: number,
  *   errorEndLine: number,
  *   errorStartLine: number,
  *   lineCount: number,
@@ -28,22 +31,39 @@ const LINE_NUMBER_IN_MESSAGE_PATTERN = /\(line\s+(\d+)\)/i;
  */
 
 /**
- * Builds the framed Raw `.nom` editor DOM with a synchronized line-number gutter and highlight backdrop.
+ * Builds the framed Raw `.nom` editor DOM with a fixed-height zero-shift top status/error bar,
+ * synchronized line-number gutter, and highlight backdrop.
  * @param {Document} documentObject DOM document factory.
  * @returns {{
+ *   rawAutoFormatIndicator: HTMLSpanElement,
  *   rawEditorBackdrop: HTMLDivElement,
+ *   rawEditorBody: HTMLDivElement,
  *   rawEditorFrame: HTMLDivElement,
  *   rawEditorHighlights: HTMLDivElement,
  *   rawEditorStage: HTMLDivElement,
+ *   rawEditorTopBar: HTMLDivElement,
+ *   rawErrorBanner: HTMLDivElement,
+ *   rawErrorJumpButton: HTMLButtonElement,
+ *   rawErrorLocation: HTMLSpanElement,
+ *   rawErrorMessage: HTMLSpanElement,
  *   rawLineNumbers: HTMLDivElement,
  *   rawLineNumbersList: HTMLDivElement,
  *   rawNomEditor: HTMLTextAreaElement,
+ *   rawNote: HTMLSpanElement,
+ *   rawStatusDot: HTMLSpanElement,
+ *   rawStatusStrip: HTMLDivElement,
  * }}
  */
 export function buildRawEditorDom(documentObject) {
     const rawEditorFrame = documentObject.createElement("div");
     rawEditorFrame.className = "raw-editor-frame";
     rawEditorFrame.id = "raw-editor-frame";
+
+    const topBarParts = buildRawEditorTopBarDom(documentObject);
+
+    const rawEditorBody = documentObject.createElement("div");
+    rawEditorBody.className = "raw-editor-body";
+    rawEditorBody.id = "raw-editor-body";
 
     const rawLineNumbers = documentObject.createElement("div");
     rawLineNumbers.className = "raw-line-numbers";
@@ -79,17 +99,29 @@ export function buildRawEditorDom(documentObject) {
 
     rawEditorStage.appendChild(rawEditorBackdrop);
     rawEditorStage.appendChild(rawNomEditor);
-    rawEditorFrame.appendChild(rawLineNumbers);
-    rawEditorFrame.appendChild(rawEditorStage);
+    rawEditorBody.appendChild(rawLineNumbers);
+    rawEditorBody.appendChild(rawEditorStage);
+    rawEditorFrame.appendChild(topBarParts.rawEditorTopBar);
+    rawEditorFrame.appendChild(rawEditorBody);
 
     return {
+        rawAutoFormatIndicator: topBarParts.rawAutoFormatIndicator,
         rawEditorBackdrop,
+        rawEditorBody,
         rawEditorFrame,
         rawEditorHighlights,
         rawEditorStage,
+        rawEditorTopBar: topBarParts.rawEditorTopBar,
+        rawErrorBanner: topBarParts.rawErrorBanner,
+        rawErrorJumpButton: topBarParts.rawErrorJumpButton,
+        rawErrorLocation: topBarParts.rawErrorLocation,
+        rawErrorMessage: topBarParts.rawErrorMessage,
         rawLineNumbers,
         rawLineNumbersList,
         rawNomEditor,
+        rawNote: topBarParts.rawNote,
+        rawStatusDot: topBarParts.rawStatusDot,
+        rawStatusStrip: topBarParts.rawStatusStrip,
     };
 }
 
@@ -127,6 +159,30 @@ export function isRawModeLocked(state, isDirty = false) {
         return true;
     }
     return state.activeInvalidNom !== null && state.activeInvalidNom !== undefined && !isDirty;
+}
+
+/**
+ * Focuses the Raw `.nom` textarea, selects the active diagnostic span, and scrolls it into view.
+ * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
+ * @param {NomDiagnostic | null | undefined} diagnostic Active diagnostic, if any.
+ * @returns {boolean}
+ */
+export function jumpToRawDiagnostic(viewport, diagnostic) {
+    const textarea = viewport?.rawNomEditor ?? null;
+    if (!textarea || !diagnostic) {
+        return false;
+    }
+    const textLength = typeof textarea.value === "string" ? textarea.value.length : 0;
+    const startOffset = clampPositiveInteger(diagnostic.startOffset ?? 0, 0, textLength);
+    const endOffset = clampPositiveInteger(diagnostic.endOffset ?? startOffset, startOffset, textLength);
+    if (typeof textarea.focus === "function") {
+        textarea.focus();
+    }
+    if (typeof textarea.setSelectionRange === "function") {
+        textarea.setSelectionRange(startOffset, endOffset);
+    }
+    scrollRawErrorIntoView(viewport, diagnostic);
+    return true;
 }
 
 /**
@@ -249,6 +305,72 @@ export function syncRawEditorScroll(viewport) {
 }
 
 /**
+ * Synchronizes the CSS `--raw-tab-size` variable on the Raw editor frame so textarea and backdrop match.
+ * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
+ * @param {number} tabWidth Configured tab width in spaces (`1..=8`).
+ */
+export function syncRawEditorTabSize(viewport, tabWidth) {
+    const normalized = normalizeTabWidth(tabWidth);
+    const frameStyle = viewport?.rawEditorFrame?.style ?? null;
+    if (frameStyle && typeof frameStyle.setProperty === "function") {
+        frameStyle.setProperty("--raw-tab-size", String(normalized));
+    }
+}
+
+/**
+ * Updates the zero-shift in-frame error overlay without altering frame or text layout geometry.
+ * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
+ * @param {NomDiagnostic | null | undefined} diagnostic Active structured `.nom` diagnostic or `null`.
+ * @param {string | null} [fallbackMessage] Optional non-structured error message when `diagnostic` is absent.
+ */
+export function syncRawErrorOverlay(viewport, diagnostic, fallbackMessage = null) {
+    const banner = viewport?.rawErrorBanner ?? null;
+    if (!banner) {
+        return;
+    }
+    const message = diagnostic?.message ?? (typeof fallbackMessage === "string" ? fallbackMessage : "");
+    if (!message) {
+        banner.hidden = true;
+        banner.title = "";
+        if (viewport.rawErrorLocation) {
+            viewport.rawErrorLocation.textContent = "";
+            viewport.rawErrorLocation.hidden = true;
+        }
+        if (viewport.rawErrorMessage) {
+            viewport.rawErrorMessage.textContent = "";
+        } else {
+            banner.textContent = "";
+        }
+        if (viewport.rawErrorJumpButton) {
+            viewport.rawErrorJumpButton.hidden = true;
+        }
+        return;
+    }
+
+    const hasCoordinates =
+        diagnostic !== null &&
+        diagnostic !== undefined &&
+        Number.isFinite(diagnostic.startLine) &&
+        Number.isFinite(diagnostic.startColumn);
+    if (viewport.rawErrorLocation) {
+        viewport.rawErrorLocation.textContent = hasCoordinates
+            ? `Line ${diagnostic.startLine}, Col ${diagnostic.startColumn}`
+            : "Error";
+        viewport.rawErrorLocation.hidden = false;
+    }
+    if (viewport.rawErrorMessage) {
+        viewport.rawErrorMessage.textContent = message;
+    } else {
+        banner.textContent = message;
+    }
+    if (viewport.rawErrorJumpButton) {
+        viewport.rawErrorJumpButton.hidden = !hasCoordinates;
+    }
+    banner.title = message;
+    banner.hidden = false;
+}
+
+/**
  * Renders or clears the exact error-line and `<mark>` error-range highlight inside the Raw editor backdrop.
  * @param {Document} documentObject DOM document factory.
  * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
@@ -301,15 +423,23 @@ export function syncRawErrorHighlight(documentObject, viewport, text, diagnostic
 }
 
 /**
- * Updates the synchronized Raw `.nom` line-number gutter, marking lines covered by `diagnostic`.
+ * Updates the synchronized Raw `.nom` line-number gutter, marking active and error lines.
  * Skips DOM rebuilding when line count and highlighted line range are unchanged.
  * @param {Document} documentObject DOM document factory.
  * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
  * @param {string} text Current raw `.nom` editor text.
  * @param {NomDiagnostic | null | undefined} diagnostic Active `.nom` diagnostic or `null`.
  * @param {RawLineNumbersCache | null | undefined} [cache] Optional mutable cache avoiding redundant rebuilds.
+ * @param {number} [activeLine] Optional one-based active caret line number (`0` when unfocused/omitted).
  */
-export function syncRawLineNumbers(documentObject, viewport, text, diagnostic, cache = null) {
+export function syncRawLineNumbers(
+    documentObject,
+    viewport,
+    text,
+    diagnostic,
+    cache = null,
+    activeLine = 0
+) {
     if (!viewport?.rawLineNumbersList) {
         return;
     }
@@ -320,6 +450,10 @@ export function syncRawLineNumbers(documentObject, viewport, text, diagnostic, c
     const errorEndLine = diagnostic
         ? clampPositiveInteger(diagnostic.endLine, errorStartLine, lineCount)
         : 0;
+    const normalizedActiveLine =
+        Number.isFinite(activeLine) && activeLine >= 1 && activeLine <= lineCount
+            ? Math.floor(activeLine)
+            : 0;
     const currentChildCount = viewport.rawLineNumbersList.childNodes?.length ?? 0;
 
     if (
@@ -330,11 +464,14 @@ export function syncRawLineNumbers(documentObject, viewport, text, diagnostic, c
         cache.errorEndLine === errorEndLine &&
         currentChildCount === lineCount
     ) {
+        updateActiveLineClass(viewport.rawLineNumbersList, cache.activeLine ?? 0, normalizedActiveLine);
+        cache.activeLine = normalizedActiveLine;
         syncRawEditorScroll(viewport);
         return;
     }
 
     if (cache !== null && cache !== undefined) {
+        cache.activeLine = normalizedActiveLine;
         cache.lineCount = lineCount;
         cache.errorStartLine = errorStartLine;
         cache.errorEndLine = errorEndLine;
@@ -345,9 +482,15 @@ export function syncRawLineNumbers(documentObject, viewport, text, diagnostic, c
         const lineElement = documentObject.createElement("div");
         const isErrorLine =
             errorStartLine > 0 && lineNumber >= errorStartLine && lineNumber <= errorEndLine;
-        lineElement.className = isErrorLine
-            ? "raw-line-number raw-line-number-error"
-            : "raw-line-number";
+        const isActiveLine = normalizedActiveLine === lineNumber;
+        const classes = ["raw-line-number"];
+        if (isActiveLine) {
+            classes.push("raw-line-number-active");
+        }
+        if (isErrorLine) {
+            classes.push("raw-line-number-error");
+        }
+        lineElement.className = classes.join(" ");
         lineElement.setAttribute("data-line", String(lineNumber));
         if (isErrorLine) {
             lineElement.setAttribute("data-error-line", "true");
@@ -361,6 +504,91 @@ export function syncRawLineNumbers(documentObject, viewport, text, diagnostic, c
         viewport.rawLineNumbers.dataset.lineCount = String(lineCount);
     }
     syncRawEditorScroll(viewport);
+}
+
+/**
+ * Builds the fixed-height top status bar and absolute in-frame error overlay inside `.raw-editor-frame`.
+ * @param {Document} documentObject DOM document factory.
+ * @returns {{
+ *   rawAutoFormatIndicator: HTMLSpanElement,
+ *   rawEditorTopBar: HTMLDivElement,
+ *   rawErrorBanner: HTMLDivElement,
+ *   rawErrorJumpButton: HTMLButtonElement,
+ *   rawErrorLocation: HTMLSpanElement,
+ *   rawErrorMessage: HTMLSpanElement,
+ *   rawNote: HTMLSpanElement,
+ *   rawStatusDot: HTMLSpanElement,
+ *   rawStatusStrip: HTMLDivElement,
+ * }}
+ */
+function buildRawEditorTopBarDom(documentObject) {
+    const rawEditorTopBar = documentObject.createElement("div");
+    rawEditorTopBar.className = "raw-editor-top-bar";
+    rawEditorTopBar.id = "raw-editor-top-bar";
+
+    const rawStatusStrip = documentObject.createElement("div");
+    rawStatusStrip.className = "raw-status-strip";
+    rawStatusStrip.id = "raw-status-strip";
+
+    const statusLeft = documentObject.createElement("div");
+    statusLeft.className = "raw-status-left";
+    const rawStatusDot = documentObject.createElement("span");
+    rawStatusDot.className = "raw-status-dot";
+    rawStatusDot.setAttribute("aria-hidden", "true");
+    const rawNote = documentObject.createElement("span");
+    rawNote.className = "muted-note raw-status-text";
+    rawNote.id = "raw-mode-note";
+    rawNote.textContent = "Read-only .nom source. Switch to Edit mode to make changes.";
+    statusLeft.append(rawStatusDot, rawNote);
+
+    const rawAutoFormatIndicator = documentObject.createElement("span");
+    rawAutoFormatIndicator.className = "raw-status-tag";
+    rawAutoFormatIndicator.id = "raw-autoformat-indicator";
+    rawAutoFormatIndicator.textContent = "Auto-format on";
+    rawAutoFormatIndicator.hidden = true;
+
+    rawStatusStrip.append(statusLeft, rawAutoFormatIndicator);
+
+    const rawErrorBanner = documentObject.createElement("div");
+    rawErrorBanner.className = "raw-error-overlay";
+    rawErrorBanner.id = "raw-error-banner";
+    rawErrorBanner.setAttribute("role", "alert");
+    rawErrorBanner.hidden = true;
+
+    const errorDot = documentObject.createElement("span");
+    errorDot.className = "raw-error-dot";
+    errorDot.setAttribute("aria-hidden", "true");
+
+    const rawErrorLocation = documentObject.createElement("span");
+    rawErrorLocation.className = "raw-error-loc-badge";
+    rawErrorLocation.id = "raw-error-location";
+    rawErrorLocation.hidden = true;
+
+    const rawErrorMessage = documentObject.createElement("span");
+    rawErrorMessage.className = "raw-error-message";
+    rawErrorMessage.id = "raw-error-message";
+
+    const rawErrorJumpButton = documentObject.createElement("button");
+    rawErrorJumpButton.type = "button";
+    rawErrorJumpButton.className = "btn btn-xs raw-error-jump-btn";
+    rawErrorJumpButton.id = "raw-error-jump-button";
+    rawErrorJumpButton.textContent = "Go to error";
+    rawErrorJumpButton.hidden = true;
+
+    rawErrorBanner.append(errorDot, rawErrorLocation, rawErrorMessage, rawErrorJumpButton);
+    rawEditorTopBar.append(rawStatusStrip, rawErrorBanner);
+
+    return {
+        rawAutoFormatIndicator,
+        rawEditorTopBar,
+        rawErrorBanner,
+        rawErrorJumpButton,
+        rawErrorLocation,
+        rawErrorMessage,
+        rawNote,
+        rawStatusDot,
+        rawStatusStrip,
+    };
 }
 
 /**
@@ -444,4 +672,26 @@ function extractSingleLine(text, targetLine) {
     const rawLine = nextNewline === -1 ? source.slice(lineStart) : source.slice(lineStart, nextNewline);
     const lineText = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     return { lineStartOffset: lineStart, lineText };
+}
+
+/**
+ * Updates the `.raw-line-number-active` highlight class in O(1) without rebuilding gutter DOM nodes.
+ * @param {HTMLElement} listElement Line numbers list container.
+ * @param {number} previousLine Previous active 1-based line number (`0` if none).
+ * @param {number} nextLine Next active 1-based line number (`0` if none).
+ */
+function updateActiveLineClass(listElement, previousLine, nextLine) {
+    if (previousLine === nextLine) {
+        return;
+    }
+    if (previousLine >= 1 && previousLine <= listElement.childNodes.length) {
+        /** @type {HTMLElement | undefined} */ (
+            listElement.childNodes[previousLine - 1]
+        )?.classList?.remove("raw-line-number-active");
+    }
+    if (nextLine >= 1 && nextLine <= listElement.childNodes.length) {
+        /** @type {HTMLElement | undefined} */ (
+            listElement.childNodes[nextLine - 1]
+        )?.classList?.add("raw-line-number-active");
+    }
 }

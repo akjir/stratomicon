@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::config::ConfigScope;
+use crate::config_types::ConfigScope;
 use crate::error::CoreError;
 use crate::model::{DocumentKind, IndexStats};
 

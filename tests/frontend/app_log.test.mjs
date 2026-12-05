@@ -192,6 +192,19 @@ function createLoggingHarnessTransport(plugins) {
             recordedPluginEvents.push({ event, fields, level, message, pluginId });
             return { recorded: Boolean(configModules.logging.enabled) };
         },
+        async pluginSetConfigOption(pluginId, key, value, scope = null) {
+            const targetName = scope?.name ?? pluginId;
+            configModules[targetName] = { ...(configModules[targetName] ?? {}), [key]: value };
+            if (targetName === "logging" && key === "enabled") {
+                if (value) {
+                    seedSampleLines();
+                } else {
+                    lines = [];
+                    revision += 1;
+                }
+            }
+            return structuredClone(configModules[targetName]);
+        },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return `mock-plugin://${pluginId}/${assetPath}`;
         },
@@ -228,7 +241,7 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
             id: "app-log",
             name: "Diagnostic logs",
             origin: "core",
-            permissions: ["config:read", "log:read", "log:manage"],
+            permissions: ["config:read", "config:write", "log:read", "log:manage"],
             required: false,
             riskLevel: "medium",
             status: "active",

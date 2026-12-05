@@ -114,7 +114,7 @@ export async function activate(context) {
         if (!viewerController.isMounted() || !state.loggingEnabled) {
             return;
         }
-        if (typeof transport?.subscribeEvents === "function") {
+        if (transport?.hasEventStream) {
             return;
         }
         if (typeof globalObject.setInterval === "function") {
@@ -225,20 +225,18 @@ export async function activate(context) {
     };
 
     const handleUpdateLoggingOption = async (key, value, successMessage) => {
-        if (typeof transport?.setConfigOption !== "function") {
+        if (typeof context.config?.setOption !== "function") {
             return;
         }
         try {
-            const updatedConfiguration = await transport.setConfigOption(
-                { kind: "module", name: "logging" },
-                key,
-                value
-            );
-            applyLoggingConfigSection(updatedConfiguration?.modules?.logging);
+            const updatedSection = await context.config.setOption(key, value, {
+                kind: "module",
+                name: "logging",
+            });
+            applyLoggingConfigSection(updatedSection);
             await refreshSnapshot({ silent: true });
             settingsController.sync();
             if (typeof shell.emit === "function") {
-                shell.emit("config:changed", updatedConfiguration);
                 shell.emit("logging:changed", { ...state.loggingConfiguration });
             }
             shell.setStatus(successMessage, "success");

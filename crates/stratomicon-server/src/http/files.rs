@@ -41,6 +41,31 @@ struct PluginMoveVaultFileBody {
     plugin_id: String,
 }
 
+/// Request wrapper for `POST /api/plugins/files/read-base64`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginReadFileBody {
+    plugin_id: String,
+    relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/files/save-raw-text`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginSaveRawTextBody {
+    content: String,
+    plugin_id: String,
+    relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/sync-rules`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncRulesBody {
+    plugin_id: Option<String>,
+    relative_path: String,
+}
+
 /// Request wrapper for `POST /api/files/save-raw-text`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,16 +108,27 @@ pub(super) fn router() -> Router<ServerState> {
             "/api/plugins/files/move",
             post(handle_plugin_move_vault_file),
         )
+        .route(
+            "/api/plugins/files/read-base64",
+            post(handle_plugin_read_vault_file_base64),
+        )
+        .route(
+            "/api/plugins/files/save-raw-text",
+            post(handle_plugin_save_raw_text),
+        )
         .route("/api/plugins/sync-rules", post(handle_get_sync_rules))
 }
 
-/// Handles `POST /api/plugins/sync-rules`.
+/// Handles `POST /api/plugins/sync-rules`, enforcing `sync:rules` when `pluginId` is supplied.
 async fn handle_get_sync_rules(
     State(state): State<ServerState>,
     body: Bytes,
 ) -> Result<Response, ServerError> {
-    let payload: RelativePathBody = super::parse_json_body(&body)?;
-    let rules = state.get_sync_rules_for(&payload.relative_path)?;
+    let payload: SyncRulesBody = super::parse_json_body(&body)?;
+    let rules = match payload.plugin_id.as_deref() {
+        Some(plugin_id) => state.plugin_get_sync_rules_for(plugin_id, &payload.relative_path)?,
+        None => state.get_sync_rules_for(&payload.relative_path)?,
+    };
     super::log_debug("sync", "Handled POST /api/plugins/sync-rules.");
     Ok(Json(rules).into_response())
 }
@@ -160,6 +196,36 @@ async fn handle_plugin_move_vault_file(
     )?;
     super::log_debug("transport", "Handled POST /api/plugins/files/move.");
     Ok(Json(moved).into_response())
+}
+
+/// Handles `POST /api/plugins/files/read-base64`, enforcing plugin `file:read` permission.
+async fn handle_plugin_read_vault_file_base64(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginReadFileBody = super::parse_json_body(&body)?;
+    let encoded =
+        state.plugin_read_vault_file_base64(&payload.plugin_id, &payload.relative_path)?;
+    super::log_debug("transport", "Handled POST /api/plugins/files/read-base64.");
+    Ok(Json(encoded).into_response())
+}
+
+/// Handles `POST /api/plugins/files/save-raw-text`, enforcing plugin `file:write` permission.
+async fn handle_plugin_save_raw_text(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginSaveRawTextBody = super::parse_json_body(&body)?;
+    let saved = state.plugin_save_raw_text_file(
+        &payload.plugin_id,
+        &payload.relative_path,
+        &payload.content,
+    )?;
+    super::log_debug(
+        "transport",
+        "Handled POST /api/plugins/files/save-raw-text.",
+    );
+    Ok(Json(saved).into_response())
 }
 
 /// Handles `GET /api/files/raw/{*relative_path}`.

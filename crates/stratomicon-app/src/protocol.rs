@@ -7,7 +7,12 @@
 //! - `/plugins/<plugin_id>/<asset_path>` -> read-only plugin UI JS/CSS assets contained in plugin root
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
-use crate::ipc::{AppState, IpcError};
+use stratomicon_library::{
+    has_unsafe_relative_path_pattern, is_valid_identifier, percent_decode_utf8, PercentDecodeError,
+};
+
+use crate::error::IpcError;
+use crate::ipc::AppState;
 
 /// Custom protocol scheme registered by the Tauri v2 shell for plugin assets and vault previews.
 pub const PLUGIN_PROTOCOL_SCHEME: &str = "stratomicon-plugin";
@@ -62,7 +67,9 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
             };
             let plugin_id = percent_decode_path(raw_plugin_id)?;
             let asset_path = percent_decode_path(raw_asset_path)?;
-            if plugin_id.is_empty() || asset_path.is_empty() || has_unsafe_path_pattern(&asset_path)
+            if !is_valid_identifier(&plugin_id)
+                || asset_path.is_empty()
+                || has_unsafe_relative_path_pattern(&asset_path)
             {
                 return Err("Plugin asset path is invalid.");
             }
@@ -73,7 +80,7 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
         }
         "vault" => {
             let relative_path = percent_decode_path(remainder)?;
-            if relative_path.is_empty() || has_unsafe_path_pattern(&relative_path) {
+            if relative_path.is_empty() || has_unsafe_relative_path_pattern(&relative_path) {
                 return Err("Vault file path is invalid.");
             }
             Ok(PluginProtocolRoute::VaultFile { relative_path })
@@ -120,61 +127,13 @@ pub fn resolve_protocol_response(state: &AppState, raw_uri_path: &str) -> Protoc
     }
 }
 
-/// Checks decoded path segments for traversal, backslash, hidden-file, or control-byte smuggling.
-fn has_unsafe_path_pattern(decoded: &str) -> bool {
-    if decoded.contains('\\') || decoded.contains(':') || decoded.as_bytes().contains(&0) {
-        return true;
-    }
-    for segment in decoded.split('/') {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.starts_with('.')
-            || segment.bytes().any(|byte| byte < 0x20 || byte == 0x7F)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Converts a hex ASCII digit byte to its 0..=15 nibble value.
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Percent-decodes a URI path segment string while rejecting malformed escapes and null bytes.
 fn percent_decode_path(raw: &str) -> Result<String, &'static str> {
-    let bytes = raw.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index: usize = 0;
-
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let Some(high) = bytes.get(index + 1).copied().and_then(hex_nibble) else {
-                return Err("Malformed percent-encoding in URI.");
-            };
-            let Some(low) = bytes.get(index + 2).copied().and_then(hex_nibble) else {
-                return Err("Malformed percent-encoding in URI.");
-            };
-            let decoded_byte = (high << 4) | low;
-            if decoded_byte == 0 {
-                return Err("Null byte rejected in URI.");
-            }
-            output.push(decoded_byte);
-            index += 3;
-        } else {
-            output.push(bytes[index]);
-            index += 1;
-        }
-    }
-
-    String::from_utf8(output).map_err(|_| "URI path must be valid UTF-8.")
+    percent_decode_utf8(raw).map_err(|error| match error {
+        PercentDecodeError::MalformedEscape => "Malformed percent-encoding in URI.",
+        PercentDecodeError::NullByte => "Null byte rejected in URI.",
+        PercentDecodeError::InvalidUtf8 => "URI path must be valid UTF-8.",
+    })
 }
 
 /// Maps a sanitized [`IpcError`] code to an appropriate HTTP status code.
@@ -215,6 +174,9 @@ mod tests {
         for bad_uri in [
             "/",
             "/unknown/file.js",
+            "/plugins/../ui/pdf-viewer.js",
+            "/plugins/%2e%2e/ui/pdf-viewer.js",
+            "/plugins/BadId/ui/pdf-viewer.js",
             "/plugins/pdf/../secret.txt",
             "/plugins/pdf/%2e%2e/secret.txt",
             "/plugins/pdf/ui/bad%00.js",

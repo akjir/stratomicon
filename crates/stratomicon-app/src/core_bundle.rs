@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use stratomicon_library::{has_unsafe_relative_path_pattern, is_valid_identifier};
+
 /// Hidden marker file written after staging completes to confirm an intact bundle directory.
 const BUNDLE_READY_MARKER_FILE: &str = ".bundle-ready";
 
@@ -114,26 +116,12 @@ fn is_bundle_ready(target_dir: &Path) -> bool {
 
 /// Validates a Core plugin identifier segment before joining it onto a filesystem path.
 fn is_safe_plugin_id(plugin_id: &str) -> bool {
-    !plugin_id.is_empty()
-        && plugin_id
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    is_valid_identifier(plugin_id)
 }
 
 /// Validates a normalized forward-slash relative asset path against traversal and hidden segments.
 fn is_safe_relative_asset_path(relative_path: &str) -> bool {
-    if relative_path.is_empty()
-        || relative_path.contains('\\')
-        || relative_path.contains(':')
-        || relative_path
-            .bytes()
-            .any(|byte| byte < 0x20 || byte == 0x7F)
-    {
-        return false;
-    }
-    relative_path.split('/').all(|segment| {
-        !segment.is_empty() && segment != "." && segment != ".." && !segment.starts_with('.')
-    })
+    !has_unsafe_relative_path_pattern(relative_path)
 }
 
 /// Promotes `staging_dir` to `target_dir`, removing an existing target when refreshing or repairing.

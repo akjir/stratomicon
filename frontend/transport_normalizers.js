@@ -92,6 +92,8 @@ export function dispatchTransportCall(adapter, command, argumentsObject, transpo
             );
         case "plugin_get_logs":
             return adapter.pluginGetLogs(parameters.pluginId);
+        case "plugin_get_sync_rules_for":
+            return adapter.pluginGetSyncRulesFor(parameters.pluginId, parameters.relativePath);
         case "plugin_log_event":
             return adapter.pluginLogEvent(
                 parameters.pluginId,
@@ -106,13 +108,25 @@ export function dispatchTransportCall(adapter, command, argumentsObject, transpo
                 parameters.oldRelativePath,
                 parameters.newRelativePath
             );
+        case "plugin_read_vault_file_base64":
+            return adapter.pluginReadVaultFileBase64(parameters.pluginId, parameters.relativePath);
         case "plugin_remove_config_option":
-            return adapter.pluginRemoveConfigOption(parameters.pluginId, parameters.key);
+            return adapter.pluginRemoveConfigOption(
+                parameters.pluginId,
+                parameters.key,
+                parameters.scope ?? null
+            );
         case "plugin_rename_folder":
             return adapter.pluginRenameFolder(
                 parameters.pluginId,
                 parameters.oldRelativePath,
                 parameters.newName
+            );
+        case "plugin_save_raw_text_file":
+            return adapter.pluginSaveRawTextFile(
+                parameters.pluginId,
+                parameters.relativePath,
+                parameters.content
             );
         case "plugin_set_config_option":
             return adapter.pluginSetConfigOption(
@@ -125,10 +139,6 @@ export function dispatchTransportCall(adapter, command, argumentsObject, transpo
             return adapter.readVaultFileBase64(parameters.relativePath);
         case "save_raw_text_file":
             return adapter.saveRawTextFile(parameters.relativePath, parameters.content);
-        case "set_global_wasm_enabled":
-            return adapter.setGlobalWasmEnabled(parameters.enabled);
-        case "set_plugin_wasm_approval":
-            return adapter.setPluginWasmApproval(parameters.pluginId, parameters.approved);
         default:
             return Promise.reject(
                 new TransportError(
@@ -890,12 +900,18 @@ export function normalizePluginDescriptor(payload, transportKind) {
               record.status !== "disabled_by_external_policy" &&
               record.status !== "disabled_by_wasm" &&
               !(record.status === "pending_wasm_approval" && wasmMode === "required");
+    const wasmApproved =
+        typeof record.wasmApproved === "boolean"
+            ? record.wasmApproved
+            : Boolean(record.wasmDeclared) &&
+              (record.origin === "core" || Boolean(record.wasmEnabled));
     return /** @type {PluginDescriptor} */ ({
         ...record,
         active,
         enabled,
         required: Boolean(record.required),
         uiSlots: Array.isArray(record.uiSlots) ? record.uiSlots : [],
+        wasmApproved,
         wasmMode,
     });
 }

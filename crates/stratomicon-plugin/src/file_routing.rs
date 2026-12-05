@@ -16,6 +16,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use stratomicon_library::{is_valid_identifier, MAX_IDENTIFIER_BYTES};
 
 use crate::manifest_types::{FileHandlerSpec, PluginManifest, PluginOrigin};
 
@@ -64,6 +65,53 @@ pub(crate) struct HandlerMatchRef<'a> {
     pub origin: PluginOrigin,
     /// Stable lowercase identifier of the owning plugin.
     pub plugin_id: &'a str,
+}
+
+/// Converts a dot-prefixed or bare extension (such as `".PDF"` or `"pdf"`) into its canonical
+/// lowercase `config.nom` key (`"pdf"`), rejecting `.nom` and invalid identifiers.
+#[must_use]
+pub fn extension_to_config_key(extension: &str) -> Option<String> {
+    let trimmed = extension.trim();
+    let stripped = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    if stripped.is_empty() || stripped.len() > MAX_IDENTIFIER_BYTES {
+        return None;
+    }
+    let lowered = stripped.to_ascii_lowercase();
+    if lowered == "nom" || !is_valid_identifier(&lowered) {
+        return None;
+    }
+    Some(lowered)
+}
+
+/// Extracts the normalized lowercase dot-prefixed extension of `relative_path`, if present.
+#[must_use]
+pub fn extract_lowercase_extension(relative_path: &str) -> Option<String> {
+    let file_name = relative_path.rsplit(['/', '\\']).next()?;
+    let dot_index = file_name.rfind('.')?;
+    if dot_index == 0 || dot_index + 1 >= file_name.len() {
+        return None;
+    }
+    Some(file_name[dot_index..].to_ascii_lowercase())
+}
+
+/// Returns true when `relative_path` ends with `.nom` (ASCII case-insensitive) and has a stem.
+#[must_use]
+pub fn has_nom_extension(relative_path: &str) -> bool {
+    let Some(file_name) = relative_path.rsplit(['/', '\\']).next() else {
+        return false;
+    };
+    file_name.len() > 4 && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".nom")
+}
+
+/// Normalizes a dot-prefixed or bare extension into canonical lowercase `".pdf"`, rejecting `.nom`,
+/// path separators, empty strings, and invalid identifiers.
+#[must_use]
+pub fn normalize_handled_extension(raw: &str) -> Option<String> {
+    let key = extension_to_config_key(raw)?;
+    let mut normalized = String::with_capacity(key.len().saturating_add(1));
+    normalized.push('.');
+    normalized.push_str(&key);
+    Some(normalized)
 }
 
 /// Builds a [`ResolvedFileHandler`] from an already-selected active plugin manifest and handler.

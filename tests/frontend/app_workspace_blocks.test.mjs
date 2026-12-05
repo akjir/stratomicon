@@ -355,9 +355,11 @@ test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text f
             "Staying in Raw mode on syntax error must preserve workspace-scroll-fill"
         );
 
-        // Fixing syntax and toggling Raw off clears workspace-scroll-fill
-        rawEditor.value = "document \"doc-welcome\" {\n    kind \"note\"\n    title \"Restored\"\n}\n";
+        // Fixing syntax, pressing Save, and toggling Raw off clears workspace-scroll-fill
+        rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
+        documentObject.getElementById("raw-save-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(

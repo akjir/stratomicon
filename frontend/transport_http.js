@@ -264,6 +264,13 @@ export function createHttpTransport(configuration) {
             const payload = await sendJson("POST", "/api/plugins/logs/get", { pluginId });
             return normalizeLogSnapshot(payload, "http");
         },
+        async pluginGetSyncRulesFor(pluginId, relativePath) {
+            const payload = await sendJson("POST", "/api/plugins/sync-rules", {
+                pluginId,
+                relativePath,
+            });
+            return normalizeSyncRules(payload, "http");
+        },
         async pluginLogEvent(pluginId, level, event, fields = {}, message = null) {
             const payload = await sendJson("POST", "/api/plugins/logs/emit", {
                 event,
@@ -282,10 +289,18 @@ export function createHttpTransport(configuration) {
             });
             return normalizeMovedVaultFile(payload, "http");
         },
-        async pluginRemoveConfigOption(pluginId, key) {
+        async pluginReadVaultFileBase64(pluginId, relativePath) {
+            const payload = await sendJson("POST", "/api/plugins/files/read-base64", {
+                pluginId,
+                relativePath,
+            });
+            return normalizeVaultBinaryFile(payload, "http");
+        },
+        async pluginRemoveConfigOption(pluginId, key, scope = null) {
             return sendJson("POST", "/api/plugins/config/remove", {
                 key,
                 pluginId,
+                scope,
             });
         },
         async pluginRenameFolder(pluginId, oldRelativePath, newName) {
@@ -295,6 +310,14 @@ export function createHttpTransport(configuration) {
                 pluginId,
             });
             return normalizeRenamedFolder(payload, "http");
+        },
+        async pluginSaveRawTextFile(pluginId, relativePath, content) {
+            const payload = await sendJson("POST", "/api/plugins/files/save-raw-text", {
+                content,
+                pluginId,
+                relativePath,
+            });
+            return normalizeRawTextFileDetail(payload, "http");
         },
         async pluginSetConfigOption(pluginId, key, value, scope = null) {
             return sendJson("POST", "/api/plugins/config/set", {

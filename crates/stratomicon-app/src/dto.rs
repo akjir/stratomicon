@@ -3,7 +3,8 @@
 
 //! Serializable IPC transfer objects backed by shared `stratomicon-protocol` wire contracts.
 
-use serde::Serialize;
+use serde::ser::{SerializeStruct, Serializer};
+use serde::{Deserialize, Serialize};
 
 pub use stratomicon_protocol::{
     config_section_to_json, config_value_to_json, json_to_config_value, BacklinkEntryDto,
@@ -17,6 +18,125 @@ pub use stratomicon_protocol::{
     RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultEntryDto, VaultFileEntryDto,
     VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
+
+/// Capability bit indicating support for opening verified vault files in external system apps.
+pub(crate) const CAPABILITY_EXTERNAL_OPEN: u8 = 1 << 0;
+
+/// Capability bit indicating support for native file open, multi-file, and save choosers.
+pub(crate) const CAPABILITY_FILE_CHOOSER: u8 = 1 << 1;
+
+/// Capability bit indicating support for native OS folder picking.
+pub(crate) const CAPABILITY_FOLDER_PICKER: u8 = 1 << 2;
+
+/// Capability bit indicating iOS is architecturally considered via Tauri v2 plugins but untested.
+pub(crate) const CAPABILITY_IOS_ARCHITECTED_UNTESTED: u8 = 1 << 3;
+
+/// Capability bit indicating support for revealing vault files and directories in a desktop file explorer.
+pub(crate) const CAPABILITY_REVEAL_IN_EXPLORER: u8 = 1 << 4;
+
+/// Serializable file-extension filter group passed from the frontend to native file dialogs.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePickerFilterDto {
+    /// Allowed file extensions with or without a leading dot (for example `["nom", "txt"]`).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Human-readable filter label shown in the native file dialog.
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Serializable options configuring native OS file open and save dialogs.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePickerOptionsDto {
+    /// Suggested default file name for save dialogs (path separators and traversal rejected).
+    #[serde(default)]
+    pub default_file_name: Option<String>,
+    /// Optional file extension filter groups.
+    #[serde(default)]
+    pub filters: Vec<FilePickerFilterDto>,
+    /// Optional existing starting directory path for desktop dialogs.
+    #[serde(default)]
+    pub initial_path: Option<String>,
+    /// Optional dialog window title.
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// Serializable summary of native OS dialog and opener capabilities on the active target.
+///
+/// Stores capability flags in a compact bitmask (`P-MASK-SAFE`) and serializes flat camelCase JSON
+/// fields (`externalOpenSupported`, `fileChooserSupported`, `folderPickerSupported`,
+/// `iosArchitectedUntested`, `platform`, `revealInExplorerSupported`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlatformCapabilitiesDto {
+    flags: u8,
+    platform: &'static str,
+}
+
+impl PlatformCapabilitiesDto {
+    /// Creates a [`PlatformCapabilitiesDto`] from its internal capability bitmask and platform ID.
+    #[must_use]
+    pub(crate) const fn from_flags(flags: u8, platform: &'static str) -> Self {
+        Self { flags, platform }
+    }
+
+    /// Returns true when opening verified vault files in the default system application is supported.
+    #[must_use]
+    pub const fn external_open_supported(self) -> bool {
+        (self.flags & CAPABILITY_EXTERNAL_OPEN) != 0
+    }
+
+    /// Returns true when native single-file, multi-file, and save file choosers are supported.
+    #[must_use]
+    pub const fn file_chooser_supported(self) -> bool {
+        (self.flags & CAPABILITY_FILE_CHOOSER) != 0
+    }
+
+    /// Returns true when the native OS directory picker is supported on this target.
+    #[must_use]
+    pub const fn folder_picker_supported(self) -> bool {
+        (self.flags & CAPABILITY_FOLDER_PICKER) != 0
+    }
+
+    /// Returns true to indicate iOS is architecturally considered via Tauri v2 plugins but untested.
+    #[must_use]
+    pub const fn ios_architected_untested(self) -> bool {
+        (self.flags & CAPABILITY_IOS_ARCHITECTED_UNTESTED) != 0
+    }
+
+    /// Returns the canonical lowercase target platform identifier.
+    #[must_use]
+    pub const fn platform(self) -> &'static str {
+        self.platform
+    }
+
+    /// Returns true when revealing a vault directory in the native OS file explorer is supported.
+    #[must_use]
+    pub const fn reveal_in_explorer_supported(self) -> bool {
+        (self.flags & CAPABILITY_REVEAL_IN_EXPLORER) != 0
+    }
+}
+
+impl Serialize for PlatformCapabilitiesDto {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("PlatformCapabilitiesDto", 6)?;
+        state.serialize_field("externalOpenSupported", &self.external_open_supported())?;
+        state.serialize_field("fileChooserSupported", &self.file_chooser_supported())?;
+        state.serialize_field("folderPickerSupported", &self.folder_picker_supported())?;
+        state.serialize_field("iosArchitectedUntested", &self.ios_architected_untested())?;
+        state.serialize_field("platform", self.platform())?;
+        state.serialize_field(
+            "revealInExplorerSupported",
+            &self.reveal_in_explorer_supported(),
+        )?;
+        state.end()
+    }
+}
 
 /// Serializable desktop and mobile window frame state returned by window IPC commands.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

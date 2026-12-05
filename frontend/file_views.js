@@ -5,6 +5,12 @@
  * Safe-DOM non-`.nom` vault file views: raw text editor, binary unsupported fallback, and plugin host container.
  */
 
+import {
+    createScopedPluginConfigApi,
+    createScopedPluginTransport,
+} from "./plugin_sandbox.js";
+import { createPluginLogApi } from "./shell_dom.js";
+
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
 
 /**
@@ -46,26 +52,32 @@ export function formatVaultFileSize(rawBytes) {
  * Dynamically loads and mounts a plugin's registered vanilla Web Component inside `container`.
  * @param {HTMLElement} container Host mount container.
  * @param {OpenedPluginHandledFile} openedFile `OpenedVaultFileDto` with `kind === "plugin_handled"`.
- * @param {{ importModule?: (url: string) => Promise<unknown>, onOpenExternally: (path: string) => void, transport: StratomiconTransport }} options Host callbacks and transport.
+ * @param {{ importModule?: (url: string) => Promise<unknown>, onOpenExternally: (path: string) => void, plugin?: PluginDescriptor | null, transport: StratomiconTransport | Readonly<ScopedPluginTransport> }} options Host callbacks, optional verified plugin descriptor, and transport.
  * @returns {Promise<{ dispose: () => void }>}
  */
 export async function mountPluginHostView(container, openedFile, options) {
     const documentObject = container.ownerDocument;
     const importModule = options.importModule ?? defaultDynamicImport;
+    let disposed = false;
     /** @type {HTMLLinkElement | null} */
     let activeStyleLink = null;
     /** @type {PluginHostElement | null} */
     let mountedElement = null;
 
-    const dispose = () => {
-        if (mountedElement !== null && typeof mountedElement.disconnectedCallback === "function") {
-            mountedElement.disconnectedCallback();
-        }
-        mountedElement = null;
+    const detachStylesheet = () => {
         if (activeStyleLink !== null && activeStyleLink.parentNode) {
             activeStyleLink.parentNode.removeChild(activeStyleLink);
         }
         activeStyleLink = null;
+    };
+
+    const dispose = () => {
+        disposed = true;
+        if (mountedElement !== null && typeof mountedElement.disconnectedCallback === "function") {
+            mountedElement.disconnectedCallback();
+        }
+        mountedElement = null;
+        detachStylesheet();
         container.replaceChildren();
     };
 
@@ -82,7 +94,7 @@ export async function mountPluginHostView(container, openedFile, options) {
     }
 
     const entryUrl =
-        typeof options.transport.resolvePluginAssetUrl === "function"
+        typeof options.transport?.resolvePluginAssetUrl === "function"
             ? options.transport.resolvePluginAssetUrl(openedFile.pluginId, uiEntry)
             : null;
     if (entryUrl === null) {
@@ -112,55 +124,47 @@ export async function mountPluginHostView(container, openedFile, options) {
 
     try {
         await importModule(entryUrl);
+        if (disposed) {
+            detachStylesheet();
+            return { dispose };
+        }
         const element = /** @type {PluginHostElement} */ (documentObject.createElement(tagName));
         element.className = "plugin-mounted-element";
         container.replaceChildren(element);
         mountedElement = element;
 
-        const pluginContext = {
-            config: Object.freeze({
-                get: (scope, key = null) =>
-                    options.transport.call("plugin_get_config", {
-                        key,
-                        pluginId: openedFile.pluginId,
-                        scope,
-                    }),
-                removeOption: (key) =>
-                    options.transport.call("plugin_remove_config_option", {
-                        key,
-                        pluginId: openedFile.pluginId,
-                    }),
-                setOption: (key, value) =>
-                    options.transport.call("plugin_set_config_option", {
-                        key,
-                        pluginId: openedFile.pluginId,
-                        value,
-                    }),
-            }),
-            file: {
+        const targetPlugin = resolveFileHostPluginDescriptor(openedFile, options.plugin);
+        const scopedTransport = createScopedPluginTransport(options.transport, targetPlugin);
+        const pluginContext = Object.freeze({
+            config: createScopedPluginConfigApi(scopedTransport, targetPlugin),
+            file: Object.freeze({
                 fileName: openedFile.fileName,
                 relativePath: openedFile.relativePath,
                 sizeBytes: openedFile.sizeBytes,
-            },
+            }),
             handler: openedFile.handler,
             hasWasm: Boolean(openedFile.hasWasm),
+            log: createPluginLogApi(scopedTransport, openedFile.pluginId),
             pluginId: openedFile.pluginId,
             syncRules: openedFile.syncRules ?? null,
-            transport: options.transport,
+            transport: scopedTransport,
             wasmEnabled: Boolean(openedFile.wasmEnabled),
-        };
+        });
         if (typeof element.setPluginContext === "function") {
             element.setPluginContext(pluginContext);
         } else {
             element.pluginContext = pluginContext;
         }
     } catch {
-        renderPluginUnavailableCard(
-            container,
-            openedFile,
-            "Could not load the plugin UI module.",
-            options.onOpenExternally
-        );
+        detachStylesheet();
+        if (!disposed) {
+            renderPluginUnavailableCard(
+                container,
+                openedFile,
+                "Could not load the plugin UI module.",
+                options.onOpenExternally
+            );
+        }
     }
 
     return { dispose };
@@ -297,7 +301,7 @@ export function renderRawTextFileView(container, openedFile, callbacks) {
     shell.appendChild(header);
 
     const textarea = documentObject.createElement("textarea");
-    textarea.className = "raw-nom-editor raw-text-editor";
+    textarea.className = "raw-text-editor";
     textarea.setAttribute("spellcheck", "false");
     textarea.setAttribute("aria-label", `Raw text editor for ${openedFile.relativePath}`);
     let savedContent = openedFile.content ?? "";
@@ -362,6 +366,36 @@ function appendMetadataRow(documentObject, listElement, label, value) {
  */
 function defaultDynamicImport(moduleUrl) {
     return import(moduleUrl);
+}
+
+/**
+ * Resolves the verified plugin descriptor used to scope a file-handler Web Component context.
+ * @param {OpenedPluginHandledFile} openedFile Classified file payload.
+ * @param {PluginDescriptor | null | undefined} explicitPlugin Verified descriptor supplied by the Shell.
+ * @returns {{ id: string, origin: string, permissions: Array<string> }}
+ */
+function resolveFileHostPluginDescriptor(openedFile, explicitPlugin) {
+    if (explicitPlugin && explicitPlugin.id === openedFile.pluginId) {
+        return {
+            id: explicitPlugin.id,
+            origin: explicitPlugin.origin ?? "external",
+            permissions: Array.isArray(explicitPlugin.permissions)
+                ? explicitPlugin.permissions
+                : [],
+        };
+    }
+    const fallbackPermissions = ["config:read", "config:write", "file:read"];
+    if (openedFile.wasmEnabled) {
+        fallbackPermissions.push("wasm:execute");
+    }
+    if (openedFile.syncRules !== null && openedFile.syncRules !== undefined) {
+        fallbackPermissions.push("sync:rules");
+    }
+    return {
+        id: openedFile.pluginId,
+        origin: "external",
+        permissions: fallbackPermissions,
+    };
 }
 
 /**

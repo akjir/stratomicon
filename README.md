@@ -97,7 +97,7 @@ Run fast inner-loop checks (rules, formatting, frontend tests, and static JS typ
 - [Diagnostic Logging Specification](docs/specs/logging.md)
 - [UI Framework Specification](docs/specs/ui-framework.md)
 - [Server HTTP API and MCP Specification](docs/specs/server-mcp.md)
-- [Reference Plugin Guides](docs/guides/plugins.md)
+- [Plugin Development and App Shell Guide](docs/guides/plugins.md)
 
 ## License
 

@@ -154,6 +154,13 @@ function buildTabElement(documentObject, tab, tabsState) {
             tabsState.onClose(tab.id);
         }
     });
+    tabElement.addEventListener("contextmenu", (event) => {
+        if (typeof tabsState.onContextMenu === "function") {
+            event.preventDefault();
+            event.stopPropagation();
+            tabsState.onContextMenu(tab.id, event);
+        }
+    });
     tabElement.appendChild(closeButton);
     return tabElement;
 }

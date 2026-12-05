@@ -9,6 +9,10 @@
 import { mountApp as mountShellApp } from "../../../frontend/app.js";
 import * as appBasePluginModule from "../../../plugins/core/app-base/ui/app-base.js";
 import {
+    formatRawNomText,
+    normalizeTabWidth,
+} from "../../../plugins/core/app-base/ui/raw_editor_editing.js";
+import {
     buildRenamedVaultFolderPath,
     rewriteFolderPrefix,
     validateVaultFolderName,
@@ -30,13 +34,26 @@ export function createFakeTransport(transportOptions = {}) {
         moveVaultFile: [],
         pluginMoveVaultFile: [],
         pluginRenameFolder: [],
+        pluginSetConfigOption: [],
         renameFolder: [],
         revealFileInExplorer: [],
         saveDocument: [],
         saveRawNom: [],
         saveRawNomFile: [],
         saveRawTextFile: [],
+        setConfigOption: [],
         validateRawNom: [],
+    };
+    const configStore = {
+        modules: {
+            editor: {
+                auto_format: true,
+                auto_indent: true,
+                tab_width: 4,
+                ...(transportOptions.editorConfig ?? {}),
+            },
+        },
+        plugins: {},
     };
     const folders = new Set(["projects", "templates"]);
     const rawFiles = createInitialRawFiles(transportOptions);
@@ -141,6 +158,9 @@ export function createFakeTransport(transportOptions = {}) {
             calls.deleteDocument.push(documentId);
             docs.delete(documentId);
             return buildStats();
+        },
+        async getConfig() {
+            return JSON.parse(JSON.stringify(configStore));
         },
         async getDocument(documentId) {
             const detail = docs.get(documentId);
@@ -247,6 +267,16 @@ export function createFakeTransport(transportOptions = {}) {
             }
             return JSON.parse(JSON.stringify(entry));
         },
+        async pluginGetConfig(_pluginId, scope, key = null) {
+            const bucket =
+                scope?.kind === "plugin"
+                    ? configStore.plugins[scope.name] ?? {}
+                    : configStore.modules[scope?.name] ?? {};
+            if (typeof key === "string" && key.length > 0) {
+                return bucket[key] ?? null;
+            }
+            return JSON.parse(JSON.stringify(bucket));
+        },
         async pluginMoveVaultFile(pluginId, oldRelativePath, newRelativePath) {
             calls.pluginMoveVaultFile.push({ newRelativePath, oldRelativePath, pluginId });
             if (pluginId !== "app-base") {
@@ -270,6 +300,18 @@ export function createFakeTransport(transportOptions = {}) {
                 );
             }
             return executeFakeFolderRename(docs, rawFiles, folders, oldRelativePath, newName);
+        },
+        async pluginSetConfigOption(pluginId, key, value, scope = null) {
+            calls.pluginSetConfigOption.push({ key, pluginId, scope, value });
+            const resolvedScope = scope ?? { kind: "plugin", name: pluginId };
+            const container =
+                resolvedScope.kind === "plugin" ? configStore.plugins : configStore.modules;
+            const sectionName = resolvedScope.name;
+            if (!container[sectionName]) {
+                container[sectionName] = {};
+            }
+            container[sectionName][key] = value;
+            return JSON.parse(JSON.stringify(container[sectionName]));
         },
         async renameFolder(oldRelativePath, newName) {
             calls.renameFolder.push({ newName, oldRelativePath });
@@ -337,9 +379,15 @@ export function createFakeTransport(transportOptions = {}) {
                 };
             }
             invalidNomFiles.delete(relativePath);
+            const editorOptions = configStore.modules.editor ?? {};
+            const shouldFormat = editorOptions.auto_format !== false;
+            const tabWidth = normalizeTabWidth(editorOptions.tab_width);
+            const persistedSource = shouldFormat
+                ? formatRawNomText(rawSource, tabWidth)
+                : rawSource;
             let targetDoc = existingDoc ?? unindexedDocBackups.get(relativePath) ?? null;
             unindexedDocBackups.delete(relativePath);
-            const idMatch = rawSource.match(/document\s+"([^"]+)"/);
+            const idMatch = persistedSource.match(/document\s+"([^"]+)"/);
             const parsedId = idMatch ? idMatch[1] : null;
             if (targetDoc === null) {
                 const resolvedId = parsedId ?? `doc-recovered-${createdCounter}`;
@@ -355,7 +403,7 @@ export function createFakeTransport(transportOptions = {}) {
                     },
                     outgoingLinks: [],
                     queryResults: [],
-                    rawNom: rawSource,
+                    rawNom: persistedSource,
                     relativePath,
                     title: extractStemFromPath(relativePath),
                 };
@@ -364,7 +412,7 @@ export function createFakeTransport(transportOptions = {}) {
                     docs.delete(targetDoc.document.id);
                     targetDoc.document.id = parsedId;
                 }
-                targetDoc.rawNom = rawSource;
+                targetDoc.rawNom = persistedSource;
                 targetDoc.relativePath = relativePath;
                 targetDoc.title = extractStemFromPath(relativePath);
             }
@@ -380,6 +428,17 @@ export function createFakeTransport(transportOptions = {}) {
             existing.content = content;
             existing.sizeBytes = Buffer.byteLength(content, "utf8");
             return JSON.parse(JSON.stringify(existing));
+        },
+        async setConfigOption(scope, key, value) {
+            calls.setConfigOption.push({ key, scope, value });
+            const container =
+                scope?.kind === "plugin" ? configStore.plugins : configStore.modules;
+            const sectionName = scope?.name ?? "editor";
+            if (!container[sectionName]) {
+                container[sectionName] = {};
+            }
+            container[sectionName][key] = value;
+            return JSON.parse(JSON.stringify(configStore));
         },
         async validateRawNom(rawSource, relativePath = null) {
             calls.validateRawNom.push({ rawSource, relativePath });
@@ -506,6 +565,12 @@ function createAppBasePluginDescriptor() {
                 region: "viewport",
                 tabs: true,
                 title: "Workspace",
+            },
+            {
+                id: "editor-settings",
+                order: 20,
+                region: "settings",
+                title: "Editor",
             },
         ],
         version: "0.1.0",

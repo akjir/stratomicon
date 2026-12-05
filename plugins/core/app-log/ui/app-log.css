@@ -221,6 +221,16 @@
     font-weight: 700;
 }
 
+.settings-diagnostics-footer {
+    border-bottom: none;
+    padding-bottom: 0;
+}
+
+.log-settings-file-path {
+    font-family: var(--font-mono);
+    font-size: 11px;
+}
+
 @media (max-width: 820px) {
     .log-filter-grid {
         grid-template-columns: 1fr;

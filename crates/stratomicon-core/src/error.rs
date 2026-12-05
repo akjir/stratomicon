@@ -158,6 +158,10 @@ pub enum CoreError {
     InvalidFolderName,
     /// Document or block identifier failed syntax or length validation.
     InvalidIdentifier,
+    /// Diagnostic log level token was not one of `debug`, `info`, `warn`, `error`, or `crash`.
+    InvalidLogLevel,
+    /// Diagnostic log subsystem token did not match a recognized core subsystem.
+    InvalidLogSubsystem,
     /// Raw text save attempted to bypass canonical `.nom` persistence.
     InvalidRawTextPath,
     /// Relative folder path failed safety or segment validation.
@@ -314,6 +318,8 @@ impl CoreError {
             Self::InvalidFileHandlerSelection => "invalid_file_handler_selection",
             Self::InvalidFolderName => "invalid_folder_name",
             Self::InvalidIdentifier => "invalid_identifier",
+            Self::InvalidLogLevel => "invalid_log_level",
+            Self::InvalidLogSubsystem => "invalid_log_subsystem",
             Self::InvalidRawTextPath => "invalid_raw_text_path",
             Self::InvalidRelativeFolderPath => "invalid_relative_folder_path",
             Self::InvalidRelativeNomPath => "invalid_relative_nom_path",
@@ -379,6 +385,8 @@ impl CoreError {
             Self::InvalidFileHandlerSelection => MSG_INVALID_FILE_HANDLER,
             Self::InvalidFolderName => "Folder name must be a single valid folder name.",
             Self::InvalidIdentifier => MSG_INVALID_IDENTIFIER,
+            Self::InvalidLogLevel => "Log level must be one of debug, info, warn, error, or crash.",
+            Self::InvalidLogSubsystem => "Log subsystem must be a valid core subsystem identifier.",
             Self::InvalidRawTextPath => MSG_INVALID_RAW_TEXT_PATH,
             Self::InvalidRelativeFolderPath => "Folder path must be a safe relative vault path.",
             Self::InvalidRelativeNomPath => MSG_INVALID_RELATIVE_NOM_PATH,
@@ -486,6 +494,8 @@ impl Display for CoreError {
             | Self::InvalidFileHandlerSelection
             | Self::InvalidFolderName
             | Self::InvalidIdentifier
+            | Self::InvalidLogLevel
+            | Self::InvalidLogSubsystem
             | Self::InvalidRawTextPath
             | Self::InvalidRelativeFolderPath
             | Self::InvalidRelativeNomPath
@@ -535,6 +545,8 @@ impl Error for CoreError {
             | Self::InvalidFileHandlerSelection
             | Self::InvalidFolderName
             | Self::InvalidIdentifier
+            | Self::InvalidLogLevel
+            | Self::InvalidLogSubsystem
             | Self::InvalidRawTextPath
             | Self::InvalidRelativeFolderPath
             | Self::InvalidRelativeNomPath

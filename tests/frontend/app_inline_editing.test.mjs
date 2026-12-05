@@ -170,15 +170,25 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         assert.equal(transport.calls.saveDocument.length, 5);
         assert.equal(transport.calls.saveDocument[4].blocks.length, 3);
 
-        // 6. Mode switch to Raw saves faulty .nom while locking Raw mode and marking the error until fixed
+        // 6. Raw Edit mode requires manual Save, locks Raw on faulty saves, and does not auto-save on blur
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 
         const rawEditor = documentObject.getElementById("raw-nom-editor");
+        const rawSaveButton = documentObject.getElementById("raw-save-button");
         rawEditor.value = "BROKEN_SYNTAX";
         rawEditor.dispatchEvent({ type: "input" });
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            transport.calls.saveRawNomFile.length,
+            0,
+            "Toggling Raw off with unsaved edits must not auto-save"
+        );
+        assert.equal(documentObject.getElementById("raw-pane").hidden, false);
+
+        rawSaveButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(transport.calls.saveRawNomFile.length, 1);
         assert.equal(
@@ -192,7 +202,17 @@ test("inline Display editing supports title, text with autocomplete, checklist q
 
         rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
-        rawEditor.dispatchEvent({ relatedTarget: documentObject.getElementById("workspace-scroll"), type: "focusout" });
+        rawEditor.dispatchEvent({
+            relatedTarget: documentObject.getElementById("workspace-scroll"),
+            type: "focusout",
+        });
+        await flushMicrotasks();
+        assert.equal(
+            transport.calls.saveRawNomFile.length,
+            1,
+            "Focus loss in Raw Edit mode must not trigger auto-save"
+        );
+        rawSaveButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(transport.calls.saveRawNomFile.length, 2);
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
@@ -507,7 +527,7 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
     }
 });
 
-test("Debounced auto-save persists Display inline edits, Raw .nom edits, and non-.nom raw text files automatically", async () => {
+test("Debounced auto-save persists Display inline edits and non-.nom raw text files while Raw .nom requires manual Save", async () => {
     assert.equal(
         fs.existsSync(path.join(REPOSITORY_ROOT, "frontend", "edit_view.js")),
         false,
@@ -566,14 +586,27 @@ test("Debounced auto-save persists Display inline edits, Raw .nom edits, and non
         assert.equal(transport.calls.saveDocument.length, 3);
         assert.equal(transport.calls.saveDocument[2].blocks[1].body, "Debounced inline text");
 
-        // 3. Raw .nom mode auto-saves on debounced input without replacing cursor or manual Save
+        // 3. Raw .nom Edit mode disables auto-save and persists only when Save is pressed
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const rawEditor = documentObject.getElementById("raw-nom-editor");
-        rawEditor.value = "document \"doc-welcome\" {\n    kind \"note\";\n    title \"Auto raw\";\n}\n";
+        const rawSaveButton = documentObject.getElementById("raw-save-button");
+        rawEditor.value = 'document "doc-welcome" {\nkind "note"\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
         await waitMs(45);
+        assert.equal(
+            transport.calls.saveRawNomFile.length,
+            0,
+            "Raw .nom Edit mode must not auto-save after debounce"
+        );
+        assert.equal(documentObject.getElementById("raw-dirty-badge").textContent, "Unsaved");
+        assert.equal(rawSaveButton.disabled, false);
+
+        rawSaveButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         assert.equal(transport.calls.saveRawNomFile.length, 1);
+        assert.equal(rawEditor.value, 'document "doc-welcome" {\n    kind "note"\n}\n');
+        assert.equal(documentObject.getElementById("raw-dirty-badge").textContent, "Saved");
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 

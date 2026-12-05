@@ -10,8 +10,26 @@ use std::io::Error as IoError;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
 use stratomicon_core::CoreError;
+use stratomicon_protocol::ErrorEnvelopeDto;
+
+/// JSON-RPC 2.0 error code for internal server errors.
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+
+/// JSON-RPC 2.0 error code for invalid method parameters.
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
+
+/// JSON-RPC 2.0 error code for malformed JSON-RPC request objects.
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
+
+/// JSON-RPC 2.0 error code for unrecognized method names.
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+
+/// JSON-RPC 2.0 error code for invalid JSON payloads.
+pub const JSONRPC_PARSE_ERROR: i64 = -32700;
+
+/// MCP application-defined error code for missing resource URIs.
+pub const MCP_RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Typed server boundary error serialized safely across HTTP and MCP responses.
 #[derive(Debug)]
@@ -174,19 +192,12 @@ impl From<IoError> for ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let status = self.status_code();
-        let payload = ErrorBody {
+        let payload = ErrorEnvelopeDto {
             code: self.code(),
             message: self.sanitized_message(),
         };
         (status, Json(payload)).into_response()
     }
-}
-
-/// Sanitized JSON wire payload emitted when returning [`ServerError`] over HTTP.
-#[derive(Serialize)]
-struct ErrorBody {
-    code: &'static str,
-    message: String,
 }
 
 /// Maps a [`CoreError`] error code to a semantic HTTP status code.
@@ -225,6 +236,8 @@ const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
         | CoreError::InvalidFileHandlerSelection
         | CoreError::InvalidFolderName
         | CoreError::InvalidIdentifier
+        | CoreError::InvalidLogLevel
+        | CoreError::InvalidLogSubsystem
         | CoreError::InvalidRawTextPath
         | CoreError::InvalidRelativeFolderPath
         | CoreError::InvalidRelativeNomPath

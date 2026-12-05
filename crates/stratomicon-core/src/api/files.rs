@@ -245,6 +245,21 @@ impl CoreApi {
         }
     }
 
+    /// Resolves declarative sync rules on behalf of `plugin_id` after enforcing `sync:rules`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `sync:rules`, or path validation fails.
+    pub fn plugin_get_sync_rules_for(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<ResolvedSyncRules, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::SyncRules)?;
+        self.get_sync_rules_for(relative_path)
+    }
+
     /// Moves or renames any vault file on behalf of `plugin_id` after enforcing `file:write`.
     ///
     /// # Errors
@@ -259,6 +274,37 @@ impl CoreApi {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
         self.move_vault_file(source_relative_path, target_relative_path)
+    }
+
+    /// Reads a bounded vault file as base64 on behalf of `plugin_id` after enforcing `file:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:read`, or reading fails.
+    pub fn plugin_read_vault_file_base64(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<VaultBinaryFile, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileRead)?;
+        self.read_vault_file_base64(relative_path)
+    }
+
+    /// Writes a non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` after enforcing `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or saving fails.
+    pub fn plugin_save_raw_text_file(
+        &mut self,
+        plugin_id: &str,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<RawTextFileDetail, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        self.save_raw_text_file(relative_path, content)
     }
 
     /// Reads a bounded vault file as base64 for transport-agnostic plugin previews.

@@ -669,7 +669,7 @@ fn seed_synthetic_logging_plugins(
         app_log_dir.join("ui").join("app-log.js"),
         "export function activate() {}\n",
     )?;
-    let app_log_hash = stratomicon_core::compute_directory_package_sha256(&app_log_dir)?;
+    let app_log_hash = stratomicon_plugin::compute_directory_package_sha256(&app_log_dir)?;
 
     let external_dir = temp_vault
         .join(".stratomicon")
@@ -786,7 +786,8 @@ fn core_api_logging_respects_config_plugin_attribution_and_core_read_clear_gates
 
 #[test]
 fn core_api_verified_core_load_logs_unwhitelisted_rejections() {
-    use stratomicon_core::{compute_directory_package_sha256, CorePluginWhitelist};
+    use stratomicon_core::CorePluginWhitelist;
+    use stratomicon_plugin::compute_directory_package_sha256;
 
     let temp_vault = unique_temp_vault("logging-whitelist");
     let config_file = temp_vault.join(".stratomicon").join("config.nom");
@@ -2029,6 +2030,303 @@ fn invalid_nom_move_duplicate_id_fix_and_external_corruption_reconcile() {
     assert!(matches!(
         reopened_after_external,
         OpenedVaultFile::InvalidNom { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn editor_config_controls_raw_nom_auto_formatting_and_tab_width() {
+    let vault_dir = unique_temp_vault("editor-format-options");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_str, true)
+        .expect("starter vault must open");
+
+    let editor_scope = ConfigScope::module("editor").expect("editor scope");
+    let config_snapshot = core.get_config();
+    assert_eq!(
+        config_snapshot
+            .document
+            .get_bool(&editor_scope, "auto_format"),
+        Some(true),
+        "editor.auto_format must default to true"
+    );
+    assert_eq!(
+        config_snapshot
+            .document
+            .get_bool(&editor_scope, "auto_indent"),
+        Some(true),
+        "editor.auto_indent must default to true"
+    );
+    assert_eq!(
+        config_snapshot.document.get(&editor_scope, "tab_width"),
+        Some(&ConfigValue::Integer(4)),
+        "editor.tab_width must default to 4"
+    );
+
+    let messy_source =
+        "document \"doc-welcome\" {\nkind   \"note\"\nblock \"blk-1\" text {\nbody \"Hello {world} # not comment\"\n}\n}\n";
+    let saved_default = core
+        .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source)
+        .expect("raw save with default auto_format must succeed");
+    assert!(matches!(
+        saved_default,
+        RawNomSaveResult::Valid { ref detail }
+            if detail.raw_nom == "document \"doc-welcome\" {\n    kind \"note\"\n\n    block \"blk-1\" text {\n        body \"Hello {world} # not comment\"\n    }\n}\n"
+    ));
+
+    let _ = core
+        .set_config_option(editor_scope.clone(), "tab_width", ConfigValue::Integer(2))
+        .expect("setting editor.tab_width must succeed");
+    let saved_two_spaces = core
+        .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source)
+        .expect("raw save with 2-space indent must succeed");
+    assert!(matches!(
+        saved_two_spaces,
+        RawNomSaveResult::Valid { ref detail }
+            if detail.raw_nom == "document \"doc-welcome\" {\n  kind \"note\"\n\n  block \"blk-1\" text {\n    body \"Hello {world} # not comment\"\n  }\n}\n"
+    ));
+
+    let commented_messy =
+        "# Header note\ndocument \"doc-welcome\" {\nkind \"note\" # doc kind\n# Block note\nblock \"blk-1\" text {\nbody \"Keep comments\"\n}\n}\n";
+    let saved_commented = core
+        .save_raw_nom_file("Welcome to Stratomicon.nom", commented_messy)
+        .expect("commented raw save must succeed");
+    assert!(matches!(
+        saved_commented,
+        RawNomSaveResult::Valid { ref detail }
+            if detail.raw_nom == "# Header note\ndocument \"doc-welcome\" {\n  kind \"note\" # doc kind\n\n  # Block note\n  block \"blk-1\" text {\n    body \"Keep comments\"\n  }\n}\n"
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width() {
+    let vault_dir = unique_temp_vault("editor-autoformat-off");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_str, true)
+        .expect("starter vault must open");
+
+    let editor_scope = ConfigScope::module("editor").expect("editor scope");
+    let _ = core
+        .set_config_option(
+            editor_scope.clone(),
+            "auto_format",
+            ConfigValue::Bool(false),
+        )
+        .expect("disabling editor.auto_format must succeed");
+    let custom_unformatted =
+        "document \"doc-welcome\" {\n  kind   \"note\"\n\tblock \"blk-1\" text {\n\t\tbody \"Exact raw preserved\"\n\t}\n}\n";
+    let saved_unformatted = core
+        .save_raw_nom_file("Welcome to Stratomicon.nom", custom_unformatted)
+        .expect("raw save with auto_format disabled must succeed");
+    assert!(matches!(
+        saved_unformatted,
+        RawNomSaveResult::Valid { ref detail } if detail.raw_nom == custom_unformatted
+    ));
+    assert_eq!(
+        fs::read_to_string(vault_dir.join("Welcome to Stratomicon.nom")).expect("read disk file"),
+        custom_unformatted
+    );
+
+    let _ = core
+        .set_config_option(editor_scope.clone(), "auto_format", ConfigValue::Bool(true))
+        .expect("re-enabling auto_format");
+    let _ = core
+        .set_config_option(editor_scope, "tab_width", ConfigValue::Integer(99))
+        .expect("setting out-of-range tab_width");
+    let messy_source = "document \"doc-welcome\" {\nkind \"note\"\n}\n";
+    let saved_clamped = core
+        .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source)
+        .expect("raw save with clamped tab_width must succeed");
+    assert!(matches!(
+        saved_clamped,
+        RawNomSaveResult::Valid { ref detail }
+            if detail.raw_nom == "document \"doc-welcome\" {\n        kind \"note\"\n}\n"
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+fn setup_plugin_permissions_vault(label: &str) -> Result<(PathBuf, CoreApi), String> {
+    let vault_dir = unique_temp_vault(label);
+    let config_file = vault_dir.join("config.nom");
+    let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core");
+    let mock_external_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("examples")
+        .join("mock-external");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_config_path(&config_file)
+        .map_err(|error| format!("config path: {error}"))?;
+    core.configure_core_plugins_dir(&core_plugins)
+        .map_err(|error| format!("core plugins: {error}"))?;
+    let vault_path_str = vault_dir
+        .to_str()
+        .ok_or_else(|| String::from("non-utf8 vault path"))?;
+    let _ = core
+        .open_vault(vault_path_str, true)
+        .map_err(|error| format!("open vault: {error}"))?;
+
+    fs::write(vault_dir.join("notes.txt"), "hello world")
+        .map_err(|error| format!("write notes.txt: {error}"))?;
+    let vault_external_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("mock-external");
+    copy_directory_tree(&mock_external_src, &vault_external_dir)
+        .map_err(|error| format!("copy mock-external: {error}"))?;
+    core.set_allow_external_plugins(true)
+        .map_err(|error| format!("allow external plugins: {error}"))?;
+    Ok((vault_dir, core))
+}
+
+#[test]
+fn plugin_scoped_config_apis_enforce_core_module_ownership() {
+    let (vault_dir, mut core) =
+        setup_plugin_permissions_vault("plugin-scoped-config").expect("setup vault");
+    let editor_scope = ConfigScope::module("editor").expect("editor scope");
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let plugins_scope = ConfigScope::module("plugins").expect("plugins scope");
+
+    let editor_section = core
+        .plugin_set_config_option(
+            "app-base",
+            &editor_scope,
+            "tab_width",
+            ConfigValue::Integer(2),
+        )
+        .expect("app-base must update editor section");
+    assert_eq!(
+        editor_section.get("tab_width"),
+        Some(&ConfigValue::Integer(2))
+    );
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "app-base",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(true)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "app-base",
+            &plugins_scope,
+            "allow_external",
+            ConfigValue::Bool(false)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    let logging_section = core
+        .plugin_set_config_option(
+            "app-log",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(true),
+        )
+        .expect("app-log must update logging section");
+    assert_eq!(
+        logging_section.get("enabled"),
+        Some(&ConfigValue::Bool(true))
+    );
+    assert!(
+        core.get_log_snapshot().enabled,
+        "logging section update via app-log must immediately synchronize active logger"
+    );
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "app-log",
+            &editor_scope,
+            "tab_width",
+            ConfigValue::Integer(8)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    assert!(matches!(
+        core.plugin_set_config_option("pdf", &editor_scope, "tab_width", ConfigValue::Integer(8)),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "mock-external",
+            &editor_scope,
+            "tab_width",
+            ConfigValue::Integer(8)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "mock-external",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(false)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
+    let (vault_dir, mut core) =
+        setup_plugin_permissions_vault("plugin-scoped-files").expect("setup vault");
+
+    assert!(core
+        .plugin_read_vault_file_base64("pdf", "notes.txt")
+        .is_ok());
+    assert!(matches!(
+        core.plugin_read_vault_file_base64("mock-external", "notes.txt"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "file:read"
+        }))
+    ));
+
+    assert!(core
+        .plugin_save_raw_text_file("app-base", "notes.txt", "updated")
+        .is_ok());
+    assert!(matches!(
+        core.plugin_save_raw_text_file("pdf", "notes.txt", "blocked"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "file:write"
+        }))
+    ));
+    assert!(matches!(
+        core.plugin_save_raw_text_file("mock-external", "notes.txt", "blocked"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "file:write"
+        }))
+    ));
+
+    assert!(core.plugin_get_sync_rules_for("pdf", "notes.txt").is_ok());
+    assert!(matches!(
+        core.plugin_get_sync_rules_for("app-base", "notes.txt"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "sync:rules"
+        }))
+    ));
+    assert!(matches!(
+        core.plugin_get_sync_rules_for("mock-external", "notes.txt"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "sync:rules"
+        }))
     ));
 
     let _ = fs::remove_dir_all(&vault_dir);

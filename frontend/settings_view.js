@@ -579,17 +579,21 @@ export function createShellSettingsController(options) {
     };
 
     const registerPluginSection = (pluginId, spec, sectionOptions = {}) => {
+        const isCore = Boolean(sectionOptions?.isCore);
         const rawId = typeof spec?.id === "string" ? spec.id.trim() : "";
         const sectionId = rawId.length > 0 ? rawId : String(pluginId ?? "");
         if (sectionId.length === 0 || SETTINGS_TAB_TITLES.has(sectionId)) {
             throw new Error("Plugin settings section ID must be non-empty and not reserve a shell tab ID.");
+        }
+        if (state.pluginSections.some((existing) => existing.id === sectionId)) {
+            throw new Error(`Plugin settings section ID ${sectionId} is already registered.`);
         }
         const container = documentObject.createElement("div");
         container.className = "settings-pane";
         container.hidden = true;
         container.setAttribute("data-plugin-id", pluginId);
         container.setAttribute("data-settings-tab", sectionId);
-        if (typeof spec?.paneElementId === "string" && spec.paneElementId.length > 0) {
+        if (isCore && typeof spec?.paneElementId === "string" && spec.paneElementId.length > 0) {
             container.id = spec.paneElementId;
         }
 
@@ -597,11 +601,11 @@ export function createShellSettingsController(options) {
         const entry = {
             container,
             id: sectionId,
-            isCore: Boolean(sectionOptions?.isCore),
+            isCore,
             onActivate: typeof spec?.onActivate === "function" ? spec.onActivate : null,
             pluginId,
             tabElementId:
-                typeof spec?.tabElementId === "string" && spec.tabElementId.length > 0
+                isCore && typeof spec?.tabElementId === "string" && spec.tabElementId.length > 0
                     ? spec.tabElementId
                     : null,
             title:

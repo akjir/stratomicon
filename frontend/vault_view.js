@@ -273,7 +273,11 @@ export function createVaultViewController(options) {
             );
             if (typeof picked === "string" && picked.length > 0) {
                 pathInput.value = picked;
-                pathInput.dispatchEvent({ type: "input" });
+                pathInput.dispatchEvent(
+                    typeof Event === "function"
+                        ? new Event("input", { bubbles: true })
+                        : { type: "input" }
+                );
             }
         } catch (error) {
             setInlineError(errorBanner, formatVaultError(error));

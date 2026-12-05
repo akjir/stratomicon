@@ -5,6 +5,7 @@
  * Tab management, document and vault-file opening, external handoff, history navigation, and view mode switching.
  */
 
+import { buildTabMenuItems } from "./context_menu_items.js";
 import { cloneDocument } from "./editor_model.js";
 import { isRawModeLocked } from "./raw_editor.js";
 import {
@@ -739,6 +740,24 @@ function pushTabsToShell(runtime, controllers) {
         },
         onClose: (tabId) => {
             void handleCloseTab(runtime, controllers, tabId);
+        },
+        onContextMenu: (tabId, event) => {
+            if (
+                shell.getActiveViewportId() !== "nom-workspace" ||
+                shell.isModalOpen?.() ||
+                runtime.contextMenuActions === null
+            ) {
+                return;
+            }
+            runtime.autocomplete.close();
+            const items = buildTabMenuItems(tabId, {
+                actions: runtime.contextMenuActions,
+                canRevealInExplorer: Boolean(
+                    shell.getPlatformCapabilities?.()?.revealInExplorerSupported
+                ),
+                state,
+            });
+            shell.showContextMenu(event.clientX, event.clientY, items);
         },
         onNewTab: () => {
             void handleNewEmptyTab(runtime, controllers);

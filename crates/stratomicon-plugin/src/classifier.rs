@@ -10,10 +10,15 @@
 //! 4. Unhandled binary or oversized files -> [`FileDispatchResult::BinaryUnsupported`]
 
 use serde::{Deserialize, Serialize};
-use stratomicon_library::{is_valid_identifier, MAX_IDENTIFIER_BYTES};
 
+use crate::file_routing::ResolvedFileHandler;
 use crate::manifest::FileHandlerSpec;
-use crate::registry::{PluginRegistry, ResolvedFileHandler};
+use crate::registry::PluginRegistry;
+
+pub use crate::file_routing::{
+    extension_to_config_key, extract_lowercase_extension, has_nom_extension,
+    normalize_handled_extension,
+};
 
 /// Sorted lowercase dot-prefixed non-`.nom` extensions configurable in File handling by default.
 pub const KNOWN_HANDLED_EXTENSIONS: &[&str] = &[
@@ -178,42 +183,6 @@ pub fn detect_binary_label(
     "Binary data (application/octet-stream)".to_owned()
 }
 
-/// Converts a dot-prefixed or bare extension (such as `".PDF"` or `"pdf"`) into its canonical
-/// lowercase `config.nom` key (`"pdf"`), rejecting `.nom` and invalid identifiers.
-#[must_use]
-pub fn extension_to_config_key(extension: &str) -> Option<String> {
-    let trimmed = extension.trim();
-    let stripped = trimmed.strip_prefix('.').unwrap_or(trimmed);
-    if stripped.is_empty() || stripped.len() > MAX_IDENTIFIER_BYTES {
-        return None;
-    }
-    let lowered = stripped.to_ascii_lowercase();
-    if lowered == "nom" || !is_valid_identifier(&lowered) {
-        return None;
-    }
-    Some(lowered)
-}
-
-/// Extracts the normalized lowercase dot-prefixed extension of `relative_path`, if present.
-#[must_use]
-pub fn extract_lowercase_extension(relative_path: &str) -> Option<String> {
-    let file_name = relative_path.rsplit(['/', '\\']).next()?;
-    let dot_index = file_name.rfind('.')?;
-    if dot_index == 0 || dot_index + 1 >= file_name.len() {
-        return None;
-    }
-    Some(file_name[dot_index..].to_ascii_lowercase())
-}
-
-/// Returns true when `relative_path` ends with `.nom` (ASCII case-insensitive) and has a stem.
-#[must_use]
-pub fn has_nom_extension(relative_path: &str) -> bool {
-    let Some(file_name) = relative_path.rsplit(['/', '\\']).next() else {
-        return false;
-    };
-    file_name.len() > 4 && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".nom")
-}
-
 /// Returns true when `extension` belongs to Stratomicon's built-in known binary extension list.
 #[must_use]
 pub fn is_known_binary_extension(extension: &str) -> bool {
@@ -270,17 +239,6 @@ pub fn is_probably_utf8_text(relative_path: &str, sample_bytes: &[u8], size_byte
         Ok(_) => true,
         Err(error) => is_truncated && error.error_len().is_none(),
     }
-}
-
-/// Normalizes a dot-prefixed or bare extension into canonical lowercase `".pdf"`, rejecting `.nom`,
-/// path separators, empty strings, and invalid identifiers.
-#[must_use]
-pub fn normalize_handled_extension(raw: &str) -> Option<String> {
-    let key = extension_to_config_key(raw)?;
-    let mut normalized = String::with_capacity(key.len().saturating_add(1));
-    normalized.push('.');
-    normalized.push_str(&key);
-    Some(normalized)
 }
 
 /// Returns true for non-whitespace ASCII control bytes that signal binary payloads.

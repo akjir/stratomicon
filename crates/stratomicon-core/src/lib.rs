@@ -30,9 +30,11 @@
 mod api;
 mod config;
 mod config_parser;
+mod config_types;
 mod error;
 mod events;
 mod files;
+mod fs_util;
 mod index;
 mod inline;
 mod logging;
@@ -49,19 +51,20 @@ mod vault_registry;
 
 pub use serde_json::Value as JsonValue;
 pub use stratomicon_plugin::{
-    compute_directory_package_sha256, ConflictResolutionPolicy, CorePluginLoadReport,
-    CorePluginWhitelist, CorePluginWhitelistEntry, ExternalChangePolicy, FileDispatchResult,
-    FileHandlerMode, FileHandlerSpec, MemoryAuthority, PluginDescriptor, PluginError, PluginOrigin,
-    PluginPackageFormat, PluginPermission, PluginStatus, RejectedCorePlugin, ResolvedSyncRules,
-    RiskLevel, SyncRuleSpec, SyncStrategy, UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec,
-    WasmDependencyMode, WasmMode, MAX_MANIFEST_UI_SLOTS, PLUGIN_PACKAGE_EXTENSION,
+    ConflictResolutionPolicy, CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry,
+    ExternalChangePolicy, FileDispatchResult, FileHandlerMode, FileHandlerSpec, MemoryAuthority,
+    PluginDescriptor, PluginError, PluginOrigin, PluginPackageFormat, PluginPermission,
+    PluginStatus, RejectedCorePlugin, ResolvedSyncRules, RiskLevel, SyncRuleSpec, SyncStrategy,
+    UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec, WasmDependencyMode, WasmMode,
+    MAX_MANIFEST_UI_SLOTS, PLUGIN_PACKAGE_EXTENSION,
 };
 
 pub use crate::api::{CoreApi, RuntimeStatus};
 pub use crate::config::{
     ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue, CONFIG_FILE_NAME,
-    DEFAULT_SERVER_BIND_ADDRESS, MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS,
-    MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES, MAX_CONFIG_STRING_BYTES,
+    DEFAULT_EDITOR_TAB_WIDTH, DEFAULT_SERVER_BIND_ADDRESS, MAX_CONFIG_FILE_BYTES,
+    MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES,
+    MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH, MIN_EDITOR_TAB_WIDTH,
 };
 pub use crate::error::CoreError;
 pub use crate::events::{

@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Adversarial verification of end-to-end permission enforcement across frontend plugin sandboxes,
+ * App Shell APIs, file-handler Web Components, and host-tracked teardown.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { mountApp } from "../../frontend/app.js";
+import { mountPluginHostView } from "../../frontend/file_views.js";
+import { createScopedPluginTransport } from "../../frontend/plugin_sandbox.js";
+import { TransportError } from "../../frontend/transport_normalizers.js";
+import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
+
+test("createScopedPluginTransport enforces manifest permissions, pins pluginId, and strips shell-admin endpoints", async () => {
+    const rawCalls = [];
+    const rawTransport = {
+        kind: "tauri",
+        async getConfig() {
+            rawCalls.push("getConfig");
+            return { modules: {}, plugins: {}, rawNom: "" };
+        },
+        async invokePluginCommand(pluginId, command, payload) {
+            rawCalls.push({ command, op: "invokePluginCommand", payload, pluginId });
+            return { ok: true };
+        },
+        async listDocuments() {
+            rawCalls.push("listDocuments");
+            return [];
+        },
+        async listPlugins() {
+            rawCalls.push("listPlugins");
+            return [];
+        },
+        async openVault() {
+            rawCalls.push("openVault");
+            return {};
+        },
+        async pluginClearLogs(pluginId) {
+            rawCalls.push({ op: "pluginClearLogs", pluginId });
+            return {};
+        },
+        async pluginGetConfig(pluginId, scope, key) {
+            rawCalls.push({ key, op: "pluginGetConfig", pluginId, scope });
+            return "dark";
+        },
+        async pluginGetLogs(pluginId) {
+            rawCalls.push({ op: "pluginGetLogs", pluginId });
+            return {};
+        },
+        async pluginGetSyncRulesFor(pluginId, relativePath) {
+            rawCalls.push({ op: "pluginGetSyncRulesFor", pluginId, relativePath });
+            return {};
+        },
+        async pluginLogEvent(pluginId, level, event) {
+            rawCalls.push({ event, level, op: "pluginLogEvent", pluginId });
+            return { recorded: true };
+        },
+        async pluginReadVaultFileBase64(pluginId, relativePath) {
+            rawCalls.push({ op: "pluginReadVaultFileBase64", pluginId, relativePath });
+            return { bytesBase64: "" };
+        },
+        async pluginSaveRawTextFile(pluginId, relativePath, content) {
+            rawCalls.push({ content, op: "pluginSaveRawTextFile", pluginId, relativePath });
+            return {};
+        },
+        async pluginSetConfigOption(pluginId, key, value, scope) {
+            rawCalls.push({ key, op: "pluginSetConfigOption", pluginId, scope, value });
+            return { [key]: value };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `plugin://${pluginId}/${assetPath}`;
+        },
+        resolveVaultFileUrl(relativePath) {
+            return `vault://${relativePath}`;
+        },
+        async setAllowExternalPlugins() {
+            rawCalls.push("setAllowExternalPlugins");
+            return [];
+        },
+        async setConfigOption() {
+            rawCalls.push("setConfigOption");
+            return {};
+        },
+        async setGlobalWasmEnabled() {
+            rawCalls.push("setGlobalWasmEnabled");
+            return [];
+        },
+        async setPluginWasmApproval() {
+            rawCalls.push("setPluginWasmApproval");
+            return {};
+        },
+    };
+
+    const externalPlugin = {
+        id: "mock-external",
+        origin: "external",
+        permissions: ["config:read", "config:write"],
+    };
+    const scoped = createScopedPluginTransport(rawTransport, externalPlugin);
+
+    // Shell-admin methods must not exist on scoped transport.
+    assert.equal(scoped.setAllowExternalPlugins, undefined);
+    assert.equal(scoped.setGlobalWasmEnabled, undefined);
+    assert.equal(scoped.setPluginWasmApproval, undefined);
+    assert.equal(scoped.setConfigOption, undefined);
+    assert.equal(scoped.getConfig, undefined);
+    assert.equal(scoped.openVault, undefined);
+
+    // Shell-admin commands via call() must be rejected.
+    for (const blockedCommand of [
+        "set_allow_external_plugins",
+        "set_global_wasm_enabled",
+        "set_plugin_wasm_approval",
+        "set_config_option",
+        "open_vault",
+    ]) {
+        await assert.rejects(
+            () => scoped.call(blockedCommand, {}),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+    }
+
+    // Missing manifest permissions must fail with permission_denied.
+    await assert.rejects(
+        () => scoped.listDocuments({}),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => scoped.readVaultFileBase64("secret.pdf"),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => scoped.saveRawTextFile("notes.txt", "overwrite"),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => scoped.getSyncRulesFor("notes.txt"),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => scoped.invokePluginCommand("pdf", "inspect_pdf", {}),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+    assert.equal(scoped.resolveVaultFileUrl("secret.pdf"), null);
+
+    // Core-only operations must fail with origin_mismatch for External plugins.
+    await assert.rejects(
+        () => scoped.pluginGetLogs(),
+        (error) => error instanceof TransportError && error.code === "origin_mismatch"
+    );
+    await assert.rejects(
+        () => scoped.pluginClearLogs(),
+        (error) => error instanceof TransportError && error.code === "origin_mismatch"
+    );
+    await assert.rejects(
+        () => scoped.listPlugins(),
+        (error) => error instanceof TransportError && error.code === "origin_mismatch"
+    );
+
+    // Cross-scope config writes (module or other plugin) must fail with config_scope_forbidden.
+    await assert.rejects(
+        () => scoped.pluginSetConfigOption("app-base", "tab_width", 2, { kind: "module", name: "editor" }),
+        (error) => error instanceof TransportError && error.code === "config_scope_forbidden"
+    );
+    await assert.rejects(
+        () => scoped.pluginSetConfigOption("pdf", "zoom", 200, { kind: "plugin", name: "pdf" }),
+        (error) => error instanceof TransportError && error.code === "config_scope_forbidden"
+    );
+
+    // Spoofed pluginId arguments must be ignored and forcibly pinned to "mock-external".
+    await scoped.pluginGetConfig("app-base", { kind: "module", name: "global" }, "theme");
+    await scoped.pluginSetConfigOption("app-base", "ping_count", 1, null);
+    await scoped.pluginLogEvent("app-base", "info", "spoof.attempt");
+    assert.equal(
+        scoped.resolvePluginAssetUrl("app-base", "ui/app-base.js"),
+        "plugin://mock-external/ui/app-base.js"
+    );
+
+    assert.deepEqual(rawCalls, [
+        {
+            key: "theme",
+            op: "pluginGetConfig",
+            pluginId: "mock-external",
+            scope: { kind: "module", name: "global" },
+        },
+        {
+            key: "ping_count",
+            op: "pluginSetConfigOption",
+            pluginId: "mock-external",
+            scope: undefined,
+            value: 1,
+        },
+        {
+            event: "spoof.attempt",
+            level: "info",
+            op: "pluginLogEvent",
+            pluginId: "mock-external",
+        },
+    ]);
+});
+
+test("App Shell enforces event topic protection, viewport/settings ownership, and host-tracked teardown on throwing dispose", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    let capturedCoreContext = null;
+    let capturedExternalContext = null;
+    let externalStatusCalled = false;
+    let observedPluginsChangedPayloads = [];
+    let pushCoreEvent = null;
+    let tabContextMenuTabId = null;
+
+    const plugins = [
+        {
+            active: true,
+            enabled: true,
+            id: "app-base",
+            name: "Workspace",
+            origin: "core",
+            permissions: ["config:read", "config:write", "file:read", "file:write"],
+            required: true,
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/base.js", styles: null, tagName: null },
+            uiSlots: [{ default: true, id: "nom-workspace", order: 10, region: "viewport", tabs: true, title: "Workspace" }],
+        },
+        {
+            active: true,
+            enabled: true,
+            id: "rogue-ext",
+            name: "Rogue external",
+            origin: "external",
+            permissions: ["config:read"],
+            required: false,
+            riskLevel: "medium",
+            status: "active",
+            ui: { entry: "ui/rogue.js", styles: "ui/rogue.css", tagName: null },
+            uiSlots: [
+                { default: true, id: "rogue-vp", order: 1, region: "viewport", tabs: false, title: "Rogue" },
+                { id: "rogue-settings", order: 50, region: "settings", title: "Rogue" },
+            ],
+        },
+    ];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return structuredClone(plugins);
+        },
+        subscribeEvents(handler) {
+            pushCoreEvent = handler;
+            return () => {
+                pushCoreEvent = null;
+            };
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        importPluginModule: async (url) => {
+            if (url === "mock-plugin://app-base/ui/base.js") {
+                return {
+                    activate(ctx) {
+                        capturedCoreContext = ctx;
+                        ctx.shell.registerViewport({
+                            default: true,
+                            id: "nom-workspace",
+                            mount(host) {
+                                const el = doc.createElement("div");
+                                el.textContent = "Core Workspace";
+                                host.appendChild(el);
+                            },
+                            order: 10,
+                            tabs: true,
+                            title: "Workspace",
+                        });
+                        ctx.shell.registerSettingsSection({
+                            id: "editor",
+                            mount() {},
+                            title: "Editor",
+                        });
+                        ctx.shell.on("plugins:changed", (payload) => {
+                            observedPluginsChangedPayloads.push(payload);
+                        });
+                        ctx.shell.setTabsState({
+                            activeTabId: "tab-1",
+                            onContextMenu(tabId) {
+                                tabContextMenuTabId = tabId;
+                            },
+                            tabs: [{ id: "tab-1", title: "Alpha" }],
+                        });
+                        return { dispose() {} };
+                    },
+                };
+            }
+            if (url === "mock-plugin://rogue-ext/ui/rogue.js") {
+                return {
+                    activate(ctx) {
+                        capturedExternalContext = ctx;
+                        // Register a viewport with default=true; must NOT steal active Core viewport!
+                        ctx.shell.registerViewport({
+                            default: true,
+                            id: "rogue-vp",
+                            mount(host) {
+                                const el = doc.createElement("div");
+                                el.textContent = "Hijack";
+                                host.appendChild(el);
+                            },
+                            order: 1,
+                            tabs: false,
+                            title: "Rogue",
+                        });
+                        ctx.shell.registerStatusItem({
+                            id: "rogue-status",
+                            mount(container) {
+                                container.textContent = "Rogue widget";
+                            },
+                        });
+                        ctx.shell.registerRibbonAction({
+                            elementId: "ribbon-settings-button",
+                            icon: "plug",
+                            id: "rogue-ribbon",
+                            onClick() {},
+                            title: "Rogue action",
+                        });
+                        ctx.shell.on("custom:ping", () => {
+                            externalStatusCalled = true;
+                        });
+                        // Deliberately throw in dispose() and omit manual disposers!
+                        return {
+                            dispose() {
+                                throw new Error("Simulated faulty plugin teardown");
+                            },
+                        };
+                    },
+                };
+            }
+            return null;
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        assert.ok(capturedCoreContext);
+        assert.ok(capturedExternalContext);
+        // Core default viewport must remain active despite external default=true viewport.
+        assert.equal(capturedCoreContext.shell.getActiveViewportId(), "nom-workspace");
+
+        // External plugin cannot emit reserved core:* or shell lifecycle topics.
+        assert.throws(() => capturedExternalContext.shell.emit("core:vault:opened", {}));
+        assert.throws(() => capturedExternalContext.shell.emit("config:changed", {}));
+        assert.throws(() => capturedExternalContext.shell.emit("plugins:changed", {}));
+        assert.throws(() => capturedExternalContext.shell.emit("vault:opened", {}));
+
+        // External plugin cannot invoke Core-only global shell actions.
+        assert.throws(() => capturedExternalContext.shell.openVault("/tmp/other"));
+        assert.throws(() => capturedExternalContext.shell.openVaultSwitcher());
+        assert.throws(() => capturedExternalContext.shell.rebuildIndex());
+        assert.throws(() => capturedExternalContext.shell.setTheme("light"));
+        assert.throws(() => capturedExternalContext.shell.toggleTheme());
+
+        // Duplicate viewport ID and duplicate settings section ID must be rejected.
+        assert.throws(() =>
+            capturedExternalContext.shell.registerViewport({ id: "nom-workspace", mount() {} })
+        );
+        assert.throws(() =>
+            capturedExternalContext.shell.registerSettingsSection({ id: "editor", mount() {} })
+        );
+
+        // External ribbon action must NOT overwrite Shell DOM ID "ribbon-settings-button".
+        const rogueRibbonButton = doc
+            .getElementById("ribbon-actions")
+            .querySelector('[data-plugin-id="rogue-ext"]');
+        assert.ok(rogueRibbonButton);
+        assert.notEqual(rogueRibbonButton.id, "ribbon-settings-button");
+
+        // Inactive external plugin cannot hijack global status bar message.
+        const statusBefore = doc.getElementById("status-message").textContent;
+        capturedExternalContext.shell.setStatus("Spoofed notice", "error");
+        assert.equal(doc.getElementById("status-message").textContent, statusBefore);
+
+        // Shell tabs strip routes contextmenu through ShellTabsState.onContextMenu.
+        const renderedTab = doc.getElementById("tab-strip").querySelector('[data-tab-id="tab-1"]');
+        assert.ok(renderedTab);
+        renderedTab.dispatchEvent({ clientX: 25, clientY: 12, type: "contextmenu" });
+        assert.equal(tabContextMenuTabId, "tab-1");
+
+        // Shell exposes accurate isModalOpen() state for Settings modal.
+        assert.equal(capturedCoreContext.shell.isModalOpen(), false);
+        capturedCoreContext.shell.openSettings("appearance");
+        assert.equal(capturedCoreContext.shell.isModalOpen(), true);
+        capturedCoreContext.shell.closeSettings();
+        assert.equal(capturedCoreContext.shell.isModalOpen(), false);
+
+        // Unloading rogue-ext via reactive plugins_changed must emit { plugins } and revoke tracked resources.
+        plugins[1] = { ...plugins[1], active: false, enabled: false, status: "disabled" };
+        pushCoreEvent?.({
+            event: { type: "plugins_changed" },
+            seq: 2,
+            vaultEpoch: 0,
+        });
+        await flushMicrotasks();
+        assert.equal(observedPluginsChangedPayloads.length, 1);
+        assert.ok(Array.isArray(observedPluginsChangedPayloads[0]?.plugins));
+        assert.equal(
+            doc.getElementById("ribbon-actions").querySelector('[data-plugin-id="rogue-ext"]'),
+            null
+        );
+        assert.equal(
+            doc.getElementById("status-bar-right-slot").querySelector('[data-plugin-id="rogue-ext"]'),
+            null
+        );
+        assert.equal(
+            doc.head.querySelector('[data-plugin-style="rogue-ext"]'),
+            null,
+            "stylesheet must be removed on unload"
+        );
+        capturedCoreContext.shell.emit("custom:ping", {});
+        assert.equal(externalStatusCalled, false, "tracked event listener must be unsubscribed on unload");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("mountPluginHostView scopes file-handler Web Component transport to its own permissions and guards post-await disposal", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const container = doc.createElement("div");
+    let capturedContext = null;
+
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const element = origCreateElement(tagName);
+        if (tagName === "stratomicon-limited-viewer") {
+            element.setPluginContext = (ctx) => {
+                capturedContext = ctx;
+            };
+        }
+        return element;
+    };
+
+    const transport = {
+        kind: "http",
+        async invokePluginCommand() {
+            return { ok: true };
+        },
+        async pluginLogEvent(pluginId, level, event) {
+            return { event, level, pluginId, recorded: true };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock://${pluginId}/${assetPath}`;
+        },
+        async setGlobalWasmEnabled() {
+            return [];
+        },
+    };
+
+    const limitedFile = {
+        fileName: "item.custom",
+        handler: { extensions: [".custom"], mimeTypes: [], mode: "view", priority: 100 },
+        hasWasm: false,
+        kind: "plugin_handled",
+        pluginId: "limited-viewer",
+        relativePath: "item.custom",
+        sizeBytes: 12,
+        uiEntry: "ui/viewer.js",
+        uiStyles: "ui/viewer.css",
+        uiTagName: "stratomicon-limited-viewer",
+        wasmEnabled: false,
+    };
+
+    const host = await mountPluginHostView(container, limitedFile, {
+        async importModule() {},
+        onOpenExternally() {},
+        plugin: {
+            id: "limited-viewer",
+            origin: "external",
+            permissions: ["file:read"],
+        },
+        transport,
+    });
+
+    assert.ok(capturedContext);
+    assert.ok(capturedContext.log, "File-handler Web Component must receive plugin-attributed log API");
+    assert.equal(capturedContext.transport.setGlobalWasmEnabled, undefined);
+    await assert.rejects(
+        () => capturedContext.transport.call("invoke_plugin_command", { command: "x", pluginId: "pdf" }),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => capturedContext.config.setOption("foo", "bar"),
+        (error) => error instanceof TransportError && error.code === "permission_denied"
+    );
+    host.dispose();
+
+    // Failing importModule must not leak the injected stylesheet link.
+    const failedHost = await mountPluginHostView(container, limitedFile, {
+        async importModule() {
+            throw new Error("Module load failed");
+        },
+        onOpenExternally() {},
+        transport,
+    });
+    assert.equal(doc.head.querySelector('[data-plugin-style="limited-viewer"]'), null);
+    failedHost.dispose();
+});

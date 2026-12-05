@@ -261,6 +261,13 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             const payload = await invokeCommand("plugin_get_logs", { pluginId });
             return normalizeLogSnapshot(payload, "tauri");
         },
+        async pluginGetSyncRulesFor(pluginId, relativePath) {
+            const payload = await invokeCommand("plugin_get_sync_rules_for", {
+                pluginId,
+                relativePath,
+            });
+            return normalizeSyncRules(payload, "tauri");
+        },
         async pluginLogEvent(pluginId, level, event, fields = {}, message = null) {
             const payload = await invokeCommand("plugin_log_event", {
                 event,
@@ -279,10 +286,18 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizeMovedVaultFile(payload, "tauri");
         },
-        async pluginRemoveConfigOption(pluginId, key) {
+        async pluginReadVaultFileBase64(pluginId, relativePath) {
+            const payload = await invokeCommand("plugin_read_vault_file_base64", {
+                pluginId,
+                relativePath,
+            });
+            return normalizeVaultBinaryFile(payload, "tauri");
+        },
+        async pluginRemoveConfigOption(pluginId, key, scope = null) {
             return invokeCommand("plugin_remove_config_option", {
                 key,
                 pluginId,
+                scope,
             });
         },
         async pluginRenameFolder(pluginId, oldRelativePath, newName) {
@@ -292,6 +307,14 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 pluginId,
             });
             return normalizeRenamedFolder(payload, "tauri");
+        },
+        async pluginSaveRawTextFile(pluginId, relativePath, content) {
+            const payload = await invokeCommand("plugin_save_raw_text_file", {
+                content,
+                pluginId,
+                relativePath,
+            });
+            return normalizeRawTextFileDetail(payload, "tauri");
         },
         async pluginSetConfigOption(pluginId, key, value, scope = null) {
             return invokeCommand("plugin_set_config_option", {

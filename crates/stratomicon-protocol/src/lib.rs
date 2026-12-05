@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use serde::Serialize;
+
 pub mod config;
 pub mod documents;
 pub mod events;
@@ -16,15 +18,24 @@ pub mod logging;
 pub mod plugins;
 pub mod vault;
 
+/// Sanitized JSON wire error envelope shared by Tauri IPC and HTTP REST boundaries.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ErrorEnvelopeDto {
+    /// Stable machine-readable error code.
+    pub code: &'static str,
+    /// Sanitized Sentence-case message safe to expose to clients.
+    pub message: String,
+}
+
 pub use config::{
     config_section_to_json, config_value_to_json, json_to_config_value, ConfigScopeDto,
     ConfigSnapshotDto,
 };
 pub use documents::{
     BacklinkEntryDto, BlockPayloadDto, ChecklistItemDto, CreateDocumentRequestDto,
-    CustomBlockEntryDto, DocumentDetailDto, DocumentFilterDto, DocumentSummaryDto, NomBlockDto,
-    NomDiagnosticDto, NomDocumentDto, OutgoingLinkEntryDto, PropertyEntryDto, QueryBlockResultDto,
-    RawNomSaveResultDto, RawNomValidationDto,
+    CustomBlockEntryDto, DocumentDetailDto, DocumentFilterDto, DocumentSummaryDto, IndexStatsDto,
+    NomBlockDto, NomDiagnosticDto, NomDocumentDto, OutgoingLinkEntryDto, PropertyEntryDto,
+    QueryBlockResultDto, RawNomSaveResultDto, RawNomValidationDto,
 };
 pub use events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use files::{
@@ -34,6 +45,6 @@ pub use files::{
 pub use logging::{LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto};
 pub use plugins::PluginDescriptorDto;
 pub use vault::{
-    IndexStatsDto, RuntimeStatusDto, ServerStatusDto, VaultEntryDto, VaultMutationResultDto,
+    RuntimeStatusDto, ServerStatusDto, VaultEntryDto, VaultMutationResultDto,
     VaultRegistrySnapshotDto, VaultSnapshotDto,
 };

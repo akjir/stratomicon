@@ -172,7 +172,7 @@ export function createShellEventController(options) {
         const plugins = await settingsController.refreshPluginsList();
         await settingsController.refreshFileHandlers();
         await pluginManager.reconcileUiPlugins(plugins);
-        emit("plugins:changed", {});
+        emit("plugins:changed", { plugins });
         emit("core:plugins:changed", envelope);
     };
 

@@ -376,6 +376,27 @@ pub struct QueryBlockResult {
     pub documents: Vec<DocumentSummary>,
 }
 
+/// Complete resolved view of one document including canonical `.nom` text, links, and query outputs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DocumentDetail {
+    /// Incoming backlinks referencing this document from anywhere in the vault.
+    pub backlinks: Vec<BacklinkEntry>,
+    /// Parsed structured `.nom` document.
+    pub document: NomDocument,
+    /// Outgoing interlinks emitted by this document with live target resolution.
+    pub outgoing_links: Vec<OutgoingLinkEntry>,
+    /// Evaluated `SQLite` results for every `query` building block in this document.
+    pub query_results: Vec<QueryBlockResult>,
+    /// Exact canonical `.nom` plain-text representation stored on disk.
+    pub raw_nom: String,
+    /// Normalized relative `.nom` file path inside the vault.
+    pub relative_path: String,
+    /// Aggregate `SQLite` index statistics reflecting the latest vault state.
+    pub stats: IndexStats,
+    /// Document title derived from the `.nom` filename stem.
+    pub title: String,
+}
+
 /// Derives the canonical instance block ID corresponding to a template block ID.
 /// Strips a leading `tpl-` prefix when the remainder is a valid lowercase identifier.
 #[must_use]

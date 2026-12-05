@@ -6,7 +6,7 @@
 use serde_json::{json, Value as JsonValue};
 
 use crate::dto::{DocumentFilterDto, OpenedVaultFileDto};
-use crate::mcp::{JSONRPC_INVALID_PARAMS, MCP_RESOURCE_NOT_FOUND};
+use crate::error::{JSONRPC_INVALID_PARAMS, MCP_RESOURCE_NOT_FOUND};
 use crate::security::percent_decode_relative_path;
 use crate::state::ServerState;
 

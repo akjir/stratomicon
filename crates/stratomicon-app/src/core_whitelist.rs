@@ -21,7 +21,7 @@ pub fn build_core_plugin_whitelist() -> Result<CorePluginWhitelist, PluginError>
 mod tests {
     use std::path::PathBuf;
 
-    use stratomicon_core::compute_directory_package_sha256;
+    use stratomicon_plugin::compute_directory_package_sha256;
 
     use super::*;
 

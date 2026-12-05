@@ -1524,3 +1524,132 @@ plugin "alt-pdf" {
         FileDispatchResult::NativeNom
     );
 }
+
+#[test]
+fn sync_rules_require_sync_rules_permission() {
+    let unpermitted_sync = parse_plugin_manifest(
+        r#"
+plugin "silent-sync" {
+    name "Silent sync"
+    version "0.1.0"
+    origin "external"
+    permissions "file:read"
+    file_handler {
+        extensions ".custom"
+        priority 100
+        mode "view"
+    }
+    sync {
+        strategy "ignore"
+        on_conflict "keep_both"
+        watch_external_changes "reload"
+        memory_authority "disk_first"
+    }
+}
+"#,
+    )
+    .expect("unpermitted sync manifest must parse");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .register_plugin(unpermitted_sync, PluginOrigin::External, None, None)
+        .expect("unpermitted sync plugin must register");
+    registry.set_allow_external_plugins(true);
+
+    let fallback_rules = registry.sync_rules_for("docs/item.custom");
+    assert_eq!(fallback_rules.plugin_id, None);
+    assert_eq!(
+        fallback_rules.rules,
+        stratomicon_plugin::SyncRuleSpec::default_binary()
+    );
+}
+
+#[test]
+fn external_wasm_approval_rejects_core_plugins_and_tracks_explicit_approval() {
+    let core_pdf = parse_plugin_manifest(
+        r#"
+plugin "core-pdf" {
+    name "Core PDF"
+    version "0.1.0"
+    origin "core"
+    permissions "file:read" "wasm:execute"
+    wasm {
+        path "pdf.wasm"
+        mode "optional"
+        commands "inspect_pdf"
+    }
+}
+"#,
+    )
+    .expect("core pdf manifest must parse");
+
+    let external_wasm = parse_plugin_manifest(
+        r#"
+plugin "ext-wasm" {
+    name "External WASM"
+    version "0.1.0"
+    origin "external"
+    permissions "wasm:execute"
+    wasm {
+        path "ext.wasm"
+        mode "optional"
+        commands "ping"
+    }
+}
+"#,
+    )
+    .expect("external wasm manifest must parse");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .register_plugin(
+            core_pdf,
+            PluginOrigin::Core,
+            None,
+            Some(vec![0x00, 0x61, 0x73, 0x6D]),
+        )
+        .expect("core plugin must register");
+    registry
+        .register_plugin(
+            external_wasm,
+            PluginOrigin::External,
+            None,
+            Some(vec![0x00, 0x61, 0x73, 0x6D]),
+        )
+        .expect("external wasm plugin must register");
+
+    assert!(registry.contains_plugin("core-pdf"));
+    assert!(!registry.contains_plugin("missing"));
+    assert!(registry.has_origin(PluginOrigin::Core));
+    assert!(registry.has_origin(PluginOrigin::External));
+
+    assert!(matches!(
+        registry.set_external_wasm_approval("core-pdf", false),
+        Err(PluginError::OriginMismatch)
+    ));
+    assert!(matches!(
+        registry.set_external_wasm_approval("core-pdf", true),
+        Err(PluginError::OriginMismatch)
+    ));
+
+    let locked_ext = registry
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "ext-wasm")
+        .expect("ext-wasm descriptor");
+    assert!(!locked_ext.wasm_approved);
+
+    registry.set_allow_external_plugins(true);
+
+    let approved = registry
+        .set_external_wasm_approval("ext-wasm", true)
+        .expect("approving external wasm must succeed");
+    assert!(approved.wasm_approved);
+    assert!(approved.wasm_enabled);
+
+    let revoked = registry
+        .set_external_wasm_approval("ext-wasm", false)
+        .expect("revoking external wasm must succeed");
+    assert!(!revoked.wasm_approved);
+    assert!(!revoked.wasm_enabled);
+}

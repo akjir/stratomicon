@@ -540,6 +540,7 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
                     id: "app-base",
                     name: "Stratomicon Base",
                     origin: "core",
+                    permissions: ["config:read", "config:write", "file:read", "file:write"],
                     required: true,
                     riskLevel: "low",
                     status: "active",

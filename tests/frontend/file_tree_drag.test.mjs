@@ -65,7 +65,24 @@ test("pure file stem and path helpers hide extensions and preserve folders acros
     assert.equal(buildRenamedVaultFilePath("docs/README", "GUIDE"), "docs/GUIDE");
 
     assert.equal(validateVaultFileNameStem("Clean Name").valid, true);
-    for (const badStem of ["", "   ", ".", "..", ".hidden", "trail.", "a/b", "a\\b", "a:b", "a*b"]) {
+    for (const badStem of [
+        "",
+        "   ",
+        ".",
+        "..",
+        ".hidden",
+        "trail.",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a*b",
+        "bidi\u202Ename",
+        "bidi\u2066name",
+        "CON",
+        "nul.txt",
+        "COM1",
+        "LPT9",
+    ]) {
         assert.equal(
             validateVaultFileNameStem(badStem).valid,
             false,

@@ -5,40 +5,12 @@
 
 use serde::Serialize;
 use stratomicon_core::{
-    IndexStats, RuntimeStatus, VaultEntry, VaultMutationResult, VaultRegistrySnapshot,
-    VaultSnapshot,
+    RuntimeStatus, VaultEntry, VaultMutationResult, VaultRegistrySnapshot, VaultSnapshot,
 };
 
 use crate::documents::DocumentSummaryDto;
+pub use crate::documents::IndexStatsDto;
 use crate::files::VaultFileEntryDto;
-
-/// Aggregate `SQLite` index statistics DTO.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IndexStatsDto {
-    /// Total indexed building blocks.
-    pub block_count: usize,
-    /// Total unresolved outgoing interlinks.
-    pub broken_link_count: usize,
-    /// Total indexed documents.
-    pub document_count: usize,
-    /// Total outgoing interlinks across all fields.
-    pub link_count: usize,
-    /// Total indexed templates.
-    pub template_count: usize,
-}
-
-impl From<IndexStats> for IndexStatsDto {
-    fn from(stats: IndexStats) -> Self {
-        Self {
-            block_count: stats.block_count,
-            broken_link_count: stats.broken_link_count,
-            document_count: stats.document_count,
-            link_count: stats.link_count,
-            template_count: stats.template_count,
-        }
-    }
-}
 
 /// Serializable runtime status snapshot returned across IPC and HTTP boundaries.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

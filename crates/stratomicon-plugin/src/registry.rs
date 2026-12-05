@@ -31,7 +31,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::classifier;
 use crate::error::PluginError;
 use crate::file_routing::{self, HandlerMatchRef};
 use crate::manifest::{
@@ -49,15 +48,13 @@ use crate::wasm_runtime::{self, WasmEngine, WasmPluginInfo};
 use crate::whitelist;
 
 pub use crate::file_routing::{FileHandlerCandidate, ResolvedFileHandler};
+pub use crate::manifest_types::PLUGIN_MANIFEST_FILE_NAME;
 pub use crate::whitelist::{
     CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry, RejectedCorePlugin,
 };
 
 /// Maximum number of plugins loaded into a single registry.
 pub const MAX_REGISTERED_PLUGINS: usize = 128;
-
-/// Canonical manifest filename at the root of every plugin directory or `.nomp` archive.
-pub const PLUGIN_MANIFEST_FILE_NAME: &str = "plugin.nom";
 
 /// Maximum number of candidate plugin packages scanned in a single plugin directory.
 const MAX_DISCOVERED_PACKAGES: usize = MAX_REGISTERED_PLUGINS * 4;
@@ -102,6 +99,8 @@ pub struct PluginDescriptor {
     pub ui_slots: Vec<UiSlotSpec>,
     /// Semantic version string.
     pub version: String,
+    /// True when WASM is approved for this plugin (explicit opt-in for external plugins, implicit for Core WASM).
+    pub wasm_approved: bool,
     /// True when the `.wasm` artifact is present in the package or loaded in memory.
     pub wasm_artifact_available: bool,
     /// Declared WASM command identifiers.
@@ -146,7 +145,7 @@ impl PluginRegistry {
             if self.is_entry_active(entry) {
                 file_routing::collect_plugin_handler_extensions(
                     &entry.manifest.file_handlers,
-                    classifier::normalize_handled_extension,
+                    file_routing::normalize_handled_extension,
                     &mut extensions,
                 );
             }
@@ -167,10 +166,16 @@ impl PluginRegistry {
         self.plugins.retain(|_, plugin| plugin.origin != origin);
     }
 
+    /// Returns true when `plugin_id` is currently registered in this registry.
+    #[must_use]
+    pub fn contains_plugin(&self, plugin_id: &str) -> bool {
+        self.plugins.contains_key(plugin_id)
+    }
+
     /// Returns true when at least one currently active plugin handles normalized `extension`.
     #[must_use]
     pub fn has_active_file_handler_for_extension(&self, extension: &str) -> bool {
-        let Some(normalized) = classifier::normalize_handled_extension(extension) else {
+        let Some(normalized) = file_routing::normalize_handled_extension(extension) else {
             return false;
         };
         for entry in self.plugins.values() {
@@ -188,6 +193,12 @@ impl PluginRegistry {
             }
         }
         false
+    }
+
+    /// Returns true when at least one registered plugin has `origin`.
+    #[must_use]
+    pub fn has_origin(&self, origin: PluginOrigin) -> bool {
+        self.plugins.values().any(|entry| entry.origin == origin)
     }
 
     /// Returns true when the active registered plugin `plugin_id` declares `permission`.
@@ -399,7 +410,7 @@ impl PluginRegistry {
         &self,
         extension: &str,
     ) -> Vec<FileHandlerCandidate> {
-        let Some(normalized) = classifier::normalize_handled_extension(extension) else {
+        let Some(normalized) = file_routing::normalize_handled_extension(extension) else {
             return Vec::new();
         };
         let mut matches = Vec::new();
@@ -579,11 +590,11 @@ impl PluginRegistry {
         relative_path: &str,
         mime_type: Option<&str>,
     ) -> Option<ResolvedFileHandler> {
-        if classifier::has_nom_extension(relative_path) {
+        if file_routing::has_nom_extension(relative_path) {
             return None;
         }
 
-        let extension = classifier::extract_lowercase_extension(relative_path);
+        let extension = file_routing::extract_lowercase_extension(relative_path);
         let normalized_mime = file_routing::normalize_mime_type(mime_type);
 
         let mut best_match: Option<(&RegisteredPlugin, &FileHandlerSpec)> = None;
@@ -614,14 +625,14 @@ impl PluginRegistry {
         relative_path: &str,
         mime_type: Option<&str>,
     ) -> Option<ResolvedFileHandler> {
-        if classifier::has_nom_extension(relative_path) {
+        if file_routing::has_nom_extension(relative_path) {
             return None;
         }
         let entry = self.plugins.get(plugin_id)?;
         if !self.is_entry_active(entry) {
             return None;
         }
-        let extension = classifier::extract_lowercase_extension(relative_path);
+        let extension = file_routing::extract_lowercase_extension(relative_path);
         let normalized_mime = file_routing::normalize_mime_type(mime_type);
         let handler = file_routing::find_best_handler(
             &entry.manifest.file_handlers,
@@ -640,14 +651,18 @@ impl PluginRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError::PluginNotFound`] if `plugin_id` is not registered.
+    /// Returns [`PluginError::PluginNotFound`] if `plugin_id` is not registered or
+    /// [`PluginError::OriginMismatch`] when targeting a [`PluginOrigin::Core`] plugin.
     pub fn set_external_wasm_approval(
         &mut self,
         plugin_id: &str,
         approved: bool,
     ) -> Result<PluginDescriptor, PluginError> {
-        if !self.plugins.contains_key(plugin_id) {
+        let Some(existing) = self.plugins.get(plugin_id) else {
             return Err(PluginError::PluginNotFound);
+        };
+        if existing.origin != PluginOrigin::External {
+            return Err(PluginError::OriginMismatch);
         }
         if approved {
             self.policy.approve_external_wasm(plugin_id);
@@ -694,7 +709,7 @@ impl PluginRegistry {
     /// Resolves effective declarative sync rules for `relative_path`.
     #[must_use]
     pub fn sync_rules_for(&self, relative_path: &str) -> ResolvedSyncRules {
-        if classifier::has_nom_extension(relative_path) {
+        if file_routing::has_nom_extension(relative_path) {
             return ResolvedSyncRules {
                 plugin_id: None,
                 rules: SyncRuleSpec::default_text(),
@@ -703,11 +718,13 @@ impl PluginRegistry {
 
         if let Some(resolved) = self.resolve_file_handler(relative_path, None) {
             if let Some(entry) = self.plugins.get(&resolved.plugin_id) {
-                if let Some(rules) = entry.manifest.sync {
-                    return ResolvedSyncRules {
-                        plugin_id: Some(entry.manifest.id.clone()),
-                        rules,
-                    };
+                if entry.manifest.has_permission(PluginPermission::SyncRules) {
+                    if let Some(rules) = entry.manifest.sync {
+                        return ResolvedSyncRules {
+                            plugin_id: Some(entry.manifest.id.clone()),
+                            rules,
+                        };
+                    }
                 }
             }
         }
@@ -763,6 +780,9 @@ impl PluginRegistry {
             ui: entry.manifest.ui.clone(),
             ui_slots: entry.manifest.ui_slots.clone(),
             version: entry.manifest.version.clone(),
+            wasm_approved: entry.manifest.wasm.is_some()
+                && (entry.origin == PluginOrigin::Core
+                    || self.policy.is_external_wasm_approved(&entry.manifest.id)),
             wasm_artifact_available,
             wasm_commands,
             wasm_declared: entry.manifest.wasm.is_some(),

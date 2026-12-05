@@ -81,6 +81,45 @@ pub fn extract_relative_parent_folder(relative_path: &str) -> &str {
         .map_or("", |(folder, _)| folder)
 }
 
+/// Returns true when `decoded` contains traversal, backslashes, colons, hidden segments,
+/// empty segments, NUL bytes, or forbidden control/`BiDi` characters.
+#[must_use]
+pub fn has_unsafe_relative_path_pattern(decoded: &str) -> bool {
+    if decoded.is_empty()
+        || decoded.contains('\\')
+        || decoded.contains(':')
+        || decoded.as_bytes().contains(&0)
+    {
+        return true;
+    }
+    for segment in decoded.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.starts_with('.')
+            || segment.chars().any(is_forbidden_control_or_bidi)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when `character` is a C0/DEL/C1 control character or a Unicode `BiDi` override/isolate.
+#[must_use]
+pub const fn is_forbidden_control_or_bidi(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0000}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+            | '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Validates a single trimmed vault folder name against length bounds, traversal, hidden prefixes,
 /// trailing dots, Windows reserved device names, control/`BiDi` characters, and forbidden separators.
 #[must_use]
@@ -121,6 +160,39 @@ pub fn join_relative_path(folder_path: &str, file_name: &str) -> String {
     joined.push('/');
     joined.push_str(file_name);
     joined
+}
+
+/// Maps a relative file path's ASCII extension to a safe static `Content-Type` header value.
+#[must_use]
+pub fn mime_type_for_path(relative_path: &str) -> &'static str {
+    let file_name = extract_relative_file_name(relative_path);
+    let (_, extension) = split_file_name_stem_extension(file_name);
+    if extension.eq_ignore_ascii_case(".html") {
+        "text/html; charset=utf-8"
+    } else if extension.eq_ignore_ascii_case(".js") || extension.eq_ignore_ascii_case(".mjs") {
+        "text/javascript; charset=utf-8"
+    } else if extension.eq_ignore_ascii_case(".css") {
+        "text/css; charset=utf-8"
+    } else if extension.eq_ignore_ascii_case(".json") {
+        "application/json; charset=utf-8"
+    } else if extension.eq_ignore_ascii_case(".pdf") {
+        "application/pdf"
+    } else if extension.eq_ignore_ascii_case(".svg") {
+        "image/svg+xml"
+    } else if extension.eq_ignore_ascii_case(".png") {
+        "image/png"
+    } else if extension.eq_ignore_ascii_case(".jpg") || extension.eq_ignore_ascii_case(".jpeg") {
+        "image/jpeg"
+    } else if extension.eq_ignore_ascii_case(".ico") {
+        "image/x-icon"
+    } else if extension.eq_ignore_ascii_case(".txt")
+        || extension.eq_ignore_ascii_case(".md")
+        || extension.eq_ignore_ascii_case(".nom")
+    {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 /// Rewrites `relative_path` from `old_folder` to `new_folder`, strictly enforcing `/` boundaries.
@@ -165,25 +237,11 @@ pub fn split_file_name_stem_extension(file_name: &str) -> (&str, &str) {
 
 /// Returns true when `character` is forbidden in a portable relative filename segment.
 const fn is_forbidden_segment_character(character: char) -> bool {
-    matches!(
-        character,
-        '\u{0000}'..='\u{001F}'
-            | '\u{007F}'..='\u{009F}'
-            | '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '/'
-            | '\\'
-            | ':'
-            | '*'
-            | '?'
-            | '"'
-            | '<'
-            | '>'
-            | '|'
-    )
+    is_forbidden_control_or_bidi(character)
+        || matches!(
+            character,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+        )
 }
 
 /// Returns true when `segment` matches a Windows reserved DOS device name (with or without extension).
@@ -443,6 +501,61 @@ mod tests {
         assert_eq!(
             rewrite_relative_path_prefix("projects/note.nom", "", "work"),
             None
+        );
+    }
+
+    #[test]
+    fn unsafe_relative_path_and_mime_type_helpers_cover_security_and_media_cases() {
+        assert!(!has_unsafe_relative_path_pattern("ui/app-base.js"));
+        assert!(!has_unsafe_relative_path_pattern("docs/my manual.pdf"));
+        for bad in [
+            "",
+            "/leading.js",
+            "trailing/",
+            "ui//double.js",
+            ".hidden",
+            "ui/.hidden",
+            "../escape.js",
+            "ui/../escape.js",
+            "ui\\win.js",
+            "C:drive.js",
+            "ui/bad\0.js",
+            "ui/bad\x7f.js",
+            "ui/bad\u{0085}.js",
+            "ui/bad\u{202E}.js",
+        ] {
+            assert!(
+                has_unsafe_relative_path_pattern(bad),
+                "expected unsafe relative path `{bad:?}`"
+            );
+        }
+
+        assert_eq!(mime_type_for_path("index.html"), "text/html; charset=utf-8");
+        assert_eq!(
+            mime_type_for_path("ui/pdf-viewer.js"),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            mime_type_for_path("ui/module.MJS"),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(mime_type_for_path("styles.css"), "text/css; charset=utf-8");
+        assert_eq!(
+            mime_type_for_path("manifest.json"),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(mime_type_for_path("docs/paper.PDF"), "application/pdf");
+        assert_eq!(mime_type_for_path("icon.svg"), "image/svg+xml");
+        assert_eq!(mime_type_for_path("photo.png"), "image/png");
+        assert_eq!(mime_type_for_path("photo.jpg"), "image/jpeg");
+        assert_eq!(mime_type_for_path("favicon.ico"), "image/x-icon");
+        assert_eq!(
+            mime_type_for_path("notes/readme.nom"),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            mime_type_for_path("archive.bin"),
+            "application/octet-stream"
         );
     }
 }

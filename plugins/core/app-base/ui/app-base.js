@@ -11,10 +11,12 @@
 import { createLinkAutocomplete } from "./autocomplete.js";
 import { createBlockDragController } from "./block_drag.js";
 import { resolveContextMenuItems } from "./context_menu_items.js";
+import { createEditorSettingsController } from "./editor_settings_view.js";
 import { createExplorerController } from "./explorer_controller.js";
 import { createFileTreeDragController } from "./file_tree_drag.js";
 import { createInlineController } from "./inline_controller.js";
 import { createNavigationController } from "./navigation_controller.js";
+import { DEFAULT_EDITOR_CONFIG } from "./raw_editor_editing.js";
 import { createReactiveSyncController } from "./reactive_sync.js";
 import { createSaveController } from "./save_controller.js";
 import {
@@ -30,7 +32,7 @@ import {
     buildSearchPaneDom,
     buildViewportDom,
 } from "./workspace_dom.js";
-import { focusAndPlaceCaret, readSelectedText } from "./workspace_helpers.js";
+import { focusAndPlaceCaret, formatErrorMessage, readSelectedText } from "./workspace_helpers.js";
 import { createTabWorkspace } from "./workspace_model.js";
 import { createWorkspaceRenderer } from "./workspace_renderer.js";
 
@@ -70,7 +72,9 @@ export function activate(context) {
     controllers.reactive = createReactiveSyncController(runtime, controllers);
 
     const contextMenuActions = buildContextMenuActions(runtime, controllers);
+    runtime.contextMenuActions = contextMenuActions;
     registerStatusItems(runtime, controllers, disposers);
+    registerEditorSettings(runtime, controllers, disposers);
     registerLeftPanelViews(runtime, controllers, disposers);
     registerRightPanelViews(runtime, controllers, disposers);
     registerRibbonActions(runtime, disposers);
@@ -79,6 +83,7 @@ export function activate(context) {
     bindQuickSwitcherListeners(runtime, controllers, disposers);
     bindGlobalWorkspaceListeners(runtime, controllers, contextMenuActions, disposers);
     controllers.reactive.registerCoreEventHandlers(disposers);
+    void controllers.save.refreshEditorConfig();
 
     const initialVault = runtime.shell.getVaultSnapshot();
     if (initialVault) {
@@ -147,18 +152,23 @@ function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuActions, 
         documentObject,
         "contextmenu",
         (event) => {
-            if (shell.getActiveViewportId() !== "nom-workspace") {
+            const targetNode = event.target ?? null;
+            if (
+                shell.getActiveViewportId() !== "nom-workspace" ||
+                shell.isModalOpen?.() ||
+                !isTargetInsideContainers(runtime.ownedContainers, targetNode)
+            ) {
                 return;
             }
             event.preventDefault();
             autocomplete.close();
-            const targetNode = event.target ?? null;
             const selectedText = readSelectedText(documentObject, globalObject, targetNode);
             const items = resolveContextMenuItems(targetNode, {
                 actions: contextMenuActions,
                 canRevealInExplorer: Boolean(
                     shell.getPlatformCapabilities?.()?.revealInExplorerSupported
                 ),
+                isRawDirty: controllers.save.isRawDirty(),
                 selectedText,
                 state,
             });
@@ -238,6 +248,12 @@ function buildContextMenuActions(runtime, controllers) {
             void controllers.navigation.deleteDocumentById(documentId),
         duplicateBlock: (blockIndex) =>
             void controllers.inline.handleQuickDuplicateBlock(blockIndex),
+        formatRawSource: () => {
+            controllers.save.formatRawBuffer();
+        },
+        jumpToRawError: () => {
+            controllers.save.jumpToRawError();
+        },
         moveBlock: (blockIndex, delta) =>
             void controllers.inline.handleQuickMoveBlock(blockIndex, delta),
         navigateLink: (targetId, blockId) =>
@@ -247,6 +263,11 @@ function buildContextMenuActions(runtime, controllers) {
             controllers.explorer.openCreateDrawer(preset, folderPath),
         openDocument: (documentId, inNewTab) =>
             void controllers.navigation.openDocumentById(documentId, null, { inNewTab }),
+        openEditorSettings: () => {
+            if (typeof runtime.shell.openSettings === "function") {
+                runtime.shell.openSettings("editor");
+            }
+        },
         openFolderDrawer: (folderPath) => controllers.explorer.openFolderDrawer(folderPath),
         openQuickSwitcher: () => controllers.explorer.openQuickSwitcher(),
         openVaultFile: (relativePath, inNewTab) =>
@@ -261,6 +282,10 @@ function buildContextMenuActions(runtime, controllers) {
         removeBlock: (blockIndex) => void controllers.inline.handleQuickRemoveBlock(blockIndex),
         revealInExplorer: (relativePath) =>
             void controllers.explorer.revealFileInExplorer(relativePath),
+        revertRawDocument: () => {
+            controllers.save.revertRawDocument();
+        },
+        saveRawDocument: () => void controllers.save.saveRawDocument({ fromAutoSave: false }),
         setEditMode: (nextEditMode) => void controllers.navigation.setEditMode(nextEditMode),
         setRawMode: (nextRawMode) => void controllers.navigation.setRawMode(nextRawMode),
         startInlineBlock: (blockId) =>
@@ -303,6 +328,7 @@ function createWorkspaceRuntime(context) {
         draftDocument: null,
         draftTitle: null,
         editMode: false,
+        editorConfig: { ...DEFAULT_EDITOR_CONFIG },
         externalChangeConflict: null,
         fileTree: { files: [], folders: [] },
         filterKind: "all",
@@ -322,7 +348,7 @@ function createWorkspaceRuntime(context) {
         quickSwitcherCandidates: [],
         quickSwitcherIndex: 0,
         quickSwitcherOpen: false,
-        rawLineNumbersCache: { errorEndLine: 0, errorStartLine: 0, lineCount: 0 },
+        rawLineNumbersCache: { activeLine: 0, errorEndLine: 0, errorStartLine: 0, lineCount: 0 },
         rawMode: false,
         rawTextEditor: null,
         rawValidationSeq: 0,
@@ -363,8 +389,11 @@ function createWorkspaceRuntime(context) {
         autoSaveDebounceMs,
         autocomplete,
         blockDragController: null,
+        configApi: context.config ?? null,
+        contextMenuActions: null,
         disposed: false,
         documentObject,
+        editorSettings: null,
         elements,
         fileDragController: null,
         filesApi: context.files ?? null,
@@ -376,6 +405,7 @@ function createWorkspaceRuntime(context) {
             pointerDown: false,
             pointerDownTarget: null,
         },
+        ownedContainers: new Set([elements.quickSwitcher.quickSwitcherOverlay]),
         pluginId: context.plugin?.id ?? "app-base",
         shell: context.shell,
         state,
@@ -397,7 +427,7 @@ function handleGlobalKeydown(runtime, controllers, event) {
         controllers.explorer.closeQuickSwitcher();
         return;
     }
-    if (shell.getActiveViewportId() !== "nom-workspace") {
+    if (shell.getActiveViewportId() !== "nom-workspace" || shell.isModalOpen?.()) {
         return;
     }
     if (!(event.ctrlKey || event.metaKey) || event.altKey) {
@@ -471,6 +501,90 @@ function handleQuickSwitcherKeydown(runtime, controllers, event) {
 }
 
 /**
+ * Returns true when `targetNode` resides inside one of `app-base`'s mounted containers.
+ * @param {Set<HTMLElement>} containers Plugin-owned DOM container set.
+ * @param {EventTarget | Node | null} targetNode Candidate event target.
+ * @returns {boolean}
+ */
+function isTargetInsideContainers(containers, targetNode) {
+    if (!targetNode) {
+        return false;
+    }
+    for (const container of containers) {
+        if (
+            container === targetNode ||
+            (typeof container?.contains === "function" && container.contains(/** @type {Node} */ (targetNode)))
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Registers the `Editor` settings section in the Settings modal for tab width and `.nom` auto-formatting.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {Array<() => void>} disposers Disposer bucket.
+ */
+function registerEditorSettings(runtime, controllers, disposers) {
+    const { documentObject, shell, state } = runtime;
+    runtime.editorSettings = createEditorSettingsController({
+        documentObject,
+        getEditorConfig: () => state.editorConfig,
+        onUpdateOption: (key, value, successMessage) =>
+            updateEditorConfigOption(runtime, controllers, key, value, successMessage),
+    });
+    if (typeof shell.registerSettingsSection !== "function") {
+        return;
+    }
+    disposers.push(
+        shell.registerSettingsSection({
+            id: "editor",
+            mount: runtime.editorSettings.mount,
+            onActivate: () => {
+                void controllers.save.refreshEditorConfig();
+            },
+            order: 20,
+            paneElementId: "settings-pane-editor",
+            tabElementId: "settings-tab-editor",
+            title: "Editor",
+        })
+    );
+}
+
+/**
+ * Persists one `section "editor"` setting in `config.nom` and notifies listeners.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} key Option key (`tab_width`, `auto_format`, or `auto_indent`).
+ * @param {boolean | number} value Normalized option value.
+ * @param {string} successMessage Status notice shown on success.
+ * @returns {Promise<void>}
+ */
+async function updateEditorConfigOption(runtime, controllers, key, value, successMessage) {
+    const { configApi } = runtime;
+    if (typeof configApi?.setOption !== "function") {
+        return;
+    }
+    try {
+        const updatedSection = await configApi.setOption(key, value, {
+            kind: "module",
+            name: "editor",
+        });
+        controllers.save.applyEditorConfig(
+            updatedSection && typeof updatedSection === "object"
+                ? /** @type {Record<string, unknown>} */ (updatedSection)
+                : null
+        );
+        controllers.save.setNotice(successMessage, "success");
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+        await controllers.save.refreshEditorConfig();
+    }
+}
+
+/**
  * Registers the Left Panel `files` and `search` views in the App Shell (Region 2).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
@@ -484,6 +598,7 @@ function registerLeftPanelViews(runtime, controllers, disposers) {
             icon: "folder",
             id: "files",
             mount(container) {
+                runtime.ownedContainers.add(container);
                 elements.files = buildFilesPaneDom(documentObject, container, shell.createIcon);
                 runtime.fileDragController = createFileTreeDragController({
                     documentObject,
@@ -493,6 +608,7 @@ function registerLeftPanelViews(runtime, controllers, disposers) {
                 });
                 bindFilesPaneListeners(runtime, controllers, disposers);
                 return () => {
+                    runtime.ownedContainers.delete(container);
                     runtime.fileDragController?.dispose();
                     runtime.fileDragController = null;
                 };
@@ -506,8 +622,12 @@ function registerLeftPanelViews(runtime, controllers, disposers) {
             icon: "search",
             id: "search",
             mount(container) {
+                runtime.ownedContainers.add(container);
                 elements.search = buildSearchPaneDom(documentObject, container);
                 bindSearchPaneListeners(runtime, controllers, disposers);
+                return () => {
+                    runtime.ownedContainers.delete(container);
+                };
             },
             onActivate() {
                 void controllers.explorer.applySearchAndFilter();
@@ -560,6 +680,7 @@ function registerRightListPanelView(runtime, controllers, disposers, descriptor)
             icon: descriptor.icon,
             id: descriptor.id,
             mount(container) {
+                runtime.ownedContainers.add(container);
                 const paneElements = buildRightListPaneDom(
                     documentObject,
                     container,
@@ -575,6 +696,9 @@ function registerRightListPanelView(runtime, controllers, disposers, descriptor)
                     },
                     disposers
                 );
+                return () => {
+                    runtime.ownedContainers.delete(container);
+                };
             },
             order: descriptor.order,
             paneClassName: "right-view-pane",
@@ -691,6 +815,7 @@ function registerViewport(runtime, controllers, disposers, viewportDisposers) {
             default: true,
             id: "nom-workspace",
             mount(container) {
+                runtime.ownedContainers.add(container);
                 elements.viewport = buildViewportDom(documentObject, container, shell.createIcon);
                 runtime.blockDragController = createBlockDragController({
                     documentObject,
@@ -707,6 +832,7 @@ function registerViewport(runtime, controllers, disposers, viewportDisposers) {
                 }
 
                 return () => {
+                    runtime.ownedContainers.delete(container);
                     controllers.renderer.disposeActivePluginHost();
                     runtime.blockDragController?.dispose();
                     runtime.blockDragController = null;

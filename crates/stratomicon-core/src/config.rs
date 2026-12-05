@@ -1,400 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Scoped plain-text `config.nom` domain model, defaults, and atomic disk persistence.
+//! Scoped plain-text `config.nom` disk persistence coordinator ([`ConfigStore`]).
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config_parser::{parse_config_nom, serialize_config_nom};
+use crate::config_parser::parse_config_nom;
 use crate::error::CoreError;
-use crate::inline::is_valid_identifier;
+use crate::fs_util::write_utf8_atomically;
 
-/// Canonical filename for Stratomicon's plain-text configuration file.
-pub const CONFIG_FILE_NAME: &str = "config.nom";
-
-/// Default loopback bind address for the embedded and standalone HTTP/MCP server.
-pub const DEFAULT_SERVER_BIND_ADDRESS: &str = "127.0.0.1:3847";
-
-/// Maximum permitted `config.nom` file size in bytes (256 KiB).
-pub const MAX_CONFIG_FILE_BYTES: usize = 262_144;
-
-/// Maximum permitted string elements inside a [`ConfigValue::StringList`].
-pub const MAX_CONFIG_LIST_ITEMS: usize = 64;
-
-/// Maximum permitted options inside a single module or plugin config scope.
-pub const MAX_CONFIG_OPTIONS_PER_SCOPE: usize = 128;
-
-/// Maximum permitted scopes (`section` and `plugin` blocks) inside one `config.nom`.
-pub const MAX_CONFIG_SCOPES: usize = 128;
-
-/// Maximum permitted byte length for a single string value inside `config.nom`.
-pub const MAX_CONFIG_STRING_BYTES: usize = 4_096;
-
-/// Validated, scoped plain-text configuration document pairing module and plugin sections.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ConfigDocument {
-    sections: BTreeMap<ConfigScope, BTreeMap<String, ConfigValue>>,
-}
-
-impl ConfigDocument {
-    /// Creates a [`ConfigDocument`] populated with canonical built-in defaults for
-    /// `app`, `global`, `core`, and `server`.
-    #[must_use]
-    pub fn with_defaults() -> Self {
-        let mut sections = BTreeMap::new();
-
-        let mut app = BTreeMap::new();
-        app.insert("left_panel_open".to_owned(), ConfigValue::Bool(true));
-        app.insert("right_panel_open".to_owned(), ConfigValue::Bool(true));
-        app.insert(
-            "window_frame".to_owned(),
-            ConfigValue::String("custom".to_owned()),
-        );
-        sections.insert(ConfigScope::Module("app".to_owned()), app);
-
-        let mut global = BTreeMap::new();
-        global.insert("language".to_owned(), ConfigValue::String("en".to_owned()));
-        global.insert("theme".to_owned(), ConfigValue::String("dark".to_owned()));
-        sections.insert(ConfigScope::Module("global".to_owned()), global);
-
-        let mut core = BTreeMap::new();
-        core.insert("seed_starter_vault".to_owned(), ConfigValue::Bool(true));
-        sections.insert(ConfigScope::Module("core".to_owned()), core);
-
-        let mut logging = BTreeMap::new();
-        logging.insert("enabled".to_owned(), ConfigValue::Bool(false));
-        logging.insert("include_plugins".to_owned(), ConfigValue::Bool(true));
-        logging.insert("level".to_owned(), ConfigValue::String("info".to_owned()));
-        sections.insert(ConfigScope::Module("logging".to_owned()), logging);
-
-        let mut plugins = BTreeMap::new();
-        plugins.insert("allow_external".to_owned(), ConfigValue::Bool(false));
-        plugins.insert(
-            "approved_external_wasm".to_owned(),
-            ConfigValue::StringList(Vec::new()),
-        );
-        plugins.insert("disabled".to_owned(), ConfigValue::StringList(Vec::new()));
-        plugins.insert("wasm_enabled".to_owned(), ConfigValue::Bool(true));
-        sections.insert(ConfigScope::Module("plugins".to_owned()), plugins);
-
-        let mut server = BTreeMap::new();
-        server.insert(
-            "allow_remote_vault_switch".to_owned(),
-            ConfigValue::Bool(false),
-        );
-        server.insert("auto_start".to_owned(), ConfigValue::Bool(false));
-        server.insert(
-            "bind_address".to_owned(),
-            ConfigValue::String(DEFAULT_SERVER_BIND_ADDRESS.to_owned()),
-        );
-        server.insert("mcp_enabled".to_owned(), ConfigValue::Bool(true));
-        sections.insert(ConfigScope::Module("server".to_owned()), server);
-
-        Self { sections }
-    }
-
-    /// Constructs a validated [`ConfigDocument`] from parsed scoped sections.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when any scope, key, value, or bound fails validation.
-    pub(crate) fn from_sections(
-        sections: BTreeMap<ConfigScope, BTreeMap<String, ConfigValue>>,
-    ) -> Result<Self, CoreError> {
-        let document = Self { sections };
-        document.validate()?;
-        Ok(document)
-    }
-
-    /// Looks up one option inside `scope`.
-    #[must_use]
-    pub fn get(&self, scope: &ConfigScope, key: &str) -> Option<&ConfigValue> {
-        self.sections.get(scope).and_then(|map| map.get(key))
-    }
-
-    /// Reads a boolean option value from `scope` when present and typed as [`ConfigValue::Bool`].
-    #[must_use]
-    pub fn get_bool(&self, scope: &ConfigScope, key: &str) -> Option<bool> {
-        match self.get(scope, key) {
-            Some(ConfigValue::Bool(flag)) => Some(*flag),
-            _ => None,
-        }
-    }
-
-    /// Returns a cloned map of all options stored under `scope` (empty when absent).
-    #[must_use]
-    pub fn get_section(&self, scope: &ConfigScope) -> BTreeMap<String, ConfigValue> {
-        self.sections.get(scope).cloned().unwrap_or_default()
-    }
-
-    /// Reads a string option value from `scope` when present and typed as [`ConfigValue::String`].
-    #[must_use]
-    pub fn get_str(&self, scope: &ConfigScope, key: &str) -> Option<&str> {
-        match self.get(scope, key) {
-            Some(ConfigValue::String(text)) => Some(text.as_str()),
-            _ => None,
-        }
-    }
-
-    /// Reads a string-list option value from `scope` when present and typed as [`ConfigValue::StringList`].
-    #[must_use]
-    pub fn get_string_list(&self, scope: &ConfigScope, key: &str) -> Option<&[String]> {
-        match self.get(scope, key) {
-            Some(ConfigValue::StringList(items)) => Some(items.as_slice()),
-            _ => None,
-        }
-    }
-
-    /// Inserts missing built-in default options without overwriting existing user values.
-    pub fn merge_defaults(&mut self) {
-        let defaults = Self::with_defaults();
-        for (scope, default_options) in defaults.sections {
-            let target_section = self.sections.entry(scope).or_default();
-            for (key, value) in default_options {
-                target_section.entry(key).or_insert(value);
-            }
-        }
-    }
-
-    /// Removes an option from `scope`, pruning the section if it becomes empty and is a plugin scope.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when `scope` or `key` fails identifier validation.
-    pub fn remove(&mut self, scope: &ConfigScope, key: &str) -> Result<bool, CoreError> {
-        scope.validate()?;
-        if !is_valid_identifier(key) {
-            return Err(CoreError::ConfigInvalidKey);
-        }
-
-        let removed = self
-            .sections
-            .get_mut(scope)
-            .and_then(|options| options.remove(key))
-            .is_some();
-
-        let should_prune = matches!(scope, ConfigScope::Plugin(_))
-            && self.sections.get(scope).is_some_and(BTreeMap::is_empty);
-        if should_prune {
-            self.sections.remove(scope);
-        }
-        Ok(removed)
-    }
-
-    /// Replaces all options inside `scope`, removing the scope when `options` is empty.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when the scope, keys, values, or section caps fail validation.
-    pub(crate) fn replace_section(
-        &mut self,
-        scope: ConfigScope,
-        options: BTreeMap<String, ConfigValue>,
-    ) -> Result<(), CoreError> {
-        scope.validate()?;
-        if options.is_empty() {
-            self.sections.remove(&scope);
-            return Ok(());
-        }
-        if options.len() > MAX_CONFIG_OPTIONS_PER_SCOPE {
-            return Err(CoreError::ConfigMaxOptionsExceeded {
-                max_options: MAX_CONFIG_OPTIONS_PER_SCOPE,
-            });
-        }
-        validate_section_options(&options)?;
-        if !self.sections.contains_key(&scope) && self.sections.len() >= MAX_CONFIG_SCOPES {
-            return Err(CoreError::ConfigMaxScopesExceeded {
-                max_scopes: MAX_CONFIG_SCOPES,
-            });
-        }
-        self.sections.insert(scope, options);
-        Ok(())
-    }
-
-    /// Returns a read-only view of all configured module and plugin scopes.
-    #[must_use]
-    pub const fn sections(&self) -> &BTreeMap<ConfigScope, BTreeMap<String, ConfigValue>> {
-        &self.sections
-    }
-
-    /// Validates and sets `key` to `value` inside `scope`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when identifiers, value bounds, or section/option caps are violated.
-    pub fn set(
-        &mut self,
-        scope: ConfigScope,
-        key: &str,
-        value: ConfigValue,
-    ) -> Result<(), CoreError> {
-        scope.validate()?;
-        if !is_valid_identifier(key) {
-            return Err(CoreError::ConfigInvalidKey);
-        }
-        value.validate()?;
-
-        if !self.sections.contains_key(&scope) && self.sections.len() >= MAX_CONFIG_SCOPES {
-            return Err(CoreError::ConfigMaxScopesExceeded {
-                max_scopes: MAX_CONFIG_SCOPES,
-            });
-        }
-        let section = self.sections.entry(scope).or_default();
-        if !section.contains_key(key) && section.len() >= MAX_CONFIG_OPTIONS_PER_SCOPE {
-            return Err(CoreError::ConfigMaxOptionsExceeded {
-                max_options: MAX_CONFIG_OPTIONS_PER_SCOPE,
-            });
-        }
-        section.insert(key.to_owned(), value);
-        Ok(())
-    }
-
-    /// Serializes this document to canonical `config.nom` plain text.
-    #[must_use]
-    pub fn to_nom_string(&self) -> String {
-        serialize_config_nom(self)
-    }
-
-    /// Validates all scopes, option keys, values, and collection bounds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when any structural or size constraint is violated.
-    pub fn validate(&self) -> Result<(), CoreError> {
-        if self.sections.len() > MAX_CONFIG_SCOPES {
-            return Err(CoreError::ConfigMaxScopesExceeded {
-                max_scopes: MAX_CONFIG_SCOPES,
-            });
-        }
-        for (scope, options) in &self.sections {
-            scope.validate()?;
-            if options.len() > MAX_CONFIG_OPTIONS_PER_SCOPE {
-                return Err(CoreError::ConfigMaxOptionsExceeded {
-                    max_options: MAX_CONFIG_OPTIONS_PER_SCOPE,
-                });
-            }
-            validate_section_options(options)?;
-        }
-        Ok(())
-    }
-}
-
-/// Identifies the owning namespace of every configuration option in `config.nom`.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ConfigScope {
-    /// Core or application module namespace (`app`, `core`, `file_handling`, `global`, `logging`, `plugins`, `server`, `sync`, ...).
-    Module(String),
-    /// Plugin-owned namespace keyed by stable plugin identifier (`pdf`, `tiertask`, ...).
-    Plugin(String),
-}
-
-impl ConfigScope {
-    /// Constructs a validated module configuration scope (`section "<name>"`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::ConfigInvalidScope`] if `name` is not a valid lowercase identifier.
-    pub fn module(name: impl Into<String>) -> Result<Self, CoreError> {
-        let scope = Self::Module(name.into());
-        scope.validate()?;
-        Ok(scope)
-    }
-
-    /// Constructs a validated plugin configuration scope (`plugin "<plugin_id>"`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::ConfigInvalidScope`] if `plugin_id` is not a valid lowercase identifier.
-    pub fn plugin(plugin_id: impl Into<String>) -> Result<Self, CoreError> {
-        let scope = Self::Plugin(plugin_id.into());
-        scope.validate()?;
-        Ok(scope)
-    }
-
-    /// Returns the scope category identifier (`"module"` or `"plugin"`).
-    #[must_use]
-    pub const fn kind_str(&self) -> &'static str {
-        match self {
-            Self::Module(_) => "module",
-            Self::Plugin(_) => "plugin",
-        }
-    }
-
-    /// Returns the validated module or plugin name string.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Module(name) | Self::Plugin(name) => name.as_str(),
-        }
-    }
-
-    /// Validates that the scope identifier follows Stratomicon's lowercase identifier rules.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::ConfigInvalidScope`] when invalid.
-    pub fn validate(&self) -> Result<(), CoreError> {
-        if is_valid_identifier(self.name()) {
-            Ok(())
-        } else {
-            Err(CoreError::ConfigInvalidScope)
-        }
-    }
-}
-
-/// Complete configuration snapshot returned by [`crate::CoreApi`] config operations.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ConfigSnapshot {
-    /// Active on-disk `config.nom` file path, when persistence is attached.
-    pub config_path: Option<String>,
-    /// Validated in-memory configuration document.
-    pub document: ConfigDocument,
-    /// Exact canonical `config.nom` representation.
-    pub raw_nom: String,
-}
-
-/// Typed scalar or string-list value stored inside `config.nom`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ConfigValue {
-    /// Boolean flag (`true` or `false`).
-    Bool(bool),
-    /// Signed 64-bit integer value.
-    Integer(i64),
-    /// Bounded UTF-8 string value.
-    String(String),
-    /// Bounded ordered list of UTF-8 string values.
-    StringList(Vec<String>),
-}
-
-impl ConfigValue {
-    /// Validates string byte length, control characters, and list cardinality bounds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when bounds or control-character checks fail.
-    pub fn validate(&self) -> Result<(), CoreError> {
-        match self {
-            Self::Bool(_) | Self::Integer(_) => Ok(()),
-            Self::String(text) => validate_config_string(text),
-            Self::StringList(items) => {
-                if items.len() > MAX_CONFIG_LIST_ITEMS {
-                    return Err(CoreError::ConfigValueTooLarge {
-                        length: items.len(),
-                        max_length: MAX_CONFIG_LIST_ITEMS,
-                    });
-                }
-                for item in items {
-                    validate_config_string(item)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
+pub use crate::config_types::{
+    ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue, CONFIG_FILE_NAME,
+    DEFAULT_EDITOR_TAB_WIDTH, DEFAULT_SERVER_BIND_ADDRESS, MAX_CONFIG_FILE_BYTES,
+    MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES,
+    MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH, MIN_EDITOR_TAB_WIDTH,
+};
 
 /// Internal `CoreApi` coordinator combining in-memory [`ConfigDocument`] with optional disk persistence.
 pub(crate) struct ConfigStore {
@@ -605,61 +228,28 @@ fn validate_config_file_path(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Validates a single config string value against byte bounds and forbidden control characters.
-fn validate_config_string(text: &str) -> Result<(), CoreError> {
-    if text.len() > MAX_CONFIG_STRING_BYTES {
-        return Err(CoreError::ConfigValueTooLarge {
-            length: text.len(),
-            max_length: MAX_CONFIG_STRING_BYTES,
-        });
-    }
-    let has_forbidden_control = text
-        .bytes()
-        .any(|byte| (byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t')) || byte == 0x7F);
-    if has_forbidden_control {
-        return Err(CoreError::ConfigControlCharacter { line: 1 });
-    }
-    Ok(())
-}
-
-/// Validates every option key and value inside a single scope map.
-fn validate_section_options(options: &BTreeMap<String, ConfigValue>) -> Result<(), CoreError> {
-    for (key, value) in options {
-        if !is_valid_identifier(key) {
-            return Err(CoreError::ConfigInvalidKey);
-        }
-        value.validate()?;
-    }
-    Ok(())
-}
-
 /// Writes `content` atomically via a temporary sibling file and rename.
 fn write_config_atomically(path: &Path, content: &str) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |duration| duration.as_nanos());
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(CONFIG_FILE_NAME);
-    let temp_name = format!(".{file_name}.tmp.{}.{nanos}", std::process::id());
-    let temp_path = path.with_file_name(temp_name);
-
-    fs::write(&temp_path, content.as_bytes())?;
-    if let Err(rename_error) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(CoreError::Io(rename_error));
-    }
-    Ok(())
+    write_utf8_atomically(
+        path,
+        file_name,
+        ".tmp",
+        content,
+        true,
+        CoreError::InvalidVaultPathSegment,
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::config_types::NomFormatOptions;
+
     use super::*;
 
     #[test]
@@ -755,5 +345,51 @@ mod tests {
         assert_eq!(loaded.document, updated.document);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn editor_format_options_defaults_and_clamps_invalid_tab_widths() {
+        let mut doc = ConfigDocument::with_defaults();
+        let editor_scope = ConfigScope::module("editor").expect("editor scope");
+        assert_eq!(
+            doc.editor_format_options(),
+            NomFormatOptions {
+                auto_format: true,
+                tab_width: 4,
+            }
+        );
+
+        doc.set(editor_scope.clone(), "tab_width", ConfigValue::Integer(2))
+            .expect("set tab_width=2");
+        doc.set(
+            editor_scope.clone(),
+            "auto_format",
+            ConfigValue::Bool(false),
+        )
+        .expect("set auto_format=false");
+        assert_eq!(
+            doc.editor_format_options(),
+            NomFormatOptions {
+                auto_format: false,
+                tab_width: 2,
+            }
+        );
+
+        for invalid_width in [0_i64, -4] {
+            doc.set(
+                editor_scope.clone(),
+                "tab_width",
+                ConfigValue::Integer(invalid_width),
+            )
+            .expect("set invalid non-positive width");
+            assert_eq!(
+                doc.editor_format_options().tab_width,
+                DEFAULT_EDITOR_TAB_WIDTH
+            );
+        }
+
+        doc.set(editor_scope, "tab_width", ConfigValue::Integer(64))
+            .expect("set large tab_width");
+        assert_eq!(doc.editor_format_options().tab_width, MAX_EDITOR_TAB_WIDTH);
     }
 }

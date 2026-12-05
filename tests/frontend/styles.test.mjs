@@ -7,6 +7,7 @@ import test from "node:test";
 
 const APP_BASE_CSS_URL = new URL("../../plugins/core/app-base/ui/app-base.css", import.meta.url);
 const APP_BASE_DOM_URL = new URL("../../plugins/core/app-base/ui/workspace_dom.js", import.meta.url);
+const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
 const STYLES_CSS_URL = new URL("../../frontend/styles.css", import.meta.url);
 
@@ -901,8 +902,35 @@ test("app-base.css styles synchronized Raw line numbers, error highlight overlay
         ".raw-editor-frame"
     );
     assert.ok(
-        frameBody.includes("display: flex;") && frameBody.includes("flex: 1 1 0;"),
-        ".raw-editor-frame must flex-fill remaining raw pane height"
+        frameBody.includes("display: flex;") &&
+            frameBody.includes("flex: 1 1 0;") &&
+            frameBody.includes("flex-direction: column;") &&
+            frameBody.includes("--raw-tab-size: 4;"),
+        ".raw-editor-frame must stack the fixed top bar above the body and define --raw-tab-size"
+    );
+
+    const topBarBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.raw-editor-top-bar\s*\{([^}]*)\}/,
+        ".raw-editor-top-bar"
+    );
+    assert.ok(
+        topBarBody.includes("position: relative;") &&
+            topBarBody.includes("height: 34px;") &&
+            topBarBody.includes("min-height: 34px;") &&
+            topBarBody.includes("max-height: 34px;") &&
+            topBarBody.includes("flex-shrink: 0;"),
+        ".raw-editor-top-bar must reserve a fixed height so error overlays cause zero layout shift"
+    );
+
+    const errorOverlayBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.raw-error-overlay\s*\{([^}]*)\}/,
+        ".raw-error-overlay"
+    );
+    assert.ok(
+        errorOverlayBody.includes("position: absolute;") && errorOverlayBody.includes("inset: 0;"),
+        ".raw-error-overlay must overlay the reserved top bar without shifting editor layout"
     );
 
     const gutterListBody = extractRuleBody(
@@ -928,12 +956,23 @@ test("app-base.css styles synchronized Raw line numbers, error highlight overlay
     );
     assert.ok(
         highlightsBody.includes("white-space: pre;") &&
+            highlightsBody.includes("tab-size: var(--raw-tab-size, 4);") &&
             framedEditorBody.includes("white-space: pre;") &&
+            framedEditorBody.includes("tab-size: var(--raw-tab-size, 4);") &&
             framedEditorBody.includes("background: transparent;"),
-        "highlight overlay and framed textarea must align nowrap preformatted text cleanly"
+        "highlight overlay and framed textarea must align nowrap preformatted text and tab sizes cleanly"
     );
 
     for (const requiredSelector of [
+        ".raw-save-btn",
+        ".raw-dirty-pill",
+        ".raw-dirty-pill-unsaved",
+        ".raw-metric-button",
+        ".raw-editor-body",
+        ".raw-status-strip",
+        ".raw-error-loc-badge",
+        ".raw-error-jump-btn",
+        ".raw-line-number-active",
         ".raw-line-number-error",
         ".raw-highlight-error-line",
         ".raw-error-mark",
@@ -947,4 +986,40 @@ test("app-base.css styles synchronized Raw line numbers, error highlight overlay
             `app-base.css must define ${requiredSelector}`
         );
     }
+});
+
+test("App Shell and Core plugin stylesheets enforce clean CSS ownership boundaries", () => {
+    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+    const appLogStyles = readFileSync(APP_LOG_CSS_URL, "utf8");
+
+    assert.ok(
+        shellStyles.includes(".raw-text-editor {"),
+        "frontend/styles.css must define standalone .raw-text-editor styles independent of app-base.css"
+    );
+    assert.equal(shellStyles.includes(".pill-template"), false, "styles.css must not hold app-base .pill-template");
+    assert.equal(
+        shellStyles.includes(".vault-file-workspace"),
+        false,
+        "styles.css must not hold app-base .vault-file-workspace"
+    );
+    assert.equal(
+        shellStyles.includes(".settings-diagnostics-footer"),
+        false,
+        "styles.css must not hold app-log .settings-diagnostics-footer"
+    );
+
+    assert.ok(appBaseStyles.includes(".pill-template"), "app-base.css must own .pill-template");
+    assert.ok(
+        appBaseStyles.includes(".vault-file-workspace"),
+        "app-base.css must own .vault-file-workspace"
+    );
+    assert.ok(
+        appLogStyles.includes(".settings-diagnostics-footer"),
+        "app-log.css must own .settings-diagnostics-footer"
+    );
+    assert.ok(
+        appLogStyles.includes(".log-settings-file-path"),
+        "app-log.css must own .log-settings-file-path"
+    );
 });

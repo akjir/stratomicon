@@ -7,6 +7,11 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
+use stratomicon_library::{
+    constant_time_eq_bytes, has_unsafe_relative_path_pattern, mime_type_for_path,
+    percent_decode_utf8 as library_percent_decode_utf8,
+};
+
 use crate::error::ServerError;
 
 /// Maximum permitted byte length for a decoded relative URI path segment string.
@@ -18,14 +23,7 @@ const MAX_STATIC_ASSET_BYTES: usize = 4 * 1024 * 1024;
 /// Compares two byte slices in constant time with respect to matching lengths.
 #[must_use]
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (left_byte, right_byte) in left.iter().zip(right.iter()) {
-        diff |= left_byte ^ right_byte;
-    }
-    diff == 0
+    constant_time_eq_bytes(left, right)
 }
 
 /// Extracts the raw bearer token from an HTTP `Authorization` header value.
@@ -104,10 +102,10 @@ pub fn percent_decode_relative_path(raw: &str) -> Result<String, ServerError> {
         return Err(ServerError::InvalidPathSegment);
     }
 
-    let decoded = percent_decode_utf8(raw)?;
+    let decoded = library_percent_decode_utf8(raw).map_err(|_| ServerError::InvalidPathSegment)?;
     if decoded.is_empty()
         || decoded.len() > MAX_DECODED_PATH_BYTES
-        || has_unsafe_relative_pattern(&decoded)
+        || has_unsafe_relative_path_pattern(&decoded)
     {
         return Err(ServerError::InvalidPathSegment);
     }
@@ -149,86 +147,5 @@ pub fn resolve_contained_static_file(
         return Err(ServerError::PayloadTooLarge);
     }
 
-    Ok((bytes, mime_type_for_static_asset(&decoded)))
-}
-
-/// Checks decoded relative path segments for traversal, backslash, colon, hidden names, or control bytes.
-fn has_unsafe_relative_pattern(decoded: &str) -> bool {
-    if decoded.contains('\\') || decoded.contains(':') || decoded.as_bytes().contains(&0) {
-        return true;
-    }
-    for segment in decoded.split('/') {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.starts_with('.')
-            || segment.bytes().any(|byte| byte < 0x20 || byte == 0x7F)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Converts a single ASCII hex character byte to its nibble value (`0..=15`).
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Maps static frontend asset extensions to safe `Content-Type` header values.
-fn mime_type_for_static_asset(relative_path: &str) -> &'static str {
-    let Some((_, extension)) = relative_path.rsplit_once('.') else {
-        return "application/octet-stream";
-    };
-    if extension.eq_ignore_ascii_case("html") {
-        "text/html; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case("js") || extension.eq_ignore_ascii_case("mjs") {
-        "text/javascript; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case("css") {
-        "text/css; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case("json") {
-        "application/json; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case("svg") {
-        "image/svg+xml"
-    } else if extension.eq_ignore_ascii_case("png") {
-        "image/png"
-    } else if extension.eq_ignore_ascii_case("ico") {
-        "image/x-icon"
-    } else {
-        "application/octet-stream"
-    }
-}
-
-/// Percent-decodes raw URI bytes into UTF-8 while rejecting malformed escapes and null bytes.
-fn percent_decode_utf8(raw: &str) -> Result<String, ServerError> {
-    let bytes = raw.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index: usize = 0;
-
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let Some(high) = bytes.get(index + 1).copied().and_then(hex_nibble) else {
-                return Err(ServerError::InvalidPathSegment);
-            };
-            let Some(low) = bytes.get(index + 2).copied().and_then(hex_nibble) else {
-                return Err(ServerError::InvalidPathSegment);
-            };
-            let decoded_byte = (high << 4) | low;
-            if decoded_byte == 0 {
-                return Err(ServerError::InvalidPathSegment);
-            }
-            output.push(decoded_byte);
-            index += 3;
-        } else {
-            output.push(bytes[index]);
-            index += 1;
-        }
-    }
-
-    String::from_utf8(output).map_err(|_| ServerError::InvalidPathSegment)
+    Ok((bytes, mime_type_for_path(&decoded)))
 }

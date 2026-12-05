@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
 
-use stratomicon_core::RuntimeMode;
+use stratomicon_core::{ConfigScope, ConfigValue, RuntimeMode};
 use stratomicon_server::config::{usage_text, ServerConfig, TransportMode};
 use stratomicon_server::error::ServerError;
 use stratomicon_server::{run_http_server, run_stdio_server, ServerState};
@@ -59,13 +59,10 @@ fn resolve_effective_bind_address(
     if config.explicit_bind_address {
         return Ok(config.bind_address);
     }
-    let snapshot = state.get_config()?;
-    let configured = snapshot
-        .modules
-        .get("server")
-        .and_then(|section| section.get("bind_address"))
-        .and_then(serde_json::Value::as_str);
-    if let Some(raw_address) = configured {
+    let server_scope = ConfigScope::Module("server".to_owned());
+    if let Some(ConfigValue::String(raw_address)) =
+        state.get_config_option(&server_scope, "bind_address")?
+    {
         if let Ok(parsed) = raw_address.trim().parse::<SocketAddr>() {
             return Ok(parsed);
         }
@@ -78,17 +75,15 @@ fn resolve_effective_seed_flag(config: &ServerConfig, state: &ServerState) -> bo
     if config.explicit_seed_flag {
         return config.seed_vault_if_empty;
     }
-    state
-        .get_config()
+    let core_scope = ConfigScope::Module("core".to_owned());
+    match state
+        .get_config_option(&core_scope, "seed_starter_vault")
         .ok()
-        .and_then(|snapshot| {
-            snapshot
-                .modules
-                .get("core")
-                .and_then(|section| section.get("seed_starter_vault"))
-                .and_then(serde_json::Value::as_bool)
-        })
-        .unwrap_or(config.seed_vault_if_empty)
+        .flatten()
+    {
+        Some(ConfigValue::Bool(flag)) => flag,
+        _ => config.seed_vault_if_empty,
+    }
 }
 
 /// Initializes [`ServerState`] from CLI/environment/`config.nom` and runs the selected transport.

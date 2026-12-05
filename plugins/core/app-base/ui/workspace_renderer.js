@@ -437,15 +437,24 @@ function syncRawPaneMode(viewport, editMode, rawLocked = false) {
     );
     viewport.rawNomEditor.classList.toggle("raw-nom-editor-readonly", readOnly);
     viewport.rawEditorFrame?.classList?.toggle("raw-editor-frame-readonly", readOnly);
+    if (viewport.rawEditActions) {
+        viewport.rawEditActions.hidden = readOnly;
+    }
+    if (viewport.rawReadOnlyBadge) {
+        viewport.rawReadOnlyBadge.hidden = !readOnly;
+    }
+    if (viewport.rawAutoFormatIndicator) {
+        viewport.rawAutoFormatIndicator.hidden = readOnly;
+    }
     if (viewport.rawNote) {
         if (rawLocked) {
             viewport.rawNote.textContent = readOnly
                 ? "Invalid .nom syntax. Raw mode is locked until errors are fixed. Switch to Edit mode to repair."
-                : "Invalid .nom syntax. Saving is allowed; Raw mode unlocks once all errors are fixed.";
+                : "Invalid .nom syntax. Fix errors or press Save (Ctrl+S) to persist raw text.";
         } else {
             viewport.rawNote.textContent = readOnly
                 ? "Read-only .nom source. Switch to Edit mode to make changes."
-                : "Canonical plain-text .nom file on disk. Changes parse and save automatically.";
+                : "Valid .nom source. Press Save (Ctrl+S) to format and write changes.";
         }
     }
 }

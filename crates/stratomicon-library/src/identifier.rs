@@ -6,6 +6,24 @@
 /// Maximum permitted byte length for a Stratomicon identifier.
 pub const MAX_IDENTIFIER_BYTES: usize = 64;
 
+/// Validates a custom HTML element tag name (lowercase ASCII with at least one hyphen, `3..=64` bytes).
+#[must_use]
+pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
+    let bytes = candidate.as_bytes();
+    if bytes.len() < 3 || bytes.len() > MAX_IDENTIFIER_BYTES {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() || !bytes.contains(&b'-') {
+        return false;
+    }
+    if bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
 /// Validates a canonical lowercase ASCII identifier (`[a-z0-9][a-z0-9_-]*`, `1..=64` bytes).
 #[must_use]
 pub fn is_valid_identifier(candidate: &str) -> bool {
@@ -55,6 +73,33 @@ pub fn sanitize_slug_token(raw: &str, fallback: &str, max_bytes: usize) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_element_tag_validation_enforces_hyphen_charset_and_bounds() {
+        assert!(is_valid_custom_element_tag("a-b"));
+        assert!(is_valid_custom_element_tag("stratomicon-pdf-viewer"));
+        assert!(is_valid_custom_element_tag(&format!(
+            "a-{}",
+            "b".repeat(MAX_IDENTIFIER_BYTES - 2)
+        )));
+
+        for invalid in [
+            "",
+            "ab",
+            "div",
+            "a-",
+            "-a",
+            "0-tag",
+            "My-Tag",
+            "my_tag-1",
+            &format!("a-{}", "b".repeat(MAX_IDENTIFIER_BYTES - 1)),
+        ] {
+            assert!(
+                !is_valid_custom_element_tag(invalid),
+                "expected invalid custom element tag `{invalid}`"
+            );
+        }
+    }
 
     #[test]
     fn identifier_validation_enforces_charset_and_exact_bounds() {

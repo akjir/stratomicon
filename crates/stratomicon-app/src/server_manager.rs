@@ -16,7 +16,7 @@ use stratomicon_server::{spawn_http_server, RunningServerHandle, ServerState};
 #[cfg(not(target_os = "android"))]
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
 
-use crate::ipc::IpcError;
+use crate::error::IpcError;
 
 /// Serializable embedded server lifecycle status sharing `stratomicon-protocol`'s [`ServerStatusDto`].
 pub type EmbeddedServerStatusDto = ServerStatusDto;

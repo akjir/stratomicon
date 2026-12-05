@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::sha256::sha256_hex;
 
+use stratomicon_library::is_valid_folder_name;
+
 use crate::config::{ConfigDocument, ConfigScope, ConfigStore, ConfigValue};
 use crate::error::CoreError;
 use crate::inline::is_valid_identifier;
@@ -307,26 +309,15 @@ pub(crate) fn update_vault_entry_path(
 /// # Errors
 ///
 /// Returns [`CoreError::InvalidVaultName`] when the name is empty, oversized, hidden,
-/// contains path separators, colons, traversal tokens, or ASCII control bytes.
+/// a Windows reserved device name, or contains path separators, traversal tokens,
+/// forbidden characters, or control/`BiDi` characters.
 pub(crate) fn validate_vault_name(raw_name: &str) -> Result<String, CoreError> {
     if raw_name.as_bytes().contains(&0) {
         return Err(CoreError::InvalidVaultName);
     }
     let trimmed = raw_name.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_VAULT_NAME_BYTES {
-        return Err(CoreError::InvalidVaultName);
-    }
-    if trimmed == "."
-        || trimmed == ".."
-        || trimmed.starts_with('.')
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains(':')
+    if trimmed.is_empty() || trimmed.len() > MAX_VAULT_NAME_BYTES || !is_valid_folder_name(trimmed)
     {
-        return Err(CoreError::InvalidVaultName);
-    }
-    let has_control = trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7F);
-    if has_control {
         return Err(CoreError::InvalidVaultName);
     }
     Ok(trimmed.to_owned())

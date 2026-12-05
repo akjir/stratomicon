@@ -48,6 +48,7 @@ ADVISORY_PROD_LINE_LIMIT = 900
 
 RUST_DEBUG_MACRO_RE = re.compile(r"\b(?:println|eprintln|dbg)!")
 RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
+RUST_CRATE_IMPORT_RE = re.compile(r"\bcrate::([a-z][a-z0-9_]*)(?:::([a-z][a-z0-9_]*))?")
 JS_FORBIDDEN_SINKS = (
     (re.compile(r"\.innerHTML\b"), "forbidden DOM sink .innerHTML"),
     (re.compile(r"\.outerHTML\b"), "forbidden DOM sink .outerHTML"),
@@ -193,6 +194,66 @@ def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: l
                 )
                 if not is_tauri_pass_by_value:
                     errors.append(f"{rel}:{idx}: forbidden lint suppression {stripped}")
+
+    check_rust_module_cycles(files, errors)
+
+
+def check_rust_module_cycles(files: list[pathlib.Path], errors: list[str]) -> None:
+    """Enforces an acyclic internal Rust module DAG (0 circular SCCs) inside every crate."""
+    crates_files: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
+    for path in files:
+        if path.suffix != ".rs":
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        if not rel.startswith("crates/") or "/src/" not in f"/{rel}":
+            continue
+        parts = path.relative_to(ROOT).parts
+        if len(parts) < 4 or parts[2] != "src":
+            continue
+        crate_src_root = ROOT / parts[0] / parts[1] / "src"
+        crates_files[crate_src_root].append(path)
+
+    for crate_src_root, rs_files in sorted(crates_files.items()):
+        module_to_file: dict[tuple[str, ...], pathlib.Path] = {}
+        file_to_module: dict[pathlib.Path, tuple[str, ...]] = {}
+        for path in rs_files:
+            rel_parts = path.relative_to(crate_src_root).parts
+            if rel_parts in {("lib.rs",), ("main.rs",)}:
+                continue
+            if rel_parts[-1] == "mod.rs":
+                mod_key = tuple(rel_parts[:-1])
+            else:
+                mod_key = tuple(list(rel_parts[:-1]) + [path.stem])
+            resolved = path.resolve()
+            module_to_file[mod_key] = resolved
+            file_to_module[resolved] = mod_key
+
+        graph: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
+        for path in rs_files:
+            resolved = path.resolve()
+            source_mod = file_to_module.get(resolved)
+            if source_mod is None:
+                continue
+            prod_lines = split_rust_production_lines(path.read_text(encoding="utf-8"))
+            seen_targets: set[pathlib.Path] = set()
+            for line in prod_lines:
+                stripped = line.lstrip()
+                if stripped.startswith("//"):
+                    continue
+                code = strip_js_comments_and_strings(line)
+                for match in RUST_CRATE_IMPORT_RE.finditer(code):
+                    first = match.group(1)
+                    second = match.group(2)
+                    target: pathlib.Path | None = None
+                    if second and (first, second) in module_to_file:
+                        target = module_to_file[(first, second)]
+                    elif (first,) in module_to_file:
+                        target = module_to_file[(first,)]
+                    if target is not None and target != resolved and target not in seen_targets:
+                        seen_targets.add(target)
+                        graph[resolved].append(target)
+
+        find_cycles(graph, errors, "Rust module")
 
 
 def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: list[str]) -> None:

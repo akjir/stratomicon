@@ -96,6 +96,20 @@ async fn assert_embedded_vault_switches_blocked(
                 "seedIfEmpty": false
             }),
         ),
+        (
+            "/api/vaults/move",
+            json!({
+                "vaultId": "any-vault",
+                "newParentPath": parent_str
+            }),
+        ),
+        (
+            "/api/vaults/rename",
+            json!({
+                "vaultId": "any-vault",
+                "newName": "RenamedRemote"
+            }),
+        ),
     ];
 
     for (path, payload) in blocked_requests {

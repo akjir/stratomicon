@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use stratomicon_plugin::PluginPermission;
+use stratomicon_plugin::{PluginPermission, PluginRegistry};
 
 use crate::api::{CoreApi, LOGS_SUBDIRECTORY};
 use crate::config::{ConfigScope, ConfigSnapshot, ConfigValue};
@@ -91,11 +91,14 @@ impl CoreApi {
         Ok(self.config.document().get_section(scope))
     }
 
-    /// Removes one option inside `plugin_id`'s own plugin config scope after enforcing `config:write`.
+    /// Removes one option inside `plugin_id`'s writable config scope after enforcing `config:write`.
+    ///
+    /// External plugins may write only to `ConfigScope::Plugin(plugin_id)`. Verified Core plugins
+    /// may also write to their explicitly owned module section (`app-base` -> `editor`, `app-log` -> `logging`).
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the plugin is missing, lacks `config:write`, targets another scope,
+    /// Returns [`CoreError`] when the plugin is missing, lacks `config:write`, targets a forbidden scope,
     /// or disk persistence fails.
     pub fn plugin_remove_config_option(
         &mut self,
@@ -105,8 +108,11 @@ impl CoreApi {
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
-        ensure_own_plugin_scope(plugin_id, scope)?;
+        ensure_writable_plugin_config_scope(&self.plugins, plugin_id, scope)?;
         let _ = self.config.remove_option(scope, key)?;
+        if matches!(scope, ConfigScope::Module(name) if name == "logging") {
+            self.sync_logger_from_config();
+        }
         self.emit_event(CoreEvent::ConfigChanged {
             keys: vec![key.to_owned()],
             scope: scope.clone(),
@@ -114,11 +120,14 @@ impl CoreApi {
         Ok(self.config.document().get_section(scope))
     }
 
-    /// Sets one option inside `plugin_id`'s own plugin config scope after enforcing `config:write`.
+    /// Sets one option inside `plugin_id`'s writable config scope after enforcing `config:write`.
+    ///
+    /// External plugins may write only to `ConfigScope::Plugin(plugin_id)`. Verified Core plugins
+    /// may also write to their explicitly owned module section (`app-base` -> `editor`, `app-log` -> `logging`).
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the plugin is missing, lacks `config:write`, targets another scope,
+    /// Returns [`CoreError`] when the plugin is missing, lacks `config:write`, targets a forbidden scope,
     /// violates bounds, or disk persistence fails.
     pub fn plugin_set_config_option(
         &mut self,
@@ -129,8 +138,11 @@ impl CoreApi {
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
-        ensure_own_plugin_scope(plugin_id, scope)?;
+        ensure_writable_plugin_config_scope(&self.plugins, plugin_id, scope)?;
         let _ = self.config.set_option(scope.clone(), key, value)?;
+        if matches!(scope, ConfigScope::Module(name) if name == "logging") {
+            self.sync_logger_from_config();
+        }
         self.emit_event(CoreEvent::ConfigChanged {
             keys: vec![key.to_owned()],
             scope: scope.clone(),
@@ -254,11 +266,25 @@ fn config_value_to_json(value: &ConfigValue) -> JsonValue {
     }
 }
 
-/// Verifies that a plugin config write targets strictly its own `ConfigScope::Plugin(plugin_id)`.
-fn ensure_own_plugin_scope(plugin_id: &str, scope: &ConfigScope) -> Result<(), CoreError> {
+/// Verifies that a plugin config write targets either its own `ConfigScope::Plugin(plugin_id)`
+/// or an explicitly authorized first-party Core UI settings module owned by that Core plugin.
+fn ensure_writable_plugin_config_scope(
+    plugins: &PluginRegistry,
+    plugin_id: &str,
+    scope: &ConfigScope,
+) -> Result<(), CoreError> {
     scope.validate()?;
     match scope {
         ConfigScope::Plugin(target_id) if target_id == plugin_id => Ok(()),
+        ConfigScope::Module(module_name)
+            if plugins.is_core_plugin(plugin_id)
+                && matches!(
+                    (plugin_id, module_name.as_str()),
+                    ("app-base", "editor") | ("app-log", "logging")
+                ) =>
+        {
+            Ok(())
+        }
         ConfigScope::Module(_) | ConfigScope::Plugin(_) => Err(CoreError::ConfigScopeForbidden),
     }
 }

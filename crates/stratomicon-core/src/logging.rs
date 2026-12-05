@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use stratomicon_library::sanitize_slug_token;
+use stratomicon_library::{sanitize_slug_token, truncate_utf8};
 
 /// Closing delimiter line of the `@meta` diagnostic log header block.
 pub const LOG_HEADER_END_BANNER: &str = "==================================";
@@ -720,18 +720,6 @@ fn sanitize_field_key(raw_key: &str) -> String {
         }
     }
     key
-}
-
-/// Truncates `text` to at most `max_bytes` along a valid UTF-8 character boundary.
-fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut boundary = max_bytes;
-    while boundary > 0 && !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    &text[..boundary]
 }
 
 #[cfg(test)]

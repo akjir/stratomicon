@@ -5,8 +5,10 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(any(not(target_os = "android"), test))]
+#[cfg(test)]
 use serde_json::Value as JsonValue;
+#[cfg(not(target_os = "android"))]
+use stratomicon_core::{ConfigScope, ConfigValue};
 #[cfg(not(target_os = "android"))]
 use tauri::Manager;
 use tauri::{AppHandle, State, WebviewWindow};
@@ -20,10 +22,7 @@ use crate::platform_os::{self, FilePickerOptionsDto, PlatformCapabilitiesDto};
 pub(crate) fn apply_configured_window_frame(app_handle: &AppHandle, state: &AppState) {
     #[cfg(not(target_os = "android"))]
     {
-        let Ok(config) = state.get_config() else {
-            return;
-        };
-        let frame_mode = resolve_window_frame_mode_from_modules(&config.modules);
+        let frame_mode = configured_window_frame_mode(state);
         if let Some(window) = app_handle.get_webview_window("main") {
             let _ = window.set_decorations(frame_mode == "native");
         }
@@ -109,7 +108,7 @@ pub(crate) async fn pick_folder(
 }
 
 /// Resolves the canonical desktop window frame mode (`"custom"` or `"native"`) from module config.
-#[cfg(any(not(target_os = "android"), test))]
+#[cfg(test)]
 pub(crate) fn resolve_window_frame_mode_from_modules(
     modules: &BTreeMap<String, BTreeMap<String, JsonValue>>,
 ) -> &'static str {
@@ -253,12 +252,7 @@ pub(crate) fn window_toggle_maximize(
 fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDto {
     #[cfg(not(target_os = "android"))]
     {
-        let frame_mode = state
-            .get_config()
-            .map_or("custom", |config| {
-                resolve_window_frame_mode_from_modules(&config.modules)
-            })
-            .to_owned();
+        let frame_mode = configured_window_frame_mode(state).to_owned();
         let decorated = window
             .is_decorated()
             .unwrap_or_else(|_| frame_mode == "native");
@@ -287,6 +281,20 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
             maximized: false,
             platform: "android",
         }
+    }
+}
+
+/// Reads the canonical desktop window frame mode directly from `section "app"` without cloning config.
+#[cfg(not(target_os = "android"))]
+fn configured_window_frame_mode(state: &AppState) -> &'static str {
+    let app_scope = ConfigScope::Module("app".to_owned());
+    match state
+        .get_config_option(&app_scope, "window_frame")
+        .ok()
+        .flatten()
+    {
+        Some(ConfigValue::String(raw)) if raw.trim().eq_ignore_ascii_case("native") => "native",
+        _ => "custom",
     }
 }
 

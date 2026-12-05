@@ -13,9 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
-    ConfigScope, CoreApi, CoreEventEnvelope, CreateDocumentRequest, DocumentFilter,
-    EventSubscriptionId, LogLevel, LogSubsystem, MutationSource, NomDocument, ResolvedSyncRules,
-    RuntimeMode, DEFAULT_SERVER_BIND_ADDRESS,
+    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEventEnvelope, CoreVaultPhase,
+    CreateDocumentRequest, DocumentFilter, EventSubscriptionId, LogLevel, LogSubsystem,
+    MutationSource, NomDocument, ResolvedSyncRules, RuntimeMode, DEFAULT_SERVER_BIND_ADDRESS,
 };
 use tokio::sync::broadcast;
 
@@ -449,6 +449,20 @@ impl ServerState {
         })?)
     }
 
+    /// Reads one typed configuration option directly without cloning the full configuration snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when locking fails or `scope`/`key` fails validation.
+    pub fn get_config_option(
+        &self,
+        scope: &ConfigScope,
+        key: &str,
+    ) -> Result<Option<ConfigValue>, ServerError> {
+        let core = self.lock_core()?;
+        Ok(core.get_config_option(scope, key)?)
+    }
+
     /// Returns true when Streamable HTTP MCP endpoints are enabled by `config.nom`.
     ///
     /// # Errors
@@ -457,11 +471,12 @@ impl ServerState {
     pub fn is_mcp_enabled(&self) -> Result<bool, ServerError> {
         let core = self.lock_core()?;
         let server_scope = ConfigScope::Module("server".to_owned());
-        Ok(core
-            .get_config()
-            .document
-            .get_bool(&server_scope, "mcp_enabled")
-            .unwrap_or(true))
+        Ok(matches!(
+            core.get_config_option(&server_scope, "mcp_enabled")
+                .ok()
+                .flatten(),
+            None | Some(ConfigValue::Bool(true))
+        ))
     }
 
     /// Returns true when a vault is currently open and indexed inside `CoreApi`.
@@ -471,7 +486,7 @@ impl ServerState {
     /// Returns [`ServerError::StateUnavailable`] if the internal lock is poisoned.
     pub fn is_vault_open(&self) -> Result<bool, ServerError> {
         let core = self.lock_core()?;
-        Ok(core.list_folders().is_ok())
+        Ok(core.get_runtime_status().vault_state == CoreVaultPhase::Open)
     }
 
     /// Lists or searches indexed documents matching `filter_dto`.
@@ -567,15 +582,9 @@ impl ServerState {
         fields: &BTreeMap<String, String>,
         message: Option<&str>,
     ) -> Result<LogRecordResponseDto, ServerError> {
-        let level = LogLevel::from_str_name(level_raw).ok_or(ServerError::BadRequest {
-            code: "invalid_log_level",
-            message: "Log level must be one of debug, info, warn, error, or crash.",
-        })?;
+        let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
         let subsystem =
-            LogSubsystem::from_str_name(subsystem_raw).ok_or(ServerError::BadRequest {
-                code: "invalid_log_subsystem",
-                message: "Log subsystem must be a valid core subsystem identifier.",
-            })?;
+            LogSubsystem::from_str_name(subsystem_raw).ok_or(CoreError::InvalidLogSubsystem)?;
         let mut core = self.lock_core()?;
         let recorded = core.log_event(level, subsystem, event, fields, message);
         Ok(LogRecordResponseDto { recorded })
@@ -609,6 +618,7 @@ impl ServerState {
         new_parent_path: &str,
     ) -> Result<VaultMutationResultDto, ServerError> {
         let mut core = self.lock_core()?;
+        self.ensure_remote_vault_switch_allowed(&core)?;
         let result = core
             .with_mutation_source(self.source, |api| api.move_vault(vault_id, new_parent_path))?;
         Ok(VaultMutationResultDto::from(result))
@@ -726,6 +736,20 @@ impl ServerState {
         Ok(LogSnapshotDto::from(core.plugin_get_logs(plugin_id)?))
     }
 
+    /// Resolves effective declarative sync rules on behalf of `plugin_id` (`sync:rules`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when the plugin lacks `sync:rules` or `relative_path` is invalid.
+    pub fn plugin_get_sync_rules_for(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<ResolvedSyncRules, ServerError> {
+        let core = self.lock_core()?;
+        Ok(core.plugin_get_sync_rules_for(plugin_id, relative_path)?)
+    }
+
     /// Emits a structured diagnostic log entry attributed strictly to registered `plugin_id`.
     ///
     /// # Errors
@@ -739,10 +763,7 @@ impl ServerState {
         fields: &BTreeMap<String, String>,
         message: Option<&str>,
     ) -> Result<LogRecordResponseDto, ServerError> {
-        let level = LogLevel::from_str_name(level_raw).ok_or(ServerError::BadRequest {
-            code: "invalid_log_level",
-            message: "Log level must be one of debug, info, warn, error, or crash.",
-        })?;
+        let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
         let mut core = self.lock_core()?;
         let recorded = core.plugin_log_event(plugin_id, level, event, fields, message)?;
         Ok(LogRecordResponseDto { recorded })
@@ -766,7 +787,23 @@ impl ServerState {
         Ok(MovedVaultFileDto::from(moved))
     }
 
-    /// Removes one config option inside `plugin_id`'s own plugin scope (`config:write`).
+    /// Reads a bounded vault file as base64 on behalf of `plugin_id` (`file:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when the plugin lacks `file:read` or reading fails.
+    pub fn plugin_read_vault_file_base64(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<VaultBinaryFileDto, ServerError> {
+        let core = self.lock_core()?;
+        Ok(VaultBinaryFileDto::from(
+            core.plugin_read_vault_file_base64(plugin_id, relative_path)?,
+        ))
+    }
+
+    /// Removes one config option inside `plugin_id`'s writable config scope (`config:write`).
     ///
     /// # Errors
     ///
@@ -774,9 +811,13 @@ impl ServerState {
     pub fn plugin_remove_config_option(
         &self,
         plugin_id: &str,
+        scope_dto: Option<ConfigScopeDto>,
         key: &str,
     ) -> Result<JsonValue, ServerError> {
-        let scope = ConfigScope::plugin(plugin_id)?;
+        let scope = match scope_dto {
+            Some(explicit) => ConfigScope::try_from(explicit)?,
+            None => ConfigScope::plugin(plugin_id)?,
+        };
         let mut core = self.lock_core()?;
         let section = core.with_mutation_source(self.source, |api| {
             api.plugin_remove_config_option(plugin_id, &scope, key)
@@ -800,6 +841,24 @@ impl ServerState {
             api.plugin_rename_folder(plugin_id, old_relative_path, new_name)
         })?;
         Ok(RenamedFolderDto::from(renamed))
+    }
+
+    /// Writes a non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` (`file:write`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when the plugin lacks `file:write` or saving fails.
+    pub fn plugin_save_raw_text_file(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<RawTextFileDetailDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let saved = core.with_mutation_source(self.source, |api| {
+            api.plugin_save_raw_text_file(plugin_id, relative_path, content)
+        })?;
+        Ok(RawTextFileDetailDto::from(saved))
     }
 
     /// Sets one config option inside `plugin_id`'s own plugin scope (`config:write`).
@@ -975,6 +1034,7 @@ impl ServerState {
         new_name: &str,
     ) -> Result<VaultMutationResultDto, ServerError> {
         let mut core = self.lock_core()?;
+        self.ensure_remote_vault_switch_allowed(&core)?;
         let result =
             core.with_mutation_source(self.source, |api| api.rename_vault(vault_id, new_name))?;
         Ok(VaultMutationResultDto::from(result))
@@ -1244,11 +1304,12 @@ impl ServerState {
             return Ok(());
         }
         let server_scope = ConfigScope::Module("server".to_owned());
-        let allowed = core
-            .get_config()
-            .document
-            .get_bool(&server_scope, "allow_remote_vault_switch")
-            .unwrap_or(false);
+        let allowed = matches!(
+            core.get_config_option(&server_scope, "allow_remote_vault_switch")
+                .ok()
+                .flatten(),
+            Some(ConfigValue::Bool(true))
+        );
         if allowed {
             Ok(())
         } else {

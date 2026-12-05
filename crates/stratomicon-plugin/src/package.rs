@@ -18,7 +18,7 @@ use stratomicon_library::{
 
 use crate::error::PluginError;
 use crate::manifest::normalize_plugin_relative_path;
-use crate::registry::PLUGIN_MANIFEST_FILE_NAME;
+use crate::manifest_types::PLUGIN_MANIFEST_FILE_NAME;
 
 /// Fixed byte length of a PKWARE ZIP Central Directory file header.
 const CENTRAL_DIRECTORY_HEADER_LEN: usize = 46;

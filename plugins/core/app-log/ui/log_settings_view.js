@@ -201,7 +201,7 @@ function buildFooterSettingsRow(documentObject) {
     label.textContent = "Active log file";
 
     const fileLabel = documentObject.createElement("span");
-    fileLabel.className = "muted-note server-mcp-url";
+    fileLabel.className = "muted-note log-settings-file-path";
     fileLabel.id = "settings-logging-file-label";
     fileLabel.textContent = "Logging is disabled.";
     info.append(label, fileLabel);

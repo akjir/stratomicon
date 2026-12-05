@@ -4,16 +4,12 @@
 //! Tauri IPC state management, serializable responses, and sanitized boundary errors.
 
 use std::collections::BTreeMap;
-use std::error::Error;
-use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde::ser::Serializer;
-use serde::Serialize;
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
-    ConfigScope, CoreApi, CoreError, CorePluginLoadReport, CorePluginWhitelist,
+    ConfigScope, ConfigValue, CoreApi, CoreError, CorePluginLoadReport, CorePluginWhitelist,
     CreateDocumentRequest, DocumentFilter, EventCallback, EventSubscriptionId, LogLevel,
     LogSubsystem, MutationSource, NomDocument, ResolvedSyncRules, RuntimeMode,
     DEFAULT_SERVER_BIND_ADDRESS,
@@ -29,6 +25,8 @@ use crate::dto::{
     VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 use crate::server_manager::{build_server_status, EmbeddedServerManager, EmbeddedServerStatusDto};
+
+pub use crate::error::IpcError;
 
 /// Thread-safe application state delegating all core operations to [`CoreApi`].
 pub struct AppState {
@@ -342,6 +340,20 @@ impl AppState {
         Ok(VaultRegistrySnapshotDto::from(core.list_vaults()))
     }
 
+    /// Reads one typed configuration option directly without cloning the full configuration snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when state locking fails or `scope`/`key` fails validation.
+    pub fn get_config_option(
+        &self,
+        scope: &ConfigScope,
+        key: &str,
+    ) -> Result<Option<ConfigValue>, IpcError> {
+        let core = self.lock_core()?;
+        Ok(core.get_config_option(scope, key)?)
+    }
+
     /// Records a structured host, transport, or UI diagnostic event under a canonical subsystem.
     ///
     /// # Errors
@@ -355,10 +367,9 @@ impl AppState {
         fields: &BTreeMap<String, String>,
         message: Option<&str>,
     ) -> Result<LogRecordResponseDto, IpcError> {
-        let level =
-            LogLevel::from_str_name(level_raw).ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
-        let subsystem = LogSubsystem::from_str_name(subsystem_raw)
-            .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
+        let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
+        let subsystem =
+            LogSubsystem::from_str_name(subsystem_raw).ok_or(CoreError::InvalidLogSubsystem)?;
         let mut core = self.lock_core()?;
         let recorded = core.log_event(level, subsystem, event, fields, message);
         Ok(LogRecordResponseDto { recorded })
@@ -375,13 +386,11 @@ impl AppState {
         if !EmbeddedServerManager::is_desktop_supported() {
             return Ok(None);
         }
-        let should_auto_start = {
-            let core = self.lock_core()?;
-            core.get_config()
-                .document
-                .get_bool(&ConfigScope::Module("server".to_owned()), "auto_start")
-                .unwrap_or(false)
-        };
+        let server_scope = ConfigScope::Module("server".to_owned());
+        let should_auto_start = matches!(
+            self.get_config_option(&server_scope, "auto_start")?,
+            Some(ConfigValue::Bool(true))
+        );
         if should_auto_start {
             Ok(Some(self.start_server()?))
         } else {
@@ -528,6 +537,20 @@ impl AppState {
         Ok(LogSnapshotDto::from(core.plugin_get_logs(plugin_id)?))
     }
 
+    /// Resolves effective declarative sync rules on behalf of `plugin_id` (`sync:rules`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin lacks `sync:rules` or `relative_path` is invalid.
+    pub fn plugin_get_sync_rules_for(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<ResolvedSyncRules, IpcError> {
+        let core = self.lock_core()?;
+        Ok(core.plugin_get_sync_rules_for(plugin_id, relative_path)?)
+    }
+
     /// Emits a structured diagnostic log entry attributed strictly to registered `plugin_id`.
     ///
     /// # Errors
@@ -541,8 +564,7 @@ impl AppState {
         fields: &BTreeMap<String, String>,
         message: Option<&str>,
     ) -> Result<LogRecordResponseDto, IpcError> {
-        let level =
-            LogLevel::from_str_name(level_raw).ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
+        let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
         let mut core = self.lock_core()?;
         let recorded = core.plugin_log_event(plugin_id, level, event, fields, message)?;
         Ok(LogRecordResponseDto { recorded })
@@ -566,7 +588,23 @@ impl AppState {
         Ok(MovedVaultFileDto::from(moved))
     }
 
-    /// Removes one config option inside `plugin_id`'s own plugin scope (`config:write`).
+    /// Reads a bounded vault file as base64 on behalf of `plugin_id` (`file:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin lacks `file:read` or reading fails.
+    pub fn plugin_read_vault_file_base64(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<VaultBinaryFileDto, IpcError> {
+        let core = self.lock_core()?;
+        Ok(VaultBinaryFileDto::from(
+            core.plugin_read_vault_file_base64(plugin_id, relative_path)?,
+        ))
+    }
+
+    /// Removes one config option inside `plugin_id`'s writable config scope (`config:write`).
     ///
     /// # Errors
     ///
@@ -574,9 +612,13 @@ impl AppState {
     pub fn plugin_remove_config_option(
         &self,
         plugin_id: &str,
+        scope_dto: Option<ConfigScopeDto>,
         key: &str,
     ) -> Result<JsonValue, IpcError> {
-        let scope = ConfigScope::plugin(plugin_id)?;
+        let scope = match scope_dto {
+            Some(explicit) => ConfigScope::try_from(explicit)?,
+            None => ConfigScope::plugin(plugin_id)?,
+        };
         let mut core = self.lock_core()?;
         let section = core.with_mutation_source(MutationSource::Ui, |api| {
             api.plugin_remove_config_option(plugin_id, &scope, key)
@@ -600,6 +642,24 @@ impl AppState {
             api.plugin_rename_folder(plugin_id, old_relative_path, new_name)
         })?;
         Ok(RenamedFolderDto::from(renamed))
+    }
+
+    /// Writes a non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` (`file:write`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin lacks `file:write` or saving fails.
+    pub fn plugin_save_raw_text_file(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+        content: &str,
+    ) -> Result<RawTextFileDetailDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let saved = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.plugin_save_raw_text_file(plugin_id, relative_path, content)
+        })?;
+        Ok(RawTextFileDetailDto::from(saved))
     }
 
     /// Sets one config option inside `plugin_id`'s own plugin scope (`config:write`).
@@ -1057,144 +1117,12 @@ impl AppState {
     }
 }
 
-/// Typed boundary error returned by Tauri IPC commands with sanitized JSON serialization.
-#[derive(Debug)]
-pub enum IpcError {
-    /// Core domain validation, parsing, or storage failure.
-    Core(CoreError),
-    /// Launching the operating system default application failed.
-    ExternalOpenFailed,
-    /// Opening files in external system applications is unsupported on this platform.
-    ExternalOpenUnsupported,
-    /// Native OS file chooser dialog is unavailable on this system.
-    FilePickerUnavailable,
-    /// Native OS folder selection dialog is unavailable on this system.
-    FolderPickerUnavailable,
-    /// Configured `server.bind_address` is not a valid IP:port socket address.
-    InvalidServerBindAddress,
-    /// Starting the embedded desktop server failed (for example port already in use).
-    ServerStartFailed,
-    /// Embedded HTTP/MCP server is disabled on mobile devices (Android).
-    ServerUnavailableOnMobile,
-    /// Managed application state could not be locked.
-    StateUnavailable,
-}
-
-impl IpcError {
-    /// Returns a stable machine-readable error code safe to expose to the frontend.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::Core(error) => error.code(),
-            Self::ExternalOpenFailed => "external_open_failed",
-            Self::ExternalOpenUnsupported => "external_open_unsupported",
-            Self::FilePickerUnavailable => "file_picker_unavailable",
-            Self::FolderPickerUnavailable => "folder_picker_unavailable",
-            Self::InvalidServerBindAddress => "invalid_server_bind_address",
-            Self::ServerStartFailed => "server_start_failed",
-            Self::ServerUnavailableOnMobile => "server_unavailable_on_mobile",
-            Self::StateUnavailable => "state_unavailable",
-        }
-    }
-
-    /// Returns a sanitized Sentence-case message safe to expose to the frontend.
-    #[must_use]
-    pub const fn public_message(&self) -> &'static str {
-        match self {
-            Self::Core(error) => error.public_message(),
-            Self::ExternalOpenFailed => "Could not open file with the default system application.",
-            Self::ExternalOpenUnsupported => {
-                "Opening files externally is not supported on this platform."
-            }
-            Self::FilePickerUnavailable => {
-                "Native file chooser is unavailable on this system."
-            }
-            Self::FolderPickerUnavailable => {
-                "Native folder picker is unavailable on this system. Enter a directory path manually."
-            }
-            Self::InvalidServerBindAddress => {
-                "Server bind address must be a valid IP:port socket address."
-            }
-            Self::ServerStartFailed => {
-                "Could not start the embedded HTTP and MCP server on the configured address."
-            }
-            Self::ServerUnavailableOnMobile => {
-                "Embedded HTTP and MCP server is not available on mobile devices."
-            }
-            Self::StateUnavailable => "Application state is unavailable.",
-        }
-    }
-
-    /// Returns a sanitized Sentence-case message including safe parse locations such as line numbers.
-    #[must_use]
-    pub fn sanitized_message(&self) -> String {
-        match self {
-            Self::Core(error) => error.to_string(),
-            Self::ExternalOpenFailed
-            | Self::ExternalOpenUnsupported
-            | Self::FilePickerUnavailable
-            | Self::FolderPickerUnavailable
-            | Self::InvalidServerBindAddress
-            | Self::ServerStartFailed
-            | Self::ServerUnavailableOnMobile
-            | Self::StateUnavailable => self.public_message().to_owned(),
-        }
-    }
-}
-
-impl Display for IpcError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        formatter.write_str(&self.sanitized_message())
-    }
-}
-
-impl Error for IpcError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Core(error) => Some(error),
-            Self::ExternalOpenFailed
-            | Self::ExternalOpenUnsupported
-            | Self::FilePickerUnavailable
-            | Self::FolderPickerUnavailable
-            | Self::InvalidServerBindAddress
-            | Self::ServerStartFailed
-            | Self::ServerUnavailableOnMobile
-            | Self::StateUnavailable => None,
-        }
-    }
-}
-
-impl From<CoreError> for IpcError {
-    fn from(error: CoreError) -> Self {
-        Self::Core(error)
-    }
-}
-
-impl Serialize for IpcError {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let payload = IpcErrorPayload {
-            code: self.code(),
-            message: self.sanitized_message(),
-        };
-        payload.serialize(serializer)
-    }
-}
-
 /// Serializable runtime status snapshot returned across the IPC boundary.
 pub type RuntimeStatusResponse = RuntimeStatusDto;
 
-/// Sanitized JSON wire payload emitted when serializing [`IpcError`].
-#[derive(Serialize)]
-struct IpcErrorPayload {
-    code: &'static str,
-    message: String,
-}
-
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;

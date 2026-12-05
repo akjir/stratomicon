@@ -1342,7 +1342,51 @@ body.is-dragging-block {
     justify-content: space-between;
     align-items: center;
     gap: 8px;
+    min-height: 30px;
     flex-shrink: 0;
+}
+
+.raw-toolbar-left,
+.raw-toolbar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.raw-save-btn {
+    min-width: 56px;
+    text-align: center;
+}
+
+.raw-dirty-pill {
+    min-width: 64px;
+    justify-content: center;
+    font-variant-numeric: tabular-nums;
+}
+
+.raw-dirty-pill-unsaved {
+    color: var(--warn);
+    background: var(--warn-soft);
+    border-color: var(--warn);
+}
+
+.raw-metric-button {
+    cursor: pointer;
+    font: inherit;
+    font-size: 11px;
+    transition: border-color 110ms ease, color 110ms ease, background-color 110ms ease;
+}
+
+.raw-metric-button:hover {
+    border-color: var(--accent);
+    color: var(--text);
+    background: var(--surface-hover);
+}
+
+.raw-metric-tabular {
+    font-variant-numeric: tabular-nums;
 }
 
 .raw-nom-editor {
@@ -1380,9 +1424,11 @@ body.is-dragging-block {
 }
 
 .raw-editor-frame {
+    --raw-tab-size: 4;
     flex: 1 1 0;
     min-height: 220px;
     display: flex;
+    flex-direction: column;
     align-items: stretch;
     overflow: hidden;
     border-radius: var(--radius-sm);
@@ -1415,6 +1461,135 @@ body.is-dragging-block {
     box-shadow: 0 0 0 2px var(--danger-soft);
 }
 
+/* Fixed-height top strip inside the text block so error overlays cause zero layout shift */
+.raw-editor-top-bar {
+    position: relative;
+    height: 34px;
+    min-height: 34px;
+    max-height: 34px;
+    flex-shrink: 0;
+    background: var(--surface-alt);
+    border-bottom: 1px solid var(--border-subtle);
+    overflow: hidden;
+}
+
+.raw-status-strip {
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0 10px;
+}
+
+.raw-status-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+}
+
+.raw-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--success);
+    flex-shrink: 0;
+}
+
+.raw-status-dot-readonly {
+    background: var(--text-muted);
+}
+
+.raw-status-dot-dirty {
+    background: var(--warn);
+}
+
+.raw-status-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.raw-status-tag {
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface);
+}
+
+.raw-error-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 8px 0 10px;
+    background: var(--surface);
+    background-image: linear-gradient(var(--danger-soft), var(--danger-soft));
+    color: var(--danger);
+    font-size: 12px;
+    overflow: hidden;
+}
+
+.raw-error-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--danger);
+    flex-shrink: 0;
+}
+
+.raw-error-loc-badge {
+    flex-shrink: 0;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--danger);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-variant-numeric: tabular-nums;
+}
+
+.raw-error-message {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+}
+
+.raw-error-jump-btn {
+    flex-shrink: 0;
+    padding: 2px 7px;
+    font-size: 11px;
+    border-color: var(--danger);
+    color: var(--danger);
+    background: var(--surface);
+}
+
+.raw-error-jump-btn:hover:not(:disabled) {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+}
+
+.raw-editor-body {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    align-items: stretch;
+    overflow: hidden;
+}
+
 .raw-line-numbers {
     flex: 0 0 auto;
     min-width: 44px;
@@ -1441,6 +1616,11 @@ body.is-dragging-block {
     height: 21px;
     padding: 0 3px;
     border-radius: 3px;
+}
+
+.raw-line-number-active {
+    color: var(--text);
+    font-weight: 600;
 }
 
 .raw-line-number-error {
@@ -1474,7 +1654,7 @@ body.is-dragging-block {
     font-size: 13px;
     line-height: 21px;
     white-space: pre;
-    tab-size: 4;
+    tab-size: var(--raw-tab-size, 4);
     color: transparent;
     will-change: transform;
 }
@@ -1511,13 +1691,39 @@ html[data-theme="light"] .raw-error-mark {
     line-height: 21px;
     white-space: pre;
     overflow: auto;
-    tab-size: 4;
+    tab-size: var(--raw-tab-size, 4);
     caret-color: var(--text);
 }
 
 .raw-editor-frame .raw-nom-editor:focus {
     border: none;
     box-shadow: none;
+}
+
+/* Editor settings keyboard shortcut card */
+.editor-shortcuts-card {
+    margin-top: 8px;
+    padding: 12px 14px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-alt);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.editor-shortcuts-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.editor-shortcut-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
 }
 
 /* Read-only Display mode: matches resting Edit metrics while keeping text selectable and calm */
@@ -1785,6 +1991,16 @@ html[data-theme="light"] .raw-error-mark {
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--text-muted);
+}
+
+.pill-template {
+    color: var(--template);
+    background: var(--template-soft);
+    border-color: var(--template);
+}
+
+.vault-file-workspace {
+    height: 100%;
 }
 
 @media (hover: none) {

@@ -27,7 +27,8 @@ pub(crate) fn get_sync_rules_for(
 
 /// Handles the `list_file_handlers` IPC command.
 #[tauri::command]
-pub(crate) async fn list_file_handlers(
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn list_file_handlers(
     state: State<'_, AppState>,
 ) -> Result<Vec<FileHandlerPreferenceDto>, IpcError> {
     let response = state.list_file_handlers()?;
@@ -72,6 +73,19 @@ pub(crate) fn open_vault_file(
     Ok(response)
 }
 
+/// Handles the `plugin_get_sync_rules_for` IPC command enforcing plugin `sync:rules` permission.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn plugin_get_sync_rules_for(
+    plugin_id: &str,
+    relative_path: &str,
+    state: State<'_, AppState>,
+) -> Result<ResolvedSyncRules, IpcError> {
+    let response = state.plugin_get_sync_rules_for(plugin_id, relative_path)?;
+    commands::log_debug("sync", "Handled plugin_get_sync_rules_for IPC request.");
+    Ok(response)
+}
+
 /// Handles the `plugin_move_vault_file` IPC command enforcing plugin `file:write` permission.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
@@ -83,6 +97,36 @@ pub(crate) fn plugin_move_vault_file(
 ) -> Result<MovedVaultFileDto, IpcError> {
     let response = state.plugin_move_vault_file(plugin_id, old_relative_path, new_relative_path)?;
     commands::log_debug("vault", "Handled plugin_move_vault_file IPC request.");
+    Ok(response)
+}
+
+/// Handles the `plugin_read_vault_file_base64` IPC command enforcing plugin `file:read` permission.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn plugin_read_vault_file_base64(
+    plugin_id: &str,
+    relative_path: &str,
+    state: State<'_, AppState>,
+) -> Result<VaultBinaryFileDto, IpcError> {
+    let response = state.plugin_read_vault_file_base64(plugin_id, relative_path)?;
+    commands::log_debug(
+        "vault",
+        "Handled plugin_read_vault_file_base64 IPC request.",
+    );
+    Ok(response)
+}
+
+/// Handles the `plugin_save_raw_text_file` IPC command enforcing plugin `file:write` permission.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn plugin_save_raw_text_file(
+    plugin_id: &str,
+    relative_path: &str,
+    content: &str,
+    state: State<'_, AppState>,
+) -> Result<RawTextFileDetailDto, IpcError> {
+    let response = state.plugin_save_raw_text_file(plugin_id, relative_path, content)?;
+    commands::log_debug("vault", "Handled plugin_save_raw_text_file IPC request.");
     Ok(response)
 }
 
@@ -113,12 +157,13 @@ pub(crate) fn save_raw_text_file(
 
 /// Handles the `set_file_handler` IPC command.
 #[tauri::command]
-pub(crate) async fn set_file_handler(
-    extension: String,
-    handler: String,
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn set_file_handler(
+    extension: &str,
+    handler: &str,
     state: State<'_, AppState>,
 ) -> Result<Vec<FileHandlerPreferenceDto>, IpcError> {
-    let response = state.set_file_handler(&extension, &handler)?;
+    let response = state.set_file_handler(extension, handler)?;
     commands::log_debug("core", "Handled set_file_handler IPC request.");
     Ok(response)
 }

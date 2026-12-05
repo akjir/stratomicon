@@ -129,7 +129,14 @@ export function createContextMenu(options) {
             state.actionButtons[state.activeIndex]
         ) {
             event.preventDefault();
-            state.actionButtons[state.activeIndex].dispatchEvent({ type: "click" });
+            const activeButton = state.actionButtons[state.activeIndex];
+            if (typeof activeButton.click === "function") {
+                activeButton.click();
+            } else {
+                activeButton.dispatchEvent(
+                    typeof Event === "function" ? new Event("click", { bubbles: true }) : { type: "click" }
+                );
+            }
         }
     };
 

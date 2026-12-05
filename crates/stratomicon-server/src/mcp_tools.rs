@@ -12,8 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
 use crate::dto::{CreateDocumentRequestDto, DocumentFilterDto, NomDocumentDto};
-use crate::error::ServerError;
-use crate::mcp::JSONRPC_INVALID_PARAMS;
+use crate::error::{ServerError, JSONRPC_INVALID_PARAMS};
 use crate::state::ServerState;
 
 /// Executes one named MCP tool against [`ServerState`] and returns a `CallToolResult` JSON value.

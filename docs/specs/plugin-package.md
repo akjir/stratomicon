@@ -30,7 +30,7 @@ plugin "pdf" {
     version "0.1.0"
     description "Displays PDF files and inspects PDF metadata with optional WASM."
     origin "core"
-    permissions "file:read" "sync:rules" "wasm:execute"
+    permissions "config:read" "config:write" "file:read" "sync:rules" "wasm:execute"
 
     file_handler {
         extensions ".pdf"
@@ -61,7 +61,7 @@ plugin "pdf" {
 }
 ```
 
-Plugins work without a `wasm` block (and without a `ui` block for pure declarative sync/schema rules). Declarative UI slot extensions (`required`, optional `ui.tag_name`, `ui_slot`) are defined in [`docs/specs/ui-framework.md`](ui-framework.md).
+Plugins work without a `wasm` block (and without a `ui` block for pure declarative sync/schema rules). Each of `ui`, `wasm`, and `sync` is a singleton block: duplicate `ui`, `wasm`, or `sync` blocks in the same `plugin.nom` manifest are rejected during parsing. Declarative UI slot extensions (`required`, optional `ui.tag_name`, `ui_slot`) are defined in [`docs/specs/ui-framework.md`](ui-framework.md).
 
 ## 3. Canonical Package Layout
 
@@ -158,7 +158,7 @@ Every plugin declaring a `wasm { ... }` block MUST declare a `mode` field inside
 
 Runtime enablement and policy toggles persist in `config.nom` under `section "plugins"`:
 
-- `allow_external` (default `false`): External plugins discovered in `<vault>/.stratomicon/plugins/` at vault startup remain listed in `PluginStatus::DisabledByExternalPolicy` (locked in the UI and blocked from activation or asset serving) until enabled (`set_allow_external_plugins(true)`). Turning `allow_external` on in the App Shell displays a security warning confirmation dialog (`role="alertdialog"`) and atomically re-scans `<vault>/.stratomicon/plugins/`. Once external plugins are allowed, external plugins with a `wasm` block load in `PendingWasmApproval`: `mode "optional"` keeps UI and declarative rules active while blocking WASM until opt-in (`set_external_wasm_approval(id, true)`), whereas `mode "required"` stays inactive until WASM is approved.
+- `allow_external` (default `false`): External plugins discovered in `<vault>/.stratomicon/plugins/` at vault startup remain listed in `PluginStatus::DisabledByExternalPolicy` (locked in the UI and blocked from activation or asset serving) until enabled (`set_allow_external_plugins(true)`). Turning `allow_external` on in the App Shell displays a security warning confirmation dialog (`role="alertdialog"`) and atomically re-scans `<vault>/.stratomicon/plugins/`. Once external plugins are allowed, external plugins with a `wasm` block load in `PendingWasmApproval`: `mode "optional"` keeps UI and declarative rules active while blocking WASM until opt-in (`set_external_wasm_approval(id, true)`), whereas `mode "required"` stays inactive until WASM is approved. `set_external_wasm_approval` applies strictly to `PluginOrigin::External` plugins and rejects `PluginOrigin::Core` plugins with `PluginError::OriginMismatch`. Every `PluginDescriptor` exposes an explicit `wasm_approved: bool` (`wasmApproved` on the wire) so UI controls never infer approval state from `status` alone.
 - `wasm_enabled` (default `true`): Controls sandboxed WASM execution globally.
 - `disabled`: Non-required Core plugins (such as `pdf`) and External plugins can be disabled cleanly (`set_plugin_enabled(id, false)` -> `PluginStatus::Disabled`), blocking file dispatch, sync rules, asset URLs (`HTTP 403`), WASM invocation, config access, and log ingestion while unloading active UI instances and stylesheets. Required Core plugins (`app-base`, `app-log`) cannot be disabled (`PluginError::RequiredPluginCannotBeDisabled`).
 
@@ -176,7 +176,7 @@ When multiple active plugins match a file, `PluginRegistry::resolve_file_handler
 
 `stratomicon-plugin` defines declarative and programmatic sync contracts prepared for a future `crates/stratomicon-sync` WebDAV synchronization engine:
 
-1. Query `PluginRegistry::sync_rules_for(relative_path)` to resolve `strategy`, `on_conflict`, `watch_external_changes`, and `memory_authority` (`SyncRuleSpec`).
+1. Query `PluginRegistry::sync_rules_for(relative_path)` to resolve `strategy`, `on_conflict`, `watch_external_changes`, and `memory_authority` (`SyncRuleSpec`). Plugin-supplied sync rules apply only when the matching active plugin declares `PluginPermission::SyncRules`; otherwise core default rules apply. Plugin callers querying sync rules through `CoreApi::plugin_get_sync_rules_for(plugin_id, relative_path)` must also hold `PluginPermission::SyncRules`.
 2. When a rule delegates to plugin code (`delegate_plugin` or `plugin_decide`), construct a `SyncHookContext` and invoke `PluginRegistry::invoke_sync_hook(plugin_id, &context)`.
 3. Receive a typed `SyncDecision` (`AcceptLocal`, `AcceptRemote`, `KeepBoth`, `MergedContent(Vec<u8>)`, or `DeferToUser`), falling back safely when WASM is unavailable or unapproved.
 

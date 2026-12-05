@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::{
     encode_base64 as library_encode_base64, extract_relative_file_name,
-    extract_relative_parent_folder,
+    extract_relative_parent_folder, mime_type_for_path as library_mime_type_for_path,
 };
 use stratomicon_plugin::{
     has_nom_extension, FileDispatchResult, PluginOrigin, ResolvedSyncRules,
@@ -20,10 +20,10 @@ use stratomicon_plugin::{
 };
 
 use crate::error::CoreError;
-use crate::model::DocumentSummary;
+use crate::fs_util::write_utf8_atomically;
+use crate::model::{DocumentDetail, DocumentSummary};
 use crate::nom_diagnostic::NomDiagnostic;
 use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
-use crate::vault::DocumentDetail;
 
 /// Maximum permitted plugin asset file size served through host protocols (4 MiB).
 pub const MAX_PLUGIN_ASSET_BYTES: usize = 4 * 1024 * 1024;
@@ -326,32 +326,7 @@ pub(crate) fn extract_folder_path(relative_path: &str) -> String {
 /// Infers a safe `Content-Type` header string for a plugin asset or vault file path.
 #[must_use]
 pub(crate) fn mime_type_for_path(path: &str) -> &'static str {
-    let Some(dot_index) = path.rfind('.') else {
-        return "application/octet-stream";
-    };
-    let extension = &path[dot_index..];
-    if extension.eq_ignore_ascii_case(".js") || extension.eq_ignore_ascii_case(".mjs") {
-        "text/javascript; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case(".css") {
-        "text/css; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case(".json") {
-        "application/json; charset=utf-8"
-    } else if extension.eq_ignore_ascii_case(".pdf") {
-        "application/pdf"
-    } else if extension.eq_ignore_ascii_case(".svg") {
-        "image/svg+xml"
-    } else if extension.eq_ignore_ascii_case(".png") {
-        "image/png"
-    } else if extension.eq_ignore_ascii_case(".jpg") || extension.eq_ignore_ascii_case(".jpeg") {
-        "image/jpeg"
-    } else if extension.eq_ignore_ascii_case(".txt")
-        || extension.eq_ignore_ascii_case(".md")
-        || extension.eq_ignore_ascii_case(".nom")
-    {
-        "text/plain; charset=utf-8"
-    } else {
-        "application/octet-stream"
-    }
+    library_mime_type_for_path(path)
 }
 
 /// Moves or renames a non-`.nom` regular file strictly inside `vault_root`.
@@ -878,19 +853,14 @@ fn scan_dir_for_files(
 
 /// Writes UTF-8 content to `target_path` via a sibling temporary file and atomic rename.
 fn write_raw_text_atomically(target_path: &Path, content: &str) -> Result<(), CoreError> {
-    let Some(parent_directory) = target_path.parent() else {
-        return Err(CoreError::InvalidRelativeVaultPath);
-    };
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let temporary_path = parent_directory.join(format!(".stratomicon-raw-tmp-{stamp}"));
-    fs::write(&temporary_path, content)?;
-    if let Err(error) = fs::rename(&temporary_path, target_path) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(CoreError::Io(error));
-    }
-    Ok(())
+    write_utf8_atomically(
+        target_path,
+        "stratomicon-raw-tmp",
+        "",
+        content,
+        false,
+        CoreError::InvalidRelativeVaultPath,
+    )
 }
 
 #[cfg(test)]

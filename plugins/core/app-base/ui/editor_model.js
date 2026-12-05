@@ -6,6 +6,10 @@
  */
 
 import { isValidIdentifier } from "./inline.js";
+import {
+    hasInvalidPathSegmentCharacter,
+    isWindowsReservedDeviceName,
+} from "./workspace_helpers.js";
 
 export const MAX_HEADING_LEVEL = 6;
 export const MAX_NUMBERED_HEADING_LEVEL = 3;
@@ -17,7 +21,6 @@ const ALLOWED_CALLOUT_TONES = new Set(["info", "note", "warn"]);
 const ALLOWED_DOCUMENT_KINDS = new Set(["note", "template"]);
 const BACKSLASH_PATTERN = /\\/g;
 const DEFAULT_AUTOCOMPLETE_LIMIT = 8;
-const FORBIDDEN_FILENAME_CHARACTERS = new Set(["/", "\\", ":", "*", "?", '"', "<", ">", "|"]);
 const INLINE_FORMAT_SPECS = new Map([
     ["bold", { delimiter: "**", placeholder: "bold" }],
     ["code", { delimiter: "`", placeholder: "code" }],
@@ -510,21 +513,26 @@ export function validateDocumentFilenameTitle(rawTitle) {
             valid: false,
         };
     }
-    for (let index = 0; index < trimmed.length; index += 1) {
-        const character = trimmed[index];
-        const code = trimmed.charCodeAt(index);
-        if (
-            FORBIDDEN_FILENAME_CHARACTERS.has(character) ||
-            code < 0x20 ||
-            code === 0x7f ||
-            (code >= 0x80 && code <= 0x9f)
-        ) {
-            return {
-                message: "Document name contains invalid filename characters.",
-                trimmed,
-                valid: false,
-            };
-        }
+    if (trimmed.endsWith(".")) {
+        return {
+            message: "Document name must not end with a dot.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (hasInvalidPathSegmentCharacter(trimmed)) {
+        return {
+            message: "Document name contains invalid filename characters.",
+            trimmed,
+            valid: false,
+        };
+    }
+    if (isWindowsReservedDeviceName(trimmed)) {
+        return {
+            message: "Document name uses a reserved system name.",
+            trimmed,
+            valid: false,
+        };
     }
     if (computeUtf8ByteLength(trimmed) > MAX_DOCUMENT_FILENAME_TITLE_BYTES) {
         return {

@@ -6,12 +6,38 @@
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
     BacklinkEntry, BlockPayload, CalloutTone, ChecklistItem, CoreError, CreateDocumentRequest,
-    CustomBlockEntry, DocumentDetail, DocumentFilter, DocumentKind, DocumentSummary, NomBlock,
-    NomDiagnostic, NomDocument, OutgoingLinkEntry, PropertyEntry, QueryBlock, QueryBlockResult,
-    RawNomSaveResult, DEFAULT_QUERY_LIMIT, MAX_HEADING_LEVEL, MIN_HEADING_LEVEL,
+    CustomBlockEntry, DocumentDetail, DocumentFilter, DocumentKind, DocumentSummary, IndexStats,
+    NomBlock, NomDiagnostic, NomDocument, OutgoingLinkEntry, PropertyEntry, QueryBlock,
+    QueryBlockResult, RawNomSaveResult, DEFAULT_QUERY_LIMIT, MAX_HEADING_LEVEL, MIN_HEADING_LEVEL,
 };
 
-use crate::vault::IndexStatsDto;
+/// Aggregate `SQLite` index statistics DTO.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStatsDto {
+    /// Total indexed building blocks.
+    pub block_count: usize,
+    /// Total unresolved outgoing interlinks.
+    pub broken_link_count: usize,
+    /// Total indexed documents.
+    pub document_count: usize,
+    /// Total outgoing interlinks across all fields.
+    pub link_count: usize,
+    /// Total indexed templates.
+    pub template_count: usize,
+}
+
+impl From<IndexStats> for IndexStatsDto {
+    fn from(stats: IndexStats) -> Self {
+        Self {
+            block_count: stats.block_count,
+            broken_link_count: stats.broken_link_count,
+            document_count: stats.document_count,
+            link_count: stats.link_count,
+            template_count: stats.template_count,
+        }
+    }
+}
 
 /// Serializable incoming backlink DTO.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

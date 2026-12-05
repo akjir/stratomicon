@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::config::{
+use crate::config_types::{
     ConfigDocument, ConfigScope, ConfigValue, MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS,
     MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES,
 };
@@ -627,6 +627,14 @@ fn write_scope_block(
     }
 
     output.push_str("    }\n");
+}
+
+impl ConfigDocument {
+    /// Serializes this document to canonical `config.nom` plain text.
+    #[must_use]
+    pub fn to_nom_string(&self) -> String {
+        serialize_config_nom(self)
+    }
 }
 
 #[cfg(test)]

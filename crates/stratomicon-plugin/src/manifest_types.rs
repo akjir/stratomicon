@@ -6,7 +6,10 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use stratomicon_library::MAX_IDENTIFIER_BYTES;
+use stratomicon_library::{
+    is_forbidden_control_or_bidi,
+    is_valid_custom_element_tag as library_is_valid_custom_element_tag, MAX_IDENTIFIER_BYTES,
+};
 
 use crate::error::PluginError;
 use crate::sync_contract::{SyncHookKind, SyncRuleSpec};
@@ -29,6 +32,9 @@ pub const MAX_MANIFEST_UI_SLOTS: usize = 32;
 
 /// Maximum permitted byte length of a relative plugin asset path.
 pub const MAX_PLUGIN_ASSET_PATH_BYTES: usize = 256;
+
+/// Canonical manifest filename at the root of every plugin directory or `.nomp` archive.
+pub const PLUGIN_MANIFEST_FILE_NAME: &str = "plugin.nom";
 
 /// Interaction mode supported by a registered plugin file handler.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -475,19 +481,7 @@ pub struct WasmSpec {
 /// Validates a custom HTML element tag name (lowercase ASCII with at least one hyphen).
 #[must_use]
 pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
-    let bytes = candidate.as_bytes();
-    if bytes.len() < 3 || bytes.len() > MAX_MANIFEST_IDENTIFIER_BYTES {
-        return false;
-    }
-    if !bytes[0].is_ascii_lowercase() || !bytes.contains(&b'-') {
-        return false;
-    }
-    if bytes[bytes.len() - 1] == b'-' {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    library_is_valid_custom_element_tag(candidate)
 }
 
 /// Validates a stable lowercase plugin or command identifier matching `.nom` ID rules.
@@ -587,7 +581,7 @@ fn validate_plugin_path_segment(segment: &str) -> Result<(), PluginError> {
     if segment.is_empty() || segment == "." || segment == ".." || segment.starts_with('.') {
         return Err(PluginError::InvalidRelativePath);
     }
-    if segment.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+    if segment.chars().any(is_forbidden_control_or_bidi) {
         return Err(PluginError::InvalidRelativePath);
     }
     Ok(())

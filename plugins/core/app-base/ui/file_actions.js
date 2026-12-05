@@ -416,9 +416,6 @@ function invokePluginMoveVaultFile(runtime, oldRelativePath, newRelativePath) {
             newRelativePath
         );
     }
-    if (typeof runtime.transport.moveVaultFile === "function") {
-        return runtime.transport.moveVaultFile(oldRelativePath, newRelativePath);
-    }
     return Promise.reject(new Error("Moving vault files is unavailable in this environment."));
 }
 
@@ -435,9 +432,6 @@ function invokePluginRenameFolder(runtime, oldFolderPath, newFolderName) {
     }
     if (typeof runtime.transport.pluginRenameFolder === "function") {
         return runtime.transport.pluginRenameFolder(runtime.pluginId, oldFolderPath, newFolderName);
-    }
-    if (typeof runtime.transport.renameFolder === "function") {
-        return runtime.transport.renameFolder(oldFolderPath, newFolderName);
     }
     return Promise.reject(new Error("Renaming vault folders is unavailable in this environment."));
 }

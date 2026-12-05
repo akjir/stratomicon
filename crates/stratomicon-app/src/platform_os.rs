@@ -21,15 +21,20 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use serde::ser::{SerializeStruct, Serializer};
-use serde::{Deserialize, Serialize};
+use stratomicon_library::is_forbidden_control_or_bidi;
 use tauri::AppHandle;
 #[cfg(desktop)]
 use tauri::Manager;
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::ipc::IpcError;
+use crate::dto::{
+    CAPABILITY_EXTERNAL_OPEN, CAPABILITY_FILE_CHOOSER, CAPABILITY_FOLDER_PICKER,
+    CAPABILITY_IOS_ARCHITECTED_UNTESTED, CAPABILITY_REVEAL_IN_EXPLORER,
+};
+use crate::error::IpcError;
+
+pub use crate::dto::{FilePickerFilterDto, FilePickerOptionsDto, PlatformCapabilitiesDto};
 
 /// Maximum byte length accepted for a suggested default file name in native file dialogs.
 pub const MAX_DEFAULT_FILE_NAME_BYTES: usize = 255;
@@ -46,21 +51,6 @@ pub const MAX_EXTENSIONS_PER_FILTER: usize = 16;
 /// Maximum number of file filter groups applied to a native file dialog.
 pub const MAX_FILE_FILTERS: usize = 16;
 
-/// Capability bit indicating support for opening verified vault files in external system apps.
-const CAPABILITY_EXTERNAL_OPEN: u8 = 1 << 0;
-
-/// Capability bit indicating support for native file open, multi-file, and save choosers.
-const CAPABILITY_FILE_CHOOSER: u8 = 1 << 1;
-
-/// Capability bit indicating support for native OS folder picking.
-const CAPABILITY_FOLDER_PICKER: u8 = 1 << 2;
-
-/// Capability bit indicating iOS is architecturally accounted for via Tauri v2 plugins but untested.
-const CAPABILITY_IOS_ARCHITECTED_UNTESTED: u8 = 1 << 3;
-
-/// Capability bit indicating support for revealing vault files and directories in a desktop file explorer.
-const CAPABILITY_REVEAL_IN_EXPLORER: u8 = 1 << 4;
-
 /// Default Sentence-case title shown by the native folder picker when none is supplied.
 #[cfg(desktop)]
 const DEFAULT_FOLDER_PICKER_TITLE: &str = "Select folder";
@@ -73,104 +63,6 @@ const MAX_INITIAL_DIRECTORY_BYTES: usize = 4096;
 
 /// Maximum byte length accepted for a normalized picked path, URI, or external open target.
 const MAX_PICKED_PATH_BYTES: usize = 4096;
-
-/// Serializable file-extension filter group passed from the frontend to native file dialogs.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilePickerFilterDto {
-    /// Allowed file extensions with or without a leading dot (for example `["nom", "txt"]`).
-    #[serde(default)]
-    pub extensions: Vec<String>,
-    /// Human-readable filter label shown in the native file dialog.
-    #[serde(default)]
-    pub name: String,
-}
-
-/// Serializable options configuring native OS file open and save dialogs.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilePickerOptionsDto {
-    /// Suggested default file name for save dialogs (path separators and traversal rejected).
-    #[serde(default)]
-    pub default_file_name: Option<String>,
-    /// Optional file extension filter groups.
-    #[serde(default)]
-    pub filters: Vec<FilePickerFilterDto>,
-    /// Optional existing starting directory path for desktop dialogs.
-    #[serde(default)]
-    pub initial_path: Option<String>,
-    /// Optional dialog window title.
-    #[serde(default)]
-    pub title: Option<String>,
-}
-
-/// Serializable summary of native OS dialog and opener capabilities on the active target.
-///
-/// Stores capability flags in a compact bitmask (`P-MASK-SAFE`) and serializes flat camelCase JSON
-/// fields (`externalOpenSupported`, `fileChooserSupported`, `folderPickerSupported`,
-/// `iosArchitectedUntested`, `platform`, `revealInExplorerSupported`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PlatformCapabilitiesDto {
-    flags: u8,
-    platform: &'static str,
-}
-
-impl PlatformCapabilitiesDto {
-    /// Returns true when opening verified vault files in the default system application is supported.
-    #[must_use]
-    pub const fn external_open_supported(self) -> bool {
-        (self.flags & CAPABILITY_EXTERNAL_OPEN) != 0
-    }
-
-    /// Returns true when native single-file, multi-file, and save file choosers are supported.
-    #[must_use]
-    pub const fn file_chooser_supported(self) -> bool {
-        (self.flags & CAPABILITY_FILE_CHOOSER) != 0
-    }
-
-    /// Returns true when the native OS directory picker is supported on this target.
-    #[must_use]
-    pub const fn folder_picker_supported(self) -> bool {
-        (self.flags & CAPABILITY_FOLDER_PICKER) != 0
-    }
-
-    /// Returns true to indicate iOS is architecturally considered via Tauri v2 plugins but untested.
-    #[must_use]
-    pub const fn ios_architected_untested(self) -> bool {
-        (self.flags & CAPABILITY_IOS_ARCHITECTED_UNTESTED) != 0
-    }
-
-    /// Returns the canonical lowercase target platform identifier.
-    #[must_use]
-    pub const fn platform(self) -> &'static str {
-        self.platform
-    }
-
-    /// Returns true when revealing a vault directory in the native OS file explorer is supported.
-    #[must_use]
-    pub const fn reveal_in_explorer_supported(self) -> bool {
-        (self.flags & CAPABILITY_REVEAL_IN_EXPLORER) != 0
-    }
-}
-
-impl Serialize for PlatformCapabilitiesDto {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("PlatformCapabilitiesDto", 6)?;
-        state.serialize_field("externalOpenSupported", &self.external_open_supported())?;
-        state.serialize_field("fileChooserSupported", &self.file_chooser_supported())?;
-        state.serialize_field("folderPickerSupported", &self.folder_picker_supported())?;
-        state.serialize_field("iosArchitectedUntested", &self.ios_architected_untested())?;
-        state.serialize_field("platform", self.platform())?;
-        state.serialize_field(
-            "revealInExplorerSupported",
-            &self.reveal_in_explorer_supported(),
-        )?;
-        state.end()
-    }
-}
 
 /// Sanitized and bounded file-extension filter ready for `tauri-plugin-dialog`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -539,7 +431,7 @@ const fn capabilities_for_platform(platform: &'static str) -> PlatformCapabiliti
         }
         _ => CAPABILITY_IOS_ARCHITECTED_UNTESTED,
     };
-    PlatformCapabilitiesDto { flags, platform }
+    PlatformCapabilitiesDto::from_flags(flags, platform)
 }
 
 /// Returns true when `raw` contains percent-encoded path separators (`%2F`, `%5C`) or `%00`.
@@ -551,20 +443,6 @@ fn contains_percent_separator(raw: &str) -> bool {
         let pair = [high, low];
         pair.eq_ignore_ascii_case(b"2f") || pair.eq_ignore_ascii_case(b"5c") || pair == *b"00"
     })
-}
-
-/// Returns true when `character` is a C0/C1/DEL control character or Unicode `BiDi` override.
-const fn is_forbidden_control_or_bidi(character: char) -> bool {
-    matches!(
-        character,
-        '\u{0000}'..='\u{001F}'
-            | '\u{007F}'..='\u{009F}'
-            | '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 /// Normalizes a local filesystem [`Path`] returned by a native file dialog.
