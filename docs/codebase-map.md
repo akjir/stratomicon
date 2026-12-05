@@ -13,10 +13,10 @@ All project documentation, specifications, architecture records, guides, and fut
 - `docs/specs/config.md`: `config.nom` schema, precedence, plugin `config:read`/`config:write` mediation, file-handling overrides, and server options.
 - `docs/specs/core-state-events.md`: Single-vault state machine, deterministic teardown, `EventBus`, embedded vault-switch lock, and IPC/SSE reactive delivery.
 - `docs/specs/logging.md`: Unified core/plugin structured logging, secret sanitization, `7`-day/`5`-file retention, Clear/Disable deletion, and `app-log`.
-- `docs/specs/ui-framework.md`: Six-region vanilla App Shell, desktop Titlebar/Right panel chrome, active-plugin side panels, `ribbon_bottom`, `app-base`, and `app-log`.
+- `docs/specs/ui-framework.md`: Seven-region vanilla App Shell, desktop Titlebar/Right panel chrome, active-plugin side and bottom panels, `ribbon_bottom`, `app-base`, and `app-log`.
 - `docs/specs/server-mcp.md`: `stratomicon-server` HTTP/SSE API, MCP JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, and env vars.
 - `docs/guides/plugins.md`: App Shell visual slot map, panel/scoping rules, plugin authoring walkthrough, and reference build/test/packaging guides for `pdf` and `mock-external`.
-- `docs/assets/app-shell-layout.svg`: Visual six-region App Shell, panel ownership, Settings modal, and mobile drawer diagram embedded by `docs/guides/plugins.md` and `docs/specs/ui-framework.md`.
+- `docs/assets/app-shell-layout.svg`: Visual seven-region App Shell, panel ownership, Settings modal, and mobile drawer diagram embedded by `docs/guides/plugins.md` and `docs/specs/ui-framework.md`.
 
 ## 2. Rust Workspace (`crates/`)
 
@@ -89,11 +89,11 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 
 ## 3. Frontend App Shell (`frontend/`)
 
-- `index.html`, `styles.css`, `app.js`: Minimal 6-region App Shell markup, styles, and bootstrap entry point.
+- `index.html`, `styles.css`, `app.js`: Minimal App Shell markup, styles, and bootstrap entry point (Regions 1 to 6 wired; Region 7 `bottom_panel` specified in `docs/specs/ui-framework.md`).
 - `contracts.d.ts` + root `jsconfig.json`: Ambient static JSDoc/TS contracts checked via `tsc --noEmit -p jsconfig.json`.
 - `transport.js`, `transport_http.js`, `transport_tauri.js`, `transport_normalizers.js`: Transport factory, HTTP/SSE client, Tauri IPC client, and payload normalizers.
 - `plugin_sandbox.js`: Capability-scoped `ScopedPluginTransport`, `PluginConfigApi`, `PluginFilesApi`, and reserved Shell event-topic guards enforcing per-plugin manifest permissions and identity pinning.
-- `shell_host.js`, `shell_dom.js`, `shell_tabs.js`, `shell_plugins.js`, `shell_events.js`: 6-region host orchestrator, DOM helpers, titlebar tabs (`onContextMenu`), plugin loader/API factory with host-tracked teardown, and reactive `CoreEvent` bridge.
+- `shell_host.js`, `shell_dom.js`, `shell_tabs.js`, `shell_plugins.js`, `shell_events.js`: App Shell host orchestrator, DOM helpers, titlebar tabs (`onContextMenu`), plugin loader/API factory with host-tracked teardown, and reactive `CoreEvent` bridge.
 - `vault_view.js`, `brand_logo.js`, `settings_view.js`, `plugins_view.js`, `file_handling_view.js`, `file_views.js`, `context_menu.js`, `panel_resize.js`, `shell_icons.js`: Shell modals, fallback file views, context menu, and layout resize controller.
 
 ## 4. Bundled Core Plugins (`plugins/core/`)

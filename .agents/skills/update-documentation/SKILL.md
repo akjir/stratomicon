@@ -16,7 +16,7 @@ description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions)
 | `docs/specs/config.md` | `config.nom` schema, sections, plugin `config:read`/`config:write` mediation, file-handling overrides, embedded server options. |
 | `docs/specs/core-state-events.md` | Single-vault state (`CoreVaultPhase`, `vault_epoch`, `close_vault`), `EventBus`, `CoreEventEnvelope`, IPC/SSE replay, `reconcile_external_file_change`. |
 | `docs/specs/logging.md` | Structured log format, tags, redaction, `7`-day/`5`-file retention, Clear/Disable deletion, `app-log` contract. |
-| `docs/specs/ui-framework.md` | 6-region vanilla App Shell, active-plugin side-panel scoping, `ribbon_bottom`, `app-base`, `stratomicon-plugin://`, `transport.js`. |
+| `docs/specs/ui-framework.md` | 7-region vanilla App Shell, active-plugin side/bottom-panel scoping, `ribbon_bottom`, `app-base`, `stratomicon-plugin://`, `transport.js`. |
 | `docs/specs/server-mcp.md` | `stratomicon-server` HTTP/SSE API, MCP JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, env vars. |
 | `docs/guides/plugins.md` | Reference plugin layouts, WASM build/test commands, `.nomp` packaging, and manual verification guides (`pdf`, `mock-external`). |
 | `docs/decisions/` (on demand) | Architecture Decision Records (ADRs) created when open design boundaries lock. |

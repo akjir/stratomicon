@@ -1,14 +1,14 @@
 # Stratomicon Plugin Development and App Shell Guide
 
-This guide explains how plugins integrate with Stratomicon's six-region App Shell, which panels and surfaces plugins can populate, the rules governing ownership and isolation, and how to build, package, and verify reference Core and External plugins. Normative contracts live in [`docs/specs/ui-framework.md`](../specs/ui-framework.md), [`docs/specs/plugin-package.md`](../specs/plugin-package.md), [`docs/specs/config.md`](../specs/config.md), [`docs/specs/core-state-events.md`](../specs/core-state-events.md), and [`docs/specs/logging.md`](../specs/logging.md).
+This guide explains how plugins integrate with Stratomicon's seven-region App Shell, which panels and surfaces plugins can populate, the rules governing ownership and isolation, and how to build, package, and verify reference Core and External plugins. Normative contracts live in [`docs/specs/ui-framework.md`](../specs/ui-framework.md), [`docs/specs/plugin-package.md`](../specs/plugin-package.md), [`docs/specs/config.md`](../specs/config.md), [`docs/specs/core-state-events.md`](../specs/core-state-events.md), and [`docs/specs/logging.md`](../specs/logging.md).
 
-## 1. Visual Overview of the Six-Region App Shell
+## 1. Visual Overview of the Seven-Region App Shell
 
-Stratomicon's App Shell (`frontend/`) provides a domain-neutral six-region window frame plus a Settings modal. Plugins render workspace UI strictly inside shell-managed containers without modifying shell chrome directly.
+Stratomicon's App Shell (`frontend/`) provides a domain-neutral seven-region window frame plus a Settings modal. Plugins render workspace UI strictly inside shell-managed containers without modifying shell chrome directly.
 
-![Stratomicon six-region App Shell and plugin slot map](../assets/app-shell-layout.svg)
+![Stratomicon seven-region App Shell and plugin slot map](../assets/app-shell-layout.svg)
 
-Plain-text layout map (Regions `1` to `6`):
+Plain-text layout map (Regions `1` to `7`):
 
 ```text
 +------+-------------------+-------------------------------------+------------------+-----------+
@@ -21,14 +21,16 @@ Plain-text layout map (Regions `1` to `6`):
 | bon  |  plugin scope)    ||  or file-handler Web Component)   ||  plugin scope)               |
 |      |                   ||                                   ||                              |
 | top: | left_panel (body) || viewport (#viewport-host)         || right_panel (body)           |
-| App  |                   ||                                   ||                              |
 | App  |                   || [lazy file_handler Web Component] ||                              |
-| ---- | ----------------- ||                                   || ---------------------------- |
-| Core | left_panel_footer ||   min width preserved: 280px      || right_panel_footer           |
-| only | (optional)        ||                                   || (optional)                   |
-| ---- +-------------------++-----------------------------------++------------------------------+
-| Vlt  |                    Resize handles (180..640px, session-only)                           |
-| Gear |                                                                                        |
+| App  |                   || min size: 280px x 180px           ||                              |
+|      |                   ||===================================||                              |
+| ---- |                   || 7. Bottom panel (active Viewport) ||                              |
+| Core |                   || header (optional): [tab1] [tab2]  ||                              |
+| only | ----------------- || body: resizable OR plugin-fixed   || ---------------------------- |
+|      | left_panel_footer || dynamic show/hide: plugin only    || right_panel_footer           |
+| ---- | (optional)        || (no Shell btn; terminals/tasks)   || (optional)                   |
+| Vlt  +-------------------++-----------------------------------++------------------------------+
+| Gear |   Side handles: 180..640px | Bottom handle: 120..480px or plugin-locked/sized          |
 +------+----------------------------------------------------------------------------------------+
 | 1. Status bar | shell.setStatus + Undo | status_bar (left) | status_bar (right) | Transport   |
 +---------------+------------------------+-------------------+--------------------+-------------+
@@ -53,6 +55,7 @@ flowchart LR
     Owned --> VP["Region 5: viewport (one active owner)"]
     VP -->|"when plugin owns active viewport"| LP["Region 2: left_panel + left_panel_footer"]
     VP -->|"when plugin owns active viewport"| RP["Region 3: right_panel + right_panel_footer"]
+    VP -->|"when plugin owns active viewport"| BP["Region 7: bottom_panel"]
     VP -->|"when plugin owns active viewport"| TB["Region 6: titlebar (tabs / title / slot)"]
 ```
 
@@ -61,32 +64,37 @@ flowchart LR
 | Region | Slot ID (`plugin.nom`) | Registration API (`context.shell`) | Visibility Scope | Ordering Rule | Restrictions |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **1. Status bar** | `status_bar` | `registerStatusItem(spec)` | Global (all active plugins) | `order` asc, then ASCII `id` | Splits by `align: "left" \| "right"` (default `"right"`). Shell owns status text, Undo, and transport badge. |
-| **2. Left panel** | `left_panel` | `registerPanelView("left", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Header tabs render in Region 6. Auto-hides and disables toggle if active plugin registers zero views and zero footers. |
+| **2. Left panel** | `left_panel` | `registerPanelView("left", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Full-height left column. Header tabs render in Region 6. Auto-hides and disables toggle if active plugin registers zero views and zero footers. |
 | **2. Left footer** | `left_panel_footer` | `registerPanelFooter("left", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Hidden automatically when active plugin registers no left footer items. |
-| **3. Right panel** | `right_panel` | `registerPanelView("right", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Symmetric to Left panel. Header shares top chrome with desktop window controls when open. |
+| **3. Right panel** | `right_panel` | `registerPanelView("right", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Full-height right column symmetric to Left panel. Header shares top chrome with desktop window controls when open. |
 | **3. Right footer** | `right_panel_footer` | `registerPanelFooter("right", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Hidden automatically when active plugin registers no right footer items. |
 | **4. Ribbon (main)** | `ribbon` | `registerRibbonAction(spec)` | Global (all active plugins) | `order` asc, then ASCII `id` | Default `placement: "top"`. Place one app-level icon per workspace or major view. |
 | **4. Ribbon (bottom)** | `ribbon_bottom` | `registerRibbonAction({ placement: "bottom", ... })` | Global (Core plugins only) | `order` asc, then ASCII `id` | **Core-only.** Requires `origin "core"` AND an explicit `ui_slot` declaring `region "ribbon_bottom"` in `plugin.nom`. |
-| **5. Viewport** | `viewport` | `registerViewport(spec)` | Single active owner | Default flag, then `order`, then `id` | Replaces `#viewport-host`. Switching viewports runs the previous cleanup handle and swaps Regions 2, 3, and 6. |
+| **5. Viewport** | `viewport` | `registerViewport(spec)` | Single active owner | Default flag, then `order`, then `id` | Replaces `#viewport-host` between Regions 2 and 3 above Region 7. Switching viewports runs the previous cleanup handle and swaps Regions 2, 3, 6, and 7. |
 | **6. Titlebar** | `titlebar` | `setTabsState`, `setTitlebarTitle`, `registerTitlebarItem` | Active Viewport plugin only | `order` asc, then ASCII `id` | Tab strip (`tabs: true` or non-null `setTabsState`) hides `#titlebar-surface-header` (including titlebar items). Inactive plugin calls are ignored. |
+| **7. Bottom panel** | `bottom_panel` | `registerPanelView("bottom", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Sits between Regions 2 and 3 directly below Region 5 and above Region 1. Optional multi-view header tab bar, no separate footer. **No Shell toggle button**: the plugin dynamically shows/hides it via `setPanelOpen("bottom", ...)` and chooses user-resizable (`120..480px`) or plugin-locked/designed sizing. Currently unused by bundled Core plugins (intended for IDE terminals or TierTask task creation). |
 | **Settings modal** | `settings` | `registerSettingsSection(spec)` | Global (Settings modal) | Alphabetical by `title` | Cannot reserve `"appearance"`, `"file_handling"`, `"server"`, or `"plugins"`. Core merges into top list; External renders under **Plugin options**. |
 
 ## 3. Rules Plugins Must Follow
 
 ### Active-Viewport Ownership and Implicit Activation
 
-1. **Single Viewport owner:** Exactly one registered Viewport is mounted inside `#viewport-host` at any time. Its owning plugin exclusively populates `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `viewport`, and `titlebar`.
+1. **Single Viewport owner:** Exactly one registered Viewport is mounted inside `#viewport-host` at any time. Its owning plugin exclusively populates `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `bottom_panel`, `viewport`, and `titlebar`.
 2. **No cross-plugin panel leakage:** Views, footers, tabs, titles, and titlebar items registered by inactive plugins stay detached while another plugin owns the active Viewport. Calling `shell.setTabsState(...)` or `shell.setTitlebarTitle(...)` from an inactive plugin is a no-op.
-3. **Last-selected panel memory:** The shell remembers the last selected Left panel view and Right panel view per plugin ID (`default: true` selects the initial tab; otherwise the first view by `order`, then `id`).
+3. **Last-selected panel memory:** The shell remembers the last selected Left panel view, Right panel view, and Bottom panel view per plugin ID (`default: true` selects the initial tab; otherwise the first view by `order`, then `id`).
 4. **Implicit surface activation:** Plugins do not need to declare `ui_slot` entries in `plugin.nom` before calling `registerPanelView`, `registerPanelFooter`, `registerViewport`, `registerRibbonAction` (`placement: "top"`), `registerStatusItem`, `registerTitlebarItem`, or `registerSettingsSection`. Declaring `ui_slot` blocks in `plugin.nom` is still recommended so **Settings -> Plugins** displays the plugin's UI regions accurately and the loader knows to activate the UI module eagerly.
 5. **Core-only `ribbon_bottom` enforcement:** External plugins cannot declare `region "ribbon_bottom"` (rejected at registry load with `PluginError::OriginMismatch`) and cannot call `registerRibbonAction({ placement: "bottom", ... })` (throws in `shell_plugins.js`). Shell-owned **Vault switcher** and **Settings** stay pinned below `ribbon_bottom`.
 
-### Side-Panel Availability, Resizing, and Responsive Rules
+### Side-Panel and Bottom-Panel Availability, Resizing, and Responsive Rules
 
-1. **Automatic disabling when unused:** If the active Viewport plugin contributes neither views nor footers to `"left"` (or `"right"`), the shell hides that panel, its Titlebar header, and its resize handle, and disables its toggle button (`[| ]` or `[ |]`).
-2. **Cross-plugin open/closed persistence:** Disabling an unused panel never overwrites `app.left_panel_open` or `app.right_panel_open` in `config.nom`. Switching from Plugin A (Left panel open) to Plugin C (no Left panel) hides the panel; switching next to Plugin B (uses Left panel) restores it open.
-3. **Skeleton-owned resizing (desktop `> 900px`):** The shell owns `#left-panel-resize-handle` and `#right-panel-resize-handle` (`180px` to `640px`, default `260px` left / `264px` right, always reserving at least `280px` for the central Viewport). Users can drag handles or use keyboard controls (`ArrowLeft`/`ArrowRight` by `16px`, `Shift` by `48px`, `Home`/`End`, `Enter` or double-click to reset, `Escape` to cancel). Resized widths are **session-only** and are never written to `config.nom`. Plugins must not mutate `--left-panel-width` or `--right-panel-width`.
-4. **Compact and Android drawer mode (`<= 900px` or Android):** Both side panels start collapsed on launch without mutating `config.nom`, open as mutually exclusive slide-over drawers (`min(270px, calc(100vw - 42px))`), and close when tapping the Viewport. Resize handles and desktop window controls hide automatically.
+1. **Automatic side-panel disabling (`left`, `right`):** If the active Viewport plugin contributes neither views nor footers to `"left"` or `"right"`, the shell hides that panel, its Titlebar header, and its resize handle, and disables its toggle button (`[| ]` or `[ |]`).
+2. **Cross-plugin side-panel open persistence:** Disabling an unused side panel never overwrites `app.left_panel_open` or `app.right_panel_open` in `config.nom`. Switching from Plugin A (panel open) to Plugin C (no panel) hides the panel; switching next to Plugin B (uses panel) restores it open.
+3. **Plugin-managed dynamic visibility for Bottom panel (`bottom`, no Shell button):** Like the side panels, `bottom_panel` can be dynamically shown and hidden via `shell.setPanelOpen("bottom", true | false)` (and queried via `shell.isPanelOpen("bottom")` / `panel:toggled`), and auto-hides whenever the active Viewport plugin registers zero bottom views. However, the App Shell exposes **no toggle button** for `bottom_panel` and persists no global `section "app"` flag for it; the plugin itself provides its own trigger (button, command, or shortcut) and persists any open/closed preference inside its own `plugin "<id>"` scope in `config.nom`.
+4. **Skeleton-owned resizing and plugin-locked Bottom sizing (desktop `> 900px`):**
+   - **Side panels (`left`, `right`):** The shell owns `#left-panel-resize-handle` and `#right-panel-resize-handle` (`180px` to `640px`, default `260px` left / `264px` right, reserving at least `280px` central Viewport width). Dragging and keyboard controls (`ArrowLeft`/`ArrowRight` by `16px`, `Shift` by `48px`, `Home`/`End`, `Enter` or double-click to reset, `Escape` to cancel) update session-only `--left-panel-width` and `--right-panel-width`. Plugins must not mutate those CSS properties directly.
+   - **Bottom panel (`bottom`):** Supports both user resizing (`resizable: true`, default: top-edge `#bottom-panel-resize-handle` from `120px` to `480px`, default `220px`, keyboard `ArrowUp`/`ArrowDown` `16px`/`48px`, `Home`/`End`, `Enter`/double-click reset, `Escape` cancel, session-only `--bottom-panel-height`) **and** plugin-locked or plugin-designed sizing (`resizable: false`, hiding the handle and rendering the plugin's declared or intrinsic design height). In both modes, the App Shell clamps the height so the central Viewport preserves at least `180px` height.
+5. **Compact and Android drawer mode (`<= 900px` or Android):** Left and Right panels start collapsed on launch without mutating `config.nom`, while Bottom panel stays plugin-toggled. All three open as mutually exclusive slide-over drawers or a bottom sheet (`min(270px, calc(100vw - 42px))` for side drawers), and tapping the visible Viewport dismisses any open drawer/sheet (emitting `panel:toggled`). Resize handles and desktop window controls hide automatically.
+6. **Bottom panel implementation status:** Region 7 (`bottom_panel`) is currently unused by bundled Core plugins (`app-base`, `app-log`, `pdf`); its runtime wiring in `stratomicon-plugin` and `frontend/` follows [`docs/specs/ui-framework.md`](../specs/ui-framework.md).
 
 ### Titlebar Modes (Tabbed vs Single-Surface)
 

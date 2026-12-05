@@ -10,7 +10,7 @@ Stratomicon is a local-first knowledge management system built around plain-text
 - **Plain-text `.nom` vault:** Human-readable, semicolon-free brace-block documents act as the single source of truth, with filename-stem titles, path-independent IDs, structured headings, universal interlinks, and reusable `.nom` templates.
 - **Disposable `SQLite` cache:** Local search, backlinks, outgoing links, tag and property filtering, and `query` blocks rebuild deterministically from `.nom` files in parallel via `rayon`.
 - **Modular plugin runtime:** Declarative `plugin.nom` manifests, unpacked directory and `.nomp` archive packaging, compile-time SHA-256 Core plugin whitelisting (`app-base`, `app-log`, `pdf`), risk classification, vanilla Web Component UI, and sandboxed `wasmi` WebAssembly execution.
-- **Vanilla frontend App Shell:** Six-region interface in vanilla HTML, CSS, and ES-module JavaScript with zero frontend build step, decoupled from Tauri IPC via `frontend/transport.js`.
+- **Vanilla frontend App Shell:** Seven-region interface in vanilla HTML, CSS, and ES-module JavaScript with zero frontend build step, decoupled from Tauri IPC via `frontend/transport.js`.
 - **Local HTTP/SSE API and MCP server:** `stratomicon-server` exposes `/api/*`, `/api/events`, and MCP JSON-RPC 2.0 over Streamable HTTP (`/mcp`) and `stdio` (`--stdio`) for local AI clients and desktop in-app embedding.
 
 ## Supported Platforms
@@ -33,7 +33,7 @@ The Rust workspace enforces a unidirectional crate DAG:
 - `crates/stratomicon-protocol`: Shared wire DTOs enforcing compile-time parity between desktop/mobile and HTTP/MCP transports.
 - `crates/stratomicon-server`: `axum` HTTP/SSE API and MCP JSON-RPC 2.0 server (`Standalone` and desktop `Embedded` modes).
 - `crates/stratomicon-app`: Tauri v2 shell for Linux, Windows, and Android.
-- `frontend/`: Vanilla six-region App Shell and transport abstraction (`frontend/transport.js`).
+- `frontend/`: Vanilla seven-region App Shell and transport abstraction (`frontend/transport.js`).
 - `plugins/core/`: Bundled first-party plugins (`app-base`, `app-log`, `pdf`).
 - `platforms/android/`: Tracked Android source overlay synced into Tauri's generated project during APK builds.
 
