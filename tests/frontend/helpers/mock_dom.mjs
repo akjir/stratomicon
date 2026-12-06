@@ -571,9 +571,18 @@ export class MockElement extends MockNode {
  */
 export function createMockDocument() {
     const customRegistry = new Map();
+    const customElements = {
+        define(tagName, customElementClass) {
+            customRegistry.set(String(tagName).toLowerCase(), customElementClass);
+        },
+        get(tagName) {
+            return customRegistry.get(String(tagName).toLowerCase());
+        },
+    };
     const documentObject = {
         activeElement: null,
         body: null,
+        customElements,
         documentElement: null,
         head: null,
         listeners: new Map(),
@@ -654,7 +663,18 @@ export function createMockDocumentFromIndexHtml(htmlPath = INDEX_HTML_PATH) {
  */
 export function createMockGlobalObject(overrides = {}) {
     const listeners = new Map();
+    const localRegistry = new Map();
+    const defaultCustomElements = overrides.document?.customElements ?? {
+        define(tagName, customElementClass) {
+            localRegistry.set(String(tagName).toLowerCase(), customElementClass);
+        },
+        get(tagName) {
+            return localRegistry.get(String(tagName).toLowerCase());
+        },
+    };
     return {
+        HTMLElement: MockElement,
+        customElements: defaultCustomElements,
         innerHeight: 860,
         innerWidth: 1344,
         listeners,
@@ -871,6 +891,7 @@ function createCustomElementInstance(documentObject, tagName, customElementClass
     instance._context = null;
     instance._disposed = false;
     instance._metadataNode = null;
+    instance._pluginContext = null;
     instance._viewerContainer = null;
     return instance;
 }

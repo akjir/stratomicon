@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Document CRUD, folder management, and `SQLite` index rebuild HTTP routes.
+//! Entity-blind `.nom` entity CRUD, active schema introspection, folder management,
+//! and `SQLite` index rebuild HTTP routes.
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -11,39 +12,39 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use crate::dto::{CreateDocumentRequestDto, DocumentFilterDto, NomDocumentDto};
+use crate::dto::{CreateEntityRequestDto, EntityFilterDto, NomFileDto};
 use crate::error::ServerError;
 use crate::http::RelativePathBody;
 use crate::security;
 use crate::state::ServerState;
 
-/// Request wrapper for `POST /api/documents/create`.
+/// Request wrapper for `POST /api/entities/create`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CreateDocumentBody {
-    request: CreateDocumentRequestDto,
+struct CreateEntityBody {
+    request: CreateEntityRequestDto,
 }
 
-/// Request wrapper for `POST /api/documents/delete`.
+/// Request wrapper for `POST /api/entities/delete`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DocumentIdBody {
-    document_id: String,
+struct EntityIdBody {
+    entity_id: String,
 }
 
-/// Request wrapper for `POST /api/documents/list`.
+/// Request wrapper for `POST /api/entities/list`.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ListDocumentsBody {
+struct ListEntitiesBody {
     #[serde(default)]
-    filter: DocumentFilterDto,
+    filter: EntityFilterDto,
 }
 
-/// Request wrapper for `POST /api/documents/move`.
+/// Request wrapper for `POST /api/entities/move`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MoveDocumentBody {
-    document_id: String,
+struct MoveEntityBody {
+    entity_id: String,
     new_relative_path: String,
 }
 
@@ -64,22 +65,22 @@ struct RenameFolderBody {
     old_relative_path: String,
 }
 
-/// Request wrapper for `POST /api/documents/save`.
+/// Request wrapper for `POST /api/entities/save`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SaveDocumentBody {
-    document: NomDocumentDto,
+struct SaveEntityBody {
+    file: NomFileDto,
 }
 
-/// Request wrapper for `POST /api/documents/save-raw`.
+/// Request wrapper for `POST /api/entities/save-raw`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveRawNomBody {
-    document_id: String,
+    entity_id: String,
     raw_source: String,
 }
 
-/// Request wrapper for `POST /api/documents/save-raw-file`.
+/// Request wrapper for `POST /api/entities/save-raw-file`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveRawNomFileBody {
@@ -87,7 +88,7 @@ struct SaveRawNomFileBody {
     relative_path: String,
 }
 
-/// Request wrapper for `POST /api/documents/validate-raw`.
+/// Request wrapper for `POST /api/entities/validate-raw`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ValidateRawNomBody {
@@ -96,21 +97,22 @@ struct ValidateRawNomBody {
     relative_path: Option<String>,
 }
 
-/// Builds the sub-router for document, folder, and index HTTP endpoints.
+/// Builds the sub-router for entity, active schema, folder, and index HTTP endpoints.
 pub(super) fn router() -> Router<ServerState> {
     Router::new()
-        .route("/api/documents/list", post(handle_list_documents))
-        .route("/api/documents/create", post(handle_create_document))
-        .route("/api/documents/save", post(handle_save_document))
-        .route("/api/documents/save-raw", post(handle_save_raw_nom))
+        .route("/api/schema", get(handle_get_active_schema))
+        .route("/api/entities/list", post(handle_list_entities))
+        .route("/api/entities/create", post(handle_create_entity))
+        .route("/api/entities/save", post(handle_save_entity))
+        .route("/api/entities/save-raw", post(handle_save_raw_nom))
         .route(
-            "/api/documents/save-raw-file",
+            "/api/entities/save-raw-file",
             post(handle_save_raw_nom_file),
         )
-        .route("/api/documents/validate-raw", post(handle_validate_raw_nom))
-        .route("/api/documents/move", post(handle_move_document))
-        .route("/api/documents/delete", post(handle_delete_document))
-        .route("/api/documents/{document_id}", get(handle_get_document))
+        .route("/api/entities/validate-raw", post(handle_validate_raw_nom))
+        .route("/api/entities/move", post(handle_move_entity))
+        .route("/api/entities/delete", post(handle_delete_entity))
+        .route("/api/entities/{entity_id}", get(handle_get_entity))
         .route("/api/folders", get(handle_list_folders))
         .route("/api/folders/create", post(handle_create_folder))
         .route("/api/folders/rename", post(handle_rename_folder))
@@ -121,14 +123,14 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/index/rebuild", post(handle_rebuild_index))
 }
 
-/// Handles `POST /api/documents/create`.
-async fn handle_create_document(
+/// Handles `POST /api/entities/create`.
+async fn handle_create_entity(
     State(state): State<ServerState>,
     body: Bytes,
 ) -> Result<Response, ServerError> {
-    let payload: CreateDocumentBody = super::parse_json_body(&body)?;
-    let detail = state.create_document(payload.request)?;
-    super::log_debug("transport", "Handled POST /api/documents/create.");
+    let payload: CreateEntityBody = super::parse_json_body(&body)?;
+    let detail = state.create_entity(payload.request)?;
+    super::log_debug("transport", "Handled POST /api/entities/create.");
     Ok(Json(detail).into_response())
 }
 
@@ -143,41 +145,50 @@ async fn handle_create_folder(
     Ok(Json(folders).into_response())
 }
 
-/// Handles `POST /api/documents/delete`.
-async fn handle_delete_document(
+/// Handles `POST /api/entities/delete`.
+async fn handle_delete_entity(
     State(state): State<ServerState>,
     body: Bytes,
 ) -> Result<Response, ServerError> {
-    let payload: DocumentIdBody = super::parse_json_body(&body)?;
-    let index_stats = state.delete_document(&payload.document_id)?;
-    super::log_debug("transport", "Handled POST /api/documents/delete.");
+    let payload: EntityIdBody = super::parse_json_body(&body)?;
+    let index_stats = state.delete_entity(&payload.entity_id)?;
+    super::log_debug("transport", "Handled POST /api/entities/delete.");
     Ok(Json(index_stats).into_response())
 }
 
-/// Handles `GET /api/documents/{document_id}`.
-async fn handle_get_document(
+/// Handles `GET /api/schema`.
+async fn handle_get_active_schema(
+    State(state): State<ServerState>,
+) -> Result<Response, ServerError> {
+    let schema = state.get_active_schema()?;
+    super::log_debug("transport", "Handled GET /api/schema.");
+    Ok(Json(schema).into_response())
+}
+
+/// Handles `GET /api/entities/{entity_id}`.
+async fn handle_get_entity(
     State(state): State<ServerState>,
     uri: Uri,
 ) -> Result<Response, ServerError> {
     let raw_id = uri
         .path()
-        .strip_prefix("/api/documents/")
+        .strip_prefix("/api/entities/")
         .ok_or(ServerError::InvalidPathSegment)?;
-    let document_id = security::percent_decode_relative_path(raw_id)?;
-    let detail = state.get_document(&document_id)?;
-    super::log_debug("transport", "Handled GET /api/documents/{document_id}.");
+    let entity_id = security::percent_decode_relative_path(raw_id)?;
+    let detail = state.get_entity(&entity_id)?;
+    super::log_debug("transport", "Handled GET /api/entities/{entity_id}.");
     Ok(Json(detail).into_response())
 }
 
-/// Handles `POST /api/documents/list`.
-async fn handle_list_documents(
+/// Handles `POST /api/entities/list`.
+async fn handle_list_entities(
     State(state): State<ServerState>,
     body: Bytes,
 ) -> Result<Response, ServerError> {
-    let payload: ListDocumentsBody = super::parse_optional_json_body(&body)?;
-    let documents = state.list_documents(payload.filter)?;
-    super::log_debug("index", "Handled POST /api/documents/list.");
-    Ok(Json(documents).into_response())
+    let payload: ListEntitiesBody = super::parse_optional_json_body(&body)?;
+    let entities = state.list_entities(payload.filter)?;
+    super::log_debug("index", "Handled POST /api/entities/list.");
+    Ok(Json(entities).into_response())
 }
 
 /// Handles `GET /api/folders`.
@@ -187,14 +198,14 @@ async fn handle_list_folders(State(state): State<ServerState>) -> Result<Respons
     Ok(Json(folders).into_response())
 }
 
-/// Handles `POST /api/documents/move`.
-async fn handle_move_document(
+/// Handles `POST /api/entities/move`.
+async fn handle_move_entity(
     State(state): State<ServerState>,
     body: Bytes,
 ) -> Result<Response, ServerError> {
-    let payload: MoveDocumentBody = super::parse_json_body(&body)?;
-    let detail = state.move_document(&payload.document_id, &payload.new_relative_path)?;
-    super::log_debug("transport", "Handled POST /api/documents/move.");
+    let payload: MoveEntityBody = super::parse_json_body(&body)?;
+    let detail = state.move_entity(&payload.entity_id, &payload.new_relative_path)?;
+    super::log_debug("transport", "Handled POST /api/entities/move.");
     Ok(Json(detail).into_response())
 }
 
@@ -231,40 +242,40 @@ async fn handle_rename_folder(
     Ok(Json(renamed).into_response())
 }
 
-/// Handles `POST /api/documents/save`.
-async fn handle_save_document(
+/// Handles `POST /api/entities/save`.
+async fn handle_save_entity(
     State(state): State<ServerState>,
     body: Bytes,
 ) -> Result<Response, ServerError> {
-    let payload: SaveDocumentBody = super::parse_json_body(&body)?;
-    let detail = state.save_document(payload.document)?;
-    super::log_debug("transport", "Handled POST /api/documents/save.");
+    let payload: SaveEntityBody = super::parse_json_body(&body)?;
+    let detail = state.save_entity(payload.file)?;
+    super::log_debug("transport", "Handled POST /api/entities/save.");
     Ok(Json(detail).into_response())
 }
 
-/// Handles `POST /api/documents/save-raw`.
+/// Handles `POST /api/entities/save-raw`.
 async fn handle_save_raw_nom(
     State(state): State<ServerState>,
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SaveRawNomBody = super::parse_json_body(&body)?;
-    let detail = state.save_raw_nom(&payload.document_id, &payload.raw_source)?;
-    super::log_debug("nom", "Handled POST /api/documents/save-raw.");
+    let detail = state.save_raw_nom(&payload.entity_id, &payload.raw_source)?;
+    super::log_debug("nom", "Handled POST /api/entities/save-raw.");
     Ok(Json(detail).into_response())
 }
 
-/// Handles `POST /api/documents/save-raw-file`, allowing faulty `.nom` saves with diagnostics.
+/// Handles `POST /api/entities/save-raw-file`, allowing Layer 1 invalid `.nom` saves with diagnostics.
 async fn handle_save_raw_nom_file(
     State(state): State<ServerState>,
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SaveRawNomFileBody = super::parse_json_body(&body)?;
     let outcome = state.save_raw_nom_file(&payload.relative_path, &payload.raw_source)?;
-    super::log_debug("nom", "Handled POST /api/documents/save-raw-file.");
+    super::log_debug("nom", "Handled POST /api/entities/save-raw-file.");
     Ok(Json(outcome).into_response())
 }
 
-/// Handles `POST /api/documents/validate-raw`.
+/// Handles `POST /api/entities/validate-raw`.
 async fn handle_validate_raw_nom(
     State(state): State<ServerState>,
     body: Bytes,
@@ -272,6 +283,6 @@ async fn handle_validate_raw_nom(
     let payload: ValidateRawNomBody = super::parse_json_body(&body)?;
     let validation =
         state.validate_raw_nom(payload.relative_path.as_deref(), &payload.raw_source)?;
-    super::log_debug("nom", "Handled POST /api/documents/validate-raw.");
+    super::log_debug("nom", "Handled POST /api/entities/validate-raw.");
     Ok(Json(validation).into_response())
 }

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Declarative `STRAT-PLUGIN 0.2.0` data model and validation helpers for `plugin.nom` manifests.
+//! Declarative `STRAT-PLUGIN 0.3.0` data model and validation helpers for `plugin.nom` manifests.
 
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_library::{
-    is_forbidden_control_or_bidi, is_valid_config_section_suffix,
+    has_unsafe_relative_path_pattern, is_forbidden_control_or_bidi, is_valid_config_section_suffix,
     is_valid_custom_element_tag as library_is_valid_custom_element_tag, is_valid_entity_id,
-    is_valid_lowercase_identifier, is_valid_plugin_id, MAX_PLUGIN_ID_BYTES,
+    is_valid_folder_name, is_valid_lowercase_identifier, is_valid_plugin_id, MAX_PLUGIN_ID_BYTES,
     PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS,
 };
 
@@ -23,6 +23,9 @@ pub const DEFAULT_HANDLER_PRIORITY: u32 = 100;
 /// Default sort order applied to UI slot contributions when omitted in `plugin.nom`.
 pub const DEFAULT_UI_SLOT_ORDER: u32 = 100;
 
+/// Maximum permitted `block_handler` blocks inside a single plugin manifest (`STRAT-PLUGIN-006`).
+pub const MAX_MANIFEST_BLOCK_HANDLERS: usize = 64;
+
 /// Maximum permitted raw UTF-8 byte length of a single `plugin.nom` manifest (`256 KiB`).
 pub const MAX_MANIFEST_BYTES: usize = 262_144;
 
@@ -35,8 +38,14 @@ pub const MAX_MANIFEST_DEPTH: usize = 2;
 /// Maximum permitted Unicode scalar count for `description` fields in `plugin.nom`.
 pub const MAX_MANIFEST_DESCRIPTION_SCALARS: usize = 512;
 
+/// Maximum permitted `entity_handler` blocks inside a single plugin manifest (`STRAT-PLUGIN-006`).
+pub const MAX_MANIFEST_ENTITY_HANDLERS: usize = 32;
+
 /// Maximum permitted `file_handler` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_FILE_HANDLERS: usize = 32;
+
+/// Maximum permitted target entity directives in one `block_handler.applies_to` field.
+pub const MAX_MANIFEST_HANDLER_TARGETS: usize = 64;
 
 /// Maximum permitted Unicode scalar count for `plugin.name` and `ui_slot.title`.
 pub const MAX_MANIFEST_NAME_SCALARS: usize = 128;
@@ -44,26 +53,46 @@ pub const MAX_MANIFEST_NAME_SCALARS: usize = 128;
 /// Maximum permitted capability tokens inside `plugin.permissions`.
 pub const MAX_MANIFEST_PERMISSIONS: usize = 16;
 
+/// Maximum permitted ASCII byte length of a canonical `<plugin_id>` (`STRAT-PLUGIN-004`).
+pub const MAX_MANIFEST_PLUGIN_ID_BYTES: usize = MAX_PLUGIN_ID_BYTES;
+
 /// Maximum permitted `ruleset_file` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_RULESETS: usize = 16;
 
 /// Maximum permitted `ui_slot` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_UI_SLOTS: usize = 32;
 
+/// Maximum permitted `vault_seed` blocks inside a single Core plugin manifest (`STRAT-PLUGIN-006`).
+pub const MAX_MANIFEST_VAULT_SEEDS: usize = 32;
+
 /// Maximum permitted byte length of a relative plugin asset path (`STRAT-PLUGIN-007`).
 pub const MAX_PLUGIN_ASSET_PATH_BYTES: usize = 256;
 
-/// Maximum permitted ASCII byte length of a canonical `<plugin_id>` (`STRAT-PLUGIN-004`).
-pub const MAX_MANIFEST_PLUGIN_ID_BYTES: usize = MAX_PLUGIN_ID_BYTES;
-
 /// Maximum permitted UTF-8 byte length of one packaged `ruleset_file` `.nom` file (`256 KiB`).
 pub const MAX_RULESET_FILE_BYTES: usize = 262_144;
+
+/// Maximum permitted UTF-8 byte length of one packaged `vault_seed` `.nom` file (`256 KiB`).
+pub const MAX_SEED_FILE_BYTES: usize = 262_144;
 
 /// Canonical manifest filename at the root of every plugin directory or `.nomp` archive.
 pub const PLUGIN_MANIFEST_FILE_NAME: &str = "plugin.nom";
 
 /// Exact supported `STRAT-PLUGIN` manifest specification version (`STRAT-PLUGIN-004`).
-pub const PLUGIN_SPEC_VERSION: &str = "0.2.0";
+pub const PLUGIN_SPEC_VERSION: &str = "0.3.0";
+
+/// Declarative `.nom` Top-Level Block Web Component handler inside `plugin.nom` (`STRAT-PLUGIN-005`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockHandlerSpec {
+    /// Target entity directives where this handler applies (`["*"]` or explicit entity names).
+    pub applies_to: Vec<String>,
+    /// Target lowercase `.nom` Top-Level Block directive handled by this Web Component.
+    pub directive: String,
+    /// Numeric precedence; higher values win during block handler resolution.
+    pub priority: u32,
+    /// Valid lowercase custom HTML element tag name defined by the plugin UI module.
+    pub tag_name: String,
+}
 
 /// Declarative `STRAT-CONFIG 0.8.0` section declaration inside `plugin.nom` (`STRAT-PLUGIN-005`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -113,6 +142,18 @@ impl ConfigTierPolicy {
     }
 }
 
+/// Declarative `.nom` root Entity Web Component handler inside `plugin.nom` (`STRAT-PLUGIN-005`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityHandlerSpec {
+    /// Target lowercase `.nom` root Entity directive handled by this Web Component.
+    pub directive: String,
+    /// Numeric precedence; higher values win during entity handler resolution.
+    pub priority: u32,
+    /// Valid lowercase custom HTML element tag name defined by the plugin UI module.
+    pub tag_name: String,
+}
+
 /// Interaction mode supported by a registered plugin file handler.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,14 +200,18 @@ pub struct FileHandlerSpec {
     pub priority: u32,
 }
 
-/// Validated parsed representation of a `STRAT-PLUGIN 0.2.0` `plugin.nom` manifest file.
+/// Validated parsed representation of a `STRAT-PLUGIN 0.3.0` `plugin.nom` manifest file.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
+    /// Declared `.nom` Top-Level Block Web Component handlers.
+    pub block_handlers: Vec<BlockHandlerSpec>,
     /// Optional explicit `STRAT-CONFIG 0.8.0` section and tier policy declarations.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Concise human-readable plugin description (empty when omitted).
     pub description: String,
+    /// Declared `.nom` root Entity Web Component handlers.
+    pub entity_handlers: Vec<EntityHandlerSpec>,
     /// Stable 10-character Base62 `NOM Base 1.0.0` Entity ID from `plugin <entity_id> <modified>`.
     pub entity_id: String,
     /// Declared file handlers for non-`.nom` vault file types.
@@ -179,7 +224,7 @@ pub struct PluginManifest {
     pub origin: PluginOrigin,
     /// Explicit capability permissions requested by the plugin.
     pub permissions: Vec<PluginPermission>,
-    /// Declared `STRAT-PLUGIN` manifest specification version (`"0.2.0"`).
+    /// Declared `STRAT-PLUGIN` manifest specification version (`"0.3.0"`).
     pub plugin_spec: String,
     /// True when this bundled Core plugin is mandatory and must stay active.
     pub required: bool,
@@ -191,6 +236,8 @@ pub struct PluginManifest {
     pub ui: Option<UiSpec>,
     /// Declarative App Shell region contributions registered by this plugin.
     pub ui_slots: Vec<UiSlotSpec>,
+    /// Core-only starter vault seed `.nom` files bundled with this plugin.
+    pub vault_seeds: Vec<VaultSeedSpec>,
     /// Strict Semantic Versioning 2.0.0 version string.
     pub version: String,
     /// Optional compiled WebAssembly module specification.
@@ -208,6 +255,7 @@ impl PluginManifest {
     #[must_use]
     pub fn uses_core_only_features(&self) -> bool {
         self.required
+            || !self.vault_seeds.is_empty()
             || self
                 .ui_slots
                 .iter()
@@ -255,9 +303,22 @@ impl PluginManifest {
             self.ui.as_ref(),
             !self.file_handlers.is_empty() && self.ui_slots.is_empty(),
         )?;
+        validate_entity_handlers(
+            &self.entity_handlers,
+            &self.id,
+            self.origin,
+            self.ui.is_some(),
+        )?;
+        validate_block_handlers(
+            &self.block_handlers,
+            &self.id,
+            self.origin,
+            self.ui.is_some(),
+        )?;
         validate_optional_wasm(self.wasm.as_ref())?;
         validate_rulesets(&self.rulesets)?;
         validate_config_sections(&self.config_sections)?;
+        validate_vault_seeds(&self.vault_seeds)?;
         if self.required && self.wasm_mode() == WasmMode::Required {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
@@ -511,6 +572,16 @@ pub struct UiSpec {
     pub tag_name: Option<String>,
 }
 
+/// Core-only starter vault seed declaration inside `plugin.nom` (`STRAT-PLUGIN-005`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultSeedSpec {
+    /// Normalized relative `.nom` path inside the Core plugin package.
+    pub source: String,
+    /// Normalized vault-relative destination `.nom` path seeded into empty vaults.
+    pub target: String,
+}
+
 /// Declares whether a plugin's bundled WebAssembly module is optional or strictly required.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -587,10 +658,35 @@ pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
     library_is_valid_custom_element_tag(candidate)
 }
 
-/// Validates a canonical `STRAT-PLUGIN 0.2.0` plugin ID (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
+/// Validates a canonical `STRAT-PLUGIN 0.3.0` plugin ID (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
 #[must_use]
 pub fn is_valid_plugin_identifier(candidate: &str) -> bool {
     is_valid_plugin_id(candidate)
+}
+
+/// Validates a vault-relative `.nom` target path declared by a Core `vault_seed` block.
+///
+/// # Errors
+///
+/// Returns [`PluginError::InvalidRelativePath`] when length, containment, segment safety,
+/// reserved Windows device names, or `.nom` extension checks fail.
+pub fn validate_vault_seed_target_path(raw_path: &str) -> Result<String, PluginError> {
+    if raw_path.is_empty()
+        || raw_path.len() > MAX_PLUGIN_ASSET_PATH_BYTES
+        || raw_path.trim() != raw_path
+        || has_unsafe_relative_path_pattern(raw_path)
+    {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    for segment in raw_path.split('/') {
+        if !is_valid_folder_name(segment) {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    }
+    if !has_non_empty_extension(raw_path, ".nom") {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(raw_path.to_owned())
 }
 
 /// Validates a strict relative path inside a plugin package (`STRAT-PLUGIN-007`).
@@ -832,6 +928,167 @@ fn validate_rulesets(rulesets: &[RulesetDeclSpec]) -> Result<(), PluginError> {
             return Err(PluginError::InvalidRelativePath);
         }
         if !seen_paths.insert(normalized) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+    }
+    Ok(())
+}
+
+/// Returns true when `directive` is a reserved Layer 1 or meta-schema directive name.
+fn is_reserved_handler_directive(directive: &str) -> bool {
+    matches!(directive, "NOM" | "deleted" | "ruleset")
+}
+
+/// Validates a handler directive name and External `<plugin_id>_` namespace ownership (`STRAT-PLUGIN-005`).
+fn validate_handler_directive(
+    directive: &str,
+    plugin_id: &str,
+    origin: PluginOrigin,
+) -> Result<(), PluginError> {
+    if is_reserved_handler_directive(directive) || !is_valid_lowercase_identifier(directive) {
+        return Err(PluginError::ManifestInvalidValue { line: 1 });
+    }
+    if origin == PluginOrigin::External {
+        let Some(rest) = directive
+            .strip_prefix(plugin_id)
+            .and_then(|after_id| after_id.strip_prefix('_'))
+        else {
+            return Err(PluginError::InvalidDirectiveNamespace);
+        };
+        if !rest.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+            return Err(PluginError::InvalidDirectiveNamespace);
+        }
+    }
+    Ok(())
+}
+
+/// Validates declared `entity_handler` entries for bounds, `ui` prerequisite, namespace, and uniqueness.
+fn validate_entity_handlers(
+    handlers: &[EntityHandlerSpec],
+    plugin_id: &str,
+    origin: PluginOrigin,
+    has_ui: bool,
+) -> Result<(), PluginError> {
+    if handlers.len() > MAX_MANIFEST_ENTITY_HANDLERS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_ENTITY_HANDLERS,
+        });
+    }
+    if !handlers.is_empty() && !has_ui {
+        return Err(PluginError::ManifestMissingField { field: "ui" });
+    }
+    let mut seen_directives = HashSet::with_capacity(handlers.len());
+    for handler in handlers {
+        validate_handler_directive(&handler.directive, plugin_id, origin)?;
+        if !is_valid_custom_element_tag(&handler.tag_name)
+            || !seen_directives.insert(handler.directive.as_str())
+        {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+    }
+    Ok(())
+}
+
+/// Validates declared `block_handler` entries for bounds, `ui` prerequisite, namespace, and non-overlapping targets.
+fn validate_block_handlers(
+    handlers: &[BlockHandlerSpec],
+    plugin_id: &str,
+    origin: PluginOrigin,
+    has_ui: bool,
+) -> Result<(), PluginError> {
+    if handlers.len() > MAX_MANIFEST_BLOCK_HANDLERS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_BLOCK_HANDLERS,
+        });
+    }
+    if !handlers.is_empty() && !has_ui {
+        return Err(PluginError::ManifestMissingField { field: "ui" });
+    }
+    let mut seen_pairs: HashSet<(&str, &str)> = HashSet::with_capacity(handlers.len());
+    let mut seen_wildcards: HashSet<&str> = HashSet::new();
+    let mut seen_explicit: HashSet<&str> = HashSet::new();
+    for handler in handlers {
+        validate_handler_directive(&handler.directive, plugin_id, origin)?;
+        if !is_valid_custom_element_tag(&handler.tag_name) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+        validate_block_handler_targets(
+            &handler.directive,
+            &handler.applies_to,
+            &mut seen_pairs,
+            &mut seen_wildcards,
+            &mut seen_explicit,
+        )?;
+    }
+    Ok(())
+}
+
+/// Validates `applies_to` targets for one `block_handler` without nested manifest loops.
+fn validate_block_handler_targets<'a>(
+    directive: &'a str,
+    applies_to: &'a [String],
+    seen_pairs: &mut HashSet<(&'a str, &'a str)>,
+    seen_wildcards: &mut HashSet<&'a str>,
+    seen_explicit: &mut HashSet<&'a str>,
+) -> Result<(), PluginError> {
+    if applies_to.is_empty() {
+        return Err(PluginError::ManifestInvalidValue { line: 1 });
+    }
+    if applies_to.len() > MAX_MANIFEST_HANDLER_TARGETS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_HANDLER_TARGETS,
+        });
+    }
+    let mut has_wildcard = false;
+    let mut has_explicit = false;
+    for target in applies_to {
+        if target == "*" {
+            has_wildcard = true;
+            if has_explicit
+                || seen_explicit.contains(directive)
+                || !seen_wildcards.insert(directive)
+            {
+                return Err(PluginError::ManifestInvalidValue { line: 1 });
+            }
+        } else {
+            has_explicit = true;
+            if has_wildcard
+                || is_reserved_handler_directive(target)
+                || !is_valid_lowercase_identifier(target)
+                || seen_wildcards.contains(directive)
+            {
+                return Err(PluginError::ManifestInvalidValue { line: 1 });
+            }
+            seen_explicit.insert(directive);
+        }
+        if !seen_pairs.insert((directive, target.as_str())) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+    }
+    Ok(())
+}
+
+/// Validates Core `vault_seed` entries for bounds, runtime `.nom` source, vault-relative `.nom` target, and uniqueness.
+fn validate_vault_seeds(seeds: &[VaultSeedSpec]) -> Result<(), PluginError> {
+    if seeds.len() > MAX_MANIFEST_VAULT_SEEDS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_VAULT_SEEDS,
+        });
+    }
+    let mut seen_sources = HashSet::with_capacity(seeds.len());
+    let mut seen_targets = HashSet::with_capacity(seeds.len());
+    for spec in seeds {
+        let normalized_source = validate_manifest_runtime_path(&spec.source)?;
+        if !has_non_empty_extension(&normalized_source, ".nom")
+            || normalized_source.eq_ignore_ascii_case(PLUGIN_MANIFEST_FILE_NAME)
+        {
+            return Err(PluginError::InvalidRelativePath);
+        }
+        if !seen_sources.insert(normalized_source) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+        let normalized_target = validate_vault_seed_target_path(&spec.target)?;
+        if !seen_targets.insert(normalized_target.to_ascii_lowercase()) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
     }

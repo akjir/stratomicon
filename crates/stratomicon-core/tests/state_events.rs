@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CoreEventEnvelope, CoreVaultPhase,
-    CreateDocumentRequest, DocumentFilter, DocumentKind, EventReplay, ExternalFileReconcileOutcome,
-    LogLevel, LogSubsystem, MutationSource, RuntimeMode, VaultFileChangeKind,
+    ArgumentToken, ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
+    CoreVaultPhase, CreateEntityRequest, EntityFilter, EventReplay, ExternalFileReconcileOutcome,
+    FieldNode, LogLevel, LogSubsystem, MutationSource, RuntimeMode, VaultFileChangeKind,
     MAX_EVENT_SUBSCRIBERS, MAX_RETAINED_EVENTS,
 };
 
@@ -38,7 +38,7 @@ fn write_external_ui_plugin(vault_dir: &Path, plugin_id: &str) -> std::io::Resul
         format!(
             "NOM 1.0.0\n\n\
              plugin 1sTaTeEv01 2026-12-06T00:00:00Z {{\n\
-             \tplugin_spec 0.2.0\n\
+             \tplugin_spec 0.3.0\n\
              \tid {plugin_id}\n\
              \tname \"External {plugin_id}\"\n\
              \tversion 1.0.0\n\
@@ -149,7 +149,7 @@ fn single_vault_state_machine_enforces_clean_teardown_and_epoch_progression() {
     assert!(closed_status.vault_epoch > status_two.vault_epoch);
     assert!(!core.list_plugins().iter().any(|p| p.id == "ext-beta"));
     assert!(matches!(
-        core.list_documents(&DocumentFilter::default()),
+        core.list_entities(&EntityFilter::default()),
         Err(CoreError::VaultNotOpen)
     ));
     let close_types: Vec<&'static str> = observed
@@ -167,30 +167,30 @@ fn single_vault_state_machine_enforces_clean_teardown_and_epoch_progression() {
     let _ = fs::remove_dir_all(&workspace);
 }
 
-fn assert_mutation_events(events: &[CoreEventEnvelope], document_id: &str) {
+fn assert_mutation_events(events: &[CoreEventEnvelope], entity_id: &str) {
     assert!(events.iter().any(|env| {
         env.source == MutationSource::Api
             && matches!(
                 &env.event,
-                CoreEvent::DocumentCreated { document_id: id, relative_path, .. }
-                    if id == document_id && relative_path == "notes/reactive.nom"
+                CoreEvent::EntityCreated { entity_id: id, relative_path, .. }
+                    if id == entity_id && relative_path == "notes/reactive.nom"
             )
     }));
     assert!(events.iter().any(|env| {
         env.source == MutationSource::Mcp
             && matches!(
                 &env.event,
-                CoreEvent::DocumentUpdated { document_id: id, .. } if id == document_id
+                CoreEvent::EntityUpdated { entity_id: id, .. } if id == entity_id
             )
     }));
     assert!(events.iter().any(|env| {
         matches!(
             &env.event,
-            CoreEvent::DocumentMoved {
-                document_id: id,
+            CoreEvent::EntityMoved {
+                entity_id: id,
                 old_relative_path,
                 new_relative_path,
-            } if id == document_id
+            } if id == entity_id
                 && old_relative_path == "notes/reactive.nom"
                 && new_relative_path == "archive/reactive.nom"
         )
@@ -198,10 +198,10 @@ fn assert_mutation_events(events: &[CoreEventEnvelope], document_id: &str) {
     assert!(events.iter().any(|env| {
         matches!(
             &env.event,
-            CoreEvent::DocumentDeleted {
-                document_id: id,
+            CoreEvent::EntityDeleted {
+                entity_id: id,
                 relative_path,
-            } if id == document_id && relative_path == "archive/reactive.nom"
+            } if id == entity_id && relative_path == "archive/reactive.nom"
         )
     }));
     assert!(events.iter().any(|env| {
@@ -283,26 +283,32 @@ fn mutations_emit_typed_events_with_source_attribution() {
 
     let created = core
         .with_mutation_source(MutationSource::Api, |api| {
-            api.create_document(&CreateDocumentRequest {
-                kind: DocumentKind::Note,
+            api.create_entity(&CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "record".to_owned(),
+                fields: Vec::new(),
                 relative_path: Some("notes/reactive.nom".to_owned()),
-                template_id: None,
                 title: "Reactive Note".to_owned(),
             })
         })
-        .expect("create document");
+        .expect("create entity");
     let _ = core
         .with_mutation_source(MutationSource::Mcp, |api| {
-            let mut updated_doc = created.document.clone();
-            updated_doc.tags.push("reactive".to_owned());
-            api.save_document(&updated_doc)
+            let mut updated_file = created.file.clone();
+            updated_file.entity.fields.push(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::QuotedString("reactive".to_owned())],
+                name: "tags".to_owned(),
+                span: None,
+            });
+            api.save_entity(&updated_file)
         })
-        .expect("save document");
+        .expect("save entity");
     let _ = core
         .with_mutation_source(MutationSource::Api, |api| {
-            api.move_document(&created.document.id, "archive/reactive.nom")
+            api.move_entity(&created.file.entity.id, "archive/reactive.nom")
         })
-        .expect("move document");
+        .expect("move entity");
     let _ = core
         .with_mutation_source(MutationSource::Ui, |api| api.create_folder("inbox/daily"))
         .expect("create folder");
@@ -329,9 +335,9 @@ fn mutations_emit_typed_events_with_source_attribution() {
         .expect("move raw text file");
     let _ = core
         .with_mutation_source(MutationSource::Api, |api| {
-            api.delete_document(&created.document.id)
+            api.delete_entity(&created.file.entity.id)
         })
-        .expect("delete document");
+        .expect("delete entity");
     let _ = core
         .with_mutation_source(MutationSource::Core, CoreApi::rebuild_index)
         .expect("rebuild index");
@@ -352,7 +358,7 @@ fn mutations_emit_typed_events_with_source_attribution() {
     let _ = core.clear_logs().expect("clear logs");
 
     let events = recorded.lock().expect("lock").clone();
-    assert_mutation_events(&events, &created.document.id);
+    assert_mutation_events(&events, &created.file.entity.id);
     let _ = fs::remove_dir_all(&vault_dir);
 }
 
@@ -377,7 +383,7 @@ fn external_file_reconciliation_indexes_and_emits_sync_and_watcher_events() {
     let synced_path = vault_dir.join("Synced Note.nom");
     fs::write(
         &synced_path,
-        "document \"doc-synced\" {\n    kind \"note\"\n}\n",
+        "NOM 1.0.0\n\nrecord 9sYnCeD001 2026-12-06T12:00:00Z {\n    state active\n}\n",
     )
     .expect("write external nom");
     let create_outcome = core
@@ -385,16 +391,16 @@ fn external_file_reconciliation_indexes_and_emits_sync_and_watcher_events() {
         .expect("reconcile external create");
     assert!(matches!(
         create_outcome,
-        ExternalFileReconcileOutcome::DocumentCreated { .. }
+        ExternalFileReconcileOutcome::EntityCreated { .. }
     ));
-    let synced_doc = core
-        .get_document("doc-synced")
-        .expect("synced doc must load");
-    assert_eq!(synced_doc.title, "Synced Note");
+    let synced_entity = core
+        .get_entity("9sYnCeD001")
+        .expect("synced entity must load");
+    assert_eq!(synced_entity.title, "Synced Note");
 
     fs::write(
         &synced_path,
-        "document \"doc-synced\" {\n    kind \"note\"\n    tags \"v2\"\n}\n",
+        "NOM 1.0.0\n\nrecord 9sYnCeD001 2026-12-06T12:01:00Z {\n    state active\n    tags \"v2\"\n}\n",
     )
     .expect("modify external nom");
     let update_outcome = core
@@ -402,7 +408,7 @@ fn external_file_reconciliation_indexes_and_emits_sync_and_watcher_events() {
         .expect("reconcile external modify");
     assert!(matches!(
         update_outcome,
-        ExternalFileReconcileOutcome::DocumentUpdated { .. }
+        ExternalFileReconcileOutcome::EntityUpdated { .. }
     ));
 
     fs::remove_file(&synced_path).expect("remove external nom");
@@ -411,11 +417,11 @@ fn external_file_reconciliation_indexes_and_emits_sync_and_watcher_events() {
         .expect("reconcile external delete");
     assert!(matches!(
         delete_outcome,
-        ExternalFileReconcileOutcome::DocumentDeleted { .. }
+        ExternalFileReconcileOutcome::EntityDeleted { .. }
     ));
     assert!(matches!(
-        core.get_document("doc-synced"),
-        Err(CoreError::DocumentNotFound)
+        core.get_entity("9sYnCeD001"),
+        Err(CoreError::EntityNotFound)
     ));
 
     let events = recorded.lock().expect("lock").clone();
@@ -423,21 +429,21 @@ fn external_file_reconciliation_indexes_and_emits_sync_and_watcher_events() {
         env.source == MutationSource::Sync
             && matches!(
                 &env.event,
-                CoreEvent::DocumentCreated { document_id, .. } if document_id == "doc-synced"
+                CoreEvent::EntityCreated { entity_id, .. } if entity_id == "9sYnCeD001"
             )
     }));
     assert!(events.iter().any(|env| {
         env.source == MutationSource::FileWatcher
             && matches!(
                 &env.event,
-                CoreEvent::DocumentUpdated { document_id, .. } if document_id == "doc-synced"
+                CoreEvent::EntityUpdated { entity_id, .. } if entity_id == "9sYnCeD001"
             )
     }));
     assert!(events.iter().any(|env| {
         env.source == MutationSource::FileWatcher
             && matches!(
                 &env.event,
-                CoreEvent::DocumentDeleted { document_id, .. } if document_id == "doc-synced"
+                CoreEvent::EntityDeleted { entity_id, .. } if entity_id == "9sYnCeD001"
             )
     }));
 

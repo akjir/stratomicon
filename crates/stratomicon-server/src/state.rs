@@ -13,17 +13,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEventEnvelope, CoreVaultPhase,
-    CreateDocumentRequest, DocumentFilter, EventSubscriptionId, LogLevel, LogSubsystem,
-    MutationSource, NomDocument, ResolvedSyncRules, RuntimeMode, DEFAULT_SERVER_BIND_ADDRESS,
+    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEventEnvelope, CoreVaultPhase, EntityFilter,
+    EventSubscriptionId, LogLevel, LogSubsystem, MutationSource, ResolvedSyncRules, RuntimeMode,
+    DEFAULT_SERVER_BIND_ADDRESS,
 };
 use tokio::sync::broadcast;
 
 use crate::dto::{
-    config_section_to_json, config_value_to_json, json_to_config_value, ConfigScopeDto,
-    ConfigSnapshotDto, CreateDocumentRequestDto, DocumentDetailDto, DocumentFilterDto,
-    DocumentSummaryDto, FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto,
-    LogSnapshotDto, MovedVaultFileDto, NomDocumentDto, OpenedVaultFileDto, PluginDescriptorDto,
+    config_section_to_json, config_value_to_json, json_to_config_value, ActiveSchemaDto,
+    ConfigScopeDto, ConfigSnapshotDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto,
+    EntitySummaryDto, FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto,
+    LogSnapshotDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
     RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
     RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultFileEntryDto,
     VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
@@ -219,19 +219,20 @@ impl ServerState {
         Ok(core.configure_core_plugins_dir_excluding(directory, excluded_ids)?)
     }
 
-    /// Creates a new `.nom` document in the open vault and returns its resolved detail view.
+    /// Creates a new `.nom` entity in the open vault and returns its resolved detail view.
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError`] when no vault is open, the request is invalid, or persistence fails.
-    pub fn create_document(
+    /// Returns [`ServerError`] when no vault is open, the request fails Layer 1 or matched Layer 2
+    /// `Error` validation, or persistence fails.
+    pub fn create_entity(
         &self,
-        request_dto: CreateDocumentRequestDto,
-    ) -> Result<DocumentDetailDto, ServerError> {
-        let request = CreateDocumentRequest::try_from(request_dto)?;
+        request_dto: CreateEntityRequestDto,
+    ) -> Result<EntityDetailDto, ServerError> {
+        let request = request_dto.try_into_core()?;
         let mut core = self.lock_core()?;
-        let detail = core.with_mutation_source(self.source, |api| api.create_document(&request))?;
-        Ok(DocumentDetailDto::from(detail))
+        let detail = core.with_mutation_source(self.source, |api| api.create_entity(&request))?;
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Creates a new folder inside the open vault and returns the refreshed folder list.
@@ -294,15 +295,14 @@ impl ServerState {
         Ok(VaultMutationResultDto::from(result))
     }
 
-    /// Deletes a `.nom` document from disk and returns refreshed index statistics.
+    /// Deletes a `.nom` entity from disk and returns refreshed index statistics.
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError`] when no vault is open, the document is missing, or deletion fails.
-    pub fn delete_document(&self, document_id: &str) -> Result<IndexStatsDto, ServerError> {
+    /// Returns [`ServerError`] when no vault is open, the entity is missing, or deletion fails.
+    pub fn delete_entity(&self, entity_id: &str) -> Result<IndexStatsDto, ServerError> {
         let mut core = self.lock_core()?;
-        let stats =
-            core.with_mutation_source(self.source, |api| api.delete_document(document_id))?;
+        let stats = core.with_mutation_source(self.source, |api| api.delete_entity(entity_id))?;
         Ok(IndexStatsDto::from(stats))
     }
 
@@ -310,6 +310,16 @@ impl ServerState {
     #[must_use]
     pub fn frontend_dir(&self) -> Option<&Path> {
         self.inner.frontend_dir.as_deref()
+    }
+
+    /// Returns the read-only active `STRAT-RULESET 0.5.0` schema across all active plugin rulesets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::StateUnavailable`] if the core lock is poisoned.
+    pub fn get_active_schema(&self) -> Result<ActiveSchemaDto, ServerError> {
+        let core = self.lock_core()?;
+        Ok(ActiveSchemaDto::from(core.ruleset_registry()))
     }
 
     /// Returns the complete active `config.nom` snapshot across module and plugin scopes.
@@ -322,15 +332,15 @@ impl ServerState {
         Ok(ConfigSnapshotDto::from(core.get_config()))
     }
 
-    /// Loads one document together with live backlinks, outgoing links, and evaluated query blocks.
+    /// Loads one `.nom` entity together with live backlinks, outgoing links, and Layer 2 validation.
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError`] when no vault is open or the document cannot be loaded.
-    pub fn get_document(&self, document_id: &str) -> Result<DocumentDetailDto, ServerError> {
+    /// Returns [`ServerError`] when no vault is open or the entity cannot be loaded.
+    pub fn get_entity(&self, entity_id: &str) -> Result<EntityDetailDto, ServerError> {
         let core = self.lock_core()?;
-        let detail = core.get_document(document_id)?;
-        Ok(DocumentDetailDto::from(detail))
+        let detail = core.get_entity(entity_id)?;
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Returns the complete diagnostic log snapshot for host UI consumers.
@@ -489,22 +499,19 @@ impl ServerState {
         Ok(core.get_runtime_status().vault_state == CoreVaultPhase::Open)
     }
 
-    /// Lists or searches indexed documents matching `filter_dto`.
+    /// Lists or searches indexed `.nom` entities matching `filter_dto`.
     ///
     /// # Errors
     ///
     /// Returns [`ServerError`] when no vault is open or filtering fails.
-    pub fn list_documents(
+    pub fn list_entities(
         &self,
-        filter_dto: DocumentFilterDto,
-    ) -> Result<Vec<DocumentSummaryDto>, ServerError> {
-        let filter = DocumentFilter::try_from(filter_dto)?;
+        filter_dto: EntityFilterDto,
+    ) -> Result<Vec<EntitySummaryDto>, ServerError> {
+        let filter = EntityFilter::from(filter_dto);
         let core = self.lock_core()?;
-        let summaries = core.list_documents(&filter)?;
-        Ok(summaries
-            .into_iter()
-            .map(DocumentSummaryDto::from)
-            .collect())
+        let summaries = core.list_entities(&filter)?;
+        Ok(summaries.into_iter().map(EntitySummaryDto::from).collect())
     }
 
     /// Lists local file handling preferences for all known non-`.nom` extensions.
@@ -590,21 +597,21 @@ impl ServerState {
         Ok(LogRecordResponseDto { recorded })
     }
 
-    /// Moves or renames a `.nom` file on disk while preserving its stable document ID.
+    /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID.
     ///
     /// # Errors
     ///
     /// Returns [`ServerError`] when no vault is open, the path is unsafe, or moving fails.
-    pub fn move_document(
+    pub fn move_entity(
         &self,
-        document_id: &str,
+        entity_id: &str,
         new_relative_path: &str,
-    ) -> Result<DocumentDetailDto, ServerError> {
+    ) -> Result<EntityDetailDto, ServerError> {
         let mut core = self.lock_core()?;
         let detail = core.with_mutation_source(self.source, |api| {
-            api.move_document(document_id, new_relative_path)
+            api.move_entity(entity_id, new_relative_path)
         })?;
-        Ok(DocumentDetailDto::from(detail))
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Moves a registered vault directory into `new_parent_path` preserving its stable vault ID.
@@ -1066,19 +1073,16 @@ impl ServerState {
         Ok(core.resolve_vault_file_path(relative_path)?)
     }
 
-    /// Saves a structured `.nom` document to disk and updates the `SQLite` index.
+    /// Saves a structured `.nom` entity AST to disk and updates the `SQLite` index.
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError`] when validation, serialization, or disk persistence fails.
-    pub fn save_document(
-        &self,
-        document_dto: NomDocumentDto,
-    ) -> Result<DocumentDetailDto, ServerError> {
-        let document = NomDocument::try_from(document_dto)?;
+    /// Returns [`ServerError`] when Layer 1, matched Layer 2 `Error`, reconciliation, or disk persistence fails.
+    pub fn save_entity(&self, file_dto: NomFileDto) -> Result<EntityDetailDto, ServerError> {
+        let file = file_dto.try_into_core()?;
         let mut core = self.lock_core()?;
-        let detail = core.with_mutation_source(self.source, |api| api.save_document(&document))?;
-        Ok(DocumentDetailDto::from(detail))
+        let detail = core.with_mutation_source(self.source, |api| api.save_entity(&file))?;
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Parses and atomically persists raw `config.nom` text.
@@ -1093,20 +1097,20 @@ impl ServerState {
         Ok(ConfigSnapshotDto::from(snapshot))
     }
 
-    /// Parses and saves raw `.nom` text directly while preserving document identity.
+    /// Parses and saves raw `.nom` text directly while preserving entity identity.
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError`] on syntax errors, mismatched IDs, or disk persistence failures.
+    /// Returns [`ServerError`] on Layer 1 syntax errors, mismatched IDs, or disk persistence failures.
     pub fn save_raw_nom(
         &self,
-        document_id: &str,
+        entity_id: &str,
         raw_source: &str,
-    ) -> Result<DocumentDetailDto, ServerError> {
+    ) -> Result<EntityDetailDto, ServerError> {
         let mut core = self.lock_core()?;
-        let detail = core
-            .with_mutation_source(self.source, |api| api.save_raw_nom(document_id, raw_source))?;
-        Ok(DocumentDetailDto::from(detail))
+        let detail =
+            core.with_mutation_source(self.source, |api| api.save_raw_nom(entity_id, raw_source))?;
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Saves raw `.nom` text to an existing vault `.nom` file even when syntax or validation fails.

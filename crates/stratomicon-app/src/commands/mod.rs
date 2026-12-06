@@ -4,7 +4,7 @@
 //! Tauri v2 IPC command handlers grouped by domain responsibility.
 
 pub(crate) mod config_logs;
-pub(crate) mod documents;
+pub(crate) mod entities;
 pub(crate) mod files;
 pub(crate) mod platform_window;
 pub(crate) mod plugins;

@@ -5,22 +5,8 @@
  * Safe-DOM builders for the core `app-base` plugin's viewport, left/right panel views, and quick switcher.
  */
 
+import { formatDirectiveLabel } from "./nom_ast_helpers.js";
 import { buildRawEditorDom } from "./raw_editor.js";
-
-const DISPLAY_BLOCK_ACTIONS = [
-    ["text", "Text"],
-    ["heading", "Heading"],
-    ["properties", "Properties"],
-    ["checklist", "Checklist"],
-    ["callout", "Callout"],
-    ["query", "SQLite query"],
-];
-
-const SEARCH_KIND_FILTERS = [
-    ["all", "All"],
-    ["note", "Notes"],
-    ["template", "Templates"],
-];
 
 /**
  * Builds the Left panel `Files` explorer DOM inside `container`.
@@ -51,8 +37,8 @@ export function buildFilesPaneDom(documentObject, container, createIcon) {
         className: "icon-btn icon-btn-sm",
         icon: "file-text",
         id: "toggle-create-drawer-button",
-        label: "New from template",
-        title: "New from template (Ctrl+N)",
+        label: "New entity or from template",
+        title: "New entity or from template (Ctrl+N)",
     });
     toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
 
@@ -115,14 +101,14 @@ export function buildFilesPaneDom(documentObject, container, createIcon) {
     createTitleInput.id = "create-title-input";
     createTitleInput.className = "text-input";
     createTitleInput.type = "text";
-    createTitleInput.setAttribute("placeholder", "Document name");
-    createTitleInput.setAttribute("aria-label", "New document name");
+    createTitleInput.setAttribute("placeholder", "File name");
+    createTitleInput.setAttribute("aria-label", "New file name");
     createDocForm.appendChild(createTitleInput);
 
     const createTemplateSelect = documentObject.createElement("select");
     createTemplateSelect.id = "create-template-select";
     createTemplateSelect.className = "select-input";
-    createTemplateSelect.setAttribute("aria-label", "Template");
+    createTemplateSelect.setAttribute("aria-label", "Entity type or template");
     createDocForm.appendChild(createTemplateSelect);
 
     const createPathInput = documentObject.createElement("input");
@@ -197,8 +183,8 @@ export function buildQuickSwitcherDom(documentObject) {
     quickSwitcherInput.id = "quick-switcher-input";
     quickSwitcherInput.className = "quick-switcher-input";
     quickSwitcherInput.type = "search";
-    quickSwitcherInput.setAttribute("placeholder", "Find or open a .nom document...");
-    quickSwitcherInput.setAttribute("aria-label", "Find a document");
+    quickSwitcherInput.setAttribute("placeholder", "Find or open a .nom file...");
+    quickSwitcherInput.setAttribute("aria-label", "Find a .nom file");
     const quickSwitcherClose = buildTextButton(documentObject, "Esc", "btn btn-subtle btn-xs", "button", "quick-switcher-close");
     inputRow.appendChild(quickSwitcherInput);
     inputRow.appendChild(quickSwitcherClose);
@@ -275,36 +261,27 @@ export function buildRightListPaneDom(documentObject, container, spec) {
  * Builds the Left panel `Search` pane DOM inside `container`.
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLElement} container Mount container.
- * @returns {{ filterButtons: Array<HTMLButtonElement>, searchInput: HTMLInputElement, searchResultsList: HTMLElement }}
+ * @returns {{ filterRow: HTMLDivElement, searchInput: HTMLInputElement, searchResultsList: HTMLElement }}
  */
 export function buildSearchPaneDom(documentObject, container) {
     const searchInput = documentObject.createElement("input");
     searchInput.id = "search-input";
     searchInput.className = "text-input";
     searchInput.type = "search";
-    searchInput.setAttribute("placeholder", "Search titles, blocks, tags, properties");
-    searchInput.setAttribute("aria-label", "Search documents");
+    searchInput.setAttribute("placeholder", "Search titles, blocks, fields, tags");
+    searchInput.setAttribute("aria-label", "Search entities");
 
     const filterRow = documentObject.createElement("div");
     filterRow.className = "segmented-row segmented-compact";
     filterRow.setAttribute("role", "group");
-    filterRow.setAttribute("aria-label", "Filter by document kind");
-
-    const filterButtons = [];
-    for (const [kind, label] of SEARCH_KIND_FILTERS) {
-        const button = buildTextButton(documentObject, label, "btn btn-subtle btn-xs", "button");
-        button.setAttribute("data-filter-kind", kind);
-        button.setAttribute("aria-pressed", String(kind === "all"));
-        filterRow.appendChild(button);
-        filterButtons.push(button);
-    }
+    filterRow.setAttribute("aria-label", "Filter by entity type");
 
     const searchResultsList = documentObject.createElement("div");
     searchResultsList.className = "search-results-list";
     searchResultsList.id = "search-results-list";
 
     container.replaceChildren(searchInput, filterRow, searchResultsList);
-    return { filterButtons, searchInput, searchResultsList };
+    return { filterRow, searchInput, searchResultsList };
 }
 
 /**
@@ -373,15 +350,15 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
     const docKindBadge = documentObject.createElement("span");
     docKindBadge.className = "pill";
     docKindBadge.id = elementId("doc-kind-badge");
-    docKindBadge.textContent = "Note";
+    docKindBadge.textContent = "Entity";
     const docIdBadge = buildTextButton(
         documentObject,
-        "doc-id",
+        "entity-id",
         "block-id-chip block-id-button",
         "button",
         elementId("doc-id-badge")
     );
-    docIdBadge.title = "Copy document interlink";
+    docIdBadge.title = "Copy entity interlink";
     viewHeaderDocMeta.appendChild(docPathButton);
     viewHeaderDocMeta.appendChild(docKindBadge);
     viewHeaderDocMeta.appendChild(docIdBadge);
@@ -556,7 +533,7 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
     const newTabNoteButton = buildNewTabAction(documentObject, createIcon, {
         icon: "edit",
         id: elementId("new-tab-note-button"),
-        label: "New note",
+        label: "New document",
         shortcut: "Ctrl + N",
     });
     const newTabTemplateButton = buildNewTabAction(documentObject, createIcon, {
@@ -593,12 +570,14 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
     displayHeader.className = "doc-display-header";
     const displayTitleSlot = documentObject.createElement("div");
     displayTitleSlot.id = elementId("display-title-slot");
-    const displayTagsSlot = documentObject.createElement("div");
-    displayTagsSlot.className = "doc-tags-line";
-    displayTagsSlot.id = elementId("display-tags-slot");
     displayHeader.appendChild(displayTitleSlot);
-    displayHeader.appendChild(displayTagsSlot);
     displayPane.appendChild(displayHeader);
+
+    const displayValidationBanner = documentObject.createElement("div");
+    displayValidationBanner.className = "validation-banner";
+    displayValidationBanner.id = elementId("display-validation-banner");
+    displayValidationBanner.hidden = true;
+    displayPane.appendChild(displayValidationBanner);
 
     const displayBlocks = documentObject.createElement("div");
     displayBlocks.className = "blocks-stack";
@@ -613,13 +592,9 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
     addHint.className = "muted-note";
     addHint.textContent = "Add block:";
     addBlockBar.appendChild(addHint);
-    const displayAddBlockButtons = [];
-    for (const [blockType, label] of DISPLAY_BLOCK_ACTIONS) {
-        const button = buildTextButton(documentObject, label, "btn btn-subtle btn-xs", "button");
-        button.setAttribute("data-display-add-block", blockType);
-        addBlockBar.appendChild(button);
-        displayAddBlockButtons.push(button);
-    }
+    const addBlockButtons = documentObject.createElement("div");
+    addBlockButtons.className = "inline-group add-block-buttons";
+    addBlockBar.appendChild(addBlockButtons);
     displayPane.appendChild(addBlockBar);
     canvas.appendChild(displayPane);
 
@@ -738,6 +713,7 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
 
     return {
         addBlockBar,
+        addBlockButtons,
         binaryFallbackPane,
         cancelDeleteButton,
         cancelMoveButton,
@@ -745,11 +721,10 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
         confirmDeleteButton,
         deleteConfirmGroup,
         deleteDocButton,
-        displayAddBlockButtons,
         displayBlocks,
         displayPane,
-        displayTagsSlot,
         displayTitleSlot,
+        displayValidationBanner,
         docIdBadge,
         docKindBadge,
         docPathButton,
@@ -807,6 +782,81 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
         workspaceBody,
         workspaceScroll,
     };
+}
+
+/**
+ * Rebuilds the viewport "Add block:" action buttons dynamically from `STRAT-RULESET` block rules
+ * applicable to the currently displayed entity directive.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Record<string, any>} viewport Viewport DOM references.
+ * @param {Array<BlockRule>} blockRules Allowed Top-Level Block rules for the active entity.
+ * @param {(blockDirective: string) => void} onAddBlock Click callback per block directive.
+ */
+export function syncAddBlockBar(documentObject, viewport, blockRules, onAddBlock) {
+    if (!viewport?.addBlockButtons) {
+        return;
+    }
+    const fragment = documentObject.createDocumentFragment();
+    for (const rule of blockRules ?? []) {
+        const button = buildTextButton(
+            documentObject,
+            formatDirectiveLabel(rule.directive),
+            "btn btn-subtle btn-xs",
+            "button"
+        );
+        button.setAttribute("data-display-add-block", rule.directive);
+        button.addEventListener("click", () => {
+            onAddBlock(rule.directive);
+        });
+        fragment.appendChild(button);
+    }
+    viewport.addBlockButtons.replaceChildren(fragment);
+}
+
+/**
+ * Rebuilds the Search pane directive filter pills dynamically from `ActiveSchema.entityRules`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement | null | undefined} filterRow Target segmented filter row.
+ * @param {ActiveSchema | null | undefined} activeSchema Active compiled ruleset schema.
+ * @param {string} activeDirective Currently selected directive filter (`"all"` or `<directive>`).
+ * @param {(directive: string) => void} onSelectDirective Filter click callback.
+ */
+export function syncSearchDirectiveFilters(
+    documentObject,
+    filterRow,
+    activeSchema,
+    activeDirective,
+    onSelectDirective
+) {
+    if (!filterRow) {
+        return;
+    }
+    const fragment = documentObject.createDocumentFragment();
+    /** @type {Array<[string, string]>} */
+    const entries = [["all", "All"]];
+    const sortedRules = [...(activeSchema?.entityRules ?? [])].sort((left, right) => {
+        const leftWeight = left.directive === "document" ? 0 : left.directive === "template" ? 1 : 2;
+        const rightWeight =
+            right.directive === "document" ? 0 : right.directive === "template" ? 1 : 2;
+        if (leftWeight !== rightWeight) {
+            return leftWeight - rightWeight;
+        }
+        return left.directive.localeCompare(right.directive);
+    });
+    for (const rule of sortedRules) {
+        entries.push([rule.directive, formatDirectiveLabel(rule.directive)]);
+    }
+
+    for (const [directive, label] of entries) {
+        const button = buildTextButton(documentObject, label, "btn btn-subtle btn-xs", "button");
+        button.setAttribute("data-filter-directive", directive);
+        button.setAttribute("aria-pressed", String(directive === activeDirective));
+        button.addEventListener("click", () => {
+            onSelectDirective(directive);
+        });
+        fragment.appendChild(button);
+    }
+    filterRow.replaceChildren(fragment);
 }
 
 /**

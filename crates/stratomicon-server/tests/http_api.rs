@@ -265,15 +265,19 @@ mod tests {
 
     #[test]
     fn server_error_maps_status_codes_chains_source_and_sanitizes_messages() {
-        let not_found = ServerError::Core(CoreError::DocumentNotFound);
-        assert_eq!(not_found.code(), "document_not_found");
+        let not_found = ServerError::Core(CoreError::EntityNotFound);
+        assert_eq!(not_found.code(), "entity_not_found");
         assert_eq!(not_found.status_code(), StatusCode::NOT_FOUND);
         assert!(not_found.source().is_some());
 
         let conflict = ServerError::Core(CoreError::TargetPathExists);
         assert_eq!(conflict.status_code(), StatusCode::CONFLICT);
 
-        let syntax = ServerError::Core(CoreError::NomUnexpectedToken { line: 9 });
+        let syntax = ServerError::Core(CoreError::NomBase(stratomicon_core::NomBaseError::new(
+            stratomicon_core::NomBaseErrorCode::UnexpectedToken,
+            9,
+            1,
+        )));
         assert_eq!(syntax.status_code(), StatusCode::BAD_REQUEST);
         assert!(syntax.sanitized_message().contains("line 9"));
 
@@ -288,8 +292,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_api_executes_runtime_document_folder_move_and_rebuild_lifecycle() {
-        let temp_vault = unique_temp_dir("doc-lifecycle");
+    async fn http_api_executes_runtime_entity_folder_move_and_rebuild_lifecycle() {
+        let temp_vault = unique_temp_dir("entity-lifecycle");
         let (router, vault_str) = setup_seeded_router(&temp_vault);
 
         let (health_status, health_body) =
@@ -297,6 +301,15 @@ mod tests {
         assert_eq!(health_status, StatusCode::OK);
         assert_eq!(health_body["status"], json!("ready"));
         assert_eq!(health_body["vaultOpen"], json!(false));
+
+        let (schema_status, schema_body) =
+            send_json(&router, Method::GET, "/api/schema", None, &[]).await;
+        assert_eq!(schema_status, StatusCode::OK);
+        assert!(schema_body["entityRules"]
+            .as_array()
+            .expect("entityRules")
+            .iter()
+            .any(|rule| rule["directive"] == json!("document")));
 
         let (status_code, runtime) =
             send_json(&router, Method::GET, "/api/runtime/status", None, &[]).await;
@@ -307,7 +320,7 @@ mod tests {
         let (unopened_status, unopened_err) = send_json(
             &router,
             Method::POST,
-            "/api/documents/list",
+            "/api/entities/list",
             Some(json!({ "filter": {} })),
             &[],
         )
@@ -335,32 +348,26 @@ mod tests {
         )
         .await;
         assert_eq!(open_status, StatusCode::OK);
-        let initial_doc_count = snapshot["stats"]["documentCount"]
+        let initial_entity_count = snapshot["stats"]["entityCount"]
             .as_u64()
-            .expect("documentCount");
-        assert!(initial_doc_count >= 6);
+            .expect("entityCount");
+        assert!(initial_entity_count >= 6);
 
-        let (list_status, docs) = send_json(
+        let (list_status, entities) = send_json(
             &router,
             Method::POST,
-            "/api/documents/list",
+            "/api/entities/list",
             Some(json!({ "filter": { "searchQuery": "Welcome" } })),
             &[],
         )
         .await;
         assert_eq!(list_status, StatusCode::OK);
-        assert!(!docs.as_array().expect("docs array").is_empty());
+        assert!(!entities.as_array().expect("entities array").is_empty());
 
-        let (get_status, welcome) = send_json(
-            &router,
-            Method::GET,
-            "/api/documents/doc-welcome",
-            None,
-            &[],
-        )
-        .await;
+        let (get_status, welcome) =
+            send_json(&router, Method::GET, "/api/entities/4wElC0mE1a", None, &[]).await;
         assert_eq!(get_status, StatusCode::OK);
-        assert_eq!(welcome["document"]["id"], json!("doc-welcome"));
+        assert_eq!(welcome["file"]["entity"]["id"], json!("4wElC0mE1a"));
 
         let (folder_status, folders) = send_json(
             &router,
@@ -376,20 +383,44 @@ mod tests {
         assert_eq!(list_folders_status, StatusCode::OK);
         assert_eq!(listed_folders, folders);
 
-        verify_document_crud_cycle(&router, initial_doc_count).await;
+        verify_entity_crud_cycle(&router, initial_entity_count).await;
         let _ = fs::remove_dir_all(&temp_vault);
     }
 
-    async fn verify_document_crud_cycle(router: &Router, initial_doc_count: u64) {
+    async fn verify_entity_crud_cycle(router: &Router, initial_entity_count: u64) {
+        let (invalid_status, invalid_err) = send_json(
+            router,
+            Method::POST,
+            "/api/entities/create",
+            Some(json!({
+                "request": {
+                    "directive": "document",
+                    "relativePath": "notes/Missing Spec.nom",
+                    "title": "Missing Spec",
+                    "fields": [],
+                    "blocks": []
+                }
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(invalid_status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_err["code"], json!("schema_validation_failed"));
+
         let (create_status, created) = send_json(
             router,
             Method::POST,
-            "/api/documents/create",
+            "/api/entities/create",
             Some(json!({
                 "request": {
-                    "kind": "note",
+                    "directive": "document",
                     "relativePath": "notes/HTTP Demo.nom",
-                    "templateId": "tpl-task"
+                    "title": "HTTP Demo",
+                    "fields": [
+                        { "name": "doc_spec", "arguments": [{ "kind": "bare", "value": "0.1.0" }] },
+                        { "name": "template", "arguments": [{ "kind": "bare", "value": "8tPlT4sK1b" }] }
+                    ],
+                    "blocks": []
                 }
             })),
             &[],
@@ -397,44 +428,49 @@ mod tests {
         .await;
         assert_eq!(create_status, StatusCode::OK);
         assert_eq!(created["title"], json!("HTTP Demo"));
-        assert!(created["document"].get("title").is_none());
-        let doc_id = created["document"]["id"]
+        let entity_id = created["file"]["entity"]["id"]
             .as_str()
             .expect("created id")
             .to_owned();
 
-        let mut edited_doc = created["document"].clone();
-        edited_doc["blocks"]
+        let mut edited_file = created["file"].clone();
+        edited_file["entity"]["blocks"]
             .as_array_mut()
             .expect("blocks")
             .push(json!({
-                "id": "blk-http-note",
-                "type": "text",
-                "body": "Edited **HTTP** note linking [[doc-welcome]]"
+                "id": "b1HtTp",
+                "directive": "text",
+                "children": [{
+                    "kind": "field",
+                    "name": "body",
+                    "arguments": [{ "kind": "quoted", "value": "Edited **HTTP** note linking [[4wElC0mE1a]]" }]
+                }]
             }));
         let (save_status, saved) = send_json(
             router,
             Method::POST,
-            "/api/documents/save",
-            Some(json!({ "document": edited_doc })),
+            "/api/entities/save",
+            Some(json!({ "file": edited_file })),
             &[],
         )
         .await;
         assert_eq!(save_status, StatusCode::OK);
-        assert!(saved["rawNom"]
-            .as_str()
-            .expect("rawNom")
-            .contains("Edited **HTTP** note"));
-        assert!(!saved["rawNom"]
-            .as_str()
-            .expect("rawNom")
-            .contains("\n    title "));
+        let saved_raw = saved["rawNom"].as_str().expect("rawNom");
+        assert!(saved_raw.contains("Edited **HTTP** note") && !saved_raw.contains("\n    title "));
 
+        verify_entity_move_rebuild_delete(router, &entity_id, initial_entity_count).await;
+    }
+
+    async fn verify_entity_move_rebuild_delete(
+        router: &Router,
+        entity_id: &str,
+        initial_entity_count: u64,
+    ) {
         let (move_status, moved) = send_json(
             router,
             Method::POST,
-            "/api/documents/move",
-            Some(json!({ "documentId": doc_id, "newRelativePath": "archive/HTTP Renamed.nom" })),
+            "/api/entities/move",
+            Some(json!({ "entityId": entity_id, "newRelativePath": "archive/HTTP Renamed.nom" })),
             &[],
         )
         .await;
@@ -446,13 +482,13 @@ mod tests {
         let (save_raw_status, raw_saved) = send_json(
             router,
             Method::POST,
-            "/api/documents/save-raw",
-            Some(json!({ "documentId": doc_id, "rawSource": raw_nom })),
+            "/api/entities/save-raw",
+            Some(json!({ "entityId": entity_id, "rawSource": raw_nom })),
             &[],
         )
         .await;
         assert_eq!(save_raw_status, StatusCode::OK);
-        assert_eq!(raw_saved["document"]["id"], json!(doc_id));
+        assert_eq!(raw_saved["file"]["entity"]["id"], json!(entity_id));
 
         let (rebuild_status, rebuilt) = send_json(
             router,
@@ -463,18 +499,18 @@ mod tests {
         )
         .await;
         assert_eq!(rebuild_status, StatusCode::OK);
-        assert_eq!(rebuilt["documentCount"], json!(initial_doc_count + 1));
+        assert_eq!(rebuilt["entityCount"], json!(initial_entity_count + 1));
 
         let (delete_status, deleted_stats) = send_json(
             router,
             Method::POST,
-            "/api/documents/delete",
-            Some(json!({ "documentId": doc_id })),
+            "/api/entities/delete",
+            Some(json!({ "entityId": entity_id })),
             &[],
         )
         .await;
         assert_eq!(delete_status, StatusCode::OK);
-        assert_eq!(deleted_stats["documentCount"], json!(initial_doc_count));
+        assert_eq!(deleted_stats["entityCount"], json!(initial_entity_count));
     }
 
     #[tokio::test]
@@ -998,7 +1034,7 @@ mod tests {
         assert!(fs::create_dir_all(&external_dir).is_ok());
         assert!(fs::write(
             external_dir.join("plugin.nom"),
-            "NOM 1.0.0\n\nplugin 1eXtEcHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-echo\n    name \"External echo\"\n    version 0.1.0\n    origin external\n}\n",
+            "NOM 1.0.0\n\nplugin 1eXtEcHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-echo\n    name \"External echo\"\n    version 0.1.0\n    origin external\n}\n",
         )
         .is_ok());
 
@@ -1590,7 +1626,7 @@ mod tests {
         .await;
         assert_eq!(move_nom_status, StatusCode::OK);
         assert_eq!(moved_nom["isNom"], json!(true));
-        assert_eq!(moved_nom["documentId"], json!("doc-welcome"));
+        assert_eq!(moved_nom["entityId"], json!("4wElC0mE1a"));
         assert_eq!(
             moved_nom["newRelativePath"],
             json!("archive/Welcome HTTP.nom")
@@ -1730,7 +1766,7 @@ mod tests {
         assert_eq!(plugin_ok_status, StatusCode::OK);
         assert_eq!(renamed_projects["oldRelativePath"], json!("projects"));
         assert_eq!(renamed_projects["newRelativePath"], json!("initiatives"));
-        assert_eq!(renamed_projects["movedDocumentCount"], json!(1));
+        assert_eq!(renamed_projects["movedEntityCount"], json!(1));
         assert!(renamed_projects["folders"]
             .as_array()
             .expect("folders array")
@@ -1770,13 +1806,13 @@ mod tests {
         )
         .await;
         assert_eq!(open_status, StatusCode::OK);
-        let first_doc = &snapshot["documents"][0];
-        let relative_path = first_doc["relativePath"].as_str().expect("relativePath");
-        let doc_id = first_doc["id"].as_str().expect("doc id");
+        let first_entity = &snapshot["entities"][0];
+        let relative_path = first_entity["relativePath"].as_str().expect("relativePath");
+        let entity_id = first_entity["id"].as_str().expect("entity id");
         let (get_status, original) = send_json(
             &router,
             Method::GET,
-            &format!("/api/documents/{doc_id}"),
+            &format!("/api/entities/{entity_id}"),
             None,
             &[],
         )
@@ -1785,11 +1821,11 @@ mod tests {
         let original_raw = original["rawNom"].as_str().expect("original rawNom");
 
         let broken_raw =
-            "document \"doc-broken\" {\n  kind \"note\"\n  block \"blk-1\" text {\n    body \"ok\"\n  }\n}\n  broken_tail\n";
+            "NOM 1.0.0\n\ndocument 4bRoKeN001 2026-12-06T00:00:00Z {\n    text b1 2026-12-06T00:00:00Z {\n        body \"ok\"\n    }\n}\n  broken_tail\n";
         let (validate_status, validation) = send_json(
             &router,
             Method::POST,
-            "/api/documents/validate-raw",
+            "/api/entities/validate-raw",
             Some(json!({
                 "relativePath": relative_path,
                 "rawSource": broken_raw
@@ -1799,12 +1835,12 @@ mod tests {
         .await;
         assert_eq!(validate_status, StatusCode::OK);
         assert_eq!(validation["valid"], json!(false));
-        assert_eq!(validation["diagnostic"]["startLine"], json!(7));
+        assert_eq!(validation["diagnostic"]["startLine"], json!(8));
 
         let (save_invalid_status, saved_invalid) = send_json(
             &router,
             Method::POST,
-            "/api/documents/save-raw-file",
+            "/api/entities/save-raw-file",
             Some(json!({
                 "relativePath": relative_path,
                 "rawSource": broken_raw
@@ -1815,7 +1851,7 @@ mod tests {
         assert_eq!(save_invalid_status, StatusCode::OK);
         assert_eq!(saved_invalid["status"], json!("invalid"));
         assert_eq!(saved_invalid["relativePath"], json!(relative_path));
-        assert_eq!(saved_invalid["diagnostic"]["startLine"], json!(7));
+        assert_eq!(saved_invalid["diagnostic"]["startLine"], json!(8));
 
         let (open_file_status, reopened) = send_json(
             &router,
@@ -1828,12 +1864,12 @@ mod tests {
         assert_eq!(open_file_status, StatusCode::OK);
         assert_eq!(reopened["kind"], json!("invalid_nom"));
         assert_eq!(reopened["rawNom"], json!(broken_raw));
-        assert_eq!(reopened["diagnostic"]["startLine"], json!(7));
+        assert_eq!(reopened["diagnostic"]["startLine"], json!(8));
 
         let (save_valid_status, recovered) = send_json(
             &router,
             Method::POST,
-            "/api/documents/save-raw-file",
+            "/api/entities/save-raw-file",
             Some(json!({
                 "relativePath": relative_path,
                 "rawSource": original_raw
@@ -1843,12 +1879,15 @@ mod tests {
         .await;
         assert_eq!(save_valid_status, StatusCode::OK);
         assert_eq!(recovered["status"], json!("valid"));
-        assert_eq!(recovered["detail"]["document"]["id"], json!(doc_id));
+        assert_eq!(
+            recovered["detail"]["file"]["entity"]["id"],
+            json!(entity_id)
+        );
 
         let (revalidate_status, revalidated) = send_json(
             &router,
             Method::POST,
-            "/api/documents/validate-raw",
+            "/api/entities/validate-raw",
             Some(json!({
                 "relativePath": relative_path,
                 "rawSource": original_raw

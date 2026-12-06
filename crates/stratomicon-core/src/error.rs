@@ -7,6 +7,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::io::Error as IoError;
 
+use stratomicon_library::{NomBaseError, NomBaseErrorCode};
 use stratomicon_plugin::PluginError;
 
 /// Sanitized message for unescaped ASCII control characters in `config.nom`.
@@ -45,26 +46,13 @@ const MSG_INVALID_FILE_HANDLER: &str =
     "File handler must be external, none, auto, or an active plugin handling this extension.";
 /// Sanitized message for invalid Stratomicon identifiers.
 const MSG_INVALID_IDENTIFIER: &str =
-    "Identifier must use lowercase ASCII letters, digits, hyphens, or underscores.";
+    "Identifier must use valid lowercase ASCII letters, digits, hyphens, or underscores.";
 /// Sanitized message for attempting to save `.nom` files via raw-text endpoints.
 const MSG_INVALID_RAW_TEXT_PATH: &str =
-    "Raw text editor cannot overwrite canonical .nom documents directly.";
+    "Raw text editor cannot overwrite canonical .nom files directly.";
 /// Sanitized message for invalid relative `.nom` paths.
 const MSG_INVALID_RELATIVE_NOM_PATH: &str =
     "Relative path must be a safe vault path ending in .nom.";
-/// Sanitized message for unescaped ASCII control characters in `.nom` documents.
-const MSG_NOM_CONTROL_CHARACTER: &str = "Document string contains an unescaped control character.";
-/// Sanitized message for unsupported escape sequences in `.nom` documents.
-const MSG_NOM_INVALID_ESCAPE: &str = "Document string contains an unsupported escape sequence.";
-/// Sanitized message for heading levels outside `1..=6`.
-const MSG_NOM_INVALID_HEADING_LEVEL: &str =
-    "Heading block level must be an integer between 1 and 6.";
-/// Sanitized message for statements exceeding argument caps.
-const MSG_NOM_MAX_ARGS: &str = "Document statement exceeds the maximum argument count.";
-/// Sanitized message for blocks exceeding statement caps.
-const MSG_NOM_MAX_STATEMENTS: &str = "Document block exceeds the maximum statement count.";
-/// Sanitized message for unterminated `.nom` quoted strings.
-const MSG_NOM_UNTERMINATED_STRING: &str = "Document contains an unterminated quoted string.";
 /// Sanitized message for unsupported or `.nom` file handling extension overrides.
 const MSG_UNSUPPORTED_FILE_HANDLER_EXT: &str =
     "File handling preferences apply only to known non-.nom file extensions.";
@@ -131,14 +119,16 @@ pub enum CoreError {
         /// Maximum permitted byte length or item count.
         max_length: usize,
     },
-    /// Raw `.nom` source declared a different document identifier than the target document.
-    DocumentIdMismatch,
-    /// Requested document identifier does not exist in the active vault.
-    DocumentNotFound,
-    /// Two `.nom` files in the vault declared the same document identifier.
-    DuplicateDocumentId,
+    /// Two `.nom` files in the vault declared the same entity identifier.
+    DuplicateEntityId,
     /// Vault path input was empty or contained only whitespace.
     EmptyVaultPath,
+    /// Structured or raw save attempted to change an existing entity's root directive (`NOM-SYNC-003`).
+    EntityDirectiveMismatch,
+    /// Structured or raw save declared a different entity identifier than the target entity (`NOM-SYNC-003`).
+    EntityIdMismatch,
+    /// Requested entity identifier does not exist in the active vault.
+    EntityNotFound,
     /// Event bus reached the maximum number of concurrent subscribers.
     EventSubscriberLimitExceeded {
         /// Maximum permitted concurrent event subscribers.
@@ -156,7 +146,7 @@ pub enum CoreError {
     InvalidFileHandlerSelection,
     /// Single vault folder name was empty, oversized, hidden, reserved, or contained forbidden characters.
     InvalidFolderName,
-    /// Document or block identifier failed syntax or length validation.
+    /// Entity, block, or directive identifier failed syntax or length validation.
     InvalidIdentifier,
     /// Diagnostic log level token was not one of `debug`, `info`, `warn`, `error`, or `crash`.
     InvalidLogLevel,
@@ -176,74 +166,14 @@ pub enum CoreError {
     InvalidVaultPathSegment,
     /// Filesystem I/O failed with a wrapped OS error.
     Io(IoError),
-    /// Quoted string in `.nom` contained an unescaped ASCII control character.
-    NomControlCharacter {
-        /// One-based line number where the control character appeared.
-        line: usize,
-    },
-    /// Document contained two blocks with the same block identifier.
-    NomDuplicateBlockId,
+    /// Layer 1 `NOM Base 1.0.0` decoding or canonical serialization error.
+    NomBase(NomBaseError),
     /// Raw `.nom` input exceeded the maximum permitted byte length.
     NomFileTooLarge {
         /// Byte length of the rejected input.
         length: usize,
         /// Maximum allowed byte length.
         max_length: usize,
-    },
-    /// Quoted string in `.nom` contained an unsupported escape sequence.
-    NomInvalidEscape {
-        /// One-based line number where the invalid escape appeared.
-        line: usize,
-    },
-    /// Heading block declared a level outside the supported range (`1` to `6`).
-    NomInvalidHeadingLevel {
-        /// One-based line number where the invalid heading level appeared.
-        line: usize,
-    },
-    /// Directive argument had an invalid semantic value.
-    NomInvalidValue {
-        /// One-based line number where the invalid value appeared.
-        line: usize,
-    },
-    /// Statement exceeded the maximum argument count.
-    NomMaxArgsExceeded {
-        /// Maximum permitted arguments per statement.
-        max_arguments: usize,
-    },
-    /// Document exceeded the maximum block count.
-    NomMaxBlocksExceeded {
-        /// Maximum permitted blocks per document.
-        max_blocks: usize,
-    },
-    /// Block nesting exceeded the maximum permitted depth.
-    NomMaxDepthExceeded {
-        /// Maximum permitted nesting depth.
-        max_depth: usize,
-    },
-    /// Block exceeded the maximum statement count.
-    NomMaxStatementsExceeded {
-        /// Maximum permitted statements per block.
-        max_statements: usize,
-    },
-    /// Required document or block field was omitted.
-    NomMissingField {
-        /// Static name of the missing required field.
-        field: &'static str,
-    },
-    /// Single token exceeded the maximum byte length.
-    NomTokenTooLong {
-        /// Maximum permitted token byte length.
-        max_length: usize,
-    },
-    /// Parser encountered an unexpected token or end of input.
-    NomUnexpectedToken {
-        /// One-based line number where parsing failed.
-        line: usize,
-    },
-    /// Quoted string reached end of line or input without a closing quote.
-    NomUnterminatedString {
-        /// One-based line number where the string started.
-        line: usize,
     },
     /// Vault path contained a null byte.
     NullByteInVaultPath,
@@ -258,6 +188,11 @@ pub enum CoreError {
     },
     /// Raw text content contained forbidden binary NUL bytes.
     RawTextInvalidContent,
+    /// Structured entity write violated an active `STRAT-RULESET 0.5.0` `Error` diagnostic.
+    SchemaValidationFailed {
+        /// Sanitized summary of the first blocking ruleset diagnostic.
+        detail: String,
+    },
     /// Target relative path already exists on disk.
     TargetPathExists,
     /// Target folder name collides with an existing regular file in the same parent directory.
@@ -306,10 +241,11 @@ impl CoreError {
             Self::ConfigUnexpectedToken { .. } => "config_unexpected_token",
             Self::ConfigUnterminatedString { .. } => "config_unterminated_string",
             Self::ConfigValueTooLarge { .. } => "config_value_too_large",
-            Self::DocumentIdMismatch => "document_id_mismatch",
-            Self::DocumentNotFound => "document_not_found",
-            Self::DuplicateDocumentId => "duplicate_document_id",
+            Self::DuplicateEntityId => "duplicate_entity_id",
             Self::EmptyVaultPath => "empty_vault_path",
+            Self::EntityDirectiveMismatch => "entity_directive_mismatch",
+            Self::EntityIdMismatch => "entity_id_mismatch",
+            Self::EntityNotFound => "entity_not_found",
             Self::EventSubscriberLimitExceeded { .. } => "event_subscriber_limit_exceeded",
             Self::FileNotFound => "file_not_found",
             Self::FolderAlreadyExists => "folder_already_exists",
@@ -327,24 +263,13 @@ impl CoreError {
             Self::InvalidVaultName => "invalid_vault_name",
             Self::InvalidVaultPathSegment => "invalid_vault_path_segment",
             Self::Io(_) => "io_error",
-            Self::NomControlCharacter { .. } => "nom_control_character",
-            Self::NomDuplicateBlockId => "nom_duplicate_block_id",
+            Self::NomBase(error) => nom_base_code_str(error.code),
             Self::NomFileTooLarge { .. } => "nom_file_too_large",
-            Self::NomInvalidEscape { .. } => "nom_invalid_escape",
-            Self::NomInvalidHeadingLevel { .. } => "nom_invalid_heading_level",
-            Self::NomInvalidValue { .. } => "nom_invalid_value",
-            Self::NomMaxArgsExceeded { .. } => "nom_max_args_exceeded",
-            Self::NomMaxBlocksExceeded { .. } => "nom_max_blocks_exceeded",
-            Self::NomMaxDepthExceeded { .. } => "nom_max_depth_exceeded",
-            Self::NomMaxStatementsExceeded { .. } => "nom_max_statements_exceeded",
-            Self::NomMissingField { .. } => "nom_missing_field",
-            Self::NomTokenTooLong { .. } => "nom_token_too_long",
-            Self::NomUnexpectedToken { .. } => "nom_unexpected_token",
-            Self::NomUnterminatedString { .. } => "nom_unterminated_string",
             Self::NullByteInVaultPath => "null_byte_in_vault_path",
             Self::Plugin(error) => error.code(),
             Self::RawTextFileTooLarge { .. } => "raw_text_file_too_large",
             Self::RawTextInvalidContent => "raw_text_invalid_content",
+            Self::SchemaValidationFailed { .. } => "schema_validation_failed",
             Self::TargetPathExists => "target_path_exists",
             Self::TargetPathIsFile => "target_path_is_file",
             Self::UnsupportedFileHandlerExtension => "unsupported_file_handler_extension",
@@ -373,10 +298,11 @@ impl CoreError {
             Self::ConfigUnexpectedToken { .. } => MSG_CONFIG_UNEXPECTED_TOKEN,
             Self::ConfigUnterminatedString { .. } => MSG_CONFIG_UNTERMINATED_STRING,
             Self::ConfigValueTooLarge { .. } => MSG_CONFIG_VALUE_TOO_LARGE,
-            Self::DocumentIdMismatch => "Raw document ID must match the active document ID.",
-            Self::DocumentNotFound => "Document was not found.",
-            Self::DuplicateDocumentId => "Vault contains duplicate document IDs.",
+            Self::DuplicateEntityId => "Vault contains duplicate entity IDs.",
             Self::EmptyVaultPath => "Vault path must not be empty.",
+            Self::EntityDirectiveMismatch => "Entity directive must match the existing entity.",
+            Self::EntityIdMismatch => "Entity ID must match the active entity ID.",
+            Self::EntityNotFound => "Entity was not found.",
             Self::EventSubscriberLimitExceeded { .. } => MSG_EVENT_SUBSCRIBER_LIMIT,
             Self::FileNotFound => "Requested vault file was not found.",
             Self::FolderAlreadyExists => "A folder with that name already exists in this location.",
@@ -394,24 +320,13 @@ impl CoreError {
             Self::InvalidVaultName => "Vault name must be a single valid folder name.",
             Self::InvalidVaultPathSegment => "Vault path contains an invalid segment.",
             Self::Io(_) => "Local vault file operation failed.",
-            Self::NomControlCharacter { .. } => MSG_NOM_CONTROL_CHARACTER,
-            Self::NomDuplicateBlockId => "Document contains duplicate block IDs.",
-            Self::NomFileTooLarge { .. } => "Document exceeds the maximum allowed size.",
-            Self::NomInvalidEscape { .. } => MSG_NOM_INVALID_ESCAPE,
-            Self::NomInvalidHeadingLevel { .. } => MSG_NOM_INVALID_HEADING_LEVEL,
-            Self::NomInvalidValue { .. } => "Document contains an invalid directive value.",
-            Self::NomMaxArgsExceeded { .. } => MSG_NOM_MAX_ARGS,
-            Self::NomMaxBlocksExceeded { .. } => "Document exceeds the maximum block count.",
-            Self::NomMaxDepthExceeded { .. } => "Document exceeds the maximum block nesting depth.",
-            Self::NomMaxStatementsExceeded { .. } => MSG_NOM_MAX_STATEMENTS,
-            Self::NomMissingField { .. } => "Document is missing a required field.",
-            Self::NomTokenTooLong { .. } => "Document token exceeds the maximum length.",
-            Self::NomUnexpectedToken { .. } => "Document syntax contains an unexpected token.",
-            Self::NomUnterminatedString { .. } => MSG_NOM_UNTERMINATED_STRING,
+            Self::NomBase(error) => nom_base_public_message(error.code),
+            Self::NomFileTooLarge { .. } => "NOM file exceeds the maximum allowed size.",
             Self::NullByteInVaultPath => "Vault path must not contain null bytes.",
             Self::Plugin(error) => error.public_message(),
             Self::RawTextFileTooLarge { .. } => "Raw text file exceeds the maximum allowed size.",
             Self::RawTextInvalidContent => "Raw text content must not contain null bytes.",
+            Self::SchemaValidationFailed { .. } => "Entity failed active ruleset validation.",
             Self::TargetPathExists => "Target file path already exists in the vault.",
             Self::TargetPathIsFile => "A file with that name already exists in this location.",
             Self::UnsupportedFileHandlerExtension => MSG_UNSUPPORTED_FILE_HANDLER_EXT,
@@ -432,14 +347,20 @@ impl Display for CoreError {
             | Self::ConfigInvalidEscape { line }
             | Self::ConfigInvalidValue { line }
             | Self::ConfigUnexpectedToken { line }
-            | Self::ConfigUnterminatedString { line }
-            | Self::NomControlCharacter { line }
-            | Self::NomInvalidEscape { line }
-            | Self::NomInvalidHeadingLevel { line }
-            | Self::NomInvalidValue { line }
-            | Self::NomUnexpectedToken { line }
-            | Self::NomUnterminatedString { line } => {
+            | Self::ConfigUnterminatedString { line } => {
                 write!(formatter, "{} (line {line})", self.public_message())
+            }
+            Self::NomBase(error) => {
+                write!(
+                    formatter,
+                    "{} (line {}, column {})",
+                    self.public_message(),
+                    error.line,
+                    error.column
+                )
+            }
+            Self::SchemaValidationFailed { detail } => {
+                write!(formatter, "{} ({detail})", self.public_message())
             }
             Self::ConfigFileTooLarge { length, max_length }
             | Self::ConfigValueTooLarge { length, max_length }
@@ -457,36 +378,19 @@ impl Display for CoreError {
             | Self::EventSubscriberLimitExceeded {
                 max_subscribers: limit,
             }
-            | Self::NomMaxArgsExceeded {
-                max_arguments: limit,
-            }
-            | Self::NomMaxBlocksExceeded { max_blocks: limit }
-            | Self::NomMaxDepthExceeded { max_depth: limit }
-            | Self::NomMaxStatementsExceeded {
-                max_statements: limit,
-            }
             | Self::VaultFileLimitExceeded { max_files: limit }
             | Self::VaultLimitExceeded { max_vaults: limit } => {
                 write!(formatter, "{} (max {limit})", self.public_message())
-            }
-            Self::NomMissingField { field } => {
-                write!(formatter, "{} ({field})", self.public_message())
-            }
-            Self::NomTokenTooLong { max_length } => {
-                write!(
-                    formatter,
-                    "{} (max {max_length} bytes)",
-                    self.public_message()
-                )
             }
             Self::Plugin(error) => Display::fmt(error, formatter),
             Self::ConfigInvalidKey
             | Self::ConfigInvalidScope
             | Self::ConfigScopeForbidden
-            | Self::DocumentIdMismatch
-            | Self::DocumentNotFound
-            | Self::DuplicateDocumentId
+            | Self::DuplicateEntityId
             | Self::EmptyVaultPath
+            | Self::EntityDirectiveMismatch
+            | Self::EntityIdMismatch
+            | Self::EntityNotFound
             | Self::FileNotFound
             | Self::FolderAlreadyExists
             | Self::FolderNotFound
@@ -503,7 +407,6 @@ impl Display for CoreError {
             | Self::InvalidVaultName
             | Self::InvalidVaultPathSegment
             | Self::Io(_)
-            | Self::NomDuplicateBlockId
             | Self::NullByteInVaultPath
             | Self::RawTextInvalidContent
             | Self::TargetPathExists
@@ -521,6 +424,7 @@ impl Error for CoreError {
         match self {
             Self::IndexFailure(source) => Some(source.as_ref()),
             Self::Io(source) => Some(source),
+            Self::NomBase(source) => Some(source),
             Self::Plugin(source) => Some(source),
             Self::ConfigControlCharacter { .. }
             | Self::ConfigFileTooLarge { .. }
@@ -534,10 +438,11 @@ impl Error for CoreError {
             | Self::ConfigUnexpectedToken { .. }
             | Self::ConfigUnterminatedString { .. }
             | Self::ConfigValueTooLarge { .. }
-            | Self::DocumentIdMismatch
-            | Self::DocumentNotFound
-            | Self::DuplicateDocumentId
+            | Self::DuplicateEntityId
             | Self::EmptyVaultPath
+            | Self::EntityDirectiveMismatch
+            | Self::EntityIdMismatch
+            | Self::EntityNotFound
             | Self::EventSubscriberLimitExceeded { .. }
             | Self::FileNotFound
             | Self::FolderAlreadyExists
@@ -553,23 +458,11 @@ impl Error for CoreError {
             | Self::InvalidRelativeVaultPath
             | Self::InvalidVaultName
             | Self::InvalidVaultPathSegment
-            | Self::NomControlCharacter { .. }
-            | Self::NomDuplicateBlockId
             | Self::NomFileTooLarge { .. }
-            | Self::NomInvalidEscape { .. }
-            | Self::NomInvalidHeadingLevel { .. }
-            | Self::NomInvalidValue { .. }
-            | Self::NomMaxArgsExceeded { .. }
-            | Self::NomMaxBlocksExceeded { .. }
-            | Self::NomMaxDepthExceeded { .. }
-            | Self::NomMaxStatementsExceeded { .. }
-            | Self::NomMissingField { .. }
-            | Self::NomTokenTooLong { .. }
-            | Self::NomUnexpectedToken { .. }
-            | Self::NomUnterminatedString { .. }
             | Self::NullByteInVaultPath
             | Self::RawTextFileTooLarge { .. }
             | Self::RawTextInvalidContent
+            | Self::SchemaValidationFailed { .. }
             | Self::TargetPathExists
             | Self::TargetPathIsFile
             | Self::UnsupportedFileHandlerExtension
@@ -589,9 +482,61 @@ impl From<IoError> for CoreError {
     }
 }
 
+impl From<NomBaseError> for CoreError {
+    fn from(error: NomBaseError) -> Self {
+        Self::NomBase(error)
+    }
+}
+
 impl From<PluginError> for CoreError {
     fn from(error: PluginError) -> Self {
         Self::Plugin(error)
+    }
+}
+
+/// Maps a Layer 1 [`NomBaseErrorCode`] into a stable `snake_case` wire error code.
+const fn nom_base_code_str(code: NomBaseErrorCode) -> &'static str {
+    match code {
+        NomBaseErrorCode::DuplicateIdentifier => "nom_duplicate_identifier",
+        NomBaseErrorCode::InvalidBlockHeader => "nom_invalid_block_header",
+        NomBaseErrorCode::InvalidDirectiveName => "nom_invalid_directive_name",
+        NomBaseErrorCode::InvalidEscapeSequence => "nom_invalid_escape",
+        NomBaseErrorCode::InvalidIdentifier => "nom_invalid_identifier",
+        NomBaseErrorCode::InvalidStructure => "nom_invalid_structure",
+        NomBaseErrorCode::InvalidTimestamp => "nom_invalid_timestamp",
+        NomBaseErrorCode::LimitExceeded => "nom_limit_exceeded",
+        NomBaseErrorCode::MissingDirectiveArgument => "nom_missing_directive_argument",
+        NomBaseErrorCode::MissingVersionHeader => "nom_missing_version_header",
+        NomBaseErrorCode::UnclosedBlock => "nom_unclosed_block",
+        NomBaseErrorCode::UnexpectedToken => "nom_unexpected_token",
+        NomBaseErrorCode::UnsupportedVersion => "nom_unsupported_version",
+        NomBaseErrorCode::UnterminatedString => "nom_unterminated_string",
+    }
+}
+
+/// Maps a Layer 1 [`NomBaseErrorCode`] into a sanitized Sentence-case user message.
+const fn nom_base_public_message(code: NomBaseErrorCode) -> &'static str {
+    match code {
+        NomBaseErrorCode::DuplicateIdentifier => "NOM file contains a duplicate block ID.",
+        NomBaseErrorCode::InvalidBlockHeader => "NOM block header syntax is invalid.",
+        NomBaseErrorCode::InvalidDirectiveName => "NOM directive name is invalid.",
+        NomBaseErrorCode::InvalidEscapeSequence => {
+            "NOM quoted string contains an unsupported escape sequence."
+        }
+        NomBaseErrorCode::InvalidIdentifier => "NOM entity or block ID is invalid.",
+        NomBaseErrorCode::InvalidStructure => "NOM file structure violates NOM Base 1.0.0 framing.",
+        NomBaseErrorCode::InvalidTimestamp => "NOM UTC timestamp is invalid.",
+        NomBaseErrorCode::LimitExceeded => "NOM file exceeds a NOM Base 1.0.0 resource limit.",
+        NomBaseErrorCode::MissingDirectiveArgument => {
+            "NOM field statement requires at least one argument."
+        }
+        NomBaseErrorCode::MissingVersionHeader => {
+            "NOM file must start with a NOM 1.0.0 version header."
+        }
+        NomBaseErrorCode::UnclosedBlock => "NOM block is missing a closing brace.",
+        NomBaseErrorCode::UnexpectedToken => "NOM syntax contains an unexpected token.",
+        NomBaseErrorCode::UnsupportedVersion => "NOM version header must be exact 1.0.0.",
+        NomBaseErrorCode::UnterminatedString => "NOM file contains an unterminated quoted string.",
     }
 }
 
@@ -621,20 +566,20 @@ mod tests {
     }
 
     #[test]
-    fn vault_and_io_error_variants_expose_codes_and_source_chaining() {
+    fn entity_and_schema_error_variants_expose_codes_and_source_chaining() {
         assert_error_metadata(vec![
             (
-                CoreError::DocumentIdMismatch,
-                "document_id_mismatch",
-                "match",
-            ),
-            (CoreError::DocumentNotFound, "document_not_found", "found"),
-            (
-                CoreError::DuplicateDocumentId,
-                "duplicate_document_id",
+                CoreError::DuplicateEntityId,
+                "duplicate_entity_id",
                 "duplicate",
             ),
-            (CoreError::EmptyVaultPath, "empty_vault_path", "empty"),
+            (
+                CoreError::EntityDirectiveMismatch,
+                "entity_directive_mismatch",
+                "directive",
+            ),
+            (CoreError::EntityIdMismatch, "entity_id_mismatch", "match"),
+            (CoreError::EntityNotFound, "entity_not_found", "found"),
             (
                 CoreError::IndexFailure(Box::new(IoError::other("raw sql text"))),
                 "index_failure",
@@ -650,6 +595,57 @@ mod tests {
                 "invalid_identifier",
                 "identifier",
             ),
+            (
+                CoreError::Io(IoError::new(ErrorKind::NotFound, "/secret/path")),
+                "io_error",
+                "file",
+            ),
+            (
+                CoreError::NomBase(NomBaseError::new(
+                    NomBaseErrorCode::MissingVersionHeader,
+                    1,
+                    1,
+                )),
+                "nom_missing_version_header",
+                "version",
+            ),
+            (
+                CoreError::NomFileTooLarge {
+                    length: 5_000_000,
+                    max_length: 4_194_304,
+                },
+                "nom_file_too_large",
+                "maximum",
+            ),
+            (
+                CoreError::SchemaValidationFailed {
+                    detail: "MissingRequiredField at line 3".to_owned(),
+                },
+                "schema_validation_failed",
+                "ruleset",
+            ),
+            (
+                CoreError::UnsupportedFileHandlerExtension,
+                "unsupported_file_handler_extension",
+                "extension",
+            ),
+        ]);
+
+        let io_error = CoreError::Io(IoError::new(ErrorKind::PermissionDenied, "denied"));
+        assert!(io_error.source().is_some(), "Io must chain source error");
+
+        let nom_error =
+            CoreError::NomBase(NomBaseError::new(NomBaseErrorCode::InvalidStructure, 4, 1));
+        assert!(
+            nom_error.source().is_some(),
+            "NomBase must chain source error"
+        );
+    }
+
+    #[test]
+    fn vault_path_and_limit_error_variants_expose_codes_and_messages() {
+        assert_error_metadata(vec![
+            (CoreError::EmptyVaultPath, "empty_vault_path", "empty"),
             (
                 CoreError::InvalidRelativeFolderPath,
                 "invalid_relative_folder_path",
@@ -667,21 +663,11 @@ mod tests {
                 "invalid",
             ),
             (
-                CoreError::Io(IoError::new(ErrorKind::NotFound, "/secret/path")),
-                "io_error",
-                "file",
-            ),
-            (
                 CoreError::NullByteInVaultPath,
                 "null_byte_in_vault_path",
                 "null",
             ),
             (CoreError::TargetPathExists, "target_path_exists", "exists"),
-            (
-                CoreError::UnsupportedFileHandlerExtension,
-                "unsupported_file_handler_extension",
-                "extension",
-            ),
             (
                 CoreError::VaultFileLimitExceeded { max_files: 10_000 },
                 "vault_file_limit_exceeded",
@@ -708,15 +694,6 @@ mod tests {
                 "maximum",
             ),
         ]);
-
-        let io_error = CoreError::Io(IoError::new(ErrorKind::PermissionDenied, "denied"));
-        assert!(io_error.source().is_some(), "Io must chain source error");
-
-        let index_error = CoreError::IndexFailure(Box::new(IoError::other("sqlite")));
-        assert!(
-            index_error.source().is_some(),
-            "IndexFailure must chain source error"
-        );
     }
 
     #[test]
@@ -734,87 +711,6 @@ mod tests {
                 "folder",
             ),
             (CoreError::TargetPathIsFile, "target_path_is_file", "file"),
-        ]);
-    }
-
-    #[test]
-    fn nom_parse_error_variants_expose_codes_and_messages() {
-        assert_error_metadata(vec![
-            (
-                CoreError::NomControlCharacter { line: 2 },
-                "nom_control_character",
-                "control",
-            ),
-            (
-                CoreError::NomDuplicateBlockId,
-                "nom_duplicate_block_id",
-                "duplicate",
-            ),
-            (
-                CoreError::NomFileTooLarge {
-                    length: 2_000_000,
-                    max_length: 1_048_576,
-                },
-                "nom_file_too_large",
-                "maximum",
-            ),
-            (
-                CoreError::NomInvalidEscape { line: 3 },
-                "nom_invalid_escape",
-                "escape",
-            ),
-            (
-                CoreError::NomInvalidHeadingLevel { line: 4 },
-                "nom_invalid_heading_level",
-                "heading",
-            ),
-            (
-                CoreError::NomInvalidValue { line: 4 },
-                "nom_invalid_value",
-                "value",
-            ),
-            (
-                CoreError::NomMaxArgsExceeded { max_arguments: 32 },
-                "nom_max_args_exceeded",
-                "argument",
-            ),
-            (
-                CoreError::NomMaxBlocksExceeded { max_blocks: 512 },
-                "nom_max_blocks_exceeded",
-                "block",
-            ),
-            (
-                CoreError::NomMaxDepthExceeded { max_depth: 2 },
-                "nom_max_depth_exceeded",
-                "depth",
-            ),
-            (
-                CoreError::NomMaxStatementsExceeded {
-                    max_statements: 256,
-                },
-                "nom_max_statements_exceeded",
-                "statement",
-            ),
-            (
-                CoreError::NomMissingField { field: "kind" },
-                "nom_missing_field",
-                "required",
-            ),
-            (
-                CoreError::NomTokenTooLong { max_length: 65_536 },
-                "nom_token_too_long",
-                "token",
-            ),
-            (
-                CoreError::NomUnexpectedToken { line: 5 },
-                "nom_unexpected_token",
-                "unexpected",
-            ),
-            (
-                CoreError::NomUnterminatedString { line: 6 },
-                "nom_unterminated_string",
-                "unterminated",
-            ),
         ]);
     }
 }

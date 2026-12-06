@@ -1,6 +1,6 @@
 # Stratomicon Plugin Development and App Shell Guide
 
-This guide explains how plugins integrate with Stratomicon's seven-region App Shell, which panels and surfaces plugins can populate, the rules governing ownership and isolation, and how to build, package, and verify reference Core and External plugins. Normative contracts live in [`docs/specs/ui-framework.md`](../specs/ui-framework.md), [`docs/specs/strat-plugin-spec-0.2.0.md`](../specs/strat-plugin-spec-0.2.0.md), [`docs/specs/strat-config-spec-0.8.0.md`](../specs/strat-config-spec-0.8.0.md), [`docs/specs/core-state-events.md`](../specs/core-state-events.md), and [`docs/specs/logging.md`](../specs/logging.md).
+This guide explains how plugins integrate with Stratomicon's seven-region App Shell, which panels and surfaces plugins can populate, the rules governing ownership and isolation, and how to build, package, and verify reference Core and External plugins. Normative contracts live in [`docs/specs/ui-framework.md`](../specs/ui-framework.md), [`docs/specs/strat-plugin-spec-0.3.0.md`](../specs/strat-plugin-spec-0.3.0.md), [`docs/specs/strat-document-spec-0.1.0.md`](../specs/strat-document-spec-0.1.0.md), [`docs/specs/strat-config-spec-0.8.0.md`](../specs/strat-config-spec-0.8.0.md), [`docs/specs/core-state-events.md`](../specs/core-state-events.md), and [`docs/specs/logging.md`](../specs/logging.md).
 
 ## 1. Visual Overview of the Seven-Region App Shell
 
@@ -127,8 +127,8 @@ Every manifest permission is enforced at both the frontend sandbox (`frontend/pl
 | :--- | :--- | :--- | :--- | :--- |
 | `config:read` | Core or External | `CoreApi::plugin_get_config_*` | `context.config.get` / `pluginGetConfig` | Read module and plugin sections in `config.nom` (and WASM payload injection). |
 | `config:write` | Core or External | `CoreApi::plugin_set_config_option` / `plugin_remove_config_option` | `context.config.setOption` / `removeOption` | Mutate own `plugin "<id>"` scope (plus Core-owned `app-base` -> `editor`, `app-log` -> `logging`). |
-| `file:read` | Core or External | `CoreApi::plugin_read_vault_file_base64` | `openVaultFile`, `listDocuments`, `listVaultFiles`, `readVaultFileBase64`, `resolveVaultFileUrl`, `openFileExternally` | Read vault `.nom` documents, listings, raw assets, and binary previews. |
-| `file:write` | Core or External | `CoreApi::plugin_move_vault_file`, `plugin_rename_folder`, `plugin_save_raw_text_file` | `context.files.*`, `createDocument`, `saveDocument`, `saveRawNomFile`, `saveRawTextFile`, `deleteDocument`, `createFolder` | Create, edit, move, rename, or delete vault files and folders. |
+| `file:read` | Core or External | `CoreApi::plugin_read_vault_file_base64` | `openVaultFile`, `listEntities`, `getEntity`, `listVaultFiles`, `readVaultFileBase64`, `resolveVaultFileUrl`, `openFileExternally` | Read vault `.nom` entities, listings, raw assets, and binary previews. |
+| `file:write` | Core or External | `CoreApi::plugin_move_vault_file`, `plugin_rename_folder`, `plugin_save_raw_text_file` | `context.files.*`, `createEntity`, `saveEntity`, `saveRawNomFile`, `saveRawTextFile`, `deleteEntity`, `createFolder` | Create, edit, move, rename, or delete vault files and folders. |
 | `sync:rules` | Core or External | `PluginRegistry::sync_rules_for`, `CoreApi::plugin_get_sync_rules_for` | `getSyncRulesFor` / `pluginGetSyncRulesFor` | Contribute and query file-type synchronization rules. |
 | `wasm:execute` | Core or External (External requires opt-in approval) | `PluginRegistry::invoke_command` (`PluginTrustPolicy` + `wasm_approved`) | `invokePluginCommand` (own `pluginId` only) | Execute declared sandboxed `wasmi` guest commands. |
 | `log:read` | **Core-only** (`OriginMismatch` for External) | `CoreApi::plugin_get_logs` | `pluginGetLogs` | Read the full unified diagnostic log buffer. |
@@ -143,7 +143,7 @@ Every manifest permission is enforced at both the frontend sandbox (`frontend/pl
    - Check `shell.isModalOpen()` before acting on document-level `keydown` shortcuts or plugin-container `contextmenu` handlers so Shell modals are never disrupted.
 3. **Safe DOM construction only:** Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or `new Function`. Build nodes inside your mounted `container` with `context.documentObject.createElement(...)`, `textContent`, and `replaceChildren(...)`.
 4. **Theme and icon reuse:** Style UI strictly with Stratomicon CSS custom properties (`--bg`, `--workspace-bg`, `--chrome-bg`, `--surface`, `--surface-alt`, `--surface-hover`, `--border`, `--border-subtle`, `--text`, `--text-muted`, `--accent`, `--accent-soft`, `--success`, `--warn`, `--danger`, `--radius`, `--radius-sm`, `--font-sans`, `--font-mono`) so Dark and Light modes stay consistent. Keep plugin-specific CSS classes inside your plugin's own stylesheet rather than relying on another plugin's classes. Request shell SVG icons via `shell.createIcon(name, extraClass)` using canonical tokens (`arrow-left`, `arrow-right`, `check`, `chevron-down`, `close`, `collapse-all`, `copy`, `edit`, `file-plus`, `file-text`, `folder`, `folder-move`, `folder-plus`, `help-circle`, `links-in`, `links-out`, `logs`, `more-vertical`, `outline`, `panel-left`, `panel-right`, `plug`, `refresh`, `search`, `search-text`, `settings`, `split-vertical`, `template`, `vault`, `vault-manage`, `workspace`).
-5. **Reusable shell utilities:** Use `shell.showContextMenu(clientX, clientY, items)` for context menus, `shell.setStatus(message, tone, undoHandler)` (`"info" | "success" | "error"`) for transient notices, `shell.getPlatformCapabilities()` to gate desktop-only actions (`revealInExplorerSupported`, `folderPickerSupported`), and `shell.on(topic, handler)` to react to shell events (`viewport:changed`, `viewport:focus-changed`, `viewport:split-changed`, `panel:toggled`, `panel-view:changed`, `theme:changed`, `vault:opened`, `config:changed`, `plugins:changed`) and `core:*` reactive domain events (`core:document:*`, `core:file:*`, `core:folder:*`, `core:vault:*`, `core:config:changed`, `core:plugins:changed`, `core:resync`).
+5. **Reusable shell utilities:** Use `shell.showContextMenu(clientX, clientY, items)` for context menus, `shell.setStatus(message, tone, undoHandler)` (`"info" | "success" | "error"`) for transient notices, `shell.getPlatformCapabilities()` to gate desktop-only actions (`revealInExplorerSupported`, `folderPickerSupported`), `shell.nomViews` to resolve and mount `.nom` `entity_handler`/`block_handler` Web Components, `transport.getActiveSchema()` to inspect active `STRAT-RULESET 0.5.0` rules, and `shell.on(topic, handler)` to react to shell events (`viewport:changed`, `viewport:focus-changed`, `viewport:split-changed`, `panel:toggled`, `panel-view:changed`, `theme:changed`, `vault:opened`, `config:changed`, `plugins:changed`) and `core:*` reactive domain events (`core:entity:*`, `core:file:*`, `core:folder:*`, `core:vault:*`, `core:config:changed`, `core:plugins:changed`, `core:resync`).
 6. **Deterministic teardown and async guards:** Every `register*` call and `shell.on(...)` returns an unregister callback, and every `mount(container)` callback may return a cleanup function or `{ dispose() }`. `activate(context)` MUST return `{ dispose() }` that:
    - aborts an `AbortController` so post-`await` callbacks skip DOM/state mutations after unload or vault switches,
    - clears all timers and listeners, and
@@ -159,13 +159,15 @@ Choose one of two UI entry models:
 - **Shell UI plugin** (contributes Viewports, side panels, Ribbon actions, Status bar items, or Settings): export `activate(context)` from `ui.entry` and declare matching `ui_slot` blocks (omit `ui.tag_name`).
 - **File-handler-only Web Component plugin** (renders a specific non-`.nom` extension inside an existing workspace, like `pdf`): declare `file_handler` and `ui { entry ... tag_name ... }` with zero `ui_slot` blocks. The shell leaves it lazy until a matching file opens, then mounts `<tag_name>` via `shell.fileViews.mountPluginHostView(...)` and passes `PluginFileHostContext` containing a capability-scoped `transport`, `config`, and plugin-attributed `log` pinned strictly to the handler plugin's own manifest permissions.
 
-Example `NOM 1.0.0` (`STRAT-PLUGIN 0.2.0`) `plugin.nom` for a Shell UI plugin using Ribbon, Viewport, Left panel, optional Left footer, Right panel, Bottom panel, Status bar, Settings, a `STRAT-RULESET 0.5.0` schema file, and a `config_section` tier policy:
+- **`.nom` entity/block handler plugin (`STRAT-PLUGIN 0.3.0`):** Declare `ruleset_file` (optional when overriding existing directives) plus `entity_handler` and/or `block_handler` blocks pointing to custom Web Component tag names, and omit `ui.tag_name`. Ruleset-only plugins that omit `ui` and handler blocks still work immediately inside `app-base` through its `ActiveSchema`-driven generic view (`schema_form_view.js`).
+
+Example `NOM 1.0.0` (`STRAT-PLUGIN 0.3.0`) `plugin.nom` for a Shell UI plugin using Ribbon, Viewport, Left panel, optional Left footer, Right panel, Bottom panel, Status bar, Settings, a `STRAT-RULESET 0.5.0` schema file, custom `.nom` entity/block handlers, and a `config_section` tier policy:
 
 ```text
 NOM 1.0.0
 
 plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id board-view
     name "Board view"
     version 0.1.0
@@ -474,7 +476,7 @@ Bundle the runtime files (`plugin.nom`, `ui/`, `pdf_inspector.wasm`) into a stan
 
 ## 6. Reference External Example Plugin: `mock-external` (`plugins/examples/mock-external/`)
 
-Minimal pure vanilla JS external plugin example (with `STRAT-PLUGIN 0.2.0` `plugin.nom` and a bundled `STRAT-RULESET 0.5.0` schema in `rulesets/config.nom`) for verifying Stratomicon's external plugin discovery, locked startup state, security warning confirmation dialog, active-plugin ruleset compilation, scoped config persistence, and clean teardown.
+Minimal pure vanilla JS external plugin example (with `STRAT-PLUGIN 0.3.0` `plugin.nom` and a bundled `STRAT-RULESET 0.5.0` schema in `rulesets/config.nom`) for verifying Stratomicon's external plugin discovery, locked startup state, security warning confirmation dialog, active-plugin ruleset compilation, scoped config persistence, and clean teardown.
 
 This plugin stays outside `plugins/core/` and is never included in Stratomicon's Core SHA-256 whitelist.
 

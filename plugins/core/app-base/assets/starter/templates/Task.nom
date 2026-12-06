@@ -1,0 +1,22 @@
+NOM 1.0.0
+
+template 8tPlT4sK1b 2026-12-06T12:00:00Z {
+    template_spec 0.1.0
+    target_entity document
+    description "Starter layout for a structured task document."
+    tags "task"
+
+    properties tpl-props 2026-12-06T12:00:00Z {
+        status "open"
+        priority "medium"
+        project "[[5cOrEdEs1g]]"
+    }
+
+    checklist tpl-steps 2026-12-06T12:00:00Z {
+        item false "Define acceptance criteria"
+    }
+
+    text tpl-notes 2026-12-06T12:00:00Z {
+        body "Additional context and interlinks."
+    }
+}

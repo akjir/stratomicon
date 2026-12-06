@@ -98,7 +98,7 @@ export function bindFilesPaneListeners(runtime, controllers, disposers) {
     addListener(
         filesElements.explorerNewTemplateButton,
         "click",
-        () => controllers.explorer.openCreateDrawer("__new_template__"),
+        () => controllers.explorer.openCreateDrawer("entity:template"),
         disposers
     );
     addListener(
@@ -115,7 +115,7 @@ export function bindFilesPaneListeners(runtime, controllers, disposers) {
                 filesElements.createDocDrawer.hidden = true;
                 filesElements.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
             } else {
-                controllers.explorer.openCreateDrawer("");
+                controllers.explorer.openCreateDrawer("entity:document");
             }
         },
         disposers
@@ -132,13 +132,13 @@ export function bindFilesPaneListeners(runtime, controllers, disposers) {
     addListener(
         filesElements.createDocForm,
         "submit",
-        (event) => void controllers.explorer.handleCreateDocumentSubmit(event),
+        (event) => void controllers.explorer.handleCreateEntitySubmit(event),
         disposers
     );
 }
 
 /**
- * Wires debounced search input and document-kind filter toggle listeners in the Search panel.
+ * Wires debounced search input listeners in the Search panel (directive filters are synchronized dynamically).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {Array<() => void>} disposers Disposer bucket.
@@ -159,14 +159,6 @@ export function bindSearchPaneListeners(runtime, controllers, disposers) {
         },
         disposers
     );
-    for (const button of searchElements.filterButtons) {
-        addListener(
-            button,
-            "click",
-            () => updateSearchFilterSelection(runtime, controllers, button),
-            disposers
-        );
-    }
 }
 
 /**
@@ -176,7 +168,7 @@ export function bindSearchPaneListeners(runtime, controllers, disposers) {
  * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
  */
 export function bindViewportListeners(runtime, controllers, pane) {
-    bindViewportHeaderListeners(runtime, controllers, pane);
+    bindViewportHeaderListeners(controllers, pane);
     bindViewportBodyListeners(runtime, controllers, pane);
 }
 
@@ -224,25 +216,13 @@ function bindAutoSizeResizeSync(runtime, pane) {
 }
 
 /**
- * Wires block-addition buttons and Raw `.nom` editor listeners inside one viewport pane body.
+ * Wires auto-size resize sync and Raw `.nom` editor listeners inside one viewport pane body.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
  */
 function bindViewportBodyListeners(runtime, controllers, pane) {
-    const viewport = pane.viewport;
     bindAutoSizeResizeSync(runtime, pane);
-    for (const addButton of viewport.displayAddBlockButtons) {
-        addListener(
-            addButton,
-            "click",
-            () => {
-                const blockType = addButton.dataset.displayAddBlock ?? "text";
-                void controllers.inline.handleDisplayAddBlock(blockType, null, pane.paneId);
-            },
-            pane.disposers
-        );
-    }
     bindRawEditorListeners(runtime, controllers, pane);
 }
 
@@ -262,7 +242,7 @@ function bindRawEditorListeners(runtime, controllers, pane) {
     addListener(
         viewport.rawSaveButton,
         "click",
-        () => void controllers.save.saveRawDocument({ fromAutoSave: false }, paneId),
+        () => void controllers.save.saveRawEntity({ fromAutoSave: false }, paneId),
         pane.disposers
     );
     addListener(
@@ -277,7 +257,7 @@ function bindRawEditorListeners(runtime, controllers, pane) {
         viewport.rawRevertButton,
         "click",
         () => {
-            controllers.save.revertRawDocument(paneId);
+            controllers.save.revertRawEntity(paneId);
         },
         pane.disposers
     );
@@ -473,24 +453,23 @@ function handleRawEditorKeydown(runtime, controllers, pane, event) {
 
 /**
  * Wires empty-tab actions, navigation history, move/delete controls, mode buttons, split buttons, and conflict actions.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
  */
-function bindViewportHeaderListeners(runtime, controllers, pane) {
+function bindViewportHeaderListeners(controllers, pane) {
     const viewport = pane.viewport;
     const paneId = pane.paneId;
 
     addListener(
         viewport.newTabNoteButton,
         "click",
-        () => controllers.explorer.openCreateDrawer(""),
+        () => controllers.explorer.openCreateDrawer("entity:document"),
         pane.disposers
     );
     addListener(
         viewport.newTabTemplateButton,
         "click",
-        () => controllers.explorer.openCreateDrawer("__new_template__"),
+        () => controllers.explorer.openCreateDrawer("entity:template"),
         pane.disposers
     );
     addListener(
@@ -516,7 +495,9 @@ function bindViewportHeaderListeners(runtime, controllers, pane) {
         "click",
         () => {
             if (pane.activeDetail !== null) {
-                void controllers.explorer.copyInterlinkToken(`[[${pane.activeDetail.document.id}]]`);
+                void controllers.explorer.copyInterlinkToken(
+                    `[[${pane.activeDetail.file.entity.id}]]`
+                );
             }
         },
         pane.disposers
@@ -552,7 +533,7 @@ function bindViewportHeaderListeners(runtime, controllers, pane) {
         "click",
         () => {
             if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
-                void controllers.reactive.reloadActiveDocumentFromDisk({ force: true, paneId });
+                void controllers.reactive.reloadActiveEntityFromDisk({ force: true, paneId });
             } else if (pane.activeVaultFile !== null) {
                 void controllers.reactive.reloadActiveVaultFileFromDisk({ force: true, paneId });
             }
@@ -568,7 +549,7 @@ function bindViewportHeaderListeners(runtime, controllers, pane) {
     addListener(
         viewport.moveFileForm,
         "submit",
-        (event) => void controllers.explorer.handleMoveDocumentSubmit(event, paneId),
+        (event) => void controllers.explorer.handleMoveEntitySubmit(event, paneId),
         pane.disposers
     );
     addListener(
@@ -624,7 +605,7 @@ function bindViewportHeaderListeners(runtime, controllers, pane) {
         "click",
         () => {
             if (pane.activeDetail !== null) {
-                void controllers.navigation.deleteDocumentById(pane.activeDetail.document.id);
+                void controllers.navigation.deleteEntityById(pane.activeDetail.file.entity.id);
             }
         },
         pane.disposers
@@ -645,18 +626,4 @@ function extractObservedWidth(entries) {
         }
     }
     return latestWidth;
-}
-
-/**
- * Updates Search panel document-kind filter state, button pressed attributes, and results list.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {HTMLButtonElement} selectedButton Clicked filter button.
- */
-function updateSearchFilterSelection(runtime, controllers, selectedButton) {
-    runtime.state.filterKind = selectedButton.dataset.filterKind ?? "all";
-    for (const candidate of runtime.elements.search.filterButtons) {
-        candidate.setAttribute("aria-pressed", String(candidate === selectedButton));
-    }
-    void controllers.explorer.applySearchAndFilter();
 }

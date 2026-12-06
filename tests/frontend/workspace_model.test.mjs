@@ -7,7 +7,7 @@ import test from "node:test";
 import {
     MAX_OPEN_TABS,
     activateTab,
-    allocateUntitledDocumentPath,
+    allocateUntitledEntityPath,
     buildVaultFileTree,
     canNavigateBack,
     canNavigateForward,
@@ -22,32 +22,37 @@ import {
     getPaneTabs,
     moveTabBetweenPanes,
     navigateTabHistory,
-    openDocumentInWorkspace,
+    openEntityInWorkspace,
     openNewEmptyTab,
     parentFolderPath,
-    removeDocumentFromWorkspace,
+    removeEntityFromWorkspace,
     setActiveTabEditMode,
     setActiveTabRawMode,
     setFocusedPane,
     splitPaneWithTab,
 } from "../../plugins/core/app-base/ui/workspace_model.js";
+import {
+    CORE_DESIGN_ENTITY_ID,
+    TASK_TEMPLATE_ENTITY_ID,
+    WELCOME_ENTITY_ID,
+} from "./helpers/app_base_harness.mjs";
 
 test("tab workspace opens, switches, closes tabs, preserves per-tab edit and raw modes, and enforces MAX_OPEN_TABS", () => {
     const workspace = createTabWorkspace();
     const initialTab = getActiveTab(workspace);
     assert.ok(initialTab !== null);
-    assert.equal(initialTab.documentId, null);
+    assert.equal(initialTab.entityId, null);
     assert.equal(initialTab.editMode, false);
     assert.equal(initialTab.rawMode, false);
     assert.equal(workspace.split, false);
     assert.equal(workspace.focusedPaneId, "left");
     assert.equal(getPaneTabs(workspace, "left").length, 1);
 
-    // Opening first document populates the initial empty tab without creating a duplicate tab
-    const firstOpen = openDocumentInWorkspace(workspace, "doc-welcome");
+    // Opening first entity populates the initial empty tab without creating a duplicate tab
+    const firstOpen = openEntityInWorkspace(workspace, WELCOME_ENTITY_ID);
     assert.equal(firstOpen.opened, true);
     assert.equal(getPaneTabs(workspace, "left").length, 1);
-    assert.equal(getActiveTab(workspace).documentId, "doc-welcome");
+    assert.equal(getActiveTab(workspace).entityId, WELCOME_ENTITY_ID);
 
     // Per-tab editMode and rawMode stick independently to tab 1 and ignore non-boolean values
     setActiveTabEditMode(workspace, /** @type {any} */ ("edit"));
@@ -59,15 +64,15 @@ test("tab workspace opens, switches, closes tabs, preserves per-tab edit and raw
     setActiveTabRawMode(workspace, true);
     assert.equal(getActiveTab(workspace).rawMode, true);
 
-    // Opening a second document in a new tab creates tab 2 in read-only Display mode
-    const secondOpen = openDocumentInWorkspace(workspace, "doc-core-design", {
-        blockId: "blk-1",
+    // Opening a second entity in a new tab creates tab 2 in read-only Display mode
+    const secondOpen = openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID, {
+        blockId: "dEs1",
         inNewTab: true,
     });
     assert.equal(secondOpen.opened, true);
     assert.equal(getPaneTabs(workspace, "left").length, 2);
-    assert.equal(getActiveTab(workspace).documentId, "doc-core-design");
-    assert.equal(getActiveTab(workspace).highlightedBlockId, "blk-1");
+    assert.equal(getActiveTab(workspace).entityId, CORE_DESIGN_ENTITY_ID);
+    assert.equal(getActiveTab(workspace).highlightedBlockId, "dEs1");
     assert.equal(getActiveTab(workspace).editMode, false);
     assert.equal(getActiveTab(workspace).rawMode, false);
 
@@ -86,7 +91,7 @@ test("tab workspace opens, switches, closes tabs, preserves per-tab edit and raw
     assert.equal(countTotalOpenTabs(workspace), MAX_OPEN_TABS);
     assert.equal(openNewEmptyTab(workspace), null, "tab N+1 must be rejected");
     assert.deepEqual(
-        openDocumentInWorkspace(workspace, "doc-overflow", { inNewTab: true }),
+        openEntityInWorkspace(workspace, "9oVeRfLoW1", { inNewTab: true }),
         { opened: false, paneId: "left", splitChanged: false, tab: null }
     );
 
@@ -99,12 +104,12 @@ test("tab workspace opens, switches, closes tabs, preserves per-tab edit and raw
     const afterFinalClose = closeTab(workspace, getPaneTabs(workspace, "left")[0].id);
     assert.equal(afterFinalClose.closedActive, true);
     assert.equal(getPaneTabs(workspace, "left").length, 1);
-    assert.equal(getActiveTab(workspace).documentId, null);
+    assert.equal(getActiveTab(workspace).entityId, null);
 });
 
 test("dual-pane workspace splits, focuses panes, moves/reorders tabs, and collapses cleanly when a pane empties", () => {
     const workspace = createTabWorkspace();
-    openDocumentInWorkspace(workspace, "doc-a");
+    openEntityInWorkspace(workspace, "1eNtItYa01");
     const firstTabId = getActiveTab(workspace, "left").id;
 
     // Cannot move sole tab of unsplit workspace to right pane.
@@ -118,15 +123,15 @@ test("dual-pane workspace splits, focuses panes, moves/reorders tabs, and collap
     assert.equal(splitResult.splitChanged, true);
     assert.equal(workspace.split, true);
     assert.equal(workspace.focusedPaneId, "right");
-    assert.equal(getActiveTab(workspace, "right").documentId, "doc-a");
+    assert.equal(getActiveTab(workspace, "right").entityId, "1eNtItYa01");
     assert.notEqual(getActiveTab(workspace, "right").id, firstTabId);
 
-    // Open doc-b in focused right pane, then focus left and open doc-c in a new tab on left.
-    openDocumentInWorkspace(workspace, "doc-b");
-    assert.equal(getActiveTab(workspace, "right").documentId, "doc-b");
+    // Open entity B in focused right pane, then focus left and open entity C in a new tab on left.
+    openEntityInWorkspace(workspace, "2eNtItYb02");
+    assert.equal(getActiveTab(workspace, "right").entityId, "2eNtItYb02");
     assert.equal(setFocusedPane(workspace, "left"), true);
     assert.equal(workspace.focusedPaneId, "left");
-    const tabC = openDocumentInWorkspace(workspace, "doc-c", { inNewTab: true }).tab;
+    const tabC = openEntityInWorkspace(workspace, "3eNtItYc03", { inNewTab: true }).tab;
     assert.equal(getPaneTabs(workspace, "left").length, 2);
 
     // Reorder within left pane: move tabC (index 1) to index 0.
@@ -134,8 +139,8 @@ test("dual-pane workspace splits, focuses panes, moves/reorders tabs, and collap
     assert.equal(reordered.moved, true);
     assert.equal(reordered.collapsed, false);
     assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.documentId),
-        ["doc-c", "doc-a"]
+        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
+        ["3eNtItYc03", "1eNtItYa01"]
     );
 
     // Move tabC from left to right at index 0 -> both panes remain populated, right gains focus.
@@ -144,12 +149,12 @@ test("dual-pane workspace splits, focuses panes, moves/reorders tabs, and collap
     assert.equal(movedToRight.collapsed, false);
     assert.equal(workspace.focusedPaneId, "right");
     assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.documentId),
-        ["doc-a"]
+        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
+        ["1eNtItYa01"]
     );
     assert.deepEqual(
-        getPaneTabs(workspace, "right").map((tab) => tab.documentId),
-        ["doc-c", "doc-b"]
+        getPaneTabs(workspace, "right").map((tab) => tab.entityId),
+        ["3eNtItYc03", "2eNtItYb02"]
     );
     assert.equal(getActiveTab(workspace, "right").id, tabC.id);
 
@@ -161,8 +166,8 @@ test("dual-pane workspace splits, focuses panes, moves/reorders tabs, and collap
     assert.equal(workspace.split, false);
     assert.equal(workspace.focusedPaneId, "left");
     assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.documentId),
-        ["doc-c", "doc-b", "doc-a"]
+        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
+        ["3eNtItYc03", "2eNtItYb02", "1eNtItYa01"]
     );
     assert.equal(getActiveTab(workspace, "left").id, firstTabId);
 
@@ -173,12 +178,12 @@ test("dual-pane workspace splits, focuses panes, moves/reorders tabs, and collap
     assert.equal(workspace.split, true);
     assert.equal(workspace.focusedPaneId, "right");
     assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.documentId),
-        ["doc-b", "doc-a"]
+        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
+        ["2eNtItYb02", "1eNtItYa01"]
     );
     assert.deepEqual(
-        getPaneTabs(workspace, "right").map((tab) => tab.documentId),
-        ["doc-c"]
+        getPaneTabs(workspace, "right").map((tab) => tab.entityId),
+        ["3eNtItYc03"]
     );
 
     // closeSplitPane("left") promotes right into left and collapses split.
@@ -187,8 +192,8 @@ test("dual-pane workspace splits, focuses panes, moves/reorders tabs, and collap
     assert.equal(closedLeft.promotedRightToLeft, true);
     assert.equal(workspace.split, false);
     assert.deepEqual(
-        getPaneTabs(workspace, "left").map((tab) => tab.documentId),
-        ["doc-c"]
+        getPaneTabs(workspace, "left").map((tab) => tab.entityId),
+        ["3eNtItYc03"]
     );
 });
 
@@ -197,87 +202,107 @@ test("tab history supports back/forward navigation, branch truncation, and clean
     assert.equal(canNavigateBack(getActiveTab(workspace)), false);
     assert.equal(canNavigateForward(getActiveTab(workspace)), false);
 
-    openDocumentInWorkspace(workspace, "doc-welcome");
-    openDocumentInWorkspace(workspace, "doc-core-design");
-    openDocumentInWorkspace(workspace, "tpl-task");
+    openEntityInWorkspace(workspace, WELCOME_ENTITY_ID);
+    openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID);
+    openEntityInWorkspace(workspace, TASK_TEMPLATE_ENTITY_ID);
 
     const active = getActiveTab(workspace);
     assert.equal(canNavigateBack(active), true);
     assert.equal(canNavigateForward(active), false);
 
-    assert.equal(navigateTabHistory(workspace, -1), "doc-core-design");
+    assert.equal(navigateTabHistory(workspace, -1), CORE_DESIGN_ENTITY_ID);
     assert.equal(canNavigateBack(active), true);
     assert.equal(canNavigateForward(active), true);
 
-    assert.equal(navigateTabHistory(workspace, -1), "doc-welcome");
+    assert.equal(navigateTabHistory(workspace, -1), WELCOME_ENTITY_ID);
     assert.equal(canNavigateBack(active), false);
     assert.equal(navigateTabHistory(workspace, -1), null);
 
-    assert.equal(navigateTabHistory(workspace, 1), "doc-core-design");
+    assert.equal(navigateTabHistory(workspace, 1), CORE_DESIGN_ENTITY_ID);
 
-    // Navigating to a new document from middle of history truncates forward stack
-    openDocumentInWorkspace(workspace, "doc-branch");
+    // Navigating to a new entity from middle of history truncates forward stack
+    openEntityInWorkspace(workspace, "8bRaNcHeNt");
     assert.equal(canNavigateForward(active), false);
-    assert.deepEqual(active.history, ["doc-welcome", "doc-core-design", "doc-branch"]);
+    assert.deepEqual(active.history, [WELCOME_ENTITY_ID, CORE_DESIGN_ENTITY_ID, "8bRaNcHeNt"]);
 
-    // Open another tab showing doc-core-design in a split right pane, then delete doc-core-design
-    openDocumentInWorkspace(workspace, "doc-core-design", { inNewTab: true, paneId: "right" });
+    // Open another tab showing CORE_DESIGN_ENTITY_ID in a split right pane, then delete it
+    openEntityInWorkspace(workspace, CORE_DESIGN_ENTITY_ID, { inNewTab: true, paneId: "right" });
     assert.equal(workspace.split, true);
     assert.equal(getPaneTabs(workspace, "right").length, 1);
 
-    const removed = removeDocumentFromWorkspace(workspace, "doc-core-design");
+    const removed = removeEntityFromWorkspace(workspace, CORE_DESIGN_ENTITY_ID);
     assert.equal(removed.collapsedSplit, true);
     assert.equal(workspace.split, false);
     assert.equal(getPaneTabs(workspace, "left").length, 1);
-    assert.equal(getActiveTab(workspace, "left").documentId, "doc-branch");
-    assert.deepEqual(getActiveTab(workspace, "left").history, ["doc-welcome", "doc-branch"]);
+    assert.equal(getActiveTab(workspace, "left").entityId, "8bRaNcHeNt");
+    assert.deepEqual(getActiveTab(workspace, "left").history, [WELCOME_ENTITY_ID, "8bRaNcHeNt"]);
 });
 
 test("buildVaultFileTree groups nested folders alphabetically before files and extracts ancestor paths", () => {
-    const documents = [
-        { id: "doc-z", kind: "note", relativePath: "welcome.nom", titlePlain: "Welcome" },
+    const entities = [
         {
-            id: "doc-a",
-            kind: "note",
-            relativePath: "tasks/move-file-demo.nom",
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: "1dOcZeRo01",
+            relativePath: "Welcome.nom",
+            titlePlain: "Welcome",
+            updatedAt: "2026-12-06T00:00:00Z",
+        },
+        {
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: "2dOcAlPh02",
+            relativePath: "tasks/Move demo.nom",
             titlePlain: "Move demo",
+            updatedAt: "2026-12-06T00:00:00Z",
         },
         {
-            id: "doc-b",
-            kind: "note",
-            relativePath: "archive/2026/sprint-1.nom",
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: "3dOcBeTa03",
+            relativePath: "archive/2026/Sprint 1.nom",
             titlePlain: "Sprint 1",
+            updatedAt: "2026-12-06T00:00:00Z",
         },
         {
-            id: "tpl-task",
-            kind: "template",
-            relativePath: "templates/task.nom",
+            blockCount: 1,
+            directive: "template",
+            fields: [],
+            id: TASK_TEMPLATE_ENTITY_ID,
+            relativePath: "templates/Structured task.nom",
             titlePlain: "Structured task",
+            updatedAt: "2026-12-06T00:00:00Z",
         },
         {
-            id: "doc-c",
-            kind: "note",
-            relativePath: "projects/core-architecture.nom",
+            blockCount: 1,
+            directive: "document",
+            fields: [],
+            id: CORE_DESIGN_ENTITY_ID,
+            relativePath: "projects/Core architecture.nom",
             titlePlain: "Core architecture",
+            updatedAt: "2026-12-06T00:00:00Z",
         },
     ];
 
-    const tree = buildVaultFileTree(documents);
+    const tree = buildVaultFileTree(entities);
     assert.deepEqual(
         tree.folders.map((folder) => folder.name),
         ["archive", "projects", "tasks", "templates"]
     );
     assert.deepEqual(
-        tree.files.map((file) => file.id),
-        ["doc-z"]
+        tree.files.map((file) => ("id" in file ? file.id : file.relativePath)),
+        ["1dOcZeRo01"]
     );
     assert.deepEqual(
         tree.folders[0].folders.map((folder) => folder.path),
         ["archive/2026"]
     );
     assert.deepEqual(
-        tree.folders[0].folders[0].files.map((file) => file.id),
-        ["doc-b"]
+        tree.folders[0].folders[0].files.map((file) => ("id" in file ? file.id : file.relativePath)),
+        ["3dOcBeTa03"]
     );
 
     assert.deepEqual(collectFolderPaths(tree), [
@@ -287,15 +312,15 @@ test("buildVaultFileTree groups nested folders alphabetically before files and e
         "tasks",
         "templates",
     ]);
-    assert.deepEqual(collectAncestorFolders("archive/2026/sprint-1.nom"), [
+    assert.deepEqual(collectAncestorFolders("archive/2026/Sprint 1.nom"), [
         "archive",
         "archive/2026",
     ]);
-    assert.deepEqual(collectAncestorFolders("welcome.nom"), []);
+    assert.deepEqual(collectAncestorFolders("Welcome.nom"), []);
     assert.deepEqual(buildVaultFileTree([]), { files: [], folders: [] });
 
-    // Empty disk folders appear in the tree alongside document folders
-    const treeWithEmptyFolders = buildVaultFileTree(documents, ["inbox", "inbox/daily", "projects"]);
+    // Empty disk folders appear in the tree alongside entity folders
+    const treeWithEmptyFolders = buildVaultFileTree(entities, ["inbox", "inbox/daily", "projects"]);
     assert.deepEqual(
         treeWithEmptyFolders.folders.map((folder) => folder.name),
         ["archive", "inbox", "projects", "tasks", "templates"]
@@ -308,32 +333,32 @@ test("buildVaultFileTree groups nested folders alphabetically before files and e
     );
 });
 
-test("allocateUntitledDocumentPath, parentFolderPath, and closeOtherTabs handle sidepanel and per-pane tab actions", () => {
+test("allocateUntitledEntityPath, parentFolderPath, and closeOtherTabs handle sidepanel and per-pane tab actions", () => {
     const existing = [
         { relativePath: "Untitled.nom" },
         { relativePath: "projects/untitled.nom" },
         { relativePath: "projects/Untitled 1.nom" },
     ];
-    assert.equal(allocateUntitledDocumentPath([], ""), "Untitled.nom");
-    assert.equal(allocateUntitledDocumentPath(existing, ""), "Untitled 1.nom");
-    assert.equal(allocateUntitledDocumentPath(existing, "projects"), "projects/Untitled 2.nom");
-    assert.equal(allocateUntitledDocumentPath(existing, "inbox/"), "inbox/Untitled.nom");
+    assert.equal(allocateUntitledEntityPath([], ""), "Untitled.nom");
+    assert.equal(allocateUntitledEntityPath(existing, ""), "Untitled 1.nom");
+    assert.equal(allocateUntitledEntityPath(existing, "projects"), "projects/Untitled 2.nom");
+    assert.equal(allocateUntitledEntityPath(existing, "inbox/"), "inbox/Untitled.nom");
 
     assert.equal(parentFolderPath("projects/core.nom"), "projects");
     assert.equal(parentFolderPath("archive/2026/item.nom"), "archive/2026");
     assert.equal(parentFolderPath("welcome.nom"), "");
 
     const workspace = createTabWorkspace();
-    openDocumentInWorkspace(workspace, "doc-a");
-    openDocumentInWorkspace(workspace, "doc-b", { inNewTab: true });
-    openDocumentInWorkspace(workspace, "doc-c", { inNewTab: true });
-    openDocumentInWorkspace(workspace, "doc-right", { inNewTab: true, paneId: "right" });
+    openEntityInWorkspace(workspace, "1eNtItYa01");
+    openEntityInWorkspace(workspace, "2eNtItYb02", { inNewTab: true });
+    openEntityInWorkspace(workspace, "3eNtItYc03", { inNewTab: true });
+    openEntityInWorkspace(workspace, "4eNtItYd04", { inNewTab: true, paneId: "right" });
 
     const keepId = getPaneTabs(workspace, "left")[1].id;
     assert.equal(closeOtherTabs(workspace, keepId, "left"), true);
     assert.equal(getPaneTabs(workspace, "left").length, 1);
     assert.equal(getActiveTab(workspace, "left").id, keepId);
-    assert.equal(getActiveTab(workspace, "left").documentId, "doc-b");
+    assert.equal(getActiveTab(workspace, "left").entityId, "2eNtItYb02");
     assert.equal(
         getPaneTabs(workspace, "right").length,
         1,

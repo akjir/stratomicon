@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! End-to-end conformance tests proving `stratomicon-core` is 100% entity-blind and gives
+//! external plugins full architectural parity with `app-base` (`STRAT-DOC 0.1.0`, `STRAT-PLUGIN 0.3.0`,
+//! `NOM Sync 1.0.0`, Decision 4A layered validation, and Layer 1 graceful degradation).
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use stratomicon_core::{
+    ArgumentToken, BlockMember, BlockNode, BlockRule, CoreApi, CoreError, CreateEntityRequest,
+    EntityFilter, EntityValidationStatus, FieldNode, LinkKind, OpenedVaultFile, RawNomSaveResult,
+    RuntimeMode,
+};
+
+const ACME_BOARD_MANIFEST: &str = r#"NOM 1.0.0
+
+plugin 9aCmEbRd01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id acme-board
+    name "Acme board"
+    version 0.1.0
+    origin external
+
+    ruleset_file rs-board 2026-12-06T00:00:00Z {
+        path "rulesets/board.nom"
+    }
+}
+"#;
+
+const ACME_BOARD_RULESET: &str = r"NOM 1.0.0
+
+ruleset 9aCmErS001 2026-12-06T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace acme-board
+
+    entity_rule ent-board 2026-12-06T00:00:00Z {
+        directive acme-board_board
+        blocks open
+        field board_spec {
+            name board_spec
+            cardinality 1 1
+            arg 1 {
+                type enum
+                values 1.0.0
+                default 1.0.0
+            }
+        }
+    }
+
+    block_rule blk-card 2026-12-06T00:00:00Z {
+        directive acme-board_card
+        applies_to acme-board_board document
+        sub_blocks open
+        field status {
+            name status
+            cardinality 1 1
+            arg 1 {
+                type enum
+                values open done
+                default open
+            }
+        }
+        field related {
+            name related
+            cardinality 0 4
+            arg 1 {
+                type node_address
+            }
+        }
+        field summary {
+            name summary
+            cardinality 0 1
+            arg 1 {
+                type string
+            }
+        }
+    }
+
+    sub_block_rule sub-detail 2026-12-06T00:00:00Z {
+        directive detail
+        parent acme-board_card
+        field note {
+            name note
+            cardinality 1 1
+            arg 1 {
+                type string
+            }
+        }
+    }
+}
+";
+
+fn install_acme_board_plugin(vault_dir: &std::path::Path) {
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("acme-board");
+    assert!(fs::create_dir_all(plugin_dir.join("rulesets")).is_ok());
+    assert!(fs::write(plugin_dir.join("plugin.nom"), ACME_BOARD_MANIFEST).is_ok());
+    assert!(fs::write(
+        plugin_dir.join("rulesets").join("board.nom"),
+        ACME_BOARD_RULESET
+    )
+    .is_ok());
+}
+
+fn sample_acme_board_request() -> CreateEntityRequest {
+    CreateEntityRequest {
+        blocks: vec![BlockNode {
+            children: vec![
+                BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("open".into())],
+                    name: "status".into(),
+                    span: None,
+                }),
+                BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("4wElC0mE1a:b2hEd1".into())],
+                    name: "related".into(),
+                    span: None,
+                }),
+                BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::QuotedString(
+                        "Tracks [[5cOrEdEs1g|Architecture]]".into(),
+                    )],
+                    name: "summary".into(),
+                    span: None,
+                }),
+                BlockMember::SubBlock(BlockNode {
+                    children: vec![BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::QuotedString(
+                            "Nested sub-block detail".into(),
+                        )],
+                        name: "note".into(),
+                        span: None,
+                    })],
+                    directive: "detail".into(),
+                    id: "d1".into(),
+                    modified: None,
+                    span: None,
+                }),
+            ],
+            directive: "acme-board_card".into(),
+            id: "c1aBcD".into(),
+            modified: None,
+            span: None,
+        }],
+        directive: "acme-board_board".into(),
+        fields: vec![FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord("1.0.0".into())],
+            name: "board_spec".into(),
+            span: None,
+        }],
+        relative_path: Some("boards/Sprint Q4.nom".into()),
+        title: "Sprint Q4".into(),
+    }
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    std::env::temp_dir().join(format!("stratomicon-entity-conf-{label}-{nanos}"))
+}
+
+fn core_plugins_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core")
+}
+
+#[test]
+fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation() {
+    let vault_dir = unique_temp_dir("app-base-seeds");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+
+    // Verify Schema Introspection exposes app-base's document, template, and 5 core blocks.
+    let registry = core.ruleset_registry();
+    assert!(registry.entity_rule("document").is_some());
+    assert!(registry.entity_rule("template").is_some());
+    let doc_blocks: Vec<&str> = registry
+        .block_rules_for_entity("document")
+        .into_iter()
+        .map(BlockRule::directive)
+        .collect();
+    assert_eq!(
+        doc_blocks,
+        vec!["callout", "checklist", "heading", "properties", "text"]
+    );
+    let tpl_blocks: Vec<&str> = registry
+        .block_rules_for_entity("template")
+        .into_iter()
+        .map(BlockRule::directive)
+        .collect();
+    assert_eq!(doc_blocks, tpl_blocks);
+
+    let snapshot = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("empty vault must seed 6 app-base starter files");
+    assert_eq!(snapshot.stats.entity_count, 6);
+    assert_eq!(
+        snapshot.stats.entity_counts_by_directive.get("document"),
+        Some(&4)
+    );
+    assert_eq!(
+        snapshot.stats.entity_counts_by_directive.get("template"),
+        Some(&2)
+    );
+    assert_eq!(snapshot.stats.broken_link_count, 0);
+
+    for summary in &snapshot.entities {
+        let detail = core
+            .get_entity(&summary.id)
+            .expect("every seeded entity must load cleanly");
+        assert!(
+            detail.validation.is_conformant(),
+            "seeded entity `{}` must pass STRAT-DOC 0.1.0 with 0 errors: {:?}",
+            detail.relative_path,
+            detail.validation.diagnostics
+        );
+    }
+
+    // Verify template FieldRef backlinks are automatically indexed on Standard note and Task templates!
+    let task_template = core
+        .get_entity("8tPlT4sK1b")
+        .expect("Task template must load");
+    assert!(task_template
+        .backlinks
+        .iter()
+        .any(|link| link.link_kind == LinkKind::FieldRef && link.source_field == "template"));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn external_ruleset_only_plugin_achieves_full_entity_block_link_validation_and_degradation_parity()
+{
+    let workspace = unique_temp_dir("external-parity");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    install_acme_board_plugin(&vault_dir);
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_config_path(&config_file).expect("config");
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8"), true)
+        .expect("open vault");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+
+    assert!(core
+        .ruleset_registry()
+        .entity_rule("acme-board_board")
+        .is_some());
+
+    // 1. Decision 4A: structured write missing required `board_spec` MUST fail with SchemaValidationFailed.
+    let invalid_create = core.create_entity(&CreateEntityRequest {
+        blocks: Vec::new(),
+        directive: "acme-board_board".into(),
+        fields: Vec::new(),
+        relative_path: Some("boards/Bad.nom".into()),
+        title: "Bad".into(),
+    });
+    assert!(matches!(
+        invalid_create,
+        Err(CoreError::SchemaValidationFailed { .. })
+    ));
+
+    // 2. Valid structured create with custom block, nested plugin-private sub-block, and FieldRef + Inline links.
+    let created = core
+        .create_entity(&sample_acme_board_request())
+        .expect("valid external entity must create");
+    assert!(created.validation.is_conformant());
+    assert_eq!(created.file.entity.directive, "acme-board_board");
+
+    // 3. Universal SQLite query matches external block_fields & FieldRef backlinks automatically.
+    let filtered = core
+        .list_entities(&EntityFilter {
+            block_directive: Some("acme-board_card".into()),
+            block_field_name: Some("status".into()),
+            block_field_value: Some("open".into()),
+            directive: Some("acme-board_board".into()),
+            ..EntityFilter::default()
+        })
+        .expect("query external entity");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, created.file.entity.id);
+
+    let welcome = core.get_entity("4wElC0mE1a").expect("welcome");
+    assert!(welcome.backlinks.iter().any(|entry| {
+        entry.source_entity_id == created.file.entity.id
+            && entry.link_kind == LinkKind::FieldRef
+            && entry.source_block_path.as_deref() == Some("c1aBcD")
+    }));
+
+    // 4. Raw save stays non-blocking on Layer 2 errors while reporting ValidationReport diagnostics.
+    let bad_status_raw = created
+        .raw_nom
+        .replace("status open", "status invalid_enum");
+    let raw_save = core
+        .save_raw_nom_file("boards/Sprint Q4.nom", &bad_status_raw)
+        .expect("raw save must not block on Layer 2 error");
+    assert!(matches!(
+        raw_save,
+        RawNomSaveResult::Valid { ref detail } if detail.validation.has_errors()
+    ));
+
+    // 5. Move preserves Base62 ID and rebuild reproduces identical stats.
+    let moved = core
+        .move_entity(&created.file.entity.id, "archive/Sprint Q4 Moved.nom")
+        .expect("move external entity");
+    assert_eq!(moved.file.entity.id, created.file.entity.id);
+    let rebuilt = core.rebuild_index().expect("rebuild sqlite");
+    assert_eq!(
+        rebuilt.entity_counts_by_directive.get("acme-board_board"),
+        Some(&1)
+    );
+
+    // 6. Disabling acme-board triggers graceful degradation (NOM-EXT-001): file stays readable and
+    //    editable as UnrecognizedEntity without losing unknown fields or blocks.
+    let _ = core
+        .set_plugin_enabled("acme-board", false)
+        .expect("disable acme-board");
+    let degraded = core
+        .open_vault_file("archive/Sprint Q4 Moved.nom", None)
+        .expect("disabled-plugin entity must still open");
+    assert!(matches!(
+        degraded,
+        OpenedVaultFile::NomEntity { ref detail, .. }
+            if detail.validation.entity_status == EntityValidationStatus::UnrecognizedEntity
+                && detail.file.entity.blocks.len() == 1
+    ));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn core_without_app_plugins_seeds_zero_files_and_checks_vault_rulesets_in_isolation() {
+    let vault_dir = unique_temp_dir("no-app-plugins");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    // Deliberately do NOT configure core plugins (simulates STRATOMICON_DISABLE_APP_PLUGINS=1).
+    let snapshot = core
+        .open_vault(vault_dir.to_str().expect("utf8"), true)
+        .expect("vault opens cleanly without core plugins");
+    assert_eq!(
+        snapshot.stats.entity_count, 0,
+        "core must never hardcode starter vault files when no Core plugin provides vault_seed"
+    );
+
+    // Authoring a vault `ruleset` file validates in isolation without activating globally.
+    let bad_ruleset = r"NOM 1.0.0
+
+ruleset 8uSeRrS001 2026-12-06T12:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace user-draft
+    unknown_meta_key bad
+}
+";
+    fs::write(vault_dir.join("Draft ruleset.nom"), bad_ruleset).expect("write vault ruleset");
+    let opened = core
+        .open_vault_file("Draft ruleset.nom", None)
+        .expect("vault ruleset must open as NomEntity");
+    assert!(matches!(
+        opened,
+        OpenedVaultFile::NomEntity { ref detail, .. }
+            if detail.validation.entity_status == EntityValidationStatus::MetaRuleset
+                && !detail.ruleset_errors.is_empty()
+    ));
+    assert!(
+        core.ruleset_registry().is_empty(),
+        "vault ruleset file must never activate globally"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

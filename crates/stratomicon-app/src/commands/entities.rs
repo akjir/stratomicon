@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Document, folder, and index management IPC commands.
+//! Entity-blind `.nom` entity, active schema introspection, folder, and index management IPC commands.
 
 use tauri::State;
 
 use crate::commands;
 use crate::dto::{
-    CreateDocumentRequestDto, DocumentDetailDto, DocumentFilterDto, DocumentSummaryDto,
-    IndexStatsDto, NomDocumentDto, RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
+    ActiveSchemaDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
+    IndexStatsDto, NomFileDto, RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
 };
 use crate::ipc::{AppState, IpcError};
 
-/// Handles the `create_document` IPC command.
+/// Handles the `create_entity` IPC command.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn create_document(
-    request: CreateDocumentRequestDto,
+pub(crate) fn create_entity(
+    request: CreateEntityRequestDto,
     state: State<'_, AppState>,
-) -> Result<DocumentDetailDto, IpcError> {
-    let response = state.create_document(request)?;
-    commands::log_debug("vault", "Handled create_document IPC request.");
+) -> Result<EntityDetailDto, IpcError> {
+    let response = state.create_entity(request)?;
+    commands::log_debug("vault", "Handled create_entity IPC request.");
     Ok(response)
 }
 
@@ -36,39 +36,48 @@ pub(crate) fn create_folder(
     Ok(response)
 }
 
-/// Handles the `delete_document` IPC command.
+/// Handles the `delete_entity` IPC command.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn delete_document(
-    document_id: &str,
+pub(crate) fn delete_entity(
+    entity_id: &str,
     state: State<'_, AppState>,
 ) -> Result<IndexStatsDto, IpcError> {
-    let response = state.delete_document(document_id)?;
-    commands::log_debug("vault", "Handled delete_document IPC request.");
+    let response = state.delete_entity(entity_id)?;
+    commands::log_debug("vault", "Handled delete_entity IPC request.");
     Ok(response)
 }
 
-/// Handles the `get_document` IPC command.
+/// Handles the `get_active_schema` IPC command.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn get_document(
-    document_id: &str,
-    state: State<'_, AppState>,
-) -> Result<DocumentDetailDto, IpcError> {
-    let response = state.get_document(document_id)?;
-    commands::log_debug("vault", "Handled get_document IPC request.");
+pub(crate) fn get_active_schema(state: State<'_, AppState>) -> Result<ActiveSchemaDto, IpcError> {
+    let response = state.get_active_schema()?;
+    commands::log_debug("vault", "Handled get_active_schema IPC request.");
     Ok(response)
 }
 
-/// Handles the `list_documents` IPC command.
+/// Handles the `get_entity` IPC command.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn list_documents(
-    filter: Option<DocumentFilterDto>,
+pub(crate) fn get_entity(
+    entity_id: &str,
     state: State<'_, AppState>,
-) -> Result<Vec<DocumentSummaryDto>, IpcError> {
-    let response = state.list_documents(filter.unwrap_or_default())?;
-    commands::log_debug("index", "Handled list_documents IPC request.");
+) -> Result<EntityDetailDto, IpcError> {
+    let response = state.get_entity(entity_id)?;
+    commands::log_debug("vault", "Handled get_entity IPC request.");
+    Ok(response)
+}
+
+/// Handles the `list_entities` IPC command.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn list_entities(
+    filter: Option<EntityFilterDto>,
+    state: State<'_, AppState>,
+) -> Result<Vec<EntitySummaryDto>, IpcError> {
+    let response = state.list_entities(filter.unwrap_or_default())?;
+    commands::log_debug("index", "Handled list_entities IPC request.");
     Ok(response)
 }
 
@@ -81,16 +90,16 @@ pub(crate) fn list_folders(state: State<'_, AppState>) -> Result<Vec<String>, Ip
     Ok(response)
 }
 
-/// Handles the `move_document` IPC command.
+/// Handles the `move_entity` IPC command.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn move_document(
-    document_id: &str,
+pub(crate) fn move_entity(
+    entity_id: &str,
     new_relative_path: &str,
     state: State<'_, AppState>,
-) -> Result<DocumentDetailDto, IpcError> {
-    let response = state.move_document(document_id, new_relative_path)?;
-    commands::log_debug("vault", "Handled move_document IPC request.");
+) -> Result<EntityDetailDto, IpcError> {
+    let response = state.move_entity(entity_id, new_relative_path)?;
+    commands::log_debug("vault", "Handled move_entity IPC request.");
     Ok(response)
 }
 
@@ -130,15 +139,15 @@ pub(crate) fn rename_folder(
     Ok(response)
 }
 
-/// Handles the `save_document` IPC command.
+/// Handles the `save_entity` IPC command.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn save_document(
-    document: NomDocumentDto,
+pub(crate) fn save_entity(
+    file: NomFileDto,
     state: State<'_, AppState>,
-) -> Result<DocumentDetailDto, IpcError> {
-    let response = state.save_document(document)?;
-    commands::log_debug("vault", "Handled save_document IPC request.");
+) -> Result<EntityDetailDto, IpcError> {
+    let response = state.save_entity(file)?;
+    commands::log_debug("vault", "Handled save_entity IPC request.");
     Ok(response)
 }
 
@@ -146,16 +155,16 @@ pub(crate) fn save_document(
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn save_raw_nom(
-    document_id: &str,
+    entity_id: &str,
     raw_source: &str,
     state: State<'_, AppState>,
-) -> Result<DocumentDetailDto, IpcError> {
-    let response = state.save_raw_nom(document_id, raw_source)?;
+) -> Result<EntityDetailDto, IpcError> {
+    let response = state.save_raw_nom(entity_id, raw_source)?;
     commands::log_debug("nom", "Handled save_raw_nom IPC request.");
     Ok(response)
 }
 
-/// Handles the `save_raw_nom_file` IPC command, allowing faulty `.nom` persistence with diagnostics.
+/// Handles the `save_raw_nom_file` IPC command, allowing Layer 1 invalid `.nom` persistence with diagnostics.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn save_raw_nom_file(

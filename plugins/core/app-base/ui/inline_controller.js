@@ -6,14 +6,14 @@
  */
 
 import {
-    allocateNextBlockId,
-    cloneDocument,
-    createDefaultBlock,
-    documentsEqual,
+    cloneNomFile,
+    createBlockForEntity,
     duplicateBlock,
     moveBlock,
+    nomFilesEqual,
     parseTagsInput,
 } from "./editor_model.js";
+import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
@@ -38,10 +38,16 @@ export function createInlineController(runtime, controllers) {
             commitInlineTags(runtime, controllers, rawTags, fromBlur, paneId),
         handleCapturePointerDown: (event) => handleCapturePointerDown(runtime, event),
         handleCapturePointerUp: () => handleCapturePointerUp(runtime),
-        handleDisplayAddBlock: (blockType, insertAfterIndex = null, paneId) =>
-            handleDisplayAddBlock(runtime, controllers, blockType, insertAfterIndex, paneId),
+        handleDisplayAddBlock: (blockDirective, insertAfterIndex = null, paneId) =>
+            handleDisplayAddBlock(runtime, controllers, blockDirective, insertAfterIndex, paneId),
         handleInlineFocusOut: (editorRoot, event, commitAction, paneId) =>
             handleInlineFocusOut(runtime, editorRoot, event, commitAction, paneId),
+        handleInputFile: (updatedFile, paneId) =>
+            handleInputFile(runtime, controllers, updatedFile, paneId),
+        handleMutateBlock: (blockIndex, updatedBlock, paneId) =>
+            handleMutateBlock(runtime, controllers, blockIndex, updatedBlock, paneId),
+        handleMutateFile: (updatedFile, paneId) =>
+            handleMutateFile(runtime, controllers, updatedFile, paneId),
         handleQuickDuplicateBlock: (blockIndex, paneId) =>
             handleQuickDuplicateBlock(runtime, controllers, blockIndex, paneId),
         handleQuickMoveBlock: (blockIndex, delta, paneId) =>
@@ -50,8 +56,6 @@ export function createInlineController(runtime, controllers) {
             handleQuickRemoveBlock(runtime, controllers, blockIndex, paneId),
         handleQuickRemoveTag: (tagToRemove, paneId) =>
             handleQuickRemoveTag(runtime, controllers, tagToRemove, paneId),
-        handleToggleChecklist: (blockIndex, itemIndex, paneId) =>
-            handleToggleChecklist(runtime, controllers, blockIndex, itemIndex, paneId),
         startInlineEdit: (nextTarget, paneId) =>
             startInlineEdit(runtime, controllers, nextTarget, paneId),
     };
@@ -73,23 +77,23 @@ function cancelInlineEdit(runtime, controllers, paneId) {
     }
     autocomplete.close();
     const wasTitleEdit = pane.inlineTarget?.kind === "title";
-    const originDocument = pane.inlineOriginDocument;
+    const originFile = pane.inlineOriginFile;
     const needsDiskRevert =
         !wasTitleEdit &&
         (pane.inlineAutoSaved || state.inFlightSavePromise !== null) &&
-        originDocument !== null;
+        originFile !== null;
     pane.inlineTarget = null;
     pane.draftTitle = null;
-    pane.inlineOriginDocument = null;
+    pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
 
     if (needsDiskRevert) {
-        pane.draftDocument = cloneDocument(originDocument);
+        pane.draftFile = cloneNomFile(originFile);
         controllers.renderer.renderActiveWorkspace(pane.paneId);
-        void revertInlineEditToOrigin(runtime, controllers, pane, originDocument);
+        void revertInlineEditToOrigin(controllers, pane, originFile);
         return;
     }
-    pane.draftDocument = cloneDocument(pane.activeDetail.document);
+    pane.draftFile = cloneNomFile(pane.activeDetail.file);
     controllers.renderer.renderActiveWorkspace(pane.paneId);
     controllers.save.setNotice("Canceled inline edit.", "info");
 }
@@ -136,7 +140,7 @@ async function commitInlineEdit(runtime, controllers, paneId) {
     }
     controllers.save.clearAutoSaveTimer(pane.paneId);
     clearPendingInlineBlur(runtime, pane.paneId);
-    if (pane.activeDetail === null || pane.draftDocument === null) {
+    if (pane.activeDetail === null || pane.draftFile === null) {
         return false;
     }
     pane.isCommittingInline = true;
@@ -145,7 +149,7 @@ async function commitInlineEdit(runtime, controllers, paneId) {
         if (state.inFlightSavePromise !== null) {
             await controllers.save.waitForInFlightSave();
         }
-        if (pane.activeDetail === null || pane.draftDocument === null) {
+        if (pane.activeDetail === null || pane.draftFile === null) {
             return false;
         }
         if (pane.inlineTarget?.kind === "title") {
@@ -154,13 +158,13 @@ async function commitInlineEdit(runtime, controllers, paneId) {
         if (!controllers.save.isStructuredDirty(pane.paneId)) {
             pane.inlineTarget = null;
             pane.draftTitle = null;
-            pane.inlineOriginDocument = null;
+            pane.inlineOriginFile = null;
             pane.inlineAutoSaved = false;
             controllers.renderer.renderActiveWorkspace(pane.paneId);
             return true;
         }
-        return await controllers.save.saveStructuredDocument(
-            pane.draftDocument,
+        return await controllers.save.saveStructuredEntity(
+            pane.draftFile,
             "Saved changes to .nom file.",
             null,
             pane.paneId
@@ -190,7 +194,7 @@ async function commitInlineTags(runtime, controllers, rawTags, fromBlur = false,
     if (addedTags.length === 0) {
         if (fromBlur) {
             pane.inlineTarget = null;
-            pane.inlineOriginDocument = null;
+            pane.inlineOriginFile = null;
             pane.inlineAutoSaved = false;
             controllers.renderer.renderActiveWorkspace(pane.paneId);
         } else {
@@ -198,17 +202,19 @@ async function commitInlineTags(runtime, controllers, rawTags, fromBlur = false,
         }
         return;
     }
-    const nextDocument = cloneDocument(pane.activeDetail.document);
-    const existingSet = new Set(nextDocument.tags);
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    const mergedTags = getEntityTags(nextFile.entity.fields);
+    const existingSet = new Set(mergedTags);
     for (const tag of addedTags) {
         if (!existingSet.has(tag)) {
             existingSet.add(tag);
-            nextDocument.tags.push(tag);
+            mergedTags.push(tag);
         }
     }
-    await controllers.save.saveStructuredDocument(
-        nextDocument,
-        "Updated document tags.",
+    setEntityTags(nextFile.entity, mergedTags);
+    await controllers.save.saveStructuredEntity(
+        nextFile,
+        "Updated entity tags.",
         null,
         pane.paneId
     );
@@ -231,7 +237,7 @@ async function commitPriorInlineTarget(runtime, controllers, pane) {
     }
     if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
-            pane.viewport?.displayTagsSlot?.querySelector?.(".inline-tag-input")?.value ?? "";
+            pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
         await commitInlineTags(runtime, controllers, rawTags, true, pane.paneId);
         return true;
     }
@@ -264,7 +270,7 @@ async function ensureInlineCommitted(runtime, controllers, pane) {
     }
     if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
-            pane.viewport?.displayTagsSlot?.querySelector?.(".inline-tag-input")?.value ?? "";
+            pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
         await commitInlineTags(runtime, controllers, rawTags, true, pane.paneId);
         return true;
     }
@@ -333,7 +339,7 @@ function handleCapturePointerUp(runtime) {
  * Inserts a new building block into `paneId`'s display draft and activates inline editing on it.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {string} blockType Block type identifier.
+ * @param {string} blockDirective Block directive identifier.
  * @param {number | null} insertAfterIndex Optional index after which to insert.
  * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<void>}
@@ -341,7 +347,7 @@ function handleCapturePointerUp(runtime) {
 async function handleDisplayAddBlock(
     runtime,
     controllers,
-    blockType,
+    blockDirective,
     insertAfterIndex = null,
     paneId
 ) {
@@ -366,27 +372,31 @@ async function handleDisplayAddBlock(
             return;
         }
     }
-    const originDocument = cloneDocument(pane.activeDetail.document);
-    const draft = cloneDocument(pane.activeDetail.document);
-    const nextBlockId = allocateNextBlockId(draft.blocks);
-    const newBlock = createDefaultBlock(blockType, nextBlockId);
+    const originFile = cloneNomFile(pane.activeDetail.file);
+    const draft = cloneNomFile(pane.activeDetail.file);
+    const newBlock = createBlockForEntity(
+        runtime.state.activeSchema,
+        draft.entity.directive,
+        blockDirective,
+        draft
+    );
     if (
         Number.isSafeInteger(insertAfterIndex) &&
         insertAfterIndex >= 0 &&
-        insertAfterIndex < draft.blocks.length
+        insertAfterIndex < draft.entity.blocks.length
     ) {
-        draft.blocks.splice(insertAfterIndex + 1, 0, newBlock);
+        draft.entity.blocks.splice(insertAfterIndex + 1, 0, newBlock);
     } else {
-        draft.blocks.push(newBlock);
+        draft.entity.blocks.push(newBlock);
     }
-    pane.draftDocument = draft;
+    pane.draftFile = draft;
     pane.draftTitle = null;
-    pane.inlineOriginDocument = originDocument;
+    pane.inlineOriginFile = originFile;
     pane.inlineAutoSaved = false;
     pane.highlightedBlockId = null;
-    pane.inlineTarget = { blockId: nextBlockId, focusHint: null, kind: "block" };
+    pane.inlineTarget = { blockId: newBlock.id, focusHint: null, kind: "block" };
     controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
-    controllers.explorer.scrollToBlock(nextBlockId, pane.paneId);
+    controllers.explorer.scrollToBlock(newBlock.id, pane.paneId);
 }
 
 /**
@@ -435,7 +445,77 @@ function handleInlineFocusOut(runtime, editorRoot, event, commitAction, paneId) 
 }
 
 /**
- * Duplicates a building block in place in `paneId` and persists the updated document.
+ * Updates `paneId`'s working draft `NomFile` on live input from an entity view and schedules autosave.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {NomFile} updatedFile Updated working draft `NomFile`.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ */
+function handleInputFile(runtime, controllers, updatedFile, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null || !pane.editMode) {
+        return;
+    }
+    pane.draftFile = updatedFile;
+    controllers.save.scheduleAutoSave(pane.paneId);
+}
+
+/**
+ * Replaces one Top-Level Block in `paneId` from a direct block Web Component mutation and persists it.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {number} blockIndex Zero-based block index.
+ * @param {NomBlock} updatedBlock Updated block AST node.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+async function handleMutateBlock(runtime, controllers, blockIndex, updatedBlock, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (
+        pane.activeDetail === null ||
+        (pane.editMode && !(await ensureInlineCommitted(runtime, controllers, pane)))
+    ) {
+        return;
+    }
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    if (blockIndex < 0 || blockIndex >= nextFile.entity.blocks.length) {
+        return;
+    }
+    nextFile.entity.blocks[blockIndex] = updatedBlock;
+    await controllers.save.saveStructuredEntity(
+        nextFile,
+        "Saved changes to .nom file.",
+        null,
+        pane.paneId
+    );
+}
+
+/**
+ * Commits a direct full-file AST mutation from an entity Web Component (such as entity-level metadata changes).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {NomFile} updatedFile Updated `NomFile` AST.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+async function handleMutateFile(runtime, controllers, updatedFile, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (
+        pane.activeDetail === null ||
+        (pane.editMode && !(await ensureInlineCommitted(runtime, controllers, pane)))
+    ) {
+        return;
+    }
+    await controllers.save.saveStructuredEntity(
+        updatedFile,
+        "Saved changes to .nom file.",
+        null,
+        pane.paneId
+    );
+}
+
+/**
+ * Duplicates a building block in place in `paneId` and persists the updated entity.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} blockIndex Zero-based block index to duplicate.
@@ -451,16 +531,16 @@ async function handleQuickDuplicateBlock(runtime, controllers, blockIndex, paneI
     ) {
         return;
     }
-    const duplicated = duplicateBlock(pane.activeDetail.document.blocks, blockIndex);
+    const duplicated = duplicateBlock(pane.activeDetail.file, blockIndex);
     if (duplicated === null) {
         return;
     }
-    const nextDocument = cloneDocument(pane.activeDetail.document);
-    nextDocument.blocks = duplicated.blocks;
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    nextFile.entity.blocks = duplicated.blocks;
     pane.highlightedBlockId = null;
-    await controllers.save.saveStructuredDocument(
-        nextDocument,
-        `Duplicated block as #${duplicated.insertedBlockId}.`,
+    await controllers.save.saveStructuredEntity(
+        nextFile,
+        `Duplicated block as :${duplicated.insertedBlockId}.`,
         null,
         pane.paneId
     );
@@ -485,23 +565,23 @@ async function handleQuickMoveBlock(runtime, controllers, blockIndex, delta, pan
     if (!(await ensureInlineCommitted(runtime, controllers, pane))) {
         return;
     }
-    const moved = moveBlock(pane.activeDetail.document.blocks, blockIndex, delta);
+    const moved = moveBlock(pane.activeDetail.file.entity.blocks, blockIndex, delta);
     if (moved === null) {
         return;
     }
-    const nextDocument = cloneDocument(pane.activeDetail.document);
-    nextDocument.blocks = moved.blocks;
-    const movedBlockId = nextDocument.blocks[moved.movedIndex].id;
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    nextFile.entity.blocks = moved.blocks;
+    const movedBlockId = nextFile.entity.blocks[moved.movedIndex].id;
     pane.highlightedBlockId = null;
-    const saved = await controllers.save.saveStructuredDocument(
-        nextDocument,
+    const saved = await controllers.save.saveStructuredEntity(
+        nextFile,
         "Reordered building blocks.",
         null,
         pane.paneId
     );
     if (saved && activeEditingBlockId === movedBlockId && pane.activeDetail !== null) {
-        pane.draftDocument = cloneDocument(pane.activeDetail.document);
-        pane.inlineOriginDocument = cloneDocument(pane.activeDetail.document);
+        pane.draftFile = cloneNomFile(pane.activeDetail.file);
+        pane.inlineOriginFile = cloneNomFile(pane.activeDetail.file);
         pane.inlineAutoSaved = false;
         pane.inlineTarget = { blockId: movedBlockId, focusHint: null, kind: "block" };
         controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
@@ -531,11 +611,11 @@ async function handleQuickRemoveBlock(runtime, controllers, blockIndex, paneId) 
     }
     const editingBlockId =
         pane.inlineTarget?.kind === "block" ? pane.inlineTarget.blockId : null;
-    const savedBlockAtIndex = pane.activeDetail.document.blocks[blockIndex] ?? null;
+    const savedBlockAtIndex = pane.activeDetail.file.entity.blocks[blockIndex] ?? null;
 
     if (editingBlockId !== null && savedBlockAtIndex?.id !== editingBlockId) {
         const isUnsavedDraftBlock =
-            pane.draftDocument?.blocks?.[blockIndex]?.id === editingBlockId;
+            pane.draftFile?.entity.blocks?.[blockIndex]?.id === editingBlockId;
         if (isUnsavedDraftBlock) {
             cancelInlineEdit(runtime, controllers, pane.paneId);
             return;
@@ -548,25 +628,25 @@ async function handleQuickRemoveBlock(runtime, controllers, blockIndex, paneId) 
     ) {
         return;
     }
-    const previousSnapshot = cloneDocument(pane.activeDetail.document);
-    const nextDocument = cloneDocument(pane.activeDetail.document);
-    const removed = nextDocument.blocks.splice(blockIndex, 1)[0];
+    const previousSnapshot = cloneNomFile(pane.activeDetail.file);
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    const removed = nextFile.entity.blocks.splice(blockIndex, 1)[0];
     if (!removed) {
         return;
     }
     if (pane.highlightedBlockId === removed.id) {
         pane.highlightedBlockId = null;
     }
-    await controllers.save.saveStructuredDocument(
-        nextDocument,
-        `Removed block #${removed.id}.`,
+    await controllers.save.saveStructuredEntity(
+        nextFile,
+        `Removed block :${removed.id}.`,
         previousSnapshot,
         pane.paneId
     );
 }
 
 /**
- * Removes one tag from `paneId`'s active document and persists the change.
+ * Removes one tag from `paneId`'s active entity and persists the change.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} tagToRemove Tag identifier without leading `#`.
@@ -582,40 +662,17 @@ async function handleQuickRemoveTag(runtime, controllers, tagToRemove, paneId) {
     ) {
         return;
     }
-    const nextDocument = cloneDocument(pane.activeDetail.document);
-    nextDocument.tags = nextDocument.tags.filter((tag) => tag !== tagToRemove);
-    await controllers.save.saveStructuredDocument(
-        nextDocument,
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    const remainingTags = getEntityTags(nextFile.entity.fields).filter(
+        (tag) => tag !== tagToRemove
+    );
+    setEntityTags(nextFile.entity, remainingTags);
+    await controllers.save.saveStructuredEntity(
+        nextFile,
         `Removed tag #${tagToRemove}.`,
         null,
         pane.paneId
     );
-}
-
-/**
- * Toggles one checklist item's completion flag in `paneId` and persists the document.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {number} blockIndex Zero-based block index.
- * @param {number} itemIndex Zero-based checklist item index.
- * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
- * @returns {Promise<void>}
- */
-async function handleToggleChecklist(runtime, controllers, blockIndex, itemIndex, paneId) {
-    const pane = runtime.getPane(paneId);
-    if (
-        pane.activeDetail === null ||
-        (pane.editMode && !(await ensureInlineCommitted(runtime, controllers, pane)))
-    ) {
-        return;
-    }
-    const clone = cloneDocument(pane.activeDetail.document);
-    const block = clone.blocks[blockIndex];
-    if (!block || block.type !== "checklist" || !block.items[itemIndex]) {
-        return;
-    }
-    block.items[itemIndex].done = !block.items[itemIndex].done;
-    await controllers.save.saveStructuredDocument(clone, "Checklist updated.", null, pane.paneId);
 }
 
 /**
@@ -661,26 +718,25 @@ function needsAsyncCommitForPriorTarget(controllers, pane) {
 }
 
 /**
- * Reverts an already-autosaved inline edit in `pane` back to `originDocument` on disk.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * Reverts an already-autosaved inline edit in `pane` back to `originFile` on disk.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
- * @param {NomDocument} originDocument Document snapshot taken when inline editing started.
+ * @param {NomFile} originFile File AST snapshot taken when inline editing started.
  * @returns {Promise<void>}
  */
-async function revertInlineEditToOrigin(runtime, controllers, pane, originDocument) {
+async function revertInlineEditToOrigin(controllers, pane, originFile) {
     await controllers.save.waitForInFlightSave();
-    if (pane.activeDetail === null || pane.activeDetail.document.id !== originDocument.id) {
+    if (pane.activeDetail === null || pane.activeDetail.file.entity.id !== originFile.entity.id) {
         return;
     }
-    if (documentsEqual(originDocument, pane.activeDetail.document)) {
-        pane.draftDocument = cloneDocument(pane.activeDetail.document);
+    if (nomFilesEqual(originFile, pane.activeDetail.file)) {
+        pane.draftFile = cloneNomFile(pane.activeDetail.file);
         controllers.renderer.renderActiveWorkspace(pane.paneId);
         controllers.save.setNotice("Canceled inline edit.", "info");
         return;
     }
-    await controllers.save.saveStructuredDocument(
-        originDocument,
+    await controllers.save.saveStructuredEntity(
+        originFile,
         "Canceled inline edit.",
         null,
         pane.paneId
@@ -732,12 +788,12 @@ async function startInlineEdit(runtime, controllers, nextTarget, paneId) {
     ) {
         return;
     }
-    pane.draftDocument = cloneDocument(pane.activeDetail.document);
+    pane.draftFile = cloneNomFile(pane.activeDetail.file);
     pane.draftTitle =
         nextTarget?.kind === "title"
-            ? controllers.save.getActiveDocumentTitle(pane.paneId)
+            ? controllers.save.getActiveEntityTitle(pane.paneId)
             : null;
-    pane.inlineOriginDocument = cloneDocument(pane.activeDetail.document);
+    pane.inlineOriginFile = cloneNomFile(pane.activeDetail.file);
     pane.inlineAutoSaved = false;
     pane.highlightedBlockId = null;
     pane.inlineTarget = nextTarget;

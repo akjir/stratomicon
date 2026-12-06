@@ -8,8 +8,8 @@ use stratomicon_core::{
     RuntimeStatus, VaultEntry, VaultMutationResult, VaultRegistrySnapshot, VaultSnapshot,
 };
 
-use crate::documents::DocumentSummaryDto;
-pub use crate::documents::IndexStatsDto;
+use crate::entities::EntitySummaryDto;
+pub use crate::entities::IndexStatsDto;
 use crate::files::VaultFileEntryDto;
 
 /// Serializable runtime status snapshot returned across IPC and HTTP boundaries.
@@ -154,8 +154,8 @@ impl From<VaultRegistrySnapshot> for VaultRegistrySnapshotDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultSnapshotDto {
-    /// Indexed summaries for all `.nom` documents.
-    pub documents: Vec<DocumentSummaryDto>,
+    /// Indexed summaries for all Layer-1-valid `.nom` entities.
+    pub entities: Vec<EntitySummaryDto>,
     /// All non-hidden regular files discovered in the vault.
     pub files: Vec<VaultFileEntryDto>,
     /// Sorted normalized relative paths of all non-hidden folders in the vault.
@@ -169,10 +169,10 @@ pub struct VaultSnapshotDto {
 impl From<VaultSnapshot> for VaultSnapshotDto {
     fn from(snapshot: VaultSnapshot) -> Self {
         Self {
-            documents: snapshot
-                .documents
+            entities: snapshot
+                .entities
                 .into_iter()
-                .map(DocumentSummaryDto::from)
+                .map(EntitySummaryDto::from)
                 .collect(),
             files: snapshot
                 .files

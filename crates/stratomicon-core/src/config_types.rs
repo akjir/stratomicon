@@ -149,6 +149,14 @@ impl ConfigDocument {
         }
     }
 
+    /// Resolves the configured `sync.tombstone_retention_days` clamped to `1..=3650` (default `30`).
+    #[must_use]
+    pub(crate) fn tombstone_retention_days(&self) -> i64 {
+        let scope = ConfigScope::Module("sync".to_owned());
+        self.get_i64(&scope, "tombstone_retention_days")
+            .map_or(30, |days| days.clamp(1, 3_650))
+    }
+
     /// Looks up one option inside `scope`.
     #[must_use]
     pub fn get(&self, scope: &ConfigScope, key: &str) -> Option<&ConfigValue> {

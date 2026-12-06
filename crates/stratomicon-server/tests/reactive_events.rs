@@ -280,23 +280,27 @@ async fn sse_events_endpoint_streams_live_events_replays_history_and_enforces_au
         .unwrap_or("");
     assert!(content_type.starts_with("text/event-stream"));
 
-    let (create_status, created_doc) = send_json(
+    let (create_status, created_entity) = send_json(
         &app,
         Method::POST,
-        "/api/documents/create",
+        "/api/entities/create",
         Some(json!({
             "request": {
-                "kind": "note",
+                "directive": "document",
                 "relativePath": "live/api-note.nom",
-                "title": "API Added Note"
+                "title": "API Added Note",
+                "fields": [],
+                "blocks": []
             }
         })),
         Some(token),
     )
     .await
-    .expect("create doc");
+    .expect("create entity");
     assert_eq!(create_status, StatusCode::OK);
-    let doc_id = created_doc["document"]["id"].as_str().expect("doc id");
+    let entity_id = created_entity["file"]["entity"]["id"]
+        .as_str()
+        .expect("entity id");
 
     let (mcp_status, _) = send_json(
         &app,
@@ -320,8 +324,8 @@ async fn sse_events_endpoint_streams_live_events_replays_history_and_enforces_au
     let streamed = read_sse_until(sse_resp.into_body(), "mcp-folder")
         .await
         .expect("read sse stream");
-    assert!(streamed.contains("event: document_created"));
-    assert!(streamed.contains(doc_id) && streamed.contains("\"source\":\"api\""));
+    assert!(streamed.contains("event: entity_created"));
+    assert!(streamed.contains(entity_id) && streamed.contains("\"source\":\"api\""));
     assert!(streamed.contains("event: folder_created") && streamed.contains("\"source\":\"mcp\""));
 
     let resync_req = Request::builder()

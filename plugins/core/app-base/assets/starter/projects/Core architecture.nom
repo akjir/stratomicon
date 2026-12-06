@@ -1,0 +1,21 @@
+NOM 1.0.0
+
+document 5cOrEdEs1g 2026-12-06T12:00:00Z {
+    doc_spec 0.1.0
+    template 7tPlN0tE1a
+    tags "architecture" "core"
+
+    properties b1pR0p 2026-12-06T12:00:00Z {
+        status "active"
+        home "[[4wElC0mE1a|Welcome guide]]"
+    }
+
+    text b2sUm1 2026-12-06T12:00:00Z {
+        body "All canonical knowledge lives in plain-text `.nom` files. The `SQLite` database under `.stratomicon/index.sqlite3` is strictly disposable and rebuilt with `rayon`."
+    }
+
+    checklist b3tSk1 2026-12-06T12:00:00Z {
+        item true "Implement single-pass parser in [[6tSkPr01aA]]"
+        item false "Try moving [[6tSkMv01aB]] to another folder"
+    }
+}

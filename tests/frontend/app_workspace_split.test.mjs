@@ -9,7 +9,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import {
+    CORE_DESIGN_ENTITY_ID,
+    TASK_TEMPLATE_ENTITY_ID,
+    WELCOME_ENTITY_ID,
+    createFakeTransport,
+    mountApp,
+} from "./helpers/app_base_harness.mjs";
 import {
     createMockDocumentFromIndexHtml,
     createMockGlobalObject,
@@ -37,7 +43,7 @@ test("app-base supports vertical viewport split, pane focus routing, and side-pa
         // Starts unsplit with Welcome document open on left pane.
         assert.equal(appShell.classList.contains("viewport-split"), false);
         assert.equal(rightPane.hidden, true);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
         // Click view-header Split right button -> opens right split pane showing Welcome and focuses right.
         const splitButton = documentObject.getElementById("split-viewport-button");
@@ -54,7 +60,7 @@ test("app-base supports vertical viewport split, pane focus routing, and side-pa
             documentObject.getElementById("tab-strip-right").querySelectorAll(".workspace-tab").length,
             1
         );
-        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, "doc-welcome");
+        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, WELCOME_ENTITY_ID);
         assert.notEqual(
             documentObject.getElementById("doc-id-badge"),
             documentObject.getElementById("right-doc-id-badge"),
@@ -65,13 +71,13 @@ test("app-base supports vertical viewport split, pane focus routing, and side-pa
         const coreTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-core-design");
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
         assert.ok(coreTreeItem);
         coreTreeItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
-        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
+        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(
             documentObject.getElementById("outline-count").textContent,
             "1",
@@ -91,7 +97,7 @@ test("app-base supports vertical viewport split, pane focus routing, and side-pa
         const activeTreeItem = documentObject
             .getElementById("document-list")
             .querySelector(".tree-file-item-active");
-        assert.equal(activeTreeItem?.dataset?.docId, "doc-welcome");
+        assert.equal(activeTreeItem?.dataset?.entityId, WELCOME_ENTITY_ID);
 
         // Ctrl+T opens a new empty tab inside the focused (left) pane, not the right pane.
         documentObject.dispatchEvent({ ctrlKey: true, key: "t", type: "keydown" });
@@ -108,7 +114,7 @@ test("app-base supports vertical viewport split, pane focus routing, and side-pa
         documentObject.dispatchEvent({ ctrlKey: true, key: "w", type: "keydown" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 1);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
         // Closing the sole tab in the right pane collapses the split back to single pane cleanly.
         const rightCloseButton = documentObject
@@ -118,7 +124,7 @@ test("app-base supports vertical viewport split, pane focus routing, and side-pa
         await flushMicrotasks();
         assert.equal(appShell.classList.contains("viewport-split"), false);
         assert.equal(rightPane.hidden, true);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
     } finally {
         app.dispose();
     }
@@ -148,7 +154,7 @@ test("app-base moves tabs between left and right panes via context menu and poin
         const coreTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-core-design");
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
         coreTreeItem.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 2);
@@ -173,22 +179,22 @@ test("app-base moves tabs between left and right panes via context menu and poin
             documentObject.getElementById("tab-strip-right").querySelectorAll(".workspace-tab").length,
             1
         );
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
-        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
+        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(rightPane.getAttribute("data-focused"), "true");
 
         // Open Structured task as a second tab in the right pane via file context menu "Open to the right" or new tab.
         const templateTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "tpl-task");
+            .find((button) => button.dataset.entityId === TASK_TEMPLATE_ENTITY_ID);
         templateTreeItem.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         assert.equal(
             documentObject.getElementById("tab-strip-right").querySelectorAll(".workspace-tab").length,
             2
         );
-        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, "tpl-task");
+        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, TASK_TEMPLATE_ENTITY_ID);
 
         // Drag the active tab from right tab strip into left tab strip -> moves tab into left pane and focuses left.
         leftTitlebar._rect = { bottom: 38, left: 300, right: 800, top: 0, width: 500, height: 38 };
@@ -220,8 +226,8 @@ test("app-base moves tabs between left and right panes via context menu and poin
             1
         );
         assert.equal(leftPane.getAttribute("data-focused"), "true");
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "tpl-task");
-        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, TASK_TEMPLATE_ENTITY_ID);
+        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
 
         // Close left pane's remaining tabs until left becomes empty -> right pane promotes into left and unsplit occurs.
         documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab-close")[0].dispatchEvent({ type: "click" });
@@ -233,7 +239,7 @@ test("app-base moves tabs between left and right panes via context menu and poin
         assert.equal(appShell.classList.contains("viewport-split"), false);
         assert.equal(rightPane.hidden, true);
         assert.equal(documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 1);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
     } finally {
         app.dispose();
     }
@@ -268,7 +274,7 @@ test("app-base keeps per-pane Display/Raw modes independent and syncs edits acro
 
         // Make a dirty Raw edit on the right pane -> attempting to move/close that tab blocks until Save or Revert.
         const rightRawEditor = documentObject.getElementById("right-raw-nom-editor");
-        rightRawEditor.value = 'document "doc-welcome" {\n    kind "note"\n}\n// edited\n';
+        rightRawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n// edited\n`;
         rightRawEditor.dispatchEvent({ type: "input" });
         await flushMicrotasks();
 
@@ -287,7 +293,7 @@ test("app-base keeps per-pane Display/Raw modes independent and syncs edits acro
         documentObject.getElementById("right-raw-save-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
-            documentObject.getElementById("raw-nom-editor").value.includes("doc-welcome"),
+            documentObject.getElementById("raw-nom-editor").value.includes(WELCOME_ENTITY_ID),
             true
         );
 
@@ -295,7 +301,7 @@ test("app-base keeps per-pane Display/Raw modes independent and syncs edits acro
         const coreTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-core-design");
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
         coreTreeItem.dispatchEvent({ clientX: 120, clientY: 200, type: "contextmenu" });
         const menu = documentObject.body.querySelector(".context-menu");
         const openRightItem = menu
@@ -304,8 +310,8 @@ test("app-base keeps per-pane Display/Raw modes independent and syncs edits acro
         assert.ok(openRightItem, "file context menu must expose Open to the right");
         openRightItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, "doc-core-design");
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
+        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
     } finally {
         app.dispose();
     }
@@ -334,7 +340,7 @@ test("app-base splits via dragging a tab onto the right viewport half, restores 
         const coreTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-core-design");
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
         coreTreeItem.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 2);
@@ -358,8 +364,8 @@ test("app-base splits via dragging a tab onto the right viewport half, restores 
         await flushMicrotasks();
 
         assert.equal(appShell.classList.contains("viewport-split"), true);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
-        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
+        assert.equal(documentObject.getElementById("right-doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(documentObject.getElementById("split-viewport-button").hidden, true);
         assert.equal(documentObject.getElementById("close-split-pane-button").hidden, false);
         assert.equal(documentObject.getElementById("right-close-split-pane-button").hidden, false);
@@ -369,7 +375,7 @@ test("app-base splits via dragging a tab onto the right viewport half, restores 
         await flushMicrotasks();
         assert.equal(appShell.classList.contains("viewport-split"), false);
         assert.equal(rightPane.hidden, true);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(documentObject.getElementById("split-viewport-button").hidden, false);
         assert.equal(documentObject.getElementById("close-split-pane-button").hidden, true);
     } finally {

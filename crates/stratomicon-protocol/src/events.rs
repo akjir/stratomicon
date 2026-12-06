@@ -7,7 +7,7 @@ use serde::Serialize;
 use stratomicon_core::{CoreEvent, CoreEventEnvelope};
 
 use crate::config::ConfigScopeDto;
-use crate::documents::IndexStatsDto;
+use crate::entities::IndexStatsDto;
 
 /// Serializable tagged domain event payload streamed over Tauri IPC and HTTP SSE.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -21,39 +21,39 @@ pub enum CoreEventDto {
         /// Target module or plugin configuration scope.
         scope: ConfigScopeDto,
     },
-    /// A new `.nom` document was created and indexed.
+    /// A new `.nom` entity was created and indexed.
     #[serde(rename_all = "camelCase")]
-    DocumentCreated {
-        /// Stable path-independent document identifier.
-        document_id: String,
-        /// Document classification (`note` or `template`).
-        kind: &'static str,
+    EntityCreated {
+        /// Root `<entity_directive>` name of the created entity.
+        entity_directive: String,
+        /// Stable path-independent 10-character Base62 entity identifier.
+        entity_id: String,
         /// Normalized relative `.nom` file path.
         relative_path: String,
     },
-    /// A `.nom` document was deleted from disk and removed from `SQLite`.
+    /// A `.nom` entity was deleted from disk and removed from `SQLite`.
     #[serde(rename_all = "camelCase")]
-    DocumentDeleted {
-        /// Stable identifier of the deleted document.
-        document_id: String,
-        /// Normalized relative path previously occupied by the document.
+    EntityDeleted {
+        /// Stable identifier of the deleted entity.
+        entity_id: String,
+        /// Normalized relative path previously occupied by the entity.
         relative_path: String,
     },
-    /// A `.nom` document moved or renamed while preserving its stable identifier.
+    /// A `.nom` entity moved or renamed while preserving its stable identifier.
     #[serde(rename_all = "camelCase")]
-    DocumentMoved {
-        /// Stable path-independent document identifier.
-        document_id: String,
+    EntityMoved {
+        /// Stable path-independent entity identifier.
+        entity_id: String,
         /// Normalized relative path after moving.
         new_relative_path: String,
         /// Normalized relative path before moving.
         old_relative_path: String,
     },
-    /// An existing `.nom` document was updated and re-indexed.
+    /// An existing `.nom` entity was updated and re-indexed.
     #[serde(rename_all = "camelCase")]
-    DocumentUpdated {
-        /// Stable path-independent document identifier.
-        document_id: String,
+    EntityUpdated {
+        /// Stable path-independent entity identifier.
+        entity_id: String,
         /// Normalized relative `.nom` file path.
         relative_path: String,
     },
@@ -151,36 +151,36 @@ impl From<CoreEvent> for CoreEventDto {
                     name: scope.name().to_owned(),
                 },
             },
-            CoreEvent::DocumentCreated {
-                document_id,
-                kind,
+            CoreEvent::EntityCreated {
+                entity_directive,
+                entity_id,
                 relative_path,
-            } => Self::DocumentCreated {
-                document_id,
-                kind: kind.as_str(),
-                relative_path,
-            },
-            CoreEvent::DocumentDeleted {
-                document_id,
-                relative_path,
-            } => Self::DocumentDeleted {
-                document_id,
+            } => Self::EntityCreated {
+                entity_directive,
+                entity_id,
                 relative_path,
             },
-            CoreEvent::DocumentMoved {
-                document_id,
+            CoreEvent::EntityDeleted {
+                entity_id,
+                relative_path,
+            } => Self::EntityDeleted {
+                entity_id,
+                relative_path,
+            },
+            CoreEvent::EntityMoved {
+                entity_id,
                 new_relative_path,
                 old_relative_path,
-            } => Self::DocumentMoved {
-                document_id,
+            } => Self::EntityMoved {
+                entity_id,
                 new_relative_path,
                 old_relative_path,
             },
-            CoreEvent::DocumentUpdated {
-                document_id,
+            CoreEvent::EntityUpdated {
+                entity_id,
                 relative_path,
-            } => Self::DocumentUpdated {
-                document_id,
+            } => Self::EntityUpdated {
+                entity_id,
                 relative_path,
             },
             CoreEvent::FolderCreated { relative_path } => Self::FolderCreated { relative_path },

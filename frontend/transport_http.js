@@ -9,11 +9,12 @@ import {
     TransportError,
     dispatchTransportCall,
     encodeRelativePathSegments,
+    normalizeActiveSchema,
     normalizeBaseUrl,
     normalizeConfigSnapshot,
     normalizeCoreEventEnvelope,
-    normalizeDocumentDetail,
-    normalizeDocumentList,
+    normalizeEntityDetail,
+    normalizeEntityList,
     normalizeFileHandlerList,
     normalizeFolderList,
     normalizeIndexStats,
@@ -105,9 +106,9 @@ export function createHttpTransport(configuration) {
         async closeWindow() {
             return null;
         },
-        async createDocument(request) {
-            const payload = await sendJson("POST", "/api/documents/create", { request });
-            return normalizeDocumentDetail(payload, "http");
+        async createEntity(request) {
+            const payload = await sendJson("POST", "/api/entities/create", { request });
+            return normalizeEntityDetail(payload, "http");
         },
         async createFolder(relativePath) {
             const payload = await sendJson("POST", "/api/folders/create", { relativePath });
@@ -121,18 +122,22 @@ export function createHttpTransport(configuration) {
             });
             return normalizeVaultMutationResult(payload, "http");
         },
-        async deleteDocument(documentId) {
-            const payload = await sendJson("POST", "/api/documents/delete", { documentId });
+        async deleteEntity(entityId) {
+            const payload = await sendJson("POST", "/api/entities/delete", { entityId });
             return normalizeIndexStats(payload, "http");
+        },
+        async getActiveSchema() {
+            const payload = await sendJson("GET", "/api/schema");
+            return normalizeActiveSchema(payload, "http");
         },
         async getConfig() {
             const payload = await sendJson("GET", "/api/config");
             return normalizeConfigSnapshot(payload, "http");
         },
-        async getDocument(documentId) {
-            const encodedId = encodeURIComponent(String(documentId ?? ""));
-            const payload = await sendJson("GET", `/api/documents/${encodedId}`);
-            return normalizeDocumentDetail(payload, "http");
+        async getEntity(entityId) {
+            const encodedId = encodeURIComponent(String(entityId ?? ""));
+            const payload = await sendJson("GET", `/api/entities/${encodedId}`);
+            return normalizeEntityDetail(payload, "http");
         },
         async getLogs() {
             const payload = await sendJson("GET", "/api/logs");
@@ -163,9 +168,9 @@ export function createHttpTransport(configuration) {
                 pluginId,
             });
         },
-        async listDocuments(filter = {}) {
-            const payload = await sendJson("POST", "/api/documents/list", { filter });
-            return normalizeDocumentList(payload, "http");
+        async listEntities(filter = {}) {
+            const payload = await sendJson("POST", "/api/entities/list", { filter });
+            return normalizeEntityList(payload, "http");
         },
         async listFileHandlers() {
             const payload = await sendJson("GET", "/api/file-handlers");
@@ -200,12 +205,12 @@ export function createHttpTransport(configuration) {
         async minimizeWindow() {
             return null;
         },
-        async moveDocument(documentId, newRelativePath) {
-            const payload = await sendJson("POST", "/api/documents/move", {
-                documentId,
+        async moveEntity(entityId, newRelativePath) {
+            const payload = await sendJson("POST", "/api/entities/move", {
+                entityId,
                 newRelativePath,
             });
-            return normalizeDocumentDetail(payload, "http");
+            return normalizeEntityDetail(payload, "http");
         },
         async moveVault(vaultId, newParentPath) {
             const payload = await sendJson("POST", "/api/vaults/move", {
@@ -383,9 +388,9 @@ export function createHttpTransport(configuration) {
             }
             return `${normalizedBaseUrl}/api/files/raw/${encodedPath}`;
         },
-        async saveDocument(document) {
-            const payload = await sendJson("POST", "/api/documents/save", { document });
-            return normalizeDocumentDetail(payload, "http");
+        async saveEntity(file) {
+            const payload = await sendJson("POST", "/api/entities/save", { file });
+            return normalizeEntityDetail(payload, "http");
         },
         async saveFile() {
             return null;
@@ -394,15 +399,15 @@ export function createHttpTransport(configuration) {
             const payload = await sendJson("POST", "/api/config/save-raw", { rawSource });
             return normalizeConfigSnapshot(payload, "http");
         },
-        async saveRawNom(documentId, rawSource) {
-            const payload = await sendJson("POST", "/api/documents/save-raw", {
-                documentId,
+        async saveRawNom(entityId, rawSource) {
+            const payload = await sendJson("POST", "/api/entities/save-raw", {
+                entityId,
                 rawSource,
             });
-            return normalizeDocumentDetail(payload, "http");
+            return normalizeEntityDetail(payload, "http");
         },
         async saveRawNomFile(relativePath, rawSource) {
-            const payload = await sendJson("POST", "/api/documents/save-raw-file", {
+            const payload = await sendJson("POST", "/api/entities/save-raw-file", {
                 rawSource,
                 relativePath,
             });
@@ -483,7 +488,7 @@ export function createHttpTransport(configuration) {
             return { ...BROWSER_WINDOW_STATE };
         },
         async validateRawNom(rawSource, relativePath = null) {
-            const payload = await sendJson("POST", "/api/documents/validate-raw", {
+            const payload = await sendJson("POST", "/api/entities/validate-raw", {
                 rawSource,
                 relativePath,
             });

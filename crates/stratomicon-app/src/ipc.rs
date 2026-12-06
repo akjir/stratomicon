@@ -10,16 +10,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
     ConfigScope, ConfigValue, CoreApi, CoreError, CorePluginLoadReport, CorePluginWhitelist,
-    CreateDocumentRequest, DocumentFilter, EventCallback, EventSubscriptionId, LogLevel,
-    LogSubsystem, MutationSource, NomDocument, ResolvedSyncRules, RuntimeMode,
-    DEFAULT_SERVER_BIND_ADDRESS,
+    EntityFilter, EventCallback, EventSubscriptionId, LogLevel, LogSubsystem, MutationSource,
+    ResolvedSyncRules, RuntimeMode, DEFAULT_SERVER_BIND_ADDRESS,
 };
 
 use crate::dto::{
-    config_section_to_json, config_value_to_json, json_to_config_value, ConfigScopeDto,
-    ConfigSnapshotDto, CreateDocumentRequestDto, DocumentDetailDto, DocumentFilterDto,
-    DocumentSummaryDto, FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto,
-    LogSnapshotDto, MovedVaultFileDto, NomDocumentDto, OpenedVaultFileDto, PluginDescriptorDto,
+    config_section_to_json, config_value_to_json, json_to_config_value, ActiveSchemaDto,
+    ConfigScopeDto, ConfigSnapshotDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto,
+    EntitySummaryDto, FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto,
+    LogSnapshotDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
     RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
     RuntimeStatusDto, VaultBinaryFileDto, VaultFileEntryDto, VaultMutationResultDto,
     VaultRegistrySnapshotDto, VaultSnapshotDto,
@@ -118,20 +117,21 @@ impl AppState {
         Ok(core.configure_core_plugins_dir_verified(directory, whitelist, excluded_ids)?)
     }
 
-    /// Creates a new `.nom` document in the open vault and returns its resolved detail view.
+    /// Creates a new `.nom` entity in the open vault and returns its resolved detail view.
     ///
     /// # Errors
     ///
-    /// Returns [`IpcError`] when no vault is open, the request is invalid, or persistence fails.
-    pub fn create_document(
+    /// Returns [`IpcError`] when no vault is open, the request fails Layer 1 or matched Layer 2
+    /// `Error` validation, or persistence fails.
+    pub fn create_entity(
         &self,
-        request_dto: CreateDocumentRequestDto,
-    ) -> Result<DocumentDetailDto, IpcError> {
-        let request = CreateDocumentRequest::try_from(request_dto)?;
+        request_dto: CreateEntityRequestDto,
+    ) -> Result<EntityDetailDto, IpcError> {
+        let request = request_dto.try_into_core()?;
         let mut core = self.lock_core()?;
         let detail =
-            core.with_mutation_source(MutationSource::Ui, |api| api.create_document(&request))?;
-        Ok(DocumentDetailDto::from(detail))
+            core.with_mutation_source(MutationSource::Ui, |api| api.create_entity(&request))?;
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Creates a new folder inside the open vault and returns the refreshed folder list.
@@ -162,16 +162,26 @@ impl AppState {
         Ok(VaultMutationResultDto::from(result))
     }
 
-    /// Deletes a `.nom` document from disk and returns refreshed index statistics.
+    /// Deletes a `.nom` entity from disk and returns refreshed index statistics.
     ///
     /// # Errors
     ///
-    /// Returns [`IpcError`] when no vault is open, the document is missing, or deletion fails.
-    pub fn delete_document(&self, document_id: &str) -> Result<IndexStatsDto, IpcError> {
+    /// Returns [`IpcError`] when no vault is open, the entity is missing, or deletion fails.
+    pub fn delete_entity(&self, entity_id: &str) -> Result<IndexStatsDto, IpcError> {
         let mut core = self.lock_core()?;
         let stats =
-            core.with_mutation_source(MutationSource::Ui, |api| api.delete_document(document_id))?;
+            core.with_mutation_source(MutationSource::Ui, |api| api.delete_entity(entity_id))?;
         Ok(IndexStatsDto::from(stats))
+    }
+
+    /// Returns the read-only active `STRAT-RULESET 0.5.0` schema across all active plugin rulesets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn get_active_schema(&self) -> Result<ActiveSchemaDto, IpcError> {
+        let core = self.lock_core()?;
+        Ok(ActiveSchemaDto::from(core.ruleset_registry()))
     }
 
     /// Returns the complete active `config.nom` snapshot across module and plugin scopes.
@@ -184,15 +194,15 @@ impl AppState {
         Ok(ConfigSnapshotDto::from(core.get_config()))
     }
 
-    /// Loads one document together with live backlinks, outgoing links, and evaluated query blocks.
+    /// Loads one `.nom` entity together with live backlinks, outgoing links, and Layer 2 validation.
     ///
     /// # Errors
     ///
-    /// Returns [`IpcError`] when no vault is open or the document cannot be loaded.
-    pub fn get_document(&self, document_id: &str) -> Result<DocumentDetailDto, IpcError> {
+    /// Returns [`IpcError`] when no vault is open or the entity cannot be loaded.
+    pub fn get_entity(&self, entity_id: &str) -> Result<EntityDetailDto, IpcError> {
         let core = self.lock_core()?;
-        let detail = core.get_document(document_id)?;
-        Ok(DocumentDetailDto::from(detail))
+        let detail = core.get_entity(entity_id)?;
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Returns the complete diagnostic log snapshot for host UI consumers.
@@ -260,22 +270,19 @@ impl AppState {
         })?)
     }
 
-    /// Lists or searches indexed documents matching `filter_dto`.
+    /// Lists or searches indexed `.nom` entities matching `filter_dto`.
     ///
     /// # Errors
     ///
     /// Returns [`IpcError`] when no vault is open or filtering fails.
-    pub fn list_documents(
+    pub fn list_entities(
         &self,
-        filter_dto: DocumentFilterDto,
-    ) -> Result<Vec<DocumentSummaryDto>, IpcError> {
-        let filter = DocumentFilter::try_from(filter_dto)?;
+        filter_dto: EntityFilterDto,
+    ) -> Result<Vec<EntitySummaryDto>, IpcError> {
+        let filter = EntityFilter::from(filter_dto);
         let core = self.lock_core()?;
-        let summaries = core.list_documents(&filter)?;
-        Ok(summaries
-            .into_iter()
-            .map(DocumentSummaryDto::from)
-            .collect())
+        let summaries = core.list_entities(&filter)?;
+        Ok(summaries.into_iter().map(EntitySummaryDto::from).collect())
     }
 
     /// Lists local file handling preferences for all known non-`.nom` extensions.
@@ -398,21 +405,21 @@ impl AppState {
         }
     }
 
-    /// Moves or renames a `.nom` file on disk while preserving its stable document ID.
+    /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID.
     ///
     /// # Errors
     ///
     /// Returns [`IpcError`] when no vault is open, the path is unsafe, or moving fails.
-    pub fn move_document(
+    pub fn move_entity(
         &self,
-        document_id: &str,
+        entity_id: &str,
         new_relative_path: &str,
-    ) -> Result<DocumentDetailDto, IpcError> {
+    ) -> Result<EntityDetailDto, IpcError> {
         let mut core = self.lock_core()?;
         let detail = core.with_mutation_source(MutationSource::Ui, |api| {
-            api.move_document(document_id, new_relative_path)
+            api.move_entity(entity_id, new_relative_path)
         })?;
-        Ok(DocumentDetailDto::from(detail))
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Moves a registered vault directory into `new_parent_path` preserving its stable vault ID.
@@ -837,20 +844,16 @@ impl AppState {
         Ok(ConfigSnapshotDto::from(snapshot))
     }
 
-    /// Saves a structured `.nom` document to disk and updates the `SQLite` index.
+    /// Saves a structured `.nom` entity AST to disk and updates the `SQLite` index.
     ///
     /// # Errors
     ///
-    /// Returns [`IpcError`] when validation, serialization, or disk persistence fails.
-    pub fn save_document(
-        &self,
-        document_dto: NomDocumentDto,
-    ) -> Result<DocumentDetailDto, IpcError> {
-        let document = NomDocument::try_from(document_dto)?;
+    /// Returns [`IpcError`] when Layer 1, matched Layer 2 `Error`, reconciliation, or persistence fails.
+    pub fn save_entity(&self, file_dto: NomFileDto) -> Result<EntityDetailDto, IpcError> {
+        let file = file_dto.try_into_core()?;
         let mut core = self.lock_core()?;
-        let detail =
-            core.with_mutation_source(MutationSource::Ui, |api| api.save_document(&document))?;
-        Ok(DocumentDetailDto::from(detail))
+        let detail = core.with_mutation_source(MutationSource::Ui, |api| api.save_entity(&file))?;
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Parses and atomically persists raw `config.nom` text.
@@ -866,21 +869,21 @@ impl AppState {
         Ok(ConfigSnapshotDto::from(snapshot))
     }
 
-    /// Parses and saves raw `.nom` text directly, preserving document identity.
+    /// Parses and saves raw `.nom` text directly, preserving entity identity.
     ///
     /// # Errors
     ///
     /// Returns [`IpcError`] on syntax errors, mismatched IDs, or disk persistence failures.
     pub fn save_raw_nom(
         &self,
-        document_id: &str,
+        entity_id: &str,
         raw_source: &str,
-    ) -> Result<DocumentDetailDto, IpcError> {
+    ) -> Result<EntityDetailDto, IpcError> {
         let mut core = self.lock_core()?;
         let detail = core.with_mutation_source(MutationSource::Ui, |api| {
-            api.save_raw_nom(document_id, raw_source)
+            api.save_raw_nom(entity_id, raw_source)
         })?;
-        Ok(DocumentDetailDto::from(detail))
+        Ok(EntityDetailDto::from(detail))
     }
 
     /// Saves raw `.nom` text to an existing vault `.nom` file even when syntax or validation fails.
@@ -1218,9 +1221,12 @@ mod tests {
             Value::String("state_unavailable".into())
         );
 
-        let syntax_error = IpcError::Core(CoreError::NomUnexpectedToken { line: 7 });
-        let syntax_json =
-            serde_json::to_value(&syntax_error).expect("NomUnexpectedToken must serialize");
+        let syntax_error = IpcError::Core(CoreError::NomBase(stratomicon_core::NomBaseError::new(
+            stratomicon_core::NomBaseErrorCode::UnexpectedToken,
+            7,
+            1,
+        )));
+        let syntax_json = serde_json::to_value(&syntax_error).expect("NomBase must serialize");
         assert_eq!(
             syntax_json["code"],
             Value::String("nom_unexpected_token".into())
@@ -1234,14 +1240,33 @@ mod tests {
         );
     }
 
+    fn repo_core_plugins_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("core")
+    }
+
     #[test]
     fn app_state_executes_full_vault_crud_move_raw_and_rebuild_flow() {
         let temp_vault = unique_temp_vault("flow");
         let state = AppState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&repo_core_plugins_dir())
+            .expect("core plugins must load");
+
+        let schema = state
+            .get_active_schema()
+            .expect("get_active_schema must succeed");
+        assert!(schema
+            .entity_rules
+            .iter()
+            .any(|rule| rule.directive == "document"));
 
         assert_eq!(
             state
-                .list_documents(DocumentFilterDto::default())
+                .list_entities(EntityFilterDto::default())
                 .expect_err("unopened vault must fail")
                 .code(),
             "vault_not_open"
@@ -1250,7 +1275,7 @@ mod tests {
         let snapshot = state
             .open_vault(temp_vault.to_str().expect("utf8 path"), true)
             .expect("open_vault must seed and index");
-        assert!(snapshot.stats.document_count >= 6);
+        assert!(snapshot.stats.entity_count >= 6);
         assert!(snapshot.folders.contains(&"projects".to_owned()));
 
         let created_folders = state
@@ -1270,67 +1295,62 @@ mod tests {
         );
 
         let created = state
-            .create_document(CreateDocumentRequestDto {
-                kind: Some("note".into()),
+            .create_entity(CreateEntityRequestDto {
+                blocks: Vec::new(),
+                directive: "document".into(),
+                fields: vec![
+                    crate::dto::NomFieldDto {
+                        arguments: vec![crate::dto::NomArgTokenDto::Bare("0.1.0".into())],
+                        name: "doc_spec".into(),
+                    },
+                    crate::dto::NomFieldDto {
+                        arguments: vec![crate::dto::NomArgTokenDto::Bare("8tPlT4sK1b".into())],
+                        name: "template".into(),
+                    },
+                ],
                 relative_path: Some("notes/IPC Demo.nom".into()),
-                template_id: Some("tpl-task".into()),
-                title: String::new(),
+                title: "IPC Demo".into(),
             })
-            .expect("create_document must succeed");
+            .expect("create_entity must succeed");
         assert_eq!(created.relative_path, "notes/IPC Demo.nom");
         assert_eq!(created.title, "IPC Demo");
 
-        let mut edited = created.document.clone();
-        edited.blocks.push(crate::dto::NomBlockDto {
-            id: "blk-ipc-note".into(),
-            payload: crate::dto::BlockPayloadDto::Text {
-                body: "Updated IPC **body** linking [[doc-welcome]]".into(),
-            },
+        let mut edited = created.file.clone();
+        edited.entity.blocks.push(crate::dto::NomBlockDto {
+            children: vec![crate::dto::NomBlockMemberDto::Field(
+                crate::dto::NomFieldDto {
+                    arguments: vec![crate::dto::NomArgTokenDto::Quoted(
+                        "Updated IPC **body** linking [[4wElC0mE1a]]".into(),
+                    )],
+                    name: "body".into(),
+                },
+            )],
+            directive: "text".into(),
+            id: "b1IpCn".into(),
+            modified: None,
         });
-        let saved = state
-            .save_document(edited)
-            .expect("save_document must succeed");
+        let saved = state.save_entity(edited).expect("save_entity must succeed");
         assert!(saved.raw_nom.contains("Updated IPC **body**"));
         assert!(!saved.raw_nom.contains("\n    title "));
 
         let moved = state
-            .move_document(&saved.document.id, "archive/IPC Renamed.nom")
-            .expect("move_document must succeed");
+            .move_entity(&saved.file.entity.id, "archive/IPC Renamed.nom")
+            .expect("move_entity must succeed");
         assert_eq!(moved.relative_path, "archive/IPC Renamed.nom");
         assert_eq!(moved.title, "IPC Renamed");
 
         let raw_saved = state
-            .save_raw_nom(&moved.document.id, &moved.raw_nom)
+            .save_raw_nom(&moved.file.entity.id, &moved.raw_nom)
             .expect("save_raw_nom must succeed");
-        assert_eq!(raw_saved.document.id, moved.document.id);
+        assert_eq!(raw_saved.file.entity.id, moved.file.entity.id);
 
         let rebuilt = state.rebuild_index().expect("rebuild_index must succeed");
-        assert_eq!(rebuilt.document_count, snapshot.stats.document_count + 1);
+        assert_eq!(rebuilt.entity_count, snapshot.stats.entity_count + 1);
 
         let after_delete = state
-            .delete_document(&moved.document.id)
-            .expect("delete_document must succeed");
-        assert_eq!(after_delete.document_count, snapshot.stats.document_count);
-
-        let task_before_template_edit = state
-            .get_document("doc-task-move-test")
-            .expect("starter task note must load")
-            .document;
-        let mut template = state
-            .get_document("tpl-task")
-            .expect("starter template must load")
-            .document;
-        template.blocks.reverse();
-        let saved_template = state
-            .save_document(template)
-            .expect("saving reordered template over IPC must succeed");
-        assert_eq!(saved_template.document.blocks[0].id, "tpl-blk-notes");
-
-        let task_after_template_edit = state
-            .get_document("doc-task-move-test")
-            .expect("starter task note must stay unchanged after template edit")
-            .document;
-        assert_eq!(task_after_template_edit, task_before_template_edit);
+            .delete_entity(&moved.file.entity.id)
+            .expect("delete_entity must succeed");
+        assert_eq!(after_delete.entity_count, snapshot.stats.entity_count);
 
         let _ = fs::remove_dir_all(&temp_vault);
     }
@@ -1444,14 +1464,9 @@ mod tests {
 
         let temp_vault = unique_temp_vault("embedded-server");
         let config_path = temp_vault.join(".stratomicon").join("config.nom");
-        let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("plugins")
-            .join("core");
         let state = AppState::new(RuntimeMode::LocalVault);
         state
-            .configure_core_plugins_dir(&core_plugins)
+            .configure_core_plugins_dir(&repo_core_plugins_dir())
             .expect("core plugins must load");
         let _ = state
             .configure_config_path(&config_path)
@@ -1460,13 +1475,13 @@ mod tests {
             .open_vault(temp_vault.to_str().expect("utf8 path"), true)
             .expect("vault must open");
 
-        // Configure ephemeral loopback port and verify auto_start = false stays stopped
+        let server_scope = ConfigScopeDto {
+            kind: "module".into(),
+            name: "server".into(),
+        };
         let _ = state
             .set_config_option(
-                ConfigScopeDto {
-                    kind: "module".into(),
-                    name: "server".into(),
-                },
+                server_scope.clone(),
                 "bind_address",
                 &serde_json::json!("127.0.0.1:0"),
             )
@@ -1477,16 +1492,8 @@ mod tests {
             .is_none());
         assert_eq!(state.get_server_status().expect("status").state, "stopped");
 
-        // Enable auto_start and verify embedded server starts automatically
         let _ = state
-            .set_config_option(
-                ConfigScopeDto {
-                    kind: "module".into(),
-                    name: "server".into(),
-                },
-                "auto_start",
-                &serde_json::json!(true),
-            )
+            .set_config_option(server_scope, "auto_start", &serde_json::json!(true))
             .expect("auto_start must persist");
         let auto_status = state
             .maybe_auto_start_server()
@@ -1499,15 +1506,21 @@ mod tests {
             .as_deref()
             .expect("listen address must be present");
 
-        // Send a real MCP tools/call over TCP to create a .nom document and confirm AppState sees it live!
+        // Send a real MCP tools/call over TCP to create a .nom entity and confirm AppState sees it live.
         let mcp_body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "create_document",
+                "name": "create_entity",
                 "arguments": {
-                    "relativePath": "notes/Created via embedded MCP.nom"
+                    "directive": "document",
+                    "relativePath": "notes/Created via embedded MCP.nom",
+                    "title": "Created via embedded MCP",
+                    "fields": [
+                        { "name": "doc_spec", "arguments": [{ "kind": "bare", "value": "0.1.0" }] }
+                    ],
+                    "blocks": []
                 }
             }
         })
@@ -1529,17 +1542,17 @@ mod tests {
             "expected HTTP 200 from embedded MCP server: {raw_reply}"
         );
 
-        // Live shared CoreApi proof: AppState immediately sees the document created via HTTP MCP!
-        let docs = state
-            .list_documents(DocumentFilterDto {
+        // Live shared CoreApi proof: AppState immediately sees the entity created via HTTP MCP.
+        let entities = state
+            .list_entities(EntityFilterDto {
                 search_query: Some("Created via embedded MCP".into()),
-                ..DocumentFilterDto::default()
+                ..EntityFilterDto::default()
             })
-            .expect("AppState list_documents must succeed");
+            .expect("AppState list_entities must succeed");
         assert_eq!(
-            docs.len(),
+            entities.len(),
             1,
-            "document created via embedded MCP must immediately appear in AppState"
+            "entity created via embedded MCP must immediately appear in AppState"
         );
 
         verify_app_state_plugin_config_isolation(&state);
@@ -1698,7 +1711,7 @@ mod tests {
         fs::create_dir_all(&ext_dir).expect("external plugin dir");
         fs::write(
             ext_dir.join("plugin.nom"),
-            "NOM 1.0.0\n\nplugin 1eXtToOl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-tool\n    name \"External Tool\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
+            "NOM 1.0.0\n\nplugin 1eXtToOl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-tool\n    name \"External Tool\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
         )
         .expect("write external plugin manifest");
 
@@ -1786,13 +1799,14 @@ mod tests {
             .open_vault(vault_dir.to_str().expect("utf8"), true)
             .expect("open vault");
         let created = state
-            .create_document(CreateDocumentRequestDto {
-                kind: Some("note".to_owned()),
+            .create_entity(CreateEntityRequestDto {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields: Vec::new(),
                 relative_path: Some("notes/ui-note.nom".to_owned()),
-                template_id: None,
                 title: "UI Note".to_owned(),
             })
-            .expect("create doc via UI IPC");
+            .expect("create entity via UI IPC");
         let closed = state.close_vault().expect("close vault via UI IPC");
         assert_eq!(closed.vault_state, "closed");
         assert!(closed.vault_epoch >= 2);
@@ -1802,8 +1816,8 @@ mod tests {
             dto.source == "ui"
                 && matches!(
                     &dto.event,
-                    crate::dto::CoreEventDto::DocumentCreated { document_id, .. }
-                        if document_id == &created.document.id
+                    crate::dto::CoreEventDto::EntityCreated { entity_id, .. }
+                        if entity_id == &created.file.entity.id
                 )
         }));
         assert!(events.iter().any(|dto| {
@@ -2142,7 +2156,7 @@ mod tests {
             renamed_json["newRelativePath"],
             Value::String("initiatives".into())
         );
-        assert_eq!(renamed_json["movedDocumentCount"], Value::from(1));
+        assert_eq!(renamed_json["movedEntityCount"], Value::from(1));
         assert!(renamed_json["folders"]
             .as_array()
             .expect("folders array")
@@ -2197,16 +2211,19 @@ mod tests {
         let workspace = unique_temp_vault("invalid-nom-ipc");
         let vault_dir = workspace.join("vault");
         let state = AppState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&repo_core_plugins_dir())
+            .expect("core plugins must load");
         let snapshot = state
             .open_vault(vault_dir.to_str().expect("utf8 path"), true)
             .expect("open seeded vault");
-        let target_doc = snapshot.documents[0].clone();
+        let target_entity = snapshot.entities[0].clone();
         let original = state
-            .get_document(&target_doc.id)
-            .expect("load seeded document");
+            .get_entity(&target_entity.id)
+            .expect("load seeded entity");
 
         let broken_source =
-            "document \"doc-broken\" {\n  kind \"note\"\n  block \"blk-1\" text {\n    body \"unterminated\n  }\n}\n";
+            "NOM 1.0.0\n\ndocument 4bRoKeN001 2026-12-06T00:00:00Z {\n    text b1 2026-12-06T00:00:00Z {\n        body \"unterminated\n    }\n}\n";
         let validation = state
             .validate_raw_nom(Some(&original.relative_path), broken_source)
             .expect("validate_raw_nom must succeed");
@@ -2214,7 +2231,7 @@ mod tests {
         let diag = validation
             .diagnostic
             .expect("broken source must report diagnostic");
-        assert_eq!(diag.start_line, 4);
+        assert_eq!(diag.start_line, 5);
 
         let saved_invalid = state
             .save_raw_nom_file(&original.relative_path, broken_source)
@@ -2222,7 +2239,7 @@ mod tests {
         let saved_json =
             serde_json::to_value(&saved_invalid).expect("serialize RawNomSaveResultDto");
         assert_eq!(saved_json["status"], Value::String("invalid".into()));
-        assert_eq!(saved_json["diagnostic"]["startLine"], Value::from(4));
+        assert_eq!(saved_json["diagnostic"]["startLine"], Value::from(5));
 
         let reopened = state
             .open_vault_file(&original.relative_path, None)
@@ -2237,8 +2254,8 @@ mod tests {
         let recovered_json = serde_json::to_value(&recovered).expect("serialize recovered result");
         assert_eq!(recovered_json["status"], Value::String("valid".into()));
         assert_eq!(
-            recovered_json["detail"]["document"]["id"],
-            Value::String(original.document.id)
+            recovered_json["detail"]["file"]["entity"]["id"],
+            Value::String(original.file.entity.id)
         );
 
         let _ = fs::remove_dir_all(&workspace);

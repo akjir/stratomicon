@@ -13,6 +13,11 @@ import {
     renderRawTextFileView,
 } from "./file_views.js";
 import {
+    mountNomPluginElement,
+    resolveBlockHandler,
+    resolveEntityHandler,
+} from "./nom_plugin_views.js";
+import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
     createScopedPluginTransport,
@@ -162,6 +167,7 @@ export function createShellPluginManager(context) {
             isPanelAvailable: (side) => isPanelAvailable(side),
             isPanelOpen: (side) => (side === "left" ? state.leftPanelOpen : state.rightPanelOpen),
             isViewportSplit: () => state.viewportSplit,
+            nomViews: buildNomViewsApi(context),
             on(eventName, handler) {
                 return trackDisposer(on(eventName, handler));
             },
@@ -427,6 +433,82 @@ function buildFileViewsApi(plugin, state, settingsController, emit) {
 }
 
 /**
+ * Builds the frozen `shell.nomViews` capability helper resolving and mounting `STRAT-PLUGIN 0.3.0`
+ * `entity_handler` and `block_handler` Web Components with strict per-plugin scoping.
+ * @param {ShellPluginManagerContext} context Shell plugin manager context.
+ * @returns {Readonly<ShellNomViewsApi>}
+ */
+function buildNomViewsApi(context) {
+    const { globalObject, importPluginModule, state } = context;
+
+    const getActivePlugins = () => state.pluginDescriptors.values();
+    const isPluginActiveNow = (targetPluginId) =>
+        Boolean(state.pluginDescriptors.get(targetPluginId)?.active);
+
+    return Object.freeze({
+        mountBlockView(container, entityDirective, blockDirective, nomContext, mountOptions = {}) {
+            const match = resolveBlockHandler(getActivePlugins(), entityDirective, blockDirective);
+            if (match === null) {
+                return Promise.resolve(null);
+            }
+            const capturedEpoch = Number.isFinite(nomContext?.vaultEpoch)
+                ? nomContext.vaultEpoch
+                : null;
+            return mountNomPluginElement(container, match, nomContext, {
+                globalObject: mountOptions.globalObject ?? globalObject,
+                importModule: mountOptions.importModule ?? importPluginModule,
+                isCurrentEpoch:
+                    mountOptions.isCurrentEpoch ??
+                    (() => capturedEpoch === null || state.activeVaultEpoch === capturedEpoch),
+                isPluginActive: isPluginActiveNow,
+                transport: state.transport ?? mountOptions.transport,
+            });
+        },
+        mountEntityView(container, entityDirective, nomContext, mountOptions = {}) {
+            const match = resolveEntityHandler(getActivePlugins(), entityDirective);
+            if (match === null) {
+                return Promise.resolve(null);
+            }
+            const capturedEpoch = Number.isFinite(nomContext?.vaultEpoch)
+                ? nomContext.vaultEpoch
+                : null;
+            return mountNomPluginElement(container, match, nomContext, {
+                globalObject: mountOptions.globalObject ?? globalObject,
+                importModule: mountOptions.importModule ?? importPluginModule,
+                isCurrentEpoch:
+                    mountOptions.isCurrentEpoch ??
+                    (() => capturedEpoch === null || state.activeVaultEpoch === capturedEpoch),
+                isPluginActive: isPluginActiveNow,
+                transport: state.transport ?? mountOptions.transport,
+            });
+        },
+        resolveBlockHandler(entityDirective, blockDirective) {
+            const match = resolveBlockHandler(getActivePlugins(), entityDirective, blockDirective);
+            if (match === null) {
+                return null;
+            }
+            return Object.freeze({
+                handler: Object.freeze({ ...match.handler }),
+                matchedWildcard: match.matchedWildcard,
+                origin: match.plugin.origin,
+                pluginId: match.plugin.id,
+            });
+        },
+        resolveEntityHandler(entityDirective) {
+            const match = resolveEntityHandler(getActivePlugins(), entityDirective);
+            if (match === null) {
+                return null;
+            }
+            return Object.freeze({
+                handler: Object.freeze({ ...match.handler }),
+                origin: match.plugin.origin,
+                pluginId: match.plugin.id,
+            });
+        },
+    });
+}
+
+/**
  * Creates the `registerPanelFooter` handler bound to a single plugin ID.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {string} pluginId Verified plugin identifier.
@@ -441,6 +523,7 @@ function createPanelFooterRegistrar(context, pluginId) {
         container.setAttribute("data-plugin-id", pluginId);
         container.setAttribute("data-footer-item-id", spec.id);
         const cleanup = runMount(spec.mount, container);
+        /** @type {ShellSlotItemEntry} */
         const entry = {
             container,
             id: spec.id,
@@ -589,6 +672,7 @@ function createTitlebarItemRegistrar(context, pluginId) {
         container.className = "titlebar-plugin-item";
         container.setAttribute("data-plugin-id", pluginId);
         const cleanup = runMount(spec.mount, container);
+        /** @type {ShellSlotItemEntry} */
         const entry = {
             container,
             id: spec.id,

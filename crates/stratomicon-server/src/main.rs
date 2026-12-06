@@ -31,11 +31,20 @@ async fn main() {
     }
 }
 
-/// Resolves the bundled Core plugins directory from explicit config or workspace fallback.
+/// Resolves the bundled Core plugins directory from explicit config, binary sibling, or workspace fallback.
 fn resolve_core_plugins_dir(explicit: Option<&PathBuf>) -> Option<PathBuf> {
     if let Some(directory) = explicit {
         if directory.is_dir() {
             return Some(directory.clone());
+        }
+    }
+
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let adjacent = exe_dir.join("plugins").join("core");
+            if adjacent.is_dir() {
+                return Some(adjacent);
+            }
         }
     }
 
@@ -118,8 +127,8 @@ async fn try_run() -> Result<(), ServerError> {
         let vault_str = vault_path.to_string_lossy();
         let snapshot = state.open_vault(Some(&vault_str), seed_if_empty)?;
         eprintln!(
-            "[info][core] Opened vault ({} documents, {} files).",
-            snapshot.stats.document_count,
+            "[info][core] Opened vault ({} entities, {} files).",
+            snapshot.stats.entity_count,
             snapshot.files.len()
         );
     }

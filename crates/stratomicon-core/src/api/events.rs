@@ -79,30 +79,31 @@ impl CoreApi {
     ) -> ExternalFileReconcileOutcome {
         match reconciled {
             ExternalNomReconcile::Created {
-                document_id,
-                kind,
+                entity_directive,
+                entity_id,
                 relative_path,
             } => {
-                self.emit_event(CoreEvent::DocumentCreated {
-                    document_id: document_id.clone(),
-                    kind,
+                self.emit_event(CoreEvent::EntityCreated {
+                    entity_directive: entity_directive.clone(),
+                    entity_id: entity_id.clone(),
                     relative_path: relative_path.clone(),
                 });
-                ExternalFileReconcileOutcome::DocumentCreated {
-                    document_id,
+                ExternalFileReconcileOutcome::EntityCreated {
+                    entity_directive,
+                    entity_id,
                     relative_path,
                 }
             }
             ExternalNomReconcile::Deleted {
-                document_id,
+                entity_id,
                 relative_path,
             } => {
-                self.emit_event(CoreEvent::DocumentDeleted {
-                    document_id: document_id.clone(),
+                self.emit_event(CoreEvent::EntityDeleted {
+                    entity_id: entity_id.clone(),
                     relative_path: relative_path.clone(),
                 });
-                ExternalFileReconcileOutcome::DocumentDeleted {
-                    document_id,
+                ExternalFileReconcileOutcome::EntityDeleted {
+                    entity_id,
                     relative_path,
                 }
             }
@@ -117,32 +118,32 @@ impl CoreApi {
                 }
             }
             ExternalNomReconcile::Moved {
-                document_id,
+                entity_id,
                 new_relative_path,
                 old_relative_path,
             } => {
-                self.emit_event(CoreEvent::DocumentMoved {
-                    document_id: document_id.clone(),
+                self.emit_event(CoreEvent::EntityMoved {
+                    entity_id: entity_id.clone(),
                     new_relative_path: new_relative_path.clone(),
                     old_relative_path: old_relative_path.clone(),
                 });
-                ExternalFileReconcileOutcome::DocumentMoved {
-                    document_id,
+                ExternalFileReconcileOutcome::EntityMoved {
+                    entity_id,
                     new_relative_path,
                     old_relative_path,
                 }
             }
             ExternalNomReconcile::Unchanged => ExternalFileReconcileOutcome::Unchanged,
             ExternalNomReconcile::Updated {
-                document_id,
+                entity_id,
                 relative_path,
             } => {
-                self.emit_event(CoreEvent::DocumentUpdated {
-                    document_id: document_id.clone(),
+                self.emit_event(CoreEvent::EntityUpdated {
+                    entity_id: entity_id.clone(),
                     relative_path: relative_path.clone(),
                 });
-                ExternalFileReconcileOutcome::DocumentUpdated {
-                    document_id,
+                ExternalFileReconcileOutcome::EntityUpdated {
+                    entity_id,
                     relative_path,
                 }
             }
@@ -157,7 +158,10 @@ impl CoreApi {
         let validated = RelativeVaultPath::parse(relative_path)?;
         if validated.as_str().ends_with(NOM_EXTENSION) {
             let nom_path = RelativeNomPath::parse(validated.as_str())?;
-            let reconciled = self.vault_mut()?.reconcile_external_nom_file(&nom_path)?;
+            let reconciled = {
+                let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
+                vault.reconcile_external_nom_file(&nom_path, &self.rulesets)?
+            };
             return Ok(self.emit_reconciled_nom_outcome(reconciled));
         }
 

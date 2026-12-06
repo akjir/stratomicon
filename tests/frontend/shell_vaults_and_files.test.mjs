@@ -9,7 +9,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import {
+    WELCOME_ENTITY_ID,
+    createAppBasePluginDescriptor,
+    createDefaultActiveSchema,
+    makeBlock,
+} from "./helpers/app_base_harness.mjs";
+import {
+    MockElement,
+    createMockDocumentFromIndexHtml,
+    flushMicrotasks,
+} from "./helpers/mock_dom.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("Obsidian-style vault switcher popover, Manage vaults popup, logo, language placeholder, and 3-dot vault options work end-to-end", async () => {
@@ -40,15 +50,15 @@ test("Obsidian-style vault switcher popover, Manage vaults popup, logo, language
         vaults: structuredClone(vaults),
     });
     const buildSnapshot = (vaultPath) => ({
-        documents: [],
+        entities: [],
         files: [],
         folders: [],
         stats: {
             blockCount: 0,
             brokenLinkCount: 0,
-            documentCount: 0,
+            entityCount: 0,
+            entityCountsByDirective: {},
             linkCount: 0,
-            templateCount: 0,
         },
         vaultPath,
     });
@@ -474,25 +484,40 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
 
     const welcomeDetail = {
         backlinks: [],
-        document: {
-            blocks: [{ body: "Hello world", id: "blk-1", type: "text" }],
-            id: "doc-welcome",
-            kind: "note",
-            tags: [],
-            templateId: null,
+        file: {
+            deleted: [],
+            entity: {
+                blocks: [
+                    makeBlock("text", "tXt1", [
+                        { arguments: [{ kind: "quoted", value: "Hello world" }], name: "body" },
+                    ]),
+                ],
+                directive: "document",
+                fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                id: WELCOME_ENTITY_ID,
+                modified: "2026-12-06T00:00:00Z",
+            },
+            nomVersion: "1.0.0",
         },
         outgoingLinks: [],
-        queryResults: [],
-        rawNom: 'document "doc-welcome" {\n    kind "note"\n}\n',
+        rawNom: `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`,
         relativePath: "Welcome.nom",
+        rulesetErrors: [],
         stats: {
             blockCount: 1,
             brokenLinkCount: 0,
-            documentCount: 1,
+            entityCount: 1,
+            entityCountsByDirective: { document: 1 },
             linkCount: 0,
-            templateCount: 0,
         },
         title: "Welcome",
+        validation: {
+            diagnostics: [],
+            entityStatus: { kind: "matched", ruleId: "dOc1", rulesetId: "dOcRulE001" },
+            hasErrors: false,
+            isConformant: true,
+            truncated: false,
+        },
     };
 
     const pluginModules = new Map([
@@ -508,18 +533,21 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
     ]);
 
     const transport = createSkeletonTransport({
-        async getDocument() {
+        async getActiveSchema() {
+            return createDefaultActiveSchema();
+        },
+        async getEntity() {
             return welcomeDetail;
         },
-        async listDocuments() {
+        async listEntities() {
             return [
                 {
                     blockCount: 1,
-                    id: "doc-welcome",
-                    kind: "note",
+                    directive: "document",
+                    fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                    id: WELCOME_ENTITY_ID,
+                    modified: "2026-12-06T00:00:00Z",
                     relativePath: "Welcome.nom",
-                    tags: [],
-                    templateId: null,
                     titlePlain: "Welcome",
                 },
             ];
@@ -532,21 +560,7 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
         },
         async listPlugins() {
             return [
-                {
-                    active: true,
-                    description: "Core workspace",
-                    enabled: true,
-                    fileHandlers: [],
-                    id: "app-base",
-                    name: "Stratomicon Base",
-                    origin: "core",
-                    permissions: ["config:read", "config:write", "file:read", "file:write"],
-                    required: true,
-                    riskLevel: "low",
-                    status: "active",
-                    ui: { entry: "ui/app-base.js", styles: null, tagName: null },
-                    uiSlots: [{ id: "nom-workspace", region: "viewport" }],
-                },
+                createAppBasePluginDescriptor(),
                 {
                     active: true,
                     description: "External viewer",
@@ -566,21 +580,24 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
         async listVaultFiles() {
             return [
                 {
-                    documentId: "doc-welcome",
+                    entityDirective: "document",
+                    entityId: WELCOME_ENTITY_ID,
                     fileName: "Welcome.nom",
                     isNom: true,
                     relativePath: "Welcome.nom",
                     sizeBytes: 42,
                 },
                 {
-                    documentId: null,
+                    entityDirective: null,
+                    entityId: null,
                     fileName: "spec.pdf",
                     isNom: false,
                     relativePath: "notes/daily/spec.pdf",
                     sizeBytes: 1024,
                 },
                 {
-                    documentId: null,
+                    entityDirective: null,
+                    entityId: null,
                     fileName: "archive.bin",
                     isNom: false,
                     relativePath: "notes/daily/archive.bin",
@@ -597,7 +614,7 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
         },
         async openVault(rawPath) {
             return {
-                documents: await this.listDocuments(),
+                entities: await this.listEntities(),
                 files: await this.listVaultFiles(),
                 folders: await this.listFolders(),
                 stats: welcomeDetail.stats,
@@ -652,7 +669,9 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
     const app = mountApp({
         documentObject: doc,
         globalObject: {
+            HTMLElement: MockElement,
             addEventListener() {},
+            customElements: doc.customElements,
             innerHeight: 860,
             innerWidth: 1344,
             removeEventListener() {},
@@ -756,15 +775,15 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
 
 test("startup with no selected vault opens Manage vaults dialog in Obsidian-style required mode and supports create or open folder", async () => {
     const createEmptySnapshot = (vaultPath) => ({
-        documents: [],
+        entities: [],
         files: [],
         folders: [],
         stats: {
             blockCount: 0,
             brokenLinkCount: 0,
-            documentCount: 0,
+            entityCount: 0,
+            entityCountsByDirective: {},
             linkCount: 0,
-            templateCount: 0,
         },
         vaultPath,
     });
@@ -947,15 +966,15 @@ test("startup with no selected vault opens Manage vaults dialog in Obsidian-styl
 
 test("startup opens saved active vault when present and opens required Manage vaults dialog when missing or closed", async () => {
     const createEmptySnapshot = (vaultPath) => ({
-        documents: [],
+        entities: [],
         files: [],
         folders: [],
         stats: {
             blockCount: 0,
             brokenLinkCount: 0,
-            documentCount: 0,
+            entityCount: 0,
+            entityCountsByDirective: {},
             linkCount: 0,
-            templateCount: 0,
         },
         vaultPath,
     });
@@ -1034,7 +1053,7 @@ test("startup opens saved active vault when present and opens required Manage va
                 vaultState: "closed",
             };
         },
-        async listDocuments() {
+        async listEntities() {
             return [];
         },
         async listFolders() {

@@ -20,6 +20,10 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
     const rawCalls = [];
     const rawTransport = {
         kind: "tauri",
+        async getActiveSchema() {
+            rawCalls.push("getActiveSchema");
+            return { blockRules: [], entityRules: [], subBlockRules: [] };
+        },
         async getConfig() {
             rawCalls.push("getConfig");
             return { modules: {}, plugins: {}, rawNom: "" };
@@ -28,8 +32,8 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
             rawCalls.push({ command, op: "invokePluginCommand", payload, pluginId });
             return { ok: true };
         },
-        async listDocuments() {
-            rawCalls.push("listDocuments");
+        async listEntities() {
+            rawCalls.push("listEntities");
             return [];
         },
         async listPlugins() {
@@ -125,9 +129,13 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
         );
     }
 
+    // Read-only schema introspection is available to all active plugins.
+    const schema = await scoped.getActiveSchema();
+    assert.deepEqual(schema, { blockRules: [], entityRules: [], subBlockRules: [] });
+
     // Missing manifest permissions must fail with permission_denied.
     await assert.rejects(
-        () => scoped.listDocuments({}),
+        () => scoped.listEntities({}),
         (error) => error instanceof TransportError && error.code === "permission_denied"
     );
     await assert.rejects(
@@ -182,6 +190,7 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
     );
 
     assert.deepEqual(rawCalls, [
+        "getActiveSchema",
         {
             key: "theme",
             op: "pluginGetConfig",

@@ -1,7 +1,7 @@
 NOM 1.0.0
 
 plugin 5lOgV2nK8q 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id app-log
     name "Diagnostic logs"
     version 0.1.0

@@ -10,8 +10,19 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
+import {
+    getBlockFieldString,
+    getBlockFieldsByName,
+    getEntityTags,
+} from "../../plugins/core/app-base/ui/nom_ast_helpers.js";
 import { autoSizeTextarea, syncAutoSizeTextareas } from "../../plugins/core/app-base/ui/views.js";
-import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import {
+    CORE_DESIGN_ENTITY_ID,
+    WELCOME_ENTITY_ID,
+    createFakeTransport,
+    makeBlock,
+    mountApp,
+} from "./helpers/app_base_harness.mjs";
 import {
     createMockDocument,
     createMockDocumentFromIndexHtml,
@@ -66,17 +77,18 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         titleInput.dispatchEvent({ key: "Enter", type: "keydown" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.moveDocument.length, 1);
-        assert.deepEqual(transport.calls.moveDocument[0], {
-            documentId: "doc-welcome",
+        assert.equal(transport.calls.moveEntity.length, 1);
+        assert.deepEqual(transport.calls.moveEntity[0], {
+            entityId: WELCOME_ENTITY_ID,
             newRelativePath: "Updated Welcome.nom",
         });
-        assert.equal(transport.calls.saveDocument.length, 0);
+        assert.equal(transport.calls.saveEntity.length, 0);
         assert.equal(documentObject.getElementById("doc-path-button").textContent, "Updated Welcome.nom");
 
         // 2. Inline text block edit with live `[[` autocomplete and Ctrl+Enter save
         const textSurface = documentObject.getElementById("display-blocks").querySelector(".block-text-body");
         textSurface.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
         assert.ok(textarea, "Clicking text block must open inline textarea");
         textarea.value = "Link to [[core";
@@ -86,20 +98,23 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         const autocompletePopover = documentObject.body.querySelector(".link-autocomplete");
         assert.equal(autocompletePopover.hidden, false, "Typing [[core must open autocomplete popover");
         textarea.dispatchEvent({ key: "Enter", type: "keydown" });
-        assert.equal(textarea.value, "Link to [[doc-core-design]]");
+        assert.equal(textarea.value, `Link to [[${CORE_DESIGN_ENTITY_ID}]]`);
         assert.equal(autocompletePopover.hidden, true, "Accepting suggestion must close popover");
 
         textarea.dispatchEvent({ ctrlKey: true, key: "Enter", type: "keydown" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 1);
-        assert.equal("title" in transport.calls.saveDocument[0], false, "saveDocument DTO must omit title");
-        assert.equal(transport.calls.saveDocument[0].blocks[1].body, "Link to [[doc-core-design]]");
+        assert.equal(transport.calls.saveEntity.length, 1);
+        assert.equal(
+            getBlockFieldString(transport.calls.saveEntity[0].entity.blocks[1], "body", ""),
+            `Link to [[${CORE_DESIGN_ENTITY_ID}]]`
+        );
 
         // 3. Inline checklist block edit and adding an item
         const checklistText = documentObject
             .getElementById("display-blocks")
             .querySelector(".checklist-text");
         checklistText.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const addChecklistItemButton = documentObject
             .getElementById("display-blocks")
             .querySelector(".block-card-editing")
@@ -107,6 +122,7 @@ test("inline Display editing supports title, text with autocomplete, checklist q
             .find((button) => button.textContent === "Add item");
         assert.ok(addChecklistItemButton, "Expanded checklist editor must expose Add item button");
         addChecklistItemButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const checklistInputs = documentObject
             .getElementById("display-blocks")
             .querySelector(".block-card-editing")
@@ -116,15 +132,20 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         secondItemInput.dispatchEvent({ type: "input" });
         secondItemInput.dispatchEvent({ key: "Enter", type: "keydown" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 2);
-        assert.equal(transport.calls.saveDocument[1].blocks[2].items.length, 2);
-        assert.equal(transport.calls.saveDocument[1].blocks[2].items[1].text, "Second **step**");
+        assert.equal(transport.calls.saveEntity.length, 2);
+        const savedChecklistItems = getBlockFieldsByName(
+            transport.calls.saveEntity[1].entity.blocks[2],
+            "item"
+        );
+        assert.equal(savedChecklistItems.length, 2);
+        assert.equal(savedChecklistItems[1].arguments[1].value, "Second **step**");
 
         // 4. Inline property validation rejects invalid key and keeps inline editor open
         const propertyCell = documentObject
             .getElementById("display-blocks")
             .querySelector(".inline-editable-cell");
         propertyCell.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const addPropertyButton = documentObject
             .getElementById("display-blocks")
             .querySelector(".block-card-editing")
@@ -140,19 +161,20 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         newKeyInput.dispatchEvent({ key: "Enter", type: "keydown" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.saveDocument.length, 2, "Invalid property key must block save");
+        assert.equal(transport.calls.saveEntity.length, 2, "Invalid property key must block save");
         assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
         newKeyInput.value = "priority";
         newKeyInput.dispatchEvent({ type: "input" });
         newKeyInput.dispatchEvent({ key: "Enter", type: "keydown" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.equal(transport.calls.saveEntity.length, 3);
 
         // 5. Block removal from expanded editor enables one-click Undo restoration
         const firstPropertyCell = documentObject
             .getElementById("display-blocks")
             .querySelector(".inline-editable-cell");
         firstPropertyCell.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const removeButton = documentObject
             .getElementById("display-blocks")
             .querySelector(".block-card-editing")
@@ -161,14 +183,14 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         assert.ok(removeButton, "Expanded block editor must expose Remove button");
         removeButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 4);
-        assert.equal(transport.calls.saveDocument[3].blocks.length, 2);
+        assert.equal(transport.calls.saveEntity.length, 4);
+        assert.equal(transport.calls.saveEntity[3].entity.blocks.length, 2);
         const undoButton = documentObject.getElementById("undo-action-button");
         assert.equal(undoButton.hidden, false, "Removing a block must offer Undo");
         undoButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 5);
-        assert.equal(transport.calls.saveDocument[4].blocks.length, 3);
+        assert.equal(transport.calls.saveEntity.length, 5);
+        assert.equal(transport.calls.saveEntity[4].entity.blocks.length, 3);
 
         // 6. Raw Edit mode requires manual Save, locks Raw on faulty saves, and does not auto-save on blur
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
@@ -200,7 +222,7 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, false);
         assert.equal(rawEditor.value, "BROKEN_SYNTAX");
 
-        rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n}\n';
+        rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`;
         rawEditor.dispatchEvent({ type: "input" });
         rawEditor.dispatchEvent({
             relatedTarget: documentObject.getElementById("workspace-scroll"),
@@ -222,7 +244,7 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         const deleteButton = documentObject.getElementById("delete-doc-button");
         const confirmGroup = documentObject.getElementById("delete-confirm-group");
         deleteButton.dispatchEvent({ type: "click" });
-        assert.equal(transport.calls.deleteDocument.length, 0);
+        assert.equal(transport.calls.deleteEntity.length, 0);
         assert.equal(confirmGroup.hidden, false);
         documentObject.getElementById("cancel-delete-button").dispatchEvent({ type: "click" });
         assert.equal(confirmGroup.hidden, true);
@@ -230,7 +252,7 @@ test("inline Display editing supports title, text with autocomplete, checklist q
         deleteButton.dispatchEvent({ type: "click" });
         documentObject.getElementById("confirm-delete-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.deepEqual(transport.calls.deleteDocument, ["doc-welcome"]);
+        assert.deepEqual(transport.calls.deleteEntity, [WELCOME_ENTITY_ID]);
     } finally {
         app.dispose();
     }
@@ -251,12 +273,11 @@ test("Display inline checklist item edit, tag add/remove, add-block cancel/save,
         await flushMicrotasks();
 
         // 1. Inline checklist item text edit inside expanded checklist editor
-        const checklistText = documentObject
-            .getElementById("display-blocks")
-            .querySelector(".checklist-text");
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const checklistText = displayBlocks.querySelector(".checklist-text");
         checklistText.dispatchEvent({ type: "click" });
-        const itemInput = documentObject
-            .getElementById("display-blocks")
+        await flushMicrotasks();
+        const itemInput = displayBlocks
             .querySelector(".block-card-editing")
             .querySelector('input[type="text"]');
         assert.equal(itemInput.value, "First step");
@@ -264,53 +285,51 @@ test("Display inline checklist item edit, tag add/remove, add-block cancel/save,
         itemInput.dispatchEvent({ type: "input" });
         itemInput.dispatchEvent({ key: "Enter", type: "keydown" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 1);
-        assert.equal(transport.calls.saveDocument[0].blocks[2].items[0].text, "First **updated** step");
+        assert.equal(transport.calls.saveEntity.length, 1);
+        assert.equal(
+            getBlockFieldsByName(transport.calls.saveEntity[0].entity.blocks[2], "item")[0].arguments[1].value,
+            "First **updated** step"
+        );
 
         // 2. Inline tag add and remove
-        documentObject
-            .getElementById("display-tags-slot")
-            .querySelector(".tag-chip-add")
-            .dispatchEvent({ type: "click" });
-        const tagInput = documentObject
-            .getElementById("display-tags-slot")
-            .querySelector(".inline-tag-input");
+        displayBlocks.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const tagInput = displayBlocks.querySelector(".inline-tag-input");
         tagInput.value = "#sprint, review";
         tagInput.parentNode.dispatchEvent({ type: "submit" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 2);
-        assert.deepEqual(transport.calls.saveDocument[1].tags, ["guide", "sprint", "review"]);
+        assert.equal(transport.calls.saveEntity.length, 2);
+        assert.deepEqual(
+            getEntityTags(transport.calls.saveEntity[1].entity.fields),
+            ["guide", "sprint", "review"]
+        );
 
-        documentObject
-            .getElementById("display-tags-slot")
-            .querySelector(".tag-chip-remove")
-            .dispatchEvent({ type: "click" });
+        displayBlocks.querySelector(".tag-chip-remove").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 3);
-        assert.deepEqual(transport.calls.saveDocument[2].tags, ["sprint", "review"]);
+        assert.equal(transport.calls.saveEntity.length, 3);
+        assert.deepEqual(
+            getEntityTags(transport.calls.saveEntity[2].entity.fields),
+            ["sprint", "review"]
+        );
 
         // 3. Add block inline then Escape cancels cleanly without saving
         const addCalloutButton = documentObject.querySelector('[data-display-add-block="callout"]');
         addCalloutButton.dispatchEvent({ type: "click" });
-        const calloutHeadingInput = documentObject
-            .getElementById("display-blocks")
+        await flushMicrotasks();
+        const calloutHeadingInput = displayBlocks
             .querySelector(".block-card-editing")
             .querySelector("input");
         assert.ok(calloutHeadingInput, "New callout block must open inline immediately");
         calloutHeadingInput.dispatchEvent({ key: "Escape", type: "keydown" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 3, "Canceling new block must not save");
-        assert.equal(
-            documentObject.getElementById("display-blocks").querySelectorAll(".block-card").length,
-            3
-        );
+        assert.equal(transport.calls.saveEntity.length, 3, "Canceling new block must not save");
+        assert.equal(displayBlocks.querySelectorAll(".block-card").length, 3);
 
         // 4. Ctrl+B inline formatting + Display -> Raw switch auto-saves cleanly
-        const textSurface = documentObject
-            .getElementById("display-blocks")
-            .querySelector(".block-text-body");
+        const textSurface = displayBlocks.querySelector(".block-text-body");
         textSurface.dispatchEvent({ type: "click" });
-        const textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        await flushMicrotasks();
+        const textarea = displayBlocks.querySelector("textarea");
         textarea.value = "Make bold text";
         textarea.setSelectionRange(5, 9);
         textarea.dispatchEvent({ ctrlKey: true, key: "b", type: "keydown" });
@@ -319,8 +338,11 @@ test("Display inline checklist item edit, tag add/remove, add-block cancel/save,
         // Switching to Raw mode automatically persists inline edits
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 4);
-        assert.equal(transport.calls.saveDocument[3].blocks[1].body, "Make **bold** text");
+        assert.equal(transport.calls.saveEntity.length, 4);
+        assert.equal(
+            getBlockFieldString(transport.calls.saveEntity[3].entity.blocks[1], "body", ""),
+            "Make **bold** text"
+        );
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 
         // Toggling Raw off returns to rendered Edit view
@@ -358,21 +380,21 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
         titleInput.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.moveDocument.length, 1);
-        assert.deepEqual(transport.calls.moveDocument[0], {
-            documentId: "doc-welcome",
+        assert.equal(transport.calls.moveEntity.length, 1);
+        assert.deepEqual(transport.calls.moveEntity[0], {
+            entityId: WELCOME_ENTITY_ID,
             newRelativePath: "Auto-saved Title.nom",
         });
-        assert.equal(transport.calls.saveDocument.length, 0);
+        assert.equal(transport.calls.saveEntity.length, 0);
         assert.ok(titleSlot.querySelector("h1"), "Title must return to minimal heading after blur rename");
         assert.equal(titleSlot.querySelector("h1").textContent, "Auto-saved Title");
         assert.equal(titleSlot.querySelector("input"), null);
 
-        // 2. Title: blur without edits closes cleanly without calling moveDocument
+        // 2. Title: blur without edits closes cleanly without calling moveEntity
         titleSlot.querySelector("h1").dispatchEvent({ type: "click" });
         titleSlot.querySelector("input").dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
         await flushMicrotasks();
-        assert.equal(transport.calls.moveDocument.length, 1, "Unchanged blur must not trigger a redundant rename");
+        assert.equal(transport.calls.moveEntity.length, 1, "Unchanged blur must not trigger a redundant rename");
         assert.ok(titleSlot.querySelector("h1"));
 
         // 3. Title: clicking Cancel (mousedown + focusout + mouseup + click) cancels without blur-renaming
@@ -389,7 +411,7 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
         titleCancelButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.moveDocument.length, 1, "Clicking Cancel must not trigger blur rename");
+        assert.equal(transport.calls.moveEntity.length, 1, "Clicking Cancel must not trigger blur rename");
         assert.equal(titleSlot.querySelector("h1").textContent, "Auto-saved Title");
 
         // 4. Title: clicking Done (mousedown + focusout + mouseup + click) renames once without a Save button
@@ -410,14 +432,15 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
         doneTitleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.moveDocument.length, 2, "Done click must rename exactly once");
-        assert.deepEqual(transport.calls.moveDocument[1], {
-            documentId: "doc-welcome",
+        assert.equal(transport.calls.moveEntity.length, 2, "Done click must rename exactly once");
+        assert.deepEqual(transport.calls.moveEntity[1], {
+            entityId: WELCOME_ENTITY_ID,
             newRelativePath: "Explicit Done.nom",
         });
 
         // 5. Text block: blur outside saves automatically; clicking Bold inside editor keeps editor open
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const textarea = displayBlocks.querySelector("textarea");
         textarea.value = "Focus save";
         textarea.setSelectionRange(0, 5);
@@ -433,12 +456,16 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
 
         textarea.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 1);
-        assert.equal(transport.calls.saveDocument[0].blocks[1].body, "**Focus** save");
+        assert.equal(transport.calls.saveEntity.length, 1);
+        assert.equal(
+            getBlockFieldString(transport.calls.saveEntity[0].entity.blocks[1], "body", ""),
+            "**Focus** save"
+        );
         assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
 
         // 6. One-click switching from editing block 2 to block 1 commits block 2 and opens block 1
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const secondEditTextarea = displayBlocks.querySelector("textarea");
         secondEditTextarea.value = "Edited before switching";
         secondEditTextarea.dispatchEvent({ type: "input" });
@@ -450,11 +477,14 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
         propCell.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.saveDocument.length, 2, "Switching blocks must auto-save previous block");
-        assert.equal(transport.calls.saveDocument[1].blocks[1].body, "Edited before switching");
+        assert.equal(transport.calls.saveEntity.length, 2, "Switching blocks must auto-save previous block");
+        assert.equal(
+            getBlockFieldString(transport.calls.saveEntity[1].entity.blocks[1], "body", ""),
+            "Edited before switching"
+        );
         const activeEditingCard = displayBlocks.querySelector(".block-card-editing");
         assert.ok(activeEditingCard, "Clicked target block must open immediately in one click");
-        assert.equal(activeEditingCard.dataset.blockId, "blk-props");
+        assert.equal(activeEditingCard.dataset.blockId, "pRp1");
 
         // 7. Invalid property edit on blur stays open with error instead of losing changes
         const propKeyInput = activeEditingCard.querySelector(".prop-key-input");
@@ -462,33 +492,39 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
         propKeyInput.dispatchEvent({ type: "input" });
         propKeyInput.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 2, "Invalid edit on blur must not save");
+        assert.equal(transport.calls.saveEntity.length, 2, "Invalid edit on blur must not save");
         assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
         assert.ok(displayBlocks.querySelector(".block-card-editing"), "Invalid block must remain open");
         propKeyInput.dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
         assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
 
         // 8. Tags: blur with text auto-saves tags; blur while empty closes cleanly
-        const tagsSlot = documentObject.getElementById("display-tags-slot");
-        tagsSlot.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
-        const tagInput = tagsSlot.querySelector(".inline-tag-input");
+        displayBlocks.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const tagInput = displayBlocks.querySelector(".inline-tag-input");
         tagInput.value = "calm, focus";
         tagInput.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 3);
-        assert.deepEqual(transport.calls.saveDocument[2].tags, ["guide", "calm", "focus"]);
+        assert.equal(transport.calls.saveEntity.length, 3);
+        assert.deepEqual(
+            getEntityTags(transport.calls.saveEntity[2].entity.fields),
+            ["guide", "calm", "focus"]
+        );
 
-        tagsSlot.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
-        tagsSlot.querySelector(".inline-tag-input").dispatchEvent({
+        displayBlocks.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        displayBlocks.querySelector(".inline-tag-input").dispatchEvent({
             relatedTarget: workspaceScroll,
             type: "focusout",
         });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 3, "Empty tag blur must not trigger a save");
-        assert.equal(tagsSlot.querySelector(".inline-tag-input"), null);
+        assert.equal(transport.calls.saveEntity.length, 3, "Empty tag blur must not trigger a save");
+        assert.equal(displayBlocks.querySelector(".inline-tag-input"), null);
 
         // 9. Holding mouse down on inline Cancel button does not trigger blur auto-save before click
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const cancelTextarea = displayBlocks.querySelector("textarea");
         cancelTextarea.value = "Draft to cancel";
         cancelTextarea.dispatchEvent({ type: "input" });
@@ -501,18 +537,19 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
         cancelTextarea.dispatchEvent({ relatedTarget: blockCancelButton, type: "focusout" });
         await flushMicrotasks();
         assert.equal(
-            transport.calls.saveDocument.length,
+            transport.calls.saveEntity.length,
             3,
             "Blur during pointer press on Cancel must wait for click instead of auto-saving"
         );
         blockCancelButton.dispatchEvent({ type: "mouseup" });
         blockCancelButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.equal(transport.calls.saveEntity.length, 3);
         assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
 
         // 10. Removing a newly added unsaved block cancels cleanly without saving
         documentObject.querySelector('[data-display-add-block="text"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const newBlockCard = displayBlocks.querySelector(".block-card-editing");
         assert.ok(newBlockCard);
         const removeNewBlockButton = newBlockCard
@@ -520,7 +557,7 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
             .find((button) => button.textContent === "Remove");
         removeNewBlockButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 3, "Removing unsaved new block must not save");
+        assert.equal(transport.calls.saveEntity.length, 3, "Removing unsaved new block must not save");
         assert.equal(displayBlocks.querySelectorAll(".block-card").length, 3);
     } finally {
         app.dispose();
@@ -552,13 +589,17 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
 
         // 1. Display inline edit auto-saves silently after debounce without closing or replacing textarea
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const activeTextarea = displayBlocks.querySelector("textarea");
         activeTextarea.value = "Debounced inline text";
         activeTextarea.dispatchEvent({ type: "input" });
         await waitMs(45);
 
-        assert.equal(transport.calls.saveDocument.length, 1);
-        assert.equal(transport.calls.saveDocument[0].blocks[1].body, "Debounced inline text");
+        assert.equal(transport.calls.saveEntity.length, 1);
+        assert.equal(
+            getBlockFieldString(transport.calls.saveEntity[0].entity.blocks[1], "body", ""),
+            "Debounced inline text"
+        );
         assert.equal(
             displayBlocks.querySelector("textarea"),
             activeTextarea,
@@ -568,30 +609,37 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         // Blurring after background auto-save closes cleanly without redundant duplicate write
         activeTextarea.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal(transport.calls.saveEntity.length, 1);
         assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
 
-        // 2. Escape after debounced auto-save reverts both UI and persisted document back to pre-edit state
+        // 2. Escape after debounced auto-save reverts both UI and persisted entity back to pre-edit state
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const revertTextarea = displayBlocks.querySelector("textarea");
         revertTextarea.value = "Temporary accidental edit";
         revertTextarea.dispatchEvent({ type: "input" });
         await waitMs(45);
-        assert.equal(transport.calls.saveDocument.length, 2);
-        assert.equal(transport.calls.saveDocument[1].blocks[1].body, "Temporary accidental edit");
+        assert.equal(transport.calls.saveEntity.length, 2);
+        assert.equal(
+            getBlockFieldString(transport.calls.saveEntity[1].entity.blocks[1], "body", ""),
+            "Temporary accidental edit"
+        );
 
         revertTextarea.dispatchEvent({ key: "Escape", type: "keydown" });
         await flushMicrotasks();
         assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
-        assert.equal(transport.calls.saveDocument.length, 3);
-        assert.equal(transport.calls.saveDocument[2].blocks[1].body, "Debounced inline text");
+        assert.equal(transport.calls.saveEntity.length, 3);
+        assert.equal(
+            getBlockFieldString(transport.calls.saveEntity[2].entity.blocks[1], "body", ""),
+            "Debounced inline text"
+        );
 
         // 3. Raw .nom Edit mode disables auto-save and persists only when Save is pressed
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const rawEditor = documentObject.getElementById("raw-nom-editor");
         const rawSaveButton = documentObject.getElementById("raw-save-button");
-        rawEditor.value = 'document "doc-welcome" {\nkind "note"\n}\n';
+        rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\ndoc_spec 0.1.0\n}\n`;
         rawEditor.dispatchEvent({ type: "input" });
         await waitMs(45);
         assert.equal(
@@ -605,7 +653,10 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
         rawSaveButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(transport.calls.saveRawNomFile.length, 1);
-        assert.equal(rawEditor.value, 'document "doc-welcome" {\n    kind "note"\n}\n');
+        assert.equal(
+            rawEditor.value,
+            `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`
+        );
         assert.equal(documentObject.getElementById("raw-dirty-badge").textContent, "Saved");
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, true);
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
@@ -642,10 +693,11 @@ test("Debounced auto-save persists Display inline edits and non-.nom raw text fi
 test("filename-as-title renames .nom files preserving parent folder and stable ID while updating interlinks, tabs, tree, and rejecting invalid names", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
-    const welcomeDetail = await transport.getDocument("doc-welcome");
-    welcomeDetail.document.blocks[1].body = "See [[doc-core-design]] for design.";
-    await transport.saveDocument(welcomeDetail.document);
-    transport.calls.saveDocument.length = 0;
+    const welcomeDetail = await transport.getEntity(WELCOME_ENTITY_ID);
+    welcomeDetail.file.entity.blocks[1].children[0].arguments[0].value =
+        `See [[${CORE_DESIGN_ENTITY_ID}]] for design.`;
+    await transport.saveEntity(welcomeDetail.file);
+    transport.calls.saveEntity.length = 0;
 
     const app = mountApp({
         autoSaveDebounceMs: 20,
@@ -656,18 +708,19 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
 
     try {
         await app.ready;
+        await flushMicrotasks();
         const displayBlocks = documentObject.getElementById("display-blocks");
         const titleSlot = documentObject.getElementById("display-title-slot");
 
-        // 1. Welcome renders [[doc-core-design]] using its live filename stem
-        const initialLinkChip = displayBlocks.querySelector(".nom-link");
-        assert.ok(initialLinkChip, "doc-welcome must render interlink chip to doc-core-design");
+        // 1. Welcome renders [[CORE_DESIGN_ENTITY_ID]] using its live filename stem
+        const initialLinkChip = displayBlocks.querySelector(".block-text-body").querySelector(".nom-link");
+        assert.ok(initialLinkChip, "Welcome must render interlink chip to Core architecture");
         assert.equal(initialLinkChip.textContent, "Core architecture");
 
-        // 2. Navigate to doc-core-design (projects/Core architecture.nom), enter Edit mode, and verify plain-text title editing
+        // 2. Navigate to Core architecture, enter Edit mode, and verify plain-text title editing
         initialLinkChip.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(titleSlot.querySelector("h1").textContent, "Core architecture");
         documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
@@ -701,34 +754,34 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
         titleInput.dispatchEvent({ type: "input" });
         await waitMs(45);
         assert.equal(
-            transport.calls.moveDocument.length,
+            transport.calls.moveEntity.length,
             0,
             "Debounced auto-save must not rename file mid-keystroke"
         );
 
-        // 3. Invalid filename characters are rejected with an error notice without calling moveDocument
+        // 3. Invalid filename characters are rejected with an error notice without calling moveEntity
         for (const badName of ["   ", ".hidden", "Bad*Name", "sub/path", "has:colon"]) {
             titleInput.value = badName;
             titleInput.dispatchEvent({ type: "input" });
             titleInput.dispatchEvent({ key: "Enter", type: "keydown" });
             await flushMicrotasks();
             assert.equal(
-                transport.calls.moveDocument.length,
+                transport.calls.moveEntity.length,
                 0,
-                `Invalid filename ${JSON.stringify(badName)} must not call moveDocument`
+                `Invalid filename ${JSON.stringify(badName)} must not call moveEntity`
             );
             assert.equal(documentObject.getElementById("status-bar").dataset.tone, "error");
         }
 
-        // 4. Committing valid new title renames file inside projects/ preserving doc-core-design ID
+        // 4. Committing valid new title renames file inside projects/ preserving entity ID
         titleInput.value = "System Architecture";
         titleInput.dispatchEvent({ type: "input" });
         titleInput.dispatchEvent({ key: "Enter", type: "keydown" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.moveDocument.length, 1);
-        assert.deepEqual(transport.calls.moveDocument[0], {
-            documentId: "doc-core-design",
+        assert.equal(transport.calls.moveEntity.length, 1);
+        assert.deepEqual(transport.calls.moveEntity[0], {
+            entityId: CORE_DESIGN_ENTITY_ID,
             newRelativePath: "projects/System Architecture.nom",
         });
         assert.equal(titleSlot.querySelector("h1").textContent, "System Architecture");
@@ -745,11 +798,11 @@ test("filename-as-title renames .nom files preserving parent folder and stable I
             "Active tab must display renamed filename stem"
         );
 
-        // 5. Navigating back to doc-welcome renders [[doc-core-design]] with the new filename immediately
+        // 5. Navigating back to Welcome renders [[CORE_DESIGN_ENTITY_ID]] with the new filename immediately
         documentObject.getElementById("history-back-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
-        const updatedLinkChip = displayBlocks.querySelector(".nom-link");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
+        const updatedLinkChip = displayBlocks.querySelector(".block-text-body").querySelector(".nom-link");
         assert.equal(updatedLinkChip.textContent, "System Architecture");
         assert.ok(
             documentObject.getElementById("outgoing-list").textContent.includes("System Architecture"),
@@ -766,17 +819,17 @@ test("text and callout blocks fit full multiline content on open in Edit mode, g
     const longParagraph = Array.from({ length: 14 }, (_, index) => `Line ${index + 1} of the text block`).join("\n");
     const calloutBody = Array.from({ length: 8 }, (_, index) => `Callout line ${index + 1}`).join("\n");
 
-    const welcomeDetail = await transport.getDocument("doc-welcome");
-    welcomeDetail.document.blocks[1].body = longParagraph;
-    welcomeDetail.document.blocks.push({
-        body: calloutBody,
-        heading: "Long note",
-        id: "blk-callout",
-        tone: "info",
-        type: "callout",
-    });
-    await transport.saveDocument(welcomeDetail.document);
-    transport.calls.saveDocument.length = 0;
+    const welcomeDetail = await transport.getEntity(WELCOME_ENTITY_ID);
+    welcomeDetail.file.entity.blocks[1].children[0].arguments[0].value = longParagraph;
+    welcomeDetail.file.entity.blocks.push(
+        makeBlock("callout", "cAl1", [
+            { arguments: [{ kind: "bare", value: "info" }], name: "tone" },
+            { arguments: [{ kind: "quoted", value: "Long note" }], name: "heading" },
+            { arguments: [{ kind: "quoted", value: calloutBody }], name: "body" },
+        ])
+    );
+    await transport.saveEntity(welcomeDetail.file);
+    transport.calls.saveEntity.length = 0;
 
     const observedTargets = [];
     let activeResizeCallback = null;
@@ -817,6 +870,7 @@ test("text and callout blocks fit full multiline content on open in Edit mode, g
 
         // 1. Opening a 14-line text block fits its full height immediately on mount
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const textarea = displayBlocks.querySelector("textarea");
         assert.ok(textarea, "clicking text block must mount inline textarea");
         assert.equal(textarea.isConnected, true);
@@ -894,6 +948,7 @@ test("text and callout blocks fit full multiline content on open in Edit mode, g
         const calloutSurface = displayBlocks.querySelector(".callout-resting-body");
         assert.ok(calloutSurface);
         calloutSurface.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const calloutTextarea = displayBlocks.querySelector("textarea");
         assert.ok(calloutTextarea);
         assert.equal(calloutTextarea.classList.contains("block-auto-textarea"), true);
@@ -1037,6 +1092,7 @@ test("viewport falls back to window resize listener when ResizeObserver is unava
 
         const displayBlocks = documentObject.getElementById("display-blocks");
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const textarea = displayBlocks.querySelector("textarea");
         textarea.scrollHeight = 310;
         globalObject.dispatchEvent({ type: "resize" });

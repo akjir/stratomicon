@@ -88,7 +88,7 @@ const GHOST_OFFSET_Y_PX = 14;
  *   cancel: () => void,
  *   dispose: () => void,
  *   isDragging: () => boolean,
- *   shouldSuppressClick: () => boolean,
+ *   shouldSuppressClick: (tabElement?: HTMLElement | null) => boolean,
  * }}
  */
 export function createShellTabDragController(options) {

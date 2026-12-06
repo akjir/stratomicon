@@ -171,7 +171,8 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert!(tool_names.contains(&"open_vault"));
-        assert!(tool_names.contains(&"create_document"));
+        assert!(tool_names.contains(&"create_entity"));
+        assert!(tool_names.contains(&"get_active_schema"));
         assert!(tool_names.contains(&"move_vault_file"));
         assert!(tool_names.contains(&"rename_folder"));
         assert!(tool_names.contains(&"invoke_plugin_command"));
@@ -224,7 +225,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": { "name": "get_document", "arguments": { "documentId": "doc-welcome" } }
+                "params": { "name": "get_entity", "arguments": { "entityId": "4wElC0mE1a" } }
             }),
             &[("mcp-session-id", &session_id)],
         )
@@ -257,10 +258,16 @@ mod tests {
                 "id": 5,
                 "method": "tools/call",
                 "params": {
-                    "name": "create_document",
+                    "name": "create_entity",
                     "arguments": {
+                        "directive": "document",
                         "relativePath": "notes/MCP Note.nom",
-                        "templateId": "tpl-task"
+                        "title": "MCP Note",
+                        "fields": [
+                            { "name": "doc_spec", "arguments": [{ "kind": "bare", "value": "0.1.0" }] },
+                            { "name": "template", "arguments": [{ "kind": "bare", "value": "8tPlT4sK1b" }] }
+                        ],
+                        "blocks": []
                     }
                 }
             }),
@@ -272,12 +279,9 @@ mod tests {
             create_body["result"]["structuredContent"]["title"],
             json!("MCP Note")
         );
-        assert!(create_body["result"]["structuredContent"]["document"]
-            .get("title")
-            .is_none());
-        let created_id = create_body["result"]["structuredContent"]["document"]["id"]
+        let created_id = create_body["result"]["structuredContent"]["file"]["entity"]["id"]
             .as_str()
-            .expect("created document ID")
+            .expect("created entity ID")
             .to_owned();
 
         let (move_status, _, move_body) = post_mcp(
@@ -287,11 +291,8 @@ mod tests {
                 "id": 6,
                 "method": "tools/call",
                 "params": {
-                    "name": "move_document",
-                    "arguments": {
-                        "documentId": created_id,
-                        "newRelativePath": "archive/MCP Renamed.nom"
-                    }
+                    "name": "move_entity",
+                    "arguments": { "entityId": created_id, "newRelativePath": "archive/MCP Renamed.nom" }
                 }
             }),
             &[("mcp-session-id", &session_id)],
@@ -323,12 +324,12 @@ mod tests {
             .as_array()
             .expect("resources array")
             .iter()
-            .any(|entry| entry["uri"] == "stratomicon://config"));
+            .any(|entry| entry["uri"] == "stratomicon://schema"));
         assert!(res_list_body["result"]["resources"]
             .as_array()
             .expect("resources array")
             .iter()
-            .any(|entry| entry["uri"] == format!("stratomicon://documents/{created_id}")));
+            .any(|entry| entry["uri"] == format!("stratomicon://entities/{created_id}")));
 
         let (tpl_status, _, tpl_body) = post_mcp(
             router,
@@ -348,7 +349,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 9,
                 "method": "resources/read",
-                "params": { "uri": format!("stratomicon://documents/{created_id}") }
+                "params": { "uri": format!("stratomicon://entities/{created_id}") }
             }),
             &[("mcp-session-id", session_id)],
         )
@@ -365,7 +366,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 10,
                 "method": "resources/read",
-                "params": { "uri": format!("stratomicon://documents/{created_id}/detail") }
+                "params": { "uri": format!("stratomicon://entities/{created_id}/detail") }
             }),
             &[("mcp-session-id", session_id)],
         )
@@ -397,7 +398,7 @@ mod tests {
             .as_array()
             .expect("prompts")
             .iter()
-            .any(|entry| entry["name"] == "summarize_document"));
+            .any(|entry| entry["name"] == "summarize_entity"));
 
         let (prompt_get_status, _, prompt_get_body) = post_mcp(
             router,
@@ -406,8 +407,8 @@ mod tests {
                 "id": 12,
                 "method": "prompts/get",
                 "params": {
-                    "name": "summarize_document",
-                    "arguments": { "document_id": created_id }
+                    "name": "summarize_entity",
+                    "arguments": { "entity_id": created_id }
                 }
             }),
             &[("mcp-session-id", session_id)],
@@ -426,7 +427,7 @@ mod tests {
                 "id": 13,
                 "method": "prompts/get",
                 "params": {
-                    "name": "draft_nom_document",
+                    "name": "draft_nom_entity",
                     "arguments": { "title": "Clean syntax note" }
                 }
             }),
@@ -439,11 +440,11 @@ mod tests {
             .expect("draft prompt text");
         assert!(
             !draft_text.contains(';'),
-            "draft_nom_document prompt must not instruct semicolons: {draft_text}"
+            "draft_nom_entity prompt must not instruct semicolons: {draft_text}"
         );
         assert!(
             !draft_text.contains("title \"...\""),
-            "draft_nom_document prompt must not instruct a title directive: {draft_text}"
+            "draft_nom_entity prompt must not instruct a title directive: {draft_text}"
         );
     }
 

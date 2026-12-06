@@ -1,7 +1,7 @@
 NOM 1.0.0
 
 plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id app-base
     name "Workspace"
     version 0.1.0
@@ -88,5 +88,86 @@ plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
         region settings
         title "Editor"
         order 20
+    }
+
+    ruleset_file rs-document 2026-12-06T00:00:00Z {
+        path "rulesets/document.nom"
+    }
+
+    entity_handler eh-document 2026-12-06T00:00:00Z {
+        directive document
+        tag_name stratomicon-document-view
+        priority 100
+    }
+
+    entity_handler eh-template 2026-12-06T00:00:00Z {
+        directive template
+        tag_name stratomicon-template-view
+        priority 100
+    }
+
+    block_handler bh-text 2026-12-06T00:00:00Z {
+        directive text
+        applies_to document template
+        tag_name stratomicon-text-block
+        priority 100
+    }
+
+    block_handler bh-heading 2026-12-06T00:00:00Z {
+        directive heading
+        applies_to document template
+        tag_name stratomicon-heading-block
+        priority 100
+    }
+
+    block_handler bh-properties 2026-12-06T00:00:00Z {
+        directive properties
+        applies_to document template
+        tag_name stratomicon-properties-block
+        priority 100
+    }
+
+    block_handler bh-checklist 2026-12-06T00:00:00Z {
+        directive checklist
+        applies_to document template
+        tag_name stratomicon-checklist-block
+        priority 100
+    }
+
+    block_handler bh-callout 2026-12-06T00:00:00Z {
+        directive callout
+        applies_to document template
+        tag_name stratomicon-callout-block
+        priority 100
+    }
+
+    vault_seed seed-welcome 2026-12-06T00:00:00Z {
+        source "assets/starter/Welcome to Stratomicon.nom"
+        target "Welcome to Stratomicon.nom"
+    }
+
+    vault_seed seed-core-arch 2026-12-06T00:00:00Z {
+        source "assets/starter/projects/Core architecture.nom"
+        target "projects/Core architecture.nom"
+    }
+
+    vault_seed seed-task-parser 2026-12-06T00:00:00Z {
+        source "assets/starter/tasks/Build nom parser and serializer.nom"
+        target "tasks/Build nom parser and serializer.nom"
+    }
+
+    vault_seed seed-task-move 2026-12-06T00:00:00Z {
+        source "assets/starter/tasks/Verify path-independent file move.nom"
+        target "tasks/Verify path-independent file move.nom"
+    }
+
+    vault_seed seed-tpl-note 2026-12-06T00:00:00Z {
+        source "assets/starter/templates/Standard note.nom"
+        target "templates/Standard note.nom"
+    }
+
+    vault_seed seed-tpl-task 2026-12-06T00:00:00Z {
+        source "assets/starter/templates/Task.nom"
+        target "templates/Task.nom"
     }
 }

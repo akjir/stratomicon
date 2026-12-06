@@ -5,7 +5,7 @@
  * Vault lifecycle snapshots, per-pane external-change conflict banners, disk reloads, and reactive CoreEvent handlers.
  */
 
-import { cloneDocument, extractTitleFromRelativePath } from "./editor_model.js";
+import { cloneNomFile, extractTitleFromRelativePath } from "./editor_model.js";
 import {
     extractVaultFileName,
     formatErrorMessage,
@@ -16,7 +16,7 @@ import {
     createTabWorkspace,
     parentFolderPath,
     remapCollapsedFoldersForRename,
-    removeDocumentFromWorkspace,
+    removeEntityFromWorkspace,
     updateFolderPrefixInWorkspace,
     updateVaultFilePathInWorkspace,
 } from "./workspace_model.js";
@@ -26,6 +26,7 @@ import {
     transferPaneRuntimeState,
 } from "./workspace_pane_state.js";
 
+const PREFERRED_STARTER_ENTITY_ID = "4wElC0mE1a";
 const REACTIVE_REFRESH_DEBOUNCE_MS = 50;
 
 /**
@@ -48,8 +49,8 @@ export function createReactiveSyncController(runtime, controllers) {
         hideExternalChangeBanner: (paneId) => hideExternalChangeBanner(runtime, paneId),
         registerCoreEventHandlers: (disposers) =>
             registerCoreEventHandlers(runtime, controllers, disposers),
-        reloadActiveDocumentFromDisk: (reloadOptions = {}) =>
-            reloadActiveDocumentFromDisk(runtime, controllers, reloadOptions),
+        reloadActiveEntityFromDisk: (reloadOptions = {}) =>
+            reloadActiveEntityFromDisk(runtime, controllers, reloadOptions),
         reloadActiveVaultFileFromDisk: (reloadOptions = {}) =>
             reloadActiveVaultFileFromDisk(runtime, controllers, reloadOptions),
         showExternalChangeBanner: (paneId, message, conflictInfo) =>
@@ -58,7 +59,7 @@ export function createReactiveSyncController(runtime, controllers) {
 }
 
 /**
- * Applies an initial or newly opened vault snapshot, resets any vertical split, and opens the initial document.
+ * Applies an initial or newly opened vault snapshot, resets any vertical split, and opens the initial entity.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {VaultSnapshot | null | undefined} snapshot Vault snapshot emitted by the App Shell.
@@ -80,30 +81,35 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
         shell.setViewportSplit(false);
     }
     state.vaultGeneration += 1;
+    const expectedGeneration = state.vaultGeneration;
     state.renamingFilePath = null;
     state.renamingFolderPath = null;
     state.isCommittingRename = false;
-    state.allDocuments = Array.isArray(snapshot.documents) ? snapshot.documents : [];
+    state.allEntities = Array.isArray(snapshot.entities) ? snapshot.entities : [];
     state.vaultFiles = Array.isArray(snapshot.files) ? snapshot.files : [];
     state.vaultFolders = Array.isArray(snapshot.folders) ? snapshot.folders : [];
     state.stats = snapshot.stats ?? null;
     state.collapsedFolders.clear();
     state.workspace = createTabWorkspace();
     syncPaneHeaderSplitButtons(runtime);
+    await controllers.save.refreshActiveSchema();
+    if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
+        return;
+    }
     controllers.explorer.rebuildLookupAndSelectors();
     controllers.save.refreshStatsBar();
     void controllers.save.refreshEditorConfig();
 
     const preferred =
-        state.allDocuments.find((entry) => entry.id === "doc-welcome") ??
-        state.allDocuments[0] ??
+        state.allEntities.find((entry) => entry.id === PREFERRED_STARTER_ENTITY_ID) ??
+        state.allEntities[0] ??
         null;
     const firstInvalidNom =
         preferred === null
-            ? state.vaultFiles.find((entry) => entry?.isNom && !entry.documentId) ?? null
+            ? state.vaultFiles.find((entry) => entry?.isNom && !entry.entityId) ?? null
             : null;
     if (preferred !== null) {
-        await controllers.navigation.openDocumentById(preferred.id, null, { paneId: "left" });
+        await controllers.navigation.openEntityById(preferred.id, null, { paneId: "left" });
     } else if (firstInvalidNom !== null) {
         await controllers.navigation.openVaultFileByPath(firstInvalidNom.relativePath, {
             paneId: "left",
@@ -123,16 +129,16 @@ function clearReactiveRefreshTimer(runtime) {
         clearTimeout(state.reactiveRefreshTimerId);
         state.reactiveRefreshTimerId = null;
     }
-    state.pendingActiveDocRefresh = false;
+    state.pendingActiveEntityRefresh = false;
     state.pendingActiveFileRefresh = false;
     state.pendingActiveLinksRefresh = false;
 }
 
 /**
- * Runs one debounced reactive catalog, document, link, and vault-file refresh cycle across visible panes.
+ * Runs one debounced reactive catalog, entity, link, and vault-file refresh cycle across visible panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {boolean} shouldRefreshDocument Whether active `.nom` documents should reload.
+ * @param {boolean} shouldRefreshEntity Whether active `.nom` entities should reload.
  * @param {boolean} shouldRefreshFile Whether active non-`.nom` vault files should reload.
  * @param {boolean} shouldRefreshLinks Whether active backlinks/outgoing links should refresh.
  * @returns {Promise<void>}
@@ -140,16 +146,16 @@ function clearReactiveRefreshTimer(runtime) {
 async function executeReactiveRefresh(
     runtime,
     controllers,
-    shouldRefreshDocument,
+    shouldRefreshEntity,
     shouldRefreshFile,
     shouldRefreshLinks
 ) {
     try {
         await controllers.save.refreshCatalogAndStats();
-        if (shouldRefreshDocument) {
-            await reloadActiveDocumentFromDisk(runtime, controllers, { force: false });
+        if (shouldRefreshEntity) {
+            await reloadActiveEntityFromDisk(runtime, controllers, { force: false });
         } else if (shouldRefreshLinks) {
-            await refreshActiveDocumentLinks(runtime, controllers);
+            await refreshActiveEntityLinks(runtime, controllers);
         }
         if (shouldRefreshFile) {
             await reloadActiveVaultFileFromDisk(runtime, controllers, { force: false });
@@ -160,28 +166,31 @@ async function executeReactiveRefresh(
 }
 
 /**
- * Handles a `core:document:deleted` envelope by clearing removed active documents across panes and updating tabs.
+ * Handles a `core:entity:deleted` envelope by clearing removed active entities across panes and updating tabs.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
  */
-function handleCoreDocumentDeleted(runtime, controllers, envelope) {
+function handleCoreEntityDeleted(runtime, controllers, envelope) {
     const { shell, state } = runtime;
-    const documentId = envelope?.event?.documentId ?? null;
-    if (documentId !== null) {
+    const entityId = envelope?.event?.entityId ?? null;
+    if (entityId !== null) {
         for (const pane of runtime.getVisiblePanes()) {
-            if (pane.activeDetail?.document?.id === documentId) {
+            if (pane.activeDetail?.file.entity.id === entityId) {
                 controllers.save.clearAutoSaveTimer(pane.paneId);
+                controllers.renderer.disposeActiveDisplayView(pane.paneId);
                 pane.activeDetail = null;
-                pane.draftDocument = null;
+                pane.activeLayer2Validation = null;
+                pane.activeRulesetErrors = [];
+                pane.draftFile = null;
                 pane.draftTitle = null;
                 pane.inlineTarget = null;
-                pane.inlineOriginDocument = null;
+                pane.inlineOriginFile = null;
                 pane.inlineAutoSaved = false;
                 hideExternalChangeBanner(runtime, pane.paneId);
             }
         }
-        const removed = removeDocumentFromWorkspace(state.workspace, documentId);
+        const removed = removeEntityFromWorkspace(state.workspace, entityId);
         if (removed.collapsedSplit) {
             if (removed.promotedRightToLeft) {
                 const transferred = transferPaneRuntimeState(runtime.panes.right, runtime.panes.left);
@@ -213,49 +222,51 @@ function handleCoreDocumentDeleted(runtime, controllers, envelope) {
 }
 
 /**
- * Handles a `core:document:moved` envelope by updating active path/title chrome across panes and scheduling sync.
+ * Handles a `core:entity:moved` envelope by updating active path/title chrome across panes and scheduling sync.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
  */
-function handleCoreDocumentMoved(runtime, controllers, envelope) {
-    const documentId = envelope?.event?.documentId ?? null;
+function handleCoreEntityMoved(runtime, controllers, envelope) {
+    const entityId = envelope?.event?.entityId ?? null;
     const newRelativePath = envelope?.event?.newRelativePath ?? null;
     let matchedAny = false;
-    let hasOtherActiveDoc = false;
+    let hasOtherActiveEntity = false;
 
     for (const pane of runtime.getVisiblePanes()) {
-        const isActive = documentId !== null && pane.activeDetail?.document?.id === documentId;
+        const isActive = entityId !== null && pane.activeDetail?.file.entity.id === entityId;
         if (isActive) {
             matchedAny = true;
             if (typeof newRelativePath === "string") {
-                syncMovedActiveDocumentTitle(runtime, controllers, pane, newRelativePath);
+                syncMovedActiveEntityTitle(controllers, pane, newRelativePath);
             }
         } else if (pane.activeDetail !== null) {
-            hasOtherActiveDoc = true;
+            hasOtherActiveEntity = true;
         }
     }
 
     const isOwnUiMove = envelope?.source === "ui" && matchedAny;
     scheduleReactiveSync(runtime, controllers, {
-        refreshActiveDoc: matchedAny && !isOwnUiMove,
-        refreshActiveLinks: hasOtherActiveDoc,
+        refreshActiveEntity: matchedAny && !isOwnUiMove,
+        refreshActiveLinks: hasOtherActiveEntity,
     });
 }
 
 /**
- * Handles a `core:document:updated` envelope and avoids redundant reloads for self-initiated UI saves.
+ * Handles a `core:entity:updated` envelope and avoids redundant reloads for self-initiated UI saves.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
  */
-function handleCoreDocumentUpdated(runtime, controllers, envelope) {
-    const documentId = envelope?.event?.documentId ?? null;
+function handleCoreEntityUpdated(runtime, controllers, envelope) {
+    const entityId = envelope?.event?.entityId ?? null;
     const isActive =
-        documentId !== null &&
-        runtime.getVisiblePanes().some((pane) => pane.activeDetail?.document?.id === documentId);
+        entityId !== null &&
+        runtime.getVisiblePanes().some((pane) => pane.activeDetail?.file.entity.id === entityId);
     const isOwnUiSave = envelope?.source === "ui" && isActive;
-    scheduleReactiveSync(runtime, controllers, { refreshActiveDoc: isActive && !isOwnUiSave });
+    scheduleReactiveSync(runtime, controllers, {
+        refreshActiveEntity: isActive && !isOwnUiSave,
+    });
 }
 
 /**
@@ -306,7 +317,7 @@ function handleCoreFileChanged(runtime, controllers, envelope) {
     }
 
     scheduleReactiveSync(runtime, controllers, {
-        refreshActiveDoc: refreshDoc,
+        refreshActiveEntity: refreshDoc,
         refreshActiveFile: refreshFile,
     });
 }
@@ -353,7 +364,7 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
                     relativePath: newRelativePath,
                     title: extractTitleFromRelativePath(newRelativePath),
                 };
-                controllers.renderer.syncDocumentChrome(pane.paneId, false);
+                controllers.renderer.syncEntityChrome(pane.paneId, false);
             }
         }
         if (matchedFile || tabsChanged) {
@@ -363,7 +374,7 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
 
     const isOwnUiMove = envelope?.source === "ui" && (matchedFile || matchedInvalidNom);
     scheduleReactiveSync(runtime, controllers, {
-        refreshActiveDoc: matchedInvalidNom && !isOwnUiMove,
+        refreshActiveEntity: matchedInvalidNom && !isOwnUiMove,
         refreshActiveFile: matchedFile && !isOwnUiMove,
     });
 }
@@ -426,7 +437,7 @@ function handleCoreFolderRenamed(runtime, controllers, envelope) {
     }
 
     scheduleReactiveSync(runtime, controllers, {
-        refreshActiveDoc: (activeDocInside || activeInvalidNomInside) && !isOwnUiRename,
+        refreshActiveEntity: (activeDocInside || activeInvalidNomInside) && !isOwnUiRename,
         refreshActiveFile: activeFileInside && !isOwnUiRename,
         refreshActiveLinks: hasOtherDoc && !isOwnUiRename,
     });
@@ -536,12 +547,12 @@ function handleCoreIndexRebuilt(runtime, controllers, envelope) {
         .getVisiblePanes()
         .some((pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null);
     scheduleReactiveSync(runtime, controllers, {
-        refreshActiveDoc: hasOpenNom,
+        refreshActiveEntity: hasOpenNom,
     });
 }
 
 /**
- * Handles a shell `index:rebuilt` event by refreshing stats, catalog, and active documents across panes.
+ * Handles a shell `index:rebuilt` event by refreshing stats, catalog, and active entities across panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {{ stats: IndexStats }} payload Index rebuild payload.
@@ -559,12 +570,14 @@ async function handleIndexRebuiltEvent(runtime, controllers, payload) {
 }
 
 /**
- * Handles a shell `plugins:changed` event by re-evaluating plugin or binary vault file panes across panes.
+ * Handles a shell `plugins:changed` event by refreshing `ActiveSchema`, re-rendering active `.nom` entity
+ * Web Components, and re-evaluating plugin or binary vault file panes across visible panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
  */
 async function handlePluginsChangedEvent(runtime, controllers) {
+    await controllers.save.refreshActiveSchema();
     for (const pane of runtime.getVisiblePanes()) {
         const activeVaultFile = pane.activeVaultFile;
         if (
@@ -575,6 +588,10 @@ async function handlePluginsChangedEvent(runtime, controllers) {
                 activeVaultFile.relativePath,
                 pane.paneId
             );
+            continue;
+        }
+        if (pane.activeDetail !== null && !pane.rawMode) {
+            controllers.renderer.renderActiveWorkspace(pane.paneId);
         }
     }
 }
@@ -603,12 +620,12 @@ function hideExternalChangeBanner(runtime, paneId) {
 }
 
 /**
- * Refreshes backlinks, outgoing links, query results, and stats for open documents across visible panes.
+ * Refreshes backlinks, outgoing links, Layer 2 diagnostics, and stats for open entities across visible panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
  */
-async function refreshActiveDocumentLinks(runtime, controllers) {
+async function refreshActiveEntityLinks(runtime, controllers) {
     const { state, transport } = runtime;
     if (state.inFlightSavePromise !== null) {
         return;
@@ -617,19 +634,22 @@ async function refreshActiveDocumentLinks(runtime, controllers) {
         if (pane.activeDetail === null) {
             continue;
         }
-        const activeId = pane.activeDetail.document.id;
+        const activeId = pane.activeDetail.file.entity.id;
         try {
-            const refreshed = await transport.getDocument(activeId);
-            if (pane.activeDetail?.document?.id !== activeId) {
+            const refreshed = await transport.getEntity(activeId);
+            if (pane.activeDetail?.file.entity.id !== activeId) {
                 continue;
             }
             pane.activeDetail = {
                 ...pane.activeDetail,
                 backlinks: refreshed.backlinks,
                 outgoingLinks: refreshed.outgoingLinks,
-                queryResults: refreshed.queryResults,
+                rulesetErrors: refreshed.rulesetErrors,
                 stats: refreshed.stats,
+                validation: refreshed.validation,
             };
+            pane.activeLayer2Validation = refreshed.validation ?? null;
+            pane.activeRulesetErrors = refreshed.rulesetErrors ?? [];
             state.stats = refreshed.stats;
             controllers.save.refreshStatsBar();
             if (!pane.rawMode && pane.inlineTarget === null) {
@@ -683,17 +703,17 @@ function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("core:folder:renamed", (envelope) => {
             handleCoreFolderRenamed(runtime, controllers, envelope);
         }),
-        shell.on("core:document:created", () => {
+        shell.on("core:entity:created", () => {
             scheduleReactiveSync(runtime, controllers);
         }),
-        shell.on("core:document:updated", (envelope) => {
-            handleCoreDocumentUpdated(runtime, controllers, envelope);
+        shell.on("core:entity:updated", (envelope) => {
+            handleCoreEntityUpdated(runtime, controllers, envelope);
         }),
-        shell.on("core:document:moved", (envelope) => {
-            handleCoreDocumentMoved(runtime, controllers, envelope);
+        shell.on("core:entity:moved", (envelope) => {
+            handleCoreEntityMoved(runtime, controllers, envelope);
         }),
-        shell.on("core:document:deleted", (envelope) => {
-            handleCoreDocumentDeleted(runtime, controllers, envelope);
+        shell.on("core:entity:deleted", (envelope) => {
+            handleCoreEntityDeleted(runtime, controllers, envelope);
         }),
         shell.on("core:file:changed", (envelope) => {
             handleCoreFileChanged(runtime, controllers, envelope);
@@ -706,9 +726,10 @@ function registerCoreEventHandlers(runtime, controllers, disposers) {
         }),
         shell.on("core:resync", () => {
             void controllers.save.refreshEditorConfig();
+            void controllers.save.refreshActiveSchema();
             const visiblePanes = runtime.getVisiblePanes();
             scheduleReactiveSync(runtime, controllers, {
-                refreshActiveDoc: visiblePanes.some(
+                refreshActiveEntity: visiblePanes.some(
                     (pane) => pane.activeDetail !== null || pane.activeInvalidNom !== null
                 ),
                 refreshActiveFile: visiblePanes.some((pane) => pane.activeVaultFile !== null),
@@ -718,13 +739,13 @@ function registerCoreEventHandlers(runtime, controllers, disposers) {
 }
 
 /**
- * Reloads active `.nom` documents from disk across target or all visible panes, preserving dirty local edits behind banners.
+ * Reloads active `.nom` entities from disk across target or all visible panes, preserving dirty local edits behind banners.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {{ force?: boolean, paneId?: ViewportPaneId }} [reloadOptions] Reload behavior flags.
  * @returns {Promise<void>}
  */
-async function reloadActiveDocumentFromDisk(runtime, controllers, reloadOptions = {}) {
+async function reloadActiveEntityFromDisk(runtime, controllers, reloadOptions = {}) {
     const force = Boolean(reloadOptions.force);
     if (!force && runtime.state.inFlightSavePromise !== null) {
         return;
@@ -734,19 +755,19 @@ async function reloadActiveDocumentFromDisk(runtime, controllers, reloadOptions 
             ? [runtime.getPane(reloadOptions.paneId)]
             : runtime.getVisiblePanes();
     for (const pane of targetPanes) {
-        await reloadSinglePaneDocumentFromDisk(runtime, controllers, pane, force);
+        await reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force);
     }
 }
 
 /**
- * Reloads one pane's active `.nom` document from disk or displays its conflict banner when dirty.
+ * Reloads one pane's active `.nom` entity from disk or displays its conflict banner when dirty.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {boolean} force Whether to overwrite dirty local buffers.
  * @returns {Promise<void>}
  */
-async function reloadSinglePaneDocumentFromDisk(runtime, controllers, pane, force) {
+async function reloadSinglePaneEntityFromDisk(runtime, controllers, pane, force) {
     const { autocomplete, state, transport } = runtime;
     if (pane.activeInvalidNom !== null) {
         const invalidPath = pane.activeInvalidNom.relativePath;
@@ -755,10 +776,10 @@ async function reloadSinglePaneDocumentFromDisk(runtime, controllers, pane, forc
             showExternalChangeBanner(
                 runtime,
                 pane.paneId,
-                "This document changed outside the editor. Unsaved local edits are preserved.",
+                "This file changed outside the editor. Unsaved local edits are preserved.",
                 {
                     deleted: false,
-                    documentId: null,
+                    entityId: null,
                     relativePath: invalidPath,
                 }
             );
@@ -771,7 +792,7 @@ async function reloadSinglePaneDocumentFromDisk(runtime, controllers, pane, forc
     if (pane.activeDetail === null) {
         return;
     }
-    const activeId = pane.activeDetail.document.id;
+    const activeId = pane.activeDetail.file.entity.id;
     const activeRelativePath = pane.activeDetail.relativePath;
     const isDirty = !pane.editMode
         ? false
@@ -783,18 +804,18 @@ async function reloadSinglePaneDocumentFromDisk(runtime, controllers, pane, forc
         showExternalChangeBanner(
             runtime,
             pane.paneId,
-            "This document changed outside the editor. Unsaved local edits are preserved.",
+            "This file changed outside the editor. Unsaved local edits are preserved.",
             {
                 deleted: false,
-                documentId: activeId,
+                entityId: activeId,
                 relativePath: activeRelativePath,
             }
         );
         return;
     }
     try {
-        const refreshed = await transport.getDocument(activeId);
-        if (pane.activeDetail?.document?.id !== activeId) {
+        const refreshed = await transport.getEntity(activeId);
+        if (pane.activeDetail?.file.entity.id !== activeId) {
             return;
         }
         controllers.save.clearAutoSaveTimer(pane.paneId);
@@ -803,11 +824,13 @@ async function reloadSinglePaneDocumentFromDisk(runtime, controllers, pane, forc
         pane.activeDetail = refreshed;
         pane.activeInvalidNom = null;
         pane.activeNomDiagnostic = null;
-        pane.draftDocument = cloneDocument(refreshed.document);
+        pane.activeLayer2Validation = refreshed.validation ?? null;
+        pane.activeRulesetErrors = refreshed.rulesetErrors ?? [];
+        pane.draftFile = cloneNomFile(refreshed.file);
         pane.draftTitle = null;
         state.stats = refreshed.stats;
         pane.inlineTarget = null;
-        pane.inlineOriginDocument = null;
+        pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
         hideExternalChangeBanner(runtime, pane.paneId);
         controllers.save.refreshStatsBar();
@@ -860,7 +883,7 @@ async function reloadActiveVaultFileFromDisk(runtime, controllers, reloadOptions
                 "This file changed outside the editor. Unsaved local edits are preserved.",
                 {
                     deleted: false,
-                    documentId: null,
+                    entityId: null,
                     relativePath: pane.activeVaultFile.relativePath,
                 }
             );
@@ -897,7 +920,8 @@ function resetWorkspaceForVaultClose(runtime, controllers) {
     state.renamingFilePath = null;
     state.renamingFolderPath = null;
     state.isCommittingRename = false;
-    state.allDocuments = [];
+    state.activeSchema = null;
+    state.allEntities = [];
     state.vaultFiles = [];
     state.vaultFolders = [];
     state.stats = null;
@@ -914,12 +938,12 @@ function resetWorkspaceForVaultClose(runtime, controllers) {
  * Coalesces reactive refresh requests over a short debounce window before querying the backend.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ refreshActiveDoc?: boolean, refreshActiveFile?: boolean, refreshActiveLinks?: boolean }} syncOptions Coalesced refresh flags.
+ * @param {{ refreshActiveEntity?: boolean, refreshActiveFile?: boolean, refreshActiveLinks?: boolean }} syncOptions Coalesced refresh flags.
  */
 function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
     const { state } = runtime;
-    state.pendingActiveDocRefresh =
-        state.pendingActiveDocRefresh || Boolean(syncOptions.refreshActiveDoc);
+    state.pendingActiveEntityRefresh =
+        state.pendingActiveEntityRefresh || Boolean(syncOptions.refreshActiveEntity);
     state.pendingActiveFileRefresh =
         state.pendingActiveFileRefresh || Boolean(syncOptions.refreshActiveFile);
     state.pendingActiveLinksRefresh =
@@ -929,16 +953,16 @@ function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
     }
     state.reactiveRefreshTimerId = setTimeout(() => {
         state.reactiveRefreshTimerId = null;
-        const shouldRefreshDocument = state.pendingActiveDocRefresh;
+        const shouldRefreshEntity = state.pendingActiveEntityRefresh;
         const shouldRefreshFile = state.pendingActiveFileRefresh;
         const shouldRefreshLinks = state.pendingActiveLinksRefresh;
-        state.pendingActiveDocRefresh = false;
+        state.pendingActiveEntityRefresh = false;
         state.pendingActiveFileRefresh = false;
         state.pendingActiveLinksRefresh = false;
         void executeReactiveRefresh(
             runtime,
             controllers,
-            shouldRefreshDocument,
+            shouldRefreshEntity,
             shouldRefreshFile,
             shouldRefreshLinks
         );
@@ -950,7 +974,7 @@ function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {ViewportPaneId} paneId Target viewport pane ID.
  * @param {string} message Banner explanation text.
- * @param {{ deleted?: boolean, documentId?: string | null, message?: string, relativePath?: string }} conflictInfo Metadata describing the conflicted resource.
+ * @param {{ deleted?: boolean, entityId?: string | null, message?: string, relativePath?: string }} conflictInfo Metadata describing the conflicted resource.
  */
 function showExternalChangeBanner(runtime, paneId, message, conflictInfo) {
     const pane = runtime.getPane(paneId);
@@ -965,13 +989,12 @@ function showExternalChangeBanner(runtime, paneId, message, conflictInfo) {
 }
 
 /**
- * Updates active document path and displayed filename-stem title on `pane` immediately upon a move event.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * Updates active entity path and displayed filename-stem title on `pane` immediately upon a move event.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {string} newRelativePath Updated vault-relative path.
  */
-function syncMovedActiveDocumentTitle(runtime, controllers, pane, newRelativePath) {
+function syncMovedActiveEntityTitle(controllers, pane, newRelativePath) {
     const nextTitle = extractTitleFromRelativePath(newRelativePath);
     pane.activeDetail = {
         ...pane.activeDetail,

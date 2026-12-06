@@ -1,0 +1,34 @@
+NOM 1.0.0
+
+document 4wElC0mE1a 2026-12-06T12:00:00Z {
+    doc_spec 0.1.0
+    template 7tPlN0tE1a
+    tags "guide" "core"
+
+    properties b1pR0p 2026-12-06T12:00:00Z {
+        status "active"
+        architecture "[[5cOrEdEs1g|Core architecture]]"
+    }
+
+    heading b2hEd1 2026-12-06T12:00:00Z {
+        level 2
+        text "Overview"
+        numbered true
+    }
+
+    text b3tXt1 2026-12-06T12:00:00Z {
+        body "Every document is a plain-text `.nom` file with **bold**, *italic*, `code`, and canonical interlinks such as [[6tSkMv01aB]] across every field."
+    }
+
+    checklist b4cHk1 2026-12-06T12:00:00Z {
+        item true "Inspect canonical `.nom` source using the Raw `.nom` tab"
+        item false "Move [[6tSkMv01aB]] to a new folder without breaking links"
+        item false "Create a new document from the [[8tPlT4sK1b|Task]] template"
+    }
+
+    callout b5cAl1 2026-12-06T12:00:00Z {
+        tone info
+        heading "Disposable SQLite cache"
+        body "Click Rebuild index at any time to delete `.stratomicon/index.sqlite3` and reconstruct it purely from `.nom` files."
+    }
+}

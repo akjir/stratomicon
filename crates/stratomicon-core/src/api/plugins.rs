@@ -298,11 +298,13 @@ impl CoreApi {
     /// records a diagnostic `ERROR` under `PLUGIN` and falls back deterministically to compiling
     /// active verified Core plugin rulesets alone.
     pub(super) fn sync_active_rulesets_from_plugins(&mut self) {
+        let previous = self.rulesets.clone();
         let active_entries = match self.plugins.read_active_plugin_rulesets() {
             Ok(entries) => entries,
             Err(error) => {
                 self.record_ruleset_compile_failure(error.code(), error.public_message());
                 self.rulesets = CompiledRegistry::empty();
+                self.refresh_open_vault_index_if_rulesets_changed(&previous);
                 return;
             }
         };
@@ -333,6 +335,17 @@ impl CoreApi {
                 self.rulesets = compile_active_ruleset_entries(&core_only)
                     .unwrap_or_else(|_| CompiledRegistry::empty());
             }
+        }
+        self.refresh_open_vault_index_if_rulesets_changed(&previous);
+    }
+
+    /// Re-indexes an open vault in place when active rulesets changed so `FieldRef` links stay accurate.
+    fn refresh_open_vault_index_if_rulesets_changed(&mut self, previous: &CompiledRegistry) {
+        if *previous == self.rulesets {
+            return;
+        }
+        if let Some(vault) = self.vault.as_mut() {
+            let _ = vault.refresh_index_for_ruleset_change(&self.rulesets);
         }
     }
 

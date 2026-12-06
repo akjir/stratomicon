@@ -25,7 +25,7 @@ const POPOVER_OFFSET_PX = 6;
 
 /**
  * Creates a leak-free delegated interlink autocomplete and formatting shortcut controller.
- * @param {{ documentObject: Document, getContext: () => { activeBlocks: Array<NomBlock>, activeDocumentId: string | null, documents: Array<DocumentSummary> }, globalObject?: StratomiconGlobalObject }} options Controller options.
+ * @param {{ documentObject: Document, getContext: () => { activeBlocks: Array<NomBlock>, activeEntityId: string | null, entities: Array<EntitySummary> }, globalObject?: StratomiconGlobalObject }} options Controller options.
  * @returns {{ applyFormatToField: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "italic" | "link") => boolean, close: () => void, containsNode: (node: Node | null | undefined) => boolean, dispose: () => void, isOpen: () => boolean, registerField: (inputElement: HTMLInputElement | HTMLTextAreaElement, onValueChange: (nextValue: string) => void) => void }}
  */
 export function createLinkAutocomplete(options) {
@@ -73,7 +73,7 @@ export function createLinkAutocomplete(options) {
             inputElement.value,
             trigger.triggerStart,
             cursorOffset,
-            candidate.documentId,
+            candidate.entityId,
             candidate.blockId
         );
         inputElement.value = result.text;
@@ -146,9 +146,9 @@ export function createLinkAutocomplete(options) {
 
         const context = getContext();
         const candidates = filterLinkCandidates(
-            context.documents,
+            context.entities,
             context.activeBlocks,
-            context.activeDocumentId,
+            context.activeEntityId,
             trigger,
             MAX_SUGGESTIONS
         );

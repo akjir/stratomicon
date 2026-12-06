@@ -16,7 +16,11 @@ import {
     syncRawErrorHighlight,
     syncRawLineNumbers,
 } from "../../plugins/core/app-base/ui/raw_editor.js";
-import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import {
+    WELCOME_ENTITY_ID,
+    createFakeTransport,
+    mountApp,
+} from "./helpers/app_base_harness.mjs";
 import {
     createMockDocumentFromIndexHtml,
     flushMicrotasks,
@@ -243,7 +247,7 @@ test("Raw Edit mode displays synchronized line numbers that update on edits and 
 });
 
 test("invalid .nom files open directly in locked Raw mode with highlighted error range, allow faulty saving, and unlock once repaired", async () => {
-    const brokenRaw = 'document "doc-broken" {\n    kind "note"\n    BROKEN_SYNTAX\n}\n';
+    const brokenRaw = 'NOM 1.0.0\n\ndocument 8bRoKeN001 {\n    doc_spec 0.1.0\n    BROKEN_SYNTAX\n}\n';
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport({
         invalidNomFiles: [{ rawNom: brokenRaw, relativePath: "projects/Broken.nom" }],
@@ -287,9 +291,9 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
         assert.equal(documentObject.getElementById("doc-kind-badge").textContent, "Invalid .nom");
         assert.equal(documentObject.getElementById("raw-error-banner").hidden, false);
         assert.equal(
-            lineNumbersList.childNodes[2].classList.contains("raw-line-number-error"),
+            lineNumbersList.childNodes[4].classList.contains("raw-line-number-error"),
             true,
-            "Error line 3 must be highlighted in the line-number gutter"
+            "Error line 5 must be highlighted in the line-number gutter"
         );
         assert.equal(highlights.querySelector(".raw-error-mark")?.textContent, "BROKEN_SYNTAX");
 
@@ -315,7 +319,7 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
         await flushMicrotasks();
         assert.equal(rawEditor.readOnly, false);
 
-        const updatedBroken = 'document "doc-broken" {\n    BROKEN_SYNTAX\n}\n';
+        const updatedBroken = 'NOM 1.0.0\n\ndocument 8bRoKeN001 {\n    BROKEN_SYNTAX\n}\n';
         rawEditor.value = updatedBroken;
         rawEditor.dispatchEvent({ type: "input" });
         rawEditor.dispatchEvent({ ctrlKey: true, key: "s", type: "keydown" });
@@ -326,9 +330,9 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
         assert.equal(transport.calls.saveRawNomFile[0].rawSource, updatedBroken);
         assert.equal(modeRawButton.disabled, true);
         assert.equal(
-            lineNumbersList.childNodes[1].classList.contains("raw-line-number-error"),
+            lineNumbersList.childNodes[3].classList.contains("raw-line-number-error"),
             true,
-            "Error highlight must move to line 2 after saving updated faulty source"
+            "Error highlight must move to line 4 after saving updated faulty source"
         );
         assert.equal(highlights.querySelector(".raw-error-mark")?.textContent, "BROKEN_SYNTAX");
 
@@ -336,11 +340,11 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
         const welcomeTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
-            .find((item) => item.dataset.docId === "doc-welcome");
+            .find((item) => item.dataset.entityId === WELCOME_ENTITY_ID);
         assert.ok(welcomeTreeItem);
         welcomeTreeItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(displayPane.hidden, false, "Valid document opens normally outside Raw mode");
+        assert.equal(displayPane.hidden, false, "Valid entity opens normally outside Raw mode");
         assert.equal(modeRawButton.disabled, false);
 
         const brokenTreeItemAgain = documentObject
@@ -355,7 +359,7 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
 
         // 5. Fix syntax -> live validation clears highlight without auto-saving; leaving requires manual Save
         assert.equal(rawEditor.readOnly, false, "Reopened file preserves active tab Edit mode");
-        rawEditor.value = 'document "doc-broken" {\n    kind "note"\n}\n';
+        rawEditor.value = 'NOM 1.0.0\n\ndocument 8bRoKeN001 {\n    doc_spec 0.1.0\n}\n';
         rawEditor.dispatchEvent({ type: "input" });
         await waitMs(110);
 
@@ -391,11 +395,11 @@ test("invalid .nom files open directly in locked Raw mode with highlighted error
         await flushMicrotasks();
         assert.equal(rawPane.hidden, true, "Clicking unlocked Raw after Save must exit Raw mode");
         assert.equal(displayPane.hidden, false);
-        assert.equal(documentObject.getElementById("doc-kind-badge").textContent, "Note");
+        assert.equal(documentObject.getElementById("doc-kind-badge").textContent, "Document");
         const recoveredTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
-            .find((item) => item.dataset.docId === "doc-broken");
+            .find((item) => item.dataset.entityId === "8bRoKeN001");
         assert.ok(recoveredTreeItem, "Repaired .nom must return to indexed tree entries without ERR badge");
     } finally {
         app.dispose();
@@ -439,9 +443,11 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
         assert.equal(revertButton.disabled, true);
         assert.equal(dirtyBadge.textContent, "Saved");
 
+        const initialWelcomeRaw = rawEditor.value;
+
         // Tab inserts 4 spaces by default and prevents focus loss; Shift+Tab outdents back to clean
-        const kindOffset = rawEditor.value.indexOf("kind");
-        rawEditor.setSelectionRange(kindOffset, kindOffset);
+        const specOffset = rawEditor.value.indexOf("doc_spec");
+        rawEditor.setSelectionRange(specOffset, specOffset);
         let tabPrevented = false;
         rawEditor.dispatchEvent({
             key: "Tab",
@@ -451,8 +457,11 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
             type: "keydown",
         });
         assert.equal(tabPrevented, true);
-        assert.equal(rawEditor.value, 'document "doc-welcome" {\n        kind "note"\n}\n');
-        assert.equal(rawEditor.selectionStart, kindOffset + 4);
+        assert.equal(
+            rawEditor.value,
+            `${initialWelcomeRaw.slice(0, specOffset)}    ${initialWelcomeRaw.slice(specOffset)}`
+        );
+        assert.equal(rawEditor.selectionStart, specOffset + 4);
         assert.equal(dirtyBadge.textContent, "Unsaved");
         assert.equal(saveButton.disabled, false);
         assert.equal(revertButton.disabled, false);
@@ -463,13 +472,13 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
             shiftKey: true,
             type: "keydown",
         });
-        assert.equal(rawEditor.value, 'document "doc-welcome" {\n    kind "note"\n}\n');
-        assert.equal(rawEditor.selectionStart, kindOffset);
+        assert.equal(rawEditor.value, initialWelcomeRaw);
+        assert.equal(rawEditor.selectionStart, specOffset);
         assert.equal(dirtyBadge.textContent, "Saved");
         assert.equal(saveButton.disabled, true);
 
         // Brace-aware Enter and closing brace outdent work with active-line gutter highlight
-        const braceText = 'document "doc-welcome" {';
+        const braceText = `document ${WELCOME_ENTITY_ID} {`;
         rawEditor.value = braceText;
         rawEditor.setSelectionRange(braceText.length, braceText.length);
         rawEditor.dispatchEvent({
@@ -477,7 +486,7 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
             preventDefault() {},
             type: "keydown",
         });
-        assert.equal(rawEditor.value, 'document "doc-welcome" {\n    ');
+        assert.equal(rawEditor.value, `document ${WELCOME_ENTITY_ID} {\n    `);
         assert.equal(
             lineNumbersList.childNodes[1].classList.contains("raw-line-number-active"),
             true,
@@ -489,15 +498,15 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
             preventDefault() {},
             type: "keydown",
         });
-        assert.equal(rawEditor.value, 'document "doc-welcome" {\n}');
+        assert.equal(rawEditor.value, `document ${WELCOME_ENTITY_ID} {\n}`);
 
         // Live validation flags errors inside the top bar overlay without saving to disk
-        rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n    BROKEN_SYNTAX\n}\n';
+        rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n    BROKEN_SYNTAX\n}\n`;
         rawEditor.dispatchEvent({ type: "input" });
         await waitMs(110);
         assert.equal(transport.calls.saveRawNomFile.length, 0);
         assert.equal(errorBanner.hidden, false);
-        assert.equal(errorLocation.textContent, "Line 3, Col 5");
+        assert.equal(errorLocation.textContent, "Line 5, Col 5");
         assert.equal(errorJumpButton.hidden, false);
 
         // Clicking Go to error selects the exact broken token and shows selection count
@@ -523,13 +532,13 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
         assert.ok(menuLabels.some((label) => label.includes("Editor settings")));
 
         // Format button and Shift+Alt+F format messy .nom cleanly in-buffer without saving yet
-        const messySource = 'document "doc-welcome" {\nkind   "note"\nblock "b1" text { body "Hi" }\n}';
+        const messySource = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\ndoc_spec   0.1.0\ntext tXt1 { body "Hi" }\n}`;
         rawEditor.value = messySource;
         rawEditor.dispatchEvent({ type: "input" });
         formatButton.dispatchEvent({ type: "click" });
         assert.equal(
             rawEditor.value,
-            'document "doc-welcome" {\n    kind "note"\n\n    block "b1" text {\n        body "Hi"\n    }\n}\n'
+            `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n\n    text tXt1 {\n        body "Hi"\n    }\n}\n`
         );
         assert.equal(transport.calls.saveRawNomFile.length, 0);
 
@@ -543,19 +552,19 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
         });
         assert.equal(
             rawEditor.value,
-            'document "doc-welcome" {\n    kind "note"\n\n    block "b1" text {\n        body "Hi"\n    }\n}\n'
+            `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n\n    text tXt1 {\n        body "Hi"\n    }\n}\n`
         );
         assert.equal(transport.calls.saveRawNomFile.length, 0);
 
         // Revert restores lastSavedRawSource and clears dirty state
         revertButton.dispatchEvent({ type: "click" });
-        assert.equal(rawEditor.value, 'document "doc-welcome" {\n    kind "note"\n}\n');
+        assert.equal(rawEditor.value, initialWelcomeRaw);
         assert.equal(dirtyBadge.textContent, "Saved");
         assert.equal(saveButton.disabled, true);
         assert.equal(revertButton.disabled, true);
 
         // Ctrl+S persists and auto-formats valid raw .nom edits while visibilitychange does not
-        rawEditor.value = 'document "doc-welcome" {\nkind   "note"\ntags "ctrl"\n}\n';
+        rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\ndoc_spec   0.1.0\ntags "ctrl"\n}\n`;
         rawEditor.dispatchEvent({ type: "input" });
         documentObject.visibilityState = "hidden";
         documentObject.dispatchEvent({ type: "visibilitychange" });
@@ -573,7 +582,7 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
         assert.equal(transport.calls.saveRawNomFile.length, 1);
         assert.equal(
             rawEditor.value,
-            'document "doc-welcome" {\n    kind "note"\n    tags "ctrl"\n}\n'
+            `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n    tags "ctrl"\n}\n`
         );
         assert.equal(dirtyBadge.textContent, "Saved");
     } finally {
@@ -633,17 +642,17 @@ test("Editor settings configure tab width, auto-format on save, and smart auto-i
         assert.equal(rawFrame.style.getPropertyValue("--raw-tab-size"), "2");
 
         // Tab inserts 2 spaces and Save auto-formats using 2-space indentation
-        const messySource = 'document "doc-welcome" {\nkind "note"\nblock "b1" text {\nbody "Hi"\n}\n}\n';
+        const messySource = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\ndoc_spec 0.1.0\ntext tXt1 {\nbody "Hi"\n}\n}\n`;
         rawEditor.value = messySource;
-        rawEditor.setSelectionRange(rawEditor.value.indexOf("kind"), rawEditor.value.indexOf("kind"));
+        rawEditor.setSelectionRange(rawEditor.value.indexOf("doc_spec"), rawEditor.value.indexOf("doc_spec"));
         rawEditor.dispatchEvent({ key: "Tab", preventDefault() {}, type: "keydown" });
-        assert.ok(rawEditor.value.includes('\n  kind "note"'));
+        assert.ok(rawEditor.value.includes("\n  doc_spec 0.1.0"));
 
         saveButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
             rawEditor.value,
-            'document "doc-welcome" {\n  kind "note"\n\n  block "b1" text {\n    body "Hi"\n  }\n}\n'
+            `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n  doc_spec 0.1.0\n\n  text tXt1 {\n    body "Hi"\n  }\n}\n`
         );
 
         // Disable auto-format on save -> Save preserves raw unformatted text verbatim
@@ -653,7 +662,7 @@ test("Editor settings configure tab width, auto-format on save, and smart auto-i
         await flushMicrotasks();
         assert.equal(autoFormatIndicator.textContent, "Auto-format off");
 
-        const unformattedRaw = 'document "doc-welcome" {\nkind   "note"\n}\n';
+        const unformattedRaw = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\ndoc_spec   0.1.0\n}\n`;
         rawEditor.value = unformattedRaw;
         rawEditor.dispatchEvent({ type: "input" });
         saveButton.dispatchEvent({ type: "click" });
@@ -666,7 +675,7 @@ test("Editor settings configure tab width, auto-format on save, and smart auto-i
         autoIndentToggle.dispatchEvent({ type: "change" });
         await flushMicrotasks();
 
-        rawEditor.value = 'document "doc-welcome" {';
+        rawEditor.value = `document ${WELCOME_ENTITY_ID} {`;
         rawEditor.setSelectionRange(rawEditor.value.length, rawEditor.value.length);
         let enterPrevented = false;
         rawEditor.dispatchEvent({

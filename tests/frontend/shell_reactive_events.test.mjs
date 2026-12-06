@@ -9,14 +9,28 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import {
+    WELCOME_ENTITY_ID,
+    createAppBasePluginDescriptor,
+    createDefaultActiveSchema,
+    makeBlock,
+} from "./helpers/app_base_harness.mjs";
+import {
+    MockElement,
+    createMockDocumentFromIndexHtml,
+    flushMicrotasks,
+} from "./helpers/mock_dom.mjs";
+
+const API_ENTITY_ID = "9aPiEnTiTy";
 
 test("reactive core events update app-base file tree, protect dirty drafts, unload external plugins on vault switch, and update app-log", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const globalObject = {
+        HTMLElement: MockElement,
         addEventListener() {},
         clearInterval,
         clearTimeout,
+        customElements: doc.customElements,
         innerHeight: 860,
         innerWidth: 1344,
         removeEventListener() {},
@@ -33,29 +47,44 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
     let activeVaultPath = "/vault-alpha";
     let vaultEpoch = 1;
     let eventSeq = 1;
-    const documentsById = new Map([
+    const entitiesById = new Map([
         [
-            "doc-welcome",
+            WELCOME_ENTITY_ID,
             {
                 backlinks: [],
-                document: {
-                    blocks: [{ body: "Initial body", id: "blk-1", type: "text" }],
-                    id: "doc-welcome",
-                    kind: "note",
-                    tags: [],
-                    templateId: null,
+                file: {
+                    deleted: [],
+                    entity: {
+                        blocks: [
+                            makeBlock("text", "tXt1", [
+                                { arguments: [{ kind: "quoted", value: "Initial body" }], name: "body" },
+                            ]),
+                        ],
+                        directive: "document",
+                        fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                        id: WELCOME_ENTITY_ID,
+                        modified: "2026-12-06T00:00:00Z",
+                    },
+                    nomVersion: "1.0.0",
                 },
                 outgoingLinks: [],
-                queryResults: [],
-                rawNom: 'document "doc-welcome" {\n\tkind "note"\n\tblock "blk-1" text {\n\t\tbody "Initial body"\n\t}\n}\n',
+                rawNom: `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n    text tXt1 {\n        body "Initial body"\n    }\n}\n`,
                 relativePath: "Welcome.nom",
-                title: "Welcome",
+                rulesetErrors: [],
                 stats: {
                     blockCount: 1,
                     brokenLinkCount: 0,
-                    documentCount: 1,
+                    entityCount: 1,
+                    entityCountsByDirective: { document: 1 },
                     linkCount: 0,
-                    templateCount: 0,
+                },
+                title: "Welcome",
+                validation: {
+                    diagnostics: [],
+                    entityStatus: { kind: "matched", ruleId: "dOc1", rulesetId: "dOcRulE001" },
+                    hasErrors: false,
+                    isConformant: true,
+                    truncated: false,
                 },
             },
         ],
@@ -78,22 +107,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         rawNom: "config {}\n",
     };
     let activePlugins = [
-        {
-            description: "Base workspace.",
-            fileHandlers: [],
-            id: "app-base",
-            name: "Workspace",
-            origin: "core",
-            permissions: ["config:read", "config:write", "file:read", "file:write"],
-            required: true,
-            riskLevel: "medium",
-            status: "active",
-            ui: { entry: "ui/app-base.js", styles: "ui/app-base.css" },
-            uiSlots: [
-                { default: true, id: "nom-workspace", region: "viewport", tabs: true, title: "Workspace" },
-            ],
-            version: "0.1.0",
-        },
+        createAppBasePluginDescriptor(),
         {
             description: "Log viewer.",
             fileHandlers: [],
@@ -155,17 +169,19 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         return base.toLowerCase().endsWith(".nom") ? base.slice(0, -4) : base;
     };
     const buildSummaries = () =>
-        [...documentsById.values()].map((detail) => ({
-            id: detail.document.id,
-            kind: detail.document.kind,
+        [...entitiesById.values()].map((detail) => ({
+            blockCount: detail.file.entity.blocks.length,
+            directive: detail.file.entity.directive,
+            fields: structuredClone(detail.file.entity.fields),
+            id: detail.file.entity.id,
+            modified: detail.file.entity.modified,
             relativePath: detail.relativePath,
-            tags: detail.document.tags,
-            templateId: detail.document.templateId,
             titlePlain: stemFromPath(detail.relativePath),
         }));
     const buildFiles = () =>
-        [...documentsById.values()].map((detail) => ({
-            documentId: detail.document.id,
+        [...entitiesById.values()].map((detail) => ({
+            entityDirective: detail.file.entity.directive,
+            entityId: detail.file.entity.id,
             fileName: detail.relativePath.split("/").pop(),
             isNom: true,
             relativePath: detail.relativePath,
@@ -175,13 +191,16 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
     const configWrites = [];
     const transport = {
         kind: "tauri",
+        async getActiveSchema() {
+            return createDefaultActiveSchema();
+        },
         async getConfig() {
             return structuredClone(configState);
         },
-        async getDocument(documentId) {
-            const detail = documentsById.get(documentId);
+        async getEntity(entityId) {
+            const detail = entitiesById.get(entityId);
             if (!detail) {
-                throw new Error("Document was not found.");
+                throw new Error("Entity was not found.");
             }
             return structuredClone(detail);
         },
@@ -218,7 +237,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
                 platform: "linux",
             };
         },
-        async listDocuments() {
+        async listEntities() {
             return buildSummaries();
         },
         async listFolders() {
@@ -242,15 +261,15 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         async openVault(rawPath) {
             activeVaultPath = rawPath ?? "/vault-alpha";
             return {
-                documents: buildSummaries(),
+                entities: buildSummaries(),
                 files: buildFiles(),
                 folders: [...vaultFolders],
                 stats: {
-                    blockCount: documentsById.size,
+                    blockCount: entitiesById.size,
                     brokenLinkCount: 0,
-                    documentCount: documentsById.size,
+                    entityCount: entitiesById.size,
+                    entityCountsByDirective: { document: entitiesById.size },
                     linkCount: 0,
-                    templateCount: 0,
                 },
                 vaultPath: activeVaultPath,
             };
@@ -340,28 +359,43 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         await flushMicrotasks();
         assert.deepEqual(lifecycleLog, ["activate:ext-alpha"]);
 
-        // 1. External API creates a folder and a document: app-base file tree updates automatically!
+        // 1. External API creates a folder and an entity: app-base file tree updates automatically!
         vaultFolders = ["api-inbox"];
-        documentsById.set("doc-api", {
+        entitiesById.set(API_ENTITY_ID, {
             backlinks: [],
-            document: {
-                blocks: [{ body: "Created via HTTP API", id: "blk-a", type: "text" }],
-                id: "doc-api",
-                kind: "note",
-                tags: [],
-                templateId: null,
+            file: {
+                deleted: [],
+                entity: {
+                    blocks: [
+                        makeBlock("text", "aPi1", [
+                            { arguments: [{ kind: "quoted", value: "Created via HTTP API" }], name: "body" },
+                        ]),
+                    ],
+                    directive: "document",
+                    fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                    id: API_ENTITY_ID,
+                    modified: "2026-12-06T00:00:00Z",
+                },
+                nomVersion: "1.0.0",
             },
             outgoingLinks: [],
-            queryResults: [],
-            rawNom: 'document "doc-api" {\n\tkind "note"\n}\n',
+            rawNom: `NOM 1.0.0\n\ndocument ${API_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`,
             relativePath: "api-inbox/API Created Note.nom",
-            title: "API Created Note",
+            rulesetErrors: [],
             stats: {
                 blockCount: 2,
                 brokenLinkCount: 0,
-                documentCount: 2,
+                entityCount: 2,
+                entityCountsByDirective: { document: 2 },
                 linkCount: 0,
-                templateCount: 0,
+            },
+            title: "API Created Note",
+            validation: {
+                diagnostics: [],
+                entityStatus: { kind: "matched", ruleId: "dOc1", rulesetId: "dOcRulE001" },
+                hasErrors: false,
+                isConformant: true,
+                truncated: false,
             },
         });
         eventSeq += 1;
@@ -374,10 +408,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         eventSeq += 1;
         emitCoreEvent({
             event: {
-                documentId: "doc-api",
-                kind: "note",
+                directive: "document",
+                entityId: API_ENTITY_ID,
                 relativePath: "api-inbox/API Created Note.nom",
-                type: "document_created",
+                type: "entity_created",
             },
             seq: eventSeq,
             source: "api",
@@ -394,8 +428,8 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
 
         // 1b. External API renames a folder: shell dispatches core:folder:renamed and updates file tree.
         vaultFolders = ["api-archive"];
-        const createdApiDoc = documentsById.get("doc-api");
-        createdApiDoc.relativePath = "api-archive/API Created Note.nom";
+        const createdApiEntity = entitiesById.get(API_ENTITY_ID);
+        createdApiEntity.relativePath = "api-archive/API Created Note.nom";
         eventSeq += 1;
         emitCoreEvent({
             event: {
@@ -416,16 +450,16 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             `app-base file tree must update reactively on folder_renamed, got: ${renamedTreeText}`
         );
 
-        // 2. External update on a CLEAN open document refreshes it seamlessly.
-        const welcome = documentsById.get("doc-welcome");
-        welcome.document.blocks[0].body = "Welcome Updated Externally";
-        welcome.rawNom = 'document "doc-welcome" {\n\tkind "note"\n\tblock "blk-1" text {\n\t\tbody "Welcome Updated Externally"\n\t}\n}\n';
+        // 2. External update on a CLEAN open entity refreshes it seamlessly.
+        const welcome = entitiesById.get(WELCOME_ENTITY_ID);
+        welcome.file.entity.blocks[0].children[0].arguments[0].value = "Welcome Updated Externally";
+        welcome.rawNom = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n    text tXt1 {\n        body "Welcome Updated Externally"\n    }\n}\n`;
         eventSeq += 1;
         emitCoreEvent({
             event: {
-                documentId: "doc-welcome",
+                entityId: WELCOME_ENTITY_ID,
                 relativePath: "Welcome.nom",
-                type: "document_updated",
+                type: "entity_updated",
             },
             seq: eventSeq,
             source: "sync",
@@ -433,28 +467,29 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         });
         await new Promise((resolve) => setTimeout(resolve, 120));
         await flushMicrotasks();
+        await flushMicrotasks();
         assert.ok(
             (doc.getElementById("display-blocks")?.textContent ?? "").includes(
                 "Welcome Updated Externally"
             ),
-            "clean active document must reload automatically on external update"
+            "clean active entity must reload automatically on external update"
         );
 
-        // 3. External update on a DIRTY open document preserves local edits and reveals conflict banner.
+        // 3. External update on a DIRTY open entity preserves local edits and reveals conflict banner.
         doc.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         doc.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const rawEditor = doc.getElementById("raw-nom-editor");
-        rawEditor.value = 'document "doc-welcome" {\n\tkind "note"\n\tblock "blk-1" text {\n\t\tbody "Unsaved Local Draft"\n\t}\n}\n';
-        welcome.document.blocks[0].body = "Remote Conflict Version";
-        welcome.rawNom = 'document "doc-welcome" {\n\tkind "note"\n\tblock "blk-1" text {\n\t\tbody "Remote Conflict Version"\n\t}\n}\n';
+        rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n    text tXt1 {\n        body "Unsaved Local Draft"\n    }\n}\n`;
+        welcome.file.entity.blocks[0].children[0].arguments[0].value = "Remote Conflict Version";
+        welcome.rawNom = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n    text tXt1 {\n        body "Remote Conflict Version"\n    }\n}\n`;
         eventSeq += 1;
         emitCoreEvent({
             event: {
-                documentId: "doc-welcome",
+                entityId: WELCOME_ENTITY_ID,
                 relativePath: "Welcome.nom",
-                type: "document_updated",
+                type: "entity_updated",
             },
             seq: eventSeq,
             source: "api",
@@ -477,7 +512,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         );
         assert.equal(conflictBanner?.hidden, true);
 
-        // 3b. External move updates active path chip and Display title in place; external delete removes document from tree.
+        // 3b. External move updates active path chip and Display title in place; external delete removes entity from tree.
         doc.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         doc.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
@@ -487,10 +522,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         eventSeq += 1;
         emitCoreEvent({
             event: {
-                documentId: "doc-welcome",
+                entityId: WELCOME_ENTITY_ID,
                 newRelativePath: "archive/Welcome Moved.nom",
                 oldRelativePath: "Welcome.nom",
-                type: "document_moved",
+                type: "entity_moved",
             },
             seq: eventSeq,
             source: "api",
@@ -502,17 +537,17 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         assert.equal(
             doc.getElementById("display-title-slot")?.querySelector("h1")?.textContent,
             "Welcome Moved",
-            "external document_moved must update active Display title from new filename stem"
+            "external entity_moved must update active Display title from new filename stem"
         );
 
-        // 3c. External rename of a linked document updates [[doc-api]] chip live inside active Display view.
-        welcome.document.blocks[0].body = "Reference [[doc-api]].";
+        // 3c. External rename of a linked entity updates [[<entityId>]] chip live inside active Display view.
+        welcome.file.entity.blocks[0].children[0].arguments[0].value = `Reference [[${API_ENTITY_ID}]].`;
         eventSeq += 1;
         emitCoreEvent({
             event: {
-                documentId: "doc-welcome",
+                entityId: WELCOME_ENTITY_ID,
                 relativePath: "archive/Welcome Moved.nom",
-                type: "document_updated",
+                type: "entity_updated",
             },
             seq: eventSeq,
             source: "api",
@@ -520,21 +555,22 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         });
         await new Promise((resolve) => setTimeout(resolve, 120));
         await flushMicrotasks();
+        await flushMicrotasks();
         assert.equal(
             doc.getElementById("display-blocks")?.querySelector(".nom-link")?.textContent,
             "API Created Note"
         );
 
-        const apiDoc = documentsById.get("doc-api");
-        apiDoc.relativePath = "api-archive/API Renamed Live.nom";
-        apiDoc.title = "API Renamed Live";
+        const apiEntity = entitiesById.get(API_ENTITY_ID);
+        apiEntity.relativePath = "api-archive/API Renamed Live.nom";
+        apiEntity.title = "API Renamed Live";
         eventSeq += 1;
         emitCoreEvent({
             event: {
-                documentId: "doc-api",
+                entityId: API_ENTITY_ID,
                 newRelativePath: "api-archive/API Renamed Live.nom",
                 oldRelativePath: "api-archive/API Created Note.nom",
-                type: "document_moved",
+                type: "entity_moved",
             },
             seq: eventSeq,
             source: "mcp",
@@ -542,19 +578,20 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         });
         await new Promise((resolve) => setTimeout(resolve, 120));
         await flushMicrotasks();
+        await flushMicrotasks();
         assert.equal(
             doc.getElementById("display-blocks")?.querySelector(".nom-link")?.textContent,
             "API Renamed Live",
-            "renaming a target document externally must live-update rendered [[doc-id]] chips in active document"
+            "renaming a target entity externally must live-update rendered [[<entityId>]] chips in active entity"
         );
 
-        documentsById.delete("doc-api");
+        entitiesById.delete(API_ENTITY_ID);
         eventSeq += 1;
         emitCoreEvent({
             event: {
-                documentId: "doc-api",
+                entityId: API_ENTITY_ID,
                 relativePath: "api-archive/API Renamed Live.nom",
-                type: "document_deleted",
+                type: "entity_deleted",
             },
             seq: eventSeq,
             source: "mcp",
@@ -565,7 +602,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         assert.equal(
             (doc.getElementById("document-list")?.textContent ?? "").includes("API Renamed Live"),
             false,
-            "external delete must remove document from app-base file tree"
+            "external delete must remove entity from app-base file tree"
         );
 
         // 4. External config_changed enables logging -> app-log mounts ribbon icon and updates on logs_updated.
@@ -688,9 +725,9 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
                 stats: {
                     blockCount: 1,
                     brokenLinkCount: 0,
-                    documentCount: 1,
+                    entityCount: 1,
+                    entityCountsByDirective: { document: 1 },
                     linkCount: 0,
-                    templateCount: 0,
                 },
                 vaultId: "vlt-beta",
                 vaultPath: "/vault-beta",

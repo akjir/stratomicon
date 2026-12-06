@@ -9,10 +9,10 @@ import { deriveExternalPluginsPath, formatShellError } from "./shell_dom.js";
 
 const CORE_EVENT_TOPIC_MAP = new Map([
     ["config_changed", "core:config:changed"],
-    ["document_created", "core:document:created"],
-    ["document_deleted", "core:document:deleted"],
-    ["document_moved", "core:document:moved"],
-    ["document_updated", "core:document:updated"],
+    ["entity_created", "core:entity:created"],
+    ["entity_deleted", "core:entity:deleted"],
+    ["entity_moved", "core:entity:moved"],
+    ["entity_updated", "core:entity:updated"],
     ["folder_created", "core:folder:created"],
     ["folder_renamed", "core:folder:renamed"],
     ["index_rebuilt", "core:index:rebuilt"],
@@ -92,9 +92,9 @@ export function createShellEventController(options) {
         if (!state.transport || typeof vaultPath !== "string" || vaultPath.length === 0) {
             return null;
         }
-        const [documents, files, folders] = await Promise.all([
-            typeof state.transport.listDocuments === "function"
-                ? state.transport.listDocuments({})
+        const [entities, files, folders] = await Promise.all([
+            typeof state.transport.listEntities === "function"
+                ? state.transport.listEntities({})
                 : Promise.resolve([]),
             typeof state.transport.listVaultFiles === "function"
                 ? state.transport.listVaultFiles()
@@ -104,7 +104,7 @@ export function createShellEventController(options) {
                 : Promise.resolve([]),
         ]);
         const hydratedSnapshot = {
-            documents,
+            entities,
             files,
             folders,
             stats: stats ?? null,

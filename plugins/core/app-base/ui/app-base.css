@@ -1229,15 +1229,9 @@ body.is-dragging-block {
     flex: 0 0 auto;
 }
 
-.callout-heading,
-.query-heading {
+.callout-heading {
     font-weight: 600;
     margin-bottom: 4px;
-}
-
-.query-heading {
-    padding: 0;
-    font-size: 14px;
 }
 
 .callout-body {
@@ -1245,39 +1239,6 @@ body.is-dragging-block {
     white-space: pre-wrap;
     font-size: 14.5px;
     line-height: 1.62;
-}
-
-.query-results-box {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-}
-
-.query-result-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-}
-
-.query-result-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    background: var(--surface);
-    user-select: text;
-    -webkit-user-select: text;
-}
-
-.query-result-row:focus-visible {
-    outline: 1px solid var(--accent);
-    outline-offset: 1px;
-}
-
-.query-edit-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-    gap: 8px;
 }
 
 .format-toolbar {
@@ -2003,6 +1964,170 @@ html[data-theme="light"] .raw-error-mark {
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--text-muted);
+}
+
+.raw-error-overlay-warning {
+    background-image: linear-gradient(var(--warn-soft), var(--warn-soft));
+    color: var(--warn);
+}
+
+.raw-error-overlay-warning .raw-error-dot {
+    background: var(--warn);
+}
+
+.raw-error-overlay-warning .raw-error-loc-badge {
+    border-color: var(--warn);
+    background: var(--warn-soft);
+    color: var(--warn);
+}
+
+.validation-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-alt);
+    font-size: 12.5px;
+}
+
+.validation-banner-summary {
+    font-weight: 600;
+}
+
+.validation-banner-error {
+    color: var(--danger);
+}
+
+.validation-banner-warning {
+    color: var(--warn);
+}
+
+.validation-banner-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+}
+
+.add-block-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.doc-provenance-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    margin-bottom: 6px;
+}
+
+.template-meta-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-alt);
+}
+
+.template-meta-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.template-description {
+    margin: 0;
+    font-size: 13.5px;
+}
+
+.schema-entity-fields-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-alt);
+}
+
+.schema-entity-meta-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.schema-field-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.schema-field-label {
+    min-width: 110px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.schema-field-args {
+    display: flex;
+    flex: 1 1 200px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.schema-extra-fields {
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.schema-subblock-card,
+.schema-subblock-resting {
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-left: 2px solid var(--border);
+    background: var(--surface-alt);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.schema-diagnostics-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 6px;
+    font-size: 11.5px;
+    font-family: var(--font-mono);
+}
+
+.schema-diagnostic-error {
+    color: var(--danger);
+}
+
+.schema-diagnostic-warning {
+    color: var(--warn);
 }
 
 .pill-template {

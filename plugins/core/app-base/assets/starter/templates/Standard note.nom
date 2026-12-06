@@ -1,0 +1,16 @@
+NOM 1.0.0
+
+template 7tPlN0tE1a 2026-12-06T12:00:00Z {
+    template_spec 0.1.0
+    target_entity document
+    description "Starter layout for a general knowledge document."
+    tags "note"
+
+    properties tpl-props 2026-12-06T12:00:00Z {
+        status "draft"
+    }
+
+    text tpl-body 2026-12-06T12:00:00Z {
+        body "Write structured notes with **bold**, *italic*, `code`, and canonical Base62 interlinks."
+    }
+}

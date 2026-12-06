@@ -322,20 +322,33 @@ export function syncRawEditorTabSize(viewport, tabWidth) {
 }
 
 /**
- * Updates the zero-shift in-frame error overlay without altering frame or text layout geometry.
+ * Updates the zero-shift in-frame error/warning overlay without altering frame or text layout geometry.
  * @param {Record<string, any> | null | undefined} viewport Viewport DOM references.
- * @param {NomDiagnostic | null | undefined} diagnostic Active structured `.nom` diagnostic or `null`.
+ * @param {NomDiagnostic | null | undefined} diagnostic Active structured Layer 1 `.nom` diagnostic or `null`.
  * @param {string | null} [fallbackMessage] Optional non-structured error message when `diagnostic` is absent.
+ * @param {string | null} [layer2Notice] Optional non-blocking Layer 2 validation/ruleset notice when Layer 1 is valid.
  */
-export function syncRawErrorOverlay(viewport, diagnostic, fallbackMessage = null) {
+export function syncRawErrorOverlay(
+    viewport,
+    diagnostic,
+    fallbackMessage = null,
+    layer2Notice = null
+) {
     const banner = viewport?.rawErrorBanner ?? null;
     if (!banner) {
         return;
     }
-    const message = diagnostic?.message ?? (typeof fallbackMessage === "string" ? fallbackMessage : "");
+    const errorMessage =
+        diagnostic?.message ?? (typeof fallbackMessage === "string" ? fallbackMessage : "");
+    const warningMessage =
+        errorMessage.length === 0 && typeof layer2Notice === "string" ? layer2Notice : "";
+    const message = errorMessage || warningMessage;
+    const isWarningOnly = errorMessage.length === 0 && warningMessage.length > 0;
+
     if (!message) {
         banner.hidden = true;
         banner.title = "";
+        banner.classList?.remove("raw-error-overlay-warning");
         if (viewport.rawErrorLocation) {
             viewport.rawErrorLocation.textContent = "";
             viewport.rawErrorLocation.hidden = true;
@@ -351,15 +364,19 @@ export function syncRawErrorOverlay(viewport, diagnostic, fallbackMessage = null
         return;
     }
 
+    banner.classList?.toggle("raw-error-overlay-warning", isWarningOnly);
     const hasCoordinates =
+        !isWarningOnly &&
         diagnostic !== null &&
         diagnostic !== undefined &&
         Number.isFinite(diagnostic.startLine) &&
         Number.isFinite(diagnostic.startColumn);
     if (viewport.rawErrorLocation) {
-        viewport.rawErrorLocation.textContent = hasCoordinates
-            ? `Line ${diagnostic.startLine}, Col ${diagnostic.startColumn}`
-            : "Error";
+        viewport.rawErrorLocation.textContent = isWarningOnly
+            ? "Schema"
+            : hasCoordinates
+              ? `Line ${diagnostic.startLine}, Col ${diagnostic.startColumn}`
+              : "Error";
         viewport.rawErrorLocation.hidden = false;
     }
     if (viewport.rawErrorMessage) {

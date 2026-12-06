@@ -7,6 +7,12 @@
 
 import { computeHeadingNumbers } from "./editor_model.js";
 import { inlineToDisplayText } from "./inline.js";
+import {
+    findBlockRulesForEntity,
+    formatDirectiveLabel,
+    getBlockDirectFields,
+    getBlockFieldString,
+} from "./nom_ast_helpers.js";
 import { isRawModeLocked } from "./raw_editor.js";
 import { collectFolderPaths, getPaneTabs, parentFolderPath } from "./workspace_model.js";
 
@@ -87,14 +93,14 @@ export function buildTabMenuItems(paneId, tabId, context) {
         );
     }
 
-    if (tab?.documentId) {
-        const summary = state.documentLookup.get(tab.documentId) ?? null;
+    if (tab?.entityId) {
+        const summary = state.entityLookup.get(tab.entityId) ?? null;
         const relativePath = summary?.relativePath ?? null;
         items.push(
             { type: "separator" },
             {
                 label: "Copy interlink",
-                onSelect: () => actions.copyInterlink(`[[${tab.documentId}]]`),
+                onSelect: () => actions.copyInterlink(`[[${tab.entityId}]]`),
             },
             {
                 disabled: relativePath === null,
@@ -141,10 +147,10 @@ export function resolveContextMenuItems(targetNode, context) {
     const startNode = /** @type {Node | null} */ (targetNode);
     const fileElement = findClosestAncestor(
         startNode,
-        (node) => Boolean(node.dataset?.docId)
+        (node) => Boolean(node.dataset?.entityId)
     );
     if (fileElement !== null) {
-        return buildFileMenuItems(fileElement.dataset.docId, context);
+        return buildFileMenuItems(fileElement.dataset.entityId, context);
     }
 
     const vaultFileElement = findClosestAncestor(
@@ -209,18 +215,19 @@ export function resolveContextMenuItems(targetNode, context) {
  * @returns {Array<ContextMenuItem>}
  */
 function buildBlockMenuItems(blockId, context) {
-    const { actions, pane, paneId } = context;
+    const { actions, pane, paneId, state } = context;
     const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
-    const activeDocument = pane.draftDocument ?? pane.activeDetail?.document ?? null;
-    if (activeDocument === null) {
+    const activeEntity = pane.draftFile?.entity ?? pane.activeDetail?.file.entity ?? null;
+    if (activeEntity === null) {
         return buildWorkspaceMenuItems(context);
     }
-    const blockIndex = activeDocument.blocks.findIndex((block) => block.id === blockId);
+    const blockIndex = activeEntity.blocks.findIndex((block) => block.id === blockId);
     if (blockIndex === -1) {
         return buildWorkspaceMenuItems(context);
     }
 
-    const totalBlocks = activeDocument.blocks.length;
+    const totalBlocks = activeEntity.blocks.length;
+    const quickAddDirective = resolveQuickAddBlockDirective(state.activeSchema, activeEntity.directive);
     /** @type {Array<ContextMenuItem>} */
     const items = [];
     if (selectedText.length > 0) {
@@ -240,7 +247,7 @@ function buildBlockMenuItems(blockId, context) {
         },
         {
             label: "Copy block link",
-            onSelect: () => actions.copyInterlink(`[[${activeDocument.id}#${blockId}]]`),
+            onSelect: () => actions.copyInterlink(`[[${activeEntity.id}:${blockId}]]`),
         },
         { type: "separator" },
         {
@@ -256,11 +263,15 @@ function buildBlockMenuItems(blockId, context) {
         {
             label: "Duplicate block",
             onSelect: () => actions.duplicateBlock(blockIndex, paneId),
-        },
-        {
-            label: "Add heading below",
-            onSelect: () => actions.addBlock("heading", blockIndex, paneId),
-        },
+        }
+    );
+    if (quickAddDirective !== null) {
+        items.push({
+            label: `Add ${formatDirectiveLabel(quickAddDirective).toLowerCase()} below`,
+            onSelect: () => actions.addBlock(quickAddDirective, blockIndex, paneId),
+        });
+    }
+    items.push(
         { type: "separator" },
         {
             danger: true,
@@ -272,23 +283,23 @@ function buildBlockMenuItems(blockId, context) {
 }
 
 /**
- * Builds context menu items for a `.nom` document entry in the left panel tree or search list.
- * @param {string} documentId Target document ID.
+ * Builds context menu items for a `.nom` entity entry in the left panel tree or search list.
+ * @param {string} entityId Target entity ID.
  * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
-function buildFileMenuItems(documentId, context) {
+function buildFileMenuItems(entityId, context) {
     const { actions, canRevealInExplorer, state } = context;
-    const summary = state.documentLookup.get(documentId) ?? null;
+    const summary = state.entityLookup.get(entityId) ?? null;
     const relativePath = summary?.relativePath ?? null;
     const folderPath = relativePath ? parentFolderPath(relativePath) : "";
     /** @type {Array<ContextMenuItem>} */
     const items = [
-        { label: "Open", onSelect: () => actions.openDocument(documentId, false) },
-        { label: "Open in new tab", onSelect: () => actions.openDocument(documentId, true) },
+        { label: "Open", onSelect: () => actions.openEntity(entityId, false) },
+        { label: "Open in new tab", onSelect: () => actions.openEntity(entityId, true) },
         {
             label: "Open to the right",
-            onSelect: () => actions.openDocument(documentId, true, "right"),
+            onSelect: () => actions.openEntity(entityId, true, "right"),
         },
         { type: "separator" },
         {
@@ -300,7 +311,7 @@ function buildFileMenuItems(documentId, context) {
                 }
             },
         },
-        { label: "Copy interlink", onSelect: () => actions.copyInterlink(`[[${documentId}]]`) },
+        { label: "Copy interlink", onSelect: () => actions.copyInterlink(`[[${entityId}]]`) },
     ];
     if (canRevealInExplorer && relativePath !== null) {
         items.push({
@@ -313,7 +324,7 @@ function buildFileMenuItems(documentId, context) {
         { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath) },
         { label: "New folder", onSelect: () => actions.openFolderDrawer(folderPath) },
         { type: "separator" },
-        { danger: true, label: "Delete", onSelect: () => actions.deleteDocument(documentId) }
+        { danger: true, label: "Delete", onSelect: () => actions.deleteEntity(entityId) }
     );
     return items;
 }
@@ -329,7 +340,10 @@ function buildFolderMenuItems(folderPath, context) {
     const isCollapsed = state.collapsedFolders.has(folderPath);
     return [
         { label: "New empty file", onSelect: () => actions.createEmptyFile(folderPath) },
-        { label: "New from template", onSelect: () => actions.openCreateDrawer("", folderPath) },
+        {
+            label: "New entity or from template",
+            onSelect: () => actions.openCreateDrawer("entity:document", folderPath),
+        },
         { label: "New subfolder", onSelect: () => actions.openFolderDrawer(folderPath) },
         { type: "separator" },
         { label: "Rename", onSelect: () => actions.startInlineFolderRename(folderPath) },
@@ -469,7 +483,7 @@ function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, cont
         {
             disabled: !isDirty,
             label: "Save",
-            onSelect: () => actions.saveRawDocument(paneId),
+            onSelect: () => actions.saveRawEntity(paneId),
             shortcut: "Ctrl+S",
         },
         {
@@ -480,7 +494,7 @@ function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, cont
         {
             disabled: !isDirty,
             label: "Revert changes",
-            onSelect: () => actions.revertRawDocument(paneId),
+            onSelect: () => actions.revertRawEntity(paneId),
         },
     ];
     if (hasDiagnostic) {
@@ -518,19 +532,19 @@ function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, cont
 function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
     const { actions, pane, paneId, state } = context;
     const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
-    const activeDocument = pane.activeDetail?.document ?? pane.draftDocument ?? null;
-    if (activeDocument === null) {
+    const activeEntity = pane.activeDetail?.file.entity ?? pane.draftFile?.entity ?? null;
+    if (activeEntity === null) {
         return buildWorkspaceMenuItems(context);
     }
-    const block = activeDocument.blocks.find((candidate) => candidate.id === blockId) ?? null;
+    const block = activeEntity.blocks.find((candidate) => candidate.id === blockId) ?? null;
     if (block === null) {
         return buildWorkspaceMenuItems(context);
     }
 
-    const headingNumbers = computeHeadingNumbers(activeDocument.blocks);
+    const headingNumbers = computeHeadingNumbers(activeEntity.blocks);
     const blockDisplayText = formatBlockDisplayText(
         block,
-        state.documentLookup,
+        state.entityLookup,
         headingNumbers.get(block.id) ?? null
     );
     /** @type {Array<ContextMenuItem>} */
@@ -595,7 +609,10 @@ function buildSidebarEmptyMenuItems(context) {
     return [
         { label: "New empty file", onSelect: () => actions.createEmptyFile("") },
         { label: "New folder", onSelect: () => actions.openFolderDrawer("") },
-        { label: "New from template", onSelect: () => actions.openCreateDrawer("", "") },
+        {
+            label: "New entity or from template",
+            onSelect: () => actions.openCreateDrawer("entity:document", ""),
+        },
         { type: "separator" },
         {
             disabled: allFolderPaths.length === 0,
@@ -674,10 +691,16 @@ function buildWorkspaceMenuItems(context) {
         const rawLocked = isRawModeLocked(pane);
         items.push({ type: "separator" });
         if (pane.activeDetail !== null && pane.editMode && !pane.rawMode) {
-            items.push({
-                label: "Add heading",
-                onSelect: () => actions.addBlock("heading", null, paneId),
-            });
+            const quickAddDirective = resolveQuickAddBlockDirective(
+                context.state.activeSchema,
+                pane.activeDetail.file.entity.directive
+            );
+            if (quickAddDirective !== null) {
+                items.push({
+                    label: `Add ${formatDirectiveLabel(quickAddDirective).toLowerCase()}`,
+                    onSelect: () => actions.addBlock(quickAddDirective, null, paneId),
+                });
+            }
         }
         items.push(
             {
@@ -729,53 +752,68 @@ function findClosestAncestor(startNode, predicate) {
 
 /**
  * Formats one building block into plain display text where interlinks use their rendered display text.
- * @param {NomBlock} block Building block DTO.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
+ * @param {NomBlock} block Building block AST node.
+ * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
  * @param {string | null} headingNumber Precomputed hierarchical heading number or `null`.
  * @returns {string}
  */
-function formatBlockDisplayText(block, documentLookup, headingNumber) {
-    if (block.type === "text") {
-        return inlineToDisplayText(block.body ?? "", documentLookup);
+function formatBlockDisplayText(block, entityLookup, headingNumber) {
+    if (block.directive === "text") {
+        return inlineToDisplayText(getBlockFieldString(block, "body", ""), entityLookup);
     }
-    if (block.type === "heading") {
-        const text = inlineToDisplayText(block.text ?? "", documentLookup);
+    if (block.directive === "heading") {
+        const text = inlineToDisplayText(getBlockFieldString(block, "text", ""), entityLookup);
         return headingNumber ? `${headingNumber} ${text}`.trim() : text;
     }
-    if (block.type === "properties") {
-        return (block.entries ?? [])
-            .map((entry) => `${entry.key}: ${inlineToDisplayText(entry.value ?? "", documentLookup)}`)
-            .join("\n");
-    }
-    if (block.type === "checklist") {
-        return (block.items ?? [])
-            .map((item) => inlineToDisplayText(item.text ?? "", documentLookup))
-            .filter((line) => line.length > 0)
-            .join("\n");
-    }
-    if (block.type === "callout") {
+    if (block.directive === "callout") {
         return [
-            inlineToDisplayText(block.heading ?? "", documentLookup),
-            inlineToDisplayText(block.body ?? "", documentLookup),
+            inlineToDisplayText(getBlockFieldString(block, "heading", ""), entityLookup),
+            inlineToDisplayText(getBlockFieldString(block, "body", ""), entityLookup),
         ]
             .filter((part) => part.length > 0)
             .join("\n");
     }
-    if (block.type === "query") {
-        return inlineToDisplayText(block.heading || "Query results", documentLookup);
-    }
-    if (block.type === "custom") {
-        return (block.entries ?? [])
-            .map((entry) => {
-                const argsText = inlineToDisplayText(
-                    (entry.arguments ?? []).join(" "),
-                    documentLookup
-                );
-                return argsText.length > 0 ? `${entry.keyword} ${argsText}` : entry.keyword;
-            })
+    if (block.directive === "checklist") {
+        return getBlockDirectFields(block)
+            .filter((field) => field.name === "item")
+            .map((field) => inlineToDisplayText(field.arguments[1]?.value ?? "", entityLookup))
+            .filter((line) => line.length > 0)
             .join("\n");
     }
-    return "";
+    if (block.directive === "properties") {
+        return getBlockDirectFields(block)
+            .map(
+                (field) =>
+                    `${field.name}: ${inlineToDisplayText(field.arguments[0]?.value ?? "", entityLookup)}`
+            )
+            .join("\n");
+    }
+    return getBlockDirectFields(block)
+        .map((field) => {
+            const argsText = inlineToDisplayText(
+                field.arguments.map((arg) => arg.value).join(" "),
+                entityLookup
+            );
+            return argsText.length > 0 ? `${field.name} ${argsText}` : field.name;
+        })
+        .join("\n");
+}
+
+/**
+ * Selects the default quick-add block directive allowed by `activeSchema` for `entityDirective`.
+ * @param {ActiveSchema | null | undefined} activeSchema Active compiled ruleset schema.
+ * @param {string} entityDirective Active root entity directive.
+ * @returns {string | null}
+ */
+function resolveQuickAddBlockDirective(activeSchema, entityDirective) {
+    const allowedRules = findBlockRulesForEntity(activeSchema, entityDirective);
+    if (allowedRules.length === 0) {
+        return null;
+    }
+    if (allowedRules.some((rule) => rule.directive === "heading")) {
+        return "heading";
+    }
+    return allowedRules[0].directive;
 }
 
 /**

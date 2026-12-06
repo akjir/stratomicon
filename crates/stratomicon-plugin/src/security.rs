@@ -398,7 +398,11 @@ impl Default for WasmSandboxLimits {
 pub fn classify_risk(manifest: &PluginManifest) -> RiskLevel {
     if manifest.wasm.is_some() {
         RiskLevel::High
-    } else if manifest.ui.is_some() || !manifest.ui_slots.is_empty() {
+    } else if manifest.ui.is_some()
+        || !manifest.ui_slots.is_empty()
+        || !manifest.entity_handlers.is_empty()
+        || !manifest.block_handlers.is_empty()
+    {
         RiskLevel::Medium
     } else {
         RiskLevel::Low
@@ -416,7 +420,7 @@ mod tests {
             r#"NOM 1.0.0
 
 plugin 1dEcLaR123 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id declarative
     name "Declarative"
     version 0.1.0
@@ -437,7 +441,7 @@ plugin 1dEcLaR123 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 2sCrIpT456 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id script-ui
     name "Script UI"
     version 0.1.0
@@ -459,7 +463,7 @@ plugin 2sCrIpT456 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 3wAsMpL789 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id wasm-plugin
     name "WASM plugin"
     version 0.1.0

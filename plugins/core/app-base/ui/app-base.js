@@ -9,6 +9,7 @@
  */
 
 import { createLinkAutocomplete } from "./autocomplete.js";
+import { registerCoreNomComponents } from "./block_components.js";
 import { createBlockDragController } from "./block_drag.js";
 import { resolveContextMenuItems } from "./context_menu_items.js";
 import { createEditorSettingsController } from "./editor_settings_view.js";
@@ -57,6 +58,7 @@ const DEFAULT_AUTO_SAVE_DEBOUNCE_MS = 450;
  */
 export function activate(context) {
     const runtime = createWorkspaceRuntime(context);
+    registerCoreNomComponents(runtime.globalObject);
     const disposers = [];
 
     /** @type {AppBaseControllers} */
@@ -92,6 +94,8 @@ export function activate(context) {
     const initialVault = runtime.shell.getVaultSnapshot();
     if (initialVault) {
         void controllers.reactive.applyVaultSnapshot(initialVault);
+    } else {
+        void controllers.save.refreshActiveSchema();
     }
 
     return {
@@ -101,6 +105,7 @@ export function activate(context) {
             controllers.save.clearRawValidationTimer("all");
             controllers.inline.clearPendingInlineBlur("all");
             controllers.reactive.clearReactiveRefreshTimer();
+            controllers.renderer.disposeActiveDisplayView("all");
             controllers.renderer.disposeActivePluginHost("all");
             for (const pane of [runtime.panes.left, runtime.panes.right]) {
                 pane.blockDragController?.dispose();
@@ -129,6 +134,14 @@ export function activate(context) {
             disposers.length = 0;
         },
     };
+}
+
+/**
+ * Registers all `app-base` `STRAT-PLUGIN 0.3.0` entity and block Custom Elements into `globalObject`.
+ * @param {StratomiconGlobalObject} [globalObject] Target host global scope.
+ */
+export function registerNomComponents(globalObject) {
+    registerCoreNomComponents(globalObject);
 }
 
 /**
@@ -263,8 +276,7 @@ function buildContextMenuActions(runtime, controllers) {
         copyText: (text, label) => void controllers.explorer.copyPlainText(text, label),
         createEmptyFile: (folderPath) =>
             void controllers.explorer.createEmptyFileInFolder(folderPath),
-        deleteDocument: (documentId) =>
-            void controllers.navigation.deleteDocumentById(documentId),
+        deleteEntity: (entityId) => void controllers.navigation.deleteEntityById(entityId),
         duplicateBlock: (blockIndex, paneId) =>
             void controllers.inline.handleQuickDuplicateBlock(blockIndex, paneId),
         formatRawSource: (paneId) => {
@@ -287,13 +299,13 @@ function buildContextMenuActions(runtime, controllers) {
         newTab: (paneId) => void controllers.navigation.handleNewEmptyTab(paneId),
         openCreateDrawer: (preset, folderPath) =>
             controllers.explorer.openCreateDrawer(preset, folderPath),
-        openDocument: (documentId, inNewTab, paneId) =>
-            void controllers.navigation.openDocumentById(documentId, null, { inNewTab, paneId }),
         openEditorSettings: () => {
             if (typeof runtime.shell.openSettings === "function") {
                 runtime.shell.openSettings("editor");
             }
         },
+        openEntity: (entityId, inNewTab, paneId) =>
+            void controllers.navigation.openEntityById(entityId, null, { inNewTab, paneId }),
         openFolderDrawer: (folderPath) => controllers.explorer.openFolderDrawer(folderPath),
         openQuickSwitcher: () => controllers.explorer.openQuickSwitcher(),
         openVaultFile: (relativePath, inNewTab, paneId) =>
@@ -312,11 +324,11 @@ function buildContextMenuActions(runtime, controllers) {
             void controllers.inline.handleQuickRemoveBlock(blockIndex, paneId),
         revealInExplorer: (relativePath) =>
             void controllers.explorer.revealFileInExplorer(relativePath),
-        revertRawDocument: (paneId) => {
-            controllers.save.revertRawDocument(paneId);
+        revertRawEntity: (paneId) => {
+            controllers.save.revertRawEntity(paneId);
         },
-        saveRawDocument: (paneId) =>
-            void controllers.save.saveRawDocument({ fromAutoSave: false }, paneId),
+        saveRawEntity: (paneId) =>
+            void controllers.save.saveRawEntity({ fromAutoSave: false }, paneId),
         setEditMode: (nextEditMode, paneId) =>
             void controllers.navigation.setEditMode(nextEditMode, paneId),
         setRawMode: (nextRawMode, paneId) =>
@@ -353,18 +365,19 @@ function createWorkspaceRuntime(context) {
 
     /** @type {AppBaseState} */
     const state = {
-        allDocuments: [],
+        activeSchema: null,
+        allEntities: [],
         backlinksFilter: "",
         collapsedFolders: new Set(),
-        documentLookup: new Map(),
         editorConfig: { ...DEFAULT_EDITOR_CONFIG },
+        entityLookup: new Map(),
         fileTree: { files: [], folders: [] },
-        filterKind: "all",
+        filterDirective: "all",
         inFlightSavePromise: null,
         isCommittingRename: false,
         outgoingFilter: "",
         outlineFilter: "",
-        pendingActiveDocRefresh: false,
+        pendingActiveEntityRefresh: false,
         pendingActiveFileRefresh: false,
         pendingActiveLinksRefresh: false,
         quickSwitcherCandidates: [],
@@ -453,11 +466,11 @@ function createWorkspaceRuntime(context) {
             const focusedPane = getFocusedPane();
             return {
                 activeBlocks:
-                    focusedPane.draftDocument?.blocks ??
-                    focusedPane.activeDetail?.document?.blocks ??
+                    focusedPane.draftFile?.entity.blocks ??
+                    focusedPane.activeDetail?.file.entity.blocks ??
                     [],
-                activeDocumentId: focusedPane.activeDetail?.document?.id ?? null,
-                documents: state.allDocuments,
+                activeEntityId: focusedPane.activeDetail?.file.entity.id ?? null,
+                entities: state.allEntities,
             };
         },
         globalObject,
@@ -532,7 +545,7 @@ function handleGlobalKeydown(runtime, controllers, event) {
         void controllers.navigation.handleSplitPane(focusedPane.paneId);
     } else if (key === "n") {
         event.preventDefault();
-        controllers.explorer.openCreateDrawer("");
+        controllers.explorer.openCreateDrawer("entity:document");
     } else if (key === "s") {
         if (
             focusedPane.editMode &&
@@ -540,7 +553,7 @@ function handleGlobalKeydown(runtime, controllers, event) {
             (focusedPane.activeDetail !== null || focusedPane.activeInvalidNom !== null)
         ) {
             event.preventDefault();
-            void controllers.save.saveRawDocument({ fromAutoSave: false }, focusedPane.paneId);
+            void controllers.save.saveRawEntity({ fromAutoSave: false }, focusedPane.paneId);
         } else if (focusedPane.activeVaultFile?.kind === "raw_text") {
             event.preventDefault();
             void controllers.save.saveActiveRawTextFile(
@@ -584,7 +597,7 @@ function handleQuickSwitcherKeydown(runtime, controllers, event) {
         const chosen = state.quickSwitcherCandidates[state.quickSwitcherIndex] ?? null;
         if (chosen !== null) {
             controllers.explorer.closeQuickSwitcher();
-            void controllers.navigation.openDocumentById(chosen.id, null, {
+            void controllers.navigation.openEntityById(chosen.id, null, {
                 inNewTab: Boolean(event.ctrlKey || event.metaKey),
             });
         }
@@ -717,6 +730,7 @@ function registerLeftPanelViews(runtime, controllers, disposers) {
                 runtime.ownedContainers.add(container);
                 elements.search = buildSearchPaneDom(documentObject, container);
                 bindSearchPaneListeners(runtime, controllers, disposers);
+                controllers.explorer.syncSearchFilters();
                 return () => {
                     runtime.ownedContainers.delete(container);
                 };
@@ -943,6 +957,7 @@ function registerViewport(runtime, controllers, disposers) {
 
                 return () => {
                     runtime.ownedContainers.delete(container);
+                    controllers.renderer.disposeActiveDisplayView(resolvedPaneId);
                     controllers.renderer.disposeActivePluginHost(resolvedPaneId);
                     pane.blockDragController?.dispose();
                     pane.blockDragController = null;

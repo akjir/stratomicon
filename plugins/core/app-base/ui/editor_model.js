@@ -2,10 +2,21 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure DOM-free editing, inline formatting, autocomplete matching, and validation helpers.
+ * Pure DOM-free editing, inline formatting, canonical `NOM-ADDR-001` autocomplete matching,
+ * heading numbering, and Layer 1 `.nom` AST validation helpers.
  */
 
-import { isValidIdentifier } from "./inline.js";
+import {
+    allocateBase62BlockId,
+    cloneNomAst,
+    findBlockRule,
+    getBlockFieldBool,
+    getBlockFieldInt,
+    isValidBlockId,
+    isValidDirectiveName,
+    nomAstEqual,
+    scaffoldBlockFromRule,
+} from "./nom_ast_helpers.js";
 import {
     hasInvalidPathSegmentCharacter,
     isWindowsReservedDeviceName,
@@ -13,12 +24,8 @@ import {
 
 export const MAX_HEADING_LEVEL = 6;
 export const MAX_NUMBERED_HEADING_LEVEL = 3;
-export const MAX_QUERY_LIMIT = 200;
 export const MIN_HEADING_LEVEL = 1;
-export const MIN_QUERY_LIMIT = 1;
 
-const ALLOWED_CALLOUT_TONES = new Set(["info", "note", "warn"]);
-const ALLOWED_DOCUMENT_KINDS = new Set(["note", "template"]);
 const BACKSLASH_PATTERN = /\\/g;
 const DEFAULT_AUTOCOMPLETE_LIMIT = 8;
 const INLINE_FORMAT_SPECS = new Map([
@@ -27,22 +34,8 @@ const INLINE_FORMAT_SPECS = new Map([
     ["italic", { delimiter: "*", placeholder: "italic" }],
 ]);
 const LEADING_HASH_PATTERN = /^#+/;
-const MAX_DOCUMENT_FILENAME_TITLE_BYTES = 200;
+const MAX_ENTITY_FILENAME_TITLE_BYTES = 200;
 const TRIM_EDGE_SLASHES_PATTERN = /^\/+|\/+$/g;
-
-/**
- * Generates the next unused `blk-<n>` identifier within a document's block list.
- * @param {Array<{ id: string }>} blocks Existing document blocks.
- * @returns {string}
- */
-export function allocateNextBlockId(blocks) {
-    const usedIds = new Set(blocks.map((block) => block.id));
-    let counter = blocks.length + 1;
-    while (usedIds.has(`blk-${counter}`)) {
-        counter += 1;
-    }
-    return `blk-${counter}`;
-}
 
 /**
  * Applies minimal `.nom` inline formatting (`bold`, `italic`, `code`, or `link`) to a text range.
@@ -117,7 +110,7 @@ export function applyInlineFormat(text, rawSelectionStart, rawSelectionEnd, form
 
 /**
  * Builds a renamed relative `.nom` path from `currentRelativePath` and `nextTitle`,
- * preserving the document's parent folder prefix.
+ * preserving the entity's parent folder prefix.
  * @param {string} currentRelativePath Current normalized relative `.nom` path.
  * @param {string} nextTitle Validated or raw target filename stem.
  * @returns {string}
@@ -140,18 +133,18 @@ export function buildRenamedRelativePath(currentRelativePath, nextTitle) {
 }
 
 /**
- * Produces a deep mutable copy of a structured document DTO or block array.
+ * Produces a deep mutable copy of a `NomFile` or nested AST node.
  * @template T
- * @param {T} document Source document DTO.
+ * @param {T} file Source `.nom` file AST.
  * @returns {T}
  */
-export function cloneDocument(document) {
-    return JSON.parse(JSON.stringify(document));
+export function cloneNomFile(file) {
+    return cloneNomAst(file);
 }
 
 /**
- * Computes hierarchical decimal heading numbers (`H1` to `H3`) for all `heading` blocks in document order.
- * @param {Array<NomBlock> | null | undefined} blocks Ordered document building blocks.
+ * Computes hierarchical decimal heading numbers (`H1` to `H3`) for all `heading` blocks in entity order.
+ * @param {Array<NomBlock> | null | undefined} blocks Ordered Top-Level Blocks.
  * @returns {Map<string, string | null>}
  */
 export function computeHeadingNumbers(blocks) {
@@ -162,12 +155,14 @@ export function computeHeadingNumbers(blocks) {
 
     const counters = { level1: 0, level2: 0, level3: 0 };
     for (const block of blocks) {
-        if (block?.type !== "heading" || typeof block.id !== "string") {
+        if (block?.directive !== "heading" || typeof block.id !== "string") {
             continue;
         }
-        const level = Number(block.level);
+        const level = getBlockFieldInt(block, "level", 2);
+        const numbered = getBlockFieldBool(block, "numbered", false);
+        const continuous = getBlockFieldBool(block, "continuous", true);
         const supportsNumbering =
-            block.numbered === true &&
+            numbered &&
             Number.isSafeInteger(level) &&
             level >= MIN_HEADING_LEVEL &&
             level <= MAX_NUMBERED_HEADING_LEVEL;
@@ -175,103 +170,36 @@ export function computeHeadingNumbers(blocks) {
             numbers.set(block.id, null);
             continue;
         }
-        const label = advanceHeadingCounters(counters, level, block.continuous !== false);
+        const label = advanceHeadingCounters(counters, level, continuous);
         numbers.set(block.id, label);
     }
     return numbers;
 }
 
 /**
- * Creates a default building block DTO for the requested block type.
- * @param {string} blockType Block type identifier.
- * @param {string} blockId Newly allocated stable block ID.
+ * Scaffolds a new Top-Level `NomBlock` for `blockDirective` inside `entityDirective` using `activeSchema`.
+ * Allocates a collision-free Base62 `<block_id>` avoiding all live blocks and `deleted` tombstones.
+ * @param {ActiveSchema | null | undefined} activeSchema Active compiled ruleset schema.
+ * @param {string} entityDirective Enclosing root `<entity_directive>`.
+ * @param {string} blockDirective Target Top-Level `<block_directive>`.
+ * @param {NomFile | null | undefined} file Enclosing `.nom` file AST.
  * @returns {NomBlock}
  */
-export function createDefaultBlock(blockType, blockId) {
-    if (blockType === "heading") {
-        return {
-            continuous: true,
-            id: blockId,
-            level: 2,
-            numbered: false,
-            text: "",
-            type: "heading",
-        };
-    }
-    if (blockType === "properties") {
-        return {
-            entries: [{ key: "status", value: "open" }],
-            id: blockId,
-            type: "properties",
-        };
-    }
-    if (blockType === "checklist") {
-        return {
-            id: blockId,
-            items: [{ done: false, text: "New checklist item" }],
-            type: "checklist",
-        };
-    }
-    if (blockType === "callout") {
-        return {
-            body: "Callout text",
-            heading: "Note",
-            id: blockId,
-            tone: "info",
-            type: "callout",
-        };
-    }
-    if (blockType === "query") {
-        return {
-            filterKind: "note",
-            filterPropertyKey: null,
-            filterPropertyValue: null,
-            filterTag: null,
-            filterTemplate: null,
-            heading: "Matching documents",
-            id: blockId,
-            limit: 20,
-            type: "query",
-        };
-    }
-    if (blockType === "custom") {
-        return {
-            blockType: "custom_block",
-            entries: [{ arguments: ["value"], keyword: "entry" }],
-            id: blockId,
-            type: "custom",
-        };
-    }
-    return {
-        body: "",
-        id: blockId,
-        type: "text",
-    };
+export function createBlockForEntity(activeSchema, entityDirective, blockDirective, file) {
+    const blockId = allocateBase62BlockId(file);
+    const blockRule = findBlockRule(activeSchema, entityDirective, blockDirective);
+    return scaffoldBlockFromRule(blockRule, blockId, blockDirective);
 }
 
 /**
- * Compares two structured document DTOs for exact structural equality.
- * @param {object | null} leftDocument First document DTO.
- * @param {object | null} rightDocument Second document DTO.
- * @returns {boolean}
- */
-export function documentsEqual(leftDocument, rightDocument) {
-    if (leftDocument === rightDocument) {
-        return true;
-    }
-    if (leftDocument === null || rightDocument === null) {
-        return false;
-    }
-    return JSON.stringify(leftDocument) === JSON.stringify(rightDocument);
-}
-
-/**
- * Clones one block with a fresh unique ID and inserts it immediately after `blockIndex`.
- * @param {Array<NomBlock>} blocks Existing document blocks.
+ * Clones one Top-Level Block with a fresh Base62 ID (avoiding live IDs and `deleted` tombstones)
+ * and inserts it immediately after `blockIndex`.
+ * @param {NomFile} file Enclosing `.nom` file AST.
  * @param {number} blockIndex Zero-based index of the block to duplicate.
  * @returns {{ blocks: Array<NomBlock>, insertedBlockId: string, insertedIndex: number } | null}
  */
-export function duplicateBlock(blocks, blockIndex) {
+export function duplicateBlock(file, blockIndex) {
+    const blocks = file?.entity?.blocks;
     if (!Array.isArray(blocks) || !Number.isFinite(blockIndex)) {
         return null;
     }
@@ -279,10 +207,11 @@ export function duplicateBlock(blocks, blockIndex) {
         return null;
     }
 
-    const nextBlocks = cloneDocument(blocks);
-    const nextBlockId = allocateNextBlockId(nextBlocks);
-    const duplicated = cloneDocument(nextBlocks[blockIndex]);
+    const nextBlocks = cloneNomAst(blocks);
+    const nextBlockId = allocateBase62BlockId(file);
+    const duplicated = cloneNomAst(nextBlocks[blockIndex]);
     duplicated.id = nextBlockId;
+    duplicated.modified = null;
     const insertedIndex = blockIndex + 1;
     nextBlocks.splice(insertedIndex, 0, duplicated);
     return {
@@ -293,10 +222,11 @@ export function duplicateBlock(blocks, blockIndex) {
 }
 
 /**
- * Extracts an active unclosed `[[...` interlink autocomplete trigger ending at `cursorOffset`.
+ * Extracts an active unclosed `[[...` canonical `NOM-ADDR-001` interlink trigger ending at `cursorOffset`.
+ * Recognizes `[[<entityId>:<blockQuery>` for block deep-link lookup.
  * @param {string} text Field text content.
  * @param {number} rawCursorOffset Active caret offset.
- * @returns {{ blockQuery: string | null, documentQuery: string, isBlockLookup: boolean, query: string, triggerStart: number } | null}
+ * @returns {{ blockQuery: string | null, entityQuery: string, isBlockLookup: boolean, query: string, triggerStart: number } | null}
  */
 export function extractLinkTrigger(text, rawCursorOffset) {
     if (typeof text !== "string" || !Number.isFinite(rawCursorOffset)) {
@@ -320,11 +250,11 @@ export function extractLinkTrigger(text, rawCursorOffset) {
         return null;
     }
 
-    const hashIndex = fragment.indexOf("#");
-    if (hashIndex !== -1) {
+    const colonIndex = fragment.indexOf(":");
+    if (colonIndex !== -1) {
         return {
-            blockQuery: fragment.slice(hashIndex + 1),
-            documentQuery: fragment.slice(0, hashIndex),
+            blockQuery: fragment.slice(colonIndex + 1),
+            entityQuery: fragment.slice(0, colonIndex),
             isBlockLookup: true,
             query: fragment,
             triggerStart,
@@ -333,7 +263,7 @@ export function extractLinkTrigger(text, rawCursorOffset) {
 
     return {
         blockQuery: null,
-        documentQuery: fragment,
+        entityQuery: fragment,
         isBlockLookup: false,
         query: fragment,
         triggerStart,
@@ -361,49 +291,50 @@ export function extractTitleFromRelativePath(relativePath) {
 }
 
 /**
- * Filters and ranks interlink autocomplete suggestions for documents or active document blocks.
- * @param {Array<{ id: string, relativePath: string, titlePlain: string }>} documents Indexed vault documents.
- * @param {Array<{ id: string, type: string }>} activeBlocks Blocks of the currently open document.
- * @param {string | null} activeDocumentId Currently open document ID.
- * @param {{ blockQuery: string | null, documentQuery: string, isBlockLookup: boolean }} trigger Active trigger.
+ * Filters and ranks canonical `NOM-ADDR-001` interlink autocomplete suggestions for entities or blocks.
+ * @param {Array<EntitySummary>} entities Indexed vault entity summaries.
+ * @param {Array<NomBlock>} activeBlocks Blocks of the currently open entity.
+ * @param {string | null} activeEntityId Currently open entity ID.
+ * @param {{ blockQuery: string | null, entityQuery: string, isBlockLookup: boolean }} trigger Active trigger.
  * @param {number} [rawLimit] Maximum suggestions to return.
- * @returns {Array<{ blockId: string | null, documentId: string, label: string, subtitle: string }>}
+ * @returns {Array<{ blockId: string | null, entityId: string, label: string, subtitle: string }>}
  */
 export function filterLinkCandidates(
-    documents,
+    entities,
     activeBlocks,
-    activeDocumentId,
+    activeEntityId,
     trigger,
     rawLimit = DEFAULT_AUTOCOMPLETE_LIMIT
 ) {
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0
-        ? Math.floor(rawLimit)
-        : DEFAULT_AUTOCOMPLETE_LIMIT;
+    const limit =
+        Number.isFinite(rawLimit) && rawLimit > 0
+            ? Math.floor(rawLimit)
+            : DEFAULT_AUTOCOMPLETE_LIMIT;
 
     if (trigger.isBlockLookup) {
-        if (activeDocumentId === null || trigger.documentQuery !== activeDocumentId) {
+        if (activeEntityId === null || trigger.entityQuery !== activeEntityId) {
             return [];
         }
-        return rankBlockCandidates(activeBlocks, activeDocumentId, trigger.blockQuery ?? "", limit);
+        return rankBlockCandidates(activeBlocks, activeEntityId, trigger.blockQuery ?? "", limit);
     }
 
-    return rankDocumentCandidates(documents, trigger.documentQuery ?? "", limit);
+    return rankEntityCandidates(entities, trigger.entityQuery ?? "", limit);
 }
 
 /**
- * Replaces an active `[[...` trigger span with a completed `[[doc-id]]` or `[[doc-id#block-id]]` token.
+ * Replaces an active `[[...` trigger span with a canonical `[[<entityId>]]` or `[[<entityId>:<blockId>]]` token.
  * @param {string} text Field text content.
  * @param {number} rawTriggerStart Start index of `[[`.
  * @param {number} rawCursorOffset Caret offset at insertion time.
- * @param {string} targetDocumentId Selected document ID.
- * @param {string | null} targetBlockId Optional selected block ID.
+ * @param {string} targetEntityId Selected 10-char Base62 entity ID.
+ * @param {string | null} targetBlockId Optional selected block ID or path.
  * @returns {{ cursorOffset: number, text: string }}
  */
 export function insertLinkSuggestion(
     text,
     rawTriggerStart,
     rawCursorOffset,
-    targetDocumentId,
+    targetEntityId,
     targetBlockId
 ) {
     const source = typeof text === "string" ? text : "";
@@ -411,8 +342,8 @@ export function insertLinkSuggestion(
     const cursorOffset = Math.max(triggerStart, clampOffset(rawCursorOffset, source.length));
     const trailingOffset = source.startsWith("]]", cursorOffset) ? cursorOffset + 2 : cursorOffset;
     const token = targetBlockId
-        ? `[[${targetDocumentId}#${targetBlockId}]]`
-        : `[[${targetDocumentId}]]`;
+        ? `[[${targetEntityId}:${targetBlockId}]]`
+        : `[[${targetEntityId}]]`;
     const nextText = `${source.slice(0, triggerStart)}${token}${source.slice(trailingOffset)}`;
     return {
         cursorOffset: triggerStart + token.length,
@@ -421,9 +352,9 @@ export function insertLinkSuggestion(
 }
 
 /**
- * Moves a block by `delta` positions and returns a deep-cloned reordered block array.
+ * Moves a Top-Level Block by `delta` positions and returns a deep-cloned reordered block array.
  * Returns `null` when indices are invalid, out of range, or `delta` is zero.
- * @param {Array<NomBlock>} blocks Existing document blocks.
+ * @param {Array<NomBlock>} blocks Existing entity blocks.
  * @param {number} blockIndex Source zero-based block index.
  * @param {number} delta Index offset (`-1` or `1`).
  * @returns {{ blocks: Array<NomBlock>, movedIndex: number } | null}
@@ -447,13 +378,23 @@ export function moveBlock(blocks, blockIndex, delta) {
         return null;
     }
 
-    const nextBlocks = cloneDocument(blocks);
+    const nextBlocks = cloneNomAst(blocks);
     const movedBlock = nextBlocks.splice(blockIndex, 1)[0];
     nextBlocks.splice(targetIndex, 0, movedBlock);
     return {
         blocks: nextBlocks,
         movedIndex: targetIndex,
     };
+}
+
+/**
+ * Compares two `NomFile` ASTs for exact structural equality.
+ * @param {NomFile | null} leftFile First `.nom` file AST.
+ * @param {NomFile | null} rightFile Second `.nom` file AST.
+ * @returns {boolean}
+ */
+export function nomFilesEqual(leftFile, rightFile) {
+    return nomAstEqual(leftFile, rightFile);
 }
 
 /**
@@ -479,14 +420,50 @@ export function parseTagsInput(rawTags) {
 }
 
 /**
- * Validates a document's filename-stem title against cross-platform `.nom` filename rules.
- * @param {unknown} rawTitle Candidate document filename title.
+ * Validates a structured draft `NomFile` against Layer 1 structural constraints before persistence.
+ * @param {NomFile} file Candidate `.nom` file AST.
+ * @returns {{ errors: Array<{ blockId: string | null, field: string, message: string }>, valid: boolean }}
+ */
+export function validateDraftNomFile(file) {
+    /** @type {Array<{ blockId: string | null, field: string, message: string }>} */
+    const errors = [];
+    if (typeof file !== "object" || file === null || typeof file.entity !== "object" || file.entity === null) {
+        return {
+            errors: [{ blockId: null, field: "entity", message: "Entity payload is missing." }],
+            valid: false,
+        };
+    }
+
+    if (!isValidDirectiveName(file.entity.directive)) {
+        errors.push({
+            blockId: null,
+            field: "directive",
+            message: "Entity directive must be a valid lowercase identifier.",
+        });
+    }
+
+    validateFieldList(file.entity.fields ?? [], null, errors);
+
+    const seenTopIds = new Set();
+    for (const block of file.entity.blocks ?? []) {
+        validateBlockNode(block, seenTopIds, errors);
+    }
+
+    return {
+        errors,
+        valid: errors.length === 0,
+    };
+}
+
+/**
+ * Validates an entity's filename-stem title against cross-platform `.nom` filename rules.
+ * @param {unknown} rawTitle Candidate `.nom` filename title.
  * @returns {{ message: string | null, trimmed: string, valid: boolean }}
  */
-export function validateDocumentFilenameTitle(rawTitle) {
+export function validateEntityFilenameTitle(rawTitle) {
     if (typeof rawTitle !== "string") {
         return {
-            message: "Document name must not be empty.",
+            message: "File name must not be empty.",
             trimmed: "",
             valid: false,
         };
@@ -494,49 +471,49 @@ export function validateDocumentFilenameTitle(rawTitle) {
     const trimmed = rawTitle.trim();
     if (trimmed.length === 0) {
         return {
-            message: "Document name must not be empty.",
+            message: "File name must not be empty.",
             trimmed: "",
             valid: false,
         };
     }
-    if (trimmed.length > MAX_DOCUMENT_FILENAME_TITLE_BYTES) {
+    if (trimmed.length > MAX_ENTITY_FILENAME_TITLE_BYTES) {
         return {
-            message: "Document name is too long.",
+            message: "File name is too long.",
             trimmed,
             valid: false,
         };
     }
     if (trimmed.startsWith(".")) {
         return {
-            message: "Document name must not start with a dot.",
+            message: "File name must not start with a dot.",
             trimmed,
             valid: false,
         };
     }
     if (trimmed.endsWith(".")) {
         return {
-            message: "Document name must not end with a dot.",
+            message: "File name must not end with a dot.",
             trimmed,
             valid: false,
         };
     }
     if (hasInvalidPathSegmentCharacter(trimmed)) {
         return {
-            message: "Document name contains invalid filename characters.",
+            message: "File name contains invalid filename characters.",
             trimmed,
             valid: false,
         };
     }
     if (isWindowsReservedDeviceName(trimmed)) {
         return {
-            message: "Document name uses a reserved system name.",
+            message: "File name uses a reserved system name.",
             trimmed,
             valid: false,
         };
     }
-    if (computeUtf8ByteLength(trimmed) > MAX_DOCUMENT_FILENAME_TITLE_BYTES) {
+    if (computeUtf8ByteLength(trimmed) > MAX_ENTITY_FILENAME_TITLE_BYTES) {
         return {
-            message: "Document name is too long.",
+            message: "File name is too long.",
             trimmed,
             valid: false,
         };
@@ -549,41 +526,8 @@ export function validateDocumentFilenameTitle(rawTitle) {
 }
 
 /**
- * Validates a structured draft document against Draft v0.1 `.nom` rules before persistence.
- * @param {NomDocument} document Candidate structured document DTO.
- * @returns {{ errors: Array<{ blockId: string | null, field: string, message: string }>, valid: boolean }}
- */
-export function validateDraftDocument(document) {
-    const errors = [];
-    if (typeof document !== "object" || document === null) {
-        return {
-            errors: [{ blockId: null, field: "document", message: "Document is missing." }],
-            valid: false,
-        };
-    }
-
-    if (!ALLOWED_DOCUMENT_KINDS.has(document.kind)) {
-        errors.push({
-            blockId: null,
-            field: "kind",
-            message: "Document kind must be note or template.",
-        });
-    }
-
-    const seenBlockIds = new Set();
-    for (const block of document.blocks ?? []) {
-        validateSingleBlock(block, seenBlockIds, errors);
-    }
-
-    return {
-        errors,
-        valid: errors.length === 0,
-    };
-}
-
-/**
  * Advances hierarchical heading counters for one numbered heading (`H1` to `H3`) and returns its decimal label.
- * @param {{ level1: number, level2: number, level3: number }} counters Mutable document-order heading counters.
+ * @param {{ level1: number, level2: number, level3: number }} counters Mutable entity-order heading counters.
  * @param {number} level Heading level (`1`, `2`, or `3`).
  * @param {boolean} isContinuous Whether to continue from previous counters (`true`) or restart at `1`.
  * @returns {string}
@@ -671,30 +615,30 @@ function computeUtf8ByteLength(text) {
 }
 
 /**
- * Filters and ranks block candidates inside the currently open document for deep links.
- * @param {Array<{ id: string, type: string }>} activeBlocks Blocks of the open document.
- * @param {string} activeDocumentId Open document ID.
- * @param {string} rawBlockQuery Query typed after `#`.
+ * Filters and ranks block candidates inside the currently open entity for canonical deep links.
+ * @param {Array<NomBlock>} activeBlocks Blocks of the open entity.
+ * @param {string} activeEntityId Open entity ID.
+ * @param {string} rawBlockQuery Query typed after `:`.
  * @param {number} limit Maximum candidates.
- * @returns {Array<{ blockId: string, documentId: string, label: string, subtitle: string }>}
+ * @returns {Array<{ blockId: string, entityId: string, label: string, subtitle: string }>}
  */
-function rankBlockCandidates(activeBlocks, activeDocumentId, rawBlockQuery, limit) {
+function rankBlockCandidates(activeBlocks, activeEntityId, rawBlockQuery, limit) {
     const needle = rawBlockQuery.trim().toLowerCase();
     const ranked = [];
 
     for (const block of activeBlocks ?? []) {
         const blockId = String(block.id ?? "");
-        const blockType = String(block.type ?? "block");
-        const score = computeMatchScore(needle, blockId.toLowerCase(), blockType.toLowerCase(), "");
+        const blockDirective = String(block.directive ?? "block");
+        const score = computeMatchScore(needle, blockId.toLowerCase(), blockDirective.toLowerCase(), "");
         if (score === -1) {
             continue;
         }
         ranked.push({
             candidate: {
                 blockId,
-                documentId: activeDocumentId,
-                label: `#${blockId}`,
-                subtitle: `${blockType} block in current document`,
+                entityId: activeEntityId,
+                label: `:${blockId}`,
+                subtitle: `${blockDirective} block in current entity`,
             },
             score,
         });
@@ -710,17 +654,17 @@ function rankBlockCandidates(activeBlocks, activeDocumentId, rawBlockQuery, limi
 }
 
 /**
- * Filters and ranks vault documents for `[[...` interlink autocomplete.
- * @param {Array<{ id: string, relativePath: string, titlePlain: string }>} documents Vault document summaries.
+ * Filters and ranks vault entities for `[[...` interlink autocomplete.
+ * @param {Array<EntitySummary>} entities Vault entity summaries.
  * @param {string} rawQuery Query typed after `[[`.
  * @param {number} limit Maximum candidates.
- * @returns {Array<{ blockId: null, documentId: string, label: string, subtitle: string }>}
+ * @returns {Array<{ blockId: null, entityId: string, label: string, subtitle: string }>}
  */
-function rankDocumentCandidates(documents, rawQuery, limit) {
+function rankEntityCandidates(entities, rawQuery, limit) {
     const needle = rawQuery.trim().toLowerCase();
     const ranked = [];
 
-    for (const summary of documents ?? []) {
+    for (const summary of entities ?? []) {
         const id = String(summary.id ?? "");
         const title = String(summary.titlePlain || id);
         const relativePath = String(summary.relativePath ?? "");
@@ -736,7 +680,7 @@ function rankDocumentCandidates(documents, rawQuery, limit) {
         ranked.push({
             candidate: {
                 blockId: null,
-                documentId: id,
+                entityId: id,
                 label: title,
                 subtitle: `${id} · ${relativePath}`,
             },
@@ -754,179 +698,79 @@ function rankDocumentCandidates(documents, rawQuery, limit) {
 }
 
 /**
- * Validates one `custom` block's type identifier and directive keywords.
- * @param {NomCustomBlock} block Custom block DTO.
- * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output validation error list.
+ * Validates one `NomBlock` node and its direct children iteratively for Layer 1 well-formedness.
+ * @param {NomBlock} block Block AST node.
+ * @param {Set<string>} seenSiblingIds Sibling block ID set for duplicate checks.
+ * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output error list.
  */
-function validateCustomBlock(block, errors) {
-    if (!isValidIdentifier(String(block.blockType ?? "").trim())) {
-        errors.push({
-            blockId: block.id,
-            field: "blockType",
-            message: `Custom block #${block.id} type must be a lowercase identifier.`,
-        });
-    }
-    for (const entry of block.entries ?? []) {
-        if (!isValidIdentifier(String(entry.keyword ?? "").trim())) {
-            errors.push({
-                blockId: block.id,
-                field: "keyword",
-                message: `Custom block #${block.id} directive keyword must use lowercase letters, digits, hyphens, or underscores.`,
-            });
-            break;
-        }
-    }
-}
-
-/**
- * Validates one `heading` block's level range, text string, and boolean numbering flags.
- * @param {NomHeadingBlock} block Heading block DTO.
- * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output validation error list.
- */
-function validateHeadingBlock(block, errors) {
-    const blockId = String(block.id ?? "");
-    if (
-        !Number.isSafeInteger(block.level) ||
-        block.level < MIN_HEADING_LEVEL ||
-        block.level > MAX_HEADING_LEVEL
-    ) {
-        errors.push({
-            blockId,
-            field: "level",
-            message: `Heading block #${blockId} level must be an integer between ${MIN_HEADING_LEVEL} and ${MAX_HEADING_LEVEL}.`,
-        });
-    }
-    if (typeof block.text !== "string") {
-        errors.push({
-            blockId,
-            field: "text",
-            message: `Heading block #${blockId} text must be a string.`,
-        });
-    }
-    if (typeof block.numbered !== "boolean") {
-        errors.push({
-            blockId,
-            field: "numbered",
-            message: `Heading block #${blockId} numbered flag must be a boolean.`,
-        });
-    }
-    if (typeof block.continuous !== "boolean") {
-        errors.push({
-            blockId,
-            field: "continuous",
-            message: `Heading block #${blockId} continuous flag must be a boolean.`,
-        });
-    }
-}
-
-/**
- * Validates one `properties` block's keys.
- * @param {NomPropertiesBlock} block Properties block DTO.
- * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output validation error list.
- */
-function validatePropertiesBlock(block, errors) {
-    for (const entry of block.entries ?? []) {
-        const trimmedKey = String(entry.key ?? "").trim();
-        if (!isValidIdentifier(trimmedKey)) {
-            errors.push({
-                blockId: block.id,
-                field: "propertyKey",
-                message: `Property key in #${block.id} must use lowercase letters, digits, hyphens, or underscores.`,
-            });
-            break;
-        }
-    }
-}
-
-/**
- * Validates one `query` block's identifiers, property pair, and limit bounds.
- * @param {NomQueryBlock} block Query block DTO.
- * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output validation error list.
- */
-function validateQueryBlock(block, errors) {
-    const limit = Number(block.limit);
-    if (!Number.isInteger(limit) || limit < MIN_QUERY_LIMIT || limit > MAX_QUERY_LIMIT) {
-        errors.push({
-            blockId: block.id,
-            field: "limit",
-            message: `Query block #${block.id} limit must be an integer between ${MIN_QUERY_LIMIT} and ${MAX_QUERY_LIMIT}.`,
-        });
-    }
-
-    const filterTemplate = typeof block.filterTemplate === "string" ? block.filterTemplate.trim() : "";
-    if (filterTemplate.length > 0 && !isValidIdentifier(filterTemplate)) {
-        errors.push({
-            blockId: block.id,
-            field: "filterTemplate",
-            message: `Query block #${block.id} template ID must be a valid lowercase identifier.`,
-        });
-    }
-
-    const filterKey = typeof block.filterPropertyKey === "string" ? block.filterPropertyKey.trim() : "";
-    const filterValue =
-        typeof block.filterPropertyValue === "string" ? block.filterPropertyValue.trim() : "";
-    if (filterKey.length > 0 && !isValidIdentifier(filterKey)) {
-        errors.push({
-            blockId: block.id,
-            field: "filterPropertyKey",
-            message: `Query block #${block.id} property key must be a valid lowercase identifier.`,
-        });
-    }
-    if (filterKey.length > 0 && filterValue.length === 0) {
-        errors.push({
-            blockId: block.id,
-            field: "filterPropertyValue",
-            message: `Query block #${block.id} property filter requires both a key and a value.`,
-        });
-    }
-    if (filterKey.length === 0 && filterValue.length > 0) {
-        errors.push({
-            blockId: block.id,
-            field: "filterPropertyKey",
-            message: `Query block #${block.id} property filter requires a property key.`,
-        });
-    }
-}
-
-/**
- * Validates a single building block's ID, uniqueness, and type-specific invariants.
- * @param {NomBlock} block Building block DTO.
- * @param {Set<string>} seenBlockIds Previously observed block IDs in the document.
- * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output validation error list.
- */
-function validateSingleBlock(block, seenBlockIds, errors) {
+function validateBlockNode(block, seenSiblingIds, errors) {
     const blockId = String(block?.id ?? "");
-    if (!isValidIdentifier(blockId)) {
+    if (!isValidBlockId(blockId)) {
         errors.push({
-            blockId: null,
+            blockId: blockId || null,
             field: "id",
-            message: "Block ID must use lowercase letters, digits, hyphens, or underscores.",
+            message: `Block ID "${blockId}" is not a valid NOM Base block identifier.`,
         });
-    } else if (seenBlockIds.has(blockId)) {
+    } else if (seenSiblingIds.has(blockId)) {
         errors.push({
             blockId,
             field: "id",
-            message: `Duplicate block ID #${blockId}.`,
+            message: `Duplicate sibling block ID "${blockId}".`,
         });
     } else {
-        seenBlockIds.add(blockId);
+        seenSiblingIds.add(blockId);
     }
 
-    if (block?.type === "heading") {
-        validateHeadingBlock(block, errors);
-    } else if (block?.type === "properties") {
-        validatePropertiesBlock(block, errors);
-    } else if (block?.type === "callout") {
-        if (!ALLOWED_CALLOUT_TONES.has(block.tone ?? "info")) {
-            errors.push({
-                blockId,
-                field: "tone",
-                message: `Callout block #${blockId} tone must be info, note, or warn.`,
-            });
+    if (!isValidDirectiveName(block?.directive)) {
+        errors.push({
+            blockId: blockId || null,
+            field: "directive",
+            message: `Block "${blockId}" directive must be a lowercase identifier.`,
+        });
+    }
+
+    const childSiblingIds = new Set();
+    for (const member of block?.children ?? []) {
+        if (member?.kind === "field") {
+            validateSingleField(member, blockId || null, errors);
+        } else if (member?.kind === "sub_block") {
+            validateBlockNode(member, childSiblingIds, errors);
         }
-    } else if (block?.type === "query") {
-        validateQueryBlock(block, errors);
-    } else if (block?.type === "custom") {
-        validateCustomBlock(block, errors);
+    }
+}
+
+/**
+ * Validates an array of direct `NomField` statements.
+ * @param {Array<NomField>} fields Direct field statements.
+ * @param {string | null} blockId Enclosing block ID or `null` for root entity fields.
+ * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output error list.
+ */
+function validateFieldList(fields, blockId, errors) {
+    for (const field of fields) {
+        validateSingleField(field, blockId, errors);
+    }
+}
+
+/**
+ * Validates a single Layer 1 `NomField` statement (valid field name and at least one argument token).
+ * @param {NomField} field Direct field statement.
+ * @param {string | null} blockId Enclosing block ID or `null` for root entity fields.
+ * @param {Array<{ blockId: string | null, field: string, message: string }>} errors Output error list.
+ */
+function validateSingleField(field, blockId, errors) {
+    const fieldName = String(field?.name ?? "");
+    if (!isValidDirectiveName(fieldName)) {
+        errors.push({
+            blockId,
+            field: fieldName || "field",
+            message: `Field name "${fieldName}" must be a lowercase identifier.`,
+        });
+    }
+    if (!Array.isArray(field?.arguments) || field.arguments.length === 0) {
+        errors.push({
+            blockId,
+            field: fieldName || "field",
+            message: `Field "${fieldName}" must include at least one argument.`,
+        });
     }
 }

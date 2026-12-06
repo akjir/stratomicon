@@ -27,7 +27,12 @@ import {
     remapCollapsedFoldersForRename,
     updateFolderPrefixInWorkspace,
 } from "../../plugins/core/app-base/ui/workspace_model.js";
-import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import {
+    CORE_DESIGN_ENTITY_ID,
+    WELCOME_ENTITY_ID,
+    createFakeTransport,
+    mountApp,
+} from "./helpers/app_base_harness.mjs";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 
 test("pure file stem and path helpers hide extensions and preserve folders across moves and renames", () => {
@@ -267,7 +272,7 @@ test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto f
         // 2. Context menu on .nom file exposes Rename + Reveal in system explorer and omits Move / Rename or move.
         const welcomeItem = documentList
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-welcome");
+            .find((button) => button.dataset.entityId === WELCOME_ENTITY_ID);
         welcomeItem.dispatchEvent({ clientX: 120, clientY: 160, type: "contextmenu" });
         const menu = documentObject.body.querySelector(".context-menu");
         const nomLabels = menu.querySelectorAll(".context-menu-item").map((item) => item.textContent);
@@ -361,7 +366,7 @@ test("sidepanel hides extensions, renames .nom and non-.nom inline, drags onto f
         projectsGroup.getBoundingClientRect = () => ({ bottom: 260, left: 8, right: 240, top: 180 });
         const startGuideItem = documentList
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-welcome");
+            .find((button) => button.dataset.entityId === WELCOME_ENTITY_ID);
         startGuideItem.dispatchEvent({
             button: 0,
             clientX: 40,
@@ -447,7 +452,7 @@ test("non-desktop platforms omit Reveal in system explorer while preserving inli
 
         const welcomeItem = documentList
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-welcome");
+            .find((button) => button.dataset.entityId === WELCOME_ENTITY_ID);
         welcomeItem.dispatchEvent({ clientX: 120, clientY: 160, type: "contextmenu" });
         const nomLabels = menu.querySelectorAll(".context-menu-item").map((item) => item.textContent);
         assert.ok(nomLabels.includes("Rename"));
@@ -622,14 +627,14 @@ test("pure folder rename helpers validate names, rewrite prefixes strictly, and 
             left: {
                 activeTabId: "tab-1",
                 tabs: [
-                    { documentId: "doc-1", id: "tab-1", vaultFilePath: null },
-                    { documentId: null, id: "tab-2", vaultFilePath: "projects/sub/notes.txt" },
-                    { documentId: null, id: "tab-3", vaultFilePath: "projects-extra/notes.txt" },
+                    { entityId: WELCOME_ENTITY_ID, id: "tab-1", vaultFilePath: null },
+                    { entityId: null, id: "tab-2", vaultFilePath: "projects/sub/notes.txt" },
+                    { entityId: null, id: "tab-3", vaultFilePath: "projects-extra/notes.txt" },
                 ],
             },
             right: {
                 activeTabId: "tab-4",
-                tabs: [{ documentId: null, id: "tab-4", vaultFilePath: "projects/brief.pdf" }],
+                tabs: [{ entityId: null, id: "tab-4", vaultFilePath: "projects/brief.pdf" }],
             },
         },
         split: true,
@@ -670,7 +675,7 @@ test("sidepanel folder context menu and F2 rename folders inline and handle file
         // Open a .nom document inside projects/ so we verify active path chip updates after rename.
         const coreDocItem = documentList
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-core-design");
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
         coreDocItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(
@@ -863,7 +868,7 @@ test("reactive folder_renamed core events update file tree, active .nom path chi
         const documentList = documentObject.getElementById("document-list");
         const coreDocItem = documentList
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-core-design");
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
         coreDocItem.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 

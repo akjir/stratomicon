@@ -16,24 +16,26 @@ export function assertValidShellTabsState(candidate) {
     if (candidate === null) {
         return;
     }
+    const candidateObject = /** @type {Record<string, any> | null} */ (
+        typeof candidate === "object" ? candidate : null
+    );
+    const panes = candidateObject?.panes ?? null;
     if (
-        typeof candidate !== "object" ||
-        candidate === null ||
-        !("panes" in candidate) ||
-        typeof candidate.panes !== "object" ||
-        candidate.panes === null ||
-        typeof candidate.panes.left !== "object" ||
-        candidate.panes.left === null ||
-        !Array.isArray(candidate.panes.left.tabs)
+        candidateObject === null ||
+        typeof panes !== "object" ||
+        panes === null ||
+        typeof panes.left !== "object" ||
+        panes.left === null ||
+        !Array.isArray(panes.left.tabs)
     ) {
         throw new TypeError(
             "shell.setTabsState expects null or { panes: { left: { activeTabId, tabs }, right? }, ... }."
         );
     }
     if (
-        candidate.panes.right !== undefined &&
-        candidate.panes.right !== null &&
-        (typeof candidate.panes.right !== "object" || !Array.isArray(candidate.panes.right.tabs))
+        panes.right !== undefined &&
+        panes.right !== null &&
+        (typeof panes.right !== "object" || !Array.isArray(panes.right.tabs))
     ) {
         throw new TypeError(
             "shell.setTabsState panes.right must be null, undefined, or { activeTabId, tabs }."

@@ -11,14 +11,18 @@ import {
     computeHeadingNumbers,
 } from "./editor_model.js";
 import { inlineToPlainText } from "./inline.js";
+import {
+    formatDirectiveLabel,
+    getBlockFieldInt,
+    getBlockFieldString,
+    getEntityTags,
+} from "./nom_ast_helpers.js";
 
 export const BLOCK_TYPE_LABELS = new Map([
     ["callout", "Callout"],
     ["checklist", "Checklist"],
-    ["custom", "Custom block"],
     ["heading", "Heading"],
     ["properties", "Properties"],
-    ["query", "SQLite query"],
     ["text", "Text"],
 ]);
 
@@ -120,37 +124,13 @@ export function createFormattingToolbar(documentObject, onFormat) {
 }
 
 /**
- * Formats human-readable filter summary chips for a `query` building block.
- * @param {NomQueryBlock} block Query block DTO.
- * @returns {Array<string>}
- */
-export function describeQueryFilterPills(block) {
-    const parts = [];
-    if (block.filterKind) {
-        parts.push(`Kind: ${block.filterKind}`);
-    }
-    if (block.filterTemplate) {
-        parts.push(`Template: ${block.filterTemplate}`);
-    }
-    if (block.filterTag) {
-        parts.push(`Tag: #${block.filterTag}`);
-    }
-    if (block.filterPropertyKey && block.filterPropertyValue) {
-        parts.push(`${block.filterPropertyKey} = ${block.filterPropertyValue}`);
-    }
-    const limit = Number.isFinite(block.limit) ? block.limit : 50;
-    parts.push(`Limit: ${limit}`);
-    return parts;
-}
-
-/**
- * Returns the Sentence-case display label for a building block type.
- * @param {NomBlock} block Building block DTO.
+ * Returns the Sentence-case display label for a building block directive.
+ * @param {NomBlock} block Building block AST node.
  * @returns {string}
  */
 export function formatBlockTypeLabel(block) {
-    if (block.type === "heading") {
-        const level = Number(block.level);
+    if (block.directive === "heading") {
+        const level = getBlockFieldInt(block, "level", 2);
         if (
             Number.isSafeInteger(level) &&
             level >= MIN_HEADING_LEVEL &&
@@ -160,10 +140,7 @@ export function formatBlockTypeLabel(block) {
         }
         return "Heading";
     }
-    if (block.type === "custom") {
-        return `Custom (${block.blockType})`;
-    }
-    return BLOCK_TYPE_LABELS.get(block.type) ?? block.type;
+    return BLOCK_TYPE_LABELS.get(block.directive) ?? formatDirectiveLabel(block.directive);
 }
 
 /**
@@ -210,42 +187,42 @@ export function renderBlockOutline(
 /**
  * Renders flat search results into `container` for the Search sidebar tab.
  * @param {HTMLElement} container List container element.
- * @param {Array<DocumentSummary>} documents Indexed document summaries.
- * @param {string | null} activeDocumentId Currently selected document ID.
- * @param {(documentId: string, openInNewTab: boolean) => void} onSelectDocument Click handler.
+ * @param {Array<EntitySummary>} entities Indexed entity summaries.
+ * @param {string | null} activeEntityId Currently selected entity ID.
+ * @param {(entityId: string, openInNewTab: boolean) => void} onSelectEntity Click handler.
  */
-export function renderDocumentList(container, documents, activeDocumentId, onSelectDocument) {
+export function renderEntityList(container, entities, activeEntityId, onSelectEntity) {
     const documentObject = container.ownerDocument;
-    if (documents.length === 0) {
+    if (entities.length === 0) {
         const empty = documentObject.createElement("p");
         empty.className = "muted-note";
-        empty.textContent = "No matching documents.";
+        empty.textContent = "No matching entities.";
         container.replaceChildren(empty);
         return;
     }
 
     const fragment = documentObject.createDocumentFragment();
-    for (const summary of documents) {
+    for (const summary of entities) {
         fragment.appendChild(
-            buildDocumentListItem(documentObject, summary, activeDocumentId, onSelectDocument)
+            buildEntityListItem(documentObject, summary, activeEntityId, onSelectEntity)
         );
     }
     container.replaceChildren(fragment);
 }
 
 /**
- * Renders matching documents inside the floating Quick Switcher dialog.
+ * Renders matching entities inside the floating Quick Switcher dialog.
  * @param {HTMLElement} container Quick switcher results container.
- * @param {Array<DocumentSummary>} candidates Filtered document summaries.
+ * @param {Array<EntitySummary>} candidates Filtered entity summaries.
  * @param {number} selectedIndex Highlighted candidate index.
- * @param {(documentId: string, openInNewTab: boolean) => void} onSelect Selection callback.
+ * @param {(entityId: string, openInNewTab: boolean) => void} onSelect Selection callback.
  */
 export function renderQuickSwitcherList(container, candidates, selectedIndex, onSelect) {
     const documentObject = container.ownerDocument;
     if (!Array.isArray(candidates) || candidates.length === 0) {
         const empty = documentObject.createElement("p");
         empty.className = "muted-note quick-switcher-empty";
-        empty.textContent = "No matching documents.";
+        empty.textContent = "No matching files.";
         container.replaceChildren(empty);
         return;
     }
@@ -269,10 +246,11 @@ export function renderQuickSwitcherList(container, candidates, selectedIndex, on
         titleSpan.textContent = summary.titlePlain || summary.id;
         topRow.appendChild(titleSpan);
 
-        if (summary.kind === "template") {
+        const badgeText = resolveEntityDirectiveBadge(summary.directive);
+        if (badgeText !== null) {
             const badge = documentObject.createElement("span");
             badge.className = "tree-kind-badge";
-            badge.textContent = "TPL";
+            badge.textContent = badgeText;
             topRow.appendChild(badge);
         }
         button.appendChild(topRow);
@@ -294,8 +272,8 @@ export function renderQuickSwitcherList(container, candidates, selectedIndex, on
  * Renders an Obsidian-style hierarchical folder/file tree with collapsible folders, drag targets, and inline rename.
  * @param {HTMLElement} container File tree container element.
  * @param {VaultTreeRoot} tree Root vault file tree.
- * @param {{ activeDocumentId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectDocument: (documentId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
+ * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  */
 export function renderVaultFileTree(container, tree, viewState, callbacks) {
     const documentObject = container.ownerDocument;
@@ -303,7 +281,7 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
     if (!hasEntries) {
         const empty = documentObject.createElement("p");
         empty.className = "muted-note tree-empty-note";
-        empty.textContent = "No documents in this vault yet.";
+        empty.textContent = "No files in this vault yet.";
         container.replaceChildren(empty);
         return;
     }
@@ -318,8 +296,8 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
  * @param {Document} documentObject DOM document factory.
  * @param {Node} targetContainer Destination DOM node or fragment.
  * @param {VaultTreeRoot | VaultTreeFolder} treeNode Current folder or root node.
- * @param {{ activeDocumentId: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectDocument: (documentId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {{ activeEntityId: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
+ * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  */
 function appendTreeChildren(documentObject, targetContainer, treeNode, viewState, callbacks) {
     for (const folder of treeNode.folders ?? []) {
@@ -337,7 +315,7 @@ function appendTreeChildren(documentObject, targetContainer, treeNode, viewState
         targetContainer.appendChild(
             buildTreeFileElement(
                 documentObject,
-                /** @type {DocumentSummary} */ (entry),
+                /** @type {EntitySummary} */ (entry),
                 viewState,
                 callbacks
             )
@@ -348,17 +326,16 @@ function appendTreeChildren(documentObject, targetContainer, treeNode, viewState
 /**
  * Builds one flat search result button element.
  * @param {Document} documentObject DOM document factory.
- * @param {DocumentSummary} summary Indexed document summary.
- * @param {string | null} activeDocumentId Selected document ID.
- * @param {(documentId: string, openInNewTab: boolean) => void} onSelectDocument Click handler.
+ * @param {EntitySummary} summary Indexed entity summary.
+ * @param {string | null} activeEntityId Selected entity ID.
+ * @param {(entityId: string, openInNewTab: boolean) => void} onSelectEntity Click handler.
  * @returns {HTMLButtonElement}
  */
-function buildDocumentListItem(documentObject, summary, activeDocumentId, onSelectDocument) {
+function buildEntityListItem(documentObject, summary, activeEntityId, onSelectEntity) {
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className =
-        summary.id === activeDocumentId ? "doc-item doc-item-active" : "doc-item";
-    button.setAttribute("data-doc-id", summary.id);
+    button.className = summary.id === activeEntityId ? "doc-item doc-item-active" : "doc-item";
+    button.setAttribute("data-entity-id", summary.id);
 
     const headerRow = documentObject.createElement("div");
     headerRow.className = "doc-item-header";
@@ -368,10 +345,11 @@ function buildDocumentListItem(documentObject, summary, activeDocumentId, onSele
     title.textContent = summary.titlePlain || summary.id;
     headerRow.appendChild(title);
 
-    if (summary.kind === "template") {
+    const badgeText = resolveEntityDirectiveBadge(summary.directive);
+    if (badgeText !== null) {
         const badge = documentObject.createElement("span");
         badge.className = "tree-kind-badge";
-        badge.textContent = "TPL";
+        badge.textContent = badgeText;
         headerRow.appendChild(badge);
     }
     button.appendChild(headerRow);
@@ -381,15 +359,16 @@ function buildDocumentListItem(documentObject, summary, activeDocumentId, onSele
     pathLine.textContent = summary.relativePath;
     button.appendChild(pathLine);
 
-    if (Array.isArray(summary.tags) && summary.tags.length > 0) {
+    const tags = getEntityTags(summary.fields);
+    if (tags.length > 0) {
         const tagLine = documentObject.createElement("div");
         tagLine.className = "doc-item-tags";
-        tagLine.textContent = summary.tags.map((tag) => `#${tag}`).join(" ");
+        tagLine.textContent = tags.map((tag) => `#${tag}`).join(" ");
         button.appendChild(tagLine);
     }
 
     button.addEventListener("click", (event) =>
-        onSelectDocument(summary.id, Boolean(event.ctrlKey || event.metaKey))
+        onSelectEntity(summary.id, Boolean(event.ctrlKey || event.metaKey))
     );
     return button;
 }
@@ -397,7 +376,7 @@ function buildDocumentListItem(documentObject, summary, activeDocumentId, onSele
 /**
  * Builds the primary label stack (level, optional number, and plain text) for a heading outline row.
  * @param {Document} documentObject DOM document factory.
- * @param {NomHeadingBlock} block Heading block DTO.
+ * @param {NomBlock} block Heading block AST node.
  * @param {string | null} headingNumber Computed hierarchical heading label or `null`.
  * @returns {HTMLSpanElement}
  */
@@ -418,7 +397,7 @@ function buildHeadingOutlineContent(documentObject, block, headingNumber) {
         numberSpan.textContent = headingNumber;
         textSpan.appendChild(numberSpan);
     }
-    const plainText = inlineToPlainText(block.text ?? "").trim();
+    const plainText = inlineToPlainText(getBlockFieldString(block, "text", "")).trim();
     const labelSpan = documentObject.createElement("span");
     labelSpan.textContent = plainText.length > 0 ? plainText : "Untitled heading";
     textSpan.appendChild(labelSpan);
@@ -429,7 +408,7 @@ function buildHeadingOutlineContent(documentObject, block, headingNumber) {
 /**
  * Builds one outline jump button for a building block, including level, optional number, and plain text for headings.
  * @param {Document} documentObject DOM document factory.
- * @param {NomBlock} block Building block DTO.
+ * @param {NomBlock} block Building block AST node.
  * @param {string | null} highlightedBlockId Active or highlighted block ID.
  * @param {string | null} headingNumber Computed hierarchical heading label or `null`.
  * @param {(blockId: string) => void} onSelectBlock Selection callback.
@@ -449,13 +428,13 @@ function buildOutlineItem(
     if (isHighlighted) {
         classNames.push("outline-item-active");
     }
-    if (block.type === "heading") {
+    if (block.directive === "heading") {
         classNames.push("outline-item-heading");
     }
     button.className = classNames.join(" ");
     button.setAttribute("aria-pressed", String(isHighlighted));
 
-    if (block.type === "heading") {
+    if (block.directive === "heading") {
         button.appendChild(buildHeadingOutlineContent(documentObject, block, headingNumber));
     } else {
         const typeSpan = documentObject.createElement("span");
@@ -466,7 +445,7 @@ function buildOutlineItem(
 
     const idSpan = documentObject.createElement("code");
     idSpan.className = "outline-item-id";
-    idSpan.textContent = `#${block.id}`;
+    idSpan.textContent = `:${block.id}`;
     button.appendChild(idSpan);
 
     button.addEventListener("click", () => onSelectBlock(block.id));
@@ -476,20 +455,21 @@ function buildOutlineItem(
 /**
  * Builds one Obsidian-style file leaf button or inline rename input inside the hierarchical vault tree.
  * @param {Document} documentObject DOM document factory.
- * @param {DocumentSummary} summary Indexed document summary.
- * @param {{ activeDocumentId: string | null, renamingFilePath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelRename?: () => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectDocument: (documentId: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartRename?: (relativePath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {EntitySummary} summary Indexed entity summary.
+ * @param {{ activeEntityId: string | null, renamingFilePath?: string | null }} viewState Tree visual state.
+ * @param {{ onCancelRename?: () => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartRename?: (relativePath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  * @returns {HTMLButtonElement | HTMLDivElement}
  */
 function buildTreeFileElement(documentObject, summary, viewState, callbacks) {
     const displayName = summary.titlePlain || summary.id;
-    const isActive = summary.id === viewState.activeDocumentId;
+    const isActive = summary.id === viewState.activeEntityId;
+    const badgeText = resolveEntityDirectiveBadge(summary.directive);
     if (viewState.renamingFilePath === summary.relativePath) {
         return buildTreeInlineRenameRow(
             documentObject,
             {
-                badgeClassName: summary.kind === "template" ? "tree-kind-badge" : null,
-                badgeText: summary.kind === "template" ? "TPL" : null,
+                badgeClassName: badgeText !== null ? "tree-kind-badge" : null,
+                badgeText,
                 initialName: displayName,
                 isActive,
                 relativePath: summary.relativePath,
@@ -502,7 +482,7 @@ function buildTreeFileElement(documentObject, summary, viewState, callbacks) {
     button.type = "button";
     button.className = isActive ? "tree-file-item tree-file-item-active" : "tree-file-item";
     button.setAttribute("role", "treeitem");
-    button.setAttribute("data-doc-id", summary.id);
+    button.setAttribute("data-entity-id", summary.id);
     button.setAttribute("data-relative-path", summary.relativePath);
     button.title = summary.relativePath;
 
@@ -511,10 +491,10 @@ function buildTreeFileElement(documentObject, summary, viewState, callbacks) {
     label.textContent = displayName;
     button.appendChild(label);
 
-    if (summary.kind === "template") {
+    if (badgeText !== null) {
         const badge = documentObject.createElement("span");
         badge.className = "tree-kind-badge";
-        badge.textContent = "TPL";
+        badge.textContent = badgeText;
         button.appendChild(badge);
     }
 
@@ -527,12 +507,12 @@ function buildTreeFileElement(documentObject, summary, viewState, callbacks) {
         if (callbacks.shouldSuppressClick?.()) {
             return;
         }
-        callbacks.onSelectDocument(summary.id, Boolean(event.ctrlKey || event.metaKey));
+        callbacks.onSelectEntity(summary.id, Boolean(event.ctrlKey || event.metaKey));
     });
     button.addEventListener("auxclick", (event) => {
         if (event.button === 1) {
             event.preventDefault();
-            callbacks.onSelectDocument(summary.id, true);
+            callbacks.onSelectEntity(summary.id, true);
         }
     });
     return button;
@@ -542,8 +522,8 @@ function buildTreeFileElement(documentObject, summary, viewState, callbacks) {
  * Builds one collapsible folder branch containing its disclosure header (or inline rename input) and indented children.
  * @param {Document} documentObject DOM document factory.
  * @param {VaultTreeFolder} folder Folder tree node.
- * @param {{ activeDocumentId: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectDocument: (documentId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {{ activeEntityId: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
+ * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  * @returns {HTMLDivElement}
  */
 function buildTreeFolderElement(documentObject, folder, viewState, callbacks) {
@@ -830,19 +810,22 @@ export function renderBacklinks(container, backlinks, onNavigateLink) {
 
         const title = documentObject.createElement("div");
         title.className = "link-card-title";
-        title.textContent = entry.sourceTitlePlain || entry.sourceDocumentId;
+        title.textContent = entry.sourceTitlePlain || entry.sourceEntityId;
         button.appendChild(title);
 
         const meta = documentObject.createElement("div");
         meta.className = "link-card-meta";
-        const location = entry.sourceBlockId
-            ? `${entry.sourceBlockId} · ${entry.sourceField}`
+        const location = entry.sourceBlockPath
+            ? `:${entry.sourceBlockPath} · ${entry.sourceField}`
             : entry.sourceField;
         meta.textContent = `${entry.sourceRelativePath} (${location})`;
         button.appendChild(meta);
 
+        const targetBlockId = entry.sourceBlockPath
+            ? entry.sourceBlockPath.split(":")[0]
+            : null;
         button.addEventListener("click", () =>
-            onNavigateLink(entry.sourceDocumentId, entry.sourceBlockId ?? null)
+            onNavigateLink(entry.sourceEntityId, targetBlockId)
         );
         fragment.appendChild(button);
     }
@@ -860,37 +843,42 @@ export function renderOutgoingLinks(container, outgoingLinks, onNavigateLink) {
     if (!Array.isArray(outgoingLinks) || outgoingLinks.length === 0) {
         const empty = documentObject.createElement("p");
         empty.className = "muted-note";
-        empty.textContent = "No outgoing interlinks in this document.";
+        empty.textContent = "No outgoing interlinks in this entity.";
         container.replaceChildren(empty);
         return;
     }
 
     const fragment = documentObject.createDocumentFragment();
     for (const entry of outgoingLinks) {
+        const isResolved =
+            typeof entry.targetRelativePath === "string" && entry.targetRelativePath.length > 0;
         const button = documentObject.createElement("button");
         button.type = "button";
-        button.className = entry.resolved ? "link-card" : "link-card link-card-broken";
+        button.className = isResolved ? "link-card" : "link-card link-card-broken";
 
         const title = documentObject.createElement("div");
         title.className = "link-card-title";
-        const primaryText = entry.resolved
-            ? entry.targetTitlePlain || entry.targetDocumentId
-            : `${entry.targetDocumentId} (missing)`;
-        title.textContent = entry.targetBlockId
-            ? `${primaryText} #${entry.targetBlockId}`
+        const primaryText = isResolved
+            ? entry.targetTitlePlain || entry.targetEntityId
+            : `${entry.targetEntityId} (missing)`;
+        title.textContent = entry.targetBlockPath
+            ? `${primaryText} :${entry.targetBlockPath}`
             : primaryText;
         button.appendChild(title);
 
         const meta = documentObject.createElement("div");
         meta.className = "link-card-meta";
-        const sourceLocation = entry.sourceBlockId
-            ? `${entry.sourceBlockId} · ${entry.sourceField}`
+        const sourceLocation = entry.sourceBlockPath
+            ? `:${entry.sourceBlockPath} · ${entry.sourceField}`
             : entry.sourceField;
         meta.textContent = `From ${sourceLocation}`;
         button.appendChild(meta);
 
+        const targetBlockId = entry.targetBlockPath
+            ? entry.targetBlockPath.split(":")[0]
+            : null;
         button.addEventListener("click", () =>
-            onNavigateLink(entry.targetDocumentId, entry.targetBlockId ?? null)
+            onNavigateLink(entry.targetEntityId, targetBlockId)
         );
         fragment.appendChild(button);
     }
@@ -977,6 +965,22 @@ function parsePixelLength(rawLength) {
     }
     const parsed = Number.parseFloat(rawLength);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Resolves a short uppercase tree/list badge for non-default entity directives.
+ * @param {string} directive Entity directive name.
+ * @returns {string | null}
+ */
+function resolveEntityDirectiveBadge(directive) {
+    if (directive === "document") {
+        return null;
+    }
+    if (directive === "template") {
+        return "TPL";
+    }
+    const normalized = String(directive ?? "").trim();
+    return normalized.length > 0 ? normalized.toUpperCase().slice(0, 10) : null;
 }
 
 /**

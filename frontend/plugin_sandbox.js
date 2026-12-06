@@ -334,6 +334,10 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
     const { permissions, requireOrigin, requirePermission } = guards;
     const hasCall = typeof rawTransport?.call === "function";
 
+    if (typeof rawTransport?.getActiveSchema === "function") {
+        scoped.getActiveSchema = async () => rawTransport.getActiveSchema();
+    }
+
     if (typeof rawTransport?.listPlugins === "function") {
         scoped.listPlugins = async () => {
             requireOrigin();
@@ -344,8 +348,8 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
     const rawRecord = /** @type {Record<string, any>} */ (rawTransport);
     /** @type {Array<[string, (...args: Array<any>) => Promise<any>]>} */
     const readMethods = [
-        ["getDocument", (documentId) => rawTransport.getDocument(documentId)],
-        ["listDocuments", (filter = {}) => rawTransport.listDocuments(filter)],
+        ["getEntity", (entityId) => rawTransport.getEntity(entityId)],
+        ["listEntities", (filter = {}) => rawTransport.listEntities(filter)],
         ["listFolders", () => rawTransport.listFolders()],
         ["listVaultFiles", () => rawTransport.listVaultFiles()],
         ["openVaultFile", (relativePath, mimeType = null) => rawTransport.openVaultFile(relativePath, mimeType)],
@@ -391,12 +395,12 @@ function attachOptionalScopedMethods(scoped, rawTransport, guards) {
 
     /** @type {Array<[string, (...args: Array<any>) => Promise<any>]>} */
     const writeMethods = [
-        ["createDocument", (request) => rawTransport.createDocument(request)],
+        ["createEntity", (request) => rawTransport.createEntity(request)],
         ["createFolder", (relativePath) => rawTransport.createFolder(relativePath)],
-        ["deleteDocument", (documentId) => rawTransport.deleteDocument(documentId)],
-        ["moveDocument", (documentId, newRelativePath) => rawTransport.moveDocument(documentId, newRelativePath)],
-        ["saveDocument", (document) => rawTransport.saveDocument(document)],
-        ["saveRawNom", (documentId, rawSource) => rawTransport.saveRawNom(documentId, rawSource)],
+        ["deleteEntity", (entityId) => rawTransport.deleteEntity(entityId)],
+        ["moveEntity", (entityId, newRelativePath) => rawTransport.moveEntity(entityId, newRelativePath)],
+        ["saveEntity", (file) => rawTransport.saveEntity(file)],
+        ["saveRawNom", (entityId, rawSource) => rawTransport.saveRawNom(entityId, rawSource)],
         ["saveRawNomFile", (relativePath, rawSource) => rawTransport.saveRawNomFile(relativePath, rawSource)],
     ];
     for (const [name, invokeRaw] of writeMethods) {
@@ -439,6 +443,10 @@ function dispatchScopedPluginCall(scoped, command, argumentsObject, transportKin
     const parameters =
         typeof argumentsObject === "object" && argumentsObject !== null ? argumentsObject : {};
     switch (command) {
+        case "get_active_schema":
+            return typeof scoped.getActiveSchema === "function"
+                ? scoped.getActiveSchema()
+                : rejectUnsupportedCommand(transportKind);
         case "get_sync_rules_for":
         case "plugin_get_sync_rules_for":
             return scoped.pluginGetSyncRulesFor(null, parameters.relativePath);

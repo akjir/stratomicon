@@ -4,7 +4,7 @@
 //! `axum` HTTP router exposing the Stratomicon REST API and Streamable HTTP MCP transport.
 
 mod config_logs;
-mod documents;
+mod entities;
 mod files;
 mod plugins;
 mod vaults;
@@ -121,7 +121,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/events", get(handle_events_sse))
         .merge(config_logs::router())
         .merge(vaults::router())
-        .merge(documents::router())
+        .merge(entities::router())
         .merge(files::router())
         .merge(plugins::router())
         .route(

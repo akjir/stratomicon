@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! MCP tool schema catalog and tool execution dispatch over [`ServerState`].
+//! Entity-blind MCP tool schema catalog and tool execution dispatch over [`ServerState`].
 //!
-//! Privileged user trust mutations (`set_global_wasm_enabled`, `set_plugin_wasm_approval`)
-//! are intentionally excluded from the MCP tool surface so AI agents cannot self-approve
-//! untrusted external WASM plugins.
+//! Privileged user trust mutations (`set_global_wasm_enabled`, `set_plugin_wasm_approval`,
+//! plugin enablement, external plugin policy, and config writes) are intentionally excluded
+//! from the MCP tool surface so AI agents cannot weaken host trust boundaries.
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
-use crate::dto::{CreateDocumentRequestDto, DocumentFilterDto, NomDocumentDto};
+use crate::dto::{CreateEntityRequestDto, EntityFilterDto, NomFileDto};
 use crate::error::{ServerError, JSONRPC_INVALID_PARAMS};
 use crate::state::ServerState;
 
@@ -26,25 +26,26 @@ pub(crate) fn call_tool(
 ) -> Result<JsonValue, (i64, String)> {
     let mcp_state = state.as_mcp();
     let outcome = match tool_name {
-        "create_document" => execute_create_document(&mcp_state, arguments),
+        "create_entity" => execute_create_entity(&mcp_state, arguments),
         "create_folder" => execute_create_folder(&mcp_state, arguments),
-        "delete_document" => execute_delete_document(&mcp_state, arguments),
+        "delete_entity" => execute_delete_entity(&mcp_state, arguments),
+        "get_active_schema" => execute_get_active_schema(&mcp_state),
         "get_config" => execute_get_config(&mcp_state),
-        "get_document" => execute_get_document(&mcp_state, arguments),
+        "get_entity" => execute_get_entity(&mcp_state, arguments),
         "get_runtime_status" => execute_get_runtime_status(&mcp_state),
         "get_sync_rules_for" => execute_get_sync_rules_for(&mcp_state, arguments),
         "invoke_plugin_command" => execute_invoke_plugin_command(&mcp_state, arguments),
-        "list_documents" => execute_list_documents(&mcp_state, arguments),
+        "list_entities" => execute_list_entities(&mcp_state, arguments),
         "list_folders" => execute_list_folders(&mcp_state),
         "list_plugins" => execute_list_plugins(&mcp_state),
         "list_vault_files" => execute_list_vault_files(&mcp_state),
-        "move_document" => execute_move_document(&mcp_state, arguments),
+        "move_entity" => execute_move_entity(&mcp_state, arguments),
         "move_vault_file" => execute_move_vault_file(&mcp_state, arguments),
         "open_vault" => execute_open_vault(&mcp_state, arguments),
         "open_vault_file" => execute_open_vault_file(&mcp_state, arguments),
         "rebuild_index" => execute_rebuild_index(&mcp_state),
         "rename_folder" => execute_rename_folder(&mcp_state, arguments),
-        "save_document" => execute_save_document(&mcp_state, arguments),
+        "save_entity" => execute_save_entity(&mcp_state, arguments),
         "save_raw_nom" => execute_save_raw_nom(&mcp_state, arguments),
         "save_raw_text_file" => execute_save_raw_text_file(&mcp_state, arguments),
         _ => {
@@ -64,19 +65,19 @@ pub(crate) fn call_tool(
 /// Returns the complete catalog of MCP tool definitions with JSON Schema `inputSchema` objects.
 #[must_use]
 pub(crate) fn list_tool_definitions() -> Vec<JsonValue> {
-    let mut definitions = Vec::with_capacity(21);
-    definitions.extend(document_read_tool_definitions());
-    definitions.extend(document_write_tool_definitions());
+    let mut definitions = Vec::with_capacity(22);
+    definitions.extend(entity_read_tool_definitions());
+    definitions.extend(entity_write_tool_definitions());
     definitions.extend(vault_and_file_tool_definitions());
     definitions.extend(plugin_and_sync_tool_definitions());
     definitions
 }
 
-/// Arguments for `delete_document` and `get_document`.
+/// Arguments for `delete_entity` and `get_entity`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DocumentIdArgs {
-    document_id: String,
+struct EntityIdArgs {
+    entity_id: String,
 }
 
 /// Arguments for `invoke_plugin_command`.
@@ -88,11 +89,11 @@ struct InvokePluginArgs {
     plugin_id: String,
 }
 
-/// Arguments for `move_document`.
+/// Arguments for `move_entity`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MoveDocumentArgs {
-    document_id: String,
+struct MoveEntityArgs {
+    entity_id: String,
     new_relative_path: String,
 }
 
@@ -135,18 +136,18 @@ struct RenameFolderArgs {
     old_relative_path: String,
 }
 
-/// Arguments for `save_document`.
+/// Arguments for `save_entity`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SaveDocumentArgs {
-    document: NomDocumentDto,
+struct SaveEntityArgs {
+    file: NomFileDto,
 }
 
 /// Arguments for `save_raw_nom`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveRawNomArgs {
-    document_id: String,
+    entity_id: String,
     raw_source: String,
 }
 
@@ -166,33 +167,39 @@ fn decode_tool_args<T: DeserializeOwned>(arguments: JsonValue) -> Result<T, Serv
     })
 }
 
-/// Tool schema definitions covering `.nom` document listing, retrieval, and index rebuild.
-fn document_read_tool_definitions() -> Vec<JsonValue> {
+/// Tool schema definitions covering active schema introspection, entity listing, retrieval, and index rebuild.
+fn entity_read_tool_definitions() -> Vec<JsonValue> {
     vec![
         json!({
-            "name": "list_documents",
-            "description": "Search and filter indexed .nom documents by query text, kind, tag, template ID, or property.",
+            "name": "get_active_schema",
+            "description": "Return the read-only active STRAT-RULESET 0.5.0 schema (entity rules, block rules, sub-block rules, field types, defaults, and bounds) compiled from all active plugins.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "list_entities",
+            "description": "Search and filter indexed .nom entities by directive, entity field, block directive, block field, or full-text search query.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["note", "template"] },
+                    "blockDirective": { "type": "string" },
+                    "blockFieldName": { "type": "string" },
+                    "blockFieldValue": { "type": "string" },
+                    "directive": { "type": "string" },
+                    "entityFieldName": { "type": "string" },
+                    "entityFieldValue": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
-                    "propertyKey": { "type": "string" },
-                    "propertyValue": { "type": "string" },
-                    "searchQuery": { "type": "string" },
-                    "tag": { "type": "string" },
-                    "templateId": { "type": "string" }
+                    "searchQuery": { "type": "string" }
                 }
             }
         }),
         json!({
-            "name": "get_document",
-            "description": "Fetch a .nom document by stable path-independent ID including structured blocks, canonical raw .nom source, outgoing interlinks, backlinks, and live SQLite query results.",
+            "name": "get_entity",
+            "description": "Fetch a .nom entity by stable 10-character Base62 ID including its Layer 1 NOM Base 1.0.0 AST, raw .nom source, outgoing links, incoming backlinks, and Layer 2 validation report.",
             "inputSchema": {
                 "type": "object",
-                "required": ["documentId"],
+                "required": ["entityId"],
                 "properties": {
-                    "documentId": { "type": "string" }
+                    "entityId": { "type": "string" }
                 }
             }
         }),
@@ -204,47 +211,63 @@ fn document_read_tool_definitions() -> Vec<JsonValue> {
     ]
 }
 
-/// Tool schema definitions covering `.nom` document creation, saving, moving, and deletion.
-fn document_write_tool_definitions() -> Vec<JsonValue> {
+/// Tool schema definitions covering `.nom` entity creation, saving, moving, and deletion.
+fn entity_write_tool_definitions() -> Vec<JsonValue> {
     vec![
         json!({
-            "name": "create_document",
-            "description": "Create a new .nom note or template document in the open vault. The .nom filename stem is the document title.",
+            "name": "create_entity",
+            "description": "Create a new Layer-1-valid .nom entity in the open vault. Query get_active_schema first to inspect active entity directives, required fields, and block rules. The .nom filename stem is the display title.",
             "inputSchema": {
                 "type": "object",
+                "required": ["directive", "title"],
                 "properties": {
-                    "kind": { "type": "string", "enum": ["note", "template"] },
+                    "blocks": {
+                        "type": "array",
+                        "description": "Optional ordered Top-Level NomBlockDto objects."
+                    },
+                    "directive": {
+                        "type": "string",
+                        "description": "Root entity directive name (for example from get_active_schema)."
+                    },
+                    "fields": {
+                        "type": "array",
+                        "description": "Optional direct Entity NomFieldDto statements."
+                    },
                     "relativePath": {
                         "type": "string",
-                        "description": "Optional explicit relative .nom path whose filename stem becomes the document title."
+                        "description": "Optional explicit relative .nom path whose filename stem becomes the display title."
                     },
-                    "templateId": { "type": "string" },
                     "title": {
                         "type": "string",
-                        "description": "Desired filename stem when relativePath is omitted (defaults to Untitled)."
+                        "description": "Desired filename stem when relativePath is omitted."
                     }
                 }
             }
         }),
         json!({
-            "name": "save_document",
-            "description": "Validate, serialize, and persist a structured .nom document object to disk and update the SQLite index. Use move_document to rename a document.",
+            "name": "save_entity",
+            "description": "Validate, reconcile NOM Sync timestamps/tombstones, serialize, and persist a structured NOM Base 1.0.0 NomFileDto AST to disk and update the SQLite index. Use move_entity to rename an entity.",
             "inputSchema": {
                 "type": "object",
-                "required": ["document"],
+                "required": ["file"],
                 "properties": {
-                    "document": {
+                    "file": {
                         "type": "object",
-                        "required": ["id", "kind", "blocks"],
+                        "required": ["entity"],
                         "properties": {
-                            "blocks": {
-                                "type": "array",
-                                "description": "Ordered building blocks (text, heading, properties, checklist, callout, query, or custom)."
+                            "deleted": { "type": "array" },
+                            "entity": {
+                                "type": "object",
+                                "required": ["id", "directive"],
+                                "properties": {
+                                    "blocks": { "type": "array" },
+                                    "directive": { "type": "string" },
+                                    "fields": { "type": "array" },
+                                    "id": { "type": "string" },
+                                    "modified": { "type": ["string", "null"] }
+                                }
                             },
-                            "id": { "type": "string" },
-                            "kind": { "type": "string", "enum": ["note", "template"] },
-                            "tags": { "type": "array", "items": { "type": "string" } },
-                            "templateId": { "type": ["string", "null"] }
+                            "nomVersion": { "type": "string" }
                         }
                     }
                 }
@@ -252,49 +275,49 @@ fn document_write_tool_definitions() -> Vec<JsonValue> {
         }),
         json!({
             "name": "save_raw_nom",
-            "description": "Parse and save raw .nom plain text directly while enforcing matching document ID.",
+            "description": "Parse and save raw NOM Base 1.0.0 plain text directly while enforcing matching entity ID and directive. Layer 2 diagnostics are returned non-blockingly.",
             "inputSchema": {
                 "type": "object",
-                "required": ["documentId", "rawSource"],
+                "required": ["entityId", "rawSource"],
                 "properties": {
-                    "documentId": { "type": "string" },
+                    "entityId": { "type": "string" },
                     "rawSource": { "type": "string" }
                 }
             }
         }),
         json!({
-            "name": "move_document",
-            "description": "Move or rename a .nom file on disk, updating its filename-derived title and live interlink display references while preserving its stable document ID.",
+            "name": "move_entity",
+            "description": "Move or rename a .nom file on disk, updating its filename-derived title and live link references while preserving its stable 10-character Base62 entity ID.",
             "inputSchema": {
                 "type": "object",
-                "required": ["documentId", "newRelativePath"],
+                "required": ["entityId", "newRelativePath"],
                 "properties": {
-                    "documentId": { "type": "string" },
+                    "entityId": { "type": "string" },
                     "newRelativePath": { "type": "string" }
                 }
             }
         }),
         json!({
-            "name": "delete_document",
-            "description": "Delete a .nom document from disk and remove it from the disposable SQLite index.",
+            "name": "delete_entity",
+            "description": "Delete a .nom entity from disk and remove it from the disposable SQLite index.",
             "inputSchema": {
                 "type": "object",
-                "required": ["documentId"],
+                "required": ["entityId"],
                 "properties": {
-                    "documentId": { "type": "string" }
+                    "entityId": { "type": "string" }
                 }
             }
         }),
     ]
 }
 
-/// Executes `create_document`.
-fn execute_create_document(
+/// Executes `create_entity`.
+fn execute_create_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: CreateDocumentRequestDto = decode_tool_args(arguments)?;
-    let detail = state.create_document(request)?;
+    let request: CreateEntityRequestDto = decode_tool_args(arguments)?;
+    let detail = state.create_entity(request)?;
     to_json_value(detail)
 }
 
@@ -308,14 +331,19 @@ fn execute_create_folder(
     Ok(json!({ "folders": folders }))
 }
 
-/// Executes `delete_document`.
-fn execute_delete_document(
+/// Executes `delete_entity`.
+fn execute_delete_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: DocumentIdArgs = decode_tool_args(arguments)?;
-    let index_stats = state.delete_document(&args.document_id)?;
+    let args: EntityIdArgs = decode_tool_args(arguments)?;
+    let index_stats = state.delete_entity(&args.entity_id)?;
     to_json_value(index_stats)
+}
+
+/// Executes `get_active_schema`.
+fn execute_get_active_schema(state: &ServerState) -> Result<JsonValue, ServerError> {
+    to_json_value(state.get_active_schema()?)
 }
 
 /// Executes `get_config`.
@@ -323,13 +351,10 @@ fn execute_get_config(state: &ServerState) -> Result<JsonValue, ServerError> {
     to_json_value(state.get_config()?)
 }
 
-/// Executes `get_document`.
-fn execute_get_document(
-    state: &ServerState,
-    arguments: JsonValue,
-) -> Result<JsonValue, ServerError> {
-    let args: DocumentIdArgs = decode_tool_args(arguments)?;
-    let detail = state.get_document(&args.document_id)?;
+/// Executes `get_entity`.
+fn execute_get_entity(state: &ServerState, arguments: JsonValue) -> Result<JsonValue, ServerError> {
+    let args: EntityIdArgs = decode_tool_args(arguments)?;
+    let detail = state.get_entity(&args.entity_id)?;
     to_json_value(detail)
 }
 
@@ -359,14 +384,14 @@ fn execute_invoke_plugin_command(
     state.invoke_plugin_command(&args.plugin_id, &args.command, &payload)
 }
 
-/// Executes `list_documents`.
-fn execute_list_documents(
+/// Executes `list_entities`.
+fn execute_list_entities(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let filter: DocumentFilterDto = decode_tool_args(arguments)?;
-    let documents = state.list_documents(filter)?;
-    Ok(json!({ "documents": to_json_value(documents)? }))
+    let filter: EntityFilterDto = decode_tool_args(arguments)?;
+    let entities = state.list_entities(filter)?;
+    Ok(json!({ "entities": to_json_value(entities)? }))
 }
 
 /// Executes `list_folders`.
@@ -387,13 +412,13 @@ fn execute_list_vault_files(state: &ServerState) -> Result<JsonValue, ServerErro
     Ok(json!({ "files": to_json_value(files)? }))
 }
 
-/// Executes `move_document`.
-fn execute_move_document(
+/// Executes `move_entity`.
+fn execute_move_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: MoveDocumentArgs = decode_tool_args(arguments)?;
-    let detail = state.move_document(&args.document_id, &args.new_relative_path)?;
+    let args: MoveEntityArgs = decode_tool_args(arguments)?;
+    let detail = state.move_entity(&args.entity_id, &args.new_relative_path)?;
     to_json_value(detail)
 }
 
@@ -440,13 +465,13 @@ fn execute_rename_folder(
     to_json_value(renamed)
 }
 
-/// Executes `save_document`.
-fn execute_save_document(
+/// Executes `save_entity`.
+fn execute_save_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: SaveDocumentArgs = decode_tool_args(arguments)?;
-    let detail = state.save_document(args.document)?;
+    let args: SaveEntityArgs = decode_tool_args(arguments)?;
+    let detail = state.save_entity(args.file)?;
     to_json_value(detail)
 }
 
@@ -456,7 +481,7 @@ fn execute_save_raw_nom(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let args: SaveRawNomArgs = decode_tool_args(arguments)?;
-    let detail = state.save_raw_nom(&args.document_id, &args.raw_source)?;
+    let detail = state.save_raw_nom(&args.entity_id, &args.raw_source)?;
     to_json_value(detail)
 }
 
@@ -475,7 +500,7 @@ fn plugin_and_sync_tool_definitions() -> Vec<JsonValue> {
     vec![
         json!({
             "name": "list_plugins",
-            "description": "List all loaded core and external plugins with origin, risk classification, permissions, and declared commands.",
+            "description": "List all loaded core and external plugins with origin, risk classification, permissions, rulesets, handlers, and commands.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
@@ -548,7 +573,7 @@ fn vault_and_file_tool_definitions() -> Vec<JsonValue> {
         }),
         json!({
             "name": "open_vault",
-            "description": "Open a local vault directory, optionally seeding starter .nom documents when empty.",
+            "description": "Open a local vault directory, optionally seeding Core plugin starter .nom files when empty.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -575,7 +600,7 @@ fn vault_and_file_tool_definitions() -> Vec<JsonValue> {
         }),
         json!({
             "name": "rename_folder",
-            "description": "Rename an existing folder in place inside the open vault, updating nested .nom index paths while preserving stable document IDs and rejecting collisions with existing folders or files.",
+            "description": "Rename an existing folder in place inside the open vault, updating nested .nom index paths while preserving stable entity IDs and rejecting collisions with existing folders or files.",
             "inputSchema": {
                 "type": "object",
                 "required": ["oldRelativePath", "newName"],
@@ -592,7 +617,7 @@ fn vault_and_file_tool_definitions() -> Vec<JsonValue> {
         }),
         json!({
             "name": "move_vault_file",
-            "description": "Move or rename any vault file (.nom or non-.nom) safely inside the open vault while preserving .nom document IDs and live interlinks.",
+            "description": "Move or rename any vault file (.nom or non-.nom) safely inside the open vault while preserving .nom entity IDs and live interlinks.",
             "inputSchema": {
                 "type": "object",
                 "required": ["oldRelativePath", "newRelativePath"],

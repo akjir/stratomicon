@@ -20,6 +20,7 @@ use crate::files::{
     RawTextFileDetail, VaultBinaryFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
 };
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::ruleset::CompiledRegistry;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::vault::VaultService;
 
@@ -106,17 +107,17 @@ impl CoreApi {
             if !target_is_nom {
                 return Err(CoreError::InvalidRelativeNomPath);
             }
-            if let Some(document_id) = self.vault()?.find_document_id_by_path(source.as_str())? {
-                let detail = self.move_document(&document_id, target.as_str())?;
+            if let Some(entity_id) = self.vault()?.find_entity_id_by_path(source.as_str())? {
+                let detail = self.move_entity(&entity_id, target.as_str())?;
                 let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
                 return Ok(MovedVaultFile {
-                    document_id: Some(detail.document.id.clone()),
+                    entity_id: Some(detail.file.entity.id.clone()),
                     file_name: files::extract_file_name(&detail.relative_path),
                     is_nom: true,
                     new_relative_path: detail.relative_path.clone(),
                     old_relative_path: source.as_str().to_owned(),
                     size_bytes,
-                    document: Some(Box::new(detail)),
+                    entity: Some(Box::new(detail)),
                 });
             }
 
@@ -173,7 +174,7 @@ impl CoreApi {
             files::resolve_contained_vault_file(vault.root_directory(), &validated)?;
         let normalized = validated.as_str();
         if stratomicon_plugin::has_nom_extension(normalized) {
-            return open_native_nom_file(vault, normalized);
+            return open_native_nom_file(vault, normalized, &self.rulesets);
         }
 
         let (sample, size_bytes) = files::read_classification_sample(&absolute_path)?;
@@ -211,7 +212,9 @@ impl CoreApi {
         );
 
         match dispatch {
-            FileDispatchResult::NativeNom => open_native_nom_file(vault, normalized),
+            FileDispatchResult::NativeNom => {
+                open_native_nom_file(vault, normalized, &self.rulesets)
+            }
             FileDispatchResult::PluginHandled { .. } => Ok(OpenedVaultFile::PluginHandled {
                 dispatch,
                 file_name: files::extract_file_name(normalized),
@@ -536,13 +539,14 @@ fn build_file_handler_entry(
     }
 }
 
-/// Loads a `.nom` document (valid or invalid) from the active vault service for `open_vault_file`.
+/// Loads any `.nom` file (valid or Layer-1-invalid) from the active vault service for `open_vault_file`.
 fn open_native_nom_file(
     vault: &VaultService,
     normalized_path: &str,
+    registry: &CompiledRegistry,
 ) -> Result<OpenedVaultFile, CoreError> {
     let nom_path = RelativeNomPath::parse(normalized_path)?;
-    vault.open_nom_file(&nom_path)
+    vault.open_nom_file(&nom_path, registry)
 }
 
 /// Parses a stored `section "file_handling"` string into a recognized override token.

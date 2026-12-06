@@ -60,13 +60,13 @@ declare var STRATOMICON_API_URL: string | undefined;
 declare var __TAURI__: TauriGlobal | undefined;
 declare var __TAURI_INTERNALS__: Record<string, unknown> | undefined;
 
-/** Aggregate SQLite index statistics DTO. */
+/** Aggregate rule-blind SQLite index statistics DTO. */
 interface IndexStats {
     blockCount: number;
     brokenLinkCount: number;
-    documentCount: number;
+    entityCount: number;
+    entityCountsByDirective: Record<string, number>;
     linkCount: number;
-    templateCount: number;
 }
 
 /** Runtime status snapshot DTO returned across Tauri IPC and HTTP. */
@@ -130,7 +130,7 @@ interface VaultRegistrySnapshot {
 
 /** High-level vault snapshot DTO returned when opening or switching a vault. */
 interface VaultSnapshot {
-    documents: DocumentSummary[];
+    entities: EntitySummary[];
     files: VaultFileEntry[];
     folders: string[];
     stats: IndexStats;
@@ -145,172 +145,309 @@ interface VaultMutationResult {
     vault: VaultEntry;
 }
 
-/** Incoming backlink reference DTO. */
+/** Incoming backlink reference DTO targeting an indexed entity. */
 interface BacklinkEntry {
     label: string | null;
-    sourceBlockId: string | null;
-    sourceDocumentId: string;
+    linkKind: "inline" | "field_ref" | string;
+    sourceBlockPath: string | null;
+    sourceEntityId: string;
     sourceField: string;
     sourceRelativePath: string;
     sourceTitlePlain: string;
 }
 
-/** Resolved outgoing interlink reference DTO. */
+/** Outgoing interlink or ruleset-typed field reference DTO with live target resolution. */
 interface OutgoingLinkEntry {
     label: string | null;
-    resolved: boolean;
-    sourceBlockId: string | null;
+    linkKind: "inline" | "field_ref" | string;
+    sourceBlockPath: string | null;
     sourceField: string;
-    targetBlockId: string | null;
-    targetDocumentId: string;
+    targetBlockPath: string | null;
+    targetEntityId: string;
     targetRelativePath: string | null;
     targetTitlePlain: string | null;
 }
 
-/** Ordered key-value property entry DTO. */
-interface PropertyEntry {
-    key: string;
-    value: string;
+/** Tagged lossless Layer 1 `NOM Base 1.0.0` field argument token DTO. */
+type NomArgToken =
+    | { kind: "bare"; value: string }
+    | { kind: "quoted"; value: string };
+
+/** Layer 1 `NOM Base 1.0.0` field statement DTO preserving exact token forms. */
+interface NomField {
+    arguments: NomArgToken[];
+    name: string;
 }
 
-/** Checklist item DTO. */
-interface ChecklistItem {
-    done: boolean;
-    text: string;
-}
+/** Ordered member inside a `NomBlock`: either a direct field or a nested sub-block. */
+type NomBlockMember =
+    | ({ kind: "field" } & NomField)
+    | ({ kind: "sub_block" } & NomBlock);
 
-/** Preserved custom block directive DTO. */
-interface CustomBlockEntry {
-    arguments: string[];
-    keyword: string;
-}
-
-/** Evaluated SQLite query block result DTO. */
-interface QueryBlockResult {
-    blockId: string;
-    documents: DocumentSummary[];
-}
-
-/** Filter payload for listing and searching indexed `.nom` documents. */
-interface DocumentFilter {
-    kind?: string | null;
-    limit?: number | null;
-    propertyKey?: string | null;
-    propertyValue?: string | null;
-    searchQuery?: string | null;
-    tag?: string | null;
-    templateId?: string | null;
-}
-
-/** Request payload for creating a new `.nom` document. */
-interface CreateDocumentRequest {
-    kind?: string | null;
-    relativePath?: string | null;
-    templateId?: string | null;
-    title?: string;
-}
-
-/** Indexed `.nom` document summary row DTO. */
-interface DocumentSummary {
-    blockCount: number;
+/** Recursive Layer 1 `NOM Base 1.0.0` block DTO (Top-Level Blocks and Nested Sub-Blocks). */
+interface NomBlock {
+    children: NomBlockMember[];
+    directive: string;
     id: string;
-    kind: string;
+    modified: string | null;
+}
+
+/** Deleted Top-Level Block tombstone record (`NOM Sync 1.0.0`). */
+interface DeletedBlockRecord {
+    blockId: string;
+    deletedAt: string;
+}
+
+/** Layer 1 `NOM Base 1.0.0` root Entity node DTO. */
+interface NomEntity {
+    blocks: NomBlock[];
+    directive: string;
+    fields: NomField[];
+    id: string;
+    modified: string | null;
+}
+
+/** Complete Layer 1 `NOM Base 1.0.0` file AST DTO. */
+interface NomFile {
+    deleted: DeletedBlockRecord[];
+    entity: NomEntity;
+    nomVersion: string;
+}
+
+/** Universal rule-blind filter payload for listing and searching indexed `.nom` entities. */
+interface EntityFilter {
+    blockDirective?: string | null;
+    blockFieldName?: string | null;
+    blockFieldValue?: string | null;
+    directive?: string | null;
+    entityFieldName?: string | null;
+    entityFieldValue?: string | null;
+    limit?: number | null;
+    searchQuery?: string | null;
+}
+
+/** Request payload for creating any Layer-1-valid `.nom` entity. */
+interface CreateEntityRequest {
+    blocks?: NomBlock[];
+    directive: string;
+    fields?: NomField[];
+    relativePath?: string | null;
+    title: string;
+}
+
+/** Indexed `.nom` entity summary row DTO. */
+interface EntitySummary {
+    blockCount: number;
+    directive: string;
+    fields: NomField[];
+    id: string;
+    modified: string;
     relativePath: string;
-    tags: string[];
-    templateId: string | null;
     titlePlain: string;
 }
 
-/** Callout building block DTO. */
-interface NomCalloutBlock {
-    body: string;
-    heading: string;
-    id: string;
-    tone: string;
-    type: "callout";
+/** Inclusive finite floating-point range constraint (`STRAT-RULESET 0.5.0`). */
+interface FloatRange {
+    max: number;
+    min: number;
 }
 
-/** Checklist building block DTO. */
-interface NomChecklistBlock {
-    id: string;
-    items: ChecklistItem[];
-    type: "checklist";
+/** Inclusive signed 64-bit integer range constraint (`STRAT-RULESET 0.5.0`). */
+interface IntRange {
+    max: number;
+    min: number;
 }
 
-/** Custom preserved building block DTO. */
-interface NomCustomBlock {
-    blockType: string;
-    entries: CustomBlockEntry[];
-    id: string;
-    type: "custom";
+/** Inclusive length range constraint (`string` scalars; `ident`/`url` UTF-8 bytes). */
+interface LengthRange {
+    max: number;
+    min: number;
 }
 
-/** Structural heading building block DTO (`H1` to `H6`). */
-interface NomHeadingBlock {
-    continuous?: boolean;
-    id: string;
-    level: number;
-    numbered?: boolean;
-    text: string;
-    type: "heading";
+/** Tagged validated typed default literal (`STRAT-RULESET-009`). */
+type DefaultValue =
+    | { type: "bool"; value: boolean }
+    | { type: "date"; value: string }
+    | { type: "enum"; value: string }
+    | { type: "float"; value: number }
+    | { type: "ident"; value: string }
+    | { type: "int"; value: number }
+    | { type: "semver"; value: string }
+    | { type: "string"; value: string }
+    | { type: "url"; value: string }
+    | { type: "utc_timestamp"; value: string };
+
+/** Read-only `STRAT-RULESET 0.5.0` positional or variadic argument slot rule DTO. */
+interface ArgSlotRule {
+    defaultValue: DefaultValue | null;
+    description: string | null;
+    enumValues: string[];
+    floatRange: FloatRange | null;
+    intRange: IntRange | null;
+    kind: "fixed" | "rest" | string;
+    lengthRange: LengthRange | null;
+    maxArgs: number | null;
+    minArgs: number | null;
+    optional: boolean;
+    position: number | null;
+    primitiveType: string;
 }
 
-/** Key-value properties building block DTO. */
-interface NomPropertiesBlock {
-    entries: PropertyEntry[];
-    id: string;
-    type: "properties";
+/** Explicit `allow_block` or `sub_block` directive cardinality bound DTO. */
+interface BlockRefBound {
+    directive: string;
+    max: number;
+    min: number;
 }
 
-/** Live SQLite query building block DTO. */
-interface NomQueryBlock {
-    filterKind?: string | null;
-    filterPropertyKey?: string | null;
-    filterPropertyValue?: string | null;
-    filterTag?: string | null;
-    filterTemplate?: string | null;
-    heading: string;
-    id: string;
-    limit?: number | null;
-    type: "query";
+/** Named `field` rule inside an entity, block, or sub-block rule DTO. */
+interface FieldRule {
+    description: string | null;
+    fixedArgs: ArgSlotRule[];
+    maxOccurrences: number;
+    minOccurrences: number;
+    name: string;
+    restArg: ArgSlotRule | null;
 }
 
-/** Rich-text paragraph building block DTO. */
-interface NomTextBlock {
-    body: string;
-    id: string;
-    type: "text";
+/** Wildcard `any_field` rule DTO. */
+interface WildcardFieldRule {
+    description: string | null;
+    fixedArgs: ArgSlotRule[];
+    maxOccurrences: number;
+    minOccurrences: number;
+    restArg: ArgSlotRule | null;
+    uniqueKeys: boolean;
 }
 
-/** Tagged `.nom` building block DTO union. */
-type NomBlock =
-    | NomCalloutBlock
-    | NomChecklistBlock
-    | NomCustomBlock
-    | NomHeadingBlock
-    | NomPropertiesBlock
-    | NomQueryBlock
-    | NomTextBlock;
+/** Tagged `applies_to` or `parent` directive target selector DTO. */
+type TargetSelector =
+    | { directives: string[]; kind: "explicit" }
+    | { kind: "wildcard" };
 
-/** Canonical structured `.nom` document DTO. */
-interface NomDocument {
-    blocks: NomBlock[];
-    id: string;
-    kind: string;
-    tags: string[];
-    templateId: string | null;
+/** Metadata for one active compiled `ruleset` file DTO. */
+interface RulesetMeta {
+    description: string | null;
+    entityId: string;
+    namespace: string;
+    origin: "core" | "external" | string;
+    rulesetSpec: string;
+    version: string;
 }
 
-/** Complete resolved `.nom` document detail DTO. */
-interface DocumentDetail {
+/** Compiled root `entity_rule` DTO (`STRAT-RULESET 0.5.0`). */
+interface EntityRule {
+    allowBlocks: BlockRefBound[];
+    anyField: WildcardFieldRule | null;
+    blocksMode: "open" | "closed" | string;
+    description: string | null;
+    directive: string;
+    fields: FieldRule[];
+    maxBlocks: number | null;
+    maxStmts: number | null;
+    namespace: string;
+    origin: "core" | "external" | string;
+    ruleId: string;
+    rulesetId: string;
+    unknownBlocks: "preserve" | "warn" | "reject" | string;
+    unknownFields: "preserve" | "warn" | "reject" | string;
+}
+
+/** Compiled Top-Level `block_rule` DTO (`STRAT-RULESET 0.5.0`). */
+interface BlockRule {
+    anyField: WildcardFieldRule | null;
+    appliesTo: TargetSelector;
+    description: string | null;
+    directive: string;
+    fields: FieldRule[];
+    maxStmts: number | null;
+    namespace: string;
+    origin: "core" | "external" | string;
+    ruleId: string;
+    rulesetId: string;
+    subBlockRefs: BlockRefBound[];
+    subBlocksMode: "open" | "closed" | string;
+    unknownFields: "preserve" | "warn" | "reject" | string;
+    unknownSubBlocks: "preserve" | "warn" | "reject" | string;
+}
+
+/** Compiled Nested `sub_block_rule` DTO (`STRAT-RULESET 0.5.0`). */
+interface SubBlockRule {
+    anyField: WildcardFieldRule | null;
+    description: string | null;
+    directive: string;
+    fields: FieldRule[];
+    isPluginPrivate: boolean;
+    maxStmts: number | null;
+    namespace: string;
+    origin: "core" | "external" | string;
+    parents: TargetSelector;
+    ruleId: string;
+    rulesetId: string;
+    subBlockRefs: BlockRefBound[];
+    subBlocksMode: "open" | "closed" | string;
+    unknownFields: "preserve" | "warn" | "reject" | string;
+    unknownSubBlocks: "preserve" | "warn" | "reject" | string;
+}
+
+/** Complete read-only wire projection of active compiled `STRAT-RULESET 0.5.0` rules. */
+interface ActiveSchema {
+    blockRules: BlockRule[];
+    entityRules: EntityRule[];
+    rulesets: RulesetMeta[];
+    subBlockRules: SubBlockRule[];
+}
+
+/** `STRAT-RULESET 0.5.0` ruleset authoring compile error DTO. */
+interface CompileError {
+    code: string;
+    column: number;
+    line: number;
+    message: string;
+    ruleBlockId: string | null;
+    rulesetEntityId: string | null;
+}
+
+/** Tagged top-level entity status inside `ValidationReport`. */
+type EntityValidationStatus =
+    | { kind: "matched"; ruleId: string; rulesetId: string }
+    | { kind: "meta_ruleset" }
+    | { kind: "unrecognized_entity" };
+
+/** Single Layer 2 validation diagnostic DTO (`STRAT-RULESET-015`). */
+interface ValidationDiagnostic {
+    address: string;
+    argIndex: number | null;
+    code: string;
+    column: number;
+    fieldName: string | null;
+    line: number;
+    message: string;
+    ruleId: string;
+    rulesetId: string;
+    severity: "error" | "warning" | string;
+}
+
+/** Complete Layer 2 `STRAT-RULESET 0.5.0` validation report DTO. */
+interface ValidationReport {
+    diagnostics: ValidationDiagnostic[];
+    entityStatus: EntityValidationStatus;
+    hasErrors: boolean;
+    isConformant: boolean;
+    truncated: boolean;
+}
+
+/** Complete resolved `.nom` entity detail DTO. */
+interface EntityDetail {
     backlinks: BacklinkEntry[];
-    document: NomDocument;
+    file: NomFile;
     outgoingLinks: OutgoingLinkEntry[];
-    queryResults: QueryBlockResult[];
     rawNom: string;
     relativePath: string;
+    rulesetErrors: CompileError[];
     stats: IndexStats;
     title: string;
+    validation: ValidationReport;
 }
 
 /** Structured `.nom` syntax or validation diagnostic with UTF-16 editor highlight coordinates. */
@@ -337,7 +474,7 @@ interface RawNomSaveInvalidResult {
 
 /** Valid `.nom` save result persisted to disk and indexed in SQLite. */
 interface RawNomSaveValidResult {
-    detail: DocumentDetail;
+    detail: EntityDetail;
     status: "valid";
 }
 
@@ -347,12 +484,15 @@ type RawNomSaveResult = RawNomSaveInvalidResult | RawNomSaveValidResult;
 /** Live validation outcome returned by `validateRawNom` without modifying disk. */
 interface RawNomValidation {
     diagnostic: NomDiagnostic | null;
+    rulesetErrors: CompileError[];
     valid: boolean;
+    validation: ValidationReport | null;
 }
 
 /** Vault file tree entry DTO covering `.nom` and non-`.nom` files. */
 interface VaultFileEntry {
-    documentId: string | null;
+    entityDirective: string | null;
+    entityId: string | null;
     fileName: string;
     isNom: boolean;
     relativePath: string;
@@ -401,8 +541,8 @@ interface FileHandlerPreference {
 
 /** Outcome DTO returned after moving or renaming any `.nom` or non-`.nom` vault file. */
 interface MovedVaultFile {
-    document: DocumentDetail | null;
-    documentId: string | null;
+    entity: EntityDetail | null;
+    entityId: string | null;
     fileName: string;
     isNom: boolean;
     newRelativePath: string;
@@ -421,10 +561,10 @@ interface OpenedInvalidNomFile {
     title: string;
 }
 
-/** Classified `openVaultFile` DTO for native `.nom` files. */
-interface OpenedNativeNomFile {
-    detail: DocumentDetail;
-    kind: "native_nom";
+/** Classified `openVaultFile` DTO for Layer-1-valid `.nom` entity files. */
+interface OpenedNomEntityFile {
+    detail: EntityDetail;
+    kind: "nom_entity";
     relativePath: string;
 }
 
@@ -484,7 +624,7 @@ type OpenedVaultFile =
     | OpenedBinaryUnsupportedFile
     | OpenedExternalOpenFile
     | OpenedInvalidNomFile
-    | OpenedNativeNomFile
+    | OpenedNomEntityFile
     | OpenedPluginHandledFile
     | OpenedRawTextFile;
 
@@ -500,7 +640,7 @@ interface RawTextFileDetail {
 /** Outcome DTO returned after renaming a folder inside the open vault. */
 interface RenamedFolder {
     folders: string[];
-    movedDocumentCount: number;
+    movedEntityCount: number;
     newRelativePath: string;
     oldRelativePath: string;
 }
@@ -563,12 +703,35 @@ interface UiSpec {
     tagName: string | null;
 }
 
+/** Declarative `.nom` Top-Level Block Web Component handler from `plugin.nom` (`STRAT-PLUGIN 0.3.0`). */
+interface BlockHandlerSpec {
+    appliesTo: string[];
+    directive: string;
+    priority: number;
+    tagName: string;
+}
+
+/** Declarative `.nom` root Entity Web Component handler from `plugin.nom` (`STRAT-PLUGIN 0.3.0`). */
+interface EntityHandlerSpec {
+    directive: string;
+    priority: number;
+    tagName: string;
+}
+
+/** Core-only starter vault seed declaration from `plugin.nom` (`STRAT-PLUGIN 0.3.0`). */
+interface VaultSeedSpec {
+    source: string;
+    target: string;
+}
+
 /** Loaded plugin metadata and lifecycle status DTO. */
 interface PluginDescriptor {
     active: boolean;
+    blockHandlers?: BlockHandlerSpec[];
     configSections?: ConfigSectionSpec[];
     description?: string;
     enabled: boolean;
+    entityHandlers?: EntityHandlerSpec[];
     fileHandlers?: FileHandlerSpec[];
     id: string;
     name: string;
@@ -585,6 +748,7 @@ interface PluginDescriptor {
     sync?: SyncRuleSpec | null;
     ui?: UiSpec | null;
     uiSlots: UiSlotSpec[];
+    vaultSeeds?: VaultSeedSpec[];
     version?: string;
     wasmApproved?: boolean;
     wasmArtifactAvailable?: boolean;
@@ -637,10 +801,10 @@ interface LogSnapshot {
 /** Tagged core domain event payload delivered inside `CoreEventEnvelope`. */
 interface CoreEvent {
     changeKind?: string;
-    documentId?: string;
+    entityDirective?: string;
+    entityId?: string;
     errorCount?: number;
     keys?: string[];
-    kind?: string;
     newRelativePath?: string;
     oldRelativePath?: string;
     previousVaultPath?: string;
@@ -685,16 +849,17 @@ interface StratomiconTransport {
     clearLogs: () => Promise<LogSnapshot>;
     closeVault: () => Promise<RuntimeStatus>;
     closeWindow: () => Promise<null>;
-    createDocument: (request: CreateDocumentRequest) => Promise<DocumentDetail>;
+    createEntity: (request: CreateEntityRequest) => Promise<EntityDetail>;
     createFolder: (relativePath: string) => Promise<string[]>;
     createVault: (
         parentPath: string,
         vaultName: string,
         seedIfEmpty?: boolean
     ) => Promise<VaultMutationResult>;
-    deleteDocument: (documentId: string) => Promise<IndexStats>;
+    deleteEntity: (entityId: string) => Promise<IndexStats>;
+    getActiveSchema: () => Promise<ActiveSchema>;
     getConfig: () => Promise<ConfigSnapshot>;
-    getDocument: (documentId: string) => Promise<DocumentDetail>;
+    getEntity: (entityId: string) => Promise<EntityDetail>;
     getLogs: () => Promise<LogSnapshot>;
     getPlatformCapabilities: () => Promise<PlatformCapabilities>;
     getRuntimeStatus: () => Promise<RuntimeStatus>;
@@ -707,7 +872,7 @@ interface StratomiconTransport {
         payload?: Record<string, unknown>
     ) => Promise<unknown>;
     kind: "http" | "tauri" | string;
-    listDocuments: (filter?: DocumentFilter) => Promise<DocumentSummary[]>;
+    listEntities: (filter?: EntityFilter) => Promise<EntitySummary[]>;
     listFileHandlers: () => Promise<FileHandlerPreference[]>;
     listFolders: () => Promise<string[]>;
     listPlugins: () => Promise<PluginDescriptor[]>;
@@ -721,7 +886,7 @@ interface StratomiconTransport {
         message?: string | null
     ) => Promise<LogRecordResponse>;
     minimizeWindow: () => Promise<null>;
-    moveDocument: (documentId: string, newRelativePath: string) => Promise<DocumentDetail>;
+    moveEntity: (entityId: string, newRelativePath: string) => Promise<EntityDetail>;
     moveVault: (vaultId: string, newParentPath: string) => Promise<VaultMutationResult>;
     moveVaultFile: (oldRelativePath: string, newRelativePath: string) => Promise<MovedVaultFile>;
     openFileExternally: (relativePath: string) => Promise<null>;
@@ -786,10 +951,10 @@ interface StratomiconTransport {
     resolveVaultFileUrl: (relativePath: string) => string | null;
     revealFileInExplorer: (relativePath: string) => Promise<null>;
     revealVaultInExplorer: (vaultId: string) => Promise<null>;
-    saveDocument: (document: NomDocument) => Promise<DocumentDetail>;
+    saveEntity: (file: NomFile) => Promise<EntityDetail>;
     saveFile: (options?: FilePickerOptions) => Promise<string | null>;
     saveRawConfigNom: (rawSource: string) => Promise<ConfigSnapshot>;
-    saveRawNom: (documentId: string, rawSource: string) => Promise<DocumentDetail>;
+    saveRawNom: (entityId: string, rawSource: string) => Promise<EntityDetail>;
     saveRawNomFile: (relativePath: string, rawSource: string) => Promise<RawNomSaveResult>;
     saveRawTextFile: (relativePath: string, content: string) => Promise<RawTextFileDetail>;
     setAllowExternalPlugins: (allowed: boolean) => Promise<PluginDescriptor[]>;
@@ -820,10 +985,11 @@ interface StratomiconTransport {
 /** Capability-scoped transport proxy exposed to UI plugins and file-handler Web Components. */
 interface ScopedPluginTransport {
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
-    createDocument?: (request: CreateDocumentRequest) => Promise<DocumentDetail>;
+    createEntity?: (request: CreateEntityRequest) => Promise<EntityDetail>;
     createFolder?: (relativePath: string) => Promise<string[]>;
-    deleteDocument?: (documentId: string) => Promise<IndexStats>;
-    getDocument?: (documentId: string) => Promise<DocumentDetail>;
+    deleteEntity?: (entityId: string) => Promise<IndexStats>;
+    getActiveSchema?: () => Promise<ActiveSchema>;
+    getEntity?: (entityId: string) => Promise<EntityDetail>;
     getSyncRulesFor?: (relativePath: string) => Promise<ResolvedSyncRules>;
     hasEventStream?: boolean;
     invokePluginCommand: (
@@ -832,11 +998,11 @@ interface ScopedPluginTransport {
         payload?: Record<string, unknown>
     ) => Promise<unknown>;
     kind: "http" | "tauri" | string;
-    listDocuments?: (filter?: DocumentFilter) => Promise<DocumentSummary[]>;
+    listEntities?: (filter?: EntityFilter) => Promise<EntitySummary[]>;
     listFolders?: () => Promise<string[]>;
     listPlugins?: () => Promise<PluginDescriptor[]>;
     listVaultFiles?: () => Promise<VaultFileEntry[]>;
-    moveDocument?: (documentId: string, newRelativePath: string) => Promise<DocumentDetail>;
+    moveEntity?: (entityId: string, newRelativePath: string) => Promise<EntityDetail>;
     openFileExternally?: (relativePath: string) => Promise<null>;
     openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
@@ -885,8 +1051,8 @@ interface ScopedPluginTransport {
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveVaultFileUrl?: (relativePath: string) => string | null;
     revealFileInExplorer?: (relativePath: string) => Promise<null>;
-    saveDocument?: (document: NomDocument) => Promise<DocumentDetail>;
-    saveRawNom?: (documentId: string, rawSource: string) => Promise<DocumentDetail>;
+    saveEntity?: (file: NomFile) => Promise<EntityDetail>;
+    saveRawNom?: (entityId: string, rawSource: string) => Promise<EntityDetail>;
     saveRawNomFile?: (relativePath: string, rawSource: string) => Promise<RawNomSaveResult>;
     saveRawTextFile?: (relativePath: string, content: string) => Promise<RawTextFileDetail>;
     validateRawNom?: (
@@ -975,6 +1141,154 @@ interface ShellTabsState {
         left: ShellTabPaneState;
         right?: ShellTabPaneState | null;
     };
+}
+
+/** Mounted `.nom` entity or block handler Web Component contract (`STRAT-PLUGIN 0.3.0`). */
+interface NomPluginHostElement extends HTMLElement {
+    disconnectedCallback?: () => void;
+    pluginContext?: NomPluginContext;
+    setPluginContext?: (context: NomPluginContext) => void;
+    updateNomContext?: (nomContext: Readonly<NomHandlerViewContext>) => void;
+}
+
+/** Shared `.nom` AST, schema, validation, and edit callback context delivered to `.nom` handlers. */
+interface NomHandlerViewContext {
+    activeSchema?: ActiveSchema | null;
+    block?: NomBlock | null;
+    blockIndex?: number;
+    blockRule?: BlockRule | null;
+    detail?: EntityDetail | null;
+    diagnostics?: ValidationDiagnostic[];
+    editingTarget?: {
+        blockId?: string | null;
+        focusHint?: { entryIndex?: number; field?: string } | null;
+        kind: "block" | "tags" | "title";
+    } | null;
+    entities?: EntitySummary[];
+    entityLookup?: Map<string, EntitySummary>;
+    entityRule?: EntityRule | null;
+    file?: NomFile | null;
+    focusHint?: { entryIndex?: number; field?: string } | null;
+    globalObject?: StratomiconGlobalObject | null;
+    headingNumberLabel?: string | null;
+    isEditing?: boolean;
+    mountBlock?: (
+        container: HTMLElement,
+        block: NomBlock,
+        blockIndex: number
+    ) => Promise<{ dispose: () => void; update?: (nextBlock: NomBlock, nextIndex: number) => void } | null>;
+    onApplyFormat?: (
+        inputElement: HTMLInputElement | HTMLTextAreaElement,
+        formatKind: "bold" | "code" | "italic" | "link"
+    ) => void;
+    onCancelInline?: () => void;
+    onCommitInline?: () => void;
+    onCommitInlineTags?: (rawTags: string, fromBlur?: boolean) => void;
+    onCreateFromTemplate?: (templateDetail: EntityDetail) => Promise<void> | void;
+    onDirtyChange?: () => void;
+    onInlineFocusOut?: (
+        editorRoot: HTMLElement,
+        event: FocusEvent,
+        commitAction: () => void
+    ) => void;
+    onInputBlock?: (updatedBlock: NomBlock) => void;
+    onInputFile?: (updatedFile: NomFile) => void;
+    onMutateBlock?: (updatedBlock: NomBlock) => void;
+    onMutateFile?: (updatedFile: NomFile) => void;
+    onNavigateEntity?: (entityId: string, blockPath?: string | null) => void;
+    onQuickRemoveTag?: (tagToRemove: string) => void;
+    onRegisterFocusTarget?: (element: HTMLElement | null) => void;
+    onRegisterFormatHandler?: (
+        applyFormat: (formatKind: "bold" | "code" | "italic" | "link") => void
+    ) => void;
+    onRerender?: (nextFocusHint?: { entryIndex?: number; field?: string } | null) => void;
+    onStartEdit?: (focusHint?: { entryIndex?: number; field?: string } | null) => void;
+    onStartInlineTags?: () => void;
+    readOnly?: boolean;
+    registerInlineField?: (
+        inputElement: HTMLInputElement | HTMLTextAreaElement,
+        onValueChange: (nextValue: string) => void
+    ) => void;
+    vaultEpoch?: number | null;
+    [key: string]: unknown;
+}
+
+/** Frozen context object delivered to a mounted `.nom` `entity_handler` or `block_handler` element. */
+interface NomPluginContext {
+    config: Readonly<PluginConfigApi>;
+    handler: Readonly<EntityHandlerSpec | BlockHandlerSpec>;
+    log: Readonly<PluginLogApi>;
+    nom: Readonly<NomHandlerViewContext>;
+    pluginId: string;
+    transport: Readonly<ScopedPluginTransport>;
+}
+
+/** Internal match linking a winning `entity_handler` to its verified plugin descriptor. */
+interface ResolvedNomEntityHandlerMatch {
+    handler: EntityHandlerSpec;
+    plugin: PluginDescriptor;
+}
+
+/** Internal match linking a winning `block_handler` to its verified plugin descriptor. */
+interface ResolvedNomBlockHandlerMatch {
+    handler: BlockHandlerSpec;
+    matchedWildcard: boolean;
+    plugin: PluginDescriptor;
+}
+
+/** Union of resolved `.nom` handler matches passed to `mountNomPluginElement`. */
+type ResolvedNomHandlerMatch = ResolvedNomEntityHandlerMatch | ResolvedNomBlockHandlerMatch;
+
+/** Host options passed to `mountNomPluginElement`. */
+interface MountNomPluginElementOptions {
+    globalObject?: StratomiconGlobalObject;
+    importModule?: (url: string) => Promise<unknown>;
+    isCurrentEpoch?: () => boolean;
+    isPluginActive?: (pluginId: string) => boolean;
+    transport: StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined;
+}
+
+/** Mounted `.nom` handler handle supporting incremental context updates and teardown. */
+interface MountedNomPluginViewHandle {
+    directive: string;
+    dispose: () => void;
+    element: NomPluginHostElement;
+    pluginId: string;
+    tagName: string;
+    update: (nextNomContext: NomHandlerViewContext) => void;
+}
+
+/** `.nom` entity and block Web Component host API exposed to UI plugins via `shell.nomViews`. */
+interface ShellNomViewsApi {
+    mountBlockView: (
+        container: HTMLElement,
+        entityDirective: string,
+        blockDirective: string,
+        nomContext: NomHandlerViewContext,
+        mountOptions?: Partial<MountNomPluginElementOptions>
+    ) => Promise<MountedNomPluginViewHandle | null>;
+    mountEntityView: (
+        container: HTMLElement,
+        entityDirective: string,
+        nomContext: NomHandlerViewContext,
+        mountOptions?: Partial<MountNomPluginElementOptions>
+    ) => Promise<MountedNomPluginViewHandle | null>;
+    resolveBlockHandler: (
+        entityDirective: string,
+        blockDirective: string
+    ) => Readonly<{
+        handler: Readonly<BlockHandlerSpec>;
+        matchedWildcard: boolean;
+        origin: string;
+        pluginId: string;
+    }> | null;
+    resolveEntityHandler: (
+        entityDirective: string
+    ) => Readonly<{
+        handler: Readonly<EntityHandlerSpec>;
+        origin: string;
+        pluginId: string;
+    }> | null;
 }
 
 /** Mounted plugin custom element contract supporting context injection and teardown. */
@@ -1126,6 +1440,7 @@ interface ShellPluginApi {
     isPanelAvailable: (side: "left" | "right") => boolean;
     isPanelOpen: (side: "left" | "right") => boolean;
     isViewportSplit: () => boolean;
+    nomViews?: Readonly<ShellNomViewsApi>;
     on: (eventName: string, handler: (payload?: any) => void) => () => void;
     openSettings: (tabId?: string) => void;
     openVault: (
@@ -1140,6 +1455,7 @@ interface ShellPluginApi {
             id: string;
             mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
             order?: number;
+            pane?: ViewportPaneId;
         }
     ) => () => void;
     registerPanelView: (
@@ -1404,6 +1720,7 @@ interface ShellPluginManagerContext {
     activateViewport: (viewportId: string) => boolean;
     autoSaveDebounceMs?: number;
     contextMenu: ContextMenuController;
+    disposeViewportPanes?: () => void;
     documentObject: Document;
     elements: Record<string, any>;
     emit: (eventName: string, payload?: unknown) => void;

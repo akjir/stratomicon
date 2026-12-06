@@ -6,7 +6,7 @@
  * and desktop explorer reveal actions for `app-base` across single and split panes.
  */
 
-import { cloneDocument, extractTitleFromRelativePath } from "./editor_model.js";
+import { cloneNomFile, extractTitleFromRelativePath } from "./editor_model.js";
 import {
     buildMovedVaultFilePath,
     buildRenamedVaultFilePath,
@@ -305,7 +305,7 @@ export async function renameVaultFolder(
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
-        await refreshActiveDocumentsAfterFolderRename(runtime, controllers, expectedGeneration);
+        await refreshActiveEntitiesAfterFolderRename(runtime, controllers, expectedGeneration);
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
@@ -436,13 +436,13 @@ function invokePluginRenameFolder(runtime, oldFolderPath, newFolderName) {
 }
 
 /**
- * Reloads clean active `.nom` document metadata across visible panes after a folder rename.
+ * Reloads clean active `.nom` entity metadata across visible panes after a folder rename.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} expectedGeneration Vault lifecycle generation captured before the rename.
  * @returns {Promise<void>}
  */
-async function refreshActiveDocumentsAfterFolderRename(runtime, controllers, expectedGeneration) {
+async function refreshActiveEntitiesAfterFolderRename(runtime, controllers, expectedGeneration) {
     const { state, transport } = runtime;
     for (const pane of runtime.getVisiblePanes()) {
         if (
@@ -453,18 +453,18 @@ async function refreshActiveDocumentsAfterFolderRename(runtime, controllers, exp
         ) {
             continue;
         }
-        const activeId = pane.activeDetail.document.id;
+        const activeId = pane.activeDetail.file.entity.id;
         try {
-            const refreshed = await transport.getDocument(activeId);
+            const refreshed = await transport.getEntity(activeId);
             if (
                 runtime.disposed ||
                 state.vaultGeneration !== expectedGeneration ||
-                pane.activeDetail?.document?.id !== activeId
+                pane.activeDetail?.file.entity.id !== activeId
             ) {
                 continue;
             }
             pane.activeDetail = refreshed;
-            pane.draftDocument = cloneDocument(refreshed.document);
+            pane.draftFile = cloneNomFile(refreshed.file);
             state.stats = refreshed.stats;
         } catch {
             // Preserve already-rewritten in-memory activeDetail when background detail reload fails.
@@ -575,16 +575,16 @@ function syncPaneAfterFolderRename(pane, oldFolderPath, newFolderPath) {
  */
 function syncWorkspaceAfterVaultFileMove(runtime, moved) {
     const { state } = runtime;
-    if (moved.isNom && moved.document) {
+    if (moved.isNom && moved.entity) {
         for (const pane of runtime.getVisiblePanes()) {
-            if (pane.activeDetail?.document?.id === moved.documentId) {
-                pane.activeDetail = moved.document;
-                pane.draftDocument = cloneDocument(moved.document.document);
+            if (pane.activeDetail?.file.entity.id === moved.entityId) {
+                pane.activeDetail = moved.entity;
+                pane.draftFile = cloneNomFile(moved.entity.file);
                 pane.draftTitle = null;
                 pane.inlineTarget = null;
-                pane.inlineOriginDocument = null;
+                pane.inlineOriginFile = null;
                 pane.inlineAutoSaved = false;
-                state.stats = moved.document.stats;
+                state.stats = moved.entity.stats;
                 if (pane.viewport) {
                     pane.viewport.moveFileForm.hidden = true;
                 }

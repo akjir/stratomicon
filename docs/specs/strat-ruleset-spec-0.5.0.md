@@ -7,7 +7,7 @@
 
 This specification defines the declarative **Stratomicon Ruleset (`STRAT-RULESET 0.5.0`)** Layer 2 meta-schema and pure validation contract on top of [NOM Base 1.0.0](nom-base-spec-1.0.0.md). It is domain-neutral and implementation-agnostic, specifying active-plugin-only ruleset activation, the `ruleset` `NOM 1.0.0` entity format (`entity_rule`, `block_rule`, `sub_block_rule`, `field`, `any_field`, `arg`), the fixed regex-free primitive type system, namespace isolation with underscore (`_`) prefixing, deterministic conflict-free compilation, resource bounds, and the read-only Layer 2 validation pipeline.
 
-Concrete domain entity and block schemas, plugin packaging and ruleset delivery ([`STRAT-PLUGIN 0.2.0`](strat-plugin-spec-0.2.0.md)), inline markup parsing, search or query indexing, `NOM-SYNC-017` block-internal merge handlers, schema exporters, and user interface rendering are strictly outside this specification and belong to downstream consumers and companion specifications.
+Concrete domain entity and block schemas, plugin packaging and ruleset delivery ([`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md)), inline markup parsing, search or query indexing, `NOM-SYNC-017` block-internal merge handlers, schema exporters, and user interface rendering are strictly outside this specification and belong to downstream consumers and companion specifications.
 
 ## Table of Contents
 
@@ -88,7 +88,7 @@ To minimize attack surface, schema drift, and unintended activation of draft fil
 1. **Permitted Origins:** The Ruleset Compiler accepts inputs tagged with exactly two host-verified origins:
    - **`Core`:** Supplied by an active, verified first-party Core plugin with host-assigned `verified_namespace = "core"`.
    - **`External`:** Supplied by an active, verified External plugin with host-assigned `verified_namespace = <plugin_id>`.
-2. **Inactive Plugin Exclusion and Packaging Boundary:** How plugins package, declare, verify, enable, or unload ruleset files is specified externally in [`STRAT-PLUGIN 0.2.0`](strat-plugin-spec-0.2.0.md). Hosts MUST NOT pass rulesets from inactive, disabled, or unapproved plugins to `compile(...)`. When active plugin membership changes at runtime, the host MUST recompile the active registry strictly from currently active plugins.
+2. **Inactive Plugin Exclusion and Packaging Boundary:** How plugins package, declare, verify, enable, or unload ruleset files is specified externally in [`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md). Hosts MUST NOT pass rulesets from inactive, disabled, or unapproved plugins to `compile(...)`. When active plugin membership changes at runtime, the host MUST recompile the active registry strictly from currently active plugins.
 3. **Vault File Non-Activation:** Ordinary `.nom` files stored inside user vault directories MUST NOT be activated in the `CompiledRegistry`, even when their root Entity directive is `ruleset`. A host MAY invoke the Ruleset Compiler's isolated authoring check (`check_ruleset(...)`, `STRAT-RULESET-011`) to display Appendix A.1 authoring diagnostics when a user edits a `ruleset` `.nom` file, without activating it globally.
 4. **Storage Independence:** The Ruleset Compiler operates strictly on explicit in-memory `(origin, verified_namespace, file_node)` tuples passed by the host and MUST NOT read the filesystem, plugin archives, or network directly.
 
@@ -473,7 +473,7 @@ When `entity_status` is `Matched`, a `FileNode` is **Layer 2 conformant** agains
 ## 6. Downstream Consumer Boundary and Graceful Degradation (`STRAT-RULESET-016`)
 
 1. **Strict Scope Separation:** `STRAT-RULESET 0.5.0` governs exclusively declarative schema definition, active-plugin compilation, and read-only validation. Downstream processing of validated data belongs strictly to external components and companion specifications:
-   - **Concrete Domain Schemas** are delivered as `ruleset` `.nom` files through active plugins ([`STRAT-PLUGIN 0.2.0`](strat-plugin-spec-0.2.0.md)), never hardcoded into the `STRAT-RULESET` engine.
+   - **Concrete Domain Schemas** are delivered as `ruleset` `.nom` files through active plugins ([`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md)), never hardcoded into the `STRAT-RULESET` engine.
    - **Indexing and Query Engines** consume validated `FileNode` trees independently of the ruleset validator.
    - **Inline Markup and Link Extraction** are evaluated by downstream consumers on `string` field values.
    - **Block-Internal Synchronization Merges (`NOM-SYNC-017`)** are registered separately from schema validation.

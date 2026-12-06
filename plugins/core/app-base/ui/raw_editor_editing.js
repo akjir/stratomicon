@@ -317,7 +317,7 @@ function collectSingleLineEntries(cleanLine, entries) {
 }
 
 /**
- * Returns true when the next non-comment entry after `startIndex` begins a `block` directive.
+ * Returns true when the next non-comment entry after `startIndex` begins a Top-Level Block header.
  * @param {Array<{ code?: string, kind: string }>} entries Parsed formatter entries.
  * @param {number} startIndex Index of the current comment entry.
  * @returns {boolean}
@@ -331,7 +331,7 @@ function commentPrecedesBlock(entries, startIndex) {
         if (candidate.kind === "blank") {
             return false;
         }
-        return Boolean(candidate.code?.startsWith("block "));
+        return Boolean(candidate.code?.endsWith("{"));
     }
     return false;
 }
@@ -409,7 +409,7 @@ function emitFormattedCodeLine(lines, state, indentUnit, code, comment) {
 
     const needsBlockGap =
         state.depth === 1 &&
-        code.startsWith("block ") &&
+        code.endsWith("{") &&
         state.hasEmitted &&
         !state.previousOpenedBrace &&
         !state.previousWasComment;

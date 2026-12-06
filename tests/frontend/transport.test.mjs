@@ -21,36 +21,55 @@ import {
     createTransport,
     detectTransportKind,
 } from "../../frontend/transport.js";
+import {
+    WELCOME_ENTITY_ID,
+    createDefaultActiveSchema,
+    makeBlock,
+} from "./helpers/app_base_harness.mjs";
 
+const CREATED_ENTITY_ID = "9cReAtEd01";
 const TEST_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(TEST_DIRECTORY, "..", "..");
 
 function createMockCoreState() {
     let vaultPath = null;
     const folders = new Set(["projects"]);
-    const documents = new Map([
+    const activeSchema = createDefaultActiveSchema();
+    const entities = new Map([
         [
-            "doc-welcome",
+            WELCOME_ENTITY_ID,
             {
                 backlinks: [],
-                document: {
-                    blocks: [
-                        {
-                            body: "Welcome to **Stratomicon**.",
-                            id: "blk-1",
-                            type: "text",
-                        },
-                    ],
-                    id: "doc-welcome",
-                    kind: "note",
-                    tags: ["guide"],
-                    templateId: null,
+                file: {
+                    deleted: [],
+                    entity: {
+                        blocks: [
+                            makeBlock("text", "tXt1", [
+                                { arguments: [{ kind: "quoted", value: "Welcome to **Stratomicon**." }], name: "body" },
+                            ]),
+                        ],
+                        directive: "document",
+                        fields: [
+                            { arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" },
+                            { arguments: [{ kind: "quoted", value: "guide" }], name: "tags" },
+                        ],
+                        id: WELCOME_ENTITY_ID,
+                        modified: "2026-12-06T00:00:00Z",
+                    },
+                    nomVersion: "1.0.0",
                 },
                 outgoingLinks: [],
-                queryResults: [],
-                rawNom: "document \"doc-welcome\" {\n    kind \"note\"\n}\n",
+                rawNom: `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`,
                 relativePath: "Welcome.nom",
+                rulesetErrors: [],
                 title: "Welcome",
+                validation: {
+                    diagnostics: [],
+                    entityStatus: { kind: "matched", ruleId: "dOc1", rulesetId: "dOcRulE001" },
+                    hasErrors: false,
+                    isConformant: true,
+                    truncated: false,
+                },
             },
         ],
     ]);
@@ -62,30 +81,29 @@ function createMockCoreState() {
 
     function buildStats() {
         let blockCount = 0;
-        let templateCount = 0;
-        for (const detail of documents.values()) {
-            blockCount += detail.document.blocks.length;
-            if (detail.document.kind === "template") {
-                templateCount += 1;
-            }
+        const entityCountsByDirective = {};
+        for (const detail of entities.values()) {
+            blockCount += detail.file.entity.blocks.length;
+            const directive = detail.file.entity.directive;
+            entityCountsByDirective[directive] = (entityCountsByDirective[directive] ?? 0) + 1;
         }
         return {
             blockCount,
             brokenLinkCount: 0,
-            documentCount: documents.size,
+            entityCount: entities.size,
+            entityCountsByDirective,
             linkCount: 0,
-            templateCount,
         };
     }
 
     function buildSummaries() {
-        return [...documents.values()].map((detail) => ({
-            blockCount: detail.document.blocks.length,
-            id: detail.document.id,
-            kind: detail.document.kind,
+        return [...entities.values()].map((detail) => ({
+            blockCount: detail.file.entity.blocks.length,
+            directive: detail.file.entity.directive,
+            fields: structuredClone(detail.file.entity.fields),
+            id: detail.file.entity.id,
+            modified: detail.file.entity.modified,
             relativePath: detail.relativePath,
-            tags: detail.document.tags,
-            templateId: detail.document.templateId,
             titlePlain: detail.title,
         }));
     }
@@ -272,26 +290,38 @@ function createMockCoreState() {
             serverRunning = false;
             return { ok: buildServerStatus() };
         },
-        createDocument(request) {
+        createEntity(request) {
             const relativePath =
                 request.relativePath ?? `${(request.title || "Untitled").trim()}.nom`;
             const title = stemFromPath(relativePath);
+            const directive = request.directive ?? "document";
             const created = {
                 backlinks: [],
-                document: {
-                    blocks: [{ body: "", id: "blk-1", type: "text" }],
-                    id: "doc-created",
-                    kind: request.kind ?? "note",
-                    tags: [],
-                    templateId: request.templateId ?? null,
+                file: {
+                    deleted: [],
+                    entity: {
+                        blocks: structuredClone(request.blocks ?? []),
+                        directive,
+                        fields: structuredClone(request.fields ?? []),
+                        id: CREATED_ENTITY_ID,
+                        modified: "2026-12-06T00:00:00Z",
+                    },
+                    nomVersion: "1.0.0",
                 },
                 outgoingLinks: [],
-                queryResults: [],
-                rawNom: `document "doc-created" {\n    kind "${request.kind ?? "note"}"\n}\n`,
+                rawNom: `NOM 1.0.0\n\n${directive} ${CREATED_ENTITY_ID} {\n}\n`,
                 relativePath,
+                rulesetErrors: [],
                 title,
+                validation: {
+                    diagnostics: [],
+                    entityStatus: { kind: "matched", ruleId: "dOc1", rulesetId: "dOcRulE001" },
+                    hasErrors: false,
+                    isConformant: true,
+                    truncated: false,
+                },
             };
-            documents.set(created.document.id, created);
+            entities.set(created.file.entity.id, created);
             return { ok: { ...created, stats: buildStats() } };
         },
         createFolder(relativePath) {
@@ -319,20 +349,23 @@ function createMockCoreState() {
             }
             return { ok: [...folders].sort() };
         },
-        deleteDocument(documentId) {
-            if (!documents.has(documentId)) {
+        deleteEntity(entityId) {
+            if (!entities.has(entityId)) {
                 return {
-                    error: { code: "document_not_found", message: "Document was not found." },
+                    error: { code: "entity_not_found", message: "Entity was not found." },
                 };
             }
-            documents.delete(documentId);
+            entities.delete(entityId);
             return { ok: buildStats() };
         },
-        getDocument(documentId) {
-            const detail = documents.get(documentId);
+        getActiveSchema() {
+            return { ok: structuredClone(activeSchema) };
+        },
+        getEntity(entityId) {
+            const detail = entities.get(entityId);
             if (!detail) {
                 return {
-                    error: { code: "document_not_found", message: "Document was not found." },
+                    error: { code: "entity_not_found", message: "Entity was not found." },
                 };
             }
             return { ok: { ...detail, stats: buildStats() } };
@@ -390,7 +423,7 @@ function createMockCoreState() {
                 error: { code: "invalid_plugin_command", message: "Plugin command not found." },
             };
         },
-        listDocuments(filter) {
+        listEntities(filter) {
             const query = filter?.searchQuery?.trim().toLowerCase() ?? "";
             const all = buildSummaries();
             if (!query) {
@@ -410,14 +443,16 @@ function createMockCoreState() {
             return {
                 ok: [
                     {
-                        documentId: "doc-welcome",
-                        fileName: "welcome.nom",
+                        entityDirective: "document",
+                        entityId: WELCOME_ENTITY_ID,
+                        fileName: "Welcome.nom",
                         isNom: true,
-                        relativePath: "welcome.nom",
+                        relativePath: "Welcome.nom",
                         sizeBytes: 72,
                     },
                     {
-                        documentId: null,
+                        entityDirective: null,
+                        entityId: null,
                         fileName: "notes.txt",
                         isNom: false,
                         relativePath: "notes.txt",
@@ -426,11 +461,11 @@ function createMockCoreState() {
                 ],
             };
         },
-        moveDocument(documentId, newRelativePath) {
-            const detail = documents.get(documentId);
+        moveEntity(entityId, newRelativePath) {
+            const detail = entities.get(entityId);
             if (!detail) {
                 return {
-                    error: { code: "document_not_found", message: "Document was not found." },
+                    error: { code: "entity_not_found", message: "Entity was not found." },
                 };
             }
             if (newRelativePath.includes("..")) {
@@ -471,7 +506,7 @@ function createMockCoreState() {
                     : "/tmp/default-vault";
             return {
                 ok: {
-                    documents: buildSummaries(),
+                    entities: buildSummaries(),
                     files: [],
                     folders: [...folders].sort(),
                     stats: buildStats(),
@@ -566,21 +601,21 @@ function createMockCoreState() {
         rebuildIndex() {
             return { ok: buildStats() };
         },
-        saveDocument(document) {
-            const existing = documents.get(document.id);
+        saveEntity(file) {
+            const existing = entities.get(file.entity.id);
             if (!existing) {
                 return {
-                    error: { code: "document_not_found", message: "Document was not found." },
+                    error: { code: "entity_not_found", message: "Entity was not found." },
                 };
             }
-            existing.document = document;
+            existing.file = file;
             return { ok: { ...existing, stats: buildStats() } };
         },
-        saveRawNom(documentId, rawSource) {
-            const existing = documents.get(documentId);
+        saveRawNom(entityId, rawSource) {
+            const existing = entities.get(entityId);
             if (!existing) {
                 return {
-                    error: { code: "document_not_found", message: "Document was not found." },
+                    error: { code: "entity_not_found", message: "Entity was not found." },
                 };
             }
             existing.rawNom = rawSource;
@@ -602,8 +637,8 @@ function createMockCoreState() {
             }
             invalidNomFiles.delete(relativePath);
             const existing =
-                [...documents.values()].find((entry) => entry.relativePath === relativePath) ??
-                documents.get("doc-welcome");
+                [...entities.values()].find((entry) => entry.relativePath === relativePath) ??
+                entities.get(WELCOME_ENTITY_ID);
             existing.rawNom = rawSource;
             return {
                 ok: {
@@ -617,14 +652,24 @@ function createMockCoreState() {
                 return {
                     ok: {
                         diagnostic: buildBrokenDiagnostic(),
+                        rulesetErrors: [],
                         valid: false,
+                        validation: null,
                     },
                 };
             }
             return {
                 ok: {
                     diagnostic: null,
+                    rulesetErrors: [],
                     valid: true,
+                    validation: {
+                        diagnostics: [],
+                        entityStatus: { kind: "matched", ruleId: "dOc1", rulesetId: "dOcRulE001" },
+                        hasErrors: false,
+                        isConformant: true,
+                        truncated: false,
+                    },
                 },
             };
         },
@@ -824,19 +869,23 @@ async function startLoopbackBackend() {
             writeOutcome(response, state.openVault(payload.rawPath));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/documents/list") {
-            const payload = await readJsonBody(request);
-            writeOutcome(response, state.listDocuments(payload.filter));
+        if (request.method === "GET" && request.url === "/api/schema") {
+            writeOutcome(response, state.getActiveSchema());
             return;
         }
-        if (request.method === "GET" && request.url?.startsWith("/api/documents/")) {
-            const documentId = decodeURIComponent(request.url.slice("/api/documents/".length));
-            writeOutcome(response, state.getDocument(documentId));
+        if (request.method === "POST" && request.url === "/api/entities/list") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.listEntities(payload.filter));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/documents/create") {
+        if (request.method === "GET" && request.url?.startsWith("/api/entities/")) {
+            const entityId = decodeURIComponent(request.url.slice("/api/entities/".length));
+            writeOutcome(response, state.getEntity(entityId));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/entities/create") {
             const payload = await readJsonBody(request);
-            writeOutcome(response, state.createDocument(payload.request));
+            writeOutcome(response, state.createEntity(payload.request));
             return;
         }
         if (request.method === "POST" && request.url === "/api/folders/create") {
@@ -848,34 +897,34 @@ async function startLoopbackBackend() {
             writeOutcome(response, state.listFolders());
             return;
         }
-        if (request.method === "POST" && request.url === "/api/documents/save") {
+        if (request.method === "POST" && request.url === "/api/entities/save") {
             const payload = await readJsonBody(request);
-            writeOutcome(response, state.saveDocument(payload.document));
+            writeOutcome(response, state.saveEntity(payload.file));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/documents/save-raw") {
+        if (request.method === "POST" && request.url === "/api/entities/save-raw") {
             const payload = await readJsonBody(request);
-            writeOutcome(response, state.saveRawNom(payload.documentId, payload.rawSource));
+            writeOutcome(response, state.saveRawNom(payload.entityId, payload.rawSource));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/documents/save-raw-file") {
+        if (request.method === "POST" && request.url === "/api/entities/save-raw-file") {
             const payload = await readJsonBody(request);
             writeOutcome(response, state.saveRawNomFile(payload.relativePath, payload.rawSource));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/documents/validate-raw") {
+        if (request.method === "POST" && request.url === "/api/entities/validate-raw") {
             const payload = await readJsonBody(request);
             writeOutcome(response, state.validateRawNom(payload.rawSource, payload.relativePath));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/documents/move") {
+        if (request.method === "POST" && request.url === "/api/entities/move") {
             const payload = await readJsonBody(request);
-            writeOutcome(response, state.moveDocument(payload.documentId, payload.newRelativePath));
+            writeOutcome(response, state.moveEntity(payload.entityId, payload.newRelativePath));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/documents/delete") {
+        if (request.method === "POST" && request.url === "/api/entities/delete") {
             const payload = await readJsonBody(request);
-            writeOutcome(response, state.deleteDocument(payload.documentId));
+            writeOutcome(response, state.deleteEntity(payload.entityId));
             return;
         }
         if (request.method === "POST" && request.url === "/api/index/rebuild") {
@@ -965,11 +1014,12 @@ function createMockTauriGlobal() {
         core: {
             async invoke(command, payload) {
                 const handlers = {
-                    create_document: () => state.createDocument(payload?.request),
+                    create_entity: () => state.createEntity(payload?.request),
                     create_folder: () => state.createFolder(payload?.relativePath),
-                    delete_document: () => state.deleteDocument(payload?.documentId),
+                    delete_entity: () => state.deleteEntity(payload?.entityId),
+                    get_active_schema: () => state.getActiveSchema(),
                     get_config: () => state.getConfig(),
-                    get_document: () => state.getDocument(payload?.documentId),
+                    get_entity: () => state.getEntity(payload?.entityId),
                     get_runtime_status: () => ({ ok: state.getRuntimeStatus() }),
                     get_server_status: () => state.getServerStatus(),
                     get_sync_rules_for: () => state.getSyncRulesFor(payload?.relativePath),
@@ -979,12 +1029,12 @@ function createMockTauriGlobal() {
                             payload?.command,
                             payload?.payload
                         ),
-                    list_documents: () => state.listDocuments(payload?.filter),
+                    list_entities: () => state.listEntities(payload?.filter),
                     list_folders: () => state.listFolders(),
                     list_plugins: () => state.listPlugins(),
                     list_vault_files: () => state.listVaultFiles(),
-                    move_document: () =>
-                        state.moveDocument(payload?.documentId, payload?.newRelativePath),
+                    move_entity: () =>
+                        state.moveEntity(payload?.entityId, payload?.newRelativePath),
                     open_file_externally: () => state.openFileExternally(payload?.relativePath),
                     open_vault: () => state.openVault(payload?.rawPath),
                     open_vault_file: () => state.openVaultFile(payload?.relativePath),
@@ -1003,9 +1053,9 @@ function createMockTauriGlobal() {
                     rebuild_index: () => state.rebuildIndex(),
                     remove_config_option: () =>
                         state.removeConfigOption(payload?.scope, payload?.key),
-                    save_document: () => state.saveDocument(payload?.document),
+                    save_entity: () => state.saveEntity(payload?.file),
                     save_raw_config_nom: () => state.saveRawConfigNom(payload?.rawSource),
-                    save_raw_nom: () => state.saveRawNom(payload?.documentId, payload?.rawSource),
+                    save_raw_nom: () => state.saveRawNom(payload?.entityId, payload?.rawSource),
                     save_raw_nom_file: () =>
                         state.saveRawNomFile(payload?.relativePath, payload?.rawSource),
                     save_raw_text_file: () =>
@@ -1050,19 +1100,26 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
             await tauri.openVault("/home/stefan/vault/", true),
             await httpAdapter.openVault("/home/stefan/vault/", true)
         );
+        assert.deepEqual(await tauri.getActiveSchema(), await httpAdapter.getActiveSchema());
         assert.deepEqual(
-            await tauri.listDocuments({ searchQuery: "welcome" }),
-            await httpAdapter.listDocuments({ searchQuery: "welcome" })
+            await tauri.listEntities({ searchQuery: "welcome" }),
+            await httpAdapter.listEntities({ searchQuery: "welcome" })
         );
         assert.deepEqual(
-            await tauri.getDocument("doc-welcome"),
-            await httpAdapter.getDocument("doc-welcome")
+            await tauri.getEntity(WELCOME_ENTITY_ID),
+            await httpAdapter.getEntity(WELCOME_ENTITY_ID)
         );
 
-        const createRequest = { kind: "note", title: "Parity note" };
+        const createRequest = {
+            blocks: [],
+            directive: "document",
+            fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+            relativePath: null,
+            title: "Parity note",
+        };
         assert.deepEqual(
-            await tauri.createDocument(createRequest),
-            await httpAdapter.createDocument(createRequest)
+            await tauri.createEntity(createRequest),
+            await httpAdapter.createEntity(createRequest)
         );
         assert.deepEqual(
             await tauri.createFolder("inbox/daily"),
@@ -1084,26 +1141,37 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
                 error.transportKind === "http"
         );
 
-        const editedDoc = {
-            blocks: [{ body: "Edited", id: "blk-1", type: "text" }],
-            id: "doc-created",
-            kind: "note",
-            tags: ["demo"],
-            templateId: null,
+        const editedFile = {
+            deleted: [],
+            entity: {
+                blocks: [
+                    makeBlock("text", "tXt1", [
+                        { arguments: [{ kind: "quoted", value: "Edited" }], name: "body" },
+                    ]),
+                ],
+                directive: "document",
+                fields: [
+                    { arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" },
+                    { arguments: [{ kind: "quoted", value: "demo" }], name: "tags" },
+                ],
+                id: CREATED_ENTITY_ID,
+                modified: "2026-12-06T00:00:00Z",
+            },
+            nomVersion: "1.0.0",
         };
         assert.deepEqual(
-            await tauri.saveDocument(editedDoc),
-            await httpAdapter.saveDocument(editedDoc)
+            await tauri.saveEntity(editedFile),
+            await httpAdapter.saveEntity(editedFile)
         );
-        const movedTauri = await tauri.moveDocument("doc-created", "archive/Parity Renamed.nom");
-        const movedHttp = await httpAdapter.moveDocument("doc-created", "archive/Parity Renamed.nom");
+        const movedTauri = await tauri.moveEntity(CREATED_ENTITY_ID, "archive/Parity Renamed.nom");
+        const movedHttp = await httpAdapter.moveEntity(CREATED_ENTITY_ID, "archive/Parity Renamed.nom");
         assert.deepEqual(movedTauri, movedHttp);
         assert.equal(movedTauri.title, "Parity Renamed");
         assert.deepEqual(
-            await tauri.saveRawNom("doc-created", "document \"doc-created\" {}"),
-            await httpAdapter.saveRawNom("doc-created", "document \"doc-created\" {}")
+            await tauri.saveRawNom(CREATED_ENTITY_ID, `NOM 1.0.0\n\ndocument ${CREATED_ENTITY_ID} {}\n`),
+            await httpAdapter.saveRawNom(CREATED_ENTITY_ID, `NOM 1.0.0\n\ndocument ${CREATED_ENTITY_ID} {}\n`)
         );
-        const brokenSource = "document \"doc-welcome\" {\nBROKEN_SYNTAX\n}\n";
+        const brokenSource = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\nBROKEN_SYNTAX\n}\n`;
         assert.deepEqual(
             await tauri.validateRawNom(brokenSource, "Welcome.nom"),
             await httpAdapter.validateRawNom(brokenSource, "Welcome.nom")
@@ -1117,24 +1185,19 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
         const reopenedInvalidHttp = await httpAdapter.openVaultFile("Welcome.nom");
         assert.deepEqual(reopenedInvalidTauri, reopenedInvalidHttp);
         assert.equal(reopenedInvalidTauri.kind, "invalid_nom");
-        const savedValidTauri = await tauri.saveRawNomFile(
-            "Welcome.nom",
-            "document \"doc-welcome\" {\n    kind \"note\"\n}\n"
-        );
-        const savedValidHttp = await httpAdapter.saveRawNomFile(
-            "Welcome.nom",
-            "document \"doc-welcome\" {\n    kind \"note\"\n}\n"
-        );
+        const validSource = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`;
+        const savedValidTauri = await tauri.saveRawNomFile("Welcome.nom", validSource);
+        const savedValidHttp = await httpAdapter.saveRawNomFile("Welcome.nom", validSource);
         assert.deepEqual(savedValidTauri, savedValidHttp);
         assert.equal(savedValidTauri.status, "valid");
         assert.deepEqual(
-            await tauri.validateRawNom("document \"doc-welcome\" {\n    kind \"note\"\n}\n", "Welcome.nom"),
-            await httpAdapter.validateRawNom("document \"doc-welcome\" {\n    kind \"note\"\n}\n", "Welcome.nom")
+            await tauri.validateRawNom(validSource, "Welcome.nom"),
+            await httpAdapter.validateRawNom(validSource, "Welcome.nom")
         );
         assert.deepEqual(await tauri.rebuildIndex(), await httpAdapter.rebuildIndex());
         assert.deepEqual(
-            await tauri.deleteDocument("doc-created"),
-            await httpAdapter.deleteDocument("doc-created")
+            await tauri.deleteEntity(CREATED_ENTITY_ID),
+            await httpAdapter.deleteEntity(CREATED_ENTITY_ID)
         );
 
         // Plugin, file classification, raw text, binary, sync rules, and transport.call parity
@@ -1244,14 +1307,14 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
         );
 
         await assert.rejects(
-            () => tauri.moveDocument("doc-welcome", "../escape.nom"),
+            () => tauri.moveEntity(WELCOME_ENTITY_ID, "../escape.nom"),
             (error) =>
                 error instanceof TransportError &&
                 error.code === "invalid_relative_nom_path" &&
                 error.transportKind === "tauri"
         );
         await assert.rejects(
-            () => httpAdapter.moveDocument("doc-welcome", "../escape.nom"),
+            () => httpAdapter.moveEntity(WELCOME_ENTITY_ID, "../escape.nom"),
             (error) =>
                 error instanceof TransportError &&
                 error.code === "invalid_relative_nom_path" &&
@@ -1309,7 +1372,7 @@ test("inline parser handles minimal formatting, all interlink forms, and adversa
     assert.equal(isValidIdentifier("Invalid"), false);
 
     const sample =
-        "Use **bold**, *italic*, `code`, [[doc-a]], [[doc-b#blk-1]], [[doc-c|Custom]], and [[doc-d#blk-2|Deep]].";
+        "Use **bold**, *italic*, `code`, [[1eNtItYa01]], [[2eNtItYb02:bLk1]], [[3eNtItYc03|Custom]], and [[4eNtItYd04:bLk2|Deep]].";
     const spans = parseInline(sample);
     assert.deepEqual(spans, [
         { text: "Use ", type: "text" },
@@ -1319,17 +1382,17 @@ test("inline parser handles minimal formatting, all interlink forms, and adversa
         { text: ", ", type: "text" },
         { text: "code", type: "code" },
         { text: ", ", type: "text" },
-        { blockId: null, label: null, targetId: "doc-a", type: "link" },
+        { blockId: null, label: null, targetId: "1eNtItYa01", type: "link" },
         { text: ", ", type: "text" },
-        { blockId: "blk-1", label: null, targetId: "doc-b", type: "link" },
+        { blockId: "bLk1", label: null, targetId: "2eNtItYb02", type: "link" },
         { text: ", ", type: "text" },
-        { blockId: null, label: "Custom", targetId: "doc-c", type: "link" },
+        { blockId: null, label: "Custom", targetId: "3eNtItYc03", type: "link" },
         { text: ", and ", type: "text" },
-        { blockId: "blk-2", label: "Deep", targetId: "doc-d", type: "link" },
+        { blockId: "bLk2", label: "Deep", targetId: "4eNtItYd04", type: "link" },
         { text: ".", type: "text" },
     ]);
 
-    const bounded = parseInline("[[doc-a]] ".repeat(MAX_INLINE_SPANS + 20));
+    const bounded = parseInline("[[1eNtItYa01]] ".repeat(MAX_INLINE_SPANS + 20));
     assert.ok(bounded.length <= MAX_INLINE_SPANS);
 
     const adversarial = `${"*".repeat(20_000)}${"`".repeat(20_000)}${"[[".repeat(20_000)}`;
@@ -1702,15 +1765,15 @@ test("vault management transport parity: Tauri IPC and HTTP adapters match acros
         vaults: [sampleVault],
     };
     const sampleSnapshot = {
-        documents: [],
+        entities: [],
         files: [],
         folders: [],
         stats: {
             blockCount: 0,
             brokenLinkCount: 0,
-            documentCount: 0,
+            entityCount: 0,
+            entityCountsByDirective: {},
             linkCount: 0,
-            templateCount: 0,
         },
         vaultPath: sampleVault.path,
     };
@@ -1819,10 +1882,10 @@ test("vault management transport parity: Tauri IPC and HTTP adapters match acros
 test("reactive core event stream and closeVault parity across Tauri IPC and HTTP SSE", async () => {
     const sampleEnvelope = {
         event: {
-            documentId: "doc-live",
-            kind: "note",
+            directive: "document",
+            entityId: "8lIvEnTiTy",
             relativePath: "notes/live.nom",
-            type: "document_created",
+            type: "entity_created",
         },
         seq: 7,
         source: "api",
@@ -1918,7 +1981,7 @@ test("reactive core event stream and closeVault parity across Tauri IPC and HTTP
             }
             if (parsed.pathname === "/api/events") {
                 seenSseUrls.push(parsed.pathname + parsed.search);
-                const sseChunk = `id: 7\nevent: document_created\ndata: ${JSON.stringify(sampleEnvelope)}\n\n`;
+                const sseChunk = `id: 7\nevent: entity_created\ndata: ${JSON.stringify(sampleEnvelope)}\n\n`;
                 let sent = false;
                 return {
                     body: {
@@ -2378,8 +2441,8 @@ test("transport adapters normalize externalPluginsPath on runtime status across 
 
 test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaultFile, and revealFileInExplorer", async () => {
     const movedNonNom = {
-        document: null,
-        documentId: null,
+        entity: null,
+        entityId: null,
         fileName: "renamed.pdf",
         isNom: false,
         newRelativePath: "archive/renamed.pdf",
@@ -2387,23 +2450,40 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
         sizeBytes: 2048,
     };
     const movedNom = {
-        document: {
+        entity: {
             backlinks: [],
-            document: { blocks: [], id: "doc-welcome", kind: "note", tags: [] },
+            file: {
+                deleted: [],
+                entity: {
+                    blocks: [],
+                    directive: "document",
+                    fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                    id: WELCOME_ENTITY_ID,
+                    modified: "2026-12-06T00:00:00Z",
+                },
+                nomVersion: "1.0.0",
+            },
             outgoingLinks: [],
-            queryResults: [],
-            rawNom: "document \"doc-welcome\" {}\n",
+            rawNom: `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`,
             relativePath: "archive/Welcome Renamed.nom",
+            rulesetErrors: [],
             stats: {
                 blockCount: 0,
                 brokenLinkCount: 0,
-                documentCount: 1,
+                entityCount: 1,
+                entityCountsByDirective: { document: 1 },
                 linkCount: 0,
-                templateCount: 0,
             },
             title: "Welcome Renamed",
+            validation: {
+                diagnostics: [],
+                entityStatus: { kind: "matched", ruleId: "dOc1", rulesetId: "dOcRulE001" },
+                hasErrors: false,
+                isConformant: true,
+                truncated: false,
+            },
         },
-        documentId: "doc-welcome",
+        entityId: WELCOME_ENTITY_ID,
         fileName: "Welcome Renamed.nom",
         isNom: true,
         newRelativePath: "archive/Welcome Renamed.nom",
@@ -2476,8 +2556,8 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
             "archive/Welcome Renamed.nom"
         );
         assert.equal(pluginMoved.isNom, true);
-        assert.equal(pluginMoved.documentId, "doc-welcome");
-        assert.equal(pluginMoved.document?.title, "Welcome Renamed");
+        assert.equal(pluginMoved.entityId, WELCOME_ENTITY_ID);
+        assert.equal(pluginMoved.entity?.title, "Welcome Renamed");
 
         const calledMoved = await adapter.call("plugin_move_vault_file", {
             newRelativePath: "archive/Welcome Renamed.nom",
@@ -2493,7 +2573,7 @@ test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaul
 test("transport adapters maintain exact parity for renameFolder, pluginRenameFolder, error codes, and payload guards", async () => {
     const renamedPayload = {
         folders: ["initiatives", "initiatives/q4", "templates"],
-        movedDocumentCount: 2,
+        movedEntityCount: 2,
         newRelativePath: "initiatives",
         oldRelativePath: "projects",
     };
@@ -2515,7 +2595,7 @@ test("transport adapters maintain exact parity for renameFolder, pluginRenameFol
                         };
                     }
                     if (args.newName === "__malformed__") {
-                        return { folders: "not-an-array", movedDocumentCount: -1 };
+                        return { folders: "not-an-array", movedEntityCount: -1 };
                     }
                     assert.deepEqual(args, {
                         newName: "initiatives",
@@ -2570,7 +2650,7 @@ test("transport adapters maintain exact parity for renameFolder, pluginRenameFol
                     return {
                         ok: true,
                         async json() {
-                            return { folders: "not-an-array", movedDocumentCount: -1 };
+                            return { folders: "not-an-array", movedEntityCount: -1 };
                         },
                     };
                 }

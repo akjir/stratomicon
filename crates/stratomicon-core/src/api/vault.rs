@@ -16,7 +16,7 @@ use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::runtime::{
     CoreVaultPhase, VaultPath, EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY,
 };
-use crate::vault::{VaultService, VaultSnapshot};
+use crate::vault::{ensure_vault_directories, VaultService, VaultSnapshot};
 use crate::vault_registry::{self, VaultEntry, VaultMutationResult, VaultRegistrySnapshot};
 
 impl CoreApi {
@@ -174,16 +174,15 @@ impl CoreApi {
         let validated = VaultPath::parse(raw_path)?;
         let _ = self.close_vault();
 
-        let service = VaultService::open(validated.as_str(), seed_if_empty)?;
-        let snapshot = service.snapshot()?;
-        let opened_vault_path = service.vault_path().clone();
-
-        let internal_dir = service.root_directory().join(INTERNAL_METADATA_DIRECTORY);
+        let root_directory = PathBuf::from(validated.as_str());
+        ensure_vault_directories(&root_directory)?;
+        let internal_dir = root_directory.join(INTERNAL_METADATA_DIRECTORY);
         let external_plugins_dir = internal_dir.join(EXTERNAL_PLUGINS_SUBDIRECTORY);
         let vault_config_path = internal_dir.join(CONFIG_FILE_NAME);
+
         self.config.attach_default_if_unset(&vault_config_path)?;
         let registered =
-            vault_registry::register_active_vault(&mut self.config, opened_vault_path.as_str())?;
+            vault_registry::register_active_vault(&mut self.config, validated.as_str())?;
         if !self.has_explicit_log_directory {
             let log_root = self
                 .config
@@ -193,25 +192,50 @@ impl CoreApi {
             self.logger
                 .configure_directory(&log_root.join(LOGS_SUBDIRECTORY));
         }
-        self.logger
-            .set_vault_context(Some(opened_vault_path.as_str()));
+        self.logger.set_vault_context(Some(validated.as_str()));
         self.sync_logger_from_config();
         let _ = self.sync_plugins_policy_from_config();
 
         self.plugins.clear_origin(PluginOrigin::External);
-        let external_count = self
+        let external_count = match self
             .plugins
-            .load_external_plugins_dir(&external_plugins_dir)?;
+            .load_external_plugins_dir(&external_plugins_dir)
+        {
+            Ok(count) => count,
+            Err(error) => {
+                self.plugins.clear_origin(PluginOrigin::External);
+                self.sync_active_rulesets_from_plugins();
+                self.logger.set_vault_context(None);
+                return Err(error.into());
+            }
+        };
         let _ = self.sync_plugins_policy_from_config();
         self.sync_active_rulesets_from_plugins();
+
+        let seeds = if seed_if_empty {
+            self.plugins.read_active_core_vault_seeds()?
+        } else {
+            Vec::new()
+        };
+        let service = match VaultService::open(validated.as_str(), &seeds, &self.rulesets) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.plugins.clear_origin(PluginOrigin::External);
+                self.sync_active_rulesets_from_plugins();
+                self.logger.set_vault_context(None);
+                return Err(error);
+            }
+        };
+        let snapshot = service.snapshot()?;
+        let opened_vault_path = service.vault_path().clone();
 
         self.vault = Some(service);
         self.session.mark_vault_open(opened_vault_path);
 
         let mut fields = BTreeMap::new();
         fields.insert(
-            "documents".to_owned(),
-            snapshot.stats.document_count.to_string(),
+            "entities".to_owned(),
+            snapshot.stats.entity_count.to_string(),
         );
         fields.insert("files".to_owned(), snapshot.files.len().to_string());
         fields.insert("external_plugins".to_owned(), external_count.to_string());
@@ -224,7 +248,7 @@ impl CoreApi {
         );
         self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::VaultOpened {
-            stats: snapshot.stats,
+            stats: snapshot.stats.clone(),
             vault_id: Some(registered.id),
             vault_path: snapshot.vault_path.clone(),
         });
@@ -436,14 +460,10 @@ impl CoreApi {
         new_vault_path: &str,
         vault_id: Option<String>,
     ) -> Result<VaultSnapshot, CoreError> {
-        let service = VaultService::open(new_vault_path, false)?;
-        let snapshot = service.snapshot()?;
-        let opened_vault_path = service.vault_path().clone();
-        self.logger
-            .set_vault_context(Some(opened_vault_path.as_str()));
-
-        let external_plugins_dir = service
-            .root_directory()
+        let validated = VaultPath::parse(new_vault_path)?;
+        let root_directory = PathBuf::from(validated.as_str());
+        ensure_vault_directories(&root_directory)?;
+        let external_plugins_dir = root_directory
             .join(INTERNAL_METADATA_DIRECTORY)
             .join(EXTERNAL_PLUGINS_SUBDIRECTORY);
         self.plugins.clear_origin(PluginOrigin::External);
@@ -452,10 +472,16 @@ impl CoreApi {
             .load_external_plugins_dir(&external_plugins_dir)?;
         let _ = self.sync_plugins_policy_from_config();
         self.sync_active_rulesets_from_plugins();
+
+        let service = VaultService::open(validated.as_str(), &[], &self.rulesets)?;
+        let snapshot = service.snapshot()?;
+        let opened_vault_path = service.vault_path().clone();
+        self.logger
+            .set_vault_context(Some(opened_vault_path.as_str()));
         self.vault = Some(service);
         self.session.mark_vault_open(opened_vault_path);
         self.emit_event(CoreEvent::VaultOpened {
-            stats: snapshot.stats,
+            stats: snapshot.stats.clone(),
             vault_id,
             vault_path: snapshot.vault_path.clone(),
         });

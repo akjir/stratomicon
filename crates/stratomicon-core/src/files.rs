@@ -21,7 +21,7 @@ use stratomicon_plugin::{
 
 use crate::error::CoreError;
 use crate::fs_util::write_utf8_atomically;
-use crate::model::{DocumentDetail, DocumentSummary};
+use crate::model::{EntityDetail, EntitySummary};
 use crate::nom_diagnostic::NomDiagnostic;
 use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
 
@@ -67,13 +67,13 @@ pub struct FileHandlerPreferenceEntry {
 /// Outcome returned after moving or renaming any `.nom` or non-`.nom` file inside the open vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MovedVaultFile {
-    /// Updated resolved document detail when the moved file is a canonical `.nom` document.
-    pub document: Option<Box<DocumentDetail>>,
-    /// Stable document ID when the moved file is an indexed `.nom` document.
-    pub document_id: Option<String>,
+    /// Updated resolved entity detail when the moved file is a Layer-1-valid `.nom` entity.
+    pub entity: Option<Box<EntityDetail>>,
+    /// Stable 10-character Base62 entity ID when the moved file is an indexed `.nom` entity.
+    pub entity_id: Option<String>,
     /// Base file name after moving or renaming.
     pub file_name: String,
-    /// True when the moved file is a canonical `.nom` document.
+    /// True when the moved file ends with `.nom`.
     pub is_nom: bool,
     /// Normalized relative vault path after moving or renaming.
     pub new_relative_path: String,
@@ -122,9 +122,9 @@ pub enum OpenedVaultFile {
         /// Effective declarative sync rules resolved for this path.
         sync_rules: ResolvedSyncRules,
     },
-    /// `.nom` file with syntax, validation, or duplicate-ID errors opened directly in Raw mode.
+    /// `.nom` file with Layer 1 syntax or duplicate-ID errors opened directly in Raw mode.
     InvalidNom {
-        /// Structured syntax or validation diagnostic with exact highlight coordinates.
+        /// Structured Layer 1 syntax or duplicate-ID diagnostic with exact highlight coordinates.
         diagnostic: NomDiagnostic,
         /// Base file name without folder prefix.
         file_name: String,
@@ -134,13 +134,13 @@ pub enum OpenedVaultFile {
         relative_path: String,
         /// File size in bytes on disk.
         size_bytes: u64,
-        /// Document display title derived from the `.nom` filename stem.
+        /// Display title derived from the `.nom` filename stem.
         title: String,
     },
-    /// Native `.nom` document loaded via `stratomicon-core`'s canonical document pipeline.
-    NativeNom {
-        /// Complete resolved `.nom` document detail.
-        detail: Box<DocumentDetail>,
+    /// Any Layer-1-valid `.nom` entity loaded via `stratomicon-core`'s universal entity pipeline.
+    NomEntity {
+        /// Complete resolved `.nom` entity detail.
+        detail: Box<EntityDetail>,
         /// Normalized relative vault path.
         relative_path: String,
     },
@@ -192,8 +192,8 @@ pub struct RawTextFileDetail {
 pub struct RenamedFolder {
     /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
     pub folders: Vec<String>,
-    /// Number of indexed `.nom` documents whose relative paths updated inside the renamed subtree.
-    pub moved_document_count: usize,
+    /// Number of indexed `.nom` entities whose relative paths updated inside the renamed subtree.
+    pub moved_entity_count: usize,
     /// Normalized relative folder path after renaming.
     pub new_relative_path: String,
     /// Normalized relative folder path before renaming.
@@ -228,8 +228,10 @@ pub struct VaultBinaryFile {
 /// Lightweight entry describing any non-hidden regular file discovered inside a vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultFileEntry {
-    /// Stable document ID when this entry is an indexed `.nom` file.
-    pub document_id: Option<String>,
+    /// Root `<entity_directive>` when this entry is an indexed `.nom` file.
+    pub entity_directive: Option<String>,
+    /// Stable 10-character Base62 entity ID when this entry is an indexed `.nom` file.
+    pub entity_id: Option<String>,
     /// Base file name without folder prefix.
     pub file_name: String,
     /// True when the file ends with `.nom`.
@@ -240,18 +242,21 @@ pub struct VaultFileEntry {
     pub size_bytes: u64,
 }
 
-/// Discovers all non-hidden regular files in `vault_root`, associating indexed `.nom` IDs.
+/// Discovers all non-hidden regular files in `vault_root`, associating indexed `.nom` IDs and directives.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError`] when directory traversal or path validation fails.
 pub(crate) fn discover_vault_files(
     vault_root: &Path,
-    documents: &[DocumentSummary],
+    entities: &[EntitySummary],
 ) -> Result<Vec<VaultFileEntry>, CoreError> {
-    let mut doc_id_by_path = HashMap::with_capacity(documents.len());
-    for summary in documents {
-        doc_id_by_path.insert(summary.relative_path.as_str(), summary.id.as_str());
+    let mut entity_meta_by_path = HashMap::with_capacity(entities.len());
+    for summary in entities {
+        entity_meta_by_path.insert(
+            summary.relative_path.as_str(),
+            (summary.id.as_str(), summary.directive.as_str()),
+        );
     }
 
     let mut pending = vec![vault_root.to_path_buf()];
@@ -260,7 +265,7 @@ pub(crate) fn discover_vault_files(
         scan_dir_for_files(
             vault_root,
             &directory,
-            &doc_id_by_path,
+            &entity_meta_by_path,
             &mut pending,
             &mut discovered,
         )?;
@@ -348,8 +353,8 @@ pub(crate) fn move_non_nom_vault_file(
     if source == target {
         let size_bytes = fs::metadata(&source_absolute)?.len();
         return Ok(MovedVaultFile {
-            document: None,
-            document_id: None,
+            entity: None,
+            entity_id: None,
             file_name: extract_file_name(target.as_str()),
             is_nom: false,
             new_relative_path: target.as_str().to_owned(),
@@ -368,8 +373,8 @@ pub(crate) fn move_non_nom_vault_file(
     let size_bytes = fs::metadata(&target_absolute)?.len();
 
     Ok(MovedVaultFile {
-        document: None,
-        document_id: None,
+        entity: None,
+        entity_id: None,
         file_name: extract_file_name(target.as_str()),
         is_nom: false,
         new_relative_path: target.as_str().to_owned(),
@@ -397,8 +402,8 @@ pub(crate) fn move_unindexed_nom_vault_file(
     if source == target {
         let size_bytes = fs::metadata(&source_absolute)?.len();
         return Ok(MovedVaultFile {
-            document: None,
-            document_id: None,
+            entity: None,
+            entity_id: None,
             file_name: extract_file_name(target.as_str()),
             is_nom: true,
             new_relative_path: target.as_str().to_owned(),
@@ -417,8 +422,8 @@ pub(crate) fn move_unindexed_nom_vault_file(
     let size_bytes = fs::metadata(&target_absolute)?.len();
 
     Ok(MovedVaultFile {
-        document: None,
-        document_id: None,
+        entity: None,
+        entity_id: None,
         file_name: extract_file_name(target.as_str()),
         is_nom: true,
         new_relative_path: target.as_str().to_owned(),
@@ -756,7 +761,7 @@ fn map_folder_rename_io_error(error: IoError, target_absolute: &Path) -> CoreErr
 fn record_discovered_file(
     vault_root: &Path,
     entry_path: &Path,
-    doc_id_by_path: &HashMap<&str, &str>,
+    entity_meta_by_path: &HashMap<&str, (&str, &str)>,
     discovered: &mut Vec<VaultFileEntry>,
 ) -> Result<(), CoreError> {
     if discovered.len() >= MAX_VAULT_LISTED_FILES {
@@ -776,10 +781,14 @@ fn record_discovered_file(
     let metadata = fs::metadata(entry_path)?;
     let normalized = validated.as_str();
     let is_nom = has_nom_extension(normalized);
-    let document_id = doc_id_by_path.get(normalized).map(|id| (*id).to_owned());
+    let (entity_id, entity_directive) = match entity_meta_by_path.get(normalized) {
+        Some((id, directive)) => (Some((*id).to_owned()), Some((*directive).to_owned())),
+        None => (None, None),
+    };
 
     discovered.push(VaultFileEntry {
-        document_id,
+        entity_directive,
+        entity_id,
         file_name: extract_file_name(normalized),
         is_nom,
         relative_path: normalized.to_owned(),
@@ -824,7 +833,7 @@ fn resolve_contained_vault_folder(
 fn scan_dir_for_files(
     vault_root: &Path,
     directory: &Path,
-    doc_id_by_path: &HashMap<&str, &str>,
+    entity_meta_by_path: &HashMap<&str, (&str, &str)>,
     pending: &mut Vec<PathBuf>,
     discovered: &mut Vec<VaultFileEntry>,
 ) -> Result<(), CoreError> {
@@ -845,7 +854,7 @@ fn scan_dir_for_files(
         if file_type.is_dir() {
             pending.push(entry_path);
         } else if file_type.is_file() {
-            record_discovered_file(vault_root, &entry_path, doc_id_by_path, discovered)?;
+            record_discovered_file(vault_root, &entry_path, entity_meta_by_path, discovered)?;
         }
     }
     Ok(())

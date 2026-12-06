@@ -10,7 +10,7 @@ use stratomicon_core::{
     VaultBinaryFile, VaultFileEntry,
 };
 
-use crate::documents::{DocumentDetailDto, NomDiagnosticDto};
+use crate::entities::{EntityDetailDto, NomDiagnosticDto};
 
 /// Serializable active plugin handler choice for a known file extension.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -76,13 +76,13 @@ impl From<FileHandlerPreferenceEntry> for FileHandlerPreferenceDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MovedVaultFileDto {
-    /// Updated resolved document detail when the moved file is a canonical `.nom` document.
-    pub document: Option<Box<DocumentDetailDto>>,
-    /// Stable document ID when the moved file is an indexed `.nom` document.
-    pub document_id: Option<String>,
+    /// Updated resolved entity detail when the moved file is a Layer-1-valid `.nom` entity.
+    pub entity: Option<Box<EntityDetailDto>>,
+    /// Stable 10-character Base62 entity ID when the moved file is an indexed `.nom` entity.
+    pub entity_id: Option<String>,
     /// Base file name after moving or renaming.
     pub file_name: String,
-    /// True when the moved file is a canonical `.nom` document.
+    /// True when the moved file ends with `.nom`.
     pub is_nom: bool,
     /// Normalized relative vault path after moving or renaming.
     pub new_relative_path: String,
@@ -95,10 +95,10 @@ pub struct MovedVaultFileDto {
 impl From<MovedVaultFile> for MovedVaultFileDto {
     fn from(moved: MovedVaultFile) -> Self {
         Self {
-            document: moved
-                .document
-                .map(|detail| Box::new(DocumentDetailDto::from(*detail))),
-            document_id: moved.document_id,
+            entity: moved
+                .entity
+                .map(|detail| Box::new(EntityDetailDto::from(*detail))),
+            entity_id: moved.entity_id,
             file_name: moved.file_name,
             is_nom: moved.is_nom,
             new_relative_path: moved.new_relative_path,
@@ -166,11 +166,11 @@ pub enum OpenedVaultFileDto {
         /// Document display title derived from the `.nom` filename stem.
         title: String,
     },
-    /// Native Stratomicon `.nom` document payload.
+    /// Any Layer-1-valid `.nom` entity payload.
     #[serde(rename_all = "camelCase")]
-    NativeNom {
-        /// Complete resolved `.nom` document detail.
-        detail: Box<DocumentDetailDto>,
+    NomEntity {
+        /// Complete resolved `.nom` entity detail.
+        detail: Box<EntityDetailDto>,
         /// Normalized relative vault path.
         relative_path: String,
     },
@@ -270,11 +270,11 @@ impl From<OpenedVaultFile> for OpenedVaultFileDto {
                 size_bytes,
                 title,
             },
-            OpenedVaultFile::NativeNom {
+            OpenedVaultFile::NomEntity {
                 detail,
                 relative_path,
-            } => Self::NativeNom {
-                detail: Box::new(DocumentDetailDto::from(*detail)),
+            } => Self::NomEntity {
+                detail: Box::new(EntityDetailDto::from(*detail)),
                 relative_path,
             },
             OpenedVaultFile::PluginHandled {
@@ -335,8 +335,8 @@ impl From<RawTextFileDetail> for RawTextFileDetailDto {
 pub struct RenamedFolderDto {
     /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
     pub folders: Vec<String>,
-    /// Number of indexed `.nom` documents whose relative paths updated inside the renamed subtree.
-    pub moved_document_count: usize,
+    /// Number of indexed `.nom` entities whose relative paths updated inside the renamed subtree.
+    pub moved_entity_count: usize,
     /// Normalized relative folder path after renaming.
     pub new_relative_path: String,
     /// Normalized relative folder path before renaming.
@@ -347,7 +347,7 @@ impl From<RenamedFolder> for RenamedFolderDto {
     fn from(renamed: RenamedFolder) -> Self {
         Self {
             folders: renamed.folders,
-            moved_document_count: renamed.moved_document_count,
+            moved_entity_count: renamed.moved_entity_count,
             new_relative_path: renamed.new_relative_path,
             old_relative_path: renamed.old_relative_path,
         }
@@ -386,8 +386,10 @@ impl From<VaultBinaryFile> for VaultBinaryFileDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultFileEntryDto {
-    /// Stable document ID when this entry is an indexed `.nom` file.
-    pub document_id: Option<String>,
+    /// Root `<entity_directive>` when this entry is an indexed `.nom` file.
+    pub entity_directive: Option<String>,
+    /// Stable 10-character Base62 entity ID when this entry is an indexed `.nom` file.
+    pub entity_id: Option<String>,
     /// Base file name without folder prefix.
     pub file_name: String,
     /// True when the file ends with `.nom`.
@@ -401,7 +403,8 @@ pub struct VaultFileEntryDto {
 impl From<VaultFileEntry> for VaultFileEntryDto {
     fn from(entry: VaultFileEntry) -> Self {
         Self {
-            document_id: entry.document_id,
+            entity_directive: entry.entity_directive,
+            entity_id: entry.entity_id,
             file_name: entry.file_name,
             is_nom: entry.is_nom,
             relative_path: entry.relative_path,

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::config_types::ConfigScope;
 use crate::error::CoreError;
-use crate::model::{DocumentKind, IndexStats};
+use crate::model::IndexStats;
 
 /// Maximum concurrent synchronous event subscribers registered on a single [`crate::CoreApi`].
 pub const MAX_EVENT_SUBSCRIBERS: usize = 64;
@@ -26,35 +26,35 @@ pub enum CoreEvent {
         /// Target configuration scope (`section` or `plugin`).
         scope: ConfigScope,
     },
-    /// A new `.nom` document was created and indexed.
-    DocumentCreated {
-        /// Stable path-independent document identifier.
-        document_id: String,
-        /// Created document classification (`note` or `template`).
-        kind: DocumentKind,
+    /// A new `.nom` entity was created and indexed.
+    EntityCreated {
+        /// Root `<entity_directive>` name of the created entity.
+        entity_directive: String,
+        /// Stable path-independent 10-character Base62 entity identifier.
+        entity_id: String,
         /// Normalized relative `.nom` file path inside the active vault.
         relative_path: String,
     },
-    /// A `.nom` document was deleted from disk and removed from the `SQLite` index.
-    DocumentDeleted {
-        /// Stable identifier of the deleted document.
-        document_id: String,
-        /// Normalized relative path previously occupied by the document.
+    /// A `.nom` entity was deleted from disk and removed from the `SQLite` index.
+    EntityDeleted {
+        /// Stable identifier of the deleted entity.
+        entity_id: String,
+        /// Normalized relative path previously occupied by the entity.
         relative_path: String,
     },
-    /// A `.nom` document was moved or renamed while preserving its stable identifier.
-    DocumentMoved {
-        /// Stable path-independent document identifier.
-        document_id: String,
+    /// A `.nom` entity was moved or renamed while preserving its stable identifier.
+    EntityMoved {
+        /// Stable path-independent entity identifier.
+        entity_id: String,
         /// Normalized relative path after moving.
         new_relative_path: String,
         /// Normalized relative path before moving.
         old_relative_path: String,
     },
-    /// An existing `.nom` document's content or metadata was saved and re-indexed.
-    DocumentUpdated {
-        /// Stable path-independent document identifier.
-        document_id: String,
+    /// An existing `.nom` entity's content or metadata was saved and re-indexed.
+    EntityUpdated {
+        /// Stable path-independent entity identifier.
+        entity_id: String,
         /// Normalized relative `.nom` file path inside the active vault.
         relative_path: String,
     },
@@ -138,10 +138,10 @@ impl CoreEvent {
     pub const fn event_type(&self) -> &'static str {
         match self {
             Self::ConfigChanged { .. } => "config_changed",
-            Self::DocumentCreated { .. } => "document_created",
-            Self::DocumentDeleted { .. } => "document_deleted",
-            Self::DocumentMoved { .. } => "document_moved",
-            Self::DocumentUpdated { .. } => "document_updated",
+            Self::EntityCreated { .. } => "entity_created",
+            Self::EntityDeleted { .. } => "entity_deleted",
+            Self::EntityMoved { .. } => "entity_moved",
+            Self::EntityUpdated { .. } => "entity_updated",
             Self::FolderCreated { .. } => "folder_created",
             Self::FolderRenamed { .. } => "folder_renamed",
             Self::IndexRebuilt { .. } => "index_rebuilt",
@@ -214,32 +214,34 @@ impl EventSubscriptionId {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExternalFileReconcileOutcome {
     /// A new external `.nom` file was parsed, indexed, and announced.
-    DocumentCreated {
-        /// Stable identifier of the discovered document.
-        document_id: String,
+    EntityCreated {
+        /// Root `<entity_directive>` of the discovered entity.
+        entity_directive: String,
+        /// Stable identifier of the discovered entity.
+        entity_id: String,
         /// Normalized relative `.nom` file path.
         relative_path: String,
     },
     /// A previously indexed `.nom` file disappeared from disk and was removed from the index.
-    DocumentDeleted {
-        /// Stable identifier of the removed document.
-        document_id: String,
+    EntityDeleted {
+        /// Stable identifier of the removed entity.
+        entity_id: String,
         /// Normalized relative `.nom` file path.
         relative_path: String,
     },
-    /// An existing document identifier appeared at a new `.nom` path and was updated in the index.
-    DocumentMoved {
-        /// Stable identifier of the relocated document.
-        document_id: String,
+    /// An existing entity identifier appeared at a new `.nom` path and was updated in the index.
+    EntityMoved {
+        /// Stable identifier of the relocated entity.
+        entity_id: String,
         /// Normalized relative path after relocation.
         new_relative_path: String,
         /// Normalized relative path before relocation.
         old_relative_path: String,
     },
-    /// An existing `.nom` document changed on disk and was re-indexed.
-    DocumentUpdated {
-        /// Stable identifier of the updated document.
-        document_id: String,
+    /// An existing `.nom` entity changed on disk and was re-indexed.
+    EntityUpdated {
+        /// Stable identifier of the updated entity.
+        entity_id: String,
         /// Normalized relative `.nom` file path.
         relative_path: String,
     },
@@ -443,7 +445,7 @@ struct EventSubscriber {
 mod tests {
     use super::*;
 
-    fn sample_document_and_log_events(stats: IndexStats) -> Vec<(CoreEvent, &'static str)> {
+    fn sample_entity_and_log_events(stats: IndexStats) -> Vec<(CoreEvent, &'static str)> {
         vec![
             (
                 CoreEvent::ConfigChanged {
@@ -453,34 +455,34 @@ mod tests {
                 "config_changed",
             ),
             (
-                CoreEvent::DocumentCreated {
-                    document_id: "doc-1".to_owned(),
-                    kind: DocumentKind::Note,
+                CoreEvent::EntityCreated {
+                    entity_directive: "record".to_owned(),
+                    entity_id: "4wElC0mE1a".to_owned(),
                     relative_path: "a.nom".to_owned(),
                 },
-                "document_created",
+                "entity_created",
             ),
             (
-                CoreEvent::DocumentDeleted {
-                    document_id: "doc-1".to_owned(),
+                CoreEvent::EntityDeleted {
+                    entity_id: "4wElC0mE1a".to_owned(),
                     relative_path: "a.nom".to_owned(),
                 },
-                "document_deleted",
+                "entity_deleted",
             ),
             (
-                CoreEvent::DocumentMoved {
-                    document_id: "doc-1".to_owned(),
+                CoreEvent::EntityMoved {
+                    entity_id: "4wElC0mE1a".to_owned(),
                     new_relative_path: "b.nom".to_owned(),
                     old_relative_path: "a.nom".to_owned(),
                 },
-                "document_moved",
+                "entity_moved",
             ),
             (
-                CoreEvent::DocumentUpdated {
-                    document_id: "doc-1".to_owned(),
+                CoreEvent::EntityUpdated {
+                    entity_id: "4wElC0mE1a".to_owned(),
                     relative_path: "b.nom".to_owned(),
                 },
-                "document_updated",
+                "entity_updated",
             ),
             (
                 CoreEvent::FolderCreated {
@@ -560,11 +562,11 @@ mod tests {
         let stats = IndexStats {
             block_count: 1,
             broken_link_count: 0,
-            document_count: 1,
+            entity_count: 1,
+            entity_counts_by_directive: std::collections::BTreeMap::new(),
             link_count: 0,
-            template_count: 0,
         };
-        let mut events = sample_document_and_log_events(stats);
+        let mut events = sample_entity_and_log_events(stats.clone());
         events.extend(sample_vault_and_file_events(stats));
         events
     }

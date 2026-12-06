@@ -5,8 +5,8 @@
 
 use serde::Serialize;
 use stratomicon_core::{
-    ConfigSectionSpec, FileHandlerSpec, PluginDescriptor, PluginPermission, RulesetDeclSpec,
-    SyncRuleSpec, UiSlotSpec, UiSpec,
+    BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginDescriptor,
+    PluginPermission, RulesetDeclSpec, SyncRuleSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
 };
 
 /// Serializable plugin metadata DTO returned by `list_plugins` and policy mutations.
@@ -15,12 +15,16 @@ use stratomicon_core::{
 pub struct PluginDescriptorDto {
     /// True when the plugin is currently active under user preference and trust policy.
     pub active: bool,
+    /// Declared `.nom` Top-Level Block Web Component handlers (`STRAT-PLUGIN 0.3.0`).
+    pub block_handlers: Vec<BlockHandlerSpec>,
     /// Declared `STRAT-CONFIG 0.8.0` configuration sections and tier policies.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Plugin description from `plugin.nom`.
     pub description: String,
     /// Persisted user enablement preference (`true` for mandatory Core plugins).
     pub enabled: bool,
+    /// Declared `.nom` root Entity Web Component handlers (`STRAT-PLUGIN 0.3.0`).
+    pub entity_handlers: Vec<EntityHandlerSpec>,
     /// Declared file handlers.
     pub file_handlers: Vec<FileHandlerSpec>,
     /// Stable lowercase plugin identifier.
@@ -53,6 +57,8 @@ pub struct PluginDescriptorDto {
     pub ui: Option<UiSpec>,
     /// Declared App Shell UI slot contributions.
     pub ui_slots: Vec<UiSlotSpec>,
+    /// Core-only starter vault seed `.nom` declarations (`STRAT-PLUGIN 0.3.0`).
+    pub vault_seeds: Vec<VaultSeedSpec>,
     /// Semantic version string.
     pub version: String,
     /// True when WASM is approved for this plugin (explicit opt-in for external plugins, implicit for Core WASM).
@@ -73,9 +79,11 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
     fn from(descriptor: PluginDescriptor) -> Self {
         Self {
             active: descriptor.active,
+            block_handlers: descriptor.block_handlers,
             config_sections: descriptor.config_sections,
             description: descriptor.description,
             enabled: descriptor.enabled,
+            entity_handlers: descriptor.entity_handlers,
             file_handlers: descriptor.file_handlers,
             id: descriptor.id,
             name: descriptor.name,
@@ -96,6 +104,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
             sync: descriptor.sync,
             ui: descriptor.ui,
             ui_slots: descriptor.ui_slots,
+            vault_seeds: descriptor.vault_seeds,
             version: descriptor.version,
             wasm_approved: descriptor.wasm_approved,
             wasm_artifact_available: descriptor.wasm_artifact_available,

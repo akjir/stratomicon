@@ -1,0 +1,22 @@
+NOM 1.0.0
+
+document 6tSkPr01aA 2026-12-06T12:00:00Z {
+    doc_spec 0.1.0
+    template 8tPlT4sK1b
+    tags "task" "core"
+
+    properties b1pR0p 2026-12-06T12:00:00Z {
+        status "done"
+        priority "high"
+        project "[[5cOrEdEs1g]]"
+    }
+
+    checklist b2sTp1 2026-12-06T12:00:00Z {
+        item true "Build single-pass `.nom` lexer, parser, and canonical serializer"
+        item true "Index entities, blocks, fields, and interlinks in `SQLite`"
+    }
+
+    text b3nOt1 2026-12-06T12:00:00Z {
+        body "Completed for `NOM 1.0.0`. Linked from [[5cOrEdEs1g:b3tSk1]]."
+    }
+}

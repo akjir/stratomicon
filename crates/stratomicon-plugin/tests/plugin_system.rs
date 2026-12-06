@@ -168,7 +168,7 @@ fn file_classifier_routes_all_four_dispatch_paths_accurately() {
 const TIERTASK_EXTERNAL_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 1tIeRtAsK1 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id tiertask
     name "TierTask sync"
     version 0.2.0
@@ -312,7 +312,7 @@ fn sync_rule_resolution_returns_pdf_binary_atomic_keep_both_and_handler_preceden
         r#"NOM 1.0.0
 
 plugin 2eXtPdF001 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id aaa-external-pdf
     name "External PDF"
     version 1.0.0
@@ -344,7 +344,7 @@ plugin 2eXtPdF001 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 3pRoPdF001 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id pro-pdf
     name "Pro PDF"
     version 1.0.0
@@ -472,7 +472,7 @@ fn external_plugin_cannot_spoof_core_origin() {
         r#"NOM 1.0.0
 
 plugin 4sPoOfEd01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id spoofed
     name "Spoofed"
     version 0.1.0
@@ -496,7 +496,7 @@ fn registry_enforces_config_read_and_write_permissions() {
         r#"NOM 1.0.0
 
 plugin 5rEaDeR001 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id reader-only
     name "Reader only"
     version 0.1.0
@@ -532,7 +532,7 @@ plugin 5rEaDeR001 2026-12-06T00:00:00Z {
 const ALL_UI_SLOT_REGIONS_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 6aPpBaSe01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id app-base
     name "Workspace"
     version 0.1.0
@@ -675,7 +675,7 @@ fn manifest_enforces_ui_slot_uniqueness_and_exact_capacity_bounds() {
         r#"NOM 1.0.0
 
 plugin 7dUpSlOt01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id dup-slots
     name "Dup"
     version 0.1.0
@@ -701,7 +701,7 @@ plugin 7dUpSlOt01 2026-12-06T00:00:00Z {
     ));
 
     let mut at_limit = String::from(
-        "NOM 1.0.0\n\nplugin 7lImIt0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id limit\n    name \"Limit\"\n    version 0.1.0\n    origin external\n",
+        "NOM 1.0.0\n\nplugin 7lImIt0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id limit\n    name \"Limit\"\n    version 0.1.0\n    origin external\n",
     );
     for index in 0..MAX_MANIFEST_UI_SLOTS {
         let _ = writeln!(
@@ -719,7 +719,7 @@ plugin 7dUpSlOt01 2026-12-06T00:00:00Z {
     );
 
     let mut over_limit = String::from(
-        "NOM 1.0.0\n\nplugin 7oVeRlIm01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id over\n    name \"Over\"\n    version 0.1.0\n    origin external\n",
+        "NOM 1.0.0\n\nplugin 7oVeRlIm01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id over\n    name \"Over\"\n    version 0.1.0\n    origin external\n",
     );
     for index in 0..=MAX_MANIFEST_UI_SLOTS {
         let _ = writeln!(
@@ -742,7 +742,7 @@ fn external_plugin_cannot_declare_required_true() {
         r#"NOM 1.0.0
 
 plugin 8eXtReQ001 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id ext-required
     name "External required"
     version 0.1.0
@@ -911,12 +911,12 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     fs::create_dir_all(&utility_dir).expect("create utility dir");
     fs::write(
         future_app_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 9fUtUrE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id app-future\n    name \"Future app\"\n    version 0.1.0\n    origin core\n}\n",
+        "NOM 1.0.0\n\nplugin 9fUtUrE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id app-future\n    name \"Future app\"\n    version 0.1.0\n    origin core\n}\n",
     )
     .expect("write future app manifest");
     fs::write(
         utility_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 9tOoLhElP1 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id tool-helper\n    name \"Tool helper\"\n    version 0.1.0\n    origin core\n}\n",
+        "NOM 1.0.0\n\nplugin 9tOoLhElP1 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id tool-helper\n    name \"Tool helper\"\n    version 0.1.0\n    origin core\n}\n",
     )
     .expect("write tool manifest");
 
@@ -952,7 +952,7 @@ fn settings_ui_slot_region_parses_for_core_and_external_plugins() {
         r#"NOM 1.0.0
 
 plugin 1sEtTiNgS1 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id custom-settings
     name "Custom settings"
     version 0.1.0
@@ -990,7 +990,7 @@ fn ui_plugin_manifest_parses_without_explicit_ui_slots_or_tag_name() {
         r#"NOM 1.0.0
 
 plugin 2iMpLiCiT1 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id implicit-tool
     name "Implicit tool"
     version 0.1.0
@@ -1015,7 +1015,7 @@ plugin 2iMpLiCiT1 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 3bAdHaNdL1 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id bad-handler
     name "Bad handler"
     version 0.1.0
@@ -1048,7 +1048,7 @@ fn core_plugin_declares_ribbon_bottom_and_log_permissions() {
         r#"NOM 1.0.0
 
 plugin 4aPpLoG001 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id app-log
     name "Diagnostic logs"
     version 0.1.0
@@ -1100,7 +1100,7 @@ fn external_plugins_cannot_declare_ribbon_bottom_or_log_permissions() {
             r#"NOM 1.0.0
 
 plugin 5sNeAkYb01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id sneaky-bottom
     name "Sneaky bottom"
     version 0.1.0
@@ -1123,7 +1123,7 @@ plugin 5sNeAkYb01 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 5sNeAkYr01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id sneaky-log-reader
     name "Sneaky reader"
     version 0.1.0
@@ -1137,7 +1137,7 @@ plugin 5sNeAkYr01 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 5sNeAkYm01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id sneaky-log-manager
     name "Sneaky manager"
     version 0.1.0
@@ -1162,7 +1162,7 @@ plugin 5sNeAkYm01 2026-12-06T00:00:00Z {
 fn wasm_mode_manifest(id: &str, origin: &str, required: bool, mode_line: &str) -> String {
     let required_line = if required { "    required true\n" } else { "" };
     format!(
-        "NOM 1.0.0\n\nplugin 6wAsMmOdE1 2026-12-06T00:00:00Z {{\n    plugin_spec 0.2.0\n    id {id}\n    name \"WASM mode test\"\n    version 0.1.0\n    origin {origin}\n{required_line}    permissions wasm:execute\n\n    wasm wasm-main 2026-12-06T00:00:00Z {{\n        path \"mod.wasm\"\n{mode_line}    }}\n}}\n"
+        "NOM 1.0.0\n\nplugin 6wAsMmOdE1 2026-12-06T00:00:00Z {{\n    plugin_spec 0.3.0\n    id {id}\n    name \"WASM mode test\"\n    version 0.1.0\n    origin {origin}\n{required_line}    permissions wasm:execute\n\n    wasm wasm-main 2026-12-06T00:00:00Z {{\n        path \"mod.wasm\"\n{mode_line}    }}\n}}\n"
     )
 }
 
@@ -1305,7 +1305,7 @@ fn external_policy_and_required_wasm_auto_disable_enforce_clean_activation_bound
         r#"NOM 1.0.0
 
 plugin 7wAsMcOrE1 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id wasm-core-tool
     name "WASM core tool"
     version 0.1.0
@@ -1332,7 +1332,7 @@ plugin 7wAsMcOrE1 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 7eXtScRp01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id ext-script
     name "External script"
     version 0.1.0
@@ -1498,7 +1498,7 @@ fn registry_matches_active_handlers_and_resolves_explicit_plugin_overrides() {
         r#"NOM 1.0.0
 
 plugin 8aLtPdF001 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id alt-pdf
     name "Alt PDF Viewer"
     version 0.1.0
@@ -1592,7 +1592,7 @@ fn sync_rules_require_sync_rules_permission() {
         r#"NOM 1.0.0
 
 plugin 9sIlEnTs01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id silent-sync
     name "Silent sync"
     version 0.1.0
@@ -1636,7 +1636,7 @@ fn external_wasm_approval_rejects_core_plugins_and_tracks_explicit_approval() {
         r#"NOM 1.0.0
 
 plugin 1cOrEpDf01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id core-pdf
     name "Core PDF"
     version 0.1.0
@@ -1657,7 +1657,7 @@ plugin 1cOrEpDf01 2026-12-06T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 1eXtWaSm02 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id ext-wasm
     name "External WASM"
     version 0.1.0
@@ -1736,7 +1736,7 @@ fn config_section_tier_policy_and_active_rulesets_respect_activation_lifecycle()
         r#"NOM 1.0.0
 
 plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id board-view
     name "Board view"
     version 0.1.0
@@ -1815,4 +1815,118 @@ plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
         .read_active_plugin_rulesets()
         .expect("disabled plugin rulesets excluded")
         .is_empty());
+}
+
+#[test]
+fn strat_plugin_0_3_0_resolves_entity_and_block_handlers_and_core_seeds_deterministically() {
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .load_core_plugins_dir(&core_plugins_dir())
+        .expect("bundled core plugins must load under plugin_spec 0.3.0");
+
+    let doc_handler = registry
+        .resolve_entity_handler("document")
+        .expect("app-base must resolve document entity_handler");
+    assert_eq!(doc_handler.plugin_id, "app-base");
+    assert_eq!(doc_handler.tag_name, "stratomicon-document-view");
+    assert_eq!(doc_handler.ui_entry, "ui/app-base.js");
+
+    let text_handler = registry
+        .resolve_block_handler("document", "text")
+        .expect("app-base must resolve text block_handler on document");
+    assert_eq!(text_handler.plugin_id, "app-base");
+    assert_eq!(text_handler.tag_name, "stratomicon-text-block");
+    assert!(text_handler.explicit_match);
+
+    let tpl_callout = registry
+        .resolve_block_handler("template", "callout")
+        .expect("app-base must resolve callout block_handler on template");
+    assert_eq!(tpl_callout.tag_name, "stratomicon-callout-block");
+
+    let core_seeds = registry
+        .read_active_core_vault_seeds()
+        .expect("app-base core vault seeds must load");
+    assert_eq!(core_seeds.len(), 6, "app-base ships 6 starter seeds");
+    assert!(core_seeds
+        .iter()
+        .any(|seed| seed.target == "Welcome to Stratomicon.nom"));
+    assert!(core_seeds
+        .iter()
+        .any(|seed| seed.target == "templates/Task.nom"));
+
+    // Verify deterministic precedence: explicit applies_to > wildcard *, higher priority, Core > External.
+    let ext_wild = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9eXtWlD001 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id acme
+    name "Acme"
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/acme.js"
+    }
+
+    block_handler bh-card 2026-12-06T00:00:00Z {
+        directive acme_card
+        applies_to *
+        tag_name acme-card-generic
+        priority 200
+    }
+}
+"#,
+    )
+    .expect("wildcard external manifest must parse");
+
+    let core_override = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9cOrOvR002 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id core-override
+    name "Core override"
+    version 0.1.0
+    origin core
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/override.js"
+    }
+
+    block_handler bh-card-doc 2026-12-06T00:00:00Z {
+        directive acme_card
+        applies_to document
+        tag_name core-card-doc
+        priority 50
+    }
+}
+"#,
+    )
+    .expect("explicit core override manifest must parse");
+
+    registry
+        .register_plugin(ext_wild, PluginOrigin::External, None, None)
+        .expect("register external");
+    registry
+        .register_plugin(core_override, PluginOrigin::Core, None, None)
+        .expect("register core override");
+
+    // External inactive before allow_external_plugins -> wildcard on template is None.
+    assert!(registry
+        .resolve_block_handler("template", "acme_card")
+        .is_none());
+
+    registry.set_allow_external_plugins(true);
+    let resolved_template = registry
+        .resolve_block_handler("template", "acme_card")
+        .expect("wildcard handler must match template");
+    assert_eq!(resolved_template.tag_name, "acme-card-generic");
+    assert!(!resolved_template.explicit_match);
+
+    let resolved_document = registry
+        .resolve_block_handler("document", "acme_card")
+        .expect("explicit applies_to must outrank higher-priority wildcard");
+    assert_eq!(resolved_document.tag_name, "core-card-doc");
+    assert!(resolved_document.explicit_match);
 }

@@ -10,8 +10,18 @@ import test from "node:test";
 
 import { mountApp as mountShellApp } from "../../frontend/app.js";
 import * as appBasePluginModule from "../../plugins/core/app-base/ui/app-base.js";
-import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
-import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import {
+    CORE_DESIGN_ENTITY_ID,
+    TASK_TEMPLATE_ENTITY_ID,
+    WELCOME_ENTITY_ID,
+    createFakeTransport,
+    mountApp,
+} from "./helpers/app_base_harness.mjs";
+import {
+    MockElement,
+    createMockDocumentFromIndexHtml,
+    flushMicrotasks,
+} from "./helpers/mock_dom.mjs";
 
 test("Obsidian-style tabs, file tree, history navigation, and quick switcher manage multi-document workflow", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
@@ -55,17 +65,17 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         await flushMicrotasks();
 
         assert.equal(switcherOverlay.hidden, true);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(documentObject.getElementById("workspace-body").hidden, false);
 
-        // 4. Navigating to another document inside tab 2 enables Back/Forward history
+        // 4. Navigating to another entity inside tab 2 enables Back/Forward history
         const templateFileButton = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
             .find((button) => button.textContent.includes("Structured task"));
         templateFileButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "tpl-task");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, TASK_TEMPLATE_ENTITY_ID);
 
         const backButton = documentObject.getElementById("history-back-button");
         const forwardButton = documentObject.getElementById("history-forward-button");
@@ -74,14 +84,14 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
 
         backButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(forwardButton.disabled, false);
 
         forwardButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "tpl-task");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, TASK_TEMPLATE_ENTITY_ID);
 
-        // 5. Closing active tab returns to tab 1 (doc-welcome)
+        // 5. Closing active tab returns to tab 1 (WELCOME_ENTITY_ID)
         const activeCloseButton = documentObject
             .getElementById("tab-strip")
             .querySelector(".workspace-tab-active")
@@ -89,7 +99,7 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         activeCloseButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 1);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
         // 6. Ctrl+Click on a file in the tree opens it in a new tab while preserving tab 1's view mode
         documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
@@ -103,12 +113,12 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         ctrlClickTarget.dispatchEvent({ ctrlKey: true, type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 2);
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(documentObject.getElementById("display-pane").hidden, false);
 
         documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab-button")[0].dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
         assert.equal(documentObject.getElementById("raw-pane").hidden, false);
 
         // 7. Collapse/expand all folders toggles nested file visibility cleanly
@@ -174,10 +184,9 @@ test("sidepanel creates empty folders and new empty files and custom context men
             .dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.createDocument.length, 1);
-        assert.equal(transport.calls.createDocument[0].kind, "note");
-        assert.equal(transport.calls.createDocument[0].templateId, null);
-        assert.equal(transport.calls.createDocument[0].relativePath, "Untitled.nom");
+        assert.equal(transport.calls.createEntity.length, 1);
+        assert.equal(transport.calls.createEntity[0].directive, "document");
+        assert.equal(transport.calls.createEntity[0].relativePath, "Untitled.nom");
         assert.equal(
             documentObject.getElementById("display-blocks").querySelectorAll(".block-card").length,
             0,
@@ -222,14 +231,14 @@ test("sidepanel creates empty folders and new empty files and custom context men
         await flushMicrotasks();
 
         assert.equal(menu.hidden, true, "Selecting a context menu action must close the menu");
-        assert.equal(transport.calls.createDocument.length, 2);
-        assert.equal(transport.calls.createDocument[1].relativePath, "projects/Untitled.nom");
+        assert.equal(transport.calls.createEntity.length, 2);
+        assert.equal(transport.calls.createEntity[1].relativePath, "projects/Untitled.nom");
 
         // 4. Right-click on a file item in the sidepanel -> "Open in new tab"
         const welcomeTreeItem = documentObject
             .getElementById("document-list")
             .querySelectorAll(".tree-file-item")
-            .find((button) => button.dataset.docId === "doc-welcome");
+            .find((button) => button.dataset.entityId === WELCOME_ENTITY_ID);
         assert.ok(welcomeTreeItem);
         const fileContextEvent = welcomeTreeItem.dispatchEvent({
             clientX: 160,
@@ -247,7 +256,7 @@ test("sidepanel creates empty folders and new empty files and custom context men
             documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length,
             2
         );
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
         // 5. Right-click on active workspace tab -> "Close other tabs"
         const activeTab = documentObject
@@ -269,7 +278,7 @@ test("sidepanel creates empty folders and new empty files and custom context men
             documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab").length,
             1
         );
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-welcome");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
 
         // 6. Right-click on a block card -> Display omits edit actions; Edit exposes block edit actions
         const firstBlockCard = documentObject
@@ -598,7 +607,14 @@ test("app-base places exactly one app icon in the ribbon while keeping system ri
     };
     const app = mountShellApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        globalObject: {
+            HTMLElement: MockElement,
+            addEventListener() {},
+            customElements: doc.customElements,
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
         importPluginModule: async (url) => {
             if (typeof url === "string" && url.endsWith("/app-base/ui/app-base.js")) {
                 return appBasePluginModule;
@@ -682,7 +698,7 @@ test("app-base places exactly one app icon in the ribbon while keeping system ri
         // Clicking app-base's ribbon icon returns to the tabbed Workspace viewport.
         doc.getElementById("ribbon-workspace-button").dispatchEvent({ type: "click" });
         assert.equal(doc.getElementById("titlebar-tabs-group").hidden, false);
-        assert.equal(doc.getElementById("doc-id-badge").textContent, "doc-welcome");
+        assert.equal(doc.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
         assert.equal(doc.getElementById("ribbon-workspace-button").getAttribute("aria-pressed"), "true");
         assert.equal(
             doc.getElementById("ribbon-actions").querySelector('[data-ribbon-action-id="tasks"]').getAttribute("aria-pressed"),
@@ -714,15 +730,17 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
 
         // 1. Clicking first outline item highlights it in both outline and viewport.
         initialItems[0].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         let currentItems = outlineList.querySelectorAll(".outline-item");
         assert.equal(currentItems[0].classList.contains("outline-item-active"), true);
         assert.equal(currentItems[0].getAttribute("aria-pressed"), "true");
         let highlightedCards = displayBlocks.querySelectorAll(".block-card-highlighted");
         assert.equal(highlightedCards.length, 1);
-        assert.equal(highlightedCards[0].dataset.blockId, "blk-props");
+        assert.equal(highlightedCards[0].dataset.blockId, "pRp1");
 
         // 2. Clicking a different outline item moves the highlight to the second block.
         currentItems[1].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         currentItems = outlineList.querySelectorAll(".outline-item");
         assert.equal(currentItems[0].classList.contains("outline-item-active"), false);
         assert.equal(currentItems[0].getAttribute("aria-pressed"), "false");
@@ -730,7 +748,7 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
         assert.equal(currentItems[1].getAttribute("aria-pressed"), "true");
         highlightedCards = displayBlocks.querySelectorAll(".block-card-highlighted");
         assert.equal(highlightedCards.length, 1);
-        assert.equal(highlightedCards[0].dataset.blockId, "blk-intro");
+        assert.equal(highlightedCards[0].dataset.blockId, "tXt1");
 
         // 3. Clicking the highlighted outline item again toggles the highlight off without scrolling.
         let scrollQueryCount = 0;
@@ -742,6 +760,7 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
             return originalQuerySelector(selector);
         };
         currentItems[1].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         currentItems = outlineList.querySelectorAll(".outline-item");
         assert.equal(currentItems[1].classList.contains("outline-item-active"), false);
         assert.equal(currentItems[1].getAttribute("aria-pressed"), "false");
@@ -750,9 +769,11 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
 
         // Re-clicking selects again and triggers viewport scrolling.
         currentItems[1].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         assert.equal(scrollQueryCount, 1, "re-selecting an outline item must scroll to the block");
         currentItems = outlineList.querySelectorAll(".outline-item");
         currentItems[1].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         assert.equal(scrollQueryCount, 1, "toggling off again must not scroll");
         assert.equal(displayBlocks.querySelector(".block-card-highlighted"), null);
 

@@ -248,6 +248,38 @@ impl CompiledRegistry {
         &self.sub_block_rules
     }
 
+    /// Returns all active [`BlockRule`]s eligible inside `entity_directive` in deterministic directive order.
+    ///
+    /// Explicit rules targeting `entity_directive` shadow wildcard (`*`) rules for the same directive.
+    /// When `entity_directive` resolves to a `blocks closed` [`EntityRule`], only explicitly listed
+    /// `allow_block` directives are returned (`STRAT-RULESET-014`).
+    #[must_use]
+    pub fn block_rules_for_entity(&self, entity_directive: &str) -> Vec<&BlockRule> {
+        let entity_rule = self.entity_rule(entity_directive);
+        let closed = entity_rule.is_some_and(|rule| rule.blocks_mode() == BlocksMode::Closed);
+        let mut by_directive: BTreeMap<&str, &BlockRule> = BTreeMap::new();
+
+        if !closed {
+            for (block_dir, &idx) in &self.block_wildcard_index {
+                if let Some(rule) = self.block_rules.get(idx) {
+                    by_directive.insert(block_dir.as_str(), rule);
+                }
+            }
+        }
+        if let Some(explicit_map) = self.block_explicit_index.get(entity_directive) {
+            for (block_dir, &idx) in explicit_map {
+                let allowed = !closed
+                    || entity_rule.is_some_and(|entity| entity.allows_block(block_dir.as_str()));
+                if allowed {
+                    if let Some(rule) = self.block_rules.get(idx) {
+                        by_directive.insert(block_dir.as_str(), rule);
+                    }
+                }
+            }
+        }
+        by_directive.into_values().collect()
+    }
+
     /// Looks up the active [`EntityRule`] for `directive`, if any.
     #[must_use]
     pub fn entity_rule(&self, directive: &str) -> Option<&EntityRule> {
@@ -325,6 +357,44 @@ impl CompiledRegistry {
             }
         }
         None
+    }
+
+    /// Returns all active [`SubBlockRule`]s eligible inside `(parent_owner_namespace, parent_directive)`
+    /// in deterministic directive order, applying priority private > global explicit > wildcard (`*`).
+    #[must_use]
+    pub fn sub_block_rules_for_parent(
+        &self,
+        parent_owner_namespace: &str,
+        parent_directive: &str,
+        allow_wildcard: bool,
+    ) -> Vec<&SubBlockRule> {
+        let mut by_directive: BTreeMap<&str, &SubBlockRule> = BTreeMap::new();
+        if allow_wildcard {
+            for (child_dir, &idx) in &self.sub_block_global_wildcard {
+                if let Some(rule) = self.sub_block_rules.get(idx) {
+                    by_directive.insert(child_dir.as_str(), rule);
+                }
+            }
+        }
+        if let Some(explicit_map) = self.sub_block_global_explicit.get(parent_directive) {
+            for (child_dir, &idx) in explicit_map {
+                if let Some(rule) = self.sub_block_rules.get(idx) {
+                    by_directive.insert(child_dir.as_str(), rule);
+                }
+            }
+        }
+        if let Some(private_map) = self
+            .sub_block_private_explicit
+            .get(parent_owner_namespace)
+            .and_then(|by_parent| by_parent.get(parent_directive))
+        {
+            for (child_dir, &idx) in private_map {
+                if let Some(rule) = self.sub_block_rules.get(idx) {
+                    by_directive.insert(child_dir.as_str(), rule);
+                }
+            }
+        }
+        by_directive.into_values().collect()
     }
 
     /// Returns metadata for every active ruleset compiled into this registry.

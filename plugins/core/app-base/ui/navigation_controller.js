@@ -7,7 +7,7 @@
  */
 
 import { buildTabMenuItems } from "./context_menu_items.js";
-import { cloneDocument } from "./editor_model.js";
+import { cloneNomFile } from "./editor_model.js";
 import { isRawModeLocked } from "./raw_editor.js";
 import {
     extractVaultFileName,
@@ -27,10 +27,10 @@ import {
     getPaneTabs,
     moveTabBetweenPanes,
     navigateTabHistory,
-    openDocumentInWorkspace,
+    openEntityInWorkspace,
     openNewEmptyTab,
     openVaultFileInWorkspace,
-    removeDocumentFromWorkspace,
+    removeEntityFromWorkspace,
     setActiveTabEditMode,
     setActiveTabRawMode,
     splitPaneWithTab,
@@ -56,7 +56,7 @@ import {
  */
 export function createNavigationController(runtime, controllers) {
     return {
-        deleteDocumentById: (targetId) => deleteDocumentById(runtime, controllers, targetId),
+        deleteEntityById: (targetId) => deleteEntityById(runtime, controllers, targetId),
         handleActivateTab: (paneId, tabId) => handleActivateTab(runtime, controllers, paneId, tabId),
         handleCloseOtherTabs: (paneId, keepTabId) =>
             handleCloseOtherTabs(runtime, controllers, paneId, keepTabId),
@@ -83,8 +83,8 @@ export function createNavigationController(runtime, controllers) {
             loadActiveTabFromBackend(runtime, controllers, paneId, announceBlock),
         loadVaultFileIntoActiveTab: (relativePath, paneId) =>
             loadVaultFileIntoActiveTab(runtime, controllers, relativePath, paneId),
-        openDocumentById: (documentId, blockId, openOptions = {}) =>
-            openDocumentById(runtime, controllers, documentId, blockId, openOptions),
+        openEntityById: (entityId, blockId, openOptions = {}) =>
+            openEntityById(runtime, controllers, entityId, blockId, openOptions),
         openExternalVaultFile: (relativePath) =>
             openExternalVaultFile(runtime, controllers, relativePath),
         openVaultFileByPath: (relativePath, openOptions = {}) =>
@@ -128,19 +128,19 @@ function buildExternalFallbackFile(opened) {
 /**
  * Maps one pane's internal workspace tab records into Shell Titlebar tab descriptors.
  * @param {Array<WorkspaceTab>} tabs Ordered pane tabs.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
+ * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
  * @returns {Array<ShellTabDescriptor>}
  */
-function buildShellTabDescriptors(tabs, documentLookup) {
+function buildShellTabDescriptors(tabs, entityLookup) {
     return tabs.map((tab) => {
-        const summary = tab.documentId ? documentLookup.get(tab.documentId) ?? null : null;
+        const summary = tab.entityId ? entityLookup.get(tab.entityId) ?? null : null;
         const vaultFileLabel = tab.vaultFilePath
             ? splitFileNameStemExtension(extractVaultFileName(tab.vaultFilePath)).displayName ||
               tab.vaultFilePath
             : null;
         const title = summary
             ? summary.titlePlain || summary.id
-            : vaultFileLabel ?? tab.documentId ?? "New tab";
+            : vaultFileLabel ?? tab.entityId ?? "New tab";
         return {
             id: tab.id,
             title,
@@ -150,7 +150,7 @@ function buildShellTabDescriptors(tabs, documentLookup) {
 }
 
 /**
- * Resets document-specific editor state when switching onto an empty workspace tab in `paneId`.
+ * Resets entity-specific editor state when switching onto an empty workspace tab in `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
@@ -159,15 +159,18 @@ function clearEmptyTabWorkspaceState(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
     controllers.save.clearAutoSaveTimer(pane.paneId);
     controllers.save.clearRawValidationTimer(pane.paneId);
+    controllers.renderer.disposeActiveDisplayView(pane.paneId);
     runtime.autocomplete.close();
     pane.activeDetail = null;
     pane.activeInvalidNom = null;
+    pane.activeLayer2Validation = null;
     pane.activeNomDiagnostic = null;
-    pane.draftDocument = null;
+    pane.activeRulesetErrors = [];
+    pane.draftFile = null;
     pane.draftTitle = null;
     pane.highlightedBlockId = null;
     pane.inlineTarget = null;
-    pane.inlineOriginDocument = null;
+    pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
     pane.lastSavedRawSource = "";
     pane.editMode = false;
@@ -203,13 +206,13 @@ function collapseSplitInShell(runtime, controllers, promotedRightToLeft) {
 }
 
 /**
- * Deletes a `.nom` document by stable ID and updates open tabs across both panes and explorer state.
+ * Deletes a `.nom` entity by stable ID and updates open tabs across both panes and explorer state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {string} targetId Stable document ID to delete.
+ * @param {string} targetId Stable entity ID to delete.
  * @returns {Promise<void>}
  */
-async function deleteDocumentById(runtime, controllers, targetId) {
+async function deleteEntityById(runtime, controllers, targetId) {
     const { state, transport } = runtime;
     if (!targetId) {
         return;
@@ -217,14 +220,17 @@ async function deleteDocumentById(runtime, controllers, targetId) {
     controllers.save.clearAutoSaveTimer("all");
     await controllers.save.waitForInFlightSave();
     try {
-        state.stats = await transport.deleteDocument(targetId);
+        state.stats = await transport.deleteEntity(targetId);
         controllers.save.refreshStatsBar();
         for (const pane of [runtime.panes.left, runtime.panes.right]) {
-            if (pane.activeDetail?.document?.id === targetId) {
+            if (pane.activeDetail?.file.entity.id === targetId) {
+                controllers.renderer.disposeActiveDisplayView(pane.paneId);
                 pane.activeDetail = null;
-                pane.draftDocument = null;
+                pane.activeLayer2Validation = null;
+                pane.activeRulesetErrors = [];
+                pane.draftFile = null;
                 pane.inlineTarget = null;
-                pane.inlineOriginDocument = null;
+                pane.inlineOriginFile = null;
                 pane.inlineAutoSaved = false;
             }
             if (pane.viewport) {
@@ -232,7 +238,7 @@ async function deleteDocumentById(runtime, controllers, targetId) {
                 pane.viewport.deleteDocButton.hidden = false;
             }
         }
-        const removed = removeDocumentFromWorkspace(state.workspace, targetId);
+        const removed = removeEntityFromWorkspace(state.workspace, targetId);
         await controllers.save.refreshCatalogAndStats();
         if (removed.collapsedSplit) {
             collapseSplitInShell(runtime, controllers, removed.promotedRightToLeft);
@@ -267,15 +273,18 @@ function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
     const { autocomplete, state } = runtime;
     controllers.save.clearAutoSaveTimer(pane.paneId);
     controllers.save.clearRawValidationTimer(pane.paneId);
+    controllers.renderer.disposeActiveDisplayView(pane.paneId);
     controllers.renderer.disposeActivePluginHost(pane.paneId);
     autocomplete.close();
     pane.activeDetail = null;
+    pane.activeLayer2Validation = null;
+    pane.activeRulesetErrors = [];
     pane.activeVaultFile = null;
     pane.rawTextEditor = null;
-    pane.draftDocument = null;
+    pane.draftFile = null;
     pane.draftTitle = null;
     pane.inlineTarget = null;
-    pane.inlineOriginDocument = null;
+    pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
     pane.highlightedBlockId = null;
     pane.activeInvalidNom = opened;
@@ -303,7 +312,7 @@ function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
 }
 
 /**
- * Activates a non-`.nom` vault file view in `paneId` and clears any `.nom` document draft state.
+ * Activates a non-`.nom` vault file view in `paneId` and clears any `.nom` entity draft state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {ViewportPaneId} paneId Target pane ID.
@@ -314,14 +323,17 @@ function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
     const { autocomplete, state } = runtime;
     controllers.save.clearAutoSaveTimer(pane.paneId);
     controllers.save.clearRawValidationTimer(pane.paneId);
+    controllers.renderer.disposeActiveDisplayView(pane.paneId);
     autocomplete.close();
     pane.activeDetail = null;
     pane.activeInvalidNom = null;
+    pane.activeLayer2Validation = null;
     pane.activeNomDiagnostic = null;
-    pane.draftDocument = null;
+    pane.activeRulesetErrors = [];
+    pane.draftFile = null;
     pane.draftTitle = null;
     pane.inlineTarget = null;
-    pane.inlineOriginDocument = null;
+    pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
     pane.highlightedBlockId = null;
     pane.activeVaultFile = opened;
@@ -540,8 +552,8 @@ async function handleNavigateHistory(runtime, controllers, delta, paneId) {
     if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
         return;
     }
-    const targetDocumentId = navigateTabHistory(runtime.state.workspace, delta, pane.paneId);
-    if (targetDocumentId !== null) {
+    const targetEntityId = navigateTabHistory(runtime.state.workspace, delta, pane.paneId);
+    if (targetEntityId !== null) {
         await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
     }
 }
@@ -555,11 +567,11 @@ async function handleNavigateHistory(runtime, controllers, delta, paneId) {
  * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  */
 function handleNavigateLink(runtime, controllers, targetId, blockId, paneId) {
-    if (!runtime.state.documentLookup.has(targetId)) {
+    if (!runtime.state.entityLookup.has(targetId)) {
         controllers.save.setNotice(`Unresolved interlink target: ${targetId}.`, "error");
         return;
     }
-    void openDocumentById(runtime, controllers, targetId, blockId, { paneId });
+    void openEntityById(runtime, controllers, targetId, blockId, { paneId });
 }
 
 /**
@@ -721,25 +733,27 @@ async function loadActiveTabFromBackend(runtime, controllers, paneId, announceBl
     pane.activeVaultFile = null;
     pane.rawTextEditor = null;
 
-    if (activeTab === null || activeTab.documentId === null) {
+    if (activeTab === null || activeTab.entityId === null) {
         clearEmptyTabWorkspaceState(runtime, controllers, pane.paneId);
         return;
     }
 
     try {
-        const detail = await transport.getDocument(activeTab.documentId);
+        const detail = await transport.getEntity(activeTab.entityId);
         controllers.save.clearAutoSaveTimer(pane.paneId);
         controllers.save.clearRawValidationTimer(pane.paneId);
         autocomplete.close();
         pane.activeDetail = detail;
         pane.activeInvalidNom = null;
         pane.activeNomDiagnostic = null;
-        pane.draftDocument = cloneDocument(detail.document);
+        pane.activeLayer2Validation = detail.validation ?? null;
+        pane.activeRulesetErrors = detail.rulesetErrors ?? [];
+        pane.draftFile = cloneNomFile(detail.file);
         pane.highlightedBlockId = activeTab.highlightedBlockId;
         pane.editMode = Boolean(activeTab.editMode);
         pane.rawMode = Boolean(activeTab.rawMode);
         pane.inlineTarget = null;
-        pane.inlineOriginDocument = null;
+        pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
         controllers.reactive.hideExternalChangeBanner(pane.paneId);
         if (pane.viewport) {
@@ -758,22 +772,22 @@ async function loadActiveTabFromBackend(runtime, controllers, paneId, announceBl
             controllers.explorer.scrollToBlock(activeTab.highlightedBlockId, pane.paneId);
             if (announceBlock) {
                 controllers.save.setNotice(
-                    `Opened ${detail.document.id}#${activeTab.highlightedBlockId}.`,
+                    `Opened ${detail.file.entity.id}:${activeTab.highlightedBlockId}.`,
                     "info"
                 );
             }
         }
     } catch (error) {
         const fallbackPath =
-            state.documentLookup.get(activeTab.documentId)?.relativePath ??
-            (pane.activeDetail?.document?.id === activeTab.documentId
+            state.entityLookup.get(activeTab.entityId)?.relativePath ??
+            (pane.activeDetail?.file.entity.id === activeTab.entityId
                 ? pane.activeDetail.relativePath
                 : null);
         if (fallbackPath !== null && typeof transport.openVaultFile === "function") {
             try {
                 const opened = await transport.openVaultFile(fallbackPath);
                 if (opened.kind === "invalid_nom") {
-                    activeTab.documentId = null;
+                    activeTab.entityId = null;
                     activeTab.vaultFilePath = opened.relativePath;
                     activeTab.rawMode = true;
                     displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened);
@@ -802,8 +816,8 @@ async function loadVaultFileIntoActiveTab(runtime, controllers, relativePath, pa
     }
     try {
         const opened = await runtime.transport.openVaultFile(relativePath);
-        if (opened.kind === "native_nom") {
-            await openDocumentById(runtime, controllers, opened.detail.document.id, null, {
+        if (opened.kind === "nom_entity") {
+            await openEntityById(runtime, controllers, opened.detail.file.entity.id, null, {
                 paneId: pane.paneId,
             });
             return;
@@ -837,15 +851,15 @@ async function loadVaultFileIntoActiveTab(runtime, controllers, relativePath, pa
 }
 
 /**
- * Opens a `.nom` document by ID in the target pane's current or new tab, opening a split when targeting `"right"`.
+ * Opens a `.nom` entity by ID in the target pane's current or new tab, opening a split when targeting `"right"`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {string} documentId Stable document ID.
+ * @param {string} entityId Stable entity ID.
  * @param {string | null} blockId Optional block ID to highlight and scroll into view.
  * @param {{ announceBlock?: boolean, inNewTab?: boolean, paneId?: ViewportPaneId }} [openOptions] Tab opening options.
  * @returns {Promise<void>}
  */
-async function openDocumentById(runtime, controllers, documentId, blockId, openOptions = {}) {
+async function openEntityById(runtime, controllers, entityId, blockId, openOptions = {}) {
     const { shell, state } = runtime;
     const inNewTab = Boolean(openOptions.inNewTab);
     const targetPaneId =
@@ -856,18 +870,19 @@ async function openDocumentById(runtime, controllers, documentId, blockId, openO
 
     if (!willOpenRightSplit) {
         const targetPane = runtime.getPane(targetPaneId);
-        const isSwitchingDocument =
+        const isSwitchingEntity =
             inNewTab ||
             targetPane.activeInvalidNom !== null ||
             targetPane.activeVaultFile !== null ||
-            (targetPane.activeDetail !== null && targetPane.activeDetail.document.id !== documentId);
-        if (isSwitchingDocument && !(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
+            (targetPane.activeDetail !== null &&
+                targetPane.activeDetail.file.entity.id !== entityId);
+        if (isSwitchingEntity && !(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
             return;
         }
     }
 
     shell.activateViewport("nom-workspace");
-    const result = openDocumentInWorkspace(state.workspace, documentId, {
+    const result = openEntityInWorkspace(state.workspace, entityId, {
         blockId,
         inNewTab,
         paneId: targetPaneId,
@@ -985,11 +1000,11 @@ async function openVaultFileByPath(runtime, controllers, relativePath, openOptio
 
     try {
         const opened = await transport.openVaultFile(relativePath);
-        if (opened.kind === "native_nom") {
-            await openDocumentById(
+        if (opened.kind === "nom_entity") {
+            await openEntityById(
                 runtime,
                 controllers,
-                opened.detail.document.id,
+                opened.detail.file.entity.id,
                 null,
                 openOptions
             );
@@ -1078,10 +1093,10 @@ function pushTabsToShell(runtime, controllers) {
     }
     const leftTabs = buildShellTabDescriptors(
         getPaneTabs(state.workspace, "left"),
-        state.documentLookup
+        state.entityLookup
     );
     const rightTabs = state.workspace.split
-        ? buildShellTabDescriptors(getPaneTabs(state.workspace, "right"), state.documentLookup)
+        ? buildShellTabDescriptors(getPaneTabs(state.workspace, "right"), state.entityLookup)
         : [];
     shell.setTabsState({
         onActivate: (paneId, tabId) => {
@@ -1209,7 +1224,7 @@ async function setEditMode(runtime, controllers, nextEditMode, paneId) {
         }
         pane.inlineTarget = null;
         pane.draftTitle = null;
-        pane.inlineOriginDocument = null;
+        pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
         pane.highlightedBlockId = null;
         const activeTab = getActiveTab(state.workspace, pane.paneId);
@@ -1270,7 +1285,7 @@ async function setRawMode(runtime, controllers, nextRawMode, paneId) {
 
     pane.inlineTarget = null;
     pane.draftTitle = null;
-    pane.inlineOriginDocument = null;
+    pane.inlineOriginFile = null;
     pane.inlineAutoSaved = false;
     pane.rawMode = nextRawMode;
     setActiveTabRawMode(state.workspace, nextRawMode, pane.paneId);

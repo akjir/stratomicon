@@ -4,7 +4,7 @@
 //! Unified public API facade isolating all `stratomicon-core` internals from transport crates.
 
 mod config;
-mod documents;
+mod entities;
 mod events;
 mod files;
 mod logging;

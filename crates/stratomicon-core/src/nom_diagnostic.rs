@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Structured `.nom` syntax and validation diagnostics with exact UTF-16 source coordinates.
+//! Structured `.nom` Layer 1 syntax diagnostics with exact UTF-16 source coordinates.
+
+use stratomicon_library::NomBaseError;
 
 use crate::error::CoreError;
 
-/// Structured `.nom` syntax or validation error with source coordinates for editor highlighting.
+/// Structured `.nom` syntax or duplicate-ID error with source coordinates for editor highlighting.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NomDiagnostic {
     /// Stable machine-readable error code matching [`CoreError::code`].
@@ -45,22 +47,13 @@ impl SourceSpan {
             start,
         }
     }
+}
 
-    /// Merges two spans into the smallest covering span from earliest start to latest end.
-    #[must_use]
-    pub(crate) const fn merge(self, other: Self) -> Self {
-        let start = if self.start < other.start {
-            self.start
-        } else {
-            other.start
-        };
-        let end = if self.end > other.end {
-            self.end
-        } else {
-            other.end
-        };
-        Self { end, start }
-    }
+/// Builds a [`NomDiagnostic`] from a Layer 1 [`NomBaseError`] with exact UTF-16 highlight coordinates.
+#[must_use]
+pub(crate) fn build_nom_base_diagnostic(source: &str, error: &NomBaseError) -> NomDiagnostic {
+    let span = span_for_line_and_utf8_column(source, error.line, error.column);
+    build_nom_diagnostic(source, &CoreError::NomBase(*error), span)
 }
 
 /// Builds a [`NomDiagnostic`] by mapping a UTF-8 byte [`SourceSpan`] to line, column, and UTF-16 offsets.
@@ -89,6 +82,71 @@ pub(crate) fn build_nom_diagnostic(
         start_line,
         start_offset,
     }
+}
+
+/// Locates the UTF-8 byte span of `<entity_id>` inside a Layer-1-valid `NOM 1.0.0` source string.
+#[must_use]
+pub(crate) fn find_entity_id_span(source: &str, entity_line: usize, entity_id: &str) -> SourceSpan {
+    let line_start = byte_offset_of_line(source, entity_line);
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |offset| line_start + offset);
+    let line_slice = &source[line_start..line_end];
+    if let Some(relative) = line_slice.find(entity_id) {
+        let start = line_start + relative;
+        return SourceSpan::new(start, start + entity_id.len());
+    }
+    SourceSpan::new(line_start, line_end)
+}
+
+/// Returns the starting UTF-8 byte offset of 1-based `target_line` within `source`.
+fn byte_offset_of_line(source: &str, target_line: usize) -> usize {
+    if target_line <= 1 {
+        return 0;
+    }
+    let mut current_line: usize = 1;
+    for (index, byte) in source.bytes().enumerate() {
+        if byte == b'\n' {
+            current_line += 1;
+            if current_line == target_line {
+                return index + 1;
+            }
+        }
+    }
+    source.len()
+}
+
+/// Maps a 1-based `(line, utf8_column)` coordinate to a non-empty highlight [`SourceSpan`] when possible.
+fn span_for_line_and_utf8_column(source: &str, line: usize, column: usize) -> SourceSpan {
+    let line_start = byte_offset_of_line(source, line);
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |offset| line_start + offset);
+    let trimmed_line_end =
+        if line_end > line_start && source.as_bytes().get(line_end - 1) == Some(&b'\r') {
+            line_end - 1
+        } else {
+            line_end
+        };
+
+    let desired = line_start.saturating_add(column.saturating_sub(1));
+    let mut start = desired.min(trimmed_line_end);
+    while start > line_start && !source.is_char_boundary(start) {
+        start -= 1;
+    }
+    if start >= trimmed_line_end {
+        return SourceSpan::new(start, start);
+    }
+
+    let tail = &source[start..trimmed_line_end];
+    let token_len = match tail
+        .find(|character: char| character.is_whitespace() || matches!(character, '{' | '}'))
+    {
+        Some(0) => tail.chars().next().map_or(0, char::len_utf8),
+        Some(len) => len,
+        None => tail.len(),
+    };
+    SourceSpan::new(start, start + token_len)
 }
 
 /// Maps a UTF-8 byte span in `source` to one-based `(line, column)` and UTF-16 offsets in one pass.
@@ -144,47 +202,40 @@ fn map_span_to_utf16_coordinates(
 
 #[cfg(test)]
 mod tests {
+    use stratomicon_library::NomBaseErrorCode;
+
     use super::*;
 
     #[test]
-    fn maps_ascii_unicode_and_crlf_spans_to_exact_utf16_coordinates() {
-        let source = "document \"äöü\" {\r\n    kind \"bad\"\r\n}\r\n";
-        let start = source.find("\"bad\"").expect("bad literal must exist");
-        let end = start + "\"bad\"".len();
-        let diagnostic = build_nom_diagnostic(
-            source,
-            &CoreError::NomInvalidValue { line: 2 },
-            SourceSpan::new(start, end),
-        );
+    fn maps_nom_base_error_and_unicode_spans_to_exact_utf16_coordinates() {
+        let source = "NOM 1.0.0\n\nrecord 4wElC0mE1a 2026-12-06T12:00:00Z {\n    label \"äöü\"\n    bad\n}\n";
+        let error = NomBaseError::new(NomBaseErrorCode::MissingDirectiveArgument, 5, 5);
+        let diagnostic = build_nom_base_diagnostic(source, &error);
 
-        assert_eq!(diagnostic.code, "nom_invalid_value");
-        assert_eq!(diagnostic.start_line, 2);
-        assert_eq!(diagnostic.start_column, 10);
-        assert_eq!(diagnostic.end_line, 2);
-        assert_eq!(diagnostic.end_column, 15);
-        assert_eq!(diagnostic.end_offset - diagnostic.start_offset, 5);
-        assert!(diagnostic.message.contains("(line 2)"));
+        assert_eq!(diagnostic.code, "nom_missing_directive_argument");
+        assert_eq!(diagnostic.start_line, 5);
+        assert_eq!(diagnostic.start_column, 5);
+        assert_eq!(diagnostic.end_line, 5);
+        assert_eq!(diagnostic.end_column, 8);
+        assert!(diagnostic.message.contains("(line 5"));
 
         let utf16_units: Vec<u16> = source.encode_utf16().collect();
         let extracted =
             String::from_utf16(&utf16_units[diagnostic.start_offset..diagnostic.end_offset])
                 .expect("UTF-16 slice must decode cleanly");
-        assert_eq!(extracted, "\"bad\"");
+        assert_eq!(extracted, "bad");
     }
 
     #[test]
-    fn handles_empty_source_and_appends_line_when_missing_from_error_display() {
-        let diagnostic = build_nom_diagnostic(
-            "",
-            &CoreError::NomMissingField { field: "kind" },
-            SourceSpan::new(0, 0),
-        );
-        assert_eq!(diagnostic.start_line, 1);
-        assert_eq!(diagnostic.start_column, 1);
-        assert_eq!(diagnostic.end_line, 1);
-        assert_eq!(diagnostic.end_column, 1);
-        assert_eq!(diagnostic.start_offset, 0);
-        assert_eq!(diagnostic.end_offset, 0);
-        assert!(diagnostic.message.contains("(line 1)"));
+    fn finds_entity_id_span_and_handles_empty_source() {
+        let source = "NOM 1.0.0\n\nrecord 4wElC0mE1a 2026-12-06T12:00:00Z {\n}\n";
+        let span = find_entity_id_span(source, 3, "4wElC0mE1a");
+        assert_eq!(&source[span.start..span.end], "4wElC0mE1a");
+
+        let empty_diag =
+            build_nom_diagnostic("", &CoreError::DuplicateEntityId, SourceSpan::new(0, 0));
+        assert_eq!(empty_diag.start_line, 1);
+        assert_eq!(empty_diag.start_column, 1);
+        assert!(empty_diag.message.contains("(line 1)"));
     }
 }

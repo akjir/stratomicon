@@ -1,0 +1,22 @@
+NOM 1.0.0
+
+document 6tSkMv01aB 2026-12-06T12:00:00Z {
+    doc_spec 0.1.0
+    template 8tPlT4sK1b
+    tags "task" "demo"
+
+    properties b1pR0p 2026-12-06T12:00:00Z {
+        status "open"
+        priority "high"
+        project "[[5cOrEdEs1g]]"
+    }
+
+    checklist b2sTp1 2026-12-06T12:00:00Z {
+        item false "Rename or move this file to `archive/Moved demo.nom`"
+        item false "Confirm backlinks from [[4wElC0mE1a]] and [[5cOrEdEs1g]] stay resolved"
+    }
+
+    text b3nOt1 2026-12-06T12:00:00Z {
+        body "Because interlinks store stable Base62 IDs (`[[6tSkMv01aB]]`) rather than paths, moving or renaming this `.nom` file breaks **zero** links."
+    }
+}

@@ -34,10 +34,12 @@ use serde_json::Value as JsonValue;
 use crate::error::PluginError;
 use crate::file_routing::{self, HandlerMatchRef};
 use crate::manifest::{
-    self, ConfigSectionSpec, ConfigTierPolicy, FileHandlerSpec, PluginManifest, PluginOrigin,
-    PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, WasmMode, MAX_MANIFEST_BYTES,
-    MAX_RULESET_FILE_BYTES,
+    self, BlockHandlerSpec, ConfigSectionSpec, ConfigTierPolicy, EntityHandlerSpec,
+    FileHandlerSpec, PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec,
+    UiSpec, VaultSeedSpec, WasmMode, MAX_MANIFEST_BYTES, MAX_RULESET_FILE_BYTES,
+    MAX_SEED_FILE_BYTES,
 };
+use crate::nom_routing::{self, BlockHandlerMatchRef, EntityHandlerMatchRef};
 use crate::package::{self, NompArchive, PluginPackageFormat, PluginPackageSource};
 use crate::security::{
     self, PluginLifecycleState, PluginStatus, PluginTrustPolicy, RiskLevel, WasmAccessState,
@@ -49,6 +51,7 @@ use crate::whitelist;
 
 pub use crate::file_routing::{FileHandlerCandidate, ResolvedFileHandler};
 pub use crate::manifest_types::PLUGIN_MANIFEST_FILE_NAME;
+pub use crate::nom_routing::{ResolvedBlockHandler, ResolvedEntityHandler};
 pub use crate::whitelist::{
     CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry, RejectedCorePlugin,
 };
@@ -58,6 +61,19 @@ pub const MAX_REGISTERED_PLUGINS: usize = 128;
 
 /// Maximum number of candidate plugin packages scanned in a single plugin directory.
 const MAX_DISCOVERED_PACKAGES: usize = MAX_REGISTERED_PLUGINS * 4;
+
+/// Validated starter `.nom` seed file read from an active Core plugin (`STRAT-PLUGIN-019`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveCoreVaultSeed {
+    /// Verified canonical `<plugin_id>` of the owning Core plugin.
+    pub plugin_id: String,
+    /// Decoded UTF-8 `NOM 1.0.0` starter file source text.
+    pub raw_nom: String,
+    /// Normalized relative `.nom` source path inside the Core plugin package.
+    pub source: String,
+    /// Normalized vault-relative `.nom` target destination path.
+    pub target: String,
+}
 
 /// Validated active-plugin `STRAT-RULESET 0.5.0` `.nom` source ready for host compilation (`STRAT-PLUGIN-014`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,12 +94,16 @@ pub struct ActivePluginRuleset {
 pub struct PluginDescriptor {
     /// True when the plugin is currently active under user preference and trust policy.
     pub active: bool,
+    /// Declared `.nom` Top-Level Block Web Component handlers.
+    pub block_handlers: Vec<BlockHandlerSpec>,
     /// Declared `STRAT-CONFIG 0.8.0` configuration section and tier policy overrides.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Human-readable description from `plugin.nom`.
     pub description: String,
     /// Persisted user enablement preference (`true` for mandatory Core plugins).
     pub enabled: bool,
+    /// Declared `.nom` root Entity Web Component handlers.
+    pub entity_handlers: Vec<EntityHandlerSpec>,
     /// Declared file handlers.
     pub file_handlers: Vec<FileHandlerSpec>,
     /// Stable lowercase plugin identifier.
@@ -114,6 +134,8 @@ pub struct PluginDescriptor {
     pub ui: Option<UiSpec>,
     /// Declared App Shell UI slot contributions.
     pub ui_slots: Vec<UiSlotSpec>,
+    /// Core-only starter vault seed `.nom` files bundled with this plugin.
+    pub vault_seeds: Vec<VaultSeedSpec>,
     /// Semantic version string.
     pub version: String,
     /// True when WASM is approved for this plugin (explicit opt-in for external plugins, implicit for Core WASM).
@@ -405,6 +427,7 @@ impl PluginRegistry {
                 plugin_id,
                 RegisteredPlugin {
                     inline_rulesets: BTreeMap::new(),
+                    inline_vault_seeds: BTreeMap::new(),
                     inline_wasm_bytes: None,
                     manifest: winner.manifest,
                     origin: PluginOrigin::Core,
@@ -531,6 +554,7 @@ impl PluginRegistry {
             let package_sha256 = winner.package_source.compute_sha256_hex()?;
             entries.push(RegisteredPlugin {
                 inline_rulesets: BTreeMap::new(),
+                inline_vault_seeds: BTreeMap::new(),
                 inline_wasm_bytes: None,
                 manifest: winner.manifest,
                 origin: PluginOrigin::External,
@@ -539,6 +563,28 @@ impl PluginRegistry {
             });
         }
         Ok(StagedExternalPlugins { entries })
+    }
+
+    /// Reads all starter vault seed `.nom` files declared by active [`PluginOrigin::Core`] plugins (`STRAT-PLUGIN-019`).
+    ///
+    /// Returns results in deterministic ascending `(plugin_id, target)` order and strictly excludes
+    /// disabled or non-Core plugins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when reading or UTF-8-decoding a declared seed file fails.
+    pub fn read_active_core_vault_seeds(&self) -> Result<Vec<ActiveCoreVaultSeed>, PluginError> {
+        let mut collected = Vec::new();
+        for entry in self.plugins.values() {
+            if entry.origin != PluginOrigin::Core
+                || !self.is_entry_active(entry)
+                || entry.manifest.vault_seeds.is_empty()
+            {
+                continue;
+            }
+            collect_entry_vault_seeds(entry, &mut collected)?;
+        }
+        Ok(collected)
     }
 
     /// Reads all `STRAT-RULESET 0.5.0` `.nom` files declared by currently active plugins (`STRAT-PLUGIN-014`).
@@ -611,6 +657,44 @@ impl PluginRegistry {
         Ok(())
     }
 
+    /// Attaches an in-memory starter vault seed `.nom` source to an inline-registered Core plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when `plugin_id` is absent, is not Core, `source` is not declared
+    /// in its manifest, or `raw_nom` exceeds [`MAX_SEED_FILE_BYTES`].
+    pub fn register_inline_vault_seed(
+        &mut self,
+        plugin_id: &str,
+        source: &str,
+        raw_nom: String,
+    ) -> Result<(), PluginError> {
+        let normalized = manifest::validate_manifest_runtime_path(source)?;
+        if raw_nom.len() > MAX_SEED_FILE_BYTES {
+            return Err(PluginError::SeedFileTooLarge {
+                length: raw_nom.len(),
+                max_length: MAX_SEED_FILE_BYTES,
+            });
+        }
+        let entry = self
+            .plugins
+            .get_mut(plugin_id)
+            .ok_or(PluginError::PluginNotFound)?;
+        if entry.origin != PluginOrigin::Core {
+            return Err(PluginError::OriginMismatch);
+        }
+        if !entry
+            .manifest
+            .vault_seeds
+            .iter()
+            .any(|spec| spec.source == normalized)
+        {
+            return Err(PluginError::SeedFileNotFound { path: normalized });
+        }
+        entry.inline_vault_seeds.insert(normalized, raw_nom);
+        Ok(())
+    }
+
     /// Registers a parsed [`PluginManifest`] with an optional root directory and optional in-memory WASM bytes.
     ///
     /// # Errors
@@ -643,6 +727,7 @@ impl PluginRegistry {
             Some(path) => {
                 let source = PluginPackageSource::Directory(fs::canonicalize(path)?);
                 verify_package_rulesets(&manifest, &source)?;
+                verify_package_vault_seeds(&manifest, &source)?;
                 source
             }
             None => PluginPackageSource::Inline,
@@ -653,6 +738,7 @@ impl PluginRegistry {
             plugin_id,
             RegisteredPlugin {
                 inline_rulesets: BTreeMap::new(),
+                inline_vault_seeds: BTreeMap::new(),
                 inline_wasm_bytes,
                 manifest,
                 origin,
@@ -683,6 +769,57 @@ impl PluginRegistry {
                 permission: permission.as_str(),
             })
         }
+    }
+
+    /// Resolves the highest-precedence active `block_handler` for `(<entity_directive>, <block_directive>)` (`STRAT-PLUGIN-019`).
+    #[must_use]
+    pub fn resolve_block_handler(
+        &self,
+        entity_directive: &str,
+        block_directive: &str,
+    ) -> Option<ResolvedBlockHandler> {
+        let mut best: Option<(&RegisteredPlugin, &BlockHandlerSpec, bool)> = None;
+        for entry in self.plugins.values() {
+            if !self.is_entry_active(entry) || entry.manifest.ui.is_none() {
+                continue;
+            }
+            if let Some((handler, explicit_match)) = nom_routing::find_best_block_handler(
+                &entry.manifest.block_handlers,
+                entity_directive,
+                block_directive,
+            ) {
+                best = Some(select_higher_block_handler(
+                    best,
+                    (entry, handler, explicit_match),
+                ));
+            }
+        }
+        let (winner, handler, explicit_match) = best?;
+        nom_routing::build_resolved_block_handler(
+            &winner.manifest,
+            winner.origin,
+            handler,
+            explicit_match,
+        )
+    }
+
+    /// Resolves the highest-precedence active `entity_handler` for `<entity_directive>` (`STRAT-PLUGIN-019`).
+    #[must_use]
+    pub fn resolve_entity_handler(&self, entity_directive: &str) -> Option<ResolvedEntityHandler> {
+        let mut best: Option<(&RegisteredPlugin, &EntityHandlerSpec)> = None;
+        for entry in self.plugins.values() {
+            if !self.is_entry_active(entry) || entry.manifest.ui.is_none() {
+                continue;
+            }
+            if let Some(handler) = nom_routing::find_matching_entity_handler(
+                &entry.manifest.entity_handlers,
+                entity_directive,
+            ) {
+                best = Some(select_higher_entity_handler(best, (entry, handler)));
+            }
+        }
+        let (winner, handler) = best?;
+        nom_routing::build_resolved_entity_handler(&winner.manifest, winner.origin, handler)
     }
 
     /// Resolves the highest-priority active registered file handler matching `relative_path` or `mime_type`.
@@ -867,9 +1004,11 @@ impl PluginRegistry {
 
         PluginDescriptor {
             active: lifecycle.active,
+            block_handlers: entry.manifest.block_handlers.clone(),
             config_sections: entry.manifest.config_sections.clone(),
             description: entry.manifest.description.clone(),
             enabled: lifecycle.enabled,
+            entity_handlers: entry.manifest.entity_handlers.clone(),
             file_handlers: entry.manifest.file_handlers.clone(),
             id: entry.manifest.id.clone(),
             name: entry.manifest.name.clone(),
@@ -885,6 +1024,7 @@ impl PluginRegistry {
             sync: entry.manifest.sync,
             ui: entry.manifest.ui.clone(),
             ui_slots: entry.manifest.ui_slots.clone(),
+            vault_seeds: entry.manifest.vault_seeds.clone(),
             version: entry.manifest.version.clone(),
             wasm_approved: entry.manifest.wasm.is_some()
                 && (entry.origin == PluginOrigin::Core
@@ -992,6 +1132,7 @@ impl PluginRegistry {
                 plugin_id,
                 RegisteredPlugin {
                     inline_rulesets: BTreeMap::new(),
+                    inline_vault_seeds: BTreeMap::new(),
                     inline_wasm_bytes: None,
                     manifest: winner.manifest,
                     origin,
@@ -1072,11 +1213,72 @@ struct DiscoveredPlugin {
 /// Internal registry record pairing a validated manifest with provenance and package backend.
 struct RegisteredPlugin {
     inline_rulesets: BTreeMap<String, String>,
+    inline_vault_seeds: BTreeMap<String, String>,
     inline_wasm_bytes: Option<Vec<u8>>,
     manifest: PluginManifest,
     origin: PluginOrigin,
     package_sha256: Option<String>,
     package_source: PluginPackageSource,
+}
+
+/// Reads all declared starter vault seeds for one active Core [`RegisteredPlugin`] in sorted target order.
+fn collect_entry_vault_seeds(
+    entry: &RegisteredPlugin,
+    output: &mut Vec<ActiveCoreVaultSeed>,
+) -> Result<(), PluginError> {
+    let mut specs: Vec<&VaultSeedSpec> = entry.manifest.vault_seeds.iter().collect();
+    specs.sort_by(|left, right| left.target.cmp(&right.target));
+
+    for spec in specs {
+        let raw_nom = read_entry_vault_seed(entry, &spec.source)?;
+        output.push(ActiveCoreVaultSeed {
+            plugin_id: entry.manifest.id.clone(),
+            raw_nom,
+            source: spec.source.clone(),
+            target: spec.target.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Reads one declared vault seed UTF-8 source from an inline cache or backing package.
+fn read_entry_vault_seed(entry: &RegisteredPlugin, source: &str) -> Result<String, PluginError> {
+    if let Some(inline) = entry.inline_vault_seeds.get(source) {
+        return Ok(inline.clone());
+    }
+    read_package_vault_seed(&entry.package_source, source)
+}
+
+/// Reads and UTF-8-validates one declared vault seed file from `package_source` within `MAX_SEED_FILE_BYTES`.
+fn read_package_vault_seed(
+    package_source: &PluginPackageSource,
+    path: &str,
+) -> Result<String, PluginError> {
+    let bytes = package_source
+        .read_file(path, MAX_SEED_FILE_BYTES)
+        .map_err(|error| match error {
+            PluginError::AssetNotFound => PluginError::SeedFileNotFound {
+                path: path.to_owned(),
+            },
+            PluginError::AssetTooLarge { length, max_length } => {
+                PluginError::SeedFileTooLarge { length, max_length }
+            }
+            other => other,
+        })?;
+    String::from_utf8(bytes).map_err(|_| PluginError::SeedInvalidUtf8 {
+        path: path.to_owned(),
+    })
+}
+
+/// Verifies every declared `vault_seed` exists, fits within size caps, and decodes as UTF-8.
+fn verify_package_vault_seeds(
+    manifest: &PluginManifest,
+    package_source: &PluginPackageSource,
+) -> Result<(), PluginError> {
+    for spec in &manifest.vault_seeds {
+        let _ = read_package_vault_seed(package_source, &spec.source)?;
+    }
+    Ok(())
 }
 
 /// Reads all declared ruleset files for one active [`RegisteredPlugin`] in sorted path order.
@@ -1308,12 +1510,65 @@ fn parse_discovered_manifest(
         return Err(PluginError::OriginMismatch);
     }
     verify_package_rulesets(&manifest, &package_source)?;
+    verify_package_vault_seeds(&manifest, &package_source)?;
     let version = PluginVersion::parse(&manifest.version)?;
     Ok(DiscoveredPlugin {
         manifest,
         package_source,
         version,
     })
+}
+
+/// Compares two matching `(plugin, block_handler, explicit_match)` candidates by `STRAT-PLUGIN-019` precedence.
+fn select_higher_block_handler<'a>(
+    current: Option<(&'a RegisteredPlugin, &'a BlockHandlerSpec, bool)>,
+    candidate: (&'a RegisteredPlugin, &'a BlockHandlerSpec, bool),
+) -> (&'a RegisteredPlugin, &'a BlockHandlerSpec, bool) {
+    let Some(best) = current else {
+        return candidate;
+    };
+    let candidate_ref = BlockHandlerMatchRef {
+        explicit_match: candidate.2,
+        handler: candidate.1,
+        origin: candidate.0.origin,
+        plugin_id: &candidate.0.manifest.id,
+    };
+    let best_ref = BlockHandlerMatchRef {
+        explicit_match: best.2,
+        handler: best.1,
+        origin: best.0.origin,
+        plugin_id: &best.0.manifest.id,
+    };
+    if nom_routing::is_higher_block_precedence(candidate_ref, best_ref) {
+        candidate
+    } else {
+        best
+    }
+}
+
+/// Compares two matching `(plugin, entity_handler)` candidates by `STRAT-PLUGIN-019` precedence.
+fn select_higher_entity_handler<'a>(
+    current: Option<(&'a RegisteredPlugin, &'a EntityHandlerSpec)>,
+    candidate: (&'a RegisteredPlugin, &'a EntityHandlerSpec),
+) -> (&'a RegisteredPlugin, &'a EntityHandlerSpec) {
+    let Some(best) = current else {
+        return candidate;
+    };
+    let candidate_ref = EntityHandlerMatchRef {
+        handler: candidate.1,
+        origin: candidate.0.origin,
+        plugin_id: &candidate.0.manifest.id,
+    };
+    let best_ref = EntityHandlerMatchRef {
+        handler: best.1,
+        origin: best.0.origin,
+        plugin_id: &best.0.manifest.id,
+    };
+    if nom_routing::is_higher_entity_precedence(candidate_ref, best_ref) {
+        candidate
+    } else {
+        best
+    }
 }
 
 /// Compares two matching `(plugin, handler)` candidates using the deterministic precedence order.

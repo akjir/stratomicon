@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Isolated library crate providing Stratomicon's domain logic, `.nom` processing, `SQLite`
-//! indexing, file dispatch classification, plugin runtime integration, and local vault operations
-//! through a single public facade ([`CoreApi`]).
+//! Isolated, entity-blind library crate providing Stratomicon's Layer 1 `NOM Base 1.0.0` storage,
+//! `NOM Sync 1.0.0` local reconciliation, `STRAT-RULESET 0.5.0` schema compilation and validation,
+//! universal `SQLite` indexing, file dispatch classification, plugin runtime integration, and local
+//! vault operations through a single public facade ([`CoreApi`]).
 //!
 //! External crates (such as `stratomicon-app` and `stratomicon-server`) must communicate with
 //! `stratomicon-core` exclusively through [`CoreApi`] and the re-exported request, response,
@@ -18,7 +19,7 @@
 //! ```
 //!
 //! ```compile_fail
-//! use stratomicon_core::nom_parser::parse_nom_document;
+//! use stratomicon_core::nom_sync::reconcile_local_save;
 //! ```
 //!
 //! ```compile_fail
@@ -40,48 +41,31 @@ mod events;
 mod files;
 mod fs_util;
 mod index;
-#[deprecated(
-    note = "Legacy pre-1.0 NOM inline helper; kept temporarily until full NOM Base 1.0.0 document migration"
-)]
 mod inline;
 mod logging;
 mod logging_store;
-#[deprecated(
-    note = "Legacy pre-1.0 NOM document model; kept temporarily until full NOM Base 1.0.0 document migration"
-)]
 mod model;
-#[deprecated(
-    note = "Legacy pre-1.0 NOM diagnostic type; kept temporarily until full NOM Base 1.0.0 document migration"
-)]
 mod nom_diagnostic;
-#[deprecated(
-    note = "Legacy pre-1.0 NOM lexer; kept temporarily until full NOM Base 1.0.0 document migration"
-)]
-mod nom_lexer;
-#[deprecated(
-    note = "Legacy pre-1.0 NOM parser; kept temporarily until full NOM Base 1.0.0 document migration"
-)]
-mod nom_parser;
-#[deprecated(
-    note = "Legacy pre-1.0 NOM serializer; kept temporarily until full NOM Base 1.0.0 document migration"
-)]
-mod nom_serializer;
+mod nom_sync;
 mod ruleset;
 mod runtime;
-mod starter_vault;
 mod vault;
 mod vault_registry;
 
 pub use serde_json::Value as JsonValue;
+pub use stratomicon_library::{NomBaseError, NomBaseErrorCode, NomUtcTimestamp};
 pub use stratomicon_plugin::{
-    ActivePluginRuleset, ConfigSectionSpec, ConfigTierPolicy, ConflictResolutionPolicy,
-    CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry, ExternalChangePolicy,
-    FileDispatchResult, FileHandlerMode, FileHandlerSpec, MemoryAuthority, PluginDescriptor,
-    PluginError, PluginOrigin, PluginPackageFormat, PluginPermission, PluginStatus,
-    RejectedCorePlugin, ResolvedSyncRules, RiskLevel, RulesetDeclSpec, SyncRuleSpec, SyncStrategy,
-    UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec, WasmDependencyMode, WasmMode,
-    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS,
-    MAX_RULESET_FILE_BYTES, PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION,
+    ActiveCoreVaultSeed, ActivePluginRuleset, BlockHandlerSpec, ConfigSectionSpec,
+    ConfigTierPolicy, ConflictResolutionPolicy, CorePluginLoadReport, CorePluginWhitelist,
+    CorePluginWhitelistEntry, EntityHandlerSpec, ExternalChangePolicy, FileDispatchResult,
+    FileHandlerMode, FileHandlerSpec, MemoryAuthority, PluginDescriptor, PluginError, PluginOrigin,
+    PluginPackageFormat, PluginPermission, PluginStatus, RejectedCorePlugin, ResolvedBlockHandler,
+    ResolvedEntityHandler, ResolvedSyncRules, RiskLevel, RulesetDeclSpec, SyncRuleSpec,
+    SyncStrategy, UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec, VaultSeedSpec, WasmDependencyMode,
+    WasmMode, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS,
+    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS,
+    MAX_MANIFEST_VAULT_SEEDS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
+    PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION,
 };
 
 pub use crate::api::{CoreApi, RuntimeStatus};
@@ -101,17 +85,21 @@ pub use crate::files::{
     FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,
     RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
 };
-pub use crate::index::DocumentFilter;
+pub use crate::index::{
+    EntityFilter, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
+    MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
+};
 pub use crate::logging::{
     LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem, MAX_LOG_FILE_BYTES,
     MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
 };
 pub use crate::model::{
-    BacklinkEntry, BlockPayload, CalloutTone, ChecklistItem, CustomBlockEntry, DocumentKind,
-    DocumentSummary, IndexStats, NomBlock, NomDocument, OutgoingLinkEntry, PropertyEntry,
-    QueryBlock, QueryBlockResult, DEFAULT_QUERY_LIMIT, MAX_HEADING_LEVEL, MIN_HEADING_LEVEL,
+    ArgumentToken, BacklinkEntry, BlockMember, BlockNode, CreateEntityRequest, DeletedBlockRecord,
+    EntityDetail, EntityLink, EntityNode, EntitySummary, FieldNode, FileNode, IndexStats, LinkKind,
+    OutgoingLinkEntry, RawNomSaveResult, RawNomValidation,
 };
 pub use crate::nom_diagnostic::NomDiagnostic;
+pub use crate::nom_sync::{DEFAULT_TOMBSTONE_RETENTION_DAYS, MAX_TOMBSTONE_RETENTION_DAYS};
 pub use crate::ruleset::{
     ArgSlotKind, ArgSlotRule, BlockRefBound, BlockRule, BlocksMode, CompileError, CompileErrorCode,
     CompiledRegistry, CompiledRulesetMeta, DefaultValue, DiagnosticCode, DiagnosticSeverity,
@@ -124,8 +112,7 @@ pub use crate::ruleset::{
     RULESET_SPEC_VERSION,
 };
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
-pub use crate::vault::{CreateDocumentRequest, DocumentDetail, RawNomSaveResult, VaultSnapshot};
+pub use crate::vault::VaultSnapshot;
 pub use crate::vault_registry::{
     VaultEntry, VaultMutationResult, VaultRegistrySnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,
 };
-pub use stratomicon_library::{NomBaseError, NomBaseErrorCode};

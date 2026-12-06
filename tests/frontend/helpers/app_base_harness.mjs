@@ -3,11 +3,12 @@
 
 /**
  * Shared test harness for mounting Stratomicon with the core `app-base` workspace plugin
- * and an in-memory fake CoreApi transport.
+ * (`STRAT-PLUGIN 0.3.0`) and an in-memory entity-blind fake CoreApi transport.
  */
 
 import { mountApp as mountShellApp } from "../../../frontend/app.js";
 import * as appBasePluginModule from "../../../plugins/core/app-base/ui/app-base.js";
+import { getBlockDirectFields } from "../../../plugins/core/app-base/ui/nom_ast_helpers.js";
 import {
     formatRawNomText,
     normalizeTabWidth,
@@ -17,33 +18,687 @@ import {
     rewriteFolderPrefix,
     validateVaultFolderName,
 } from "../../../plugins/core/app-base/ui/workspace_helpers.js";
+import { MockElement } from "./mock_dom.mjs";
 
-const INTERLINK_PATTERN = /\[\[([a-z0-9][a-z0-9_-]*)(?:#([a-z0-9][a-z0-9_-]*))?(?:\|([^\]]+))?\]\]/g;
+export const CORE_DESIGN_ENTITY_ID = "7cOrEdEs1g";
+export const TASK_TEMPLATE_ENTITY_ID = "5tPlTaSk1a";
+export const WELCOME_ENTITY_ID = "4wElC0mE1a";
+
+const BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const INTERLINK_PATTERN = /\[\[([0-9A-Za-z]{10})(?::([0-9A-Za-z]{4}(?::[0-9A-Za-z]{4})*))?(?:\|([^\]]+))?\]\]/g;
+const TOP_LEVEL_ENTITY_HEADER_PATTERN = /^([a-z][a-z0-9_]*)\s+([0-9A-Za-z]{10})\s*\{/m;
 
 /**
- * Creates a fake in-memory CoreApi transport pre-seeded with welcome, design, and task template docs.
- * @param {{ includeBinaryFile?: boolean, includeRawTextFile?: boolean, platformCapabilities?: object }} [transportOptions] Optional non-.nom fixture and capability overrides.
+ * Creates a standard `STRAT-DOC 0.1.0` `ActiveSchema` fixture matching `plugins/core/app-base/rulesets/document.nom`.
+ * @param {Partial<ActiveSchema>} [overrides] Optional extra entity/block/sub-block rules.
+ * @returns {ActiveSchema}
+ */
+export function createDefaultActiveSchema(overrides = {}) {
+    const base = {
+        blockRules: [
+            {
+                anyField: null,
+                appliesTo: { directives: ["document", "template"], kind: "explicit" },
+                description: "Free-form prose text block",
+                directive: "text",
+                fields: [
+                    {
+                        description: "Text body",
+                        fixedArgs: [
+                            {
+                                defaultValue: null,
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "string",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 1,
+                        name: "body",
+                        restArg: null,
+                    },
+                ],
+                maxStmts: null,
+                namespace: "document",
+                origin: "core",
+                ruleId: "tXt1",
+                rulesetId: "dOcRulE001",
+                subBlockRefs: [],
+                subBlocksMode: "closed",
+                unknownFields: "preserve",
+                unknownSubBlocks: "preserve",
+            },
+            {
+                anyField: null,
+                appliesTo: { directives: ["document", "template"], kind: "explicit" },
+                description: "Hierarchical section heading (H1 to H6)",
+                directive: "heading",
+                fields: [
+                    {
+                        description: "Heading level 1..6",
+                        fixedArgs: [
+                            {
+                                defaultValue: { type: "int", value: 2 },
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: { max: 6, min: 1 },
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "int",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 1,
+                        name: "level",
+                        restArg: null,
+                    },
+                    {
+                        description: "Heading text",
+                        fixedArgs: [
+                            {
+                                defaultValue: null,
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "string",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 1,
+                        name: "text",
+                        restArg: null,
+                    },
+                    {
+                        description: "Decimal numbering flag",
+                        fixedArgs: [
+                            {
+                                defaultValue: { type: "bool", value: false },
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "bool",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 0,
+                        name: "numbered",
+                        restArg: null,
+                    },
+                    {
+                        description: "Continuous numbering flag",
+                        fixedArgs: [
+                            {
+                                defaultValue: { type: "bool", value: true },
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "bool",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 0,
+                        name: "continuous",
+                        restArg: null,
+                    },
+                ],
+                maxStmts: null,
+                namespace: "document",
+                origin: "core",
+                ruleId: "hDg1",
+                rulesetId: "dOcRulE001",
+                subBlockRefs: [],
+                subBlocksMode: "closed",
+                unknownFields: "preserve",
+                unknownSubBlocks: "preserve",
+            },
+            {
+                anyField: {
+                    description: "Key-value property entry",
+                    fixedArgs: [
+                        {
+                            defaultValue: null,
+                            description: null,
+                            enumValues: [],
+                            floatRange: null,
+                            intRange: null,
+                            kind: "fixed",
+                            lengthRange: null,
+                            maxArgs: null,
+                            minArgs: null,
+                            optional: false,
+                            position: 1,
+                            primitiveType: "string",
+                        },
+                    ],
+                    maxOccurrences: 64,
+                    minOccurrences: 0,
+                    restArg: null,
+                    uniqueKeys: true,
+                },
+                appliesTo: { directives: ["document", "template"], kind: "explicit" },
+                description: "Key-value metadata properties",
+                directive: "properties",
+                fields: [],
+                maxStmts: null,
+                namespace: "document",
+                origin: "core",
+                ruleId: "pRp1",
+                rulesetId: "dOcRulE001",
+                subBlockRefs: [],
+                subBlocksMode: "closed",
+                unknownFields: "preserve",
+                unknownSubBlocks: "preserve",
+            },
+            {
+                anyField: null,
+                appliesTo: { directives: ["document", "template"], kind: "explicit" },
+                description: "Interactive checklist items",
+                directive: "checklist",
+                fields: [
+                    {
+                        description: "Checklist item",
+                        fixedArgs: [
+                            {
+                                defaultValue: { type: "bool", value: false },
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "bool",
+                            },
+                            {
+                                defaultValue: null,
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 2,
+                                primitiveType: "string",
+                            },
+                        ],
+                        maxOccurrences: 256,
+                        minOccurrences: 0,
+                        name: "item",
+                        restArg: null,
+                    },
+                ],
+                maxStmts: null,
+                namespace: "document",
+                origin: "core",
+                ruleId: "cHk1",
+                rulesetId: "dOcRulE001",
+                subBlockRefs: [],
+                subBlocksMode: "closed",
+                unknownFields: "preserve",
+                unknownSubBlocks: "preserve",
+            },
+            {
+                anyField: null,
+                appliesTo: { directives: ["document", "template"], kind: "explicit" },
+                description: "Highlighted callout box",
+                directive: "callout",
+                fields: [
+                    {
+                        description: "Callout tone",
+                        fixedArgs: [
+                            {
+                                defaultValue: { type: "enum", value: "info" },
+                                description: null,
+                                enumValues: ["info", "note", "warn"],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "enum",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 1,
+                        name: "tone",
+                        restArg: null,
+                    },
+                    {
+                        description: "Optional heading",
+                        fixedArgs: [
+                            {
+                                defaultValue: null,
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "string",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 0,
+                        name: "heading",
+                        restArg: null,
+                    },
+                    {
+                        description: "Callout body",
+                        fixedArgs: [
+                            {
+                                defaultValue: null,
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "string",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 1,
+                        name: "body",
+                        restArg: null,
+                    },
+                ],
+                maxStmts: null,
+                namespace: "document",
+                origin: "core",
+                ruleId: "cAl1",
+                rulesetId: "dOcRulE001",
+                subBlockRefs: [],
+                subBlocksMode: "closed",
+                unknownFields: "preserve",
+                unknownSubBlocks: "preserve",
+            },
+        ],
+        entityRules: [
+            {
+                allowBlocks: [],
+                anyField: null,
+                blocksMode: "open",
+                description: "Core document entity",
+                directive: "document",
+                fields: [
+                    {
+                        description: "Document spec version",
+                        fixedArgs: [
+                            {
+                                defaultValue: { type: "enum", value: "0.1.0" },
+                                description: null,
+                                enumValues: ["0.1.0"],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "enum",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 1,
+                        name: "doc_spec",
+                        restArg: null,
+                    },
+                    {
+                        description: "Source template provenance",
+                        fixedArgs: [
+                            {
+                                defaultValue: null,
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "entity_id",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 0,
+                        name: "template",
+                        restArg: null,
+                    },
+                    {
+                        description: "Document tags",
+                        fixedArgs: [],
+                        maxOccurrences: 1,
+                        minOccurrences: 0,
+                        name: "tags",
+                        restArg: {
+                            defaultValue: null,
+                            description: null,
+                            enumValues: [],
+                            floatRange: null,
+                            intRange: null,
+                            kind: "rest",
+                            lengthRange: null,
+                            maxArgs: 64,
+                            minArgs: 1,
+                            optional: false,
+                            position: null,
+                            primitiveType: "string",
+                        },
+                    },
+                ],
+                maxBlocks: null,
+                maxStmts: null,
+                namespace: "document",
+                origin: "core",
+                ruleId: "dOc1",
+                rulesetId: "dOcRulE001",
+                unknownBlocks: "preserve",
+                unknownFields: "preserve",
+            },
+            {
+                allowBlocks: [],
+                anyField: null,
+                blocksMode: "open",
+                description: "Reusable template entity",
+                directive: "template",
+                fields: [
+                    {
+                        description: "Template spec version",
+                        fixedArgs: [
+                            {
+                                defaultValue: { type: "enum", value: "0.1.0" },
+                                description: null,
+                                enumValues: ["0.1.0"],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "enum",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 1,
+                        name: "template_spec",
+                        restArg: null,
+                    },
+                    {
+                        description: "Target entity directive",
+                        fixedArgs: [
+                            {
+                                defaultValue: { type: "ident", value: "document" },
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "ident",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 0,
+                        name: "target_entity",
+                        restArg: null,
+                    },
+                    {
+                        description: "Template description",
+                        fixedArgs: [
+                            {
+                                defaultValue: null,
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "string",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 0,
+                        name: "description",
+                        restArg: null,
+                    },
+                    {
+                        description: "Template tags",
+                        fixedArgs: [],
+                        maxOccurrences: 1,
+                        minOccurrences: 0,
+                        name: "tags",
+                        restArg: {
+                            defaultValue: null,
+                            description: null,
+                            enumValues: [],
+                            floatRange: null,
+                            intRange: null,
+                            kind: "rest",
+                            lengthRange: null,
+                            maxArgs: 64,
+                            minArgs: 1,
+                            optional: false,
+                            position: null,
+                            primitiveType: "string",
+                        },
+                    },
+                ],
+                maxBlocks: null,
+                maxStmts: null,
+                namespace: "document",
+                origin: "core",
+                ruleId: "tPl1",
+                rulesetId: "dOcRulE001",
+                unknownBlocks: "preserve",
+                unknownFields: "preserve",
+            },
+        ],
+        rulesets: [
+            {
+                description: "Core document and template entities with default building blocks",
+                entityId: "dOcRulE001",
+                namespace: "document",
+                origin: "core",
+                rulesetSpec: "0.5.0",
+                version: "0.1.0",
+            },
+        ],
+        subBlockRules: [],
+    };
+    return {
+        blockRules: [...base.blockRules, ...(overrides.blockRules ?? [])],
+        entityRules: [...base.entityRules, ...(overrides.entityRules ?? [])],
+        rulesets: [...base.rulesets, ...(overrides.rulesets ?? [])],
+        subBlockRules: [...base.subBlockRules, ...(overrides.subBlockRules ?? [])],
+    };
+}
+
+/**
+ * Creates the core `app-base` `STRAT-PLUGIN 0.3.0` plugin descriptor fixture.
+ * @returns {PluginDescriptor}
+ */
+export function createAppBasePluginDescriptor() {
+    return {
+        active: true,
+        blockHandlers: [
+            {
+                appliesTo: ["document", "template"],
+                directive: "text",
+                priority: 0,
+                tagName: "stratomicon-text-block",
+            },
+            {
+                appliesTo: ["document", "template"],
+                directive: "heading",
+                priority: 0,
+                tagName: "stratomicon-heading-block",
+            },
+            {
+                appliesTo: ["document", "template"],
+                directive: "properties",
+                priority: 0,
+                tagName: "stratomicon-properties-block",
+            },
+            {
+                appliesTo: ["document", "template"],
+                directive: "checklist",
+                priority: 0,
+                tagName: "stratomicon-checklist-block",
+            },
+            {
+                appliesTo: ["document", "template"],
+                directive: "callout",
+                priority: 0,
+                tagName: "stratomicon-callout-block",
+            },
+        ],
+        description: "Mandatory core visual workspace plugin.",
+        enabled: true,
+        entityHandlers: [
+            {
+                directive: "document",
+                priority: 0,
+                tagName: "stratomicon-document-view",
+            },
+            {
+                directive: "template",
+                priority: 0,
+                tagName: "stratomicon-template-view",
+            },
+        ],
+        fileHandlers: [],
+        id: "app-base",
+        name: "Workspace",
+        origin: "core",
+        packageFormat: "directory",
+        permissions: ["config:read", "config:write", "file:read", "file:write"],
+        required: true,
+        riskCategory: "inspectable_script",
+        riskLabel: "Medium",
+        riskLevel: "medium",
+        rulesetFiles: ["rulesets/document.nom"],
+        status: "active",
+        sync: null,
+        ui: {
+            entry: "ui/app-base.js",
+            styles: "ui/app-base.css",
+            tagName: null,
+        },
+        uiSlots: [
+            {
+                default: true,
+                id: "nom-workspace",
+                order: 10,
+                region: "viewport",
+                tabs: true,
+                title: "Workspace",
+            },
+            {
+                id: "editor-settings",
+                order: 20,
+                region: "settings",
+                title: "Editor",
+            },
+        ],
+        vaultSeeds: [],
+        version: "0.1.0",
+        wasmArtifactAvailable: false,
+        wasmCommands: [],
+        wasmDeclared: false,
+        wasmEnabled: false,
+    };
+}
+
+/**
+ * Creates a fake in-memory entity-blind CoreApi transport pre-seeded with welcome, design, and task template entities.
+ * @param {object} [transportOptions] Optional non-.nom fixture, schema, and capability overrides.
  * @returns {object}
  */
 export function createFakeTransport(transportOptions = {}) {
     const calls = {
-        createDocument: [],
+        createEntity: [],
         createFolder: [],
-        deleteDocument: [],
-        moveDocument: [],
+        deleteEntity: [],
+        getActiveSchema: [],
+        moveEntity: [],
         moveVaultFile: [],
         pluginMoveVaultFile: [],
         pluginRenameFolder: [],
         pluginSetConfigOption: [],
         renameFolder: [],
         revealFileInExplorer: [],
-        saveDocument: [],
+        saveEntity: [],
         saveRawNom: [],
         saveRawNomFile: [],
         saveRawTextFile: [],
         setConfigOption: [],
         validateRawNom: [],
     };
+    const activeSchema = transportOptions.activeSchema ?? createDefaultActiveSchema();
     const configStore = {
         modules: {
             editor: {
@@ -58,7 +713,7 @@ export function createFakeTransport(transportOptions = {}) {
     const folders = new Set(["projects", "templates"]);
     const rawFiles = createInitialRawFiles(transportOptions);
     const invalidNomFiles = createInitialInvalidNomFiles(transportOptions);
-    const unindexedDocBackups = new Map();
+    const unindexedEntityBackups = new Map();
     for (const rawPath of rawFiles.keys()) {
         recordAncestorFolders(folders, rawPath);
     }
@@ -68,7 +723,7 @@ export function createFakeTransport(transportOptions = {}) {
     for (const extraFolder of transportOptions.extraFolders ?? []) {
         recordFolderPathAndAncestors(folders, extraFolder);
     }
-    const docs = createInitialDocuments();
+    const entities = createInitialEntities(transportOptions.extraEntities ?? []);
     const platformCapabilities = {
         externalOpenSupported: true,
         fileChooserSupported: true,
@@ -80,65 +735,76 @@ export function createFakeTransport(transportOptions = {}) {
     };
     let createdCounter = 1;
 
-    const buildStats = () => ({
-        blockCount: [...docs.values()].reduce((sum, entry) => sum + entry.document.blocks.length, 0),
-        brokenLinkCount: 0,
-        documentCount: docs.size,
-        linkCount: 0,
-        templateCount: [...docs.values()].filter((entry) => entry.document.kind === "template").length,
-    });
+    const buildStats = () => {
+        const countsByDirective = {};
+        let blockCount = 0;
+        for (const entry of entities.values()) {
+            const directive = entry.file.entity.directive;
+            countsByDirective[directive] = (countsByDirective[directive] ?? 0) + 1;
+            blockCount += entry.file.entity.blocks.length;
+        }
+        return {
+            blockCount,
+            brokenLinkCount: 0,
+            entityCount: entities.size,
+            entityCountsByDirective: countsByDirective,
+            linkCount: 0,
+        };
+    };
 
     const buildSummaries = () =>
-        [...docs.values()].map((entry) => ({
-            blockCount: entry.document.blocks.length,
-            id: entry.document.id,
-            kind: entry.document.kind,
+        [...entities.values()].map((entry) => ({
+            blockCount: entry.file.entity.blocks.length,
+            directive: entry.file.entity.directive,
+            fields: JSON.parse(JSON.stringify(entry.file.entity.fields)),
+            id: entry.file.entity.id,
+            modified: entry.file.entity.modified ?? "2026-12-06T00:00:00Z",
             relativePath: entry.relativePath,
-            tags: entry.document.tags,
-            templateId: entry.document.templateId,
             titlePlain: extractStemFromPath(entry.relativePath),
         }));
 
     const buildResolvedDetail = (entry) => ({
         ...JSON.parse(JSON.stringify(entry)),
-        backlinks: resolveBacklinks(docs, entry.document.id),
-        outgoingLinks: resolveOutgoingLinks(docs, entry.document.blocks),
+        backlinks: resolveBacklinks(entities, entry.file.entity.id),
+        outgoingLinks: resolveOutgoingLinks(entities, entry.file.entity.blocks),
+        rulesetErrors: entry.rulesetErrors ?? [],
         stats: buildStats(),
         title: extractStemFromPath(entry.relativePath),
+        validation: entry.validation ?? createValidValidationReport(entry.file.entity.directive),
     });
 
     return {
         calls,
         kind: "tauri",
-        async createDocument(request) {
-            calls.createDocument.push(JSON.parse(JSON.stringify(request)));
-            const nextId = `${request.kind === "template" ? "tpl" : "doc"}-new-${createdCounter}`;
+        async createEntity(request) {
+            calls.createEntity.push(JSON.parse(JSON.stringify(request)));
+            const nextId = makeDeterministicEntityId(createdCounter);
             createdCounter += 1;
             const fallbackStem = (request.title || "Untitled").trim() || "Untitled";
-            const relativePath =
-                request.relativePath ??
-                `${request.kind === "template" ? "templates/" : ""}${fallbackStem}.nom`;
+            const relativePath = request.relativePath ?? `${fallbackStem}.nom`;
             recordAncestorFolders(folders, relativePath);
-            const blocks =
-                request.templateId && docs.has(request.templateId)
-                    ? JSON.parse(JSON.stringify(docs.get(request.templateId).document.blocks))
-                    : [];
+            const file = {
+                deleted: [],
+                entity: {
+                    blocks: JSON.parse(JSON.stringify(request.blocks ?? [])),
+                    directive: request.directive ?? "document",
+                    fields: JSON.parse(JSON.stringify(request.fields ?? [])),
+                    id: nextId,
+                    modified: "2026-12-06T00:00:00Z",
+                },
+                nomVersion: "1.0.0",
+            };
             const detail = {
                 backlinks: [],
-                document: {
-                    blocks,
-                    id: nextId,
-                    kind: request.kind ?? "note",
-                    tags: [],
-                    templateId: request.templateId ?? null,
-                },
+                file,
                 outgoingLinks: [],
-                queryResults: [],
-                rawNom: `document "${nextId}" {\n    kind "${request.kind ?? "note"}"\n}\n`,
+                rawNom: serializeFakeNom(file),
                 relativePath,
+                rulesetErrors: [],
                 title: extractStemFromPath(relativePath),
+                validation: createValidValidationReport(file.entity.directive),
             };
-            docs.set(nextId, detail);
+            entities.set(nextId, detail);
             return buildResolvedDetail(detail);
         },
         async createFolder(relativePath) {
@@ -154,18 +820,22 @@ export function createFakeTransport(transportOptions = {}) {
             }
             return [...folders].sort();
         },
-        async deleteDocument(documentId) {
-            calls.deleteDocument.push(documentId);
-            docs.delete(documentId);
+        async deleteEntity(entityId) {
+            calls.deleteEntity.push(entityId);
+            entities.delete(entityId);
             return buildStats();
+        },
+        async getActiveSchema() {
+            calls.getActiveSchema.push(true);
+            return JSON.parse(JSON.stringify(activeSchema));
         },
         async getConfig() {
             return JSON.parse(JSON.stringify(configStore));
         },
-        async getDocument(documentId) {
-            const detail = docs.get(documentId);
+        async getEntity(entityId) {
+            const detail = entities.get(entityId);
             if (!detail) {
-                throw createCodedError("document_not_found", "Document was not found.");
+                throw createCodedError("entity_not_found", "Entity was not found.");
             }
             return buildResolvedDetail(detail);
         },
@@ -176,38 +846,59 @@ export function createFakeTransport(transportOptions = {}) {
             return {
                 applicationName: "Stratomicon",
                 coreVersion: "0.1.0",
+                eventSeq: 0,
+                externalPluginsPath: null,
                 health: "ready",
                 mode: "local_vault",
+                vaultEpoch: 1,
                 vaultPath: "/tmp/demo-vault",
+                vaultState: "open",
             };
         },
-        async listDocuments() {
-            return buildSummaries();
+        async listEntities(filter = {}) {
+            let summaries = buildSummaries();
+            if (filter?.directive) {
+                summaries = summaries.filter((item) => item.directive === filter.directive);
+            }
+            if (filter?.searchQuery) {
+                const needle = String(filter.searchQuery).trim().toLowerCase();
+                summaries = summaries.filter(
+                    (item) =>
+                        item.titlePlain.toLowerCase().includes(needle) ||
+                        item.relativePath.toLowerCase().includes(needle) ||
+                        item.id.toLowerCase().includes(needle)
+                );
+            }
+            return summaries;
         },
         async listFolders() {
             return [...folders].sort();
         },
         async listPlugins() {
-            return [createAppBasePluginDescriptor()];
+            const extraPlugins = transportOptions.extraPlugins ?? [];
+            return [createAppBasePluginDescriptor(), ...extraPlugins];
         },
         async listVaultFiles() {
             return [
-                ...[...docs.values()].map((entry) => ({
-                    documentId: entry.document.id,
+                ...[...entities.values()].map((entry) => ({
+                    entityDirective: entry.file.entity.directive,
+                    entityId: entry.file.entity.id,
                     fileName: entry.relativePath.split("/").pop(),
                     isNom: true,
                     relativePath: entry.relativePath,
                     sizeBytes: entry.rawNom.length,
                 })),
                 ...[...invalidNomFiles.values()].map((entry) => ({
-                    documentId: null,
+                    entityDirective: null,
+                    entityId: null,
                     fileName: entry.fileName,
                     isNom: true,
                     relativePath: entry.relativePath,
                     sizeBytes: entry.sizeBytes,
                 })),
                 ...[...rawFiles.values()].map((entry) => ({
-                    documentId: null,
+                    entityDirective: null,
+                    entityId: null,
                     fileName: entry.fileName,
                     isNom: false,
                     relativePath: entry.relativePath,
@@ -215,13 +906,13 @@ export function createFakeTransport(transportOptions = {}) {
                 })),
             ];
         },
-        async moveDocument(documentId, newRelativePath) {
-            calls.moveDocument.push({ documentId, newRelativePath });
-            const existing = docs.get(documentId);
+        async moveEntity(entityId, newRelativePath) {
+            calls.moveEntity.push({ entityId, newRelativePath });
+            const existing = entities.get(entityId);
             if (!existing) {
-                throw new Error("Document was not found.");
+                throw new Error("Entity was not found.");
             }
-            assertUniqueMoveTarget(docs, documentId, newRelativePath);
+            assertUniqueMoveTarget(entities, entityId, newRelativePath);
             existing.relativePath = newRelativePath;
             existing.title = extractStemFromPath(newRelativePath);
             recordAncestorFolders(folders, newRelativePath);
@@ -230,7 +921,7 @@ export function createFakeTransport(transportOptions = {}) {
         async moveVaultFile(oldRelativePath, newRelativePath) {
             calls.moveVaultFile.push({ newRelativePath, oldRelativePath });
             return executeFakeVaultFileMove(
-                docs,
+                entities,
                 rawFiles,
                 folders,
                 oldRelativePath,
@@ -240,7 +931,7 @@ export function createFakeTransport(transportOptions = {}) {
         },
         async openVault(rawPath) {
             return {
-                documents: buildSummaries(),
+                entities: buildSummaries(),
                 files: await this.listVaultFiles(),
                 folders: [...folders].sort(),
                 stats: buildStats(),
@@ -252,11 +943,11 @@ export function createFakeTransport(transportOptions = {}) {
             if (invalidEntry) {
                 return JSON.parse(JSON.stringify(invalidEntry));
             }
-            for (const docEntry of docs.values()) {
-                if (docEntry.relativePath === relativePath) {
+            for (const entityEntry of entities.values()) {
+                if (entityEntry.relativePath === relativePath) {
                     return {
-                        detail: buildResolvedDetail(docEntry),
-                        kind: "native_nom",
+                        detail: buildResolvedDetail(entityEntry),
+                        kind: "nom_entity",
                         relativePath,
                     };
                 }
@@ -283,7 +974,7 @@ export function createFakeTransport(transportOptions = {}) {
                 throw new Error("Plugin does not hold the required file:write permission.");
             }
             return executeFakeVaultFileMove(
-                docs,
+                entities,
                 rawFiles,
                 folders,
                 oldRelativePath,
@@ -299,7 +990,7 @@ export function createFakeTransport(transportOptions = {}) {
                     "Plugin does not hold the required file:write permission."
                 );
             }
-            return executeFakeFolderRename(docs, rawFiles, folders, oldRelativePath, newName);
+            return executeFakeFolderRename(entities, rawFiles, folders, oldRelativePath, newName);
         },
         async pluginSetConfigOption(pluginId, key, value, scope = null) {
             calls.pluginSetConfigOption.push({ key, pluginId, scope, value });
@@ -315,7 +1006,7 @@ export function createFakeTransport(transportOptions = {}) {
         },
         async renameFolder(oldRelativePath, newName) {
             calls.renameFolder.push({ newName, oldRelativePath });
-            return executeFakeFolderRename(docs, rawFiles, folders, oldRelativePath, newName);
+            return executeFakeFolderRename(entities, rawFiles, folders, oldRelativePath, newName);
         },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return `mock-plugin://${pluginId}/${assetPath}`;
@@ -327,37 +1018,37 @@ export function createFakeTransport(transportOptions = {}) {
             }
             return null;
         },
-        async saveDocument(document) {
-            calls.saveDocument.push(JSON.parse(JSON.stringify(document)));
-            const existing = docs.get(document.id);
-            existing.document = JSON.parse(JSON.stringify(document));
-            existing.rawNom = `document "${document.id}" {\n    kind "${document.kind}"\n}\n`;
+        async saveEntity(file) {
+            calls.saveEntity.push(JSON.parse(JSON.stringify(file)));
+            const existing = entities.get(file.entity.id);
+            existing.file = JSON.parse(JSON.stringify(file));
+            existing.rawNom = serializeFakeNom(existing.file);
             return buildResolvedDetail(existing);
         },
-        async saveRawNom(documentId, rawSource) {
-            calls.saveRawNom.push({ documentId, rawSource });
+        async saveRawNom(entityId, rawSource) {
+            calls.saveRawNom.push({ entityId, rawSource });
             const diagnostic = diagnoseFakeNom(rawSource);
             if (diagnostic !== null) {
                 throw createCodedError(diagnostic.code, diagnostic.message);
             }
-            const existing = docs.get(documentId);
+            const existing = entities.get(entityId);
             existing.rawNom = rawSource;
             return buildResolvedDetail(existing);
         },
         async saveRawNomFile(relativePath, rawSource) {
             calls.saveRawNomFile.push({ rawSource, relativePath });
             const diagnostic = diagnoseFakeNom(rawSource);
-            let existingDoc = null;
-            for (const entry of docs.values()) {
+            let existingEntity = null;
+            for (const entry of entities.values()) {
                 if (entry.relativePath === relativePath) {
-                    existingDoc = entry;
+                    existingEntity = entry;
                     break;
                 }
             }
             if (diagnostic !== null) {
-                if (existingDoc !== null) {
-                    unindexedDocBackups.set(relativePath, existingDoc);
-                    docs.delete(existingDoc.document.id);
+                if (existingEntity !== null) {
+                    unindexedEntityBackups.set(relativePath, existingEntity);
+                    entities.delete(existingEntity.file.entity.id);
                 }
                 const invalidEntry = {
                     diagnostic,
@@ -385,40 +1076,52 @@ export function createFakeTransport(transportOptions = {}) {
             const persistedSource = shouldFormat
                 ? formatRawNomText(rawSource, tabWidth)
                 : rawSource;
-            let targetDoc = existingDoc ?? unindexedDocBackups.get(relativePath) ?? null;
-            unindexedDocBackups.delete(relativePath);
-            const idMatch = persistedSource.match(/document\s+"([^"]+)"/);
-            const parsedId = idMatch ? idMatch[1] : null;
-            if (targetDoc === null) {
-                const resolvedId = parsedId ?? `doc-recovered-${createdCounter}`;
+            let targetEntity = existingEntity ?? unindexedEntityBackups.get(relativePath) ?? null;
+            unindexedEntityBackups.delete(relativePath);
+            const headerMatch = persistedSource.match(TOP_LEVEL_ENTITY_HEADER_PATTERN);
+            const parsedDirective = headerMatch ? headerMatch[1] : "document";
+            const parsedId = headerMatch ? headerMatch[2] : null;
+            if (targetEntity === null) {
+                const resolvedId = parsedId ?? makeDeterministicEntityId(createdCounter);
                 createdCounter += 1;
-                targetDoc = {
+                targetEntity = {
                     backlinks: [],
-                    document: {
-                        blocks: [{ body: "Recovered content", id: "blk-1", type: "text" }],
-                        id: resolvedId,
-                        kind: "note",
-                        tags: [],
-                        templateId: null,
+                    file: {
+                        deleted: [],
+                        entity: {
+                            blocks: [
+                                makeBlock("text", "rEc1", [
+                                    { arguments: [{ kind: "quoted", value: "Recovered content" }], name: "body" },
+                                ]),
+                            ],
+                            directive: parsedDirective,
+                            fields: [
+                                { arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" },
+                            ],
+                            id: resolvedId,
+                            modified: "2026-12-06T00:00:00Z",
+                        },
+                        nomVersion: "1.0.0",
                     },
                     outgoingLinks: [],
-                    queryResults: [],
                     rawNom: persistedSource,
                     relativePath,
+                    rulesetErrors: [],
                     title: extractStemFromPath(relativePath),
+                    validation: createValidValidationReport(parsedDirective),
                 };
             } else {
-                if (parsedId && parsedId !== targetDoc.document.id) {
-                    docs.delete(targetDoc.document.id);
-                    targetDoc.document.id = parsedId;
+                if (parsedId && parsedId !== targetEntity.file.entity.id) {
+                    entities.delete(targetEntity.file.entity.id);
+                    targetEntity.file.entity.id = parsedId;
                 }
-                targetDoc.rawNom = persistedSource;
-                targetDoc.relativePath = relativePath;
-                targetDoc.title = extractStemFromPath(relativePath);
+                targetEntity.rawNom = persistedSource;
+                targetEntity.relativePath = relativePath;
+                targetEntity.title = extractStemFromPath(relativePath);
             }
-            docs.set(targetDoc.document.id, targetDoc);
+            entities.set(targetEntity.file.entity.id, targetEntity);
             return {
-                detail: buildResolvedDetail(targetDoc),
+                detail: buildResolvedDetail(targetEntity),
                 status: "valid",
             };
         },
@@ -445,22 +1148,38 @@ export function createFakeTransport(transportOptions = {}) {
             const diagnostic = diagnoseFakeNom(rawSource);
             return {
                 diagnostic,
+                rulesetErrors: [],
                 valid: diagnostic === null,
+                validation:
+                    diagnostic === null ? createValidValidationReport("document") : null,
             };
         },
     };
 }
 
 /**
- * Mounts Stratomicon's App Shell with the `app-base` core plugin pre-wired into `importPluginModule`.
+ * Mounts Stratomicon's App Shell with the `app-base` core plugin pre-wired into `importPluginModule`
+ * and synchronized `customElements` registry on `globalObject`.
  * @param {object} [options] Options forwarded to `frontend/app.js#mountApp`.
  * @returns {object}
  */
 export function mountApp(options = {}) {
+    if (options.documentObject && options.globalObject) {
+        if (options.documentObject.customElements) {
+            options.globalObject.customElements = options.documentObject.customElements;
+        }
+        if (!options.globalObject.HTMLElement) {
+            options.globalObject.HTMLElement = MockElement;
+        }
+    }
+    const extraModules = options.pluginModules ?? {};
     return mountShellApp({
         importPluginModule: async (url) => {
             if (typeof url === "string" && url.endsWith("/app-base/ui/app-base.js")) {
                 return appBasePluginModule;
+            }
+            if (typeof url === "string" && Object.hasOwn(extraModules, url)) {
+                return extraModules[url];
             }
             return null;
         },
@@ -469,18 +1188,39 @@ export function mountApp(options = {}) {
 }
 
 /**
- * Appends backlinks emitted by a single source document that reference `targetDocumentId`.
- * @param {object} sourceEntry Source document entry.
- * @param {string} targetDocumentId Target document identifier.
+ * Constructs a `NomBlock` AST node helper for test fixtures.
+ * @param {string} directive Block directive name.
+ * @param {string} id Four-character Base62 block ID.
+ * @param {Array<NomField>} fields Direct field records.
+ * @returns {NomBlock}
+ */
+export function makeBlock(directive, id, fields = []) {
+    return {
+        children: fields.map((field) => ({
+            arguments: field.arguments,
+            kind: "field",
+            name: field.name,
+        })),
+        directive,
+        id,
+        modified: null,
+    };
+}
+
+/**
+ * Appends backlinks emitted by a single source entity that reference `targetEntityId`.
+ * @param {object} sourceEntry Source entity entry.
+ * @param {string} targetEntityId Target entity identifier.
  * @param {Array<object>} backlinks Output accumulator.
  */
-function appendMatchingBacklinks(sourceEntry, targetDocumentId, backlinks) {
-    for (const link of extractBlockLinks(sourceEntry.document.blocks)) {
-        if (link.targetDocumentId === targetDocumentId) {
+function appendMatchingBacklinks(sourceEntry, targetEntityId, backlinks) {
+    for (const link of extractBlockLinks(sourceEntry.file.entity.blocks)) {
+        if (link.targetEntityId === targetEntityId) {
             backlinks.push({
                 label: link.label,
-                sourceBlockId: link.sourceBlockId,
-                sourceDocumentId: sourceEntry.document.id,
+                linkKind: "inline",
+                sourceBlockPath: link.sourceBlockPath,
+                sourceEntityId: sourceEntry.file.entity.id,
                 sourceField: link.sourceField,
                 sourceRelativePath: sourceEntry.relativePath,
                 sourceTitlePlain: extractStemFromPath(sourceEntry.relativePath),
@@ -490,195 +1230,201 @@ function appendMatchingBacklinks(sourceEntry, targetDocumentId, backlinks) {
 }
 
 /**
- * Throws if another document already occupies `newRelativePath` case-insensitively.
- * @param {Map<string, object>} docs Active document store.
- * @param {string} documentId Moving document identifier.
+ * Throws if another entity already occupies `newRelativePath` case-insensitively.
+ * @param {Map<string, object>} entities Active entity store.
+ * @param {string} entityId Moving entity identifier.
  * @param {string} newRelativePath Destination relative vault path.
  */
-function assertUniqueMoveTarget(docs, documentId, newRelativePath) {
+function assertUniqueMoveTarget(entities, entityId, newRelativePath) {
     const targetLower = newRelativePath.toLowerCase();
-    for (const other of docs.values()) {
-        if (other.document.id !== documentId && other.relativePath.toLowerCase() === targetLower) {
+    for (const other of entities.values()) {
+        if (other.file.entity.id !== entityId && other.relativePath.toLowerCase() === targetLower) {
             throw new Error("Target file path already exists in the vault.");
         }
     }
 }
 
 /**
- * Collects all text fields from a single block object for interlink extraction.
- * @param {object} block Document block DTO.
- * @returns {Array<string>}
+ * Collects all field string values from one block AST node for interlink extraction.
+ * @param {NomBlock} block Block AST node.
+ * @returns {Array<{ fieldName: string, text: string }>}
  */
-function collectBlockTexts(block) {
-    const texts = [];
-    if (typeof block.body === "string") {
-        texts.push(block.body);
-    }
-    if (typeof block.heading === "string") {
-        texts.push(block.heading);
-    }
-    if (typeof block.text === "string") {
-        texts.push(block.text);
-    }
-    for (const entry of block.entries ?? []) {
-        if (typeof entry.value === "string") {
-            texts.push(entry.value);
+function collectBlockFieldTexts(block) {
+    const entries = [];
+    for (const field of getBlockDirectFields(block)) {
+        for (const arg of field.arguments ?? []) {
+            if (typeof arg?.value === "string" && arg.value.includes("[[")) {
+                entries.push({ fieldName: field.name, text: arg.value });
+            }
         }
     }
-    for (const item of block.items ?? []) {
-        if (typeof item.text === "string") {
-            texts.push(item.text);
-        }
-    }
-    return texts;
+    return entries;
 }
 
 /**
- * Creates the core `app-base` plugin descriptor fixture.
- * @returns {object}
+ * Builds a clean conformant Layer 2 `ValidationReport` fixture.
+ * @param {string} directive Entity directive name.
+ * @returns {ValidationReport}
  */
-function createAppBasePluginDescriptor() {
+function createValidValidationReport(directive) {
+    const ruleId = directive === "template" ? "tPl1" : "dOc1";
     return {
-        description: "Mandatory core visual workspace plugin.",
-        fileHandlers: [],
-        id: "app-base",
-        name: "Workspace",
-        origin: "core",
-        packageFormat: "directory",
-        permissions: ["config:read", "config:write", "file:read", "file:write"],
-        required: true,
-        riskCategory: "inspectable_script",
-        riskLabel: "Medium",
-        riskLevel: "medium",
-        status: "active",
-        sync: null,
-        ui: {
-            entry: "ui/app-base.js",
-            styles: "ui/app-base.css",
-            tagName: null,
-        },
-        uiSlots: [
-            {
-                default: true,
-                id: "nom-workspace",
-                order: 10,
-                region: "viewport",
-                tabs: true,
-                title: "Workspace",
-            },
-            {
-                id: "editor-settings",
-                order: 20,
-                region: "settings",
-                title: "Editor",
-            },
-        ],
-        version: "0.1.0",
-        wasmArtifactAvailable: false,
-        wasmCommands: [],
-        wasmDeclared: false,
-        wasmEnabled: false,
+        diagnostics: [],
+        entityStatus: { kind: "matched", ruleId, rulesetId: "dOcRulE001" },
+        hasErrors: false,
+        isConformant: true,
+        truncated: false,
     };
 }
 
 /**
- * Builds the default seeded Map of mock `.nom` documents.
+ * Builds the default seeded Map of mock `.nom` entities (`NOM Base 1.0.0` ASTs).
+ * @param {Array<object>} [extraEntities] Optional extra entity entries.
  * @returns {Map<string, object>}
  */
-function createInitialDocuments() {
-    return new Map([
+function createInitialEntities(extraEntities = []) {
+    const welcomeFile = {
+        deleted: [],
+        entity: {
+            blocks: [
+                makeBlock("properties", "pRp1", [
+                    { arguments: [{ kind: "quoted", value: "active" }], name: "status" },
+                ]),
+                makeBlock("text", "tXt1", [
+                    { arguments: [{ kind: "quoted", value: "Initial body text." }], name: "body" },
+                ]),
+                makeBlock("checklist", "cHk1", [
+                    {
+                        arguments: [
+                            { kind: "bare", value: "false" },
+                            { kind: "quoted", value: "First step" },
+                        ],
+                        name: "item",
+                    },
+                ]),
+            ],
+            directive: "document",
+            fields: [
+                { arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" },
+                { arguments: [{ kind: "bare", value: TASK_TEMPLATE_ENTITY_ID }], name: "template" },
+                { arguments: [{ kind: "quoted", value: "guide" }], name: "tags" },
+            ],
+            id: WELCOME_ENTITY_ID,
+            modified: "2026-12-06T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+
+    const designFile = {
+        deleted: [],
+        entity: {
+            blocks: [
+                makeBlock("text", "dEs1", [
+                    { arguments: [{ kind: "quoted", value: "Core details." }], name: "body" },
+                ]),
+            ],
+            directive: "document",
+            fields: [
+                { arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" },
+                { arguments: [{ kind: "quoted", value: "core" }], name: "tags" },
+            ],
+            id: CORE_DESIGN_ENTITY_ID,
+            modified: "2026-12-06T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+
+    const taskTemplateFile = {
+        deleted: [],
+        entity: {
+            blocks: [
+                makeBlock("properties", "tPr1", [
+                    { arguments: [{ kind: "quoted", value: "open" }], name: "status" },
+                ]),
+                makeBlock("text", "tTx1", [
+                    { arguments: [{ kind: "quoted", value: "Template body text." }], name: "body" },
+                ]),
+                makeBlock("checklist", "tCh1", [
+                    {
+                        arguments: [
+                            { kind: "bare", value: "false" },
+                            { kind: "quoted", value: "Template step" },
+                        ],
+                        name: "item",
+                    },
+                ]),
+            ],
+            directive: "template",
+            fields: [
+                { arguments: [{ kind: "bare", value: "0.1.0" }], name: "template_spec" },
+                { arguments: [{ kind: "bare", value: "document" }], name: "target_entity" },
+                {
+                    arguments: [{ kind: "quoted", value: "Structured task checklist template." }],
+                    name: "description",
+                },
+                { arguments: [{ kind: "quoted", value: "task" }], name: "tags" },
+            ],
+            id: TASK_TEMPLATE_ENTITY_ID,
+            modified: "2026-12-06T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+
+    const map = new Map([
         [
-            "doc-welcome",
+            WELCOME_ENTITY_ID,
             {
                 backlinks: [],
-                document: {
-                    blocks: [
-                        {
-                            entries: [{ key: "status", value: "active" }],
-                            id: "blk-props",
-                            type: "properties",
-                        },
-                        {
-                            body: "Initial body text.",
-                            id: "blk-intro",
-                            type: "text",
-                        },
-                        {
-                            id: "blk-steps",
-                            items: [{ done: false, text: "First step" }],
-                            type: "checklist",
-                        },
-                    ],
-                    id: "doc-welcome",
-                    kind: "note",
-                    tags: ["guide"],
-                    templateId: "tpl-note",
-                },
+                file: welcomeFile,
                 outgoingLinks: [],
-                queryResults: [],
-                rawNom: "document \"doc-welcome\" {\n    kind \"note\"\n}\n",
+                rawNom: serializeFakeNom(welcomeFile),
                 relativePath: "Welcome to Stratomicon.nom",
+                rulesetErrors: [],
                 title: "Welcome to Stratomicon",
             },
         ],
         [
-            "doc-core-design",
+            CORE_DESIGN_ENTITY_ID,
             {
                 backlinks: [],
-                document: {
-                    blocks: [{ body: "Core details.", id: "blk-1", type: "text" }],
-                    id: "doc-core-design",
-                    kind: "note",
-                    tags: ["core"],
-                    templateId: null,
-                },
+                file: designFile,
                 outgoingLinks: [],
-                queryResults: [],
-                rawNom: "document \"doc-core-design\" {\n    kind \"note\"\n}\n",
+                rawNom: serializeFakeNom(designFile),
                 relativePath: "projects/Core architecture.nom",
+                rulesetErrors: [],
                 title: "Core architecture",
             },
         ],
         [
-            "tpl-task",
+            TASK_TEMPLATE_ENTITY_ID,
             {
                 backlinks: [],
-                document: {
-                    blocks: [
-                        {
-                            entries: [{ key: "status", value: "open" }],
-                            id: "tpl-blk-props",
-                            type: "properties",
-                        },
-                        {
-                            body: "Template body text.",
-                            id: "tpl-blk-intro",
-                            type: "text",
-                        },
-                        {
-                            id: "tpl-blk-steps",
-                            items: [{ done: false, text: "Template step" }],
-                            type: "checklist",
-                        },
-                    ],
-                    id: "tpl-task",
-                    kind: "template",
-                    tags: ["task"],
-                    templateId: null,
-                },
+                file: taskTemplateFile,
                 outgoingLinks: [],
-                queryResults: [],
-                rawNom: "document \"tpl-task\" {\n    kind \"template\"\n}\n",
+                rawNom: serializeFakeNom(taskTemplateFile),
                 relativePath: "templates/Structured task.nom",
+                rulesetErrors: [],
                 title: "Structured task",
             },
         ],
     ]);
+
+    for (const extra of extraEntities) {
+        map.set(extra.file.entity.id, {
+            backlinks: [],
+            outgoingLinks: [],
+            rawNom: extra.rawNom ?? serializeFakeNom(extra.file),
+            rulesetErrors: extra.rulesetErrors ?? [],
+            title: extra.title ?? extractStemFromPath(extra.relativePath),
+            ...extra,
+        });
+    }
+    return map;
 }
 
 /**
  * Builds the optional Map of non-`.nom` raw text and binary file fixtures.
- * @param {{ includeBinaryFile?: boolean, includeRawTextFile?: boolean }} transportOptions Fixture toggles.
+ * @param {object} transportOptions Fixture toggles.
  * @returns {Map<string, object>}
  */
 function createInitialRawFiles(transportOptions) {
@@ -724,7 +1470,7 @@ function createInitialRawFiles(transportOptions) {
 
 /**
  * Seeds optional pre-existing malformed `.nom` vault files for testing forced Raw mode on open.
- * @param {{ invalidNomFiles?: Array<{ diagnostic?: NomDiagnostic, rawNom: string, relativePath: string }> }} transportOptions Optional fixture entries.
+ * @param {object} transportOptions Optional fixture entries.
  * @returns {Map<string, object>}
  */
 function createInitialInvalidNomFiles(transportOptions) {
@@ -776,20 +1522,20 @@ function diagnoseFakeNom(rawSource) {
             endColumn: startColumn + tokenLength,
             endLine: startLine,
             endOffset: brokenIndex + tokenLength,
-            message: `Document syntax contains an unexpected token. (line ${startLine})`,
+            message: `Entity syntax contains an unexpected token. (line ${startLine})`,
             startColumn,
             startLine,
             startOffset: brokenIndex,
         };
     }
-    if (source.trim().length === 0 || !source.includes("document ")) {
+    if (source.trim().length === 0 || !TOP_LEVEL_ENTITY_HEADER_PATTERN.test(source)) {
         const firstLineLength = source.split("\n")[0].length;
         return {
-            code: "nom_expected_document",
+            code: "nom_expected_entity",
             endColumn: Math.max(2, firstLineLength + 1),
             endLine: 1,
             endOffset: firstLineLength,
-            message: "Expected top-level document block. (line 1)",
+            message: "Expected top-level NOM entity block. (line 1)",
             startColumn: 1,
             startLine: 1,
             startOffset: 0,
@@ -812,14 +1558,14 @@ function createCodedError(code, message) {
 
 /**
  * Executes an in-memory vault folder rename with case-insensitive folder and file collision checks.
- * @param {Map<string, object>} docs Active document store.
+ * @param {Map<string, object>} entities Active entity store.
  * @param {Map<string, object>} rawFiles Active non-`.nom` file store.
  * @param {Set<string>} folders Known vault folder paths.
  * @param {string} oldRelativePath Source relative folder path.
  * @param {string} newName Replacement single folder segment name.
- * @returns {{ folders: Array<string>, movedDocumentCount: number, newRelativePath: string, oldRelativePath: string }}
+ * @returns {{ folders: Array<string>, movedEntityCount: number, newRelativePath: string, oldRelativePath: string }}
  */
-function executeFakeFolderRename(docs, rawFiles, folders, oldRelativePath, newName) {
+function executeFakeFolderRename(entities, rawFiles, folders, oldRelativePath, newName) {
     const normalizedOld = String(oldRelativePath ?? "").trim().replace(/^\/+|\/+$/g, "");
     if (!normalizedOld || normalizedOld.includes("..")) {
         throw createCodedError(
@@ -841,13 +1587,13 @@ function executeFakeFolderRename(docs, rawFiles, folders, oldRelativePath, newNa
     if (newRelativePath === normalizedOld) {
         return {
             folders: [...folders].sort(),
-            movedDocumentCount: 0,
+            movedEntityCount: 0,
             newRelativePath,
             oldRelativePath: normalizedOld,
         };
     }
 
-    assertNoFolderRenameCollision(docs, rawFiles, folders, normalizedOld, newRelativePath);
+    assertNoFolderRenameCollision(entities, rawFiles, folders, normalizedOld, newRelativePath);
 
     const updatedFolders = [];
     for (const folder of folders) {
@@ -858,12 +1604,16 @@ function executeFakeFolderRename(docs, rawFiles, folders, oldRelativePath, newNa
         folders.add(folder);
     }
 
-    let movedDocumentCount = 0;
-    for (const docEntry of docs.values()) {
-        const rewritten = rewriteFolderPrefix(docEntry.relativePath, normalizedOld, newRelativePath);
+    let movedEntityCount = 0;
+    for (const entityEntry of entities.values()) {
+        const rewritten = rewriteFolderPrefix(
+            entityEntry.relativePath,
+            normalizedOld,
+            newRelativePath
+        );
         if (rewritten) {
-            docEntry.relativePath = rewritten;
-            movedDocumentCount += 1;
+            entityEntry.relativePath = rewritten;
+            movedEntityCount += 1;
         }
     }
 
@@ -883,7 +1633,7 @@ function executeFakeFolderRename(docs, rawFiles, folders, oldRelativePath, newNa
 
     return {
         folders: [...folders].sort(),
-        movedDocumentCount,
+        movedEntityCount,
         newRelativePath,
         oldRelativePath: normalizedOld,
     };
@@ -891,13 +1641,19 @@ function executeFakeFolderRename(docs, rawFiles, folders, oldRelativePath, newNa
 
 /**
  * Throws coded collision errors when `newRelativePath` matches an existing folder or file.
- * @param {Map<string, object>} docs Active document store.
+ * @param {Map<string, object>} entities Active entity store.
  * @param {Map<string, object>} rawFiles Active non-`.nom` file store.
  * @param {Set<string>} folders Known vault folder paths.
  * @param {string} oldRelativePath Source folder path being renamed.
  * @param {string} newRelativePath Proposed destination folder path.
  */
-function assertNoFolderRenameCollision(docs, rawFiles, folders, oldRelativePath, newRelativePath) {
+function assertNoFolderRenameCollision(
+    entities,
+    rawFiles,
+    folders,
+    oldRelativePath,
+    newRelativePath
+) {
     const oldLower = oldRelativePath.toLowerCase();
     const targetLower = newRelativePath.toLowerCase();
     if (oldLower === targetLower) {
@@ -911,8 +1667,8 @@ function assertNoFolderRenameCollision(docs, rawFiles, folders, oldRelativePath,
             );
         }
     }
-    for (const docEntry of docs.values()) {
-        if (docEntry.relativePath.toLowerCase() === targetLower) {
+    for (const entityEntry of entities.values()) {
+        if (entityEntry.relativePath.toLowerCase() === targetLower) {
             throw createCodedError(
                 "target_path_is_file",
                 "A file with that name already exists in this location."
@@ -948,42 +1704,42 @@ function recordFolderPathAndAncestors(folders, folderPath) {
 
 /**
  * Executes an in-memory `.nom` or non-`.nom` vault file move or rename with collision validation.
- * @param {Map<string, object>} docs Active document store.
+ * @param {Map<string, object>} entities Active entity store.
  * @param {Map<string, object>} rawFiles Active non-`.nom` file store.
  * @param {Set<string>} folders Known vault folder paths.
  * @param {string} oldRelativePath Source vault-relative path.
  * @param {string} newRelativePath Destination vault-relative path.
- * @param {(entry: object) => object} buildResolvedDetail Document detail resolver.
+ * @param {(entry: object) => object} buildResolvedDetail Entity detail resolver.
  * @returns {object}
  */
 function executeFakeVaultFileMove(
-    docs,
+    entities,
     rawFiles,
     folders,
     oldRelativePath,
     newRelativePath,
     buildResolvedDetail
 ) {
-    for (const docEntry of docs.values()) {
-        if (docEntry.relativePath !== oldRelativePath) {
+    for (const entityEntry of entities.values()) {
+        if (entityEntry.relativePath !== oldRelativePath) {
             continue;
         }
         if (!newRelativePath.toLowerCase().endsWith(".nom")) {
-            throw new Error("Document path must end with .nom.");
+            throw new Error("Entity path must end with .nom.");
         }
-        assertUniqueMoveTarget(docs, docEntry.document.id, newRelativePath);
-        docEntry.relativePath = newRelativePath;
-        docEntry.title = extractStemFromPath(newRelativePath);
+        assertUniqueMoveTarget(entities, entityEntry.file.entity.id, newRelativePath);
+        entityEntry.relativePath = newRelativePath;
+        entityEntry.title = extractStemFromPath(newRelativePath);
         recordAncestorFolders(folders, newRelativePath);
-        const detail = buildResolvedDetail(docEntry);
+        const detail = buildResolvedDetail(entityEntry);
         return {
-            document: detail,
-            documentId: docEntry.document.id,
+            entity: detail,
+            entityId: entityEntry.file.entity.id,
             fileName: newRelativePath.split("/").pop(),
             isNom: true,
             newRelativePath,
             oldRelativePath,
-            sizeBytes: docEntry.rawNom.length,
+            sizeBytes: entityEntry.rawNom.length,
         };
     }
 
@@ -1010,8 +1766,8 @@ function executeFakeVaultFileMove(
     rawFiles.set(newRelativePath, updatedRaw);
     recordAncestorFolders(folders, newRelativePath);
     return {
-        document: null,
-        documentId: null,
+        entity: null,
+        entityId: null,
         fileName: nextFileName,
         isNom: false,
         newRelativePath,
@@ -1021,27 +1777,27 @@ function executeFakeVaultFileMove(
 }
 
 /**
- * Extracts all `[[document-id#block-id|label]]` interlinks across a document's blocks.
- * @param {Array<object>} blocks Document block array.
+ * Extracts all canonical `[[<entityId>[:<blockPath>][|<label>]]]` interlinks across an entity's blocks.
+ * @param {Array<NomBlock>} blocks Entity Top-Level Blocks.
  * @returns {Array<object>}
  */
 function extractBlockLinks(blocks) {
     const links = [];
     for (const block of blocks ?? []) {
-        extractLinksFromTexts(collectBlockTexts(block), block, links);
+        extractLinksFromFieldEntries(collectBlockFieldTexts(block), block, links);
     }
     return links;
 }
 
 /**
- * Appends parsed interlink records from a list of text fields belonging to one block.
- * @param {Array<string>} texts Text values to scan.
- * @param {object} block Source block DTO.
+ * Appends parsed interlink records from field text entries belonging to one block.
+ * @param {Array<{ fieldName: string, text: string }>} fieldEntries Field text entries to scan.
+ * @param {NomBlock} block Source block AST node.
  * @param {Array<object>} links Output accumulator.
  */
-function extractLinksFromTexts(texts, block, links) {
-    for (const text of texts) {
-        scanInterlinksInText(text, block, links);
+function extractLinksFromFieldEntries(fieldEntries, block, links) {
+    for (const entry of fieldEntries) {
+        scanInterlinksInText(entry.text, entry.fieldName, block, links);
     }
 }
 
@@ -1053,6 +1809,17 @@ function extractLinksFromTexts(texts, block, links) {
 function extractStemFromPath(relativePath) {
     const base = String(relativePath ?? "").split("/").pop() ?? "";
     return base.toLowerCase().endsWith(".nom") ? base.slice(0, -4) : base;
+}
+
+/**
+ * Allocates a deterministic valid 10-char Base62 entity ID for fake `createEntity` fixtures.
+ * @param {number} counter Monotonic creation counter.
+ * @returns {string}
+ */
+function makeDeterministicEntityId(counter) {
+    const encoded = String(counter).padStart(4, "0");
+    const suffix = BASE62_ALPHABET[counter % BASE62_ALPHABET.length];
+    return `nEwEn${encoded}${suffix}`.slice(0, 10);
 }
 
 /**
@@ -1070,34 +1837,34 @@ function recordAncestorFolders(folders, relativePath) {
 }
 
 /**
- * Resolves incoming backlinks targeting `targetDocumentId` across all documents.
- * @param {Map<string, object>} docs Active document store.
- * @param {string} targetDocumentId Target document identifier.
+ * Resolves incoming backlinks targeting `targetEntityId` across all entities.
+ * @param {Map<string, object>} entities Active entity store.
+ * @param {string} targetEntityId Target entity identifier.
  * @returns {Array<object>}
  */
-function resolveBacklinks(docs, targetDocumentId) {
+function resolveBacklinks(entities, targetEntityId) {
     const backlinks = [];
-    for (const other of docs.values()) {
-        if (other.document.id === targetDocumentId) {
+    for (const other of entities.values()) {
+        if (other.file.entity.id === targetEntityId) {
             continue;
         }
-        appendMatchingBacklinks(other, targetDocumentId, backlinks);
+        appendMatchingBacklinks(other, targetEntityId, backlinks);
     }
     return backlinks;
 }
 
 /**
- * Resolves outgoing links from a document's blocks against the active document store.
- * @param {Map<string, object>} docs Active document store.
- * @param {Array<object>} blocks Source document blocks.
+ * Resolves outgoing links from an entity's blocks against the active entity store.
+ * @param {Map<string, object>} entities Active entity store.
+ * @param {Array<NomBlock>} blocks Source entity blocks.
  * @returns {Array<object>}
  */
-function resolveOutgoingLinks(docs, blocks) {
+function resolveOutgoingLinks(entities, blocks) {
     return extractBlockLinks(blocks).map((link) => {
-        const target = docs.get(link.targetDocumentId) ?? null;
+        const target = entities.get(link.targetEntityId) ?? null;
         return {
             ...link,
-            resolved: target !== null,
+            linkKind: "inline",
             targetRelativePath: target ? target.relativePath : null,
             targetTitlePlain: target ? extractStemFromPath(target.relativePath) : null,
         };
@@ -1105,22 +1872,44 @@ function resolveOutgoingLinks(docs, blocks) {
 }
 
 /**
- * Scans a single text string for interlinks and appends records to `links`.
+ * Scans a single text string for canonical `NOM-ADDR-001` interlinks and appends records to `links`.
  * @param {string} text Raw text string.
- * @param {object} block Source block DTO.
+ * @param {string} fieldName Source field name.
+ * @param {NomBlock} block Source block AST node.
  * @param {Array<object>} links Output accumulator.
  */
-function scanInterlinksInText(text, block, links) {
+function scanInterlinksInText(text, fieldName, block, links) {
     INTERLINK_PATTERN.lastIndex = 0;
     let match = INTERLINK_PATTERN.exec(text);
     while (match !== null) {
         links.push({
             label: match[3] ?? null,
-            sourceBlockId: block.id ?? null,
-            sourceField: block.type ?? "text",
-            targetBlockId: match[2] ?? null,
-            targetDocumentId: match[1],
+            sourceBlockPath: block.id ?? null,
+            sourceField: fieldName,
+            targetBlockPath: match[2] ?? null,
+            targetEntityId: match[1],
         });
         match = INTERLINK_PATTERN.exec(text);
     }
+}
+
+/**
+ * Serializes a minimal canonical `NOM 1.0.0` string for fake transport `rawNom` fixtures.
+ * @param {NomFile} file Layer 1 `NomFile` AST.
+ * @returns {string}
+ */
+function serializeFakeNom(file) {
+    const lines = [
+        `NOM ${file.nomVersion ?? "1.0.0"}`,
+        "",
+        `${file.entity.directive} ${file.entity.id} {`,
+    ];
+    for (const field of file.entity.fields ?? []) {
+        const args = (field.arguments ?? [])
+            .map((arg) => (arg.kind === "quoted" ? JSON.stringify(arg.value) : arg.value))
+            .join(" ");
+        lines.push(`    ${field.name} ${args}`);
+    }
+    lines.push("}");
+    return `${lines.join("\n")}\n`;
 }

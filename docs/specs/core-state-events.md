@@ -66,10 +66,10 @@ Every committed mutation tags its event envelope with a `MutationSource`:
   - `vault_closed`: `{ previousVaultPath }`
   - `vault_opened`: `{ vaultId, vaultPath, stats }`
   - `vault_registry_changed`: `{}`
-  - `document_created`: `{ documentId, relativePath, kind }`
-  - `document_updated`: `{ documentId, relativePath }`
-  - `document_moved`: `{ documentId, oldRelativePath, newRelativePath }`
-  - `document_deleted`: `{ documentId, relativePath }`
+  - `entity_created`: `{ entityId, relativePath, directive }`
+  - `entity_updated`: `{ entityId, relativePath }`
+  - `entity_moved`: `{ entityId, oldRelativePath, newRelativePath }`
+  - `entity_deleted`: `{ entityId, relativePath }`
   - `folder_created`: `{ relativePath }`
   - `folder_renamed`: `{ oldRelativePath, newRelativePath }`
   - `vault_file_changed`: `{ relativePath, changeKind }` (`created` | `modified` | `deleted`)
@@ -111,11 +111,11 @@ Both transports deliver identical normalized `CoreEventEnvelope` payloads throug
   - On `vault_registry_changed`: refreshes the Vault switcher popover and Manage vaults modal.
   - On `config_changed`: applies live shell preference updates (`global.theme`, `global.language`, `app.left_panel_open`, `app.right_panel_open`, `app.window_frame`, `server.*`).
   - On `plugins_changed`: refreshes plugin descriptors, reconciles active UI plugins, and emits `plugins:changed` with `{ plugins }`.
-  - Forwards every envelope onto the shell bus under `core:event` and specific topics (`core:document:created`, `core:document:updated`, `core:document:moved`, `core:document:deleted`, `core:folder:created`, `core:folder:renamed`, `core:file:changed`, `core:file:moved`, `core:index:rebuilt`, `core:config:changed`, `core:plugins:changed`, `core:logs:updated`, `core:logs:cleared`, `core:vault:closed`, `core:vault:opened`, `core:resync`).
+  - Forwards every envelope onto the shell bus under `core:event` and specific topics (`core:entity:created`, `core:entity:updated`, `core:entity:moved`, `core:entity:deleted`, `core:folder:created`, `core:folder:renamed`, `core:file:changed`, `core:file:moved`, `core:index:rebuilt`, `core:config:changed`, `core:plugins:changed`, `core:logs:updated`, `core:logs:cleared`, `core:vault:closed`, `core:vault:opened`, `core:resync`).
 - **Core Base Plugin (`plugins/core/app-base/`):**
-  - Subscribes to `core:*` vault, document, folder, file, index, and resync events.
-  - Coalesces burst updates (short debounce) to refresh the file tree, search panel, backlinks, outgoing links, outline, and status bar stats without DOM thrashing.
-  - **Dirty-draft protection:** Reloads the active document automatically when no unsaved local edits exist. When the active document has unsaved edits, preserves the user's draft and displays a non-destructive external-change notice with a reload action.
-  - Updates relative path metadata in place when an open document is moved externally, removes closed/deleted documents cleanly from tabs when deleted externally, and resets workspace tabs and timers cleanly on `core:vault:closed`.
+  - Subscribes to `core:*` vault, entity, folder, file, index, plugins, and resync events.
+  - Coalesces burst updates (short debounce) to refresh the file tree, search panel, backlinks, outgoing links, outline, active `ActiveSchema`, and status bar stats without DOM thrashing.
+  - **Dirty-draft protection:** Reloads the active entity automatically when no unsaved local edits exist. When the active entity has unsaved edits, preserves the user's draft and displays a non-destructive external-change notice with a reload action.
+  - Updates relative path metadata in place when an open entity is moved externally, removes closed/deleted entities cleanly from tabs when deleted externally, and resets workspace tabs and timers cleanly on `core:vault:closed`.
 - **Core Log Viewer Plugin (`plugins/core/app-log/`):**
   - Subscribes to `core:logs:updated`, `core:logs:cleared`, `core:config:changed`, and `core:plugins:changed` to refresh log state reactively instead of relying solely on fixed-interval polling.

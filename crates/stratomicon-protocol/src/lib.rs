@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Shared transport-agnostic wire DTOs converting between JSON and `stratomicon-core` models.
-//!
-//! Used by both `stratomicon-app` (Tauri IPC across desktop and Android) and `stratomicon-server`
-//! (HTTP REST and SSE) so both transports serialize and validate identical wire contracts.
+//! Shared transport-agnostic, entity-blind wire DTOs converting between JSON and `stratomicon-core`
+//! models across `stratomicon-app` (Tauri IPC) and `stratomicon-server` (HTTP REST, SSE, MCP).
 
 #![forbid(unsafe_code)]
 
 use serde::Serialize;
 
 pub mod config;
-pub mod documents;
+pub mod entities;
 pub mod events;
 pub mod files;
 pub mod logging;
 pub mod plugins;
+pub mod ruleset;
 pub mod vault;
 
 /// Sanitized JSON wire error envelope shared by Tauri IPC and HTTP REST boundaries.
@@ -31,11 +30,11 @@ pub use config::{
     config_section_to_json, config_value_to_json, json_to_config_value, ConfigScopeDto,
     ConfigSnapshotDto,
 };
-pub use documents::{
-    BacklinkEntryDto, BlockPayloadDto, ChecklistItemDto, CreateDocumentRequestDto,
-    CustomBlockEntryDto, DocumentDetailDto, DocumentFilterDto, DocumentSummaryDto, IndexStatsDto,
-    NomBlockDto, NomDiagnosticDto, NomDocumentDto, OutgoingLinkEntryDto, PropertyEntryDto,
-    QueryBlockResultDto, RawNomSaveResultDto, RawNomValidationDto,
+pub use entities::{
+    BacklinkEntryDto, CreateEntityRequestDto, DeletedBlockRecordDto, EntityDetailDto,
+    EntityFilterDto, EntitySummaryDto, IndexStatsDto, NomArgTokenDto, NomBlockDto,
+    NomBlockMemberDto, NomDiagnosticDto, NomEntityDto, NomFieldDto, NomFileDto,
+    OutgoingLinkEntryDto, RawNomSaveResultDto, RawNomValidationDto,
 };
 pub use events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use files::{
@@ -44,6 +43,12 @@ pub use files::{
 };
 pub use logging::{LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto};
 pub use plugins::PluginDescriptorDto;
+pub use ruleset::{
+    ActiveSchemaDto, ArgSlotRuleDto, BlockRefBoundDto, BlockRuleDto, CompileErrorDto,
+    DefaultValueDto, EntityRuleDto, EntityValidationStatusDto, FieldRuleDto, FloatRangeDto,
+    IntRangeDto, LengthRangeDto, RulesetMetaDto, SubBlockRuleDto, TargetSelectorDto,
+    ValidationDiagnosticDto, ValidationReportDto, WildcardFieldRuleDto,
+};
 pub use vault::{
     RuntimeStatusDto, ServerStatusDto, VaultEntryDto, VaultMutationResultDto,
     VaultRegistrySnapshotDto, VaultSnapshotDto,

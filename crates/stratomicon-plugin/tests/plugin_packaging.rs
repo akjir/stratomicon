@@ -145,7 +145,7 @@ fn simple_ui_manifest(plugin_id: &str, version: &str, origin: &str) -> String {
         r#"NOM 1.0.0
 
 plugin 1pKgTeSt01 2026-12-06T00:00:00Z {{
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id {plugin_id}
     name "Plugin {plugin_id}"
     version {version}
@@ -751,7 +751,7 @@ fn external_nomp_with_wasm_enforces_pending_approval_policy() {
     let manifest = r#"NOM 1.0.0
 
 plugin 2eXtWaSm01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id ext-wasm
     name "External archive WASM"
     version 0.1.0
@@ -888,7 +888,7 @@ fn nomp_archive_and_directory_validate_and_read_active_ruleset_files() {
     let manifest = r#"NOM 1.0.0
 
 plugin 3rUlEsEt01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id rule-demo
     name "Rule demo"
     version 0.1.0
@@ -979,6 +979,104 @@ plugin 3rUlEsEt01 2026-12-06T00:00:00Z {
         big_registry.load_external_plugins_dir(&big_dir),
         Err(PluginError::RulesetFileTooLarge {
             max_length: MAX_RULESET_FILE_BYTES,
+            ..
+        })
+    ));
+
+    let _ = fs::remove_dir_all(&archive_dir);
+    let _ = fs::remove_dir_all(&missing_dir);
+    let _ = fs::remove_dir_all(&utf8_dir);
+    let _ = fs::remove_dir_all(&big_dir);
+}
+
+#[test]
+fn core_vault_seeds_verify_presence_utf8_and_size_across_nomp_and_directory() {
+    use stratomicon_plugin::MAX_SEED_FILE_BYTES;
+
+    let manifest = r#"NOM 1.0.0
+
+plugin 4sEeDcOr01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id seed-core
+    name "Seed core"
+    version 0.1.0
+    origin core
+
+    vault_seed seed-welcome 2026-12-06T00:00:00Z {
+        source "assets/starter/Welcome.nom"
+        target "Welcome.nom"
+    }
+}
+"#;
+    let seed_source =
+        "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n    doc_spec 0.1.0\n}\n";
+
+    // 1. Valid .nomp Core package loads vault_seed identically to directory.
+    let archive_dir = unique_temp_dir("seed-archive").expect("temp dir");
+    let archive_bytes = build_zip_bytes(&[
+        ZipTestEntry::deflated("plugin.nom", manifest.as_bytes()),
+        ZipTestEntry::deflated("assets/starter/Welcome.nom", seed_source.as_bytes()),
+    ])
+    .expect("build seed nomp");
+    fs::write(archive_dir.join("seed-core-0.1.0.nomp"), archive_bytes).expect("write archive");
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .load_core_plugins_dir(&archive_dir)
+        .expect("core archive with seed must load");
+    let seeds = registry
+        .read_active_core_vault_seeds()
+        .expect("read core seeds from .nomp");
+    assert_eq!(seeds.len(), 1);
+    assert_eq!(seeds[0].plugin_id, "seed-core");
+    assert_eq!(seeds[0].target, "Welcome.nom");
+    assert_eq!(seeds[0].raw_nom, seed_source);
+
+    // 2. Missing seed file fails discovery with SeedFileNotFound.
+    let missing_dir = unique_temp_dir("seed-missing").expect("temp dir");
+    let missing_bytes =
+        build_zip_bytes(&[ZipTestEntry::deflated("plugin.nom", manifest.as_bytes())])
+            .expect("build missing seed nomp");
+    fs::write(missing_dir.join("seed-core-0.1.0.nomp"), missing_bytes).expect("write missing");
+    let mut missing_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(matches!(
+        missing_registry.load_core_plugins_dir(&missing_dir),
+        Err(PluginError::SeedFileNotFound { ref path }) if path == "assets/starter/Welcome.nom"
+    ));
+
+    // 3. Invalid UTF-8 seed file fails discovery with SeedInvalidUtf8.
+    let utf8_dir = unique_temp_dir("seed-utf8").expect("temp dir");
+    let plugin_root = utf8_dir.join("seed-core");
+    fs::create_dir_all(plugin_root.join("assets").join("starter")).expect("mkdir");
+    fs::write(plugin_root.join("plugin.nom"), manifest).expect("write manifest");
+    fs::write(
+        plugin_root
+            .join("assets")
+            .join("starter")
+            .join("Welcome.nom"),
+        [0xFF, 0xFE, 0xFD],
+    )
+    .expect("write bad utf8");
+    let mut utf8_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(matches!(
+        utf8_registry.load_core_plugins_dir(&utf8_dir),
+        Err(PluginError::SeedInvalidUtf8 { ref path }) if path == "assets/starter/Welcome.nom"
+    ));
+
+    // 4. Oversized seed file fails discovery with SeedFileTooLarge.
+    let big_dir = unique_temp_dir("seed-big").expect("temp dir");
+    let big_root = big_dir.join("seed-core");
+    fs::create_dir_all(big_root.join("assets").join("starter")).expect("mkdir");
+    fs::write(big_root.join("plugin.nom"), manifest).expect("write manifest");
+    fs::write(
+        big_root.join("assets").join("starter").join("Welcome.nom"),
+        vec![b'a'; MAX_SEED_FILE_BYTES + 1],
+    )
+    .expect("write oversized");
+    let mut big_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(matches!(
+        big_registry.load_core_plugins_dir(&big_dir),
+        Err(PluginError::SeedFileTooLarge {
+            max_length: MAX_SEED_FILE_BYTES,
             ..
         })
     ));

@@ -533,11 +533,35 @@ test("plugins overview renders top policy switches, unified alphabetical expanda
 
     // Non-.nom vault files integrate cleanly into file tree and tab workspace
     const tree = buildVaultFileTree(
-        [{ id: "doc-1", kind: "note", relativePath: "welcome.nom", titlePlain: "Welcome" }],
+        [
+            {
+                blockCount: 1,
+                directive: "document",
+                fields: [],
+                id: "1dOcTeSt01",
+                relativePath: "welcome.nom",
+                titlePlain: "Welcome",
+                updatedAt: "2026-12-06T00:00:00Z",
+            },
+        ],
         ["docs"],
         [
-            { documentId: "doc-1", fileName: "welcome.nom", isNom: true, relativePath: "welcome.nom", sizeBytes: 50 },
-            { documentId: null, fileName: "manual.pdf", isNom: false, relativePath: "docs/manual.pdf", sizeBytes: 1200 },
+            {
+                entityDirective: "document",
+                entityId: "1dOcTeSt01",
+                fileName: "welcome.nom",
+                isNom: true,
+                relativePath: "welcome.nom",
+                sizeBytes: 50,
+            },
+            {
+                entityDirective: null,
+                entityId: null,
+                fileName: "manual.pdf",
+                isNom: false,
+                relativePath: "docs/manual.pdf",
+                sizeBytes: 1200,
+            },
         ]
     );
     assert.equal(tree.folders[0].files.length, 1);
@@ -547,7 +571,7 @@ test("plugins overview renders top policy switches, unified alphabetical expanda
     const opened = openVaultFileInWorkspace(workspace, "docs/manual.pdf");
     assert.equal(opened.opened, true);
     assert.equal(opened.tab.vaultFilePath, "docs/manual.pdf");
-    assert.equal(opened.tab.documentId, null);
+    assert.equal(opened.tab.entityId, null);
 });
 
 test("plugin host exposes scoped pluginContext.config mediated exclusively through transport.call", async () => {

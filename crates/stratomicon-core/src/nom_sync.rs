@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Pure, rule-blind `NOM Sync 1.0.0` Sync-Aware Writer and comment-preserving `NOM 1.0.0` formatter
+//! operating strictly on [`FileNode`] (`NOM-SYNC-003`, `NOM-SYNC-005`, `NOM-SYNC-007`, `NOM-SYNC-008`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use stratomicon_library::nom_base::{
+    parse_nom_base_str, serialize_nom_base, BlockMember, BlockNode, DeletedBlockRecord, FileNode,
+    NOM_BASE_VERSION,
+};
+use stratomicon_library::{NomUtcTimestamp, SECONDS_PER_DAY};
+
+use crate::config_types::DEFAULT_EDITOR_TAB_WIDTH;
+use crate::error::CoreError;
+
+/// Default tombstone retention window in days (`NOM-SYNC-008`).
+pub const DEFAULT_TOMBSTONE_RETENTION_DAYS: i64 = 30;
+
+/// Maximum tombstone retention window in days accepted from configuration.
+pub const MAX_TOMBSTONE_RETENTION_DAYS: i64 = 3_650;
+
+/// Reconciles a locally edited [`FileNode`] against `previous` following `NOM Sync 1.0.0` rules.
+///
+/// Enforces:
+/// - `NOM-SYNC-003` #3: `entity.id` and `entity.directive` remain immutable against `previous`.
+/// - `NOM-SYNC-003` / `NOM-SYNC-005`: Only modified Top-Level Blocks advance `modified = max(now, prev + 1s)`;
+///   unchanged blocks preserve their previous `modified` verbatim. Entity-level `modified` advances
+///   only when direct Entity Fields or the ordered list of Top-Level Block IDs changed.
+/// - `NOM-SYNC-007` / `NOM-SYNC-008`: Removed Top-Level Blocks record tombstones `(block_id, now_utc)`,
+///   re-added block IDs are cleared from `deleted`, and tombstones older than `retention_days` are
+///   pruned without advancing `entity.modified`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::EntityIdMismatch`], [`CoreError::EntityDirectiveMismatch`], or
+/// [`CoreError::NomBase`] when identity immutability or Layer 1 invariants fail.
+pub(crate) fn reconcile_local_save(
+    previous: Option<&FileNode>,
+    mut candidate: FileNode,
+    now_utc: NomUtcTimestamp,
+    retention_days: i64,
+) -> Result<FileNode, CoreError> {
+    NOM_BASE_VERSION.clone_into(&mut candidate.nom_version);
+    let clamped_retention_days = retention_days.clamp(1, MAX_TOMBSTONE_RETENTION_DAYS);
+
+    let Some(prev) = previous else {
+        return Ok(reconcile_initial_file(
+            candidate,
+            now_utc,
+            clamped_retention_days,
+        ));
+    };
+
+    if candidate.entity.id != prev.entity.id {
+        return Err(CoreError::EntityIdMismatch);
+    }
+    if candidate.entity.directive != prev.entity.directive {
+        return Err(CoreError::EntityDirectiveMismatch);
+    }
+
+    let previous_blocks = index_top_level_blocks(&prev.entity.blocks);
+    for block in &mut candidate.entity.blocks {
+        clear_nested_block_timestamps(block);
+        if let Some(prev_block) = previous_blocks.get(block.id.as_str()) {
+            if block_body_equals(prev_block, block) {
+                block.modified = prev_block.modified;
+            } else {
+                let baseline = prev_block.modified.unwrap_or(prev.entity.modified);
+                block.modified = Some(advance_monotonic(baseline, now_utc));
+            }
+        } else {
+            block.modified = Some(now_utc);
+        }
+    }
+
+    let entity_changed =
+        prev.entity.fields != candidate.entity.fields || block_order_changed(prev, &candidate);
+    candidate.entity.modified = if entity_changed {
+        advance_monotonic(prev.entity.modified, now_utc)
+    } else {
+        prev.entity.modified
+    };
+
+    candidate.deleted = reconcile_tombstones(
+        prev,
+        &candidate.entity.blocks,
+        &candidate.deleted,
+        now_utc,
+        clamped_retention_days,
+    );
+    Ok(candidate)
+}
+
+/// Formats Layer-1-valid `NOM 1.0.0` source with `indent_width` space indentation while preserving
+/// `#` comments across brace depths `0..=8` and verifying `NOM-MODEL-003` structural equality.
+///
+/// # Errors
+///
+/// Returns [`CoreError::NomBase`] if `raw_source` fails Layer 1 `NOM Base 1.0.0` parsing.
+pub(crate) fn format_nom_base_source(
+    raw_source: &str,
+    indent_width: usize,
+) -> Result<String, CoreError> {
+    let original = parse_nom_base_str(raw_source)?;
+    if indent_width == DEFAULT_EDITOR_TAB_WIDTH && !source_contains_comment(raw_source) {
+        return Ok(serialize_nom_base(&original)?);
+    }
+
+    let formatted = format_lines_preserving_comments(raw_source, indent_width);
+    let reparsed = parse_nom_base_str(&formatted)?;
+    if reparsed != original {
+        return Ok(serialize_nom_base(&original)?);
+    }
+    Ok(formatted)
+}
+
+/// Advances `previous` monotonically to `max(now_utc, previous + 1s)` (`NOM-SYNC-005`).
+fn advance_monotonic(previous: NomUtcTimestamp, now_utc: NomUtcTimestamp) -> NomUtcTimestamp {
+    NomUtcTimestamp::advance_for_mutation(previous, now_utc).unwrap_or(previous)
+}
+
+/// Compares two Top-Level Blocks structurally ignoring their Top-Level `modified` timestamp and spans.
+fn block_body_equals(left: &BlockNode, right: &BlockNode) -> bool {
+    left.directive == right.directive && left.children == right.children
+}
+
+/// Returns true when the ordered list of Top-Level Block IDs differs between `previous` and `candidate`.
+fn block_order_changed(previous: &FileNode, candidate: &FileNode) -> bool {
+    if previous.entity.blocks.len() != candidate.entity.blocks.len() {
+        return true;
+    }
+    previous
+        .entity
+        .blocks
+        .iter()
+        .zip(candidate.entity.blocks.iter())
+        .any(|(left, right)| left.id != right.id)
+}
+
+/// Clears `modified` recursively on all Nested Sub-Blocks inside `top_block` (`NOM-MODEL-002`).
+fn clear_nested_block_timestamps(top_block: &mut BlockNode) {
+    let mut stack: Vec<&mut BlockNode> = Vec::new();
+    collect_child_sub_blocks(&mut top_block.children, &mut stack);
+    while let Some(sub_block) = stack.pop() {
+        sub_block.modified = None;
+        collect_child_sub_blocks(&mut sub_block.children, &mut stack);
+    }
+}
+
+/// Pushes mutable references to direct Nested Sub-Blocks from `members` onto `stack`.
+fn collect_child_sub_blocks<'a>(
+    members: &'a mut [BlockMember],
+    stack: &mut Vec<&'a mut BlockNode>,
+) {
+    for member in members {
+        if let BlockMember::SubBlock(child) = member {
+            stack.push(child);
+        }
+    }
+}
+
+/// Formats raw `NOM 1.0.0` lines with `indent_width` spaces per nesting depth while preserving comments.
+fn format_lines_preserving_comments(raw_source: &str, indent_width: usize) -> String {
+    let indent_unit = " ".repeat(indent_width);
+    let mut output = String::with_capacity(raw_source.len().saturating_add(64));
+    let mut depth: usize = 0;
+    let mut previous_was_blank = false;
+
+    for raw_line in raw_source.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !output.is_empty() && !previous_was_blank {
+                output.push('\n');
+                previous_was_blank = true;
+            }
+            continue;
+        }
+        let starts_with_close = trimmed.starts_with('}');
+        let effective_depth = if starts_with_close {
+            depth.saturating_sub(1)
+        } else {
+            depth
+        };
+        for _ in 0..effective_depth {
+            output.push_str(&indent_unit);
+        }
+        output.push_str(trimmed);
+        output.push('\n');
+        previous_was_blank = false;
+        depth = update_brace_depth_for_line(depth, trimmed);
+    }
+
+    while output.ends_with("\n\n") {
+        output.pop();
+    }
+    output
+}
+
+/// Builds a fast lookup map from Top-Level `<block_id>` to its previous [`BlockNode`].
+fn index_top_level_blocks(blocks: &[BlockNode]) -> HashMap<&str, &BlockNode> {
+    let mut indexed = HashMap::with_capacity(blocks.len());
+    for block in blocks {
+        indexed.insert(block.id.as_str(), block);
+    }
+    indexed
+}
+
+/// Reconciles an initial unsaved [`FileNode`] by stamping `now_utc` and pruning expired/live tombstones.
+fn reconcile_initial_file(
+    mut candidate: FileNode,
+    now_utc: NomUtcTimestamp,
+    retention_days: i64,
+) -> FileNode {
+    candidate.entity.modified = now_utc;
+    let mut live_ids = HashSet::with_capacity(candidate.entity.blocks.len());
+    for block in &mut candidate.entity.blocks {
+        block.modified = Some(now_utc);
+        clear_nested_block_timestamps(block);
+        live_ids.insert(block.id.clone());
+    }
+
+    let retention_seconds = retention_days.saturating_mul(SECONDS_PER_DAY);
+    let now_seconds = now_utc.to_utc_seconds();
+    let mut merged: BTreeMap<String, NomUtcTimestamp> = BTreeMap::new();
+    for record in &candidate.deleted {
+        if live_ids.contains(&record.block_id) {
+            continue;
+        }
+        if now_seconds.saturating_sub(record.deleted_at.to_utc_seconds()) >= retention_seconds {
+            continue;
+        }
+        merged
+            .entry(record.block_id.clone())
+            .and_modify(|existing| {
+                if record.deleted_at > *existing {
+                    *existing = record.deleted_at;
+                }
+            })
+            .or_insert(record.deleted_at);
+    }
+    candidate.deleted = merged
+        .into_iter()
+        .map(|(block_id, deleted_at)| DeletedBlockRecord {
+            block_id,
+            deleted_at,
+        })
+        .collect();
+    candidate
+}
+
+/// Reconciles `deleted` tombstones across `previous`, `candidate_blocks`, and `candidate_deleted` (`NOM-SYNC-007`/`008`).
+fn reconcile_tombstones(
+    previous: &FileNode,
+    candidate_blocks: &[BlockNode],
+    candidate_deleted: &[DeletedBlockRecord],
+    now_utc: NomUtcTimestamp,
+    retention_days: i64,
+) -> Vec<DeletedBlockRecord> {
+    let mut live_ids = HashSet::with_capacity(candidate_blocks.len());
+    for block in candidate_blocks {
+        live_ids.insert(block.id.as_str());
+    }
+
+    let mut tombstones: BTreeMap<String, NomUtcTimestamp> = BTreeMap::new();
+    for record in previous.deleted.iter().chain(candidate_deleted.iter()) {
+        if live_ids.contains(record.block_id.as_str()) {
+            continue;
+        }
+        tombstones
+            .entry(record.block_id.clone())
+            .and_modify(|existing| {
+                if record.deleted_at > *existing {
+                    *existing = record.deleted_at;
+                }
+            })
+            .or_insert(record.deleted_at);
+    }
+
+    for prev_block in &previous.entity.blocks {
+        if !live_ids.contains(prev_block.id.as_str()) {
+            tombstones.insert(prev_block.id.clone(), now_utc);
+        }
+    }
+
+    let retention_seconds = retention_days.saturating_mul(SECONDS_PER_DAY);
+    let now_seconds = now_utc.to_utc_seconds();
+    tombstones
+        .into_iter()
+        .filter(|(_, deleted_at)| {
+            now_seconds.saturating_sub(deleted_at.to_utc_seconds()) < retention_seconds
+        })
+        .map(|(block_id, deleted_at)| DeletedBlockRecord {
+            block_id,
+            deleted_at,
+        })
+        .collect()
+}
+
+/// Returns true when `raw_source` contains a `#` comment outside any double-quoted string.
+fn source_contains_comment(raw_source: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for byte in raw_source.bytes() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            in_quotes = true;
+        } else if byte == b'#' {
+            return true;
+        }
+    }
+    false
+}
+
+/// Updates brace nesting depth after scanning one trimmed line, ignoring braces inside quotes or comments.
+fn update_brace_depth_for_line(initial_depth: usize, trimmed_line: &str) -> usize {
+    let mut depth = initial_depth;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for byte in trimmed_line.bytes() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_quotes = true,
+            b'#' => break,
+            b'{' => depth = depth.saturating_add(1),
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
+#[cfg(test)]
+mod tests {
+    use stratomicon_library::nom_base::{ArgumentToken, EntityNode, FieldNode};
+
+    use super::*;
+
+    fn ts(raw: &str) -> NomUtcTimestamp {
+        NomUtcTimestamp::parse_strict(raw).expect("valid timestamp fixture")
+    }
+
+    fn sample_field(name: &str, value: &str) -> FieldNode {
+        FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::QuotedString(value.to_owned())],
+            name: name.to_owned(),
+            span: None,
+        }
+    }
+
+    fn sample_block(id: &str, directive: &str, value: &str, modified: &str) -> BlockNode {
+        BlockNode {
+            children: vec![BlockMember::Field(sample_field("body", value))],
+            directive: directive.to_owned(),
+            id: id.to_owned(),
+            modified: Some(ts(modified)),
+            span: None,
+        }
+    }
+
+    fn sample_file() -> FileNode {
+        FileNode {
+            deleted: Vec::new(),
+            entity: EntityNode {
+                blocks: vec![
+                    sample_block("b1aBcD", "para", "Alpha", "2026-12-01T10:00:00Z"),
+                    sample_block("b2eFgH", "para", "Beta", "2026-12-01T10:00:00Z"),
+                ],
+                directive: "note_item".to_owned(),
+                fields: vec![sample_field("summary", "Initial")],
+                id: "4wElC0mE1a".to_owned(),
+                modified: ts("2026-12-01T10:00:00Z"),
+                span: None,
+            },
+            nom_version: NOM_BASE_VERSION.to_owned(),
+        }
+    }
+
+    #[test]
+    fn reconcile_advances_only_modified_block_and_isolates_entity_timestamp() {
+        let previous = sample_file();
+        let mut candidate = previous.clone();
+        candidate.entity.blocks[1].children =
+            vec![BlockMember::Field(sample_field("body", "Beta updated"))];
+
+        // Clock behind previous triggers monotonic +1s advancement (NOM-SYNC-005).
+        let reconciled = reconcile_local_save(
+            Some(&previous),
+            candidate,
+            ts("2026-12-01T09:00:00Z"),
+            DEFAULT_TOMBSTONE_RETENTION_DAYS,
+        )
+        .expect("reconcile must succeed");
+
+        assert_eq!(reconciled.entity.modified, ts("2026-12-01T10:00:00Z"));
+        assert_eq!(
+            reconciled.entity.blocks[0].modified,
+            Some(ts("2026-12-01T10:00:00Z"))
+        );
+        assert_eq!(
+            reconciled.entity.blocks[1].modified,
+            Some(ts("2026-12-01T10:00:01Z"))
+        );
+    }
+
+    #[test]
+    fn reconcile_records_tombstones_resurrects_readded_ids_and_prunes_expired_entries() {
+        let mut previous = sample_file();
+        previous.deleted.push(DeletedBlockRecord {
+            block_id: "oldDel".to_owned(),
+            deleted_at: ts("2026-10-01T00:00:00Z"),
+        });
+
+        // Remove b2eFgH at 2026-12-06 -> records b2eFgH tombstone and prunes oldDel (>30d).
+        let mut candidate = previous.clone();
+        candidate.entity.blocks.pop();
+        let after_delete =
+            reconcile_local_save(Some(&previous), candidate, ts("2026-12-06T12:00:00Z"), 30)
+                .expect("delete reconcile must succeed");
+
+        assert_eq!(after_delete.entity.modified, ts("2026-12-06T12:00:00Z"));
+        assert_eq!(
+            after_delete.deleted,
+            vec![DeletedBlockRecord {
+                block_id: "b2eFgH".to_owned(),
+                deleted_at: ts("2026-12-06T12:00:00Z"),
+            }]
+        );
+
+        // Re-adding b2eFgH removes its tombstone cleanly (NOM-SYNC-008).
+        let mut resurrected_candidate = after_delete.clone();
+        resurrected_candidate.entity.blocks.push(sample_block(
+            "b2eFgH",
+            "para",
+            "Reborn",
+            "2026-12-06T12:00:00Z",
+        ));
+        let after_resurrect = reconcile_local_save(
+            Some(&after_delete),
+            resurrected_candidate,
+            ts("2026-12-06T12:05:00Z"),
+            30,
+        )
+        .expect("resurrection reconcile must succeed");
+        assert!(after_resurrect.deleted.is_empty());
+        assert_eq!(
+            after_resurrect.entity.blocks[1].modified,
+            Some(ts("2026-12-06T12:05:00Z"))
+        );
+    }
+
+    #[test]
+    fn reconcile_rejects_entity_id_and_directive_mutations() {
+        let previous = sample_file();
+
+        let mut bad_id = previous.clone();
+        bad_id.entity.id = "9zYxWvUtSr".to_owned();
+        assert!(matches!(
+            reconcile_local_save(Some(&previous), bad_id, ts("2026-12-06T12:00:00Z"), 30),
+            Err(CoreError::EntityIdMismatch)
+        ));
+
+        let mut bad_directive = previous.clone();
+        bad_directive.entity.directive = "other_item".to_owned();
+        assert!(matches!(
+            reconcile_local_save(
+                Some(&previous),
+                bad_directive,
+                ts("2026-12-06T12:00:00Z"),
+                30
+            ),
+            Err(CoreError::EntityDirectiveMismatch)
+        ));
+    }
+
+    #[test]
+    fn format_nom_base_source_preserves_comments_and_nested_depth_semantics() {
+        let source = "\
+NOM 1.0.0
+
+# Top comment
+custom_rec 4wElC0mE1a 2026-12-06T12:00:00Z {
+  # Inline field comment
+  label \"Hello {world} # not a comment\"
+  card c1 2026-12-06T12:00:00Z {
+    nested n1 {
+      deep d1 {
+        value \"ok\" # trailing comment
+      }
+    }
+  }
+}
+";
+        let formatted = format_nom_base_source(source, 4).expect("format with comments");
+        assert!(formatted.contains("# Top comment"));
+        assert!(formatted.contains("# trailing comment"));
+        assert!(formatted.contains("            deep d1 {"));
+        assert_eq!(
+            parse_nom_base_str(&formatted).expect("formatted must parse"),
+            parse_nom_base_str(source).expect("original must parse")
+        );
+    }
+}

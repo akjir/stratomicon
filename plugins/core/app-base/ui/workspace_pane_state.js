@@ -18,15 +18,20 @@
 export function createWorkspacePaneRuntime(paneId) {
     return {
         activeDetail: null,
+        activeDisplayView: null,
         activeInvalidNom: null,
+        activeLayer2Validation: null,
         activeNomDiagnostic: null,
         activePluginHost: null,
+        activeRulesetErrors: [],
         activeVaultFile: null,
         autoSaveTimerId: null,
         blockDragController: null,
         container: null,
+        displayRenderPromise: null,
+        displayRenderSeq: 0,
         disposers: [],
-        draftDocument: null,
+        draftFile: null,
         draftTitle: null,
         editMode: false,
         externalChangeConflict: null,
@@ -36,7 +41,7 @@ export function createWorkspacePaneRuntime(paneId) {
             pendingTask: null,
             pendingTimerId: null,
         },
-        inlineOriginDocument: null,
+        inlineOriginFile: null,
         inlineTarget: null,
         isCommittingInline: false,
         lastSavedRawSource: "",
@@ -69,10 +74,16 @@ export function resetPaneRuntimeState(pane) {
         pane.rawValidationTimerId = null;
     }
     pane.rawValidationSeq += 1;
+    pane.displayRenderSeq += 1;
+    pane.displayRenderPromise = null;
     pane.inlineBlurState.pendingTask = null;
     if (pane.inlineBlurState.pendingTimerId !== null) {
         clearTimeout(pane.inlineBlurState.pendingTimerId);
         pane.inlineBlurState.pendingTimerId = null;
+    }
+    if (pane.activeDisplayView !== null) {
+        pane.activeDisplayView.dispose();
+        pane.activeDisplayView = null;
     }
     if (pane.activePluginHost !== null) {
         pane.activePluginHost.dispose();
@@ -80,15 +91,17 @@ export function resetPaneRuntimeState(pane) {
     }
     pane.activeDetail = null;
     pane.activeInvalidNom = null;
+    pane.activeLayer2Validation = null;
     pane.activeNomDiagnostic = null;
+    pane.activeRulesetErrors = [];
     pane.activeVaultFile = null;
-    pane.draftDocument = null;
+    pane.draftFile = null;
     pane.draftTitle = null;
     pane.editMode = false;
     pane.externalChangeConflict = null;
     pane.highlightedBlockId = null;
     pane.inlineAutoSaved = false;
-    pane.inlineOriginDocument = null;
+    pane.inlineOriginFile = null;
     pane.inlineTarget = null;
     pane.isCommittingInline = false;
     pane.lastSavedRawSource = "";
@@ -127,15 +140,17 @@ export function transferPaneRuntimeState(sourcePane, targetPane) {
     resetPaneRuntimeState(targetPane);
     targetPane.activeDetail = sourcePane.activeDetail;
     targetPane.activeInvalidNom = sourcePane.activeInvalidNom;
+    targetPane.activeLayer2Validation = sourcePane.activeLayer2Validation;
     targetPane.activeNomDiagnostic = sourcePane.activeNomDiagnostic;
+    targetPane.activeRulesetErrors = sourcePane.activeRulesetErrors;
     targetPane.activeVaultFile = sourcePane.activeVaultFile;
-    targetPane.draftDocument = sourcePane.draftDocument;
+    targetPane.draftFile = sourcePane.draftFile;
     targetPane.draftTitle = sourcePane.draftTitle;
     targetPane.editMode = sourcePane.editMode;
     targetPane.externalChangeConflict = sourcePane.externalChangeConflict;
     targetPane.highlightedBlockId = sourcePane.highlightedBlockId;
     targetPane.inlineAutoSaved = false;
-    targetPane.inlineOriginDocument = null;
+    targetPane.inlineOriginFile = null;
     targetPane.inlineTarget = null;
     targetPane.lastSavedRawSource = sourcePane.lastSavedRawSource;
     targetPane.rawMode = sourcePane.rawMode;

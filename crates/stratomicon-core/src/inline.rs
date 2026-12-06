@@ -1,28 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Single-pass inline syntax parser, interlink extractor, and identifier validator.
+//! Single-pass inline syntax parser, `NOM-ADDR-001` interlink extractor, and identifier validator.
 
-use stratomicon_library::{
-    is_valid_identifier as library_is_valid_identifier,
-    MAX_IDENTIFIER_BYTES as LIBRARY_MAX_ID_BYTES,
-};
-
-/// Maximum permitted byte length for a document or block identifier.
-pub const MAX_IDENTIFIER_BYTES: usize = LIBRARY_MAX_ID_BYTES;
+use stratomicon_library::{is_valid_identifier as library_is_valid_identifier, parse_node_address};
 
 /// Maximum permitted inline spans produced from a single field string.
 pub const MAX_INLINE_SPANS: usize = 512;
 
-/// Parsed internal interlink targeting a stable document ID and optional block ID.
+/// Parsed canonical `NOM-ADDR-001` interlink targeting a 10-char Base62 Entity ID and optional block path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InlineLink {
-    /// Optional target block identifier inside the target document.
-    pub block_id: Option<String>,
     /// Optional explicit display label supplied after `|`.
     pub label: Option<String>,
-    /// Stable target document identifier.
-    pub target_id: String,
+    /// Optional colon-joined `<block_id>[:<sub_block_id>...]` path inside the target entity.
+    pub target_block_path: Option<String>,
+    /// Immutable 10-character Base62 `<entity_id>` (`NOM-ID-001`).
+    pub target_entity_id: String,
 }
 
 /// Typed span produced by the single-pass inline parser.
@@ -34,7 +28,7 @@ pub enum InlineSpan {
     Code(String),
     /// Italic formatted span (`*text*`).
     Italic(String),
-    /// Path-independent interlink (`[[target_id#block_id|label]]`).
+    /// Path-independent canonical interlink (`[[<entity_id>[:<block_id>]*[|<label>]]]`).
     Link(InlineLink),
     /// Unformatted plain text run.
     Text(String),
@@ -235,7 +229,7 @@ impl<'a> InlineScanner<'a> {
         true
     }
 
-    /// Attempts to consume a validated `[[target_id#block_id|label]]` interlink.
+    /// Attempts to consume a validated `[[<entity_id>[:<block_id>]*[|<label>]]]` interlink.
     fn try_parse_link(&mut self) -> bool {
         let content_start = self.offset + 2;
         let Some(close_position) =
@@ -265,7 +259,7 @@ impl<'a> InlineScanner<'a> {
     }
 }
 
-/// Extracts every valid interlink referenced in an inline string.
+/// Extracts every valid `NOM-ADDR-001` interlink referenced in an inline string.
 #[must_use]
 pub fn extract_links(input: &str) -> Vec<InlineLink> {
     let mut links = Vec::new();
@@ -313,19 +307,19 @@ fn append_span_plain_text(output: &mut String, span: &InlineSpan) {
             if let Some(label) = &link.label {
                 output.push_str(label);
             } else {
-                output.push_str(&link.target_id);
+                output.push_str(&link.target_entity_id);
             }
         }
     }
 }
 
-/// Parses the interior of `[[...]]` into a validated [`InlineLink`].
+/// Parses the interior of `[[...]]` into a validated `NOM-ADDR-001` [`InlineLink`].
 fn parse_link_inner(inner: &str) -> Option<InlineLink> {
     if inner.is_empty() || inner.contains('\n') || inner.contains('\r') {
         return None;
     }
 
-    let (target_part, label) = match inner.split_once('|') {
+    let (address_part, label) = match inner.split_once('|') {
         Some((target_slice, label_slice)) => {
             let trimmed_label = label_slice.trim();
             if trimmed_label.is_empty() {
@@ -336,23 +330,18 @@ fn parse_link_inner(inner: &str) -> Option<InlineLink> {
         None => (inner, None),
     };
 
-    let (target_id, block_id) =
-        if let Some((document_slice, block_slice)) = target_part.split_once('#') {
-            if !is_valid_identifier(document_slice) || !is_valid_identifier(block_slice) {
-                return None;
-            }
-            (document_slice.to_owned(), Some(block_slice.to_owned()))
-        } else {
-            if !is_valid_identifier(target_part) {
-                return None;
-            }
-            (target_part.to_owned(), None)
-        };
+    let segments = parse_node_address(address_part).ok()?;
+    let target_entity_id = (*segments.first()?).to_owned();
+    let target_block_path = if segments.len() > 1 {
+        Some(segments[1..].join(":"))
+    } else {
+        None
+    };
 
     Some(InlineLink {
-        block_id,
         label,
-        target_id,
+        target_block_path,
+        target_entity_id,
     })
 }
 
@@ -361,35 +350,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identifier_validation_enforces_charset_and_exact_bounds() {
-        assert!(is_valid_identifier("a"));
-        assert!(is_valid_identifier("doc-welcome_01"));
-        assert!(is_valid_identifier(&"a".repeat(MAX_IDENTIFIER_BYTES - 1)));
-        assert!(is_valid_identifier(&"a".repeat(MAX_IDENTIFIER_BYTES)));
-
-        let invalid = [
-            "",
-            "-starts-with-hyphen",
-            "_starts-with-underscore",
-            "UpperCase",
-            "has space",
-            "has/slash",
-            "has.dot",
-            "has#hash",
-            "has|pipe",
-            &"a".repeat(MAX_IDENTIFIER_BYTES + 1),
-        ];
-        for candidate in invalid {
-            assert!(
-                !is_valid_identifier(candidate),
-                "expected invalid identifier for `{candidate}`"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_inline_handles_minimal_formatting_and_all_link_forms() {
-        let input = "See **bold**, *italic*, `code`, [[doc-a]], [[doc-b#blk-1]], [[doc-c|Custom]], and [[doc-d#blk-2|Deep label]].";
+    fn parse_inline_handles_minimal_formatting_and_canonical_nom_addr_001_links() {
+        let input = "See **bold**, *italic*, `code`, [[4wElC0mE1a]], [[5cOrEdEs1g:b1pR0p]], [[6tSkMv01aB|Custom]], and [[7tPlN0tE1a:blk1:sub2|Deep label]].";
         let spans = parse_inline(input);
 
         assert_eq!(
@@ -403,27 +365,27 @@ mod tests {
                 InlineSpan::Code("code".into()),
                 InlineSpan::Text(", ".into()),
                 InlineSpan::Link(InlineLink {
-                    block_id: None,
                     label: None,
-                    target_id: "doc-a".into(),
+                    target_block_path: None,
+                    target_entity_id: "4wElC0mE1a".into(),
                 }),
                 InlineSpan::Text(", ".into()),
                 InlineSpan::Link(InlineLink {
-                    block_id: Some("blk-1".into()),
                     label: None,
-                    target_id: "doc-b".into(),
+                    target_block_path: Some("b1pR0p".into()),
+                    target_entity_id: "5cOrEdEs1g".into(),
                 }),
                 InlineSpan::Text(", ".into()),
                 InlineSpan::Link(InlineLink {
-                    block_id: None,
                     label: Some("Custom".into()),
-                    target_id: "doc-c".into(),
+                    target_block_path: None,
+                    target_entity_id: "6tSkMv01aB".into(),
                 }),
                 InlineSpan::Text(", and ".into()),
                 InlineSpan::Link(InlineLink {
-                    block_id: Some("blk-2".into()),
                     label: Some("Deep label".into()),
-                    target_id: "doc-d".into(),
+                    target_block_path: Some("blk1:sub2".into()),
+                    target_entity_id: "7tPlN0tE1a".into(),
                 }),
                 InlineSpan::Text(".".into()),
             ]
@@ -433,16 +395,17 @@ mod tests {
         assert_eq!(links.len(), 4);
         assert_eq!(
             to_plain_text(input),
-            "See bold, italic, code, doc-a, doc-b, Custom, and Deep label."
+            "See bold, italic, code, 4wElC0mE1a, 5cOrEdEs1g, Custom, and Deep label."
         );
     }
 
     #[test]
-    fn parse_inline_treats_malformed_delimiters_and_invalid_links_as_plain_text() {
+    fn parse_inline_rejects_legacy_hash_links_and_non_base62_entity_ids() {
         let cases = [
             "unclosed **bold and *italic and `code",
-            "broken [[]] and [[UPPER]] and [[doc-1#BAD]] and [[doc-1|]] and [[doc-1#]]",
-            "nested [[outer [[doc-valid]]]]",
+            "legacy [[doc-welcome]] and [[doc-welcome#blk-1]] and [[4wElC0mE1a#b1pR0p]]",
+            "broken [[]] and [[short]] and [[4wElC0mE1a|]] and [[4wElC0mE1a:]]",
+            "nested [[outer [[4wElC0mE1a]]]]",
             "empty **** and ** and ``",
         ];
 
@@ -451,20 +414,22 @@ mod tests {
             assert!(!spans.is_empty(), "non-empty input must yield spans");
         }
 
-        let links = extract_links("broken [[]] [[BAD]] [[doc-ok]] [[doc-2#bad!]]");
+        let links = extract_links(
+            "legacy [[doc-ok]] [[4wElC0mE1a#blk]] [[4wElC0mE1a:b1]] [[5cOrEdEs1g:bad!]]",
+        );
         assert_eq!(
             links,
             vec![InlineLink {
-                block_id: None,
                 label: None,
-                target_id: "doc-ok".into(),
+                target_block_path: Some("b1".into()),
+                target_entity_id: "4wElC0mE1a".into(),
             }]
         );
     }
 
     #[test]
     fn parse_inline_enforces_span_bound_and_linear_time_on_adversarial_delimiters() {
-        let many_links = "[[doc-a]] ".repeat(MAX_INLINE_SPANS + 20);
+        let many_links = "[[4wElC0mE1a]] ".repeat(MAX_INLINE_SPANS + 20);
         let spans = parse_inline(&many_links);
         assert!(
             spans.len() <= MAX_INLINE_SPANS,

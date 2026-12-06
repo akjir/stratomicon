@@ -1,1059 +1,667 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Pure domain models for `.nom` documents, building blocks, templates, and query results.
+//! Entity-blind universal `NOM Base 1.0.0` data contracts, link extraction, and `SQLite` summary types.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
-use crate::error::CoreError;
-use crate::inline::{extract_links, is_valid_identifier, to_plain_text, MAX_IDENTIFIER_BYTES};
+pub use stratomicon_library::nom_base::{
+    ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode, FileNode,
+};
+pub use stratomicon_library::NomUtcTimestamp;
+use stratomicon_library::{is_valid_entity_id, parse_node_address};
 
-/// Default query limit when a `query` block omits an explicit `limit` directive.
-pub const DEFAULT_QUERY_LIMIT: u32 = 50;
+use crate::inline::{extract_links, to_plain_text};
+use crate::nom_diagnostic::NomDiagnostic;
+use crate::ruleset::{
+    ArgSlotRule, BlockRule, BlocksMode, CompileError, CompiledRegistry, DiagnosticSeverity,
+    EntityRule, FieldRule, PrimitiveType, SubBlockRule, ValidationReport, WildcardFieldRule,
+};
 
-/// Maximum permitted blocks inside a single `.nom` document.
-pub const MAX_BLOCKS_PER_DOCUMENT: usize = 512;
-
-/// Maximum supported heading level (`H6`).
-pub const MAX_HEADING_LEVEL: u8 = 6;
-
-/// Maximum permitted query block result limit.
-pub const MAX_QUERY_LIMIT: u32 = 200;
-
-/// Maximum permitted statements or items inside a single block.
-pub const MAX_STATEMENTS_PER_BLOCK: usize = 256;
-
-/// Minimum supported heading level (`H1`).
-pub const MIN_HEADING_LEVEL: u8 = 1;
-
-/// Incoming backlink pointing to a target document from another document field.
+/// Incoming backlink pointing to a target entity from another entity's field or inline text.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BacklinkEntry {
-    /// Optional explicit label written in the source interlink.
+    /// Optional explicit display label written in the source inline interlink.
     pub label: Option<String>,
-    /// Optional source block ID where the interlink appeared.
-    pub source_block_id: Option<String>,
-    /// Stable ID of the referencing document.
-    pub source_document_id: String,
-    /// Field name within the source document or block.
+    /// Distinguishes inline `[[...]]` links from ruleset-typed `entity_id`/`node_address` field references.
+    pub link_kind: LinkKind,
+    /// Optional colon-joined source block path where the link appeared (`None` for entity direct fields).
+    pub source_block_path: Option<String>,
+    /// Stable 10-character Base62 ID of the referencing entity.
+    pub source_entity_id: String,
+    /// Field name within the source entity or block.
     pub source_field: String,
-    /// Relative `.nom` path of the referencing document.
+    /// Relative `.nom` path of the referencing entity.
     pub source_relative_path: String,
-    /// Document title derived from the referencing `.nom` filename stem.
+    /// Display title derived from the referencing `.nom` filename stem.
     pub source_title_plain: String,
 }
 
-/// Typed content payload for a building block inside a `.nom` document.
+/// Parameters used to create a new Layer-1-valid `.nom` entity inside the open vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum BlockPayload {
-    /// Highlighted callout block with tone, heading, and body text.
-    Callout {
-        /// Body text supporting inline formatting and interlinks.
-        body: String,
-        /// Heading text supporting inline formatting and interlinks.
-        heading: String,
-        /// Semantic callout tone.
-        tone: CalloutTone,
-    },
-    /// Ordered checklist block whose items support inline formatting and interlinks.
-    Checklist {
-        /// Checklist items in display order.
-        items: Vec<ChecklistItem>,
-    },
-    /// Unknown or future declarative block preserved losslessly across parse and serialize.
-    Custom {
-        /// Unrecognized block type identifier.
-        block_type: String,
-        /// Ordered key-argument directives contained in the block.
-        entries: Vec<CustomBlockEntry>,
-    },
-    /// Structural section heading block (`H1` to `H6`) with optional hierarchical numbering.
-    Heading {
-        /// Whether numbering continues from preceding headings (`true`) or resets to `1` (`false`).
-        continuous: bool,
-        /// Heading level from `1` (`H1`) through `6` (`H6`).
-        level: u8,
-        /// Whether this heading displays a hierarchical decimal number (`H1` to `H3` only).
-        numbered: bool,
-        /// Heading text supporting inline formatting and interlinks.
-        text: String,
-    },
-    /// Structured key-value properties block whose values support inline formatting and interlinks.
-    Properties {
-        /// Ordered key-value property entries.
-        entries: Vec<PropertyEntry>,
-    },
-    /// Live declarative `SQLite` query block.
-    Query(QueryBlock),
-    /// Standard rich-text paragraph block.
-    Text {
-        /// Paragraph text supporting inline formatting and interlinks.
-        body: String,
-    },
-}
-
-impl BlockPayload {
-    /// Projects the block's human-readable text content to plain text for `SQLite` search indexing.
-    #[must_use]
-    pub(crate) fn to_plain_text(&self) -> String {
-        match self {
-            Self::Callout { body, heading, .. } => {
-                join_non_empty(&[to_plain_text(heading), to_plain_text(body)])
-            }
-            Self::Checklist { items } => collect_checklist_plain_text(items),
-            Self::Custom { entries, .. } => collect_custom_plain_text(entries),
-            Self::Heading { text, .. } => to_plain_text(text),
-            Self::Properties { entries } => collect_properties_plain_text(entries),
-            Self::Query(query) => to_plain_text(&query.heading),
-            Self::Text { body } => to_plain_text(body),
-        }
-    }
-
-    /// Returns the canonical `.nom` block type identifier.
-    #[must_use]
-    pub(crate) fn type_name(&self) -> &str {
-        match self {
-            Self::Callout { .. } => "callout",
-            Self::Checklist { .. } => "checklist",
-            Self::Custom { block_type, .. } => block_type.as_str(),
-            Self::Heading { .. } => "heading",
-            Self::Properties { .. } => "properties",
-            Self::Query(_) => "query",
-            Self::Text { .. } => "text",
-        }
-    }
-}
-
-/// Semantic visual tone for a `callout` building block.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CalloutTone {
-    /// Informational highlight.
-    Info,
-    /// Neutral note highlight.
-    Note,
-    /// Warning highlight.
-    Warn,
-}
-
-impl CalloutTone {
-    /// Returns the canonical lowercase `.nom` string for this tone.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Note => "note",
-            Self::Warn => "warn",
-        }
-    }
-
-    /// Parses a canonical callout tone string.
-    #[must_use]
-    pub fn from_str_name(value: &str) -> Option<Self> {
-        match value {
-            "info" => Some(Self::Info),
-            "note" => Some(Self::Note),
-            "warn" => Some(Self::Warn),
-            _ => None,
-        }
-    }
-}
-
-/// Single checkable item inside a `checklist` building block.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ChecklistItem {
-    /// Completion state of the item.
-    pub done: bool,
-    /// Item text supporting inline formatting and interlinks.
-    pub text: String,
-}
-
-/// Lossless statement preserved inside an unrecognized declarative custom block.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CustomBlockEntry {
-    /// Ordered string arguments attached to the directive.
-    pub arguments: Vec<String>,
-    /// Directive keyword identifier.
-    pub keyword: String,
-}
-
-/// High-level document classification in `.nom`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DocumentKind {
-    /// Standard user document.
-    Note,
-    /// Reusable template document defining starter building blocks.
-    Template,
-}
-
-impl DocumentKind {
-    /// Returns the canonical lowercase `.nom` string for this kind.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Note => "note",
-            Self::Template => "template",
-        }
-    }
-
-    /// Parses a canonical document kind string.
-    #[must_use]
-    pub fn from_str_name(value: &str) -> Option<Self> {
-        match value {
-            "note" => Some(Self::Note),
-            "template" => Some(Self::Template),
-            _ => None,
-        }
-    }
-}
-
-/// Extracted outgoing interlink with exact source field attribution.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DocumentLink {
-    /// Optional explicit label written inside the interlink.
-    pub label: Option<String>,
-    /// Optional block ID where the link appeared.
-    pub source_block_id: Option<String>,
-    /// Field identifier within the source document or block.
-    pub source_field: String,
-    /// Optional target block ID referenced after `#`.
-    pub target_block_id: Option<String>,
-    /// Stable target document ID.
-    pub target_document_id: String,
-}
-
-/// Indexed summary row representing a document in list and search views.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DocumentSummary {
-    /// Number of building blocks contained in the document.
-    pub block_count: usize,
-    /// Stable path-independent document ID.
-    pub id: String,
-    /// Document classification (`note` or `template`).
-    pub kind: DocumentKind,
-    /// Normalized relative `.nom` file path within the vault.
-    pub relative_path: String,
-    /// Normalized document tags.
-    pub tags: Vec<String>,
-    /// Optional template ID that created this document.
-    pub template_id: Option<String>,
-    /// Document title derived from the `.nom` filename stem.
-    pub title_plain: String,
-}
-
-/// Aggregate statistics describing the current `SQLite` index state.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IndexStats {
-    /// Total indexed building blocks across all documents.
-    pub block_count: usize,
-    /// Number of outgoing interlinks whose target document ID is currently unresolved.
-    pub broken_link_count: usize,
-    /// Total indexed `.nom` documents (notes plus templates).
-    pub document_count: usize,
-    /// Total indexed outgoing interlinks across all fields.
-    pub link_count: usize,
-    /// Number of indexed documents with `kind = template`.
-    pub template_count: usize,
-}
-
-/// Single identified building block inside a `.nom` document.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NomBlock {
-    /// Stable block identifier unique within the parent document.
-    pub id: String,
-    /// Typed building block content.
-    pub payload: BlockPayload,
-}
-
-/// Canonical in-memory representation of a `.nom` document.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NomDocument {
-    /// Ordered building blocks composing the document.
-    pub blocks: Vec<NomBlock>,
-    /// Stable path-independent document identifier.
-    pub id: String,
-    /// Document classification (`note` or `template`).
-    pub kind: DocumentKind,
-    /// Ordered document tags.
-    pub tags: Vec<String>,
-    /// Optional template identifier used to instantiate this document.
-    pub template_id: Option<String>,
-}
-
-impl NomDocument {
-    /// Extracts every interlink across all building block fields.
-    #[must_use]
-    pub(crate) fn extract_all_links(&self) -> Vec<DocumentLink> {
-        let mut links = Vec::new();
-        for block in &self.blocks {
-            append_block_links(&mut links, block);
-        }
-        links
-    }
-
-    /// Validates identifiers, block uniqueness, and structural bounds of the document.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when any identifier, bound, or uniqueness invariant is violated.
-    pub(crate) fn validate(&self) -> Result<(), CoreError> {
-        if !is_valid_identifier(&self.id) {
-            return Err(CoreError::InvalidIdentifier);
-        }
-        if let Some(template_id) = &self.template_id {
-            if !is_valid_identifier(template_id) {
-                return Err(CoreError::InvalidIdentifier);
-            }
-        }
-        if self.blocks.len() > MAX_BLOCKS_PER_DOCUMENT {
-            return Err(CoreError::NomMaxBlocksExceeded {
-                max_blocks: MAX_BLOCKS_PER_DOCUMENT,
-            });
-        }
-
-        let mut seen_block_ids = HashSet::with_capacity(self.blocks.len());
-        for block in &self.blocks {
-            validate_block(block, &mut seen_block_ids)?;
-        }
-        Ok(())
-    }
-}
-
-/// Outgoing interlink resolved against the `SQLite` index.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OutgoingLinkEntry {
-    /// Optional explicit display label from the link syntax.
-    pub label: Option<String>,
-    /// True when the target document ID exists in the vault index.
-    pub resolved: bool,
-    /// Optional source block ID (`None` for title).
-    pub source_block_id: Option<String>,
-    /// Source field identifier.
-    pub source_field: String,
-    /// Optional target block ID referenced after `#`.
-    pub target_block_id: Option<String>,
-    /// Stable target document ID.
-    pub target_document_id: String,
-    /// Relative `.nom` path of the target document when resolved.
-    pub target_relative_path: Option<String>,
-    /// Plain-text title of the target document when resolved.
-    pub target_title_plain: Option<String>,
-}
-
-/// Ordered key-value entry inside a `properties` building block.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PropertyEntry {
-    /// Property key identifier.
-    pub key: String,
-    /// Property value in raw inline syntax (supports formatting and interlinks).
-    pub value: String,
-}
-
-/// Declarative query definition stored inside a `query` building block.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct QueryBlock {
-    /// Optional filter on document kind (`note` or `template`).
-    pub filter_kind: Option<DocumentKind>,
-    /// Optional property key filter paired with `filter_property_value`.
-    pub filter_property_key: Option<String>,
-    /// Optional property value filter paired with `filter_property_key`.
-    pub filter_property_value: Option<String>,
-    /// Optional tag filter.
-    pub filter_tag: Option<String>,
-    /// Optional template ID filter.
-    pub filter_template: Option<String>,
-    /// Display heading supporting inline formatting and interlinks.
-    pub heading: String,
-    /// Maximum number of matching documents returned (`1..=200`).
-    pub limit: u32,
-}
-
-/// Evaluated result list for a single `query` building block in a document.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct QueryBlockResult {
-    /// Block ID of the evaluated `query` block.
-    pub block_id: String,
-    /// Matching documents retrieved from the `SQLite` index.
-    pub documents: Vec<DocumentSummary>,
-}
-
-/// Complete resolved view of one document including canonical `.nom` text, links, and query outputs.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DocumentDetail {
-    /// Incoming backlinks referencing this document from anywhere in the vault.
-    pub backlinks: Vec<BacklinkEntry>,
-    /// Parsed structured `.nom` document.
-    pub document: NomDocument,
-    /// Outgoing interlinks emitted by this document with live target resolution.
-    pub outgoing_links: Vec<OutgoingLinkEntry>,
-    /// Evaluated `SQLite` results for every `query` building block in this document.
-    pub query_results: Vec<QueryBlockResult>,
-    /// Exact canonical `.nom` plain-text representation stored on disk.
-    pub raw_nom: String,
-    /// Normalized relative `.nom` file path inside the vault.
-    pub relative_path: String,
-    /// Aggregate `SQLite` index statistics reflecting the latest vault state.
-    pub stats: IndexStats,
-    /// Document title derived from the `.nom` filename stem.
+pub struct CreateEntityRequest {
+    /// Optional initial Top-Level Blocks supplied by the caller or plugin.
+    pub blocks: Vec<BlockNode>,
+    /// Target root `<entity_directive>` (must satisfy `NOM-LEX-003` and not equal `"deleted"`).
+    pub directive: String,
+    /// Optional initial direct Entity Fields supplied by the caller or plugin.
+    pub fields: Vec<FieldNode>,
+    /// Optional explicit relative `.nom` path; defaults to `<sanitized_title>.nom` at vault root.
+    pub relative_path: Option<String>,
+    /// Requested display title used to derive the `.nom` filename stem when `relative_path` is omitted.
     pub title: String,
 }
 
-/// Derives the canonical instance block ID corresponding to a template block ID.
-/// Strips a leading `tpl-` prefix when the remainder is a valid lowercase identifier.
-#[must_use]
-pub fn derive_instance_block_id(template_block_id: &str) -> &str {
-    if let Some(stripped) = template_block_id.strip_prefix("tpl-") {
-        if is_valid_identifier(stripped) {
-            return stripped;
-        }
-    }
-    template_block_id
+/// Complete loaded `.nom` entity paired with raw source, Layer 2 validation, links, and index stats.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EntityDetail {
+    /// Incoming backlinks targeting this entity from across the vault.
+    pub backlinks: Vec<BacklinkEntry>,
+    /// Decoded canonical Layer 1 `NOM Base 1.0.0` AST.
+    pub file: FileNode,
+    /// Outgoing interlinks and field references emitted by this entity with live target resolution.
+    pub outgoing_links: Vec<OutgoingLinkEntry>,
+    /// Exact UTF-8 `.nom` source text on disk.
+    pub raw_nom: String,
+    /// Normalized relative `.nom` file path inside the active vault.
+    pub relative_path: String,
+    /// Isolated `check_ruleset` authoring errors when `file.entity.directive == "ruleset"`.
+    pub ruleset_errors: Vec<CompileError>,
+    /// Current aggregate `SQLite` index statistics for the open vault.
+    pub stats: IndexStats,
+    /// Display title derived from the `.nom` filename stem.
+    pub title: String,
+    /// Read-only Layer 2 `STRAT-RULESET 0.5.0` validation report against active plugin rulesets.
+    pub validation: ValidationReport,
 }
 
-/// Creates a new note document by cloning a template's building blocks with deterministic block IDs.
-///
-/// # Errors
-///
-/// Returns [`CoreError`] when the target document ID or resulting document fails validation.
-pub fn instantiate_from_template(
-    template: &NomDocument,
-    new_document_id: &str,
-) -> Result<NomDocument, CoreError> {
-    if !is_valid_identifier(new_document_id) || !is_valid_identifier(&template.id) {
-        return Err(CoreError::InvalidIdentifier);
+/// Extracted directed link emitted by an entity field or nested block field.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EntityLink {
+    /// Optional explicit label from an inline `[[...|label]]` link.
+    pub label: Option<String>,
+    /// Link origin classification (`inline` or `field_ref`).
+    pub link_kind: LinkKind,
+    /// Optional colon-joined source block path (`None` for entity direct fields).
+    pub source_block_path: Option<String>,
+    /// Source `<field_name>` containing the link.
+    pub source_field: String,
+    /// Optional colon-joined target block path inside `target_entity_id`.
+    pub target_block_path: Option<String>,
+    /// Stable 10-character Base62 `<entity_id>` targeted by this link.
+    pub target_entity_id: String,
+}
+
+/// Indexed entity metadata summary exposed across vault listings, search, and plugins.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EntitySummary {
+    /// Number of Top-Level Blocks inside the entity.
+    pub block_count: usize,
+    /// Root `<entity_directive>` name (for example `document`, `template`, or `<plugin_id>_*`).
+    pub directive: String,
+    /// Direct Entity Fields stored on the root Entity node in declaration order.
+    pub fields: Vec<FieldNode>,
+    /// Immutable 10-character Base62 `<entity_id>`.
+    pub id: String,
+    /// Entity UTC revision timestamp (`NOM-TYPE-001`).
+    pub modified: NomUtcTimestamp,
+    /// Normalized relative `.nom` path inside the active vault.
+    pub relative_path: String,
+    /// Display title derived from the `.nom` filename stem.
+    pub title_plain: String,
+}
+
+/// Aggregate rule-blind `SQLite` index statistics for the active vault.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IndexStats {
+    /// Total indexed block nodes (Top-Level Blocks and Nested Sub-Blocks) across the vault.
+    pub block_count: usize,
+    /// Total indexed links whose `target_entity_id` does not match any indexed entity.
+    pub broken_link_count: usize,
+    /// Total indexed Layer-1-valid `.nom` entities in the vault.
+    pub entity_count: usize,
+    /// Entity counts grouped deterministically by root `<entity_directive>`.
+    pub entity_counts_by_directive: BTreeMap<String, usize>,
+    /// Total indexed outgoing links (`Inline` and `FieldRef`) across the vault.
+    pub link_count: usize,
+}
+
+/// Origin classification of an indexed link in `SQLite`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum LinkKind {
+    /// Bare-word field argument typed as `entity_id` or `node_address` in an active ruleset.
+    FieldRef,
+    /// Inline `[[<node_address>[|<label>]]]` interlink inside a `QuotedString` argument.
+    Inline,
+}
+
+impl LinkKind {
+    /// Returns the canonical lowercase `snake_case` wire and `SQLite` token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FieldRef => "field_ref",
+            Self::Inline => "inline",
+        }
     }
 
-    let mut used_ids = HashSet::with_capacity(template.blocks.len());
-    let mut cloned_blocks = Vec::with_capacity(template.blocks.len());
-    for source_block in &template.blocks {
-        let block_id = allocate_unique_instance_block_id(
-            derive_instance_block_id(&source_block.id),
-            &source_block.id,
-            &mut used_ids,
+    /// Parses a stored `SQLite` `link_kind` column into [`LinkKind`].
+    #[must_use]
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "field_ref" => Some(Self::FieldRef),
+            "inline" => Some(Self::Inline),
+            _ => None,
+        }
+    }
+}
+
+/// Outgoing interlink or field reference emitted by an entity with live target resolution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutgoingLinkEntry {
+    /// Optional explicit display label supplied in an inline interlink.
+    pub label: Option<String>,
+    /// Link origin classification (`inline` or `field_ref`).
+    pub link_kind: LinkKind,
+    /// Optional colon-joined source block path (`None` for entity direct fields).
+    pub source_block_path: Option<String>,
+    /// Source `<field_name>` containing the link.
+    pub source_field: String,
+    /// Optional colon-joined target block path inside `target_entity_id`.
+    pub target_block_path: Option<String>,
+    /// Target 10-character Base62 `<entity_id>`.
+    pub target_entity_id: String,
+    /// Resolved relative `.nom` path of the target entity when indexed.
+    pub target_relative_path: Option<String>,
+    /// Resolved filename-stem display title of the target entity when indexed.
+    pub target_title_plain: Option<String>,
+}
+
+/// Outcome returned after saving raw `.nom` text directly to an existing vault `.nom` file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RawNomSaveResult {
+    /// File was saved to disk with Layer 1 syntax or duplicate-ID errors and removed from `SQLite`.
+    Invalid {
+        /// Structured Layer 1 syntax or duplicate-ID diagnostic with UTF-16 highlight coordinates.
+        diagnostic: Box<NomDiagnostic>,
+        /// Exact raw `.nom` text written to disk.
+        raw_nom: String,
+        /// Normalized relative `.nom` file path inside the vault.
+        relative_path: String,
+        /// Aggregate `SQLite` index statistics reflecting the updated vault state.
+        stats: Box<IndexStats>,
+        /// Display title derived from the `.nom` filename stem.
+        title: String,
+    },
+    /// File passed Layer 1 decoding and ID uniqueness, persisted to disk, and updated `SQLite`.
+    Valid {
+        /// Complete resolved `.nom` entity detail (including non-blocking Layer 2 diagnostics).
+        detail: Box<EntityDetail>,
+    },
+}
+
+/// Complete non-mutating validation snapshot for raw `.nom` source text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawNomValidation {
+    /// Layer 1 syntax or duplicate-ID diagnostic when Layer 1 validation failed.
+    pub diagnostic: Option<NomDiagnostic>,
+    /// Isolated `check_ruleset` authoring errors when `entity.directive == "ruleset"`.
+    pub ruleset_errors: Vec<CompileError>,
+    /// True when Layer 1 decoding and vault entity-ID uniqueness succeeded.
+    pub valid: bool,
+    /// Read-only Layer 2 `STRAT-RULESET 0.5.0` validation report when Layer 1 succeeded.
+    pub validation: Option<ValidationReport>,
+}
+
+/// Borrowed schema context active on a block node during tree traversal for `FieldRef` link extraction.
+#[derive(Clone, Copy)]
+enum ActiveRuleContext<'a> {
+    Block(&'a BlockRule),
+    Entity(&'a EntityRule),
+    SubBlock(&'a SubBlockRule),
+}
+
+impl<'a> ActiveRuleContext<'a> {
+    /// Resolves the active argument slot rule for `(field_name, arg_index)` if governed by a rule.
+    fn arg_slot(self, field_name: &str, arg_index: usize) -> Option<&'a ArgSlotRule> {
+        match self {
+            Self::Entity(rule) => {
+                resolve_slot(rule.field_by_name(field_name), rule.any_field(), arg_index)
+            }
+            Self::Block(rule) => {
+                resolve_slot(rule.field_by_name(field_name), rule.any_field(), arg_index)
+            }
+            Self::SubBlock(rule) => {
+                resolve_slot(rule.field_by_name(field_name), rule.any_field(), arg_index)
+            }
+        }
+    }
+
+    /// Resolves the active child [`SubBlockRule`] for `child_directive`, if governed by a rule.
+    fn resolve_child_sub_block(
+        self,
+        registry: &'a CompiledRegistry,
+        child_directive: &str,
+    ) -> Option<&'a SubBlockRule> {
+        match self {
+            Self::Entity(_) => None,
+            Self::Block(rule) => {
+                let allow_wildcard = rule.sub_blocks_mode() == BlocksMode::Open;
+                if !allow_wildcard && !rule.allows_sub_block(child_directive) {
+                    return None;
+                }
+                registry.resolve_sub_block_rule(
+                    rule.namespace(),
+                    rule.directive(),
+                    child_directive,
+                    allow_wildcard,
+                )
+            }
+            Self::SubBlock(rule) => {
+                let allow_wildcard = rule.sub_blocks_mode() == BlocksMode::Open;
+                if !allow_wildcard && !rule.allows_sub_block(child_directive) {
+                    return None;
+                }
+                registry.resolve_sub_block_rule(
+                    rule.namespace(),
+                    rule.directive(),
+                    child_directive,
+                    allow_wildcard,
+                )
+            }
+        }
+    }
+}
+
+/// Projects direct fields of one [`BlockNode`] into searchable plain text without recursing into sub-blocks.
+#[must_use]
+pub(crate) fn extract_block_plain_text(block: &BlockNode) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for member in &block.children {
+        if let BlockMember::Field(field) = member {
+            collect_field_plain_text(field, &mut parts);
+        }
+    }
+    parts.join(" ")
+}
+
+/// Extracts all bounded [`EntityLink`]s (`Inline` in every `QuotedString`, plus `FieldRef` in active
+/// ruleset-typed `entity_id` / `node_address` `BareWord` slots) from `file`.
+#[must_use]
+pub(crate) fn extract_file_links(
+    file: &FileNode,
+    registry: &CompiledRegistry,
+    max_links: usize,
+) -> Vec<EntityLink> {
+    let mut links = Vec::new();
+    let entity_rule = registry.entity_rule(&file.entity.directive);
+    let entity_context = entity_rule.map(ActiveRuleContext::Entity);
+
+    for field in &file.entity.fields {
+        extract_field_links(field, None, entity_context, max_links, &mut links);
+        if links.len() >= max_links {
+            return links;
+        }
+    }
+
+    let allow_wildcard_blocks =
+        entity_rule.is_none_or(|rule| rule.blocks_mode() == BlocksMode::Open);
+    let mut stack: Vec<(String, &BlockNode, Option<ActiveRuleContext<'_>>)> = Vec::new();
+    for top_block in file.entity.blocks.iter().rev() {
+        let block_rule = resolve_top_block_rule(
+            registry,
+            entity_rule,
+            &file.entity.directive,
+            &top_block.directive,
+            allow_wildcard_blocks,
         );
-        cloned_blocks.push(NomBlock {
-            id: block_id,
-            payload: source_block.payload.clone(),
-        });
+        stack.push((
+            top_block.id.clone(),
+            top_block,
+            block_rule.map(ActiveRuleContext::Block),
+        ));
     }
 
-    let tags = template
-        .tags
-        .iter()
-        .filter(|tag| !tag.eq_ignore_ascii_case("template"))
-        .cloned()
-        .collect();
+    while let Some((block_path, block, context)) = stack.pop() {
+        if links.len() >= max_links {
+            break;
+        }
+        process_block_member_links(
+            &block_path,
+            block,
+            context,
+            registry,
+            max_links,
+            &mut links,
+            &mut stack,
+        );
+    }
 
-    let document = NomDocument {
-        blocks: cloned_blocks,
-        id: new_document_id.to_owned(),
-        kind: DocumentKind::Note,
-        tags,
-        template_id: Some(template.id.clone()),
-    };
-    document.validate()?;
-    Ok(document)
+    links
 }
 
-/// Derives a guaranteed valid lowercase ASCII identifier (`<= 64` bytes) from a prefix, title, and discriminator.
+/// Formats a sanitized summary of the first blocking Layer 2 `Error` diagnostic for [`crate::CoreError::SchemaValidationFailed`].
 #[must_use]
-pub fn slugify_identifier(prefix: &str, raw_title: &str, discriminator: u64) -> String {
-    let suffix = format!("-{discriminator}");
-    let clean_prefix = sanitize_slug_fragment(prefix);
-    let effective_prefix = if clean_prefix.is_empty() {
-        "doc"
-    } else {
-        clean_prefix.as_str()
-    };
-
-    let slug_body = sanitize_slug_fragment(raw_title);
-    let max_body_length = MAX_IDENTIFIER_BYTES
-        .saturating_sub(effective_prefix.len())
-        .saturating_sub(suffix.len())
-        .saturating_sub(1);
-
-    let mut identifier = String::with_capacity(MAX_IDENTIFIER_BYTES);
-    identifier.push_str(effective_prefix);
-
-    let trimmed_body = trim_slug_length(&slug_body, max_body_length);
-    if !trimmed_body.is_empty() {
-        identifier.push('-');
-        identifier.push_str(trimmed_body);
+pub(crate) fn format_blocking_validation_detail(report: &ValidationReport) -> String {
+    if let Some(first) = report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+    {
+        if let Some(field) = &first.field_name {
+            return format!(
+                "{} at {} field `{}` (line {}): {}",
+                first.code.as_str(),
+                first.address,
+                field,
+                first.line,
+                first.message
+            );
+        }
+        return format!(
+            "{} at {} (line {}): {}",
+            first.code.as_str(),
+            first.address,
+            first.line,
+            first.message
+        );
     }
-    identifier.push_str(&suffix);
-
-    if identifier.len() > MAX_IDENTIFIER_BYTES {
-        identifier.truncate(MAX_IDENTIFIER_BYTES);
-    }
-    identifier
+    "Validation report exceeded maximum diagnostics limit.".to_owned()
 }
 
-/// Allocates a unique valid block identifier preferring `preferred_id`, then `fallback_id`, then `blk-<n>`.
-fn allocate_unique_instance_block_id(
-    preferred_id: &str,
-    fallback_id: &str,
-    used_ids: &mut HashSet<String>,
-) -> String {
-    if is_valid_identifier(preferred_id) && used_ids.insert(preferred_id.to_owned()) {
-        return preferred_id.to_owned();
-    }
-    if is_valid_identifier(fallback_id) && used_ids.insert(fallback_id.to_owned()) {
-        return fallback_id.to_owned();
-    }
-
-    let mut counter = used_ids.len() + 1;
-    loop {
-        let candidate = format!("blk-{counter}");
-        if used_ids.insert(candidate.clone()) {
-            return candidate;
-        }
-        counter += 1;
-    }
-}
-
-/// Extracts interlinks from a single building block into `output`.
-fn append_block_links(output: &mut Vec<DocumentLink>, block: &NomBlock) {
-    let block_id = Some(block.id.as_str());
-    match &block.payload {
-        BlockPayload::Callout { body, heading, .. } => {
-            append_field_links(output, block_id, "heading", heading);
-            append_field_links(output, block_id, "body", body);
-        }
-        BlockPayload::Checklist { items } => {
-            append_checklist_links(output, block_id, items);
-        }
-        BlockPayload::Custom { entries, .. } => {
-            append_custom_links(output, block_id, entries);
-        }
-        BlockPayload::Heading { text, .. } => {
-            append_field_links(output, block_id, "text", text);
-        }
-        BlockPayload::Properties { entries } => {
-            append_property_links(output, block_id, entries);
-        }
-        BlockPayload::Query(query) => {
-            append_field_links(output, block_id, "heading", &query.heading);
-        }
-        BlockPayload::Text { body } => {
-            append_field_links(output, block_id, "body", body);
+/// Appends plain-text fragments from one [`FieldNode`] into `parts`.
+fn collect_field_plain_text(field: &FieldNode, parts: &mut Vec<String>) {
+    for token in &field.arguments {
+        let plain = match token {
+            ArgumentToken::QuotedString(text) => to_plain_text(text),
+            ArgumentToken::BareWord(raw) => raw.clone(),
+        };
+        let trimmed = plain.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
         }
     }
 }
 
-/// Extracts interlinks from every item of a checklist block.
-fn append_checklist_links(
-    output: &mut Vec<DocumentLink>,
-    block_id: Option<&str>,
-    items: &[ChecklistItem],
+/// Extracts `Inline` and `FieldRef` links from a single [`FieldNode`] up to `max_links`.
+fn extract_field_links(
+    field: &FieldNode,
+    source_block_path: Option<&str>,
+    context: Option<ActiveRuleContext<'_>>,
+    max_links: usize,
+    output: &mut Vec<EntityLink>,
 ) {
-    for (position, item) in items.iter().enumerate() {
-        let field_name = format!("item:{position}");
-        append_field_links(output, block_id, &field_name, &item.text);
+    for (arg_index, token) in field.arguments.iter().enumerate() {
+        if output.len() >= max_links {
+            return;
+        }
+        match token {
+            ArgumentToken::QuotedString(text) => {
+                push_inline_links(text, source_block_path, &field.name, max_links, output);
+            }
+            ArgumentToken::BareWord(raw) => {
+                let Some(slot) = context.and_then(|ctx| ctx.arg_slot(&field.name, arg_index))
+                else {
+                    continue;
+                };
+                push_field_ref_link(
+                    raw,
+                    slot.primitive_type(),
+                    source_block_path,
+                    &field.name,
+                    output,
+                );
+            }
+        }
     }
 }
 
-/// Extracts interlinks from every string argument of a custom block.
-fn append_custom_links(
-    output: &mut Vec<DocumentLink>,
-    block_id: Option<&str>,
-    entries: &[CustomBlockEntry],
+/// Processes fields and pushes child sub-blocks onto `stack` in reverse declaration order.
+fn process_block_member_links<'a>(
+    block_path: &str,
+    block: &'a BlockNode,
+    context: Option<ActiveRuleContext<'a>>,
+    registry: &'a CompiledRegistry,
+    max_links: usize,
+    output: &mut Vec<EntityLink>,
+    stack: &mut Vec<(String, &'a BlockNode, Option<ActiveRuleContext<'a>>)>,
 ) {
-    for (entry_index, entry) in entries.iter().enumerate() {
-        append_custom_entry_links(output, block_id, entry_index, entry);
+    let mut pending_children: Vec<(String, &'a BlockNode, Option<ActiveRuleContext<'a>>)> =
+        Vec::new();
+    for member in &block.children {
+        match member {
+            BlockMember::Field(field) => {
+                extract_field_links(field, Some(block_path), context, max_links, output);
+            }
+            BlockMember::SubBlock(sub_block) => {
+                let child_path = format!("{block_path}:{}", sub_block.id);
+                let child_ctx = context
+                    .and_then(|ctx| ctx.resolve_child_sub_block(registry, &sub_block.directive))
+                    .map(ActiveRuleContext::SubBlock);
+                pending_children.push((child_path, sub_block, child_ctx));
+            }
+        }
+        if output.len() >= max_links {
+            return;
+        }
+    }
+    for entry in pending_children.into_iter().rev() {
+        stack.push(entry);
     }
 }
 
-/// Extracts interlinks from one custom block directive entry.
-fn append_custom_entry_links(
-    output: &mut Vec<DocumentLink>,
-    block_id: Option<&str>,
-    entry_index: usize,
-    entry: &CustomBlockEntry,
-) {
-    for (argument_index, argument) in entry.arguments.iter().enumerate() {
-        let field_name = format!("custom:{}:{entry_index}:{argument_index}", entry.keyword);
-        append_field_links(output, block_id, &field_name, argument);
-    }
-}
-
-/// Extracts interlinks from one field string and appends them with source attribution.
-fn append_field_links(
-    output: &mut Vec<DocumentLink>,
-    source_block_id: Option<&str>,
+/// Appends one `FieldRef` link when `primitive_type` is `EntityId` or `NodeAddress` and `raw` is valid.
+fn push_field_ref_link(
+    raw: &str,
+    primitive_type: PrimitiveType,
+    source_block_path: Option<&str>,
     source_field: &str,
-    raw_value: &str,
+    output: &mut Vec<EntityLink>,
 ) {
-    for link in extract_links(raw_value) {
-        output.push(DocumentLink {
+    match primitive_type {
+        PrimitiveType::EntityId if is_valid_entity_id(raw) => {
+            output.push(EntityLink {
+                label: None,
+                link_kind: LinkKind::FieldRef,
+                source_block_path: source_block_path.map(str::to_owned),
+                source_field: source_field.to_owned(),
+                target_block_path: None,
+                target_entity_id: raw.to_owned(),
+            });
+        }
+        PrimitiveType::NodeAddress => {
+            if let Ok(segments) = parse_node_address(raw) {
+                if let Some(&entity_id) = segments.first() {
+                    let target_block_path = (segments.len() > 1).then(|| segments[1..].join(":"));
+                    output.push(EntityLink {
+                        label: None,
+                        link_kind: LinkKind::FieldRef,
+                        source_block_path: source_block_path.map(str::to_owned),
+                        source_field: source_field.to_owned(),
+                        target_block_path,
+                        target_entity_id: entity_id.to_owned(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Appends `Inline` `[[<node_address>[|<label>]]]` links extracted from `text` up to `max_links`.
+fn push_inline_links(
+    text: &str,
+    source_block_path: Option<&str>,
+    source_field: &str,
+    max_links: usize,
+    output: &mut Vec<EntityLink>,
+) {
+    for link in extract_links(text) {
+        if output.len() >= max_links {
+            return;
+        }
+        output.push(EntityLink {
             label: link.label,
-            source_block_id: source_block_id.map(str::to_owned),
+            link_kind: LinkKind::Inline,
+            source_block_path: source_block_path.map(str::to_owned),
             source_field: source_field.to_owned(),
-            target_block_id: link.block_id,
-            target_document_id: link.target_id,
+            target_block_path: link.target_block_path,
+            target_entity_id: link.target_entity_id,
         });
     }
 }
 
-/// Extracts interlinks from every entry of a properties block.
-fn append_property_links(
-    output: &mut Vec<DocumentLink>,
-    block_id: Option<&str>,
-    entries: &[PropertyEntry],
-) {
-    for entry in entries {
-        let field_name = format!("property:{}", entry.key);
-        append_field_links(output, block_id, &field_name, &entry.value);
+/// Resolves the positional or variadic [`ArgSlotRule`] from a named [`FieldRule`] or fallback [`WildcardFieldRule`].
+fn resolve_slot<'a>(
+    named: Option<&'a FieldRule>,
+    wildcard: Option<&'a WildcardFieldRule>,
+    arg_index: usize,
+) -> Option<&'a ArgSlotRule> {
+    if let Some(rule) = named {
+        return rule.fixed_args().get(arg_index).or_else(|| rule.rest_arg());
     }
+    let any = wildcard?;
+    any.fixed_args().get(arg_index).or_else(|| any.rest_arg())
 }
 
-/// Projects checklist items into a searchable plain-text summary.
-fn collect_checklist_plain_text(items: &[ChecklistItem]) -> String {
-    let mut parts = Vec::with_capacity(items.len());
-    for item in items {
-        parts.push(to_plain_text(&item.text));
+/// Resolves the active [`BlockRule`] for one Top-Level Block respecting closed entity allow-lists.
+fn resolve_top_block_rule<'a>(
+    registry: &'a CompiledRegistry,
+    entity_rule: Option<&'a EntityRule>,
+    entity_directive: &str,
+    block_directive: &str,
+    allow_wildcard: bool,
+) -> Option<&'a BlockRule> {
+    if !allow_wildcard && entity_rule.is_some_and(|rule| !rule.allows_block(block_directive)) {
+        return None;
     }
-    join_non_empty(&parts)
-}
-
-/// Projects custom block entries into a searchable plain-text summary.
-fn collect_custom_plain_text(entries: &[CustomBlockEntry]) -> String {
-    let mut parts = Vec::with_capacity(entries.len());
-    for entry in entries {
-        parts.push(format_custom_entry_plain_text(entry));
-    }
-    join_non_empty(&parts)
-}
-
-/// Projects properties entries into a searchable plain-text summary.
-fn collect_properties_plain_text(entries: &[PropertyEntry]) -> String {
-    let mut parts = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let plain_value = to_plain_text(&entry.value);
-        parts.push(format!("{}: {plain_value}", entry.key));
-    }
-    join_non_empty(&parts)
-}
-
-/// Formats one custom block directive entry as plain text.
-fn format_custom_entry_plain_text(entry: &CustomBlockEntry) -> String {
-    let mut pieces = Vec::with_capacity(entry.arguments.len() + 1);
-    pieces.push(entry.keyword.clone());
-    for argument in &entry.arguments {
-        pieces.push(to_plain_text(argument));
-    }
-    join_non_empty(&pieces)
-}
-
-/// Joins non-empty trimmed strings with a single space.
-fn join_non_empty(parts: &[String]) -> String {
-    let mut result = String::new();
-    for part in parts {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !result.is_empty() {
-            result.push(' ');
-        }
-        result.push_str(trimmed);
-    }
-    result
-}
-
-/// Converts arbitrary text into a lowercase ASCII hyphen-delimited slug fragment.
-fn sanitize_slug_fragment(raw_value: &str) -> String {
-    let mut output = String::with_capacity(raw_value.len().min(MAX_IDENTIFIER_BYTES));
-    let mut previous_was_hyphen = true;
-
-    for byte in raw_value.bytes() {
-        if byte.is_ascii_alphanumeric() {
-            output.push(byte.to_ascii_lowercase() as char);
-            previous_was_hyphen = false;
-        } else if !previous_was_hyphen {
-            output.push('-');
-            previous_was_hyphen = true;
-        }
-    }
-
-    while output.ends_with('-') {
-        output.pop();
-    }
-    output
-}
-
-/// Truncates a slug fragment safely to `max_length` bytes without leaving a trailing hyphen.
-fn trim_slug_length(slug: &str, max_length: usize) -> &str {
-    let bounded = if slug.len() > max_length {
-        &slug[..max_length]
-    } else {
-        slug
-    };
-    bounded.trim_end_matches('-')
-}
-
-/// Validates a single building block's ID, uniqueness, and payload invariants.
-fn validate_block<'a>(
-    block: &'a NomBlock,
-    seen_block_ids: &mut HashSet<&'a str>,
-) -> Result<(), CoreError> {
-    if !is_valid_identifier(&block.id) {
-        return Err(CoreError::InvalidIdentifier);
-    }
-    if !seen_block_ids.insert(block.id.as_str()) {
-        return Err(CoreError::NomDuplicateBlockId);
-    }
-    validate_block_payload(&block.payload)
-}
-
-/// Validates type-specific bounds and identifiers for a block payload.
-fn validate_block_payload(payload: &BlockPayload) -> Result<(), CoreError> {
-    match payload {
-        BlockPayload::Callout { .. } | BlockPayload::Text { .. } => Ok(()),
-        BlockPayload::Checklist { items } => validate_statement_count(items.len()),
-        BlockPayload::Custom {
-            block_type,
-            entries,
-        } => validate_custom_payload(block_type, entries),
-        BlockPayload::Heading { level, .. } => validate_heading_level(*level),
-        BlockPayload::Properties { entries } => validate_properties_payload(entries),
-        BlockPayload::Query(query) => validate_query_payload(query),
-    }
-}
-
-/// Validates a custom block type name, entry count, and directive keywords.
-fn validate_custom_payload(
-    block_type: &str,
-    entries: &[CustomBlockEntry],
-) -> Result<(), CoreError> {
-    if !is_valid_identifier(block_type) {
-        return Err(CoreError::InvalidIdentifier);
-    }
-    validate_statement_count(entries.len())?;
-    for entry in entries {
-        if !is_valid_identifier(&entry.keyword) {
-            return Err(CoreError::InvalidIdentifier);
-        }
-    }
-    Ok(())
-}
-
-/// Validates that a heading block level lies within [`MIN_HEADING_LEVEL`]..=[`MAX_HEADING_LEVEL`].
-const fn validate_heading_level(level: u8) -> Result<(), CoreError> {
-    if level < MIN_HEADING_LEVEL || level > MAX_HEADING_LEVEL {
-        return Err(CoreError::NomInvalidHeadingLevel { line: 1 });
-    }
-    Ok(())
-}
-
-/// Validates a properties block entry count and property keys.
-fn validate_properties_payload(entries: &[PropertyEntry]) -> Result<(), CoreError> {
-    validate_statement_count(entries.len())?;
-    for entry in entries {
-        if !is_valid_identifier(&entry.key) {
-            return Err(CoreError::InvalidIdentifier);
-        }
-    }
-    Ok(())
-}
-
-/// Validates a query block limit and optional identifier filters.
-fn validate_query_payload(query: &QueryBlock) -> Result<(), CoreError> {
-    if query.limit == 0 || query.limit > MAX_QUERY_LIMIT {
-        return Err(CoreError::NomInvalidValue { line: 1 });
-    }
-    if let Some(template_id) = &query.filter_template {
-        if !is_valid_identifier(template_id) {
-            return Err(CoreError::InvalidIdentifier);
-        }
-    }
-    if let Some(property_key) = &query.filter_property_key {
-        if !is_valid_identifier(property_key) {
-            return Err(CoreError::InvalidIdentifier);
-        }
-    }
-    Ok(())
-}
-
-/// Validates that a block does not exceed [`MAX_STATEMENTS_PER_BLOCK`].
-const fn validate_statement_count(count: usize) -> Result<(), CoreError> {
-    if count > MAX_STATEMENTS_PER_BLOCK {
-        return Err(CoreError::NomMaxStatementsExceeded {
-            max_statements: MAX_STATEMENTS_PER_BLOCK,
-        });
-    }
-    Ok(())
+    registry.resolve_block_rule(entity_directive, block_directive, allow_wildcard)
 }
 
 #[cfg(test)]
 mod tests {
+    use stratomicon_library::nom_base::parse_nom_base_str;
+
+    use crate::ruleset::{compile, RulesetInput, RulesetOrigin};
+
     use super::*;
 
-    fn sample_document() -> NomDocument {
-        NomDocument {
-            blocks: vec![
-                NomBlock {
-                    id: "blk-props".into(),
-                    payload: BlockPayload::Properties {
-                        entries: vec![PropertyEntry {
-                            key: "owner".into(),
-                            value: "[[doc-owner|Owner]]".into(),
-                        }],
-                    },
-                },
-                NomBlock {
-                    id: "blk-heading".into(),
-                    payload: BlockPayload::Heading {
-                        continuous: true,
-                        level: 1,
-                        numbered: true,
-                        text: "Section **One** [[doc-heading-link|Heading Ref]]".into(),
-                    },
-                },
-                NomBlock {
-                    id: "blk-body".into(),
-                    payload: BlockPayload::Text {
-                        body: "See [[doc-ref#blk-1]].".into(),
-                    },
-                },
-                NomBlock {
-                    id: "blk-check".into(),
-                    payload: BlockPayload::Checklist {
-                        items: vec![ChecklistItem {
-                            done: false,
-                            text: "Review [[doc-check]]".into(),
-                        }],
-                    },
-                },
-                NomBlock {
-                    id: "blk-callout".into(),
-                    payload: BlockPayload::Callout {
-                        body: "Detail [[doc-callout-body]]".into(),
-                        heading: "Head [[doc-callout-head]]".into(),
-                        tone: CalloutTone::Info,
-                    },
-                },
-                NomBlock {
-                    id: "blk-query".into(),
-                    payload: BlockPayload::Query(QueryBlock {
-                        filter_kind: Some(DocumentKind::Note),
-                        filter_property_key: Some("status".into()),
-                        filter_property_value: Some("open".into()),
-                        filter_tag: None,
-                        filter_template: Some("tpl-task".into()),
-                        heading: "Tasks for [[doc-project]]".into(),
-                        limit: 25,
-                    }),
-                },
-                NomBlock {
-                    id: "blk-custom".into(),
-                    payload: BlockPayload::Custom {
-                        block_type: "timeline".into(),
-                        entries: vec![CustomBlockEntry {
-                            arguments: vec!["Milestone [[doc-milestone]]".into()],
-                            keyword: "event".into(),
-                        }],
-                    },
-                },
-            ],
-            id: "doc-sample".into(),
-            kind: DocumentKind::Note,
-            tags: vec!["core".into()],
-            template_id: Some("tpl-note".into()),
+    const ACME_LINK_RULESET: &str = r"NOM 1.0.0
+
+ruleset 9aCmErS001 2026-12-06T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace acme
+
+    entity_rule ent-board 2026-12-06T00:00:00Z {
+        directive acme_board
+        blocks open
+        field owner_ref {
+            name owner_ref
+            cardinality 0 1
+            arg 1 {
+                type entity_id
+            }
         }
     }
 
-    #[test]
-    fn document_extracts_interlinks_from_every_block_field() {
-        let document = sample_document();
-        assert!(document.validate().is_ok());
+    block_rule blk-card 2026-12-06T00:00:00Z {
+        directive acme_card
+        applies_to acme_board
+        sub_blocks open
+        field related {
+            name related
+            cardinality 0 4
+            arg 1 {
+                type node_address
+            }
+        }
+        field note {
+            name note
+            cardinality 0 1
+            arg 1 {
+                type string
+            }
+        }
+    }
 
-        let links = document.extract_all_links();
-        let target_ids: Vec<&str> = links
-            .iter()
-            .map(|entry| entry.target_document_id.as_str())
-            .collect();
+    sub_block_rule sub-detail 2026-12-06T00:00:00Z {
+        directive detail
+        parent acme_card
+        field target {
+            name target
+            cardinality 0 1
+            arg 1 {
+                type node_address
+            }
+        }
+    }
+}
+";
+
+    #[test]
+    fn extracts_inline_and_ruleset_typed_field_ref_links_across_entity_blocks_and_sub_blocks() {
+        let ruleset_ast = parse_nom_base_str(ACME_LINK_RULESET).expect("ruleset must parse");
+        let registry = compile(&[RulesetInput {
+            file_node: &ruleset_ast,
+            origin: RulesetOrigin::External,
+            verified_namespace: "acme",
+        }])
+        .expect("ruleset must compile");
+
+        let board_src = r#"NOM 1.0.0
+
+acme_board 4bOaRd0001 2026-12-06T12:00:00Z {
+    owner_ref 5cOrEdEs1g
+
+    acme_card c1 2026-12-06T12:00:00Z {
+        related 6tSkMv01aB:b2sTp1
+        note "See [[4wElC0mE1a|Home]] for context."
+        detail d1 {
+            target 7tPlN0tE1a:tpl-body
+        }
+    }
+}
+"#;
+        let board_ast = parse_nom_base_str(board_src).expect("board must parse");
+        let links = extract_file_links(&board_ast, &registry, 64);
 
         assert_eq!(
-            target_ids,
+            links,
             vec![
-                "doc-owner",
-                "doc-heading-link",
-                "doc-ref",
-                "doc-check",
-                "doc-callout-head",
-                "doc-callout-body",
-                "doc-project",
-                "doc-milestone",
+                EntityLink {
+                    label: None,
+                    link_kind: LinkKind::FieldRef,
+                    source_block_path: None,
+                    source_field: "owner_ref".to_owned(),
+                    target_block_path: None,
+                    target_entity_id: "5cOrEdEs1g".to_owned(),
+                },
+                EntityLink {
+                    label: None,
+                    link_kind: LinkKind::FieldRef,
+                    source_block_path: Some("c1".to_owned()),
+                    source_field: "related".to_owned(),
+                    target_block_path: Some("b2sTp1".to_owned()),
+                    target_entity_id: "6tSkMv01aB".to_owned(),
+                },
+                EntityLink {
+                    label: Some("Home".to_owned()),
+                    link_kind: LinkKind::Inline,
+                    source_block_path: Some("c1".to_owned()),
+                    source_field: "note".to_owned(),
+                    target_block_path: None,
+                    target_entity_id: "4wElC0mE1a".to_owned(),
+                },
+                EntityLink {
+                    label: None,
+                    link_kind: LinkKind::FieldRef,
+                    source_block_path: Some("c1:d1".to_owned()),
+                    source_field: "target".to_owned(),
+                    target_block_path: Some("tpl-body".to_owned()),
+                    target_entity_id: "7tPlN0tE1a".to_owned(),
+                },
             ]
         );
-        assert_eq!(links[0].source_block_id.as_deref(), Some("blk-props"));
-        assert_eq!(links[0].source_field, "property:owner");
-        assert_eq!(links[1].source_block_id.as_deref(), Some("blk-heading"));
-        assert_eq!(links[1].source_field, "text");
-    }
-
-    #[test]
-    fn heading_block_validates_level_bounds_and_projects_plain_text() {
-        assert_eq!(MIN_HEADING_LEVEL, 1);
-        assert_eq!(MAX_HEADING_LEVEL, 6);
-
-        for level in MIN_HEADING_LEVEL..=MAX_HEADING_LEVEL {
-            let payload = BlockPayload::Heading {
-                continuous: true,
-                level,
-                numbered: level <= 3,
-                text: "Section **Alpha** with `code` and [[doc-target|Target]]".into(),
-            };
-            assert_eq!(
-                payload.type_name(),
-                "heading",
-                "type name for level {level}"
-            );
-            assert_eq!(
-                payload.to_plain_text(),
-                "Section Alpha with code and Target",
-                "plain text projection for level {level}"
-            );
-
-            let document = NomDocument {
-                blocks: vec![NomBlock {
-                    id: format!("blk-h{level}"),
-                    payload,
-                }],
-                id: "doc-heading-valid".into(),
-                kind: DocumentKind::Note,
-                tags: Vec::new(),
-                template_id: None,
-            };
-            assert!(
-                document.validate().is_ok(),
-                "heading level {level} must validate"
-            );
-        }
-
-        for invalid_level in [0_u8, 7, u8::MAX] {
-            let invalid = NomDocument {
-                blocks: vec![NomBlock {
-                    id: "blk-bad-heading".into(),
-                    payload: BlockPayload::Heading {
-                        continuous: true,
-                        level: invalid_level,
-                        numbered: false,
-                        text: "Out of bounds".into(),
-                    },
-                }],
-                id: "doc-heading-invalid".into(),
-                kind: DocumentKind::Note,
-                tags: Vec::new(),
-                template_id: None,
-            };
-            assert!(
-                matches!(
-                    invalid.validate(),
-                    Err(CoreError::NomInvalidHeadingLevel { .. })
-                ),
-                "heading level {invalid_level} must be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn document_validation_rejects_duplicate_blocks_invalid_ids_and_excess_limits() {
-        let mut duplicate = sample_document();
-        duplicate.blocks.push(NomBlock {
-            id: "blk-body".into(),
-            payload: BlockPayload::Text {
-                body: "Duplicate".into(),
-            },
-        });
-        assert!(matches!(
-            duplicate.validate(),
-            Err(CoreError::NomDuplicateBlockId)
-        ));
-
-        let mut bad_id = sample_document();
-        bad_id.id = "INVALID ID".into();
-        assert!(matches!(
-            bad_id.validate(),
-            Err(CoreError::InvalidIdentifier)
-        ));
-
-        let mut bad_query = sample_document();
-        bad_query.blocks = vec![NomBlock {
-            id: "blk-q".into(),
-            payload: BlockPayload::Query(QueryBlock {
-                filter_kind: None,
-                filter_property_key: None,
-                filter_property_value: None,
-                filter_tag: None,
-                filter_template: None,
-                heading: "Too many".into(),
-                limit: MAX_QUERY_LIMIT + 1,
-            }),
-        }];
-        assert!(matches!(
-            bad_query.validate(),
-            Err(CoreError::NomInvalidValue { .. })
-        ));
-    }
-
-    #[test]
-    fn instantiate_from_template_generates_note_with_fresh_block_ids() {
-        let template = NomDocument {
-            blocks: vec![
-                NomBlock {
-                    id: "tpl-blk-props".into(),
-                    payload: BlockPayload::Properties {
-                        entries: vec![PropertyEntry {
-                            key: "status".into(),
-                            value: "open".into(),
-                        }],
-                    },
-                },
-                NomBlock {
-                    id: "tpl-blk-body".into(),
-                    payload: BlockPayload::Text {
-                        body: "Details".into(),
-                    },
-                },
-            ],
-            id: "tpl-task".into(),
-            kind: DocumentKind::Template,
-            tags: vec!["task".into()],
-            template_id: None,
-        };
-
-        let created = instantiate_from_template(&template, "doc-my-task")
-            .expect("template instantiation must succeed");
-
-        assert_eq!(created.id, "doc-my-task");
-        assert_eq!(created.kind, DocumentKind::Note);
-        assert_eq!(created.template_id.as_deref(), Some("tpl-task"));
-        assert_eq!(created.blocks.len(), 2);
-        assert_eq!(created.blocks[0].id, "blk-props");
-        assert_eq!(created.blocks[1].id, "blk-body");
-        assert_ne!(created.blocks[0].id, "tpl-blk-props");
-        assert_ne!(created.blocks[0].id, created.blocks[1].id);
-        assert!(created.validate().is_ok());
-    }
-
-    #[test]
-    fn derive_instance_block_id_strips_tpl_prefix_when_valid() {
-        assert_eq!(derive_instance_block_id("tpl-blk-props"), "blk-props");
-        assert_eq!(derive_instance_block_id("blk-4"), "blk-4");
-        assert_eq!(derive_instance_block_id("tpl-"), "tpl-");
-        assert_eq!(derive_instance_block_id("tpl--invalid"), "tpl--invalid");
-    }
-
-    #[test]
-    fn slugify_identifier_produces_valid_bounded_ids() {
-        let normal = slugify_identifier("doc", "Sprint 42: Core Parser!", 7);
-        assert!(is_valid_identifier(&normal));
-        assert!(normal.starts_with("doc-"));
-
-        let empty_title = slugify_identifier("doc", "!!!", 99);
-        assert!(is_valid_identifier(&empty_title));
-
-        let long_title = slugify_identifier("doc", &"LongTitle".repeat(20), 12345);
-        assert!(is_valid_identifier(&long_title));
     }
 }

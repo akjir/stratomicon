@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! MCP resource (`stratomicon://`), resource template, and prompt handlers.
+//! Entity-blind MCP resource (`stratomicon://`), resource template, and prompt handlers.
 
 use serde_json::{json, Value as JsonValue};
 
-use crate::dto::{DocumentFilterDto, OpenedVaultFileDto};
+use crate::dto::{EntityFilterDto, OpenedVaultFileDto};
 use crate::error::{JSONRPC_INVALID_PARAMS, MCP_RESOURCE_NOT_FOUND};
 use crate::security::percent_decode_relative_path;
 use crate::state::ServerState;
 
-/// Maximum number of indexed `.nom` documents enumerated in a single `resources/list` response.
-const MAX_LISTED_DOCUMENT_RESOURCES: usize = 200;
+/// Maximum number of indexed `.nom` entities enumerated in a single `resources/list` response.
+const MAX_LISTED_ENTITY_RESOURCES: usize = 200;
 
 /// URI scheme prefix for all Stratomicon MCP resources.
 const RESOURCE_URI_PREFIX: &str = "stratomicon://";
@@ -23,8 +23,8 @@ pub(crate) fn get_prompt(
     arguments: Option<&JsonValue>,
 ) -> Result<JsonValue, (i64, String)> {
     match prompt_name {
-        "summarize_document" => resolve_summarize_document_prompt(state, arguments),
-        "draft_nom_document" => resolve_draft_nom_prompt(state, arguments),
+        "draft_nom_entity" => resolve_draft_nom_prompt(state, arguments),
+        "summarize_entity" => resolve_summarize_entity_prompt(state, arguments),
         _ => Err((
             JSONRPC_INVALID_PARAMS,
             "Requested MCP prompt was not found.".to_owned(),
@@ -37,33 +37,33 @@ pub(crate) fn get_prompt(
 pub(crate) fn list_prompts() -> Vec<JsonValue> {
     vec![
         json!({
-            "name": "summarize_document",
-            "description": "Load a .nom document and its interlink context to produce a concise factual summary.",
+            "name": "summarize_entity",
+            "description": "Load a .nom entity and its link context to produce a concise factual summary.",
             "arguments": [
                 {
-                    "name": "document_id",
-                    "description": "Stable path-independent .nom document identifier.",
+                    "name": "entity_id",
+                    "description": "Stable path-independent 10-character Base62 .nom entity identifier.",
                     "required": true
                 }
             ]
         }),
         json!({
-            "name": "draft_nom_document",
-            "description": "Generate valid Draft v0.1 .nom syntax for a new note or template.",
+            "name": "draft_nom_entity",
+            "description": "Generate canonical NOM Base 1.0.0 syntax for a new entity matching the active plugin schema.",
             "arguments": [
                 {
                     "name": "title",
-                    "description": "Document filename stem (stored as the .nom filename without .nom; never as a title directive inside the file).",
+                    "description": "Entity filename stem (stored as the .nom filename without .nom; never as a title directive inside the file).",
                     "required": true
                 },
                 {
-                    "name": "kind",
-                    "description": "Document kind: note or template (defaults to note).",
+                    "name": "directive",
+                    "description": "Root entity directive declared by an active plugin ruleset (inspect stratomicon://schema).",
                     "required": false
                 },
                 {
-                    "name": "template_id",
-                    "description": "Optional existing template document ID to reference.",
+                    "name": "reference_entity_id",
+                    "description": "Optional existing .nom entity ID to use as a structural reference.",
                     "required": false
                 }
             ]
@@ -76,15 +76,15 @@ pub(crate) fn list_prompts() -> Vec<JsonValue> {
 pub(crate) fn list_resource_templates() -> Vec<JsonValue> {
     vec![
         json!({
-            "uriTemplate": "stratomicon://documents/{document_id}",
-            "name": "Canonical .nom document source",
-            "description": "Exact plain-text .nom file content addressed by path-independent document ID.",
+            "uriTemplate": "stratomicon://entities/{entity_id}",
+            "name": "Canonical .nom entity source",
+            "description": "Exact plain-text NOM Base 1.0.0 file content addressed by path-independent entity ID.",
             "mimeType": "text/plain"
         }),
         json!({
-            "uriTemplate": "stratomicon://documents/{document_id}/detail",
-            "name": "Resolved .nom document JSON",
-            "description": "Structured blocks, outgoing interlinks, incoming backlinks, and live SQLite query results.",
+            "uriTemplate": "stratomicon://entities/{entity_id}/detail",
+            "name": "Resolved .nom entity JSON",
+            "description": "Structured NOM Base 1.0.0 AST, outgoing links, incoming backlinks, and Layer 2 validation report.",
             "mimeType": "application/json"
         }),
         json!({
@@ -96,7 +96,7 @@ pub(crate) fn list_resource_templates() -> Vec<JsonValue> {
     ]
 }
 
-/// Lists concrete MCP resources including runtime status, plugins, and open vault documents.
+/// Lists concrete MCP resources including schema, runtime status, plugins, and open vault entities.
 #[must_use]
 pub(crate) fn list_resources(state: &ServerState) -> Vec<JsonValue> {
     let mut resources = vec![
@@ -107,6 +107,12 @@ pub(crate) fn list_resources(state: &ServerState) -> Vec<JsonValue> {
             "mimeType": "text/plain"
         }),
         json!({
+            "uri": "stratomicon://schema",
+            "name": "Active ruleset schema",
+            "description": "Compiled read-only STRAT-RULESET 0.5.0 schema across all active plugins.",
+            "mimeType": "application/json"
+        }),
+        json!({
             "uri": "stratomicon://runtime/status",
             "name": "Runtime status",
             "description": "Active Stratomicon core metadata, health, and vault path.",
@@ -115,21 +121,21 @@ pub(crate) fn list_resources(state: &ServerState) -> Vec<JsonValue> {
         json!({
             "uri": "stratomicon://plugins",
             "name": "Loaded plugins",
-            "description": "Loaded core and external plugin descriptors with risk levels and commands.",
+            "description": "Loaded core and external plugin descriptors with risk levels, rulesets, handlers, and commands.",
             "mimeType": "application/json"
         }),
     ];
 
-    let filter = DocumentFilterDto {
-        limit: Some(MAX_LISTED_DOCUMENT_RESOURCES),
-        ..DocumentFilterDto::default()
+    let filter = EntityFilterDto {
+        limit: Some(MAX_LISTED_ENTITY_RESOURCES),
+        ..EntityFilterDto::default()
     };
-    if let Ok(documents) = state.list_documents(filter) {
-        for document in documents {
+    if let Ok(entities) = state.list_entities(filter) {
+        for entity in entities {
             resources.push(json!({
-                "uri": format!("stratomicon://documents/{}", document.id),
-                "name": document.title_plain,
-                "description": format!("{} ({})", document.relative_path, document.kind),
+                "uri": format!("stratomicon://entities/{}", entity.id),
+                "name": entity.title_plain,
+                "description": format!("{} ({})", entity.relative_path, entity.directive),
                 "mimeType": "text/plain"
             }));
         }
@@ -161,6 +167,13 @@ pub(crate) fn read_resource(
         })]);
     }
 
+    if remainder == "schema" {
+        let schema = state
+            .get_active_schema()
+            .map_err(|error| (MCP_RESOURCE_NOT_FOUND, error.sanitized_message()))?;
+        return ok_json_resource(uri, &schema);
+    }
+
     if remainder == "runtime/status" {
         let status = state
             .get_runtime_status()
@@ -175,8 +188,8 @@ pub(crate) fn read_resource(
         return ok_json_resource(uri, &plugins);
     }
 
-    if let Some(doc_part) = remainder.strip_prefix("documents/") {
-        return read_document_resource(state, uri, doc_part);
+    if let Some(entity_part) = remainder.strip_prefix("entities/") {
+        return read_entity_resource(state, uri, entity_part);
     }
 
     if let Some(raw_file_path) = remainder.strip_prefix("files/") {
@@ -217,21 +230,21 @@ fn ok_json_resource<T: serde::Serialize>(
     })])
 }
 
-/// Reads either `stratomicon://documents/<id>` (`.nom` text) or `stratomicon://documents/<id>/detail` (JSON).
-fn read_document_resource(
+/// Reads either `stratomicon://entities/<id>` (`.nom` text) or `stratomicon://entities/<id>/detail` (JSON).
+fn read_entity_resource(
     state: &ServerState,
     uri: &str,
-    doc_part: &str,
+    entity_part: &str,
 ) -> Result<Vec<JsonValue>, (i64, String)> {
-    let (raw_id, as_detail) = if let Some(prefix) = doc_part.strip_suffix("/detail") {
+    let (raw_id, as_detail) = if let Some(prefix) = entity_part.strip_suffix("/detail") {
         (prefix, true)
     } else {
-        (doc_part, false)
+        (entity_part, false)
     };
-    let document_id = percent_decode_relative_path(raw_id)
+    let entity_id = percent_decode_relative_path(raw_id)
         .map_err(|error| (JSONRPC_INVALID_PARAMS, error.sanitized_message()))?;
     let detail = state
-        .get_document(&document_id)
+        .get_entity(&entity_id)
         .map_err(|error| (MCP_RESOURCE_NOT_FOUND, error.sanitized_message()))?;
 
     if as_detail {
@@ -258,7 +271,7 @@ fn read_file_resource(
         .map_err(|error| (MCP_RESOURCE_NOT_FOUND, error.sanitized_message()))?;
 
     match opened {
-        OpenedVaultFileDto::NativeNom { detail, .. } => Ok(vec![json!({
+        OpenedVaultFileDto::NomEntity { detail, .. } => Ok(vec![json!({
             "uri": uri,
             "mimeType": "text/plain",
             "text": detail.raw_nom
@@ -275,7 +288,7 @@ fn read_file_resource(
     }
 }
 
-/// Resolves the `draft_nom_document` MCP prompt with `.nom` syntax guidance.
+/// Resolves the `draft_nom_entity` MCP prompt with `NOM Base 1.0.0` and active ruleset guidance.
 fn resolve_draft_nom_prompt(
     state: &ServerState,
     arguments: Option<&JsonValue>,
@@ -283,36 +296,43 @@ fn resolve_draft_nom_prompt(
     let Some(title) = get_string_arg(arguments, "title") else {
         return Err((
             JSONRPC_INVALID_PARAMS,
-            "Prompt draft_nom_document requires a non-empty title argument.".to_owned(),
+            "Prompt draft_nom_entity requires a non-empty title argument.".to_owned(),
         ));
     };
-    let kind = get_string_arg(arguments, "kind").unwrap_or("note");
-    if kind != "note" && kind != "template" {
-        return Err((
-            JSONRPC_INVALID_PARAMS,
-            "Prompt argument kind must be note or template.".to_owned(),
-        ));
-    }
 
-    let template_section = if let Some(template_id) = get_string_arg(arguments, "template_id") {
-        let template_detail = state
-            .get_document(template_id)
+    let active_schema = state.get_active_schema().ok();
+    let directive = get_string_arg(arguments, "directive")
+        .map(str::to_owned)
+        .or_else(|| {
+            active_schema
+                .as_ref()
+                .and_then(|schema| schema.entity_rules.first())
+                .map(|rule| rule.directive.clone())
+        })
+        .unwrap_or_else(|| "entity".to_owned());
+
+    let reference_section = if let Some(ref_id) = get_string_arg(arguments, "reference_entity_id") {
+        let ref_detail = state
+            .get_entity(ref_id)
             .map_err(|error| (MCP_RESOURCE_NOT_FOUND, error.sanitized_message()))?;
         format!(
-            "\nReference template `{template_id}`:\n```nom\n{}\n```",
-            template_detail.raw_nom
+            "\nReference entity `{ref_id}`:\n```nom\n{}\n```",
+            ref_detail.raw_nom
         )
     } else {
         String::new()
     };
 
     let prompt_text = format!(
-        "Draft a valid Stratomicon Draft v0.1 .nom {kind} for file \"{title}.nom\".\n\
-         Rules: lowercase ASCII IDs [a-z0-9][a-z0-9_-]*, brace blocks with newline-terminated directives and no semicolons (`document \"id\" {{` / `kind \"{kind}\"` / `block \"blk-1\" text {{ body \"...\" }}` / `}}`), document title comes from the `.nom` filename stem (omit any `title` directive), minimal inline formatting (**bold**, *italic*, `code`, [[doc-id#block-id|label]]).{template_section}"
+        "Draft a valid NOM Base 1.0.0 `{directive}` entity for file \"{title}.nom\".\n\
+         Rules: start with `NOM 1.0.0`, declare `<entity_directive> <10-char-base62-id> <YYYY-MM-DDTHH:MM:SSZ> {{ ... }}`, \
+         put all direct Entity fields before Top-Level Blocks (`<block_directive> <block_id> <timestamp> {{ ... }}`), \
+         newline-terminated directives with no semicolons, filename stem is the display title (omit any `title` directive), \
+         use canonical `[[<entity_id>[:<block_id>]*[|<label>]]]` interlinks, and follow active rules in `stratomicon://schema`.{reference_section}"
     );
 
     Ok(json!({
-        "description": "Draft a canonical Stratomicon .nom document.",
+        "description": format!("Draft a canonical NOM Base 1.0.0 `{directive}` entity."),
         "messages": [
             {
                 "role": "user",
@@ -325,27 +345,28 @@ fn resolve_draft_nom_prompt(
     }))
 }
 
-/// Resolves the `summarize_document` MCP prompt by loading the document and graph metadata.
-fn resolve_summarize_document_prompt(
+/// Resolves the `summarize_entity` MCP prompt by loading the entity and link graph metadata.
+fn resolve_summarize_entity_prompt(
     state: &ServerState,
     arguments: Option<&JsonValue>,
 ) -> Result<JsonValue, (i64, String)> {
-    let Some(document_id) = get_string_arg(arguments, "document_id") else {
+    let Some(entity_id) = get_string_arg(arguments, "entity_id") else {
         return Err((
             JSONRPC_INVALID_PARAMS,
-            "Prompt summarize_document requires a non-empty document_id argument.".to_owned(),
+            "Prompt summarize_entity requires a non-empty entity_id argument.".to_owned(),
         ));
     };
     let detail = state
-        .get_document(document_id)
+        .get_entity(entity_id)
         .map_err(|error| (MCP_RESOURCE_NOT_FOUND, error.sanitized_message()))?;
 
     let prompt_text = format!(
-        "Summarize Stratomicon document `{}` ({}) concisely.\n\
+        "Summarize Stratomicon `{}` entity `{}` ({}) concisely.\n\
          Outgoing links: {}\n\
          Incoming backlinks: {}\n\n\
          Canonical .nom source:\n```nom\n{}\n```",
-        detail.document.id,
+        detail.file.entity.directive,
+        detail.file.entity.id,
         detail.relative_path,
         detail.outgoing_links.len(),
         detail.backlinks.len(),
@@ -353,7 +374,7 @@ fn resolve_summarize_document_prompt(
     );
 
     Ok(json!({
-        "description": format!("Summarize document {}", detail.document.id),
+        "description": format!("Summarize entity {}", detail.file.entity.id),
         "messages": [
             {
                 "role": "user",

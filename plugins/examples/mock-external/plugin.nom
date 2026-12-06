@@ -1,7 +1,7 @@
 NOM 1.0.0
 
 plugin 8mCkExT4rN 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id mock-external
     name "Mock external plugin"
     version 0.1.0

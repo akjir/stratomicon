@@ -5,6 +5,8 @@
  * Pure formatting, DOM focus, and layout helpers shared across core `app-base` UI controllers.
  */
 
+import { formatDirectiveLabel } from "./nom_ast_helpers.js";
+
 const BIDI_CONTROL_CHARACTERS = new Set([
     "\u061C",
     "\u200E",
@@ -149,23 +151,25 @@ export function extractVaultFileName(rawPath) {
 }
 
 /**
- * Filters and ranks vault documents for the Quick Switcher modal.
- * @param {Array<DocumentSummary>} documents All indexed document summaries.
+ * Filters and ranks vault entities for the Quick Switcher modal.
+ * @param {Array<EntitySummary>} entities All indexed entity summaries.
  * @param {string} rawQuery Search string typed by the user.
  * @param {number} limit Maximum results returned.
- * @returns {Array<DocumentSummary>}
+ * @returns {Array<EntitySummary>}
  */
-export function filterQuickSwitcherDocuments(documents, rawQuery, limit) {
+export function filterQuickSwitcherEntities(entities, rawQuery, limit) {
     const needle = String(rawQuery ?? "").trim().toLowerCase();
     const matches = [];
-    for (const summary of documents ?? []) {
+    for (const summary of entities ?? []) {
         const title = String(summary.titlePlain || summary.id).toLowerCase();
         const identifier = String(summary.id ?? "").toLowerCase();
+        const directive = String(summary.directive ?? "").toLowerCase();
         const relativePath = String(summary.relativePath ?? "").toLowerCase();
         if (
             needle.length === 0 ||
             title.includes(needle) ||
             identifier.includes(needle) ||
+            directive.includes(needle) ||
             relativePath.includes(needle)
         ) {
             matches.push(summary);
@@ -296,37 +300,42 @@ export function isWindowsReservedDeviceName(segment) {
 }
 
 /**
- * Populates the new-document template selector from `.nom` template documents.
+ * Populates the new-entity selector from active `STRAT-RULESET` entity rules and indexed `.nom` templates.
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLSelectElement} selectElement Target select element.
- * @param {Array<DocumentSummary>} documents Indexed document summaries.
+ * @param {ActiveSchema | null | undefined} activeSchema Active compiled ruleset schema.
+ * @param {Array<EntitySummary>} entities Indexed entity summaries.
  */
-export function populateTemplateSelect(documentObject, selectElement, documents) {
+export function populateEntityCreateSelect(documentObject, selectElement, activeSchema, entities) {
     const previous = selectElement.value;
     const fragment = documentObject.createDocumentFragment();
+    /** @type {Set<string>} */
+    const validValues = new Set();
 
-    const blankNote = documentObject.createElement("option");
-    blankNote.value = "";
-    blankNote.textContent = "Blank note";
-    fragment.appendChild(blankNote);
-
-    for (const summary of documents) {
-        if (summary.kind !== "template") {
-            continue;
-        }
+    const sortedEntityRules = sortEntityRulesForCreateMenu(activeSchema?.entityRules ?? []);
+    for (const rule of sortedEntityRules) {
+        const optionValue = `entity:${rule.directive}`;
         const option = documentObject.createElement("option");
-        option.value = summary.id;
-        option.textContent = `Template: ${summary.titlePlain || summary.id}`;
+        option.value = optionValue;
+        option.textContent = `New ${formatDirectiveLabel(rule.directive).toLowerCase()}`;
         fragment.appendChild(option);
+        validValues.add(optionValue);
     }
 
-    const blankTemplate = documentObject.createElement("option");
-    blankTemplate.value = "__new_template__";
-    blankTemplate.textContent = "New template (.nom)";
-    fragment.appendChild(blankTemplate);
+    for (const summary of entities ?? []) {
+        if (summary.directive !== "template") {
+            continue;
+        }
+        const optionValue = `template:${summary.id}`;
+        const option = documentObject.createElement("option");
+        option.value = optionValue;
+        option.textContent = `Template: ${summary.titlePlain || summary.id}`;
+        fragment.appendChild(option);
+        validValues.add(optionValue);
+    }
 
     selectElement.replaceChildren(fragment);
-    if (previous) {
+    if (previous && validValues.has(previous)) {
         selectElement.value = previous;
     }
 }
@@ -583,4 +592,21 @@ function normalizeVaultRelativePath(rawPath) {
         return "";
     }
     return rawPath.trim().replace(PATH_SEPARATOR_PATTERN, "/").replace(TRIM_SLASH_PATTERN, "");
+}
+
+/**
+ * Orders entity rules cleanly for creation selectors (`document` first, `template` second, then ASCII order).
+ * @param {Array<EntityRule>} entityRules Active compiled entity rules.
+ * @returns {Array<EntityRule>}
+ */
+function sortEntityRulesForCreateMenu(entityRules) {
+    return [...entityRules].sort((left, right) => {
+        const leftWeight = left.directive === "document" ? 0 : left.directive === "template" ? 1 : 2;
+        const rightWeight =
+            right.directive === "document" ? 0 : right.directive === "template" ? 1 : 2;
+        if (leftWeight !== rightWeight) {
+            return leftWeight - rightWeight;
+        }
+        return left.directive.localeCompare(right.directive);
+    });
 }

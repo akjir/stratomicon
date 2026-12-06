@@ -8,7 +8,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import {
+    getBlockFieldBool,
+    getBlockFieldInt,
+    getBlockFieldString,
+    getBlockFieldsByName,
+} from "../../plugins/core/app-base/ui/nom_ast_helpers.js";
+import {
+    CORE_DESIGN_ENTITY_ID,
+    WELCOME_ENTITY_ID,
+    createFakeTransport,
+    makeBlock,
+    mountApp,
+} from "./helpers/app_base_harness.mjs";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 
 test("Notes and templates both support unlocked block add, remove, Up/Down, and pointer drag handles in Display mode", async () => {
@@ -40,22 +52,24 @@ test("Notes and templates both support unlocked block add, remove, Up/Down, and 
 
         const firstCard = displayBlocks.querySelector(".block-card");
         firstCard.querySelector(".inline-editable-cell").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const displayButtons = displayBlocks
             .querySelector(".block-card-editing")
             .querySelectorAll("button");
         const displayDownButton = displayButtons.find((button) => button.textContent === "Down");
-        assert.ok(displayDownButton, "Notes must show expanded Display Down button without template lock");
+        assert.ok(displayDownButton, "Documents must show expanded Display Down button without template lock");
         displayDownButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal(transport.calls.saveEntity.length, 1);
         assert.deepEqual(
-            transport.calls.saveDocument[0].blocks.map((block) => block.id),
-            ["blk-intro", "blk-props", "blk-steps"]
+            transport.calls.saveEntity[0].entity.blocks.map((block) => block.id),
+            ["tXt1", "pRp1", "cHk1"]
         );
 
         // 2. Adding a block in Display mode auto-saves on blur without a manual Save button
         documentObject.querySelector('[data-display-add-block="callout"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const calloutCard = displayBlocks.querySelector(".block-card-editing");
         assert.ok(calloutCard);
         calloutCard.querySelector("textarea").dispatchEvent({
@@ -63,8 +77,8 @@ test("Notes and templates both support unlocked block add, remove, Up/Down, and 
             type: "focusout",
         });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 2);
-        assert.equal(transport.calls.saveDocument[1].blocks.length, 4);
+        assert.equal(transport.calls.saveEntity.length, 2);
+        assert.equal(transport.calls.saveEntity[1].entity.blocks.length, 4);
 
         // 3. Template editing exposes reorder handles and does not claim linked-document propagation
         const templateButton = documentObject
@@ -81,12 +95,13 @@ test("Notes and templates both support unlocked block add, remove, Up/Down, and 
             "Templates must render reorder handles for every block"
         );
         documentObject.querySelector('[data-display-add-block="callout"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         displayBlocks.querySelector(".block-card-editing").querySelector("textarea").dispatchEvent({
             relatedTarget: documentObject.getElementById("workspace-scroll"),
             type: "focusout",
         });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.equal(transport.calls.saveEntity.length, 3);
         assert.equal(
             documentObject.getElementById("status-message").textContent.includes("linked document"),
             false,
@@ -144,7 +159,7 @@ test("Display resting blocks show minimal content without metadata chrome and ex
 
         // Resting text block shows only its text content
         const textCard = cards[1];
-        assert.equal(textCard.dataset.blockId, "blk-intro");
+        assert.equal(textCard.dataset.blockId, "tXt1");
         assert.equal(textCard.textContent.trim(), "Initial body text.");
 
         // Resting checklist checkbox still toggles immediately without entering edit mode
@@ -152,8 +167,11 @@ test("Display resting blocks show minimal content without metadata chrome and ex
         assert.ok(checklistCheckbox, "Resting checklist must keep live toggleable checkboxes");
         checklistCheckbox.dispatchEvent({ type: "change" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 1);
-        assert.equal(transport.calls.saveDocument[0].blocks[2].items[0].done, true);
+        assert.equal(transport.calls.saveEntity.length, 1);
+        assert.equal(
+            getBlockFieldsByName(transport.calls.saveEntity[0].entity.blocks[2], "item")[0].arguments[0].value,
+            "true"
+        );
         assert.equal(
             displayBlocks.querySelector(".block-card-editing"),
             null,
@@ -162,10 +180,11 @@ test("Display resting blocks show minimal content without metadata chrome and ex
 
         // Clicking the text block opens a compact expanded edit view with Cancel/Done and no Save button
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
         const editingCard = displayBlocks.querySelector(".block-card-editing");
         assert.ok(editingCard, "Clicking a resting block must enter expanded edit mode");
         assert.equal(editingCard.querySelector(".pill").textContent, "Text");
-        assert.equal(editingCard.querySelector(".block-id-chip").textContent, "#blk-intro");
+        assert.equal(editingCard.querySelector(".block-id-chip").textContent, ":tXt1");
         assert.equal(
             editingCard.querySelector(".syntax-preview-strip"),
             null,
@@ -197,6 +216,7 @@ test("Display resting blocks show minimal content without metadata chrome and ex
 
         // Pressing Escape returns cleanly to minimal resting view without metadata chrome
         editingCard.querySelector("textarea").dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
         assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
         assert.equal(displayBlocks.querySelector(".block-card-header"), null);
     } finally {
@@ -249,9 +269,9 @@ test("Hover-reveal block drag handles reorder blocks up and down in Display mode
         firstHandle.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
-        assert.equal(transport.calls.saveDocument.length, 0);
+        assert.equal(transport.calls.saveEntity.length, 0);
 
-        // 2. Drag block 0 (blk-props) downward past block 2 (blk-steps) -> persists [blk-intro, blk-steps, blk-props]
+        // 2. Drag block 0 (pRp1) downward past block 2 (cHk1) -> persists [tXt1, cHk1, pRp1]
         firstHandle.dispatchEvent({ button: 0, clientX: 40, clientY: 130, pointerId: 2, type: "pointerdown" });
         documentObject.body.dispatchEvent({ clientX: 40, clientY: 295, pointerId: 2, type: "pointermove" });
         assert.equal(initialCards[0].classList.contains("block-card-dragging"), true);
@@ -259,17 +279,17 @@ test("Hover-reveal block drag handles reorder blocks up and down in Display mode
         documentObject.body.dispatchEvent({ clientX: 40, clientY: 295, pointerId: 2, type: "pointerup" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.saveDocument.length, 1);
+        assert.equal(transport.calls.saveEntity.length, 1);
         assert.deepEqual(
-            transport.calls.saveDocument[0].blocks.map((block) => block.id),
-            ["blk-intro", "blk-steps", "blk-props"]
+            transport.calls.saveEntity[0].entity.blocks.map((block) => block.id),
+            ["tXt1", "cHk1", "pRp1"]
         );
 
-        // 3. Drag bottom block (blk-props, index 2) upward above top block (blk-intro, index 0)
+        // 3. Drag bottom block (pRp1, index 2) upward above top block (tXt1, index 0)
         const cardsAfterDown = displayBlocks.querySelectorAll(".block-card");
         assert.deepEqual(
             cardsAfterDown.map((card) => card.dataset.blockId),
-            ["blk-intro", "blk-steps", "blk-props"]
+            ["tXt1", "cHk1", "pRp1"]
         );
         assignStackedRects(cardsAfterDown);
 
@@ -280,10 +300,10 @@ test("Hover-reveal block drag handles reorder blocks up and down in Display mode
         documentObject.body.dispatchEvent({ clientX: 40, clientY: 112, pointerId: 3, type: "pointerup" });
         await flushMicrotasks();
 
-        assert.equal(transport.calls.saveDocument.length, 2);
+        assert.equal(transport.calls.saveEntity.length, 2);
         assert.deepEqual(
-            transport.calls.saveDocument[1].blocks.map((block) => block.id),
-            ["blk-props", "blk-intro", "blk-steps"]
+            transport.calls.saveEntity[1].entity.blocks.map((block) => block.id),
+            ["pRp1", "tXt1", "cHk1"]
         );
 
         // 4. Escape cancels an in-progress Display drag without saving
@@ -296,16 +316,16 @@ test("Hover-reveal block drag handles reorder blocks up and down in Display mode
         assert.equal(cardsAfterUp[0].classList.contains("block-card-dragging"), true);
         documentObject.body.dispatchEvent({ key: "Escape", type: "keydown" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 2);
+        assert.equal(transport.calls.saveEntity.length, 2);
         assert.equal(cardsAfterUp[0].classList.contains("block-card-dragging"), false);
 
         // 5. Keyboard ArrowDown on handle reorders block and saves
         cardsAfterUp[0].querySelector(".block-reorder-handle").dispatchEvent({ key: "ArrowDown", type: "keydown" });
         await flushMicrotasks();
-        assert.equal(transport.calls.saveDocument.length, 3);
+        assert.equal(transport.calls.saveEntity.length, 3);
         assert.deepEqual(
-            transport.calls.saveDocument[2].blocks.map((block) => block.id),
-            ["blk-intro", "blk-props", "blk-steps"]
+            transport.calls.saveEntity[2].entity.blocks.map((block) => block.id),
+            ["tXt1", "pRp1", "cHk1"]
         );
     } finally {
         app.dispose();
@@ -356,7 +376,7 @@ test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text f
         );
 
         // Fixing syntax, pressing Save, and toggling Raw off clears workspace-scroll-fill
-        rawEditor.value = 'document "doc-welcome" {\n    kind "note"\n}\n';
+        rawEditor.value = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\n    doc_spec 0.1.0\n}\n`;
         rawEditor.dispatchEvent({ type: "input" });
         documentObject.getElementById("raw-save-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
@@ -427,68 +447,24 @@ test("workspace-scroll-fill toggles cleanly across Display, Raw .nom, raw text f
 test("heading building blocks render H1 to H6 borderlessly with numbering, inline syntax, XSS safety, editor controls, outline, and context menu", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
-    const initialDoc = await transport.getDocument("doc-welcome");
-    await transport.saveDocument({
-        ...initialDoc.document,
-        blocks: [
-            {
-                continuous: true,
-                id: "blk-h1-intro",
-                level: 1,
-                numbered: true,
-                text: "**Overview** & [[doc-core-design|Core Arch]]",
-                type: "heading",
-            },
-            {
-                continuous: true,
-                id: "blk-h2-a",
-                level: 2,
-                numbered: true,
-                text: "Sub `alpha` *beta*",
-                type: "heading",
-            },
-            {
-                continuous: true,
-                id: "blk-h3-a",
-                level: 3,
-                numbered: true,
-                text: "Deep section",
-                type: "heading",
-            },
-            {
-                continuous: true,
-                id: "blk-h4-unnum",
-                level: 4,
-                numbered: true,
-                text: "H4 never numbered",
-                type: "heading",
-            },
-            {
-                continuous: true,
-                id: "blk-h5-xss",
-                level: 5,
-                numbered: false,
-                text: '<img src=x onerror=alert(1)><svg onload=alert(1)>',
-                type: "heading",
-            },
-            {
-                continuous: false,
-                id: "blk-h2-reset",
-                level: 2,
-                numbered: true,
-                text: "Restarted section",
-                type: "heading",
-            },
-            {
-                continuous: true,
-                id: "blk-h6-empty",
-                level: 6,
-                numbered: false,
-                text: "",
-                type: "heading",
-            },
-        ],
-    });
+    const makeHeading = (id, level, text, numbered, continuous) =>
+        makeBlock("heading", id, [
+            { arguments: [{ kind: "bare", value: String(level) }], name: "level" },
+            { arguments: [{ kind: "quoted", value: text }], name: "text" },
+            { arguments: [{ kind: "bare", value: String(numbered) }], name: "numbered" },
+            { arguments: [{ kind: "bare", value: String(continuous) }], name: "continuous" },
+        ]);
+    const initialEntity = await transport.getEntity(WELCOME_ENTITY_ID);
+    initialEntity.file.entity.blocks = [
+        makeHeading("h1In", 1, `**Overview** & [[${CORE_DESIGN_ENTITY_ID}|Core Arch]]`, true, true),
+        makeHeading("h2Aa", 2, "Sub `alpha` *beta*", true, true),
+        makeHeading("h3Aa", 3, "Deep section", true, true),
+        makeHeading("h4Un", 4, "H4 never numbered", true, true),
+        makeHeading("h5Xs", 5, "<img src=x onerror=alert(1)><svg onload=alert(1)>", false, true),
+        makeHeading("h2Rs", 2, "Restarted section", true, false),
+        makeHeading("h6Em", 6, "", false, true),
+    ];
+    await transport.saveEntity(initialEntity.file);
 
     const app = mountApp({
         documentObject,
@@ -498,6 +474,7 @@ test("heading building blocks render H1 to H6 borderlessly with numbering, inlin
 
     try {
         await app.ready;
+        await flushMicrotasks();
         const displayBlocks = documentObject.getElementById("display-blocks");
         const readonlyCards = displayBlocks.querySelectorAll(".block-card");
         assert.equal(readonlyCards.length, 7);
@@ -627,13 +604,13 @@ test("heading building blocks render H1 to H6 borderlessly with numbering, inlin
         headingInput.dispatchEvent({ key: "Enter", type: "keydown" });
         await flushMicrotasks();
 
-        const savedDoc = await transport.getDocument("doc-welcome");
-        const addedBlock = savedDoc.document.blocks[savedDoc.document.blocks.length - 1];
-        assert.equal(addedBlock.type, "heading");
-        assert.equal(addedBlock.level, 3);
-        assert.equal(addedBlock.numbered, true);
-        assert.equal(addedBlock.continuous, true);
-        assert.equal(addedBlock.text, "Added **numbered** H3");
+        const savedEntity = await transport.getEntity(WELCOME_ENTITY_ID);
+        const addedBlock = savedEntity.file.entity.blocks[savedEntity.file.entity.blocks.length - 1];
+        assert.equal(addedBlock.directive, "heading");
+        assert.equal(getBlockFieldInt(addedBlock, "level", 0), 3);
+        assert.equal(getBlockFieldBool(addedBlock, "numbered", false), true);
+        assert.equal(getBlockFieldBool(addedBlock, "continuous", true), true);
+        assert.equal(getBlockFieldString(addedBlock, "text", ""), "Added **numbered** H3");
 
         // 6. Verify block context menu exposes Add heading below and inserts immediately after block 0
         const firstCard = displayBlocks.querySelector(".block-card");
@@ -663,15 +640,15 @@ test("heading building blocks render H1 to H6 borderlessly with numbering, inlin
         insertedInput.dispatchEvent({ key: "Enter", type: "keydown" });
         await flushMicrotasks();
 
-        const docAfterInsert = await transport.getDocument("doc-welcome");
-        assert.equal(docAfterInsert.document.blocks[1].type, "heading");
-        assert.equal(docAfterInsert.document.blocks[1].text, "**Inserted**");
+        const entityAfterInsert = await transport.getEntity(WELCOME_ENTITY_ID);
+        assert.equal(entityAfterInsert.file.entity.blocks[1].directive, "heading");
+        assert.equal(getBlockFieldString(entityAfterInsert.file.entity.blocks[1], "text", ""), "**Inserted**");
 
-        // 7. Clicking an interlink inside a resting heading navigates to the target document
-        const linkInHeading = displayBlocks.querySelector(".nom-link");
+        // 7. Clicking an interlink inside a resting heading navigates to the target entity
+        const linkInHeading = displayBlocks.querySelector(".heading-block-title").querySelector(".nom-link");
         linkInHeading.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        assert.equal(documentObject.getElementById("doc-id-badge").textContent, "doc-core-design");
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
     } finally {
         app.dispose();
     }

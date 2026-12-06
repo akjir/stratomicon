@@ -66,6 +66,8 @@ export function dispatchTransportCall(adapter, command, argumentsObject, transpo
     const parameters =
         typeof argumentsObject === "object" && argumentsObject !== null ? argumentsObject : {};
     switch (command) {
+        case "get_active_schema":
+            return adapter.getActiveSchema();
         case "get_sync_rules_for":
             return adapter.getSyncRulesFor(parameters.relativePath);
         case "invoke_plugin_command":
@@ -171,6 +173,41 @@ export function encodeRelativePathSegments(rawPath) {
         encoded.push(encodeURIComponent(segment));
     }
     return encoded.length > 0 ? encoded.join("/") : null;
+}
+
+/**
+ * Validates a read-only `STRAT-RULESET 0.5.0` active schema projection returned by `getActiveSchema`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {ActiveSchema}
+ */
+export function normalizeActiveSchema(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid active schema payload.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    const hasValidArrays =
+        Array.isArray(record.blockRules) &&
+        Array.isArray(record.entityRules) &&
+        Array.isArray(record.rulesets) &&
+        Array.isArray(record.subBlockRules);
+    if (!hasValidArrays) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid active schema payload.",
+            transportKind
+        );
+    }
+    return {
+        blockRules: /** @type {Array<BlockRule>} */ (record.blockRules),
+        entityRules: /** @type {Array<EntityRule>} */ (record.entityRules),
+        rulesets: /** @type {Array<RulesetMeta>} */ (record.rulesets),
+        subBlockRules: /** @type {Array<SubBlockRule>} */ (record.subBlockRules),
+    };
 }
 
 /**
@@ -304,37 +341,31 @@ export function normalizeCoreEventEnvelope(payload, transportKind) {
 }
 
 /**
- * Validates a document detail payload returned by any backend transport.
+ * Validates a resolved `.nom` entity detail payload returned by any backend transport.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
- * @returns {DocumentDetail}
+ * @returns {EntityDetail}
  */
-export function normalizeDocumentDetail(payload, transportKind) {
+export function normalizeEntityDetail(payload, transportKind) {
     if (typeof payload !== "object" || payload === null) {
         throw new TransportError(
             "invalid_response",
-            "Backend returned an invalid document payload.",
+            "Backend returned an invalid entity payload.",
             transportKind
         );
     }
 
     const record = /** @type {Record<string, unknown>} */ (payload);
-    const hasDocument =
-        typeof record.document === "object" &&
-        record.document !== null &&
-        typeof /** @type {Record<string, unknown>} */ (record.document).id === "string";
     const hasValidFields =
-        hasDocument &&
         typeof record.rawNom === "string" &&
         typeof record.relativePath === "string" &&
         Array.isArray(record.backlinks) &&
-        Array.isArray(record.outgoingLinks) &&
-        Array.isArray(record.queryResults);
+        Array.isArray(record.outgoingLinks);
 
     if (!hasValidFields) {
         throw new TransportError(
             "invalid_response",
-            "Backend returned an invalid document payload.",
+            "Backend returned an invalid entity payload.",
             transportKind
         );
     }
@@ -344,28 +375,69 @@ export function normalizeDocumentDetail(payload, transportKind) {
             ? record.title
             : extractTitleFromRelativePath(/** @type {string} */ (record.relativePath));
 
-    return /** @type {DocumentDetail} */ ({
-        ...record,
+    return {
+        backlinks: /** @type {Array<BacklinkEntry>} */ (record.backlinks),
+        file: normalizeNomFile(record.file, transportKind),
+        outgoingLinks: /** @type {Array<OutgoingLinkEntry>} */ (record.outgoingLinks),
+        rawNom: /** @type {string} */ (record.rawNom),
+        relativePath: /** @type {string} */ (record.relativePath),
+        rulesetErrors: normalizeCompileErrorList(record.rulesetErrors ?? [], transportKind),
         stats: normalizeIndexStats(record.stats, transportKind),
         title,
-    });
+        validation: normalizeValidationReport(record.validation, transportKind),
+    };
 }
 
 /**
- * Validates an array of indexed document summary rows.
+ * Validates an array of indexed `.nom` entity summary rows.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
- * @returns {Array<DocumentSummary>}
+ * @returns {Array<EntitySummary>}
  */
-export function normalizeDocumentList(payload, transportKind) {
+export function normalizeEntityList(payload, transportKind) {
     if (!Array.isArray(payload)) {
         throw new TransportError(
             "invalid_response",
-            "Backend returned an invalid document list.",
+            "Backend returned an invalid entity list.",
             transportKind
         );
     }
-    return /** @type {Array<DocumentSummary>} */ (payload);
+    const summaries = [];
+    for (const entry of payload) {
+        if (typeof entry !== "object" || entry === null) {
+            throw new TransportError(
+                "invalid_response",
+                "Backend returned an invalid entity summary.",
+                transportKind
+            );
+        }
+        const record = /** @type {Record<string, unknown>} */ (entry);
+        const valid =
+            typeof record.id === "string" &&
+            typeof record.directive === "string" &&
+            typeof record.relativePath === "string" &&
+            typeof record.titlePlain === "string" &&
+            Number.isFinite(record.blockCount);
+        if (!valid) {
+            throw new TransportError(
+                "invalid_response",
+                "Backend returned an invalid entity summary.",
+                transportKind
+            );
+        }
+        summaries.push({
+            blockCount: /** @type {number} */ (record.blockCount),
+            directive: /** @type {string} */ (record.directive),
+            fields: Array.isArray(record.fields)
+                ? /** @type {Array<NomField>} */ (record.fields)
+                : [],
+            id: /** @type {string} */ (record.id),
+            modified: typeof record.modified === "string" ? record.modified : "",
+            relativePath: /** @type {string} */ (record.relativePath),
+            titlePlain: /** @type {string} */ (record.titlePlain),
+        });
+    }
+    return summaries;
 }
 
 /**
@@ -425,9 +497,8 @@ export function normalizeIndexStats(payload, transportKind) {
     const validNumbers =
         Number.isFinite(record.blockCount) &&
         Number.isFinite(record.brokenLinkCount) &&
-        Number.isFinite(record.documentCount) &&
-        Number.isFinite(record.linkCount) &&
-        Number.isFinite(record.templateCount);
+        Number.isFinite(record.entityCount) &&
+        Number.isFinite(record.linkCount);
 
     if (!validNumbers) {
         throw new TransportError(
@@ -437,12 +508,17 @@ export function normalizeIndexStats(payload, transportKind) {
         );
     }
 
+    const entityCountsByDirective = normalizeEntityCountsMap(
+        record.entityCountsByDirective,
+        transportKind
+    );
+
     return {
         blockCount: /** @type {number} */ (record.blockCount),
         brokenLinkCount: /** @type {number} */ (record.brokenLinkCount),
-        documentCount: /** @type {number} */ (record.documentCount),
+        entityCount: /** @type {number} */ (record.entityCount),
+        entityCountsByDirective,
         linkCount: /** @type {number} */ (record.linkCount),
-        templateCount: /** @type {number} */ (record.templateCount),
     };
 }
 
@@ -562,24 +638,24 @@ export function normalizeMovedVaultFile(payload, transportKind) {
         typeof record.newRelativePath === "string" &&
         typeof record.oldRelativePath === "string" &&
         Number.isFinite(record.sizeBytes);
-    const hasValidDocumentId =
-        record.documentId === null ||
-        record.documentId === undefined ||
-        typeof record.documentId === "string";
-    if (!hasValidCoreFields || !hasValidDocumentId) {
+    const hasValidEntityId =
+        record.entityId === null ||
+        record.entityId === undefined ||
+        typeof record.entityId === "string";
+    if (!hasValidCoreFields || !hasValidEntityId) {
         throw new TransportError(
             "invalid_response",
             "Backend returned an invalid moved vault file payload.",
             transportKind
         );
     }
-    const documentDetail =
-        record.document !== null && record.document !== undefined
-            ? normalizeDocumentDetail(record.document, transportKind)
+    const entityDetail =
+        record.entity !== null && record.entity !== undefined
+            ? normalizeEntityDetail(record.entity, transportKind)
             : null;
     return {
-        document: documentDetail,
-        documentId: /** @type {string | null} */ (record.documentId ?? null),
+        entity: entityDetail,
+        entityId: /** @type {string | null} */ (record.entityId ?? null),
         fileName: /** @type {string} */ (record.fileName),
         isNom: /** @type {boolean} */ (record.isNom),
         newRelativePath: /** @type {string} */ (record.newRelativePath),
@@ -640,7 +716,56 @@ export function normalizeNomDiagnostic(payload, transportKind) {
 }
 
 /**
- * Validates the four-way classified vault file payload returned by `openVaultFile`.
+ * Validates a Layer 1 `NOM Base 1.0.0` file AST payload.
+ * @param {unknown} payload Raw deserialized AST.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {NomFile}
+ */
+export function normalizeNomFile(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid .nom file AST.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    const entity =
+        typeof record.entity === "object" && record.entity !== null
+            ? /** @type {Record<string, unknown>} */ (record.entity)
+            : null;
+    const valid =
+        typeof record.nomVersion === "string" &&
+        record.nomVersion.length > 0 &&
+        entity !== null &&
+        typeof entity.id === "string" &&
+        typeof entity.directive === "string" &&
+        Array.isArray(entity.fields) &&
+        Array.isArray(entity.blocks);
+    if (!valid) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid .nom file AST.",
+            transportKind
+        );
+    }
+    return {
+        deleted: Array.isArray(record.deleted)
+            ? /** @type {Array<DeletedBlockRecord>} */ (record.deleted)
+            : [],
+        entity: {
+            blocks: /** @type {Array<NomBlock>} */ (entity.blocks),
+            directive: /** @type {string} */ (entity.directive),
+            fields: /** @type {Array<NomField>} */ (entity.fields),
+            id: /** @type {string} */ (entity.id),
+            modified: typeof entity.modified === "string" ? entity.modified : null,
+        },
+        nomVersion: /** @type {string} */ (record.nomVersion),
+    };
+}
+
+/**
+ * Validates the six-way classified vault file payload returned by `openVaultFile`.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
  * @returns {OpenedVaultFile}
@@ -690,10 +815,10 @@ export function normalizeOpenedVaultFile(payload, transportKind) {
         };
     }
 
-    if (record.kind === "native_nom") {
+    if (record.kind === "nom_entity") {
         return {
-            detail: normalizeDocumentDetail(record.detail, transportKind),
-            kind: "native_nom",
+            detail: normalizeEntityDetail(record.detail, transportKind),
+            kind: "nom_entity",
             relativePath: record.relativePath,
         };
     }
@@ -908,9 +1033,12 @@ export function normalizePluginDescriptor(payload, transportKind) {
     return /** @type {PluginDescriptor} */ ({
         ...record,
         active,
+        blockHandlers: Array.isArray(record.blockHandlers) ? record.blockHandlers : [],
         enabled,
+        entityHandlers: Array.isArray(record.entityHandlers) ? record.entityHandlers : [],
         required: Boolean(record.required),
         uiSlots: Array.isArray(record.uiSlots) ? record.uiSlots : [],
+        vaultSeeds: Array.isArray(record.vaultSeeds) ? record.vaultSeeds : [],
         wasmApproved,
         wasmMode,
     });
@@ -950,7 +1078,7 @@ export function normalizeRawNomSaveResult(payload, transportKind) {
     const record = /** @type {Record<string, unknown>} */ (payload);
     if (record.status === "valid") {
         return {
-            detail: normalizeDocumentDetail(record.detail, transportKind),
+            detail: normalizeEntityDetail(record.detail, transportKind),
             status: "valid",
         };
     }
@@ -1015,9 +1143,16 @@ export function normalizeRawNomValidation(payload, transportKind) {
             transportKind
         );
     }
+    const validation =
+        record.validation !== null && record.validation !== undefined
+            ? normalizeValidationReport(record.validation, transportKind)
+            : null;
+    const rulesetErrors = normalizeCompileErrorList(record.rulesetErrors ?? [], transportKind);
     return {
         diagnostic,
+        rulesetErrors,
         valid: record.valid,
+        validation,
     };
 }
 
@@ -1068,8 +1203,8 @@ export function normalizeRenamedFolder(payload, transportKind) {
     const hasValidCoreFields =
         typeof record.oldRelativePath === "string" &&
         typeof record.newRelativePath === "string" &&
-        Number.isFinite(record.movedDocumentCount) &&
-        /** @type {number} */ (record.movedDocumentCount) >= 0;
+        Number.isFinite(record.movedEntityCount) &&
+        /** @type {number} */ (record.movedEntityCount) >= 0;
     if (!hasValidCoreFields) {
         throw new TransportError(
             "invalid_response",
@@ -1079,7 +1214,7 @@ export function normalizeRenamedFolder(payload, transportKind) {
     }
     return {
         folders: normalizeFolderList(record.folders, transportKind),
-        movedDocumentCount: /** @type {number} */ (record.movedDocumentCount),
+        movedEntityCount: /** @type {number} */ (record.movedEntityCount),
         newRelativePath: /** @type {string} */ (record.newRelativePath),
         oldRelativePath: /** @type {string} */ (record.oldRelativePath),
     };
@@ -1265,6 +1400,48 @@ export function normalizeTransportError(rawError, transportKind) {
 }
 
 /**
+ * Validates a Layer 2 `STRAT-RULESET 0.5.0` validation report payload.
+ * @param {unknown} payload Raw deserialized validation report.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {ValidationReport}
+ */
+export function normalizeValidationReport(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid Layer 2 validation report.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    const entityStatus =
+        typeof record.entityStatus === "object" && record.entityStatus !== null
+            ? /** @type {Record<string, unknown>} */ (record.entityStatus)
+            : null;
+    const valid =
+        Array.isArray(record.diagnostics) &&
+        entityStatus !== null &&
+        typeof entityStatus.kind === "string" &&
+        typeof record.hasErrors === "boolean" &&
+        typeof record.isConformant === "boolean" &&
+        typeof record.truncated === "boolean";
+    if (!valid) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid Layer 2 validation report.",
+            transportKind
+        );
+    }
+    return {
+        diagnostics: /** @type {Array<ValidationDiagnostic>} */ (record.diagnostics),
+        entityStatus: /** @type {EntityValidationStatus} */ (record.entityStatus),
+        hasErrors: /** @type {boolean} */ (record.hasErrors),
+        isConformant: /** @type {boolean} */ (record.isConformant),
+        truncated: /** @type {boolean} */ (record.truncated),
+    };
+}
+
+/**
  * Validates a base64 binary vault file payload.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
@@ -1413,7 +1590,7 @@ export function normalizeVaultSnapshot(payload, transportKind) {
             : normalizeFolderList(record.folders, transportKind);
 
     return {
-        documents: normalizeDocumentList(record.documents, transportKind),
+        entities: normalizeEntityList(record.entities, transportKind),
         files,
         folders,
         stats: normalizeIndexStats(record.stats, transportKind),
@@ -1477,7 +1654,7 @@ export function sanitizeFilePickerOptions(rawOptions) {
 }
 
 /**
- * Derives a document's display title from its relative `.nom` path filename stem.
+ * Derives an entity's display title from its relative `.nom` path filename stem.
  * @param {string} relativePath Normalized relative `.nom` path.
  * @returns {string}
  */
@@ -1492,6 +1669,55 @@ function extractTitleFromRelativePath(relativePath) {
         return fileName.slice(0, -4);
     }
     return fileName;
+}
+
+/**
+ * Validates an array of `STRAT-RULESET 0.5.0` authoring compile errors.
+ * @param {unknown} payload Raw deserialized error list.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<CompileError>}
+ */
+function normalizeCompileErrorList(payload, transportKind) {
+    if (!Array.isArray(payload)) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid ruleset compile error list.",
+            transportKind
+        );
+    }
+    return /** @type {Array<CompileError>} */ (payload);
+}
+
+/**
+ * Validates and copies an `entityCountsByDirective` map from an `IndexStats` payload.
+ * @param {unknown} payload Raw directive-count object.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Record<string, number>}
+ */
+function normalizeEntityCountsMap(payload, transportKind) {
+    if (payload === undefined || payload === null) {
+        return {};
+    }
+    if (typeof payload !== "object" || Array.isArray(payload)) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned invalid directive counts in index statistics.",
+            transportKind
+        );
+    }
+    /** @type {Record<string, number>} */
+    const counts = {};
+    for (const [directive, count] of Object.entries(/** @type {Record<string, unknown>} */ (payload))) {
+        if (!Number.isFinite(count) || /** @type {number} */ (count) < 0) {
+            throw new TransportError(
+                "invalid_response",
+                "Backend returned invalid directive counts in index statistics.",
+                transportKind
+            );
+        }
+        counts[directive] = /** @type {number} */ (count);
+    }
+    return counts;
 }
 
 /**

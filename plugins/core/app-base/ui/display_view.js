@@ -2,21 +2,30 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Minimal-view and expanded-edit Display mode renderer for Stratomicon documents.
+ * Entity-blind Display and Edit mode frame for `.nom` entities.
+ * Delegates entity and Top-Level Block rendering to `STRAT-PLUGIN 0.3.0` Web Components via
+ * `shell.nomViews`, falling back cleanly to `schema_form_view.js` for ruleset-only or unknown entities.
  */
 
 import { buildBlockReorderHandle } from "./block_drag.js";
-import { buildBlockEditorBody } from "./block_editors.js";
 import {
     MAX_HEADING_LEVEL,
     MIN_HEADING_LEVEL,
     computeHeadingNumbers,
     extractTitleFromRelativePath,
 } from "./editor_model.js";
-import { hasSelectedText, renderInlineFragment } from "./inline.js";
+import {
+    findBlockRule,
+    findEntityRule,
+    getBlockFieldInt,
+    getBlockFieldString,
+} from "./nom_ast_helpers.js";
+import {
+    renderGenericBlockView,
+    renderGenericEntityView,
+} from "./schema_form_view.js";
 import {
     createFormattingToolbar,
-    describeQueryFilterPills,
     formatBlockTypeLabel,
     syncAutoSizeTextareas,
 } from "./views.js";
@@ -27,27 +36,29 @@ import {
  */
 
 /**
- * Renders the document header (filename title and tags) and building-block stack in Display (read-only) or Edit mode.
- * @param {{ blocksContainer: HTMLElement, tagsContainer: HTMLElement, titleContainer: HTMLElement }} containers Display DOM targets.
- * @param {DocumentDetail} detail Saved document detail payload from core.
- * @param {NomDocument} draftDocument Mutable working draft document.
- * @param {{ draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, readOnly?: boolean, templates: Array<DocumentSummary> }} viewState Active display UI state.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
+ * Renders the entity title, optional Layer 2 validation banner, entity view, and Top-Level Block
+ * stack via `shell.nomViews` (with generic `ActiveSchema` fallback).
+ * @param {{ blocksContainer: HTMLElement, titleContainer: HTMLElement, validationContainer?: HTMLElement | null }} containers Display DOM targets.
+ * @param {EntityDetail} detail Persisted `.nom` entity detail payload from core.
+ * @param {NomFile} draftFile Mutable working draft `.nom` file AST.
+ * @param {{ activeSchema?: ActiveSchema | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, readOnly?: boolean, vaultEpoch?: number | null }} viewState Active display UI state.
+ * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
  * @param {AppBaseDisplayCallbacks} callbacks Interactive inline-edit and persistence callbacks.
- * @returns {HTMLElement | null}
+ * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null> }}
  */
 export function renderDisplayWorkspace(
     containers,
     detail,
-    draftDocument,
+    draftFile,
     viewState,
-    documentLookup,
+    entityLookup,
     callbacks
 ) {
     const documentObject = containers.blocksContainer.ownerDocument;
     const readOnly = Boolean(viewState.readOnly);
     const editingTarget = readOnly ? null : viewState.editingTarget;
-    const activeDocument = editingTarget !== null ? draftDocument : detail.document;
+    const activeFile = editingTarget !== null ? draftFile : detail.file;
+    const activeEntity = activeFile.entity;
 
     let focusTarget = renderInlineTitle(
         documentObject,
@@ -59,89 +70,144 @@ export function renderDisplayWorkspace(
         callbacks
     );
 
-    const tagsFocus = renderInlineTags(
-        documentObject,
-        containers.tagsContainer,
-        activeDocument,
-        editingTarget,
-        readOnly,
-        callbacks
-    );
-    if (focusTarget === null && tagsFocus !== null) {
-        focusTarget = tagsFocus;
-    }
+    renderValidationBanner(documentObject, containers.validationContainer ?? null, detail);
 
-    const headingNumberMap = computeHeadingNumbers(activeDocument.blocks);
-    const queryResultMap = buildQueryResultMap(detail.queryResults);
-    const fragment = documentObject.createDocumentFragment();
-    const totalBlocks = activeDocument.blocks.length;
-    const normalizedViewState = {
-        ...viewState,
-        editingTarget,
-        globalObject: viewState.globalObject ?? null,
-        readOnly,
+    let disposed = false;
+    /** @type {Array<{ dispose: () => void }>} */
+    const mountedHandles = [];
+    /** @type {Array<Promise<void>>} */
+    const pendingMounts = [];
+    const headingNumberMap = computeHeadingNumbers(activeEntity.blocks);
+
+    const isRenderStale = () =>
+        disposed || (typeof viewState.isStale === "function" && viewState.isStale());
+
+    const registerFocusTarget = (element) => {
+        if (focusTarget === null && element) {
+            focusTarget = element;
+        }
     };
 
-    activeDocument.blocks.forEach((block, blockIndex) => {
-        const rendered = buildDisplayBlockCard(
-            documentObject,
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        for (const handle of mountedHandles) {
+            handle.dispose();
+        }
+        mountedHandles.length = 0;
+    };
+
+    const mountBlock = (slotContainer, block, blockIndex) => {
+        const mountTask = mountDisplayBlockCard({
+            activeEntity,
+            activeFile,
             block,
             blockIndex,
-            totalBlocks,
-            detail.document.id,
+            callbacks,
+            detail,
+            documentObject,
+            editingTarget,
+            entityLookup,
             headingNumberMap,
-            queryResultMap,
-            normalizedViewState,
-            documentLookup,
-            callbacks
-        );
-        if (focusTarget === null && rendered.focusTarget !== null) {
-            focusTarget = rendered.focusTarget;
-        }
-        fragment.appendChild(rendered.card);
-    });
+            isRenderStale,
+            mountedHandles,
+            readOnly,
+            registerFocusTarget,
+            slotContainer,
+            viewState,
+        });
+        pendingMounts.push(mountTask);
+        return mountTask.then(() => null);
+    };
 
-    if (totalBlocks === 0) {
-        const empty = documentObject.createElement("p");
-        empty.className = "muted-note empty-blocks-hint";
-        empty.textContent = readOnly
-            ? "This document has no building blocks yet."
-            : "This document has no building blocks yet. Add a block below to start writing.";
-        fragment.appendChild(empty);
+    /** @type {NomHandlerViewContext} */
+    const entityNomContext = {
+        activeSchema: viewState.activeSchema ?? null,
+        detail,
+        diagnostics: detail.validation?.diagnostics ?? [],
+        editingTarget,
+        entities: Array.from(entityLookup.values()),
+        entityLookup,
+        entityRule: findEntityRule(viewState.activeSchema, activeEntity.directive),
+        file: activeFile,
+        globalObject: viewState.globalObject ?? null,
+        mountBlock,
+        onCancelInline: callbacks.onCancelInline,
+        onCommitInlineTags: callbacks.onCommitInlineTags,
+        onCreateFromTemplate: callbacks.onCreateFromTemplate,
+        onDirtyChange: callbacks.onDirtyChange,
+        onInlineFocusOut: callbacks.onInlineFocusOut,
+        onInputFile: callbacks.onInputFile,
+        onMutateFile: callbacks.onMutateFile,
+        onNavigateEntity: callbacks.onNavigateLink,
+        onQuickRemoveTag: callbacks.onQuickRemoveTag,
+        onRegisterFocusTarget: registerFocusTarget,
+        onRerender: callbacks.onRerender,
+        onStartInlineTags: callbacks.onStartInlineTags,
+        readOnly,
+        registerInlineField: callbacks.registerInlineField,
+        vaultEpoch: viewState.vaultEpoch ?? null,
+    };
+
+    const hasEntityHandler = Boolean(
+        viewState.nomViews?.resolveEntityHandler?.(activeEntity.directive)
+    );
+    if (hasEntityHandler && typeof viewState.nomViews?.mountEntityView === "function") {
+        const entityMountPromise = viewState.nomViews
+            .mountEntityView(containers.blocksContainer, activeEntity.directive, entityNomContext)
+            .then((handle) => {
+                if (isRenderStale()) {
+                    handle?.dispose();
+                    return;
+                }
+                if (handle !== null) {
+                    mountedHandles.push(handle);
+                    return;
+                }
+                renderGenericEntityView(containers.blocksContainer, entityNomContext);
+            });
+        pendingMounts.push(entityMountPromise);
+    } else {
+        renderGenericEntityView(containers.blocksContainer, entityNomContext);
     }
 
-    containers.blocksContainer.replaceChildren(fragment);
-    syncAutoSizeTextareas(containers.blocksContainer);
-    return focusTarget;
-}
-
-/**
- * Attaches click and Enter/F2 keyboard triggers to open inline editing on a resting block surface.
- * @param {HTMLElement} element Interactive surface element.
- * @param {() => void} onActivate Activation callback.
- */
-function bindInlineEditTrigger(element, onActivate) {
-    element.tabIndex = 0;
-    element.addEventListener("click", (event) => {
-        event.stopPropagation();
-        onActivate();
-    });
-    element.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === "F2") {
-            event.preventDefault();
-            event.stopPropagation();
-            onActivate();
+    const ready = awaitAllMounts(pendingMounts).then(() => {
+        if (!isRenderStale()) {
+            syncAutoSizeTextareas(containers.blocksContainer);
         }
+        return focusTarget;
     });
+
+    return {
+        dispose,
+        focusTarget,
+        ready,
+    };
 }
 
 /**
- * Builds the compact top metadata and structural action bar shown only when a block is in expanded edit mode.
+ * Awaits all dynamically spawned mount promises including nested block mounts appended during entity mount.
+ * @param {Array<Promise<void>>} pendingMounts Mutable queue of active mount promises.
+ * @returns {Promise<void>}
+ */
+async function awaitAllMounts(pendingMounts) {
+    let cursor = 0;
+    while (cursor < pendingMounts.length) {
+        const batch = pendingMounts.slice(cursor);
+        cursor = pendingMounts.length;
+        await Promise.all(batch);
+    }
+}
+
+/**
+ * Builds the compact top metadata and structural action bar shown when a block is in expanded edit mode.
  * @param {Document} documentObject DOM document factory.
- * @param {NomBlock} block Building block DTO.
- * @param {number} blockIndex Position in document.
- * @param {number} totalBlocks Total blocks in document.
- * @param {string} documentId Active document ID.
+ * @param {NomBlock} block Building block AST node.
+ * @param {number} blockIndex Position in entity.
+ * @param {number} totalBlocks Total blocks in entity.
+ * @param {string} entityId Active entity ID.
  * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
  * @returns {HTMLDivElement}
  */
@@ -150,7 +216,7 @@ function buildBlockEditorHeader(
     block,
     blockIndex,
     totalBlocks,
-    documentId,
+    entityId,
     callbacks
 ) {
     const header = documentObject.createElement("div");
@@ -167,8 +233,8 @@ function buildBlockEditorHeader(
     const idButton = documentObject.createElement("button");
     idButton.type = "button";
     idButton.className = "block-id-chip block-id-button";
-    idButton.textContent = `#${block.id}`;
-    idButton.title = `Copy [[${documentId}#${block.id}]]`;
+    idButton.textContent = `:${block.id}`;
+    idButton.title = `Copy [[${entityId}:${block.id}]]`;
     preventMouseDownFocusLoss(idButton);
     idButton.addEventListener("click", (event) => {
         event.stopPropagation();
@@ -180,191 +246,70 @@ function buildBlockEditorHeader(
     const actions = documentObject.createElement("div");
     actions.className = "block-editor-tools";
 
-    const upButton = documentObject.createElement("button");
-    upButton.type = "button";
-    upButton.className = "btn btn-xs btn-ghost";
-    upButton.textContent = "Up";
-    upButton.disabled = blockIndex === 0;
-    preventMouseDownFocusLoss(upButton);
-    upButton.addEventListener("click", () => callbacks.onQuickMoveBlock(blockIndex, -1));
-    actions.appendChild(upButton);
+    const upButton = buildHeaderToolButton(documentObject, "Up", blockIndex === 0, () =>
+        callbacks.onQuickMoveBlock(blockIndex, -1)
+    );
+    const downButton = buildHeaderToolButton(
+        documentObject,
+        "Down",
+        blockIndex === totalBlocks - 1,
+        () => callbacks.onQuickMoveBlock(blockIndex, 1)
+    );
+    const duplicateButton = buildHeaderToolButton(documentObject, "Duplicate", false, () =>
+        callbacks.onQuickDuplicateBlock(blockIndex)
+    );
+    const removeButton = buildHeaderToolButton(
+        documentObject,
+        "Remove",
+        false,
+        () => callbacks.onQuickRemoveBlock(blockIndex),
+        true
+    );
 
-    const downButton = documentObject.createElement("button");
-    downButton.type = "button";
-    downButton.className = "btn btn-xs btn-ghost";
-    downButton.textContent = "Down";
-    downButton.disabled = blockIndex === totalBlocks - 1;
-    preventMouseDownFocusLoss(downButton);
-    downButton.addEventListener("click", () => callbacks.onQuickMoveBlock(blockIndex, 1));
-    actions.appendChild(downButton);
-
-    const duplicateButton = documentObject.createElement("button");
-    duplicateButton.type = "button";
-    duplicateButton.className = "btn btn-xs btn-ghost";
-    duplicateButton.textContent = "Duplicate";
-    preventMouseDownFocusLoss(duplicateButton);
-    duplicateButton.addEventListener("click", () => callbacks.onQuickDuplicateBlock(blockIndex));
-    actions.appendChild(duplicateButton);
-
-    const removeButton = documentObject.createElement("button");
-    removeButton.type = "button";
-    removeButton.className = "btn btn-xs btn-ghost btn-ghost-danger";
-    removeButton.textContent = "Remove";
-    preventMouseDownFocusLoss(removeButton);
-    removeButton.addEventListener("click", () => callbacks.onQuickRemoveBlock(blockIndex));
-    actions.appendChild(removeButton);
-
+    actions.append(upButton, downButton, duplicateButton, removeButton);
     header.appendChild(actions);
     return header;
 }
 
 /**
- * Builds one Display block card with a minimal resting view and an uncluttered expanded edit state.
+ * Builds one compact button inside the expanded block editor header toolbar.
  * @param {Document} documentObject DOM document factory.
- * @param {NomBlock} block Building block DTO.
- * @param {number} blockIndex Position in document.
- * @param {number} totalBlocks Total blocks in document.
- * @param {string} documentId Active document ID.
- * @param {Map<string, string | null>} headingNumberMap Precomputed hierarchical heading labels.
- * @param {Map<string, Array<DocumentSummary>>} queryResultMap Evaluated SQLite query outputs.
- * @param {{ editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, readOnly?: boolean, templates: Array<DocumentSummary> }} viewState Active display state.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
- * @param {AppBaseDisplayCallbacks} callbacks Display and inline editing callbacks.
- * @returns {{ card: HTMLElement, focusTarget: HTMLElement | null }}
+ * @param {string} label Button text label.
+ * @param {boolean} disabled Whether the action is disabled.
+ * @param {() => void} onClick Click handler.
+ * @param {boolean} [isDanger] True for destructive styling.
+ * @returns {HTMLButtonElement}
  */
-function buildDisplayBlockCard(
-    documentObject,
-    block,
-    blockIndex,
-    totalBlocks,
-    documentId,
-    headingNumberMap,
-    queryResultMap,
-    viewState,
-    documentLookup,
-    callbacks
-) {
-    const readOnly = Boolean(viewState.readOnly);
-    const isBlockEditing =
-        !readOnly &&
-        viewState.editingTarget?.kind === "block" &&
-        viewState.editingTarget.blockId === block.id;
-    const isHighlighted = viewState.highlightedBlockId === block.id;
-
-    const card = documentObject.createElement("section");
-    const classNames = ["block-card"];
-    if (isHighlighted) {
-        classNames.push("block-card-highlighted");
-    }
-    if (isBlockEditing) {
-        classNames.push("block-card-editing");
-    } else {
-        classNames.push(readOnly ? "block-card-readonly" : "block-card-resting");
-        classNames.push(`block-card-${block.type}`);
-        if (block.type === "callout") {
-            classNames.push(`callout-${block.tone ?? "info"}`);
-        } else if (block.type === "heading") {
-            const headingLevel = normalizeHeadingLevel(block.level);
-            classNames.push(`heading-level-${headingLevel}`);
-            card.setAttribute("data-heading-level", String(headingLevel));
-        }
-    }
-    card.className = classNames.join(" ");
-    card.dataset.blockId = block.id;
-    if (!readOnly && typeof callbacks.onStartBlockDrag === "function") {
-        card.appendChild(
-            buildBlockReorderHandle(documentObject, {
-                blockId: block.id,
-                blockIndex,
-                cardElement: card,
-                onKeyboardMove: (delta) => callbacks.onQuickMoveBlock(blockIndex, delta),
-                onStartDrag: (event, cardElement, sourceIndex) =>
-                    callbacks.onStartBlockDrag(event, cardElement, sourceIndex),
-            })
-        );
-    }
-
-    if (isBlockEditing) {
-        card.dataset.inlineEditorRoot = "block";
-        card.addEventListener("focusout", (event) => {
-            callbacks.onInlineFocusOut(card, event, () => callbacks.onCommitInline());
-        });
-        card.addEventListener("keydown", (event) => {
-            if (!event.defaultPrevented && event.key === "Escape") {
-                event.preventDefault();
-                callbacks.onCancelInline();
-            }
-        });
-
-        card.appendChild(
-            buildBlockEditorHeader(
-                documentObject,
-                block,
-                blockIndex,
-                totalBlocks,
-                documentId,
-                callbacks
-            )
-        );
-
-        const editorResult = buildBlockEditorBody(
-            documentObject,
-            block,
-            {
-                focusHint: viewState.editingTarget?.focusHint ?? null,
-                templates: viewState.templates,
-            },
-            callbacks
-        );
-        card.appendChild(editorResult.element);
-        card.appendChild(
-            buildInlineEditorFooter(
-                documentObject,
-                block.type,
-                editorResult.applyFormat,
-                callbacks
-            )
-        );
-        return { card, focusTarget: editorResult.focusTarget };
-    }
-
-    if (!readOnly) {
-        card.addEventListener("click", () => {
-            callbacks.onStartInlineBlock(block.id, null);
-        });
-    }
-    const bodyElement = buildRestingBlockBody(
-        documentObject,
-        block,
-        blockIndex,
-        headingNumberMap,
-        queryResultMap,
-        documentLookup,
-        callbacks,
-        { globalObject: viewState.globalObject ?? null, readOnly }
-    );
-    card.appendChild(bodyElement);
-    return { card, focusTarget: null };
+function buildHeaderToolButton(documentObject, label, disabled, onClick, isDanger = false) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = isDanger ? "btn btn-xs btn-ghost btn-ghost-danger" : "btn btn-xs btn-ghost";
+    button.textContent = label;
+    button.disabled = disabled;
+    preventMouseDownFocusLoss(button);
+    button.addEventListener("click", onClick);
+    return button;
 }
 
 /**
- * Builds the single compact bottom control row shown below an active inline block editor.
+ * Builds the bottom control row for an expanded inline block editor, with a dynamic slot for an
+ * optional inline formatting toolbar registered by the mounted block Web Component.
  * @param {Document} documentObject DOM document factory.
- * @param {string} blockType Active block type identifier.
- * @param {((formatKind: "bold" | "code" | "italic" | "link") => void) | null} applyFormat Optional formatting action callback.
+ * @param {string} blockDirective Target block directive.
  * @param {AppBaseDisplayCallbacks} callbacks Inline commit and cancel callbacks.
- * @returns {HTMLDivElement}
+ * @returns {{ footer: HTMLDivElement, formatSlot: HTMLDivElement }}
  */
-function buildInlineEditorFooter(documentObject, blockType, applyFormat, callbacks) {
+function buildInlineEditorFooter(documentObject, blockDirective, callbacks) {
     const footer = documentObject.createElement("div");
     footer.className = "inline-editor-footer";
 
-    if (typeof applyFormat === "function") {
-        footer.appendChild(createFormattingToolbar(documentObject, applyFormat));
-    }
+    const formatSlot = documentObject.createElement("div");
+    formatSlot.className = "inline-editor-format-slot";
+    footer.appendChild(formatSlot);
 
     const buttons = documentObject.createElement("div");
     buttons.className = "inline-group";
+
     const cancelButton = documentObject.createElement("button");
     cancelButton.type = "button";
     cancelButton.className = "btn btn-xs btn-subtle";
@@ -379,7 +324,7 @@ function buildInlineEditorFooter(documentObject, blockType, applyFormat, callbac
     doneButton.className = "btn btn-xs btn-primary";
     doneButton.textContent = "Done";
     doneButton.title =
-        blockType === "text" || blockType === "callout"
+        blockDirective === "text" || blockDirective === "callout"
             ? "Done (Ctrl+Enter)"
             : "Done (Enter)";
     preventMouseDownFocusLoss(doneButton);
@@ -387,672 +332,297 @@ function buildInlineEditorFooter(documentObject, blockType, applyFormat, callbac
     buttons.appendChild(doneButton);
 
     footer.appendChild(buttons);
-    return footer;
+    return { footer, formatSlot };
 }
 
 /**
- * Indexes evaluated SQLite query block outputs by block ID.
- * @param {Array<QueryBlockResult>} queryResults Evaluated query outputs.
- * @returns {Map<string, Array<DocumentSummary>>}
+ * Filters Layer 2 diagnostics belonging to `<entityId>:<blockId>` or its nested descendants.
+ * @param {Array<ValidationDiagnostic>} diagnostics Entity-level validation diagnostics.
+ * @param {string} entityId Root entity ID.
+ * @param {string} blockId Target Top-Level Block ID.
+ * @returns {Array<ValidationDiagnostic>}
  */
-function buildQueryResultMap(queryResults) {
-    const map = new Map();
-    for (const entry of queryResults ?? []) {
-        map.set(entry.blockId, entry.documents ?? []);
+function filterBlockDiagnostics(diagnostics, entityId, blockId) {
+    const exactPrefix = `${entityId}:${blockId}`;
+    const nestedPrefix = `${exactPrefix}:`;
+    /** @type {Array<ValidationDiagnostic>} */
+    const matching = [];
+    for (const diagnostic of diagnostics ?? []) {
+        if (
+            diagnostic.address === exactPrefix ||
+            diagnostic.address.startsWith(nestedPrefix)
+        ) {
+            matching.push(diagnostic);
+        }
     }
-    return map;
+    return matching;
 }
 
 /**
- * Builds the minimal resting Display DOM body for one block without metadata clutter.
- * @param {Document} documentObject DOM document factory.
- * @param {NomBlock} block Building block DTO.
- * @param {number} blockIndex Position in document.
- * @param {Map<string, string | null>} headingNumberMap Precomputed hierarchical heading labels.
- * @param {Map<string, Array<DocumentSummary>>} queryResultMap Evaluated SQLite query outputs.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
- * @param {AppBaseDisplayCallbacks} callbacks Display interaction callbacks.
- * @param {{ globalObject: StratomiconGlobalObject | null, readOnly: boolean }} renderOptions Read-only and host selection options.
- * @returns {HTMLElement}
+ * Builds and mounts one `.block-card` inside `slotContainer`, resolving its body through
+ * `shell.nomViews.mountBlockView` or falling back to `renderGenericBlockView`.
+ * @param {{
+ *   activeEntity: NomEntity,
+ *   activeFile: NomFile,
+ *   block: NomBlock,
+ *   blockIndex: number,
+ *   callbacks: AppBaseDisplayCallbacks,
+ *   detail: EntityDetail,
+ *   documentObject: Document,
+ *   editingTarget: AppBaseInlineTarget | null,
+ *   entityLookup: Map<string, EntitySummary>,
+ *   headingNumberMap: Map<string, string | null>,
+ *   isRenderStale: () => boolean,
+ *   mountedHandles: Array<{ dispose: () => void }>,
+ *   readOnly: boolean,
+ *   registerFocusTarget: (element: HTMLElement | null) => void,
+ *   slotContainer: HTMLElement,
+ *   viewState: Record<string, any>,
+ * }} parameters Block mount context.
+ * @returns {Promise<void>}
  */
-function buildRestingBlockBody(
-    documentObject,
-    block,
-    blockIndex,
-    headingNumberMap,
-    queryResultMap,
-    documentLookup,
-    callbacks,
-    renderOptions
-) {
-    if (block.type === "heading") {
-        const headingNumber = headingNumberMap.get(block.id) ?? null;
-        return buildRestingHeading(
+async function mountDisplayBlockCard(parameters) {
+    const {
+        activeEntity,
+        activeFile,
+        block,
+        blockIndex,
+        callbacks,
+        detail,
+        documentObject,
+        editingTarget,
+        entityLookup,
+        headingNumberMap,
+        isRenderStale,
+        mountedHandles,
+        readOnly,
+        registerFocusTarget,
+        slotContainer,
+        viewState,
+    } = parameters;
+
+    const isBlockEditing =
+        !readOnly && editingTarget?.kind === "block" && editingTarget.blockId === block.id;
+    const isHighlighted = viewState.highlightedBlockId === block.id;
+    const card = createBlockCardShell(
+        documentObject,
+        block,
+        blockIndex,
+        isBlockEditing,
+        isHighlighted,
+        readOnly,
+        callbacks
+    );
+
+    const bodySlot = documentObject.createElement("div");
+    bodySlot.className = "block-card-body-slot";
+
+    /** @type {HTMLDivElement | null} */
+    let formatSlot = null;
+    if (isBlockEditing) {
+        attachBlockEditFrame(
             documentObject,
-            block,
-            headingNumber,
-            documentLookup,
-            callbacks,
-            renderOptions
-        );
-    }
-    if (block.type === "properties") {
-        return buildRestingProperties(
-            documentObject,
-            block,
-            documentLookup,
-            callbacks,
-            renderOptions
-        );
-    }
-    if (block.type === "checklist") {
-        return buildRestingChecklist(
-            documentObject,
+            card,
             block,
             blockIndex,
-            documentLookup,
-            callbacks,
-            renderOptions
+            activeEntity.blocks.length,
+            activeEntity.id,
+            callbacks
         );
-    }
-    if (block.type === "callout") {
-        return buildRestingCallout(documentObject, block, documentLookup, callbacks, renderOptions);
-    }
-    if (block.type === "query") {
-        const matchingDocuments = queryResultMap.get(block.id) ?? [];
-        return buildRestingQuery(
-            documentObject,
-            block,
-            matchingDocuments,
-            documentLookup,
-            callbacks,
-            renderOptions
-        );
-    }
-    if (block.type === "custom") {
-        return buildRestingCustom(documentObject, block, documentLookup, callbacks, renderOptions);
-    }
-
-    const { readOnly } = renderOptions;
-    const surface = documentObject.createElement("div");
-    surface.className = readOnly ? "block-text-body" : "block-text-body inline-editable-surface";
-    const bodyText = block.body ?? "";
-    if (bodyText.trim().length === 0) {
-        const placeholder = documentObject.createElement("span");
-        placeholder.className = "inline-placeholder";
-        placeholder.textContent = readOnly ? "Empty text block" : "Click to write...";
-        surface.appendChild(placeholder);
+        card.appendChild(bodySlot);
+        const footerBundle = buildInlineEditorFooter(documentObject, block.directive, callbacks);
+        formatSlot = footerBundle.formatSlot;
+        card.appendChild(footerBundle.footer);
     } else {
-        surface.appendChild(
-            renderInlineFragment(
-                documentObject,
-                bodyText,
-                documentLookup,
-                callbacks.onNavigateLink,
-                renderOptions
-            )
-        );
-    }
-    if (!readOnly) {
-        bindInlineEditTrigger(surface, () => callbacks.onStartInlineBlock(block.id, null));
-    }
-    return surface;
-}
-
-/**
- * Builds a minimal resting `callout` block body.
- * @param {Document} documentObject DOM document factory.
- * @param {NomCalloutBlock} block Callout block DTO.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
- * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
- * @param {{ globalObject: StratomiconGlobalObject | null, readOnly: boolean }} renderOptions Read-only and host selection options.
- * @returns {HTMLDivElement}
- */
-function buildRestingCallout(documentObject, block, documentLookup, callbacks, renderOptions) {
-    const { readOnly } = renderOptions;
-    const box = documentObject.createElement("div");
-    box.className = readOnly
-        ? "callout-resting-body"
-        : "callout-resting-body inline-editable-surface";
-
-    if ((block.heading ?? "").trim().length > 0) {
-        const heading = documentObject.createElement("div");
-        heading.className = "callout-heading";
-        heading.appendChild(
-            renderInlineFragment(
-                documentObject,
-                block.heading,
-                documentLookup,
-                callbacks.onNavigateLink,
-                renderOptions
-            )
-        );
         if (!readOnly) {
-            heading.addEventListener("click", (event) => {
-                event.stopPropagation();
-                callbacks.onStartInlineBlock(block.id, { field: "heading" });
+            card.addEventListener("click", () => {
+                callbacks.onStartInlineBlock(block.id, null);
             });
         }
-        box.appendChild(heading);
+        card.appendChild(bodySlot);
     }
 
-    const body = documentObject.createElement("p");
-    body.className = "callout-body";
-    if ((block.body ?? "").trim().length === 0) {
-        const placeholder = documentObject.createElement("span");
-        placeholder.className = "inline-placeholder";
-        placeholder.textContent = readOnly ? "Empty callout" : "Click to write callout...";
-        body.appendChild(placeholder);
-    } else {
-        body.appendChild(
-            renderInlineFragment(
-                documentObject,
-                block.body ?? "",
-                documentLookup,
-                callbacks.onNavigateLink,
-                renderOptions
-            )
+    const blockDiagnostics = filterBlockDiagnostics(
+        detail.validation?.diagnostics ?? [],
+        activeEntity.id,
+        block.id
+    );
+    /** @type {NomHandlerViewContext} */
+    const blockNomContext = {
+        activeSchema: viewState.activeSchema ?? null,
+        block,
+        blockIndex,
+        blockRule: findBlockRule(viewState.activeSchema, activeEntity.directive, block.directive),
+        detail,
+        diagnostics: blockDiagnostics,
+        entities: Array.from(entityLookup.values()),
+        entityLookup,
+        file: activeFile,
+        focusHint: isBlockEditing ? editingTarget?.focusHint ?? null : null,
+        globalObject: viewState.globalObject ?? null,
+        headingNumberLabel: headingNumberMap.get(block.id) ?? null,
+        isEditing: isBlockEditing,
+        onApplyFormat: callbacks.onApplyFormat,
+        onCancelInline: callbacks.onCancelInline,
+        onCommitInline: callbacks.onCommitInline,
+        onDirtyChange: callbacks.onDirtyChange,
+        onMutateBlock: (updatedBlock) => callbacks.onMutateBlock(blockIndex, updatedBlock),
+        onNavigateEntity: callbacks.onNavigateLink,
+        onRegisterFocusTarget: registerFocusTarget,
+        onRegisterFormatHandler: (applyFormat) => {
+            if (formatSlot !== null && typeof applyFormat === "function") {
+                formatSlot.replaceChildren(createFormattingToolbar(documentObject, applyFormat));
+            }
+        },
+        onRerender: callbacks.onRerender,
+        onStartEdit: (focusHint) => callbacks.onStartInlineBlock(block.id, focusHint ?? null),
+        readOnly,
+        registerInlineField: callbacks.registerInlineField,
+        vaultEpoch: viewState.vaultEpoch ?? null,
+    };
+
+    slotContainer.replaceChildren(card);
+
+    const hasBlockHandler = Boolean(
+        viewState.nomViews?.resolveBlockHandler?.(activeEntity.directive, block.directive)
+    );
+    if (hasBlockHandler && typeof viewState.nomViews?.mountBlockView === "function") {
+        const handle = await viewState.nomViews.mountBlockView(
+            bodySlot,
+            activeEntity.directive,
+            block.directive,
+            blockNomContext
         );
+        if (isRenderStale()) {
+            handle?.dispose();
+            return;
+        }
+        if (handle !== null) {
+            mountedHandles.push(handle);
+            return;
+        }
     }
-    box.appendChild(body);
-    if (!readOnly) {
-        bindInlineEditTrigger(box, () => callbacks.onStartInlineBlock(block.id, { field: "body" }));
+    if (!isRenderStale()) {
+        renderGenericBlockView(bodySlot, blockNomContext);
     }
-    return box;
 }
 
 /**
- * Builds a minimal resting `checklist` with live checkboxes in Display and Edit modes.
+ * Attaches focusout, Escape, and top editor header controls onto an expanded `.block-card`.
  * @param {Document} documentObject DOM document factory.
- * @param {NomChecklistBlock} block Checklist block DTO.
- * @param {number} blockIndex Position in document.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
- * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
- * @param {{ globalObject: StratomiconGlobalObject | null, readOnly: boolean }} renderOptions Read-only and host selection options.
- * @returns {HTMLDivElement}
+ * @param {HTMLElement} card Block card element.
+ * @param {NomBlock} block Block AST node.
+ * @param {number} blockIndex Zero-based block index.
+ * @param {number} totalBlocks Total Top-Level Blocks in entity.
+ * @param {string} entityId Active entity ID.
+ * @param {AppBaseDisplayCallbacks} callbacks Display callbacks.
  */
-function buildRestingChecklist(
+function attachBlockEditFrame(
+    documentObject,
+    card,
+    block,
+    blockIndex,
+    totalBlocks,
+    entityId,
+    callbacks
+) {
+    card.dataset.inlineEditorRoot = "block";
+    card.addEventListener("focusout", (event) => {
+        callbacks.onInlineFocusOut(card, event, () => callbacks.onCommitInline());
+    });
+    card.addEventListener("keydown", (event) => {
+        if (!event.defaultPrevented && event.key === "Escape") {
+            event.preventDefault();
+            callbacks.onCancelInline();
+        }
+    });
+    card.appendChild(
+        buildBlockEditorHeader(documentObject, block, blockIndex, totalBlocks, entityId, callbacks)
+    );
+}
+
+/**
+ * Creates the outer `<section class="block-card">` shell with drag handle and visual styling hooks.
+ * @param {Document} documentObject DOM document factory.
+ * @param {NomBlock} block Block AST node.
+ * @param {number} blockIndex Zero-based block position.
+ * @param {boolean} isBlockEditing True when inline edit is open on this block.
+ * @param {boolean} isHighlighted True when deep-linked or outline-selected.
+ * @param {boolean} readOnly True in Display mode.
+ * @param {AppBaseDisplayCallbacks} callbacks Display callbacks.
+ * @returns {HTMLElement}
+ */
+function createBlockCardShell(
     documentObject,
     block,
     blockIndex,
-    documentLookup,
-    callbacks,
-    renderOptions
+    isBlockEditing,
+    isHighlighted,
+    readOnly,
+    callbacks
 ) {
-    const { readOnly } = renderOptions;
-    const container = documentObject.createElement("div");
-    container.className = "checklist-container";
-
-    const items = block.items ?? [];
-    if (items.length === 0) {
-        const empty = documentObject.createElement("span");
-        empty.className = "inline-placeholder";
-        empty.textContent = readOnly
-            ? "No checklist items"
-            : "No checklist items yet. Click to add...";
-        container.appendChild(empty);
-        return container;
+    const card = documentObject.createElement("section");
+    const classNames = ["block-card"];
+    if (isHighlighted) {
+        classNames.push("block-card-highlighted");
     }
-
-    const list = documentObject.createElement("ul");
-    list.className = "checklist-list";
-
-    items.forEach((item, itemIndex) => {
-        const listItem = documentObject.createElement("li");
-        listItem.className = item.done ? "checklist-row checklist-row-done" : "checklist-row";
-
-        const checkbox = documentObject.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.className = "checkbox-control";
-        checkbox.checked = Boolean(item.done);
-        checkbox.setAttribute("aria-label", "Toggle checklist item");
-        checkbox.addEventListener("click", (event) => {
-            event.stopPropagation();
-        });
-        checkbox.addEventListener("change", () =>
-            callbacks.onToggleChecklist(blockIndex, itemIndex)
-        );
-        listItem.appendChild(checkbox);
-
-        const labelSpan = documentObject.createElement("span");
-        labelSpan.className = readOnly ? "checklist-text" : "checklist-text inline-editable-surface";
-        if ((item.text ?? "").trim().length === 0) {
-            const placeholder = documentObject.createElement("span");
-            placeholder.className = "inline-placeholder";
-            placeholder.textContent = "Empty item";
-            labelSpan.appendChild(placeholder);
-        } else {
-            labelSpan.appendChild(
-                renderInlineFragment(
-                    documentObject,
-                    item.text ?? "",
-                    documentLookup,
-                    callbacks.onNavigateLink,
-                    renderOptions
-                )
-            );
-        }
-        if (!readOnly) {
-            bindInlineEditTrigger(labelSpan, () =>
-                callbacks.onStartInlineBlock(block.id, { entryIndex: itemIndex, field: "text" })
-            );
-        }
-        listItem.appendChild(labelSpan);
-        list.appendChild(listItem);
-    });
-    container.appendChild(list);
-    return container;
-}
-
-/**
- * Builds a minimal resting `custom` block view.
- * @param {Document} documentObject DOM document factory.
- * @param {NomCustomBlock} block Custom block DTO.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
- * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
- * @param {{ globalObject: StratomiconGlobalObject | null, readOnly: boolean }} renderOptions Read-only and host selection options.
- * @returns {HTMLElement}
- */
-function buildRestingCustom(documentObject, block, documentLookup, callbacks, renderOptions) {
-    const { readOnly } = renderOptions;
-    const entries = block.entries ?? [];
-    if (entries.length === 0) {
-        const empty = documentObject.createElement("span");
-        empty.className = "inline-placeholder";
-        empty.textContent = readOnly ? "No directives" : "No directives yet. Click to edit...";
-        return empty;
-    }
-
-    const definitionList = documentObject.createElement("dl");
-    definitionList.className = "properties-grid";
-    entries.forEach((entry, entryIndex) => {
-        const term = documentObject.createElement("dt");
-        term.textContent = entry.keyword;
-        if (!readOnly) {
-            term.className = "inline-editable-cell";
-            term.addEventListener("click", (event) => {
-                event.stopPropagation();
-                callbacks.onStartInlineBlock(block.id, { entryIndex, field: "keyword" });
-            });
-        }
-
-        const definition = documentObject.createElement("dd");
-        definition.appendChild(
-            renderInlineFragment(
-                documentObject,
-                (entry.arguments ?? []).join(" · "),
-                documentLookup,
-                callbacks.onNavigateLink,
-                renderOptions
-            )
-        );
-        if (!readOnly) {
-            definition.className = "inline-editable-cell";
-            definition.addEventListener("click", (event) => {
-                event.stopPropagation();
-                callbacks.onStartInlineBlock(block.id, { entryIndex, field: "arguments" });
-            });
-        }
-        definitionList.appendChild(term);
-        definitionList.appendChild(definition);
-    });
-    return definitionList;
-}
-
-/**
- * Builds a borderless resting `heading` element (`h1` to `h6`) with optional decimal numbering.
- * @param {Document} documentObject DOM document factory.
- * @param {NomHeadingBlock} block Heading block DTO.
- * @param {string | null} headingNumber Computed hierarchical decimal label (`1.`, `1.1`, `1.1.1`) or `null`.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
- * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
- * @param {{ globalObject: StratomiconGlobalObject | null, readOnly: boolean }} renderOptions Read-only and host selection options.
- * @returns {HTMLHeadingElement}
- */
-function buildRestingHeading(
-    documentObject,
-    block,
-    headingNumber,
-    documentLookup,
-    callbacks,
-    renderOptions
-) {
-    const { readOnly } = renderOptions;
-    const level = normalizeHeadingLevel(block.level);
-    const heading = /** @type {HTMLHeadingElement} */ (documentObject.createElement(`h${level}`));
-    heading.className = "heading-block-title";
-
-    if (headingNumber !== null) {
-        const numberSpan = documentObject.createElement("span");
-        numberSpan.className = "heading-block-number";
-        numberSpan.textContent = headingNumber;
-        heading.appendChild(numberSpan);
-    }
-
-    const headingText = block.text ?? "";
-    if (headingText.trim().length === 0) {
-        const placeholder = documentObject.createElement("span");
-        placeholder.className = "inline-placeholder";
-        placeholder.textContent = "Untitled heading";
-        heading.appendChild(placeholder);
+    if (isBlockEditing) {
+        classNames.push("block-card-editing");
     } else {
-        heading.appendChild(
-            renderInlineFragment(
-                documentObject,
-                headingText,
-                documentLookup,
-                callbacks.onNavigateLink,
-                renderOptions
-            )
+        classNames.push(readOnly ? "block-card-readonly" : "block-card-resting");
+        classNames.push(`block-card-${block.directive}`);
+        if (block.directive === "callout") {
+            classNames.push(`callout-${getBlockFieldString(block, "tone", "info")}`);
+        } else if (block.directive === "heading") {
+            const rawLevel = getBlockFieldInt(block, "level", 2);
+            const headingLevel = Math.max(MIN_HEADING_LEVEL, Math.min(MAX_HEADING_LEVEL, rawLevel));
+            classNames.push(`heading-level-${headingLevel}`);
+            card.setAttribute("data-heading-level", String(headingLevel));
+        }
+    }
+    card.className = classNames.join(" ");
+    card.dataset.blockId = block.id;
+    card.dataset.blockDirective = block.directive;
+
+    if (!readOnly && typeof callbacks.onStartBlockDrag === "function") {
+        card.appendChild(
+            buildBlockReorderHandle(documentObject, {
+                blockId: block.id,
+                blockIndex,
+                cardElement: card,
+                onKeyboardMove: (delta) => callbacks.onQuickMoveBlock(blockIndex, delta),
+                onStartDrag: (event, cardElement, sourceIndex) =>
+                    callbacks.onStartBlockDrag(event, cardElement, sourceIndex),
+            })
         );
     }
-
-    if (!readOnly) {
-        bindInlineEditTrigger(heading, () => callbacks.onStartInlineBlock(block.id, null));
-    }
-    return heading;
+    return card;
 }
 
 /**
- * Builds a minimal resting `properties` table without action button clutter.
- * @param {Document} documentObject DOM document factory.
- * @param {NomPropertiesBlock} block Properties block DTO.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
- * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
- * @param {{ globalObject: StratomiconGlobalObject | null, readOnly: boolean }} renderOptions Read-only and host selection options.
- * @returns {HTMLDivElement}
+ * Prevents a button mousedown from blurring an active inline editor input before click runs.
+ * @param {HTMLElement} element Button element.
  */
-function buildRestingProperties(documentObject, block, documentLookup, callbacks, renderOptions) {
-    const { readOnly } = renderOptions;
-    const container = documentObject.createElement("div");
-    container.className = "properties-container";
-
-    const entries = block.entries ?? [];
-    if (entries.length === 0) {
-        const empty = documentObject.createElement("span");
-        empty.className = "inline-placeholder";
-        empty.textContent = readOnly ? "No properties" : "No properties yet. Click to add...";
-        container.appendChild(empty);
-        return container;
-    }
-
-    const grid = documentObject.createElement("dl");
-    grid.className = "properties-grid";
-    entries.forEach((entry, entryIndex) => {
-        const keyNode = documentObject.createElement("dt");
-        keyNode.textContent = entry.key;
-        if (!readOnly) {
-            keyNode.className = "inline-editable-cell";
-            keyNode.addEventListener("click", (event) => {
-                event.stopPropagation();
-                callbacks.onStartInlineBlock(block.id, { entryIndex, field: "key" });
-            });
-        }
-
-        const valueNode = documentObject.createElement("dd");
-        if ((entry.value ?? "").trim().length === 0) {
-            const placeholder = documentObject.createElement("span");
-            placeholder.className = "inline-placeholder";
-            placeholder.textContent = "Empty";
-            valueNode.appendChild(placeholder);
-        } else {
-            valueNode.appendChild(
-                renderInlineFragment(
-                    documentObject,
-                    entry.value ?? "",
-                    documentLookup,
-                    callbacks.onNavigateLink,
-                    renderOptions
-                )
-            );
-        }
-        if (!readOnly) {
-            valueNode.className = "inline-editable-cell";
-            valueNode.addEventListener("click", (event) => {
-                event.stopPropagation();
-                callbacks.onStartInlineBlock(block.id, { entryIndex, field: "value" });
-            });
-        }
-        grid.appendChild(keyNode);
-        grid.appendChild(valueNode);
-    });
-    container.appendChild(grid);
-    return container;
-}
-
-/**
- * Builds the minimal resting SQLite `query` block display with selectable heading and navigable document rows.
- * @param {Document} documentObject DOM document factory.
- * @param {NomQueryBlock} block Query block DTO.
- * @param {Array<DocumentSummary>} matchingDocuments Evaluated SQLite results.
- * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
- * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
- * @param {{ globalObject: StratomiconGlobalObject | null, readOnly: boolean }} renderOptions Read-only and host selection options.
- * @returns {HTMLDivElement}
- */
-function buildRestingQuery(
-    documentObject,
-    block,
-    matchingDocuments,
-    documentLookup,
-    callbacks,
-    renderOptions
-) {
-    const { globalObject, readOnly } = renderOptions;
-    const wrapper = documentObject.createElement("div");
-    wrapper.className = "query-results-box";
-
-    const heading = documentObject.createElement("div");
-    heading.className = readOnly ? "query-heading" : "query-heading inline-editable-surface";
-    heading.title = describeQueryFilterPills(block).join(" · ");
-    heading.appendChild(
-        renderInlineFragment(
-            documentObject,
-            block.heading || "Query results",
-            documentLookup,
-            callbacks.onNavigateLink,
-            renderOptions
-        )
-    );
-    if (!readOnly) {
-        bindInlineEditTrigger(heading, () => callbacks.onStartInlineBlock(block.id, null));
-    }
-    wrapper.appendChild(heading);
-
-    if (matchingDocuments.length === 0) {
-        const empty = documentObject.createElement("p");
-        empty.className = "muted-note";
-        empty.textContent = "No documents match this query.";
-        wrapper.appendChild(empty);
-        return wrapper;
-    }
-
-    const list = documentObject.createElement("div");
-    list.className = "query-result-list";
-    for (const summary of matchingDocuments) {
-        const rowLink = documentObject.createElement("div");
-        rowLink.className = "query-result-row";
-        rowLink.setAttribute("role", "link");
-        rowLink.tabIndex = 0;
-
-        const titleSpan = documentObject.createElement("span");
-        titleSpan.className = "query-result-title";
-        titleSpan.textContent = summary.titlePlain || summary.id;
-        rowLink.appendChild(titleSpan);
-
-        const pathSpan = documentObject.createElement("span");
-        pathSpan.className = "query-result-path";
-        pathSpan.textContent = summary.relativePath;
-        rowLink.appendChild(pathSpan);
-
-        rowLink.addEventListener("click", (event) => {
-            event.stopPropagation();
-            if (hasSelectedText(documentObject, globalObject)) {
-                return;
-            }
-            callbacks.onNavigateLink(summary.id, null);
-        });
-        rowLink.addEventListener("keydown", (event) => {
-            if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                event.stopPropagation();
-                callbacks.onNavigateLink(summary.id, null);
-            }
-        });
-        list.appendChild(rowLink);
-    }
-    wrapper.appendChild(list);
-    return wrapper;
-}
-
-/**
- * Clamps or defaults a candidate heading level safely into `[MIN_HEADING_LEVEL, MAX_HEADING_LEVEL]`.
- * @param {unknown} rawLevel Candidate heading level.
- * @returns {number}
- */
-function normalizeHeadingLevel(rawLevel) {
-    const parsed = Number(rawLevel);
-    if (
-        Number.isSafeInteger(parsed) &&
-        parsed >= MIN_HEADING_LEVEL &&
-        parsed <= MAX_HEADING_LEVEL
-    ) {
-        return parsed;
-    }
-    return 2;
-}
-
-/**
- * Prevents pointer press on an inline editor button from blurring the active input before `click` fires.
- * @param {HTMLButtonElement} button Target inline action button.
- */
-function preventMouseDownFocusLoss(button) {
-    button.addEventListener("mousedown", (event) => {
+function preventMouseDownFocusLoss(element) {
+    element.addEventListener("mousedown", (event) => {
         event.preventDefault();
     });
 }
 
 /**
- * Renders the document tags strip in read-only Display mode or inline-editable Edit mode.
+ * Renders the inline filename-stem title header (editable in Edit mode, plain `<h1>` in Display mode).
  * @param {Document} documentObject DOM document factory.
- * @param {HTMLElement} container Tags bar container.
- * @param {NomDocument} activeDocument Active document DTO.
- * @param {AppBaseInlineTarget | null} editingTarget Current inline editing target.
- * @param {boolean} readOnly Whether read-only Display mode is active.
- * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
- * @returns {HTMLElement | null}
- */
-function renderInlineTags(
-    documentObject,
-    container,
-    activeDocument,
-    editingTarget,
-    readOnly,
-    callbacks
-) {
-    const fragment = documentObject.createDocumentFragment();
-    const tags = activeDocument.tags ?? [];
-    let focusTarget = null;
-
-    for (const tag of tags) {
-        const chip = documentObject.createElement("span");
-        chip.className = readOnly ? "tag-chip tag-chip-readonly" : "tag-chip";
-
-        const label = documentObject.createElement("span");
-        label.textContent = `#${tag}`;
-        chip.appendChild(label);
-
-        if (!readOnly) {
-            const removeButton = documentObject.createElement("button");
-            removeButton.type = "button";
-            removeButton.className = "tag-chip-remove";
-            removeButton.textContent = "×";
-            removeButton.title = `Remove tag ${tag}`;
-            removeButton.setAttribute("aria-label", `Remove tag ${tag}`);
-            removeButton.addEventListener("click", () => callbacks.onQuickRemoveTag(tag));
-            chip.appendChild(removeButton);
-        }
-        fragment.appendChild(chip);
-    }
-
-    if (readOnly) {
-        container.hidden = tags.length === 0;
-        container.replaceChildren(fragment);
-        return null;
-    }
-
-    container.hidden = false;
-    if (editingTarget?.kind === "tags") {
-        const form = documentObject.createElement("form");
-        form.className = "inline-tag-form";
-        form.dataset.inlineEditorRoot = "tags";
-
-        const input = documentObject.createElement("input");
-        input.type = "text";
-        input.className = "text-input inline-tag-input";
-        input.placeholder = "Add tags (comma-separated)";
-        input.setAttribute("aria-label", "Add tags");
-        input.addEventListener("keydown", (event) => {
-            if (event.key === "Escape") {
-                event.preventDefault();
-                callbacks.onCancelInline();
-            }
-        });
-        form.addEventListener("focusout", (event) => {
-            callbacks.onInlineFocusOut(form, event, () =>
-                callbacks.onCommitInlineTags(input.value, true)
-            );
-        });
-        form.addEventListener("submit", (event) => {
-            event.preventDefault();
-            callbacks.onCommitInlineTags(input.value, false);
-        });
-        form.appendChild(input);
-
-        const saveButton = documentObject.createElement("button");
-        saveButton.type = "submit";
-        saveButton.className = "btn btn-xs btn-primary";
-        saveButton.textContent = "Add";
-        preventMouseDownFocusLoss(saveButton);
-        form.appendChild(saveButton);
-
-        const cancelButton = documentObject.createElement("button");
-        cancelButton.type = "button";
-        cancelButton.className = "btn btn-xs btn-subtle";
-        cancelButton.textContent = "Cancel";
-        preventMouseDownFocusLoss(cancelButton);
-        cancelButton.addEventListener("click", () => callbacks.onCancelInline());
-        form.appendChild(cancelButton);
-
-        fragment.appendChild(form);
-        focusTarget = input;
-    } else {
-        const addTagButton = documentObject.createElement("button");
-        addTagButton.type = "button";
-        addTagButton.className = "tag-chip tag-chip-add";
-        addTagButton.textContent = "+ Add tag";
-        addTagButton.addEventListener("click", () => callbacks.onStartInlineTags());
-        fragment.appendChild(addTagButton);
-    }
-
-    container.replaceChildren(fragment);
-    return focusTarget;
-}
-
-/**
- * Renders the filename-derived document title in read-only Display mode or inline-editable Edit mode.
- * @param {Document} documentObject DOM document factory.
- * @param {HTMLElement} container Title container element.
- * @param {DocumentDetail} detail Active document detail payload containing `title` and `relativePath`.
- * @param {string | null} draftTitle Working draft filename stem while inline editing.
- * @param {AppBaseInlineTarget | null} editingTarget Current inline editing target.
- * @param {boolean} readOnly Whether read-only Display mode is active.
- * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
+ * @param {HTMLElement} titleContainer Target title slot element.
+ * @param {EntityDetail} detail Active entity detail.
+ * @param {string | null} draftTitle Uncommitted title draft when editing.
+ * @param {AppBaseInlineTarget | null} editingTarget Active inline target.
+ * @param {boolean} readOnly True in Display mode.
+ * @param {AppBaseDisplayCallbacks} callbacks Inline edit callbacks.
  * @returns {HTMLElement | null}
  */
 function renderInlineTitle(
     documentObject,
-    container,
+    titleContainer,
     detail,
     draftTitle,
     editingTarget,
@@ -1063,38 +633,35 @@ function renderInlineTitle(
         typeof detail.title === "string" && detail.title.length > 0
             ? detail.title
             : extractTitleFromRelativePath(detail.relativePath);
+    const isEditingTitle = !readOnly && editingTarget?.kind === "title";
 
-    if (!readOnly && editingTarget?.kind === "title") {
+    if (isEditingTitle) {
         const wrapper = documentObject.createElement("div");
         wrapper.className = "inline-title-editor";
         wrapper.dataset.inlineEditorRoot = "title";
-        wrapper.addEventListener("focusout", (event) => {
-            callbacks.onInlineFocusOut(wrapper, event, () => callbacks.onCommitInline());
-        });
 
         const input = documentObject.createElement("input");
         input.type = "text";
         input.className = "text-input inline-title-input";
-        input.value = typeof draftTitle === "string" ? draftTitle : resolvedTitle;
-        input.placeholder = "Document name";
-        input.setAttribute("aria-label", "Document name");
-
+        input.placeholder = "File name";
+        input.setAttribute("aria-label", "File name");
+        input.value = draftTitle ?? resolvedTitle;
         input.addEventListener("input", () => {
-            callbacks.onDraftTitleChange?.(input.value);
+            callbacks.onDraftTitleChange(input.value);
         });
         input.addEventListener("keydown", (event) => {
-            if (event.key === "Enter") {
-                event.preventDefault();
-                callbacks.onCommitInline();
-            } else if (event.key === "Escape") {
+            if (event.key === "Escape") {
                 event.preventDefault();
                 callbacks.onCancelInline();
+            } else if (event.key === "Enter") {
+                event.preventDefault();
+                callbacks.onCommitInline();
             }
         });
+        wrapper.addEventListener("focusout", (event) => {
+            callbacks.onInlineFocusOut(wrapper, event, () => callbacks.onCommitInline());
+        });
         wrapper.appendChild(input);
-
-        const controls = documentObject.createElement("div");
-        controls.className = "inline-editor-footer";
 
         const actions = documentObject.createElement("div");
         actions.className = "inline-group";
@@ -1102,34 +669,89 @@ function renderInlineTitle(
         cancelButton.type = "button";
         cancelButton.className = "btn btn-xs btn-subtle";
         cancelButton.textContent = "Cancel";
-        cancelButton.title = "Cancel (Esc)";
         preventMouseDownFocusLoss(cancelButton);
         cancelButton.addEventListener("click", () => callbacks.onCancelInline());
-        actions.appendChild(cancelButton);
-
         const doneButton = documentObject.createElement("button");
         doneButton.type = "button";
         doneButton.className = "btn btn-xs btn-primary";
         doneButton.textContent = "Done";
-        doneButton.title = "Done (Enter)";
         preventMouseDownFocusLoss(doneButton);
         doneButton.addEventListener("click", () => callbacks.onCommitInline());
-        actions.appendChild(doneButton);
+        actions.append(cancelButton, doneButton);
+        wrapper.appendChild(actions);
 
-        controls.appendChild(actions);
-        wrapper.appendChild(controls);
-        container.replaceChildren(wrapper);
+        titleContainer.replaceChildren(wrapper);
         return input;
     }
 
     const heading = documentObject.createElement("h1");
     heading.className = readOnly
-        ? "doc-title doc-title-readonly"
-        : "doc-title inline-editable-surface";
-    heading.textContent = resolvedTitle;
+        ? "doc-display-title doc-title-readonly"
+        : "doc-display-title inline-editable-surface";
+    heading.textContent = resolvedTitle || detail.file.entity.id;
     if (!readOnly) {
-        bindInlineEditTrigger(heading, () => callbacks.onStartInlineTitle());
+        heading.tabIndex = 0;
+        heading.title = "Click to rename .nom file";
+        heading.addEventListener("click", (event) => {
+            event.stopPropagation();
+            callbacks.onStartInlineTitle();
+        });
+        heading.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" || event.key === "F2") {
+                event.preventDefault();
+                event.stopPropagation();
+                callbacks.onStartInlineTitle();
+            }
+        });
     }
-    container.replaceChildren(heading);
+    titleContainer.replaceChildren(heading);
     return null;
+}
+
+/**
+ * Renders a compact non-blocking Layer 2 validation or `ruleset` authoring error banner in Display view.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement | null} container Target banner container.
+ * @param {EntityDetail} detail Active entity detail.
+ */
+function renderValidationBanner(documentObject, container, detail) {
+    if (!container) {
+        return;
+    }
+    const diagnostics = detail.validation?.diagnostics ?? [];
+    const rulesetErrors = detail.rulesetErrors ?? [];
+    if (diagnostics.length === 0 && rulesetErrors.length === 0) {
+        container.hidden = true;
+        container.replaceChildren();
+        return;
+    }
+
+    const fragment = documentObject.createDocumentFragment();
+    const summary = documentObject.createElement("div");
+    summary.className = detail.validation?.hasErrors || rulesetErrors.length > 0
+        ? "validation-banner-summary validation-banner-error"
+        : "validation-banner-summary validation-banner-warning";
+    const totalCount = diagnostics.length + rulesetErrors.length;
+    summary.textContent =
+        rulesetErrors.length > 0
+            ? `Ruleset authoring diagnostics (${totalCount})`
+            : `Schema validation diagnostics (${totalCount})`;
+    fragment.appendChild(summary);
+
+    const list = documentObject.createElement("ul");
+    list.className = "validation-banner-list";
+    for (const diagnostic of diagnostics.slice(0, 8)) {
+        const item = documentObject.createElement("li");
+        item.textContent = `[${diagnostic.severity}] ${diagnostic.code} (${diagnostic.address}): ${diagnostic.message}`;
+        list.appendChild(item);
+    }
+    for (const compileError of rulesetErrors.slice(0, 8)) {
+        const item = documentObject.createElement("li");
+        item.textContent = `[error] ${compileError.code} (line ${compileError.line}): ${compileError.message}`;
+        list.appendChild(item);
+    }
+    fragment.appendChild(list);
+
+    container.hidden = false;
+    container.replaceChildren(fragment);
 }

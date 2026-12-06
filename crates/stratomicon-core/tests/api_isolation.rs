@@ -10,12 +10,30 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{
-    BlockPayload, CalloutTone, ConfigScope, ConfigValue, ConflictResolutionPolicy, CoreApi,
-    CoreError, CreateDocumentRequest, DocumentFilter, DocumentKind, ExternalFileReconcileOutcome,
-    FileDispatchResult, MutationSource, NomBlock, NomDocument, OpenedVaultFile, PluginError,
-    PluginOrigin, PluginStatus, RawNomSaveResult, RiskLevel, RuntimeHealth, RuntimeMode,
-    RuntimeStatus, SyncStrategy, VaultFileChangeKind,
+    ArgumentToken, BlockMember, BlockNode, ConfigScope, ConfigValue, ConflictResolutionPolicy,
+    CoreApi, CoreError, CreateEntityRequest, EntityFilter, EntityNode,
+    ExternalFileReconcileOutcome, FieldNode, FileDispatchResult, FileNode, MutationSource,
+    NomUtcTimestamp, OpenedVaultFile, PluginError, PluginOrigin, PluginStatus, RawNomSaveResult,
+    RiskLevel, RuntimeHealth, RuntimeMode, RuntimeStatus, SyncStrategy, VaultFileChangeKind,
 };
+
+fn repo_core_plugins_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("core")
+}
+
+fn core_with_app_plugins() -> CoreApi {
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let configured = core.configure_core_plugins_dir(&repo_core_plugins_dir());
+    assert!(
+        configured.is_ok(),
+        "bundled core plugins must load: {configured:?}"
+    );
+    core
+}
 
 fn unique_temp_vault(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -45,42 +63,51 @@ fn core_api_rejects_vault_operations_until_vault_is_open() {
     );
 
     assert!(matches!(
-        core.list_documents(&DocumentFilter::default()),
+        core.list_entities(&EntityFilter::default()),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
-        core.get_document("doc-welcome"),
+        core.get_entity("4wElC0mE1a"),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
-        core.create_document(&CreateDocumentRequest {
-            kind: DocumentKind::Note,
+        core.create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".into(),
+            fields: Vec::new(),
             relative_path: None,
-            template_id: None,
             title: "Blocked".into(),
         }),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
-        core.save_document(&NomDocument {
-            blocks: Vec::new(),
-            id: "doc-welcome".into(),
-            kind: DocumentKind::Note,
-            tags: Vec::new(),
-            template_id: None,
+        core.save_entity(&FileNode {
+            deleted: Vec::new(),
+            entity: EntityNode {
+                blocks: Vec::new(),
+                directive: "document".into(),
+                fields: Vec::new(),
+                id: "4wElC0mE1a".into(),
+                modified: NomUtcTimestamp::now(),
+                span: None,
+            },
+            nom_version: "1.0.0".into(),
         }),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
-        core.save_raw_nom("doc-welcome", "document \"doc-welcome\" {}"),
+        core.save_raw_nom(
+            "4wElC0mE1a",
+            "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n}\n"
+        ),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
-        core.move_document("doc-welcome", "notes/moved.nom"),
+        core.move_entity("4wElC0mE1a", "notes/moved.nom"),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
-        core.delete_document("doc-welcome"),
+        core.delete_entity("4wElC0mE1a"),
         Err(CoreError::VaultNotOpen)
     ));
     assert!(matches!(
@@ -97,7 +124,7 @@ fn core_api_keeps_session_and_open_vault_synchronized_on_path_changes_and_errors
     let vault_two = unique_temp_vault("sync-two");
     let vault_one_str = vault_one.to_str().expect("utf8 path");
     let vault_two_str = vault_two.to_str().expect("utf8 path");
-    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let mut core = core_with_app_plugins();
 
     assert!(matches!(
         core.set_vault_path("   "),
@@ -127,7 +154,7 @@ fn core_api_keeps_session_and_open_vault_synchronized_on_path_changes_and_errors
         Some(snapshot.vault_path.as_str())
     );
     assert!(
-        core.get_document("doc-welcome").is_ok(),
+        core.get_entity("4wElC0mE1a").is_ok(),
         "active vault must remain open after failed open_vault"
     );
 
@@ -141,7 +168,7 @@ fn core_api_keeps_session_and_open_vault_synchronized_on_path_changes_and_errors
         Some(snapshot.vault_path.as_str())
     );
     assert!(
-        core.get_document("doc-welcome").is_ok(),
+        core.get_entity("4wElC0mE1a").is_ok(),
         "active vault must stay open when configured path matches"
     );
 
@@ -154,7 +181,7 @@ fn core_api_keeps_session_and_open_vault_synchronized_on_path_changes_and_errors
         Some(vault_two_str.trim_end_matches('/'))
     );
     assert!(matches!(
-        core.list_documents(&DocumentFilter::default()),
+        core.list_entities(&EntityFilter::default()),
         Err(CoreError::VaultNotOpen)
     ));
 
@@ -163,14 +190,14 @@ fn core_api_keeps_session_and_open_vault_synchronized_on_path_changes_and_errors
 }
 
 #[test]
-fn core_api_executes_full_document_move_template_and_rebuild_lifecycle() {
+fn core_api_executes_full_entity_move_and_rebuild_lifecycle() {
     let temp_vault = unique_temp_vault("lifecycle");
-    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let mut core = core_with_app_plugins();
 
     let snapshot = core
         .open_vault(temp_vault.to_str().expect("utf8 path"), true)
-        .expect("open_vault must seed starter documents");
-    assert!(snapshot.stats.document_count >= 6);
+        .expect("open_vault must seed starter entities from app-base");
+    assert_eq!(snapshot.stats.entity_count, 6);
     assert!(snapshot.folders.contains(&"projects".to_owned()));
 
     let folders = core
@@ -183,85 +210,77 @@ fn core_api_executes_full_document_move_template_and_rebuild_lifecycle() {
     );
 
     let created = core
-        .create_document(&CreateDocumentRequest {
-            kind: DocumentKind::Note,
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".into(),
+            fields: vec![
+                FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("0.1.0".into())],
+                    name: "doc_spec".into(),
+                    span: None,
+                },
+                FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("8tPlT4sK1b".into())],
+                    name: "template".into(),
+                    span: None,
+                },
+            ],
             relative_path: Some("notes/API lifecycle.nom".into()),
-            template_id: Some("tpl-task".into()),
             title: String::new(),
         })
-        .expect("create_document must succeed");
+        .expect("create_entity must succeed");
     assert_eq!(created.relative_path, "notes/API lifecycle.nom");
     assert_eq!(created.title, "API lifecycle");
 
-    let mut edited = created.document.clone();
-    edited.blocks.push(NomBlock {
-        id: "blk-api-link".into(),
-        payload: BlockPayload::Text {
-            body: "Updated API **body** linking [[doc-welcome]]".into(),
-        },
+    let mut edited = created.file.clone();
+    edited.entity.blocks.push(BlockNode {
+        children: vec![BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::QuotedString(
+                "Updated API **body** linking [[4wElC0mE1a]]".into(),
+            )],
+            name: "body".into(),
+            span: None,
+        })],
+        directive: "text".into(),
+        id: "bApILk".into(),
+        modified: None,
+        span: None,
     });
-    let saved = core
-        .save_document(&edited)
-        .expect("save_document must succeed");
+    let saved = core.save_entity(&edited).expect("save_entity must succeed");
     assert!(saved.raw_nom.contains("Updated API **body**"));
     assert!(!saved.raw_nom.contains("\n    title "));
 
     let moved = core
-        .move_document(&saved.document.id, "archive/Renamed API lifecycle.nom")
-        .expect("move_document must preserve stable ID");
-    assert_eq!(moved.document.id, saved.document.id);
+        .move_entity(&saved.file.entity.id, "archive/Renamed API lifecycle.nom")
+        .expect("move_entity must preserve stable Base62 ID");
+    assert_eq!(moved.file.entity.id, saved.file.entity.id);
     assert_eq!(moved.relative_path, "archive/Renamed API lifecycle.nom");
     assert_eq!(moved.title, "Renamed API lifecycle");
 
     let welcome = core
-        .get_document("doc-welcome")
-        .expect("welcome document must resolve updated backlink path");
+        .get_entity("4wElC0mE1a")
+        .expect("welcome entity must resolve updated backlink path");
     assert!(welcome.backlinks.iter().any(|entry| {
-        entry.source_document_id == moved.document.id
+        entry.source_entity_id == moved.file.entity.id
             && entry.source_relative_path == "archive/Renamed API lifecycle.nom"
             && entry.source_title_plain == "Renamed API lifecycle"
     }));
 
     let raw_saved = core
-        .save_raw_nom(&moved.document.id, &moved.raw_nom)
+        .save_raw_nom(&moved.file.entity.id, &moved.raw_nom)
         .expect("save_raw_nom must succeed");
-    assert_eq!(raw_saved.document.id, moved.document.id);
-
-    let before_template_edit = core
-        .get_document(&moved.document.id)
-        .expect("existing note must load before template edit")
-        .document;
-
-    let mut template = core
-        .get_document("tpl-task")
-        .expect("starter template must load")
-        .document;
-    template.blocks.push(NomBlock {
-        id: "blk-api-review".into(),
-        payload: BlockPayload::Callout {
-            body: "Verified through CoreApi.".into(),
-            heading: "Review".into(),
-            tone: CalloutTone::Info,
-        },
-    });
-    let saved_template = core
-        .save_document(&template)
-        .expect("template save must succeed without mutating existing notes");
-    assert_eq!(saved_template.document.blocks.len(), 4);
-
-    let after_template_edit = core
-        .get_document(&moved.document.id)
-        .expect("existing note must remain unchanged after template edit")
-        .document;
-    assert_eq!(after_template_edit, before_template_edit);
+    assert_eq!(raw_saved.file.entity.id, moved.file.entity.id);
 
     let rebuilt = core.rebuild_index().expect("rebuild_index must succeed");
-    assert_eq!(rebuilt.document_count, snapshot.stats.document_count + 1);
+    assert_eq!(rebuilt.entity_count, snapshot.stats.entity_count + 1);
 
     let after_delete = core
-        .delete_document(&moved.document.id)
-        .expect("delete_document must succeed");
-    assert_eq!(after_delete.document_count, snapshot.stats.document_count);
+        .delete_entity(&moved.file.entity.id)
+        .expect("delete_entity must succeed");
+    assert_eq!(after_delete.entity_count, snapshot.stats.entity_count);
 
     let _ = fs::remove_dir_all(&temp_vault);
 }
@@ -319,7 +338,7 @@ fn core_api_dispatches_all_file_types_saves_raw_text_and_executes_core_pdf_wasm(
     assert!(matches!(
         core.open_vault_file("Welcome to Stratomicon.nom", None)
             .expect("opening .nom must succeed"),
-        OpenedVaultFile::NativeNom { .. }
+        OpenedVaultFile::NomEntity { .. }
     ));
 
     // 2. PluginHandled (.pdf) + end-to-end host-fed WASM command execution
@@ -396,7 +415,7 @@ fn core_api_loads_external_vault_plugins_and_enforces_wasm_trust_policy() {
         r#"NOM 1.0.0
 
 plugin 1cUsTwSm01 2026-12-06T00:00:00Z {
-    plugin_spec 0.2.0
+    plugin_spec 0.3.0
     id custom-wasm
     name "Custom WASM"
     version 0.1.0
@@ -479,7 +498,7 @@ fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope
     fs::create_dir_all(&external_no_config).expect("external plugin dir must create");
     fs::write(
         external_no_config.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 2sIlEnTp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id silent-plugin\n    name \"Silent\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 2sIlEnTp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id silent-plugin\n    name \"Silent\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("manifest must write");
 
@@ -596,7 +615,7 @@ fn external_plugin_config_enforces_least_privilege_read_and_sha256_wasm_pinning(
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 3sAmPlEx01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.2.0\n",
+            "    plugin_spec 0.3.0\n",
             "    id sample-ext\n",
             "    name \"Sample external\"\n",
             "    version 0.1.0\n",
@@ -695,7 +714,7 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     fs::create_dir_all(&external_dir).expect("external plugin dir must create");
     fs::write(
         external_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 4cUsTnOt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id custom-note-tool\n    name \"Custom note tool\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 4cUsTnOt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id custom-note-tool\n    name \"Custom note tool\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("external manifest must write");
 
@@ -758,7 +777,7 @@ fn seed_synthetic_logging_plugins(
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 5aPpLoGs01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.2.0\n",
+            "    plugin_spec 0.3.0\n",
             "    id app-log\n",
             "    name \"Diagnostic logs\"\n",
             "    version 0.1.0\n",
@@ -789,7 +808,7 @@ fn seed_synthetic_logging_plugins(
     fs::create_dir_all(&external_dir)?;
     fs::write(
         external_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 5eXtNoTe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-notes\n    name \"External notes\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 5eXtNoTe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-notes\n    name \"External notes\"\n    version 0.1.0\n    origin external\n}\n",
     )?;
     Ok(app_log_hash)
 }
@@ -963,7 +982,7 @@ fn core_api_manages_known_vaults_create_open_rename_move_remove_and_persistence(
     let opened_existing = core
         .open_existing_vault(existing_dir.to_str().expect("utf8 path"))
         .expect("opening existing directory must succeed");
-    assert_eq!(opened_existing.stats.document_count, 0);
+    assert_eq!(opened_existing.stats.entity_count, 0);
     assert!(existing_dir.join("notes.txt").is_file());
     assert!(matches!(
         core.open_existing_vault(
@@ -1072,7 +1091,7 @@ fn seed_plugin_persistence_fixture(
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 6rEqWaSm01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.2.0\n",
+            "    plugin_spec 0.3.0\n",
             "    id req-wasm-ext\n",
             "    name \"Required WASM tool\"\n",
             "    version 0.1.0\n",
@@ -1539,11 +1558,11 @@ fn file_handling_rejects_nom_unknown_extensions_and_invalid_handlers_and_preserv
         .set_config_option(scope, "unknownext", ConfigValue::String("external".into()))
         .expect("hand-edited unknownext option");
 
-    let first_nom_path = &snapshot.documents[0].relative_path;
+    let first_nom_path = &snapshot.entities[0].relative_path;
     assert!(matches!(
         core.open_vault_file(first_nom_path, None)
             .expect(".nom must always open natively"),
-        OpenedVaultFile::NativeNom { .. }
+        OpenedVaultFile::NomEntity { .. }
     ));
     assert!(matches!(
         core.open_vault_file("mystery.unknownext", None)
@@ -1703,7 +1722,7 @@ fn core_api_discovers_mock_external_plugin_exposes_path_rescans_and_enforces_iso
     fs::create_dir_all(&late_dir).expect("create late-external dir");
     fs::write(
         late_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7lAtEeXt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id late-external\n    name \"Late External\"\n    version 0.1.0\n    origin external\n    description \"Added after startup.\"\n}\n",
+        "NOM 1.0.0\n\nplugin 7lAtEeXt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id late-external\n    name \"Late External\"\n    version 0.1.0\n    origin external\n    description \"Added after startup.\"\n}\n",
     )
     .expect("write late-external manifest");
 
@@ -1757,11 +1776,11 @@ fn seed_move_permission_workspace(
     fs::create_dir_all(&reader_ext)?;
     fs::write(
         writer_ext.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 8eXtWrIt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-writer\n    name \"Ext Writer\"\n    version 0.1.0\n    origin external\n    permissions file:write\n}\n",
+        "NOM 1.0.0\n\nplugin 8eXtWrIt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-writer\n    name \"Ext Writer\"\n    version 0.1.0\n    origin external\n    permissions file:write\n}\n",
     )?;
     fs::write(
         reader_ext.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 8eXtReAd01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-reader\n    name \"Ext Reader\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
+        "NOM 1.0.0\n\nplugin 8eXtReAd01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-reader\n    name \"Ext Reader\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
     )?;
 
     let core_plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1858,13 +1877,13 @@ fn move_vault_file_moves_nom_and_non_nom_files_safely_and_enforces_file_write_pe
         )
         .expect("app-base must be allowed to move .nom file");
     assert!(moved_nom.is_nom);
-    assert_eq!(moved_nom.document_id.as_deref(), Some("doc-welcome"));
+    assert_eq!(moved_nom.entity_id.as_deref(), Some("4wElC0mE1a"));
     assert_eq!(moved_nom.old_relative_path, "Welcome to Stratomicon.nom");
     assert_eq!(moved_nom.new_relative_path, "archive/Welcome Renamed.nom");
     assert_eq!(moved_nom.file_name, "Welcome Renamed.nom");
     assert_eq!(
         moved_nom
-            .document
+            .entity
             .as_ref()
             .expect("nom move must return detail")
             .title,
@@ -1877,8 +1896,8 @@ fn move_vault_file_moves_nom_and_non_nom_files_safely_and_enforces_file_write_pe
         .plugin_move_vault_file("app-base", "notes/report.pdf", "archive/summary.pdf")
         .expect("app-base must be allowed to move non-.nom file");
     assert!(!moved_pdf.is_nom);
-    assert_eq!(moved_pdf.document_id, None);
-    assert!(moved_pdf.document.is_none());
+    assert_eq!(moved_pdf.entity_id, None);
+    assert!(moved_pdf.entity.is_none());
     assert_eq!(moved_pdf.old_relative_path, "notes/report.pdf");
     assert_eq!(moved_pdf.new_relative_path, "archive/summary.pdf");
     assert_eq!(moved_pdf.file_name, "summary.pdf");
@@ -2005,18 +2024,22 @@ fn rename_folder_enforces_vault_state_plugin_file_write_permission_and_collision
 fn invalid_nom_save_open_validate_and_rebuild_parity() {
     let vault_dir = unique_temp_vault("invalid-nom-lifecycle");
     let vault_str = vault_dir.to_str().expect("utf8 path");
-    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let mut core = core_with_app_plugins();
     let initial = core
         .open_vault(vault_str, true)
         .expect("starter vault must open");
-    let initial_count = initial.stats.document_count;
+    let initial_count = initial.stats.entity_count;
 
-    let broken_source = "document \"doc-welcome\" {\n    kind \"note\"\n    block \"b1\" heading {\n        level 99\n        text \"Broken\"\n    }\n}\n";
-    let pre_diag = core
+    let broken_source =
+        "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n    broken_no_arg\n}\n";
+    let pre_validation = core
         .validate_raw_nom(Some("Welcome to Stratomicon.nom"), broken_source)
-        .expect("validate_raw_nom must succeed")
-        .expect("invalid heading level must produce diagnostic");
-    assert_eq!(pre_diag.code, "nom_invalid_heading_level");
+        .expect("validate_raw_nom must succeed");
+    assert!(!pre_validation.valid);
+    let pre_diag = pre_validation
+        .diagnostic
+        .expect("Layer 1 syntax error must produce diagnostic");
+    assert_eq!(pre_diag.code, "nom_missing_directive_argument");
     assert_eq!(pre_diag.start_line, 4);
     assert_eq!(pre_diag.end_line, 4);
 
@@ -2029,14 +2052,14 @@ fn invalid_nom_save_open_validate_and_rebuild_parity() {
             ref diagnostic,
             ref raw_nom,
             ref relative_path,
-            stats,
+            ref stats,
             ref title,
         } if relative_path == "Welcome to Stratomicon.nom"
             && title == "Welcome to Stratomicon"
             && raw_nom == broken_source
-            && diagnostic.code == "nom_invalid_heading_level"
+            && diagnostic.code == "nom_missing_directive_argument"
             && diagnostic.start_line == 4
-            && stats.document_count == initial_count - 1
+            && stats.entity_count == initial_count - 1
     ));
     assert_eq!(
         fs::read_to_string(vault_dir.join("Welcome to Stratomicon.nom")).expect("read disk file"),
@@ -2050,7 +2073,7 @@ fn invalid_nom_save_open_validate_and_rebuild_parity() {
         .find(|entry| entry.relative_path == "Welcome to Stratomicon.nom")
         .expect("invalid .nom file must appear in vault files");
     assert!(broken_entry.is_nom);
-    assert!(broken_entry.document_id.is_none());
+    assert!(broken_entry.entity_id.is_none());
 
     let opened_invalid = core
         .open_vault_file("Welcome to Stratomicon.nom", None)
@@ -2058,13 +2081,13 @@ fn invalid_nom_save_open_validate_and_rebuild_parity() {
     assert!(matches!(
         opened_invalid,
         OpenedVaultFile::InvalidNom { ref diagnostic, ref raw_nom, .. }
-            if diagnostic.code == "nom_invalid_heading_level" && raw_nom == broken_source
+            if diagnostic.code == "nom_missing_directive_argument" && raw_nom == broken_source
     ));
 
     let rebuilt_stats = core
         .rebuild_index()
         .expect("rebuild_index must skip invalid .nom");
-    assert_eq!(rebuilt_stats.document_count, initial_count - 1);
+    assert_eq!(rebuilt_stats.entity_count, initial_count - 1);
     let reopened = core
         .open_vault(vault_str, false)
         .expect("vault with invalid .nom must reopen cleanly");
@@ -2077,11 +2100,11 @@ fn invalid_nom_save_open_validate_and_rebuild_parity() {
 fn invalid_nom_move_duplicate_id_fix_and_external_corruption_reconcile() {
     let vault_dir = unique_temp_vault("invalid-nom-repair");
     let vault_str = vault_dir.to_str().expect("utf8 path");
-    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let mut core = core_with_app_plugins();
     let initial = core
         .open_vault(vault_str, true)
         .expect("starter vault must open");
-    let initial_count = initial.stats.document_count;
+    let initial_count = initial.stats.entity_count;
 
     let _ = core
         .save_raw_nom_file("Welcome to Stratomicon.nom", "BROKEN_SYNTAX\n")
@@ -2090,41 +2113,42 @@ fn invalid_nom_move_duplicate_id_fix_and_external_corruption_reconcile() {
         .move_vault_file("Welcome to Stratomicon.nom", "Broken Welcome.nom")
         .expect("invalid .nom file must move cleanly");
     assert!(moved_invalid.is_nom);
-    assert!(moved_invalid.document_id.is_none());
+    assert!(moved_invalid.entity_id.is_none());
     assert!(vault_dir.join("Broken Welcome.nom").is_file());
 
-    let remaining_docs = core
-        .list_documents(&DocumentFilter::default())
-        .expect("list valid docs");
-    let other_doc_id = remaining_docs
+    let remaining_entities = core
+        .list_entities(&EntityFilter::default())
+        .expect("list valid entities");
+    let other_entity_id = remaining_entities
         .first()
-        .expect("at least one valid doc remains")
+        .expect("at least one valid entity remains")
         .id
         .clone();
-    let dup_source = format!("document \"{other_doc_id}\" {{\n    kind \"note\"\n}}\n");
+    let dup_source = format!(
+        "NOM 1.0.0\n\ndocument {other_entity_id} 2026-12-06T12:00:00Z {{\n    doc_spec 0.1.0\n}}\n"
+    );
     let dup_save = core
         .save_raw_nom_file("Broken Welcome.nom", &dup_source)
         .expect("duplicate ID raw save must persist and return Invalid");
     assert!(matches!(
         dup_save,
         RawNomSaveResult::Invalid { ref diagnostic, .. }
-            if diagnostic.code == "duplicate_document_id" && diagnostic.start_line == 1
+            if diagnostic.code == "duplicate_entity_id" && diagnostic.start_line == 3
     ));
 
-    let fixed_source = "document \"doc-welcome\" {\n    kind \"note\"\n    block \"b1\" heading {\n        level 2\n        text \"Fixed\"\n    }\n}\n";
-    assert!(
-        core.validate_raw_nom(Some("Broken Welcome.nom"), fixed_source)
-            .expect("validate fixed .nom")
-            .is_none(),
-        "valid .nom must return no diagnostic"
-    );
+    let fixed_source = "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n    doc_spec 0.1.0\n\n    heading b1hEd1 2026-12-06T12:00:00Z {\n        level 2\n        text \"Fixed\"\n    }\n}\n";
+    let fixed_validation = core
+        .validate_raw_nom(Some("Broken Welcome.nom"), fixed_source)
+        .expect("validate fixed .nom");
+    assert!(fixed_validation.valid, "valid .nom must pass Layer 1");
+    assert!(fixed_validation.diagnostic.is_none());
     let valid_save = core
         .save_raw_nom_file("Broken Welcome.nom", fixed_source)
         .expect("fixed raw save must succeed");
     assert!(matches!(
         valid_save,
         RawNomSaveResult::Valid { ref detail }
-            if detail.document.id == "doc-welcome" && detail.stats.document_count == initial_count
+            if detail.file.entity.id == "4wElC0mE1a" && detail.stats.entity_count == initial_count
     ));
 
     fs::write(vault_dir.join("Broken Welcome.nom"), "BROKEN_EXTERNAL")
@@ -2154,7 +2178,7 @@ fn invalid_nom_move_duplicate_id_fix_and_external_corruption_reconcile() {
 fn editor_config_controls_raw_nom_auto_formatting_and_tab_width() {
     let vault_dir = unique_temp_vault("editor-format-options");
     let vault_str = vault_dir.to_str().expect("utf8 path");
-    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let mut core = core_with_app_plugins();
     let _ = core
         .open_vault(vault_str, true)
         .expect("starter vault must open");
@@ -2181,15 +2205,14 @@ fn editor_config_controls_raw_nom_auto_formatting_and_tab_width() {
         "editor.tab_width must default to 4"
     );
 
-    let messy_source =
-        "document \"doc-welcome\" {\nkind   \"note\"\nblock \"blk-1\" text {\nbody \"Hello {world} # not comment\"\n}\n}\n";
+    let messy_source = "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\ndoc_spec 0.1.0\ntext b1tXt1 2026-12-06T12:00:00Z {\nbody \"Hello {world} # not comment\"\n}\n}\n";
     let saved_default = core
         .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source)
         .expect("raw save with default auto_format must succeed");
     assert!(matches!(
         saved_default,
         RawNomSaveResult::Valid { ref detail }
-            if detail.raw_nom == "document \"doc-welcome\" {\n    kind \"note\"\n\n    block \"blk-1\" text {\n        body \"Hello {world} # not comment\"\n    }\n}\n"
+            if detail.raw_nom == "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n    doc_spec 0.1.0\n\n    text b1tXt1 2026-12-06T12:00:00Z {\n        body \"Hello {world} # not comment\"\n    }\n}\n"
     ));
 
     let _ = core
@@ -2201,18 +2224,17 @@ fn editor_config_controls_raw_nom_auto_formatting_and_tab_width() {
     assert!(matches!(
         saved_two_spaces,
         RawNomSaveResult::Valid { ref detail }
-            if detail.raw_nom == "document \"doc-welcome\" {\n  kind \"note\"\n\n  block \"blk-1\" text {\n    body \"Hello {world} # not comment\"\n  }\n}\n"
+            if detail.raw_nom == "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n  doc_spec 0.1.0\n  text b1tXt1 2026-12-06T12:00:00Z {\n    body \"Hello {world} # not comment\"\n  }\n}\n"
     ));
 
-    let commented_messy =
-        "# Header note\ndocument \"doc-welcome\" {\nkind \"note\" # doc kind\n# Block note\nblock \"blk-1\" text {\nbody \"Keep comments\"\n}\n}\n";
+    let commented_messy = "NOM 1.0.0\n\n# Header note\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\ndoc_spec 0.1.0 # spec\n# Block note\ntext b1tXt1 2026-12-06T12:00:00Z {\nbody \"Keep comments\"\n}\n}\n";
     let saved_commented = core
         .save_raw_nom_file("Welcome to Stratomicon.nom", commented_messy)
         .expect("commented raw save must succeed");
     assert!(matches!(
         saved_commented,
         RawNomSaveResult::Valid { ref detail }
-            if detail.raw_nom == "# Header note\ndocument \"doc-welcome\" {\n  kind \"note\" # doc kind\n\n  # Block note\n  block \"blk-1\" text {\n    body \"Keep comments\"\n  }\n}\n"
+            if detail.raw_nom == "NOM 1.0.0\n\n# Header note\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n  doc_spec 0.1.0 # spec\n  # Block note\n  text b1tXt1 2026-12-06T12:00:00Z {\n    body \"Keep comments\"\n  }\n}\n"
     ));
 
     let _ = fs::remove_dir_all(&vault_dir);
@@ -2222,7 +2244,7 @@ fn editor_config_controls_raw_nom_auto_formatting_and_tab_width() {
 fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width() {
     let vault_dir = unique_temp_vault("editor-autoformat-off");
     let vault_str = vault_dir.to_str().expect("utf8 path");
-    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let mut core = core_with_app_plugins();
     let _ = core
         .open_vault(vault_str, true)
         .expect("starter vault must open");
@@ -2235,8 +2257,7 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
             ConfigValue::Bool(false),
         )
         .expect("disabling editor.auto_format must succeed");
-    let custom_unformatted =
-        "document \"doc-welcome\" {\n  kind   \"note\"\n\tblock \"blk-1\" text {\n\t\tbody \"Exact raw preserved\"\n\t}\n}\n";
+    let custom_unformatted = "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n  doc_spec   0.1.0\n\ttext b1tXt1 2026-12-06T12:00:00Z {\n\t\tbody \"Exact raw preserved\"\n\t}\n}\n";
     let saved_unformatted = core
         .save_raw_nom_file("Welcome to Stratomicon.nom", custom_unformatted)
         .expect("raw save with auto_format disabled must succeed");
@@ -2255,14 +2276,15 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
     let _ = core
         .set_config_option(editor_scope, "tab_width", ConfigValue::Integer(99))
         .expect("setting out-of-range tab_width");
-    let messy_source = "document \"doc-welcome\" {\nkind \"note\"\n}\n";
+    let messy_source =
+        "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\ndoc_spec 0.1.0\n}\n";
     let saved_clamped = core
         .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source)
         .expect("raw save with clamped tab_width must succeed");
     assert!(matches!(
         saved_clamped,
         RawNomSaveResult::Valid { ref detail }
-            if detail.raw_nom == "document \"doc-welcome\" {\n        kind \"note\"\n}\n"
+            if detail.raw_nom == "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\n        doc_spec 0.1.0\n}\n"
     ));
 
     let _ = fs::remove_dir_all(&vault_dir);
@@ -2522,9 +2544,9 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         repo_root
             .join("docs")
             .join("specs")
-            .join("strat-plugin-spec-0.2.0.md"),
+            .join("strat-plugin-spec-0.3.0.md"),
     )
-    .expect("read strat-plugin-spec-0.2.0.md");
+    .expect("read strat-plugin-spec-0.3.0.md");
 
     let section_marker = "### B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)";
     let section_start = spec_text

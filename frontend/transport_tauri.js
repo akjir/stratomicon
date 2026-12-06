@@ -10,10 +10,11 @@ import {
     buildPluginProtocolOrigin,
     dispatchTransportCall,
     encodeRelativePathSegments,
+    normalizeActiveSchema,
     normalizeConfigSnapshot,
     normalizeCoreEventEnvelope,
-    normalizeDocumentDetail,
-    normalizeDocumentList,
+    normalizeEntityDetail,
+    normalizeEntityList,
     normalizeFileHandlerList,
     normalizeFolderList,
     normalizeIndexStats,
@@ -90,9 +91,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             await invokeCommand("window_close");
             return null;
         },
-        async createDocument(request) {
-            const payload = await invokeCommand("create_document", { request });
-            return normalizeDocumentDetail(payload, "tauri");
+        async createEntity(request) {
+            const payload = await invokeCommand("create_entity", { request });
+            return normalizeEntityDetail(payload, "tauri");
         },
         async createFolder(relativePath) {
             const payload = await invokeCommand("create_folder", { relativePath });
@@ -106,17 +107,21 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizeVaultMutationResult(payload, "tauri");
         },
-        async deleteDocument(documentId) {
-            const payload = await invokeCommand("delete_document", { documentId });
+        async deleteEntity(entityId) {
+            const payload = await invokeCommand("delete_entity", { entityId });
             return normalizeIndexStats(payload, "tauri");
+        },
+        async getActiveSchema() {
+            const payload = await invokeCommand("get_active_schema");
+            return normalizeActiveSchema(payload, "tauri");
         },
         async getConfig() {
             const payload = await invokeCommand("get_config");
             return normalizeConfigSnapshot(payload, "tauri");
         },
-        async getDocument(documentId) {
-            const payload = await invokeCommand("get_document", { documentId });
-            return normalizeDocumentDetail(payload, "tauri");
+        async getEntity(entityId) {
+            const payload = await invokeCommand("get_entity", { entityId });
+            return normalizeEntityDetail(payload, "tauri");
         },
         async getLogs() {
             const payload = await invokeCommand("get_logs");
@@ -149,9 +154,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 pluginId,
             });
         },
-        async listDocuments(filter = {}) {
-            const payload = await invokeCommand("list_documents", { filter });
-            return normalizeDocumentList(payload, "tauri");
+        async listEntities(filter = {}) {
+            const payload = await invokeCommand("list_entities", { filter });
+            return normalizeEntityList(payload, "tauri");
         },
         async listFileHandlers() {
             const payload = await invokeCommand("list_file_handlers");
@@ -187,12 +192,12 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             await invokeCommand("window_minimize");
             return null;
         },
-        async moveDocument(documentId, newRelativePath) {
-            const payload = await invokeCommand("move_document", {
-                documentId,
+        async moveEntity(entityId, newRelativePath) {
+            const payload = await invokeCommand("move_entity", {
+                entityId,
                 newRelativePath,
             });
-            return normalizeDocumentDetail(payload, "tauri");
+            return normalizeEntityDetail(payload, "tauri");
         },
         async moveVault(vaultId, newParentPath) {
             const payload = await invokeCommand("move_vault", {
@@ -380,9 +385,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             }
             return `${protocolOrigin}/vault/${encodedPath}`;
         },
-        async saveDocument(document) {
-            const payload = await invokeCommand("save_document", { document });
-            return normalizeDocumentDetail(payload, "tauri");
+        async saveEntity(file) {
+            const payload = await invokeCommand("save_entity", { file });
+            return normalizeEntityDetail(payload, "tauri");
         },
         async saveFile(options = {}) {
             const payload = await invokeCommand("save_file", {
@@ -394,12 +399,12 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             const payload = await invokeCommand("save_raw_config_nom", { rawSource });
             return normalizeConfigSnapshot(payload, "tauri");
         },
-        async saveRawNom(documentId, rawSource) {
+        async saveRawNom(entityId, rawSource) {
             const payload = await invokeCommand("save_raw_nom", {
-                documentId,
+                entityId,
                 rawSource,
             });
-            return normalizeDocumentDetail(payload, "tauri");
+            return normalizeEntityDetail(payload, "tauri");
         },
         async saveRawNomFile(relativePath, rawSource) {
             const payload = await invokeCommand("save_raw_nom_file", {

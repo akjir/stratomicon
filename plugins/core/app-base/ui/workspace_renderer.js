@@ -6,7 +6,9 @@
  */
 
 import { renderDisplayWorkspace } from "./display_view.js";
+import { findBlockRulesForEntity, formatDirectiveLabel } from "./nom_ast_helpers.js";
 import { isRawModeLocked } from "./raw_editor.js";
+import { syncAddBlockBar } from "./workspace_dom.js";
 import {
     focusAndPlaceCaret,
     syncWorkspaceScrollFill,
@@ -30,12 +32,13 @@ import { syncPaneHeaderSplitButtons } from "./workspace_pane_state.js";
  */
 export function createWorkspaceRenderer(runtime, controllers) {
     return {
+        disposeActiveDisplayView: (paneId) => disposeActiveDisplayView(runtime, paneId),
         disposeActivePluginHost: (paneId) => disposeActivePluginHost(runtime, paneId),
         renderActiveVaultFilePane: (paneId) => renderActiveVaultFilePane(runtime, controllers, paneId),
         renderActiveWorkspace: (paneId, optionsObject = {}) =>
             renderActiveWorkspace(runtime, controllers, paneId, optionsObject),
-        syncDocumentChrome: (paneId, syncRawText) =>
-            syncDocumentChrome(runtime, controllers, paneId, syncRawText),
+        syncEntityChrome: (paneId, syncRawText) =>
+            syncEntityChrome(runtime, controllers, paneId, syncRawText),
     };
 }
 
@@ -44,7 +47,7 @@ export function createWorkspaceRenderer(runtime, controllers) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
- * @param {DocumentDetail} detail Active document detail record.
+ * @param {EntityDetail} detail Active entity detail record.
  * @returns {AppBaseDisplayCallbacks}
  */
 function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
@@ -64,7 +67,12 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
             void controllers.inline.commitInlineTags(rawTags, fromBlur, paneId);
         },
         onCopyDeepLink: (blockId) => {
-            void controllers.explorer.copyInterlinkToken(`[[${detail.document.id}#${blockId}]]`);
+            void controllers.explorer.copyInterlinkToken(
+                `[[${detail.file.entity.id}:${blockId}]]`
+            );
+        },
+        onCreateFromTemplate: (templateDetail) => {
+            void controllers.explorer.createFromTemplate(templateDetail, paneId);
         },
         onDirtyChange: () => {
             controllers.save.scheduleAutoSave(paneId);
@@ -74,6 +82,15 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         },
         onInlineFocusOut: (editorRoot, event, commitAction) => {
             controllers.inline.handleInlineFocusOut(editorRoot, event, commitAction, paneId);
+        },
+        onInputFile: (updatedFile) => {
+            controllers.inline.handleInputFile(updatedFile, paneId);
+        },
+        onMutateBlock: (blockIndex, updatedBlock) => {
+            void controllers.inline.handleMutateBlock(blockIndex, updatedBlock, paneId);
+        },
+        onMutateFile: (updatedFile) => {
+            void controllers.inline.handleMutateFile(updatedFile, paneId);
         },
         onNavigateLink: (targetId, blockId) => {
             controllers.navigation.handleNavigateLink(targetId, blockId, paneId);
@@ -122,13 +139,36 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
         onStartInlineTitle: () => {
             void controllers.inline.startInlineEdit({ kind: "title" }, paneId);
         },
-        onToggleChecklist: (blockIndex, itemIndex) => {
-            void controllers.inline.handleToggleChecklist(blockIndex, itemIndex, paneId);
-        },
         registerInlineField: (inputElement, onValueChange) => {
             autocomplete.registerField(inputElement, onValueChange);
         },
     };
+}
+
+/**
+ * Disposes any mounted `STRAT-PLUGIN 0.3.0` Display Web Component tree for `paneId` (or `"all"`).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
+ */
+function disposeActiveDisplayView(runtime, paneId) {
+    if (paneId === "all") {
+        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+            pane.displayRenderSeq += 1;
+            pane.displayRenderPromise = null;
+            if (pane.activeDisplayView !== null) {
+                pane.activeDisplayView.dispose();
+                pane.activeDisplayView = null;
+            }
+        }
+        return;
+    }
+    const pane = runtime.getPane(paneId);
+    pane.displayRenderSeq += 1;
+    pane.displayRenderPromise = null;
+    if (pane.activeDisplayView !== null) {
+        pane.activeDisplayView.dispose();
+        pane.activeDisplayView = null;
+    }
 }
 
 /**
@@ -240,6 +280,7 @@ function mountActiveVaultFileRenderer(runtime, controllers, pane, activeFile) {
 function renderActiveVaultFilePane(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
     const activeFile = pane.activeVaultFile;
+    disposeActiveDisplayView(runtime, pane.paneId);
     disposeActivePluginHost(runtime, pane.paneId);
     pane.rawTextEditor = null;
 
@@ -288,8 +329,9 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
  */
 function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {}) {
     const pane = runtime.getPane(paneId);
-    const { state } = runtime;
+    const { documentObject, state } = runtime;
     pane.blockDragController?.cancel();
+    disposeActiveDisplayView(runtime, pane.paneId);
     const viewport = pane.viewport;
     if (!viewport) {
         controllers.explorer.syncRightPanelViews();
@@ -297,7 +339,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         return;
     }
     const syncRawText = optionsObject.syncRawText ?? false;
-    syncDocumentChrome(runtime, controllers, pane.paneId, syncRawText);
+    syncEntityChrome(runtime, controllers, pane.paneId, syncRawText);
 
     const detail = pane.activeDetail;
     const invalidNom = pane.activeInvalidNom;
@@ -317,8 +359,20 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     viewport.displayPane.classList.toggle("display-pane-readonly", !pane.editMode);
     viewport.displayPane.dataset.mode = pane.editMode ? "edit" : "display";
     viewport.rawPane.dataset.mode = pane.editMode ? "edit" : "display";
-    viewport.addBlockBar.hidden = !pane.editMode || detail === null;
-    syncRawPaneMode(viewport, pane.editMode, rawLocked);
+
+    const allowedBlockRules =
+        detail !== null
+            ? findBlockRulesForEntity(state.activeSchema, detail.file.entity.directive)
+            : [];
+    viewport.addBlockBar.hidden =
+        !pane.editMode || detail === null || allowedBlockRules.length === 0;
+    if (!viewport.addBlockBar.hidden) {
+        syncAddBlockBar(documentObject, viewport, allowedBlockRules, (blockDirective) => {
+            void controllers.inline.handleDisplayAddBlock(blockDirective, null, pane.paneId);
+        });
+    }
+
+    syncRawPaneMode(viewport, pane.editMode, rawLocked, countLayer2Diagnostics(pane));
     updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
     if (pane.rawMode) {
         controllers.save.syncRawEditorVisuals(
@@ -327,35 +381,48 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         );
     }
 
-    let focusTarget = null;
-    if (!pane.rawMode && detail !== null && pane.draftDocument !== null) {
-        const templates = state.allDocuments.filter((summary) => summary.kind === "template");
-        focusTarget = renderDisplayWorkspace(
+    if (!pane.rawMode && detail !== null && pane.draftFile !== null) {
+        const renderSeq = pane.displayRenderSeq;
+        const isStale = () => runtime.disposed || pane.displayRenderSeq !== renderSeq;
+        const displayHandle = renderDisplayWorkspace(
             {
                 blocksContainer: viewport.displayBlocks,
-                tagsContainer: viewport.displayTagsSlot,
                 titleContainer: viewport.displayTitleSlot,
+                validationContainer: viewport.displayValidationBanner,
             },
             detail,
-            pane.draftDocument,
+            pane.draftFile,
             {
+                activeSchema: state.activeSchema,
                 draftTitle: pane.draftTitle,
                 editingTarget: pane.editMode ? pane.inlineTarget : null,
                 globalObject: runtime.globalObject,
                 highlightedBlockId: pane.highlightedBlockId,
+                isStale,
+                nomViews: runtime.shell.nomViews ?? null,
                 readOnly: !pane.editMode,
-                templates,
+                vaultEpoch: state.vaultGeneration,
             },
-            state.documentLookup,
+            state.entityLookup,
             buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail)
         );
+        pane.activeDisplayView = displayHandle;
+        pane.displayRenderPromise = displayHandle.ready;
+        if (optionsObject.focusInlineTarget) {
+            if (displayHandle.focusTarget !== null) {
+                focusAndPlaceCaret(displayHandle.focusTarget);
+            } else {
+                void displayHandle.ready.then((resolvedTarget) => {
+                    if (!isStale() && resolvedTarget !== null) {
+                        focusAndPlaceCaret(resolvedTarget);
+                    }
+                });
+            }
+        }
     }
 
     controllers.explorer.syncRightPanelViews();
     controllers.explorer.renderFileTree();
-    if (optionsObject.focusInlineTarget && focusTarget !== null) {
-        focusAndPlaceCaret(focusTarget);
-    }
     controllers.navigation.pushTabsToShell();
 }
 
@@ -366,7 +433,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
  * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @param {boolean} [syncRawText] Whether to overwrite the Raw `.nom` textarea with persisted source.
  */
-function syncDocumentChrome(runtime, controllers, paneId, syncRawText = false) {
+function syncEntityChrome(runtime, controllers, paneId, syncRawText = false) {
     const pane = runtime.getPane(paneId);
     const viewport = pane.viewport;
     if (!viewport) {
@@ -376,35 +443,35 @@ function syncDocumentChrome(runtime, controllers, paneId, syncRawText = false) {
 
     const detail = pane.activeDetail;
     const invalidNom = pane.activeInvalidNom;
-    const hasDocument = detail !== null || invalidNom !== null;
-    const rawLocked = hasDocument && isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
+    const hasEntity = detail !== null || invalidNom !== null;
+    const rawLocked = hasEntity && isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
     if (rawLocked && !pane.rawMode) {
         pane.rawMode = true;
     }
 
     viewport.vaultFilePane.hidden = true;
     viewport.viewHeaderEmptyTitle.textContent = "New tab";
-    viewport.emptyState.hidden = hasDocument;
-    viewport.workspaceBody.hidden = !hasDocument;
-    syncWorkspaceScrollFill(viewport, hasDocument && pane.rawMode);
-    viewport.viewHeaderEmptyTitle.hidden = hasDocument;
-    viewport.viewHeaderDocMeta.hidden = !hasDocument;
-    viewport.viewHeaderActions.hidden = !hasDocument;
+    viewport.emptyState.hidden = hasEntity;
+    viewport.workspaceBody.hidden = !hasEntity;
+    syncWorkspaceScrollFill(viewport, hasEntity && pane.rawMode);
+    viewport.viewHeaderEmptyTitle.hidden = hasEntity;
+    viewport.viewHeaderDocMeta.hidden = !hasEntity;
+    viewport.viewHeaderActions.hidden = !hasEntity;
     controllers.navigation.refreshHistoryButtons(pane.paneId);
 
-    if (!hasDocument) {
+    if (!hasEntity) {
         viewport.moveFileForm.hidden = true;
         controllers.navigation.pushTabsToShell();
         return;
     }
 
     if (detail !== null) {
-        const effectiveKind = pane.draftDocument?.kind ?? detail.document.kind;
+        const effectiveDirective = pane.draftFile?.entity.directive ?? detail.file.entity.directive;
         viewport.docIdBadge.hidden = false;
-        viewport.docIdBadge.textContent = detail.document.id;
-        viewport.docKindBadge.textContent = effectiveKind === "template" ? "Template" : "Note";
+        viewport.docIdBadge.textContent = detail.file.entity.id;
+        viewport.docKindBadge.textContent = formatDirectiveLabel(effectiveDirective);
         viewport.docKindBadge.className =
-            effectiveKind === "template" ? "pill pill-template" : "pill";
+            effectiveDirective === "template" ? "pill pill-template" : "pill";
         viewport.docPathButton.textContent = detail.relativePath;
         viewport.docPathButton.disabled = !pane.editMode;
         viewport.docPathButton.classList.toggle("path-chip-readonly", !pane.editMode);
@@ -420,6 +487,8 @@ function syncDocumentChrome(runtime, controllers, paneId, syncRawText = false) {
             viewport.rawNomEditor.value = detail.rawNom;
             pane.lastSavedRawSource = detail.rawNom;
             pane.activeNomDiagnostic = null;
+            pane.activeLayer2Validation = detail.validation ?? null;
+            pane.activeRulesetErrors = detail.rulesetErrors ?? [];
             controllers.save.clearRawError(pane.paneId);
             controllers.save.refreshRawMetrics(pane.paneId);
             controllers.save.syncRawEditorVisuals({}, pane.paneId);
@@ -438,24 +507,38 @@ function syncDocumentChrome(runtime, controllers, paneId, syncRawText = false) {
             viewport.rawNomEditor.value = invalidNom.rawNom;
             pane.lastSavedRawSource = invalidNom.rawNom;
             pane.activeNomDiagnostic = invalidNom.diagnostic;
+            pane.activeLayer2Validation = null;
+            pane.activeRulesetErrors = [];
             controllers.save.refreshRawMetrics(pane.paneId);
             controllers.save.syncRawEditorVisuals({}, pane.paneId);
         }
     }
 
     const updatedLocked = isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId));
-    syncRawPaneMode(viewport, pane.editMode, updatedLocked);
+    syncRawPaneMode(viewport, pane.editMode, updatedLocked, countLayer2Diagnostics(pane));
     updateModeButtons(viewport, pane.editMode, pane.rawMode, updatedLocked);
     controllers.navigation.pushTabsToShell();
+}
+
+/**
+ * Counts active Layer 2 validation diagnostics plus `ruleset` authoring compile errors on `pane`.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @returns {number}
+ */
+function countLayer2Diagnostics(pane) {
+    const validationCount = pane.activeLayer2Validation?.diagnostics?.length ?? 0;
+    const rulesetCount = pane.activeRulesetErrors?.length ?? 0;
+    return validationCount + rulesetCount;
 }
 
 /**
  * Synchronizes the Raw `.nom` textarea read-only attributes and toolbar hint for Display or Edit mode.
  * @param {Record<string, any>} viewport Viewport DOM references.
  * @param {boolean} editMode Whether Edit mode is active.
- * @param {boolean} [rawLocked] Whether Raw mode is locked due to an active `.nom` error.
+ * @param {boolean} [rawLocked] Whether Raw mode is locked due to an active Layer 1 `.nom` syntax error.
+ * @param {number} [layer2DiagnosticCount] Non-blocking Layer 2 validation/ruleset diagnostic count.
  */
-function syncRawPaneMode(viewport, editMode, rawLocked = false) {
+function syncRawPaneMode(viewport, editMode, rawLocked = false, layer2DiagnosticCount = 0) {
     const readOnly = !editMode;
     viewport.rawNomEditor.readOnly = readOnly;
     if (readOnly) {
@@ -484,6 +567,10 @@ function syncRawPaneMode(viewport, editMode, rawLocked = false) {
             viewport.rawNote.textContent = readOnly
                 ? "Invalid .nom syntax. Raw mode is locked until errors are fixed. Switch to Edit mode to repair."
                 : "Invalid .nom syntax. Fix errors or press Save (Ctrl+S) to persist raw text.";
+        } else if (layer2DiagnosticCount > 0) {
+            viewport.rawNote.textContent = readOnly
+                ? `Valid NOM Base syntax with ${layer2DiagnosticCount} schema diagnostic(s). Switch to Edit mode to update.`
+                : `Valid NOM Base syntax with ${layer2DiagnosticCount} schema diagnostic(s). Press Save (Ctrl+S) to write changes.`;
         } else {
             viewport.rawNote.textContent = readOnly
                 ? "Read-only .nom source. Switch to Edit mode to make changes."

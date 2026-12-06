@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Document, folder, and disposable `SQLite` index operations on [`CoreApi`].
+//! Entity-blind `.nom` entity, folder, and disposable `SQLite` index operations on [`CoreApi`].
 
 use std::collections::BTreeMap;
 
@@ -11,40 +11,46 @@ use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::files::RenamedFolder;
-use crate::index::DocumentFilter;
+use crate::index::EntityFilter;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
-use crate::model::{DocumentSummary, IndexStats, NomDocument};
-use crate::nom_diagnostic::NomDiagnostic;
+use crate::model::{
+    CreateEntityRequest, EntityDetail, EntitySummary, FileNode, IndexStats, RawNomSaveResult,
+    RawNomValidation,
+};
 use crate::runtime::RelativeFolderPath;
-use crate::vault::{CreateDocumentRequest, DocumentDetail, RawNomSaveResult};
 
 impl CoreApi {
-    /// Creates a new `.nom` document in the open vault and returns its resolved detail view.
+    /// Creates a new `.nom` entity in the open vault and returns its resolved detail view.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, the request is invalid, or persistence fails.
-    pub fn create_document(
+    /// Returns [`CoreError`] when no vault is open, the request fails Layer 1 or matched Layer 2
+    /// `Error` validation, or persistence fails.
+    pub fn create_entity(
         &mut self,
-        request: &CreateDocumentRequest,
-    ) -> Result<DocumentDetail, CoreError> {
+        request: &CreateEntityRequest,
+    ) -> Result<EntityDetail, CoreError> {
         let tab_width = self.config.document().editor_format_options().tab_width;
-        let detail = self.vault_mut()?.create_document(request, tab_width)?;
+        let retention_days = self.config.document().tombstone_retention_days();
+        let detail = {
+            let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
+            vault.create_entity(request, &self.rulesets, tab_width, retention_days)?
+        };
         let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), detail.document.id.clone());
+        fields.insert("id".to_owned(), detail.file.entity.id.clone());
         fields.insert("path".to_owned(), detail.relative_path.clone());
-        fields.insert("kind".to_owned(), detail.document.kind.as_str().to_owned());
+        fields.insert("directive".to_owned(), detail.file.entity.directive.clone());
         let recorded = self.logger.record(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
-            "document.create",
+            "entity.create",
             &fields,
             None,
         );
         self.emit_log_update_if_recorded(recorded);
-        self.emit_event(CoreEvent::DocumentCreated {
-            document_id: detail.document.id.clone(),
-            kind: detail.document.kind,
+        self.emit_event(CoreEvent::EntityCreated {
+            entity_directive: detail.file.entity.directive.clone(),
+            entity_id: detail.file.entity.id.clone(),
             relative_path: detail.relative_path.clone(),
         });
         Ok(detail)
@@ -76,54 +82,51 @@ impl CoreApi {
         Ok(folders)
     }
 
-    /// Deletes a `.nom` document from disk and removes it from the disposable `SQLite` index.
+    /// Deletes a `.nom` entity from disk and removes it from the disposable `SQLite` index.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, the document is missing, or deletion fails.
-    pub fn delete_document(&mut self, document_id: &str) -> Result<IndexStats, CoreError> {
+    /// Returns [`CoreError`] when no vault is open, the entity is missing, or deletion fails.
+    pub fn delete_entity(&mut self, entity_id: &str) -> Result<IndexStats, CoreError> {
         let relative_path = self
             .vault()?
-            .find_relative_path(document_id)?
-            .ok_or(CoreError::DocumentNotFound)?;
-        let stats = self.vault_mut()?.delete_document(document_id)?;
+            .find_relative_path(entity_id)?
+            .ok_or(CoreError::EntityNotFound)?;
+        let stats = self.vault_mut()?.delete_entity(entity_id)?;
         let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), document_id.to_owned());
-        fields.insert("documents".to_owned(), stats.document_count.to_string());
+        fields.insert("id".to_owned(), entity_id.to_owned());
+        fields.insert("entities".to_owned(), stats.entity_count.to_string());
         let recorded = self.logger.record(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
-            "document.delete",
+            "entity.delete",
             &fields,
             None,
         );
         self.emit_log_update_if_recorded(recorded);
-        self.emit_event(CoreEvent::DocumentDeleted {
-            document_id: document_id.to_owned(),
+        self.emit_event(CoreEvent::EntityDeleted {
+            entity_id: entity_id.to_owned(),
             relative_path,
         });
         Ok(stats)
     }
 
-    /// Loads one document together with live backlinks, outgoing links, and evaluated query blocks.
+    /// Loads one entity together with live backlinks, outgoing links, Layer 2 validation, and stats.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open or the document cannot be loaded.
-    pub fn get_document(&self, document_id: &str) -> Result<DocumentDetail, CoreError> {
-        self.vault()?.get_document(document_id)
+    /// Returns [`CoreError`] when no vault is open or the entity cannot be loaded.
+    pub fn get_entity(&self, entity_id: &str) -> Result<EntityDetail, CoreError> {
+        self.vault()?.get_entity(entity_id, &self.rulesets)
     }
 
-    /// Lists or searches indexed documents matching `filter`.
+    /// Lists or searches indexed entities matching `filter`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when no vault is open or the index query fails.
-    pub fn list_documents(
-        &self,
-        filter: &DocumentFilter,
-    ) -> Result<Vec<DocumentSummary>, CoreError> {
-        self.vault()?.list_documents(filter)
+    pub fn list_entities(&self, filter: &EntityFilter) -> Result<Vec<EntitySummary>, CoreError> {
+        self.vault()?.list_entities(filter)
     }
 
     /// Lists all non-hidden relative folder paths currently present in the open vault.
@@ -135,37 +138,38 @@ impl CoreApi {
         self.vault()?.list_folders()
     }
 
-    /// Moves or renames a `.nom` file on disk while preserving its stable document ID.
+    /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when no vault is open, the path is unsafe, or moving fails.
-    pub fn move_document(
+    pub fn move_entity(
         &mut self,
-        document_id: &str,
+        entity_id: &str,
         new_relative_path: &str,
-    ) -> Result<DocumentDetail, CoreError> {
+    ) -> Result<EntityDetail, CoreError> {
         let old_relative_path = self
             .vault()?
-            .find_relative_path(document_id)?
-            .ok_or(CoreError::DocumentNotFound)?;
-        let detail = self
-            .vault_mut()?
-            .move_document(document_id, new_relative_path)?;
+            .find_relative_path(entity_id)?
+            .ok_or(CoreError::EntityNotFound)?;
+        let detail = {
+            let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
+            vault.move_entity(entity_id, new_relative_path, &self.rulesets)?
+        };
         let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), detail.document.id.clone());
+        fields.insert("id".to_owned(), detail.file.entity.id.clone());
         fields.insert("path".to_owned(), detail.relative_path.clone());
         let recorded = self.logger.record(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
-            "document.move",
+            "entity.move",
             &fields,
             None,
         );
         self.emit_log_update_if_recorded(recorded);
         if old_relative_path != detail.relative_path {
-            self.emit_event(CoreEvent::DocumentMoved {
-                document_id: detail.document.id.clone(),
+            self.emit_event(CoreEvent::EntityMoved {
+                entity_id: detail.file.entity.id.clone(),
                 new_relative_path: detail.relative_path.clone(),
                 old_relative_path,
             });
@@ -195,9 +199,12 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when no vault is open or rebuilding fails.
     pub fn rebuild_index(&mut self) -> Result<IndexStats, CoreError> {
-        let stats = self.vault_mut()?.rebuild_index()?;
+        let stats = {
+            let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
+            vault.rebuild_index(&self.rulesets)?
+        };
         let mut fields = BTreeMap::new();
-        fields.insert("documents".to_owned(), stats.document_count.to_string());
+        fields.insert("entities".to_owned(), stats.entity_count.to_string());
         fields.insert("blocks".to_owned(), stats.block_count.to_string());
         fields.insert("links".to_owned(), stats.link_count.to_string());
         let recorded = self.logger.record(
@@ -208,12 +215,14 @@ impl CoreApi {
             None,
         );
         self.emit_log_update_if_recorded(recorded);
-        self.emit_event(CoreEvent::IndexRebuilt { stats });
+        self.emit_event(CoreEvent::IndexRebuilt {
+            stats: stats.clone(),
+        });
         Ok(stats)
     }
 
     /// Renames a folder in place inside the open vault, updating nested `.nom` index entries
-    /// while preserving stable document identifiers and emitting [`CoreEvent::FolderRenamed`].
+    /// while preserving stable entity identifiers and emitting [`CoreEvent::FolderRenamed`].
     ///
     /// # Errors
     ///
@@ -232,8 +241,8 @@ impl CoreApi {
             fields.insert("old_path".to_owned(), renamed.old_relative_path.clone());
             fields.insert("new_path".to_owned(), renamed.new_relative_path.clone());
             fields.insert(
-                "moved_documents".to_owned(),
-                renamed.moved_document_count.to_string(),
+                "moved_entities".to_owned(),
+                renamed.moved_entity_count.to_string(),
             );
             let recorded = self.logger.record(
                 LogLevel::Info,
@@ -251,69 +260,77 @@ impl CoreApi {
         Ok(renamed)
     }
 
-    /// Validates, serializes, and saves a structured `.nom` document to disk and updates the index.
+    /// Reconciles, validates (Layer 1 + active Layer 2 `Error` rules), serializes, and saves a
+    /// structured [`FileNode`] to disk and updates `SQLite`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when no vault is open, validation fails, or persistence fails.
-    pub fn save_document(&mut self, document: &NomDocument) -> Result<DocumentDetail, CoreError> {
+    pub fn save_entity(&mut self, file: &FileNode) -> Result<EntityDetail, CoreError> {
         let tab_width = self.config.document().editor_format_options().tab_width;
-        let detail = self.vault_mut()?.save_document(document, tab_width)?;
+        let retention_days = self.config.document().tombstone_retention_days();
+        let detail = {
+            let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
+            vault.save_entity(file, &self.rulesets, tab_width, retention_days)?
+        };
         let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), detail.document.id.clone());
+        fields.insert("id".to_owned(), detail.file.entity.id.clone());
         fields.insert(
             "blocks".to_owned(),
-            detail.document.blocks.len().to_string(),
+            detail.file.entity.blocks.len().to_string(),
         );
         let recorded = self.logger.record(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
-            "document.save",
+            "entity.save",
             &fields,
             None,
         );
         self.emit_log_update_if_recorded(recorded);
-        self.emit_event(CoreEvent::DocumentUpdated {
-            document_id: detail.document.id.clone(),
+        self.emit_event(CoreEvent::EntityUpdated {
+            entity_id: detail.file.entity.id.clone(),
             relative_path: detail.relative_path.clone(),
         });
         Ok(detail)
     }
 
-    /// Parses and saves raw `.nom` text directly while preserving document identity.
+    /// Parses and saves raw `.nom` text directly while preserving entity identity (Layer-1-gated,
+    /// non-blocking on Layer 2).
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, syntax or ID validation fails, or persistence fails.
+    /// Returns [`CoreError`] when no vault is open, Layer 1 syntax or ID check fails, or persistence fails.
     pub fn save_raw_nom(
         &mut self,
-        document_id: &str,
+        entity_id: &str,
         raw_source: &str,
-    ) -> Result<DocumentDetail, CoreError> {
+    ) -> Result<EntityDetail, CoreError> {
         let tab_width = self.config.document().editor_format_options().tab_width;
-        let detail = self
-            .vault_mut()?
-            .save_raw_nom(document_id, raw_source, tab_width)?;
+        let detail = {
+            let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
+            vault.save_raw_nom(entity_id, raw_source, &self.rulesets, tab_width)?
+        };
         let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), detail.document.id.clone());
+        fields.insert("id".to_owned(), detail.file.entity.id.clone());
         fields.insert("bytes".to_owned(), raw_source.len().to_string());
         let recorded = self.logger.record(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
-            "document.save_raw",
+            "entity.save_raw",
             &fields,
             None,
         );
         self.emit_log_update_if_recorded(recorded);
-        self.emit_event(CoreEvent::DocumentUpdated {
-            document_id: detail.document.id.clone(),
+        self.emit_event(CoreEvent::EntityUpdated {
+            entity_id: detail.file.entity.id.clone(),
             relative_path: detail.relative_path.clone(),
         });
         Ok(detail)
     }
 
-    /// Saves raw `.nom` text to an existing vault `.nom` file even when syntax or validation fails,
-    /// returning either the valid canonical document or a highlightable [`NomDiagnostic`].
+    /// Saves raw `.nom` text to an existing vault `.nom` file even when Layer 1 syntax fails,
+    /// returning either the valid entity detail (with non-blocking Layer 2 diagnostics) or a
+    /// highlightable [`crate::NomDiagnostic`].
     ///
     /// # Errors
     ///
@@ -324,9 +341,10 @@ impl CoreApi {
         raw_source: &str,
     ) -> Result<RawNomSaveResult, CoreError> {
         let format_options = self.config.document().editor_format_options();
-        let outcome =
-            self.vault_mut()?
-                .save_raw_nom_file(relative_path, raw_source, format_options)?;
+        let outcome = {
+            let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
+            vault.save_raw_nom_file(relative_path, raw_source, format_options, &self.rulesets)?
+        };
         match &outcome {
             RawNomSaveResult::Invalid {
                 diagnostic,
@@ -341,7 +359,7 @@ impl CoreApi {
                 let recorded = self.logger.record(
                     LogLevel::Warn,
                     &LogSource::CoreSubsystem(LogSubsystem::Nom),
-                    "document.save_raw_invalid",
+                    "entity.save_raw_invalid",
                     &fields,
                     None,
                 );
@@ -353,7 +371,7 @@ impl CoreApi {
             }
             RawNomSaveResult::Valid { detail } => {
                 let mut fields = BTreeMap::new();
-                fields.insert("id".to_owned(), detail.document.id.clone());
+                fields.insert("id".to_owned(), detail.file.entity.id.clone());
                 fields.insert("path".to_owned(), detail.relative_path.clone());
                 fields.insert("bytes".to_owned(), detail.raw_nom.len().to_string());
                 fields.insert(
@@ -364,13 +382,13 @@ impl CoreApi {
                 let recorded = self.logger.record(
                     LogLevel::Info,
                     &LogSource::CoreSubsystem(LogSubsystem::Nom),
-                    "document.save_raw",
+                    "entity.save_raw",
                     &fields,
                     None,
                 );
                 self.emit_log_update_if_recorded(recorded);
-                self.emit_event(CoreEvent::DocumentUpdated {
-                    document_id: detail.document.id.clone(),
+                self.emit_event(CoreEvent::EntityUpdated {
+                    entity_id: detail.file.entity.id.clone(),
                     relative_path: detail.relative_path.clone(),
                 });
             }
@@ -378,7 +396,8 @@ impl CoreApi {
         Ok(outcome)
     }
 
-    /// Validates raw `.nom` text against grammar, bounds, and vault document-ID uniqueness without disk writes.
+    /// Validates raw `.nom` text against Layer 1 grammar, vault entity-ID uniqueness, active
+    /// Layer 2 rulesets, and isolated `ruleset` authoring checks without disk writes.
     ///
     /// # Errors
     ///
@@ -387,7 +406,8 @@ impl CoreApi {
         &self,
         relative_path: Option<&str>,
         raw_source: &str,
-    ) -> Result<Option<NomDiagnostic>, CoreError> {
-        self.vault()?.validate_raw_nom(relative_path, raw_source)
+    ) -> Result<RawNomValidation, CoreError> {
+        self.vault()?
+            .validate_raw_nom(relative_path, raw_source, &self.rulesets)
     }
 }

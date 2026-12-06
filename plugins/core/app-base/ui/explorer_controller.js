@@ -6,10 +6,10 @@
  */
 
 import {
-    cloneDocument,
+    cloneNomFile,
     computeHeadingNumbers,
     extractTitleFromRelativePath,
-    validateDocumentFilenameTitle,
+    validateEntityFilenameTitle,
 } from "./editor_model.js";
 import {
     cancelInlineFileRename,
@@ -25,27 +25,33 @@ import {
 } from "./file_actions.js";
 import { inlineToPlainText } from "./inline.js";
 import {
+    getBlockFieldString,
+    instantiateTemplateRequest,
+    scaffoldEntityRequest,
+} from "./nom_ast_helpers.js";
+import {
     formatBlockTypeLabel,
     renderBacklinks,
     renderBlockOutline,
-    renderDocumentList,
+    renderEntityList,
     renderOutgoingLinks,
     renderQuickSwitcherList,
     renderVaultFileTree,
 } from "./views.js";
+import { syncSearchDirectiveFilters } from "./workspace_dom.js";
 import {
-    filterQuickSwitcherDocuments,
+    filterQuickSwitcherEntities,
     focusAndPlaceCaret,
     formatErrorMessage,
-    populateTemplateSelect,
+    populateEntityCreateSelect,
 } from "./workspace_helpers.js";
 import {
-    allocateUntitledDocumentPath,
+    allocateUntitledEntityPath,
     buildVaultFileTree,
     collectAncestorFolders,
     collectFolderPaths,
     getActiveTab,
-    openDocumentInWorkspace,
+    openEntityInWorkspace,
     setActiveTabEditMode,
     setActiveTabRawMode,
 } from "./workspace_model.js";
@@ -80,16 +86,18 @@ export function createExplorerController(runtime, controllers) {
         createEmptyFileInFolder: (folderPath = "") =>
             createEmptyFileInFolder(runtime, controllers, folderPath),
         createFolderPath: (rawFolderPath) => createFolderPath(runtime, controllers, rawFolderPath),
-        handleCreateDocumentSubmit: (event) =>
-            handleCreateDocumentSubmit(runtime, controllers, event),
-        handleMoveDocumentSubmit: (event, paneId) =>
-            handleMoveDocumentSubmit(runtime, controllers, event, paneId),
+        createFromTemplate: (templateDetail, paneId) =>
+            createFromTemplate(runtime, controllers, templateDetail, paneId),
+        handleCreateEntitySubmit: (event) =>
+            handleCreateEntitySubmit(runtime, controllers, event),
+        handleMoveEntitySubmit: (event, paneId) =>
+            handleMoveEntitySubmit(runtime, controllers, event, paneId),
         moveFileToFolder: (sourceRelativePath, targetFolderPath) =>
             moveFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath),
         moveVaultFileToPath: (oldRelativePath, newRelativePath, options = {}) =>
             moveVaultFileToPath(runtime, controllers, oldRelativePath, newRelativePath, options),
-        openCreateDrawer: (templatePreset = "", folderPrefix = "") =>
-            openCreateDrawer(runtime, templatePreset, folderPrefix),
+        openCreateDrawer: (preset = "entity:document", folderPrefix = "") =>
+            openCreateDrawer(runtime, preset, folderPrefix),
         openFolderDrawer: (folderPrefix = "") => openFolderDrawer(runtime, folderPrefix),
         openQuickSwitcher: () => openQuickSwitcher(runtime, controllers),
         rebuildLookupAndSelectors: () => rebuildLookupAndSelectors(runtime, controllers),
@@ -104,6 +112,7 @@ export function createExplorerController(runtime, controllers) {
         startInlineFolderRename: (folderPath) =>
             startInlineFolderRename(runtime, controllers, folderPath),
         syncRightPanelViews: () => syncRightPanelViews(runtime, controllers),
+        syncSearchFilters: () => syncSearchFilters(runtime, controllers),
         toggleCollapseAllFolders: () => toggleCollapseAllFolders(runtime, controllers),
         toggleFolderCollapsed: (folderPath) =>
             toggleFolderCollapsed(runtime, controllers, folderPath),
@@ -112,7 +121,7 @@ export function createExplorerController(runtime, controllers) {
 }
 
 /**
- * Queries the backend document list using the active Search panel input and kind filter.
+ * Queries the backend entity list using the active Search panel input and directive filter.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
@@ -125,17 +134,18 @@ async function applySearchAndFilter(runtime, controllers) {
     try {
         const searchQuery = searchElements.searchInput.value.trim();
         const filter = {
-            kind: runtime.state.filterKind === "all" ? null : runtime.state.filterKind,
+            directive:
+                runtime.state.filterDirective === "all" ? null : runtime.state.filterDirective,
             searchQuery: searchQuery.length > 0 ? searchQuery : null,
         };
-        const filtered = await runtime.transport.listDocuments(filter);
+        const filtered = await runtime.transport.listEntities(filter);
         const focusedPane = runtime.getFocusedPane();
-        renderDocumentList(
+        renderEntityList(
             searchElements.searchResultsList,
             filtered,
-            focusedPane.activeDetail?.document?.id ?? null,
-            (documentId, openInNewTab) => {
-                void controllers.navigation.openDocumentById(documentId, null, {
+            focusedPane.activeDetail?.file.entity.id ?? null,
+            (entityId, openInNewTab) => {
+                void controllers.navigation.openEntityById(entityId, null, {
                     inNewTab: openInNewTab,
                 });
             }
@@ -208,59 +218,117 @@ async function copyPlainText(runtime, controllers, text, label = "text") {
  * @returns {Promise<void>}
  */
 async function createEmptyFileInFolder(runtime, controllers, folderPath = "") {
-    const { elements, shell, state, transport } = runtime;
+    const { elements, state, transport } = runtime;
     const targetPane = runtime.getFocusedPane();
     if (!(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
         return;
     }
-    const relativePath = allocateUntitledDocumentPath(state.allDocuments, folderPath);
+    const relativePath = allocateUntitledEntityPath(state.allEntities, folderPath);
+    const title = extractTitleFromRelativePath(relativePath);
+    const request = scaffoldEntityRequest(state.activeSchema, "document", title, relativePath);
     try {
-        const created = await transport.createDocument({
-            kind: "note",
-            relativePath,
-            templateId: null,
-            title: extractTitleFromRelativePath(relativePath),
-        });
+        const created = await transport.createEntity(request);
         if (elements.files) {
             elements.files.createDocDrawer.hidden = true;
             elements.files.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
             elements.files.createFolderDrawer.hidden = true;
             elements.files.explorerNewFolderButton.setAttribute("aria-expanded", "false");
         }
-        shell.activateViewport("nom-workspace");
-        openDocumentInWorkspace(state.workspace, created.document.id, {
-            blockId: null,
-            paneId: targetPane.paneId,
-        });
-        setActiveTabEditMode(state.workspace, true, targetPane.paneId);
-        setActiveTabRawMode(state.workspace, false, targetPane.paneId);
-
-        targetPane.activeDetail = created;
-        targetPane.activeInvalidNom = null;
-        targetPane.activeNomDiagnostic = null;
-        targetPane.activeVaultFile = null;
-        targetPane.rawTextEditor = null;
-        controllers.renderer.disposeActivePluginHost(targetPane.paneId);
-        controllers.save.clearRawValidationTimer(targetPane.paneId);
-        targetPane.draftDocument = cloneDocument(created.document);
-        targetPane.draftTitle = created.title || extractTitleFromRelativePath(created.relativePath);
-        targetPane.inlineOriginDocument = cloneDocument(created.document);
-        targetPane.inlineAutoSaved = false;
-        state.stats = created.stats;
-        targetPane.editMode = true;
-        targetPane.rawMode = false;
-        targetPane.inlineTarget = { kind: "title" };
-        uncollapseAncestorFolders(state, created.relativePath);
-        await controllers.save.refreshCatalogAndStats();
-        controllers.save.refreshStatsBar();
-        controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
-            focusInlineTarget: true,
-            syncRawText: true,
+        await mountNewlyCreatedEntity(runtime, controllers, targetPane, created, {
+            focusTitle: true,
         });
         controllers.save.setNotice(`Created empty file ${created.relativePath}.`, "success");
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
+}
+
+/**
+ * Instantiates a new entity from `templateDetail` per `STRAT-DOC-008` in `app-base` and opens it in Edit mode.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {EntityDetail} templateDetail Loaded template entity detail.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+async function createFromTemplate(runtime, controllers, templateDetail, paneId) {
+    const { state, transport } = runtime;
+    const targetPane = runtime.getPane(paneId);
+    if (!(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
+        return;
+    }
+    const relativePath = allocateUntitledEntityPath(state.allEntities, "");
+    const title = extractTitleFromRelativePath(relativePath);
+    const request = instantiateTemplateRequest(
+        templateDetail,
+        state.activeSchema,
+        title,
+        relativePath
+    );
+    try {
+        const created = await transport.createEntity(request);
+        await mountNewlyCreatedEntity(runtime, controllers, targetPane, created, {
+            focusTitle: true,
+        });
+        controllers.save.setNotice(
+            `Created ${created.relativePath} from template ${templateDetail.title || templateDetail.file.entity.id}.`,
+            "success"
+        );
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Activates and renders a newly created `.nom` entity in `targetPane`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {import("./workspace_model.js").AppBasePaneRuntime} targetPane Destination viewport pane.
+ * @param {EntityDetail} created Created entity detail returned by core.
+ * @param {{ focusTitle: boolean }} options Focus preference after creation.
+ * @returns {Promise<void>}
+ */
+async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created, options) {
+    const { shell, state } = runtime;
+    shell.activateViewport("nom-workspace");
+    openEntityInWorkspace(state.workspace, created.file.entity.id, {
+        blockId: null,
+        paneId: targetPane.paneId,
+    });
+    setActiveTabEditMode(state.workspace, true, targetPane.paneId);
+    setActiveTabRawMode(state.workspace, false, targetPane.paneId);
+
+    targetPane.activeDetail = created;
+    targetPane.activeInvalidNom = null;
+    targetPane.activeNomDiagnostic = null;
+    targetPane.activeLayer2Validation = created.validation ?? null;
+    targetPane.activeRulesetErrors = created.rulesetErrors ?? [];
+    targetPane.activeVaultFile = null;
+    targetPane.rawTextEditor = null;
+    controllers.renderer.disposeActivePluginHost(targetPane.paneId);
+    controllers.save.clearRawValidationTimer(targetPane.paneId);
+    targetPane.draftFile = cloneNomFile(created.file);
+    targetPane.draftTitle = options.focusTitle
+        ? created.title || extractTitleFromRelativePath(created.relativePath)
+        : null;
+    targetPane.inlineOriginFile = cloneNomFile(created.file);
+    targetPane.inlineAutoSaved = false;
+    state.stats = created.stats;
+    targetPane.editMode = true;
+    targetPane.rawMode = false;
+    const firstBlock = created.file.entity.blocks[0] ?? null;
+    targetPane.inlineTarget = options.focusTitle
+        ? { kind: "title" }
+        : firstBlock
+          ? { blockId: firstBlock.id, focusHint: null, kind: "block" }
+          : null;
+    uncollapseAncestorFolders(state, created.relativePath);
+    await controllers.save.refreshCatalogAndStats();
+    controllers.save.refreshStatsBar();
+    controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
+        focusInlineTarget: true,
+        syncRawText: true,
+    });
 }
 
 /**
@@ -293,60 +361,53 @@ async function createFolderPath(runtime, controllers, rawFolderPath) {
 }
 
 /**
- * Handles submission of the left-panel Create Document / Template drawer form in the focused pane.
+ * Handles submission of the left-panel Create Entity / Template drawer form in the focused pane.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {SubmitEvent} event Form submit event.
  * @returns {Promise<void>}
  */
-async function handleCreateDocumentSubmit(runtime, controllers, event) {
-    const { elements, shell, state, transport } = runtime;
+async function handleCreateEntitySubmit(runtime, controllers, event) {
+    const { elements, state, transport } = runtime;
     event.preventDefault();
     const targetPane = runtime.getFocusedPane();
     if (!elements.files || !(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
         return;
     }
-    const resolved = resolveCreateDocumentInputs(runtime, controllers);
+    const resolved = resolveCreateEntityInputs(runtime, controllers);
     if (resolved === null) {
         return;
     }
     try {
-        const created = await transport.createDocument(resolved);
+        /** @type {CreateEntityRequest} */
+        let request;
+        if (resolved.selection.startsWith("template:")) {
+            const templateId = resolved.selection.slice("template:".length);
+            const templateDetail = await transport.getEntity(templateId);
+            request = instantiateTemplateRequest(
+                templateDetail,
+                state.activeSchema,
+                resolved.title,
+                resolved.relativePath
+            );
+        } else {
+            const directive = resolved.selection.startsWith("entity:")
+                ? resolved.selection.slice("entity:".length)
+                : "document";
+            request = scaffoldEntityRequest(
+                state.activeSchema,
+                directive,
+                resolved.title,
+                resolved.relativePath
+            );
+        }
+        const created = await transport.createEntity(request);
         elements.files.createTitleInput.value = "";
         elements.files.createPathInput.value = "";
         elements.files.createDocDrawer.hidden = true;
         elements.files.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
-        shell.activateViewport("nom-workspace");
-        openDocumentInWorkspace(state.workspace, created.document.id, {
-            blockId: null,
-            paneId: targetPane.paneId,
-        });
-        setActiveTabEditMode(state.workspace, true, targetPane.paneId);
-        setActiveTabRawMode(state.workspace, false, targetPane.paneId);
-        targetPane.activeDetail = created;
-        targetPane.activeInvalidNom = null;
-        targetPane.activeNomDiagnostic = null;
-        targetPane.activeVaultFile = null;
-        targetPane.rawTextEditor = null;
-        controllers.renderer.disposeActivePluginHost(targetPane.paneId);
-        controllers.save.clearRawValidationTimer(targetPane.paneId);
-        targetPane.draftDocument = cloneDocument(created.document);
-        targetPane.draftTitle = null;
-        targetPane.inlineOriginDocument = cloneDocument(created.document);
-        targetPane.inlineAutoSaved = false;
-        state.stats = created.stats;
-        targetPane.editMode = true;
-        targetPane.rawMode = false;
-        const firstBlock = created.document.blocks[0] ?? null;
-        targetPane.inlineTarget = firstBlock
-            ? { blockId: firstBlock.id, focusHint: null, kind: "block" }
-            : null;
-        uncollapseAncestorFolders(state, created.relativePath);
-        await controllers.save.refreshCatalogAndStats();
-        controllers.save.refreshStatsBar();
-        controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
-            focusInlineTarget: true,
-            syncRawText: true,
+        await mountNewlyCreatedEntity(runtime, controllers, targetPane, created, {
+            focusTitle: false,
         });
         controllers.save.setNotice(`Created ${created.relativePath}.`, "success");
     } catch (error) {
@@ -355,14 +416,14 @@ async function handleCreateDocumentSubmit(runtime, controllers, event) {
 }
 
 /**
- * Handles submission of `paneId`'s viewport Move / Rename path form while preserving the stable document ID.
+ * Handles submission of `paneId`'s viewport Move / Rename path form while preserving the stable entity ID.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {SubmitEvent} event Form submit event.
  * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<void>}
  */
-async function handleMoveDocumentSubmit(runtime, controllers, event, paneId) {
+async function handleMoveEntitySubmit(runtime, controllers, event, paneId) {
     const pane = runtime.getPane(paneId);
     const { state, transport } = runtime;
     event.preventDefault();
@@ -374,15 +435,15 @@ async function handleMoveDocumentSubmit(runtime, controllers, event, paneId) {
         return;
     }
     try {
-        const moved = await transport.moveDocument(
-            pane.activeDetail.document.id,
+        const moved = await transport.moveEntity(
+            pane.activeDetail.file.entity.id,
             pane.viewport.movePathInput.value.trim()
         );
         pane.activeDetail = moved;
-        pane.draftDocument = cloneDocument(moved.document);
+        pane.draftFile = cloneNomFile(moved.file);
         pane.draftTitle = null;
         pane.inlineTarget = null;
-        pane.inlineOriginDocument = null;
+        pane.inlineOriginFile = null;
         pane.inlineAutoSaved = false;
         state.stats = moved.stats;
         pane.viewport.moveFileForm.hidden = true;
@@ -390,9 +451,9 @@ async function handleMoveDocumentSubmit(runtime, controllers, event, paneId) {
         await controllers.save.refreshCatalogAndStats();
         controllers.save.refreshStatsBar();
         controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
-        controllers.save.syncSiblingPaneAfterDocumentSave(pane, moved);
+        controllers.save.syncSiblingPaneAfterEntitySave(pane, moved);
         controllers.save.setNotice(
-            `Moved file to ${moved.relativePath}. Stable ID ${moved.document.id} and all interlinks preserved.`,
+            `Moved file to ${moved.relativePath}. Stable ID ${moved.file.entity.id} and all interlinks preserved.`,
             "success"
         );
     } catch (error) {
@@ -401,12 +462,12 @@ async function handleMoveDocumentSubmit(runtime, controllers, event, paneId) {
 }
 
 /**
- * Opens the left-panel Create Document drawer with optional template and folder presets.
+ * Opens the left-panel Create Entity drawer with optional entity/template preset and folder prefix.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {string} templatePreset Optional template ID or `__new_template__`.
+ * @param {string} preset Optional preset (`"entity:<directive>"` or `"template:<id>"`).
  * @param {string} folderPrefix Optional relative folder prefix.
  */
-function openCreateDrawer(runtime, templatePreset = "", folderPrefix = "") {
+function openCreateDrawer(runtime, preset = "entity:document", folderPrefix = "") {
     runtime.shell.activatePanelView("left", "files");
     const filesElements = runtime.elements.files;
     if (!filesElements) {
@@ -416,7 +477,9 @@ function openCreateDrawer(runtime, templatePreset = "", folderPrefix = "") {
     filesElements.explorerNewFolderButton.setAttribute("aria-expanded", "false");
     filesElements.createDocDrawer.hidden = false;
     filesElements.toggleCreateDrawerButton.setAttribute("aria-expanded", "true");
-    filesElements.createTemplateSelect.value = templatePreset || "";
+    if (preset) {
+        filesElements.createTemplateSelect.value = preset;
+    }
     filesElements.createPathInput.value = folderPrefix ? `${folderPrefix}/` : "";
     focusAndPlaceCaret(filesElements.createTitleInput);
 }
@@ -457,29 +520,31 @@ function openQuickSwitcher(runtime, controllers) {
 }
 
 /**
- * Rebuilds the `documentLookup` map, nested file tree model, template dropdown, and explorer view.
+ * Rebuilds the `entityLookup` map, nested file tree model, create-entity dropdown, search filters, and explorer view.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  */
 function rebuildLookupAndSelectors(runtime, controllers) {
     const { documentObject, elements, state } = runtime;
     const lookup = new Map();
-    for (const summary of state.allDocuments) {
+    for (const summary of state.allEntities) {
         lookup.set(summary.id, summary);
     }
-    state.documentLookup = lookup;
+    state.entityLookup = lookup;
     state.fileTree = buildVaultFileTree(
-        state.allDocuments,
+        state.allEntities,
         state.vaultFolders,
         state.vaultFiles
     );
     if (elements.files) {
-        populateTemplateSelect(
+        populateEntityCreateSelect(
             documentObject,
             elements.files.createTemplateSelect,
-            state.allDocuments
+            state.activeSchema,
+            state.allEntities
         );
     }
+    syncSearchFilters(runtime, controllers);
     renderFileTree(runtime, controllers);
 }
 
@@ -499,7 +564,7 @@ function renderFileTree(runtime, controllers) {
         filesElements.documentList,
         state.fileTree,
         {
-            activeDocumentId: focusedPane.activeDetail?.document?.id ?? null,
+            activeEntityId: focusedPane.activeDetail?.file.entity.id ?? null,
             activeInvalidNomPath: focusedPane.activeInvalidNom?.relativePath ?? null,
             activeVaultFilePath: focusedPane.activeVaultFile?.relativePath ?? null,
             collapsedFolders: state.collapsedFolders,
@@ -531,8 +596,8 @@ function renderFileTree(runtime, controllers) {
                     options
                 );
             },
-            onSelectDocument: (documentId, openInNewTab) => {
-                void controllers.navigation.openDocumentById(documentId, null, {
+            onSelectEntity: (entityId, openInNewTab) => {
+                void controllers.navigation.openEntityById(entityId, null, {
                     inNewTab: openInNewTab,
                 });
             },
@@ -579,12 +644,12 @@ function renderFileTree(runtime, controllers) {
 }
 
 /**
- * Validates and resolves payload fields from the Create Document drawer inputs.
+ * Validates and resolves payload fields from the Create Entity drawer inputs.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @returns {{ kind: string, relativePath: string | null, templateId: string | null, title: string } | null}
+ * @returns {{ relativePath: string | null, selection: string, title: string } | null}
  */
-function resolveCreateDocumentInputs(runtime, controllers) {
+function resolveCreateEntityInputs(runtime, controllers) {
     const filesElements = runtime.elements.files;
     const rawTitle = filesElements.createTitleInput.value.trim();
     const rawRelativePath = filesElements.createPathInput.value.trim();
@@ -593,7 +658,7 @@ function resolveCreateDocumentInputs(runtime, controllers) {
     let resolvedTitle = rawTitle;
 
     if (!hasFullExplicitPath) {
-        const titleCheck = validateDocumentFilenameTitle(rawTitle);
+        const titleCheck = validateEntityFilenameTitle(rawTitle);
         if (!titleCheck.valid) {
             controllers.save.setNotice(titleCheck.message, "error");
             return null;
@@ -604,13 +669,10 @@ function resolveCreateDocumentInputs(runtime, controllers) {
         }
     }
 
-    const selectedTemplate = filesElements.createTemplateSelect.value;
-    const isNewTemplate = selectedTemplate === "__new_template__";
-    const templateId = selectedTemplate && !isNewTemplate ? selectedTemplate : null;
+    const selection = filesElements.createTemplateSelect.value || "entity:document";
     return {
-        kind: isNewTemplate ? "template" : "note",
         relativePath: resolvedRelativePath,
-        templateId,
+        selection,
         title: resolvedTitle,
     };
 }
@@ -634,10 +696,10 @@ function scrollToBlock(runtime, blockId, paneId) {
 }
 
 /**
- * Updates the right-panel incoming Backlinks list and count badge from the focused pane's document.
+ * Updates the right-panel incoming Backlinks list and count badge from the focused pane's entity.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {DocumentDetail | null} detail Focused pane document detail record.
+ * @param {EntityDetail | null} detail Focused pane entity detail record.
  */
 function syncBacklinksView(runtime, controllers, detail) {
     const backlinksElements = runtime.elements.backlinks;
@@ -651,7 +713,7 @@ function syncBacklinksView(runtime, controllers, detail) {
             ? allBacklinks
             : allBacklinks.filter(
                   (entry) =>
-                      String(entry.sourceTitlePlain || entry.sourceDocumentId)
+                      String(entry.sourceTitlePlain || entry.sourceEntityId)
                           .toLowerCase()
                           .includes(needle) ||
                       String(entry.sourceRelativePath ?? "").toLowerCase().includes(needle)
@@ -667,10 +729,10 @@ function syncBacklinksView(runtime, controllers, detail) {
 }
 
 /**
- * Updates the right-panel Outgoing Interlinks list and count badge from the focused pane's document.
+ * Updates the right-panel Outgoing Interlinks list and count badge from the focused pane's entity.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {DocumentDetail | null} detail Focused pane document detail record.
+ * @param {EntityDetail | null} detail Focused pane entity detail record.
  */
 function syncOutgoingLinksView(runtime, controllers, detail) {
     const outgoingElements = runtime.elements.outgoing;
@@ -684,7 +746,7 @@ function syncOutgoingLinksView(runtime, controllers, detail) {
             ? allOutgoing
             : allOutgoing.filter(
                   (entry) =>
-                      String(entry.targetTitlePlain || entry.targetDocumentId)
+                      String(entry.targetTitlePlain || entry.targetEntityId)
                           .toLowerCase()
                           .includes(needle) ||
                       String(entry.sourceField ?? "").toLowerCase().includes(needle)
@@ -700,7 +762,7 @@ function syncOutgoingLinksView(runtime, controllers, detail) {
 }
 
 /**
- * Updates the right-panel Blocks Outline list and count badge from the focused pane's document.
+ * Updates the right-panel Blocks Outline list and count badge from the focused pane's entity.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {import("./workspace_model.js").AppBasePaneRuntime} focusedPane Currently focused viewport pane.
@@ -712,7 +774,9 @@ function syncOutlineView(runtime, controllers, focusedPane) {
     }
     const detail = focusedPane.activeDetail;
     const allBlocks =
-        detail === null ? [] : focusedPane.draftDocument?.blocks ?? detail.document.blocks;
+        detail === null
+            ? []
+            : focusedPane.draftFile?.entity.blocks ?? detail.file.entity.blocks;
     const headingNumbers = computeHeadingNumbers(allBlocks);
     const needle = runtime.state.outlineFilter.trim().toLowerCase();
     const filtered =
@@ -720,13 +784,13 @@ function syncOutlineView(runtime, controllers, focusedPane) {
             ? allBlocks
             : allBlocks.filter((block) => {
                   const headingPlain =
-                      block.type === "heading"
-                          ? inlineToPlainText(block.text ?? "").toLowerCase()
+                      block.directive === "heading"
+                          ? inlineToPlainText(getBlockFieldString(block, "text", "")).toLowerCase()
                           : "";
                   const headingNumber = (headingNumbers.get(block.id) ?? "").toLowerCase();
                   return (
                       String(block.id ?? "").toLowerCase().includes(needle) ||
-                      String(block.type ?? "").toLowerCase().includes(needle) ||
+                      String(block.directive ?? "").toLowerCase().includes(needle) ||
                       formatBlockTypeLabel(block).toLowerCase().includes(needle) ||
                       headingPlain.includes(needle) ||
                       headingNumber.includes(needle)
@@ -758,6 +822,36 @@ function syncRightPanelViews(runtime, controllers) {
     syncBacklinksView(runtime, controllers, focusedPane.activeDetail);
     syncOutgoingLinksView(runtime, controllers, focusedPane.activeDetail);
     syncOutlineView(runtime, controllers, focusedPane);
+}
+
+/**
+ * Synchronizes the dynamic Search directive filter bar from `state.activeSchema`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function syncSearchFilters(runtime, controllers) {
+    const searchElements = runtime.elements.search;
+    if (!searchElements?.filterRow) {
+        return;
+    }
+    const { documentObject, state } = runtime;
+    const validDirectives = new Set(
+        (state.activeSchema?.entityRules ?? []).map((rule) => rule.directive)
+    );
+    if (state.filterDirective !== "all" && !validDirectives.has(state.filterDirective)) {
+        state.filterDirective = "all";
+    }
+    syncSearchDirectiveFilters(
+        documentObject,
+        searchElements.filterRow,
+        state.activeSchema,
+        state.filterDirective,
+        (directive) => {
+            state.filterDirective = directive;
+            syncSearchFilters(runtime, controllers);
+            void applySearchAndFilter(runtime, controllers);
+        }
+    );
 }
 
 /**
@@ -854,8 +948,8 @@ function updateCollapseFoldersButton(runtime) {
 function updateQuickSwitcherList(runtime, controllers) {
     const { elements, state } = runtime;
     const query = elements.quickSwitcher.quickSwitcherInput.value ?? "";
-    state.quickSwitcherCandidates = filterQuickSwitcherDocuments(
-        state.allDocuments,
+    state.quickSwitcherCandidates = filterQuickSwitcherEntities(
+        state.allEntities,
         query,
         QUICK_SWITCHER_LIMIT
     );
@@ -867,9 +961,9 @@ function updateQuickSwitcherList(runtime, controllers) {
         elements.quickSwitcher.quickSwitcherList,
         state.quickSwitcherCandidates,
         state.quickSwitcherIndex,
-        (documentId, openInNewTab) => {
+        (entityId, openInNewTab) => {
             closeQuickSwitcher(runtime);
-            void controllers.navigation.openDocumentById(documentId, null, {
+            void controllers.navigation.openEntityById(entityId, null, {
                 inNewTab: openInNewTab,
             });
         }

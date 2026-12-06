@@ -6,16 +6,16 @@
  */
 
 /**
- * Creates a zeroed VaultStats fixture matching the CoreApi DTO contract.
- * @returns {{ blockCount: number, brokenLinkCount: number, documentCount: number, linkCount: number, templateCount: number }}
+ * Creates a zeroed IndexStats fixture matching the CoreApi DTO contract.
+ * @returns {{ blockCount: number, brokenLinkCount: number, entityCount: number, entityCountsByDirective: Record<string, number>, linkCount: number }}
  */
 export function createEmptyVaultStats() {
     return {
         blockCount: 0,
         brokenLinkCount: 0,
-        documentCount: 0,
+        entityCount: 0,
+        entityCountsByDirective: {},
         linkCount: 0,
-        templateCount: 0,
     };
 }
 
@@ -48,6 +48,14 @@ export function createSkeletonTransport(overrides = {}) {
         async closeWindow() {
             windowCalls.push("close");
             return null;
+        },
+        async getActiveSchema() {
+            return {
+                blockRules: [],
+                entityRules: [],
+                rulesets: [],
+                subBlockRules: [],
+            };
         },
         async getConfig() {
             return {
@@ -97,7 +105,7 @@ export function createSkeletonTransport(overrides = {}) {
         },
         async openVault(rawPath) {
             return {
-                documents: [],
+                entities: [],
                 files: [],
                 folders: [],
                 stats: createEmptyVaultStats(),

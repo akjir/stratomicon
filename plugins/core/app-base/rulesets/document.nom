@@ -1,0 +1,239 @@
+NOM 1.0.0
+
+ruleset 4dOcRmRs01 2026-12-06T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace core
+    description "Core STRAT-DOC 0.1.0 schema defining document, template, and default building blocks."
+
+    entity_rule ent-document 2026-12-06T00:00:00Z {
+        directive document
+        description "Open structured knowledge document entity with filename-stem title."
+        blocks open
+        unknown_blocks preserve
+        unknown_fields preserve
+        max_blocks 512
+        max_stmts 544
+        field doc-spec {
+            name doc_spec
+            cardinality 1 1
+            description "STRAT-DOC entity schema version."
+            arg 1 {
+                type enum
+                values 0.1.0
+                default 0.1.0
+            }
+        }
+        field template {
+            name template
+            cardinality 0 1
+            description "Optional Base62 entity ID of the template that instantiated this document."
+            arg 1 {
+                type entity_id
+            }
+        }
+        field tags {
+            name tags
+            cardinality 0 1
+            description "Optional ordered document tags."
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 1 64
+            }
+        }
+    }
+
+    entity_rule ent-template 2026-12-06T00:00:00Z {
+        directive template
+        description "Reusable open entity template defining starter fields and building blocks."
+        blocks open
+        unknown_blocks preserve
+        unknown_fields preserve
+        max_blocks 512
+        max_stmts 544
+        field template-spec {
+            name template_spec
+            cardinality 1 1
+            description "STRAT-DOC template schema version."
+            arg 1 {
+                type enum
+                values 0.1.0
+                default 0.1.0
+            }
+        }
+        field target-entity {
+            name target_entity
+            cardinality 0 1
+            description "Target root entity directive produced when instantiating this template."
+            arg 1 {
+                type ident
+                length 1 64
+                default document
+            }
+        }
+        field description {
+            name description
+            cardinality 0 1
+            description "Optional plain-text summary of this template."
+            arg 1 {
+                type string
+                length 1 512
+            }
+        }
+        field tags {
+            name tags
+            cardinality 0 1
+            description "Optional starter tags copied into instantiated entities."
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 1 64
+            }
+        }
+    }
+
+    block_rule blk-text 2026-12-06T00:00:00Z {
+        directive text
+        applies_to document template
+        description "Rich-text paragraph building block."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 16
+        field body {
+            name body
+            cardinality 1 1
+            description "Paragraph content supporting bold, italic, code, and canonical interlinks."
+            arg 1 {
+                type string
+                default ""
+            }
+        }
+    }
+
+    block_rule blk-heading 2026-12-06T00:00:00Z {
+        directive heading
+        applies_to document template
+        description "Structural section heading block (H1 to H6) with optional H1 to H3 decimal numbering."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 16
+        field level {
+            name level
+            cardinality 1 1
+            description "Heading level from 1 (H1) through 6 (H6)."
+            arg 1 {
+                type int
+                range 1 6
+                default 2
+            }
+        }
+        field text {
+            name text
+            cardinality 1 1
+            description "Heading text supporting inline formatting and interlinks."
+            arg 1 {
+                type string
+                length 0 1024
+                default ""
+            }
+        }
+        field numbered {
+            name numbered
+            cardinality 0 1
+            description "Enables hierarchical decimal numbering for H1 to H3."
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+        field continuous {
+            name continuous
+            cardinality 0 1
+            description "Continues numbering from preceding headings when true; resets to 1 when false."
+            arg 1 {
+                type bool
+                default true
+            }
+        }
+    }
+
+    block_rule blk-properties 2026-12-06T00:00:00Z {
+        directive properties
+        applies_to document template
+        description "Ordered unique key-value metadata block."
+        sub_blocks closed
+        max_stmts 256
+        any_field entry {
+            cardinality 0 256
+            unique_keys true
+            description "Named property entry whose value supports inline formatting and interlinks."
+            arg 1 {
+                type string
+                default ""
+            }
+        }
+    }
+
+    block_rule blk-checklist 2026-12-06T00:00:00Z {
+        directive checklist
+        applies_to document template
+        description "Ordered checkable item list block."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 256
+        field item {
+            name item
+            cardinality 0 256
+            description "Single checkable item pairing completion state with inline-formatted text."
+            arg 1 {
+                type bool
+                default false
+            }
+            arg 2 {
+                type string
+                default ""
+            }
+        }
+    }
+
+    block_rule blk-callout 2026-12-06T00:00:00Z {
+        directive callout
+        applies_to document template
+        description "Highlighted callout block with semantic tone, optional heading, and body."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 16
+        field tone {
+            name tone
+            cardinality 1 1
+            description "Semantic tone (info, note, or warn)."
+            arg 1 {
+                type enum
+                values info note warn
+                default info
+            }
+        }
+        field heading {
+            name heading
+            cardinality 0 1
+            description "Optional callout heading."
+            arg 1 {
+                type string
+                length 0 512
+                default ""
+            }
+        }
+        field body {
+            name body
+            cardinality 1 1
+            description "Callout body supporting inline formatting and interlinks."
+            arg 1 {
+                type string
+                default ""
+            }
+        }
+    }
+}

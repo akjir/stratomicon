@@ -14,6 +14,7 @@ pub mod error;
 pub mod file_routing;
 pub mod manifest;
 pub mod manifest_types;
+pub mod nom_routing;
 pub mod package;
 pub mod registry;
 pub mod security;
@@ -31,12 +32,15 @@ pub use crate::classifier::{
 pub use crate::error::PluginError;
 pub use crate::manifest::{
     is_valid_custom_element_tag, is_valid_plugin_identifier, normalize_plugin_relative_path,
-    parse_plugin_manifest, validate_manifest_runtime_path, ConfigSectionSpec, ConfigTierPolicy,
-    FileHandlerMode, FileHandlerSpec, PluginManifest, PluginOrigin, PluginPermission,
-    RulesetDeclSpec, UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec, WasmDependencyMode, WasmMode,
-    WasmSpec, DEFAULT_HANDLER_PRIORITY, DEFAULT_UI_SLOT_ORDER, MAX_MANIFEST_BYTES,
-    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPTH, MAX_MANIFEST_FILE_HANDLERS,
-    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_RULESET_FILE_BYTES, PLUGIN_SPEC_VERSION,
+    parse_plugin_manifest, validate_manifest_runtime_path, validate_vault_seed_target_path,
+    BlockHandlerSpec, ConfigSectionSpec, ConfigTierPolicy, EntityHandlerSpec, FileHandlerMode,
+    FileHandlerSpec, PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, UiRegion,
+    UiSlotAlignment, UiSlotSpec, UiSpec, VaultSeedSpec, WasmDependencyMode, WasmMode, WasmSpec,
+    DEFAULT_HANDLER_PRIORITY, DEFAULT_UI_SLOT_ORDER, MAX_MANIFEST_BLOCK_HANDLERS,
+    MAX_MANIFEST_BYTES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPTH,
+    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_HANDLER_TARGETS,
+    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_RULESET_FILE_BYTES,
+    MAX_SEED_FILE_BYTES, PLUGIN_SPEC_VERSION,
 };
 pub use crate::package::{
     compute_directory_package_sha256, has_nomp_extension, NompArchive, PluginPackageFormat,
@@ -44,9 +48,10 @@ pub use crate::package::{
     PLUGIN_PACKAGE_MIME_TYPE,
 };
 pub use crate::registry::{
-    ActivePluginRuleset, CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry,
-    FileHandlerCandidate, PluginDescriptor, PluginRegistry, RejectedCorePlugin,
-    ResolvedFileHandler, StagedExternalPlugins, MAX_REGISTERED_PLUGINS, PLUGIN_MANIFEST_FILE_NAME,
+    ActiveCoreVaultSeed, ActivePluginRuleset, CorePluginLoadReport, CorePluginWhitelist,
+    CorePluginWhitelistEntry, FileHandlerCandidate, PluginDescriptor, PluginRegistry,
+    RejectedCorePlugin, ResolvedBlockHandler, ResolvedEntityHandler, ResolvedFileHandler,
+    StagedExternalPlugins, MAX_REGISTERED_PLUGINS, PLUGIN_MANIFEST_FILE_NAME,
 };
 pub use crate::security::{
     classify_risk, PluginLifecycleState, PluginStatus, PluginTrustPolicy, RiskLevel,

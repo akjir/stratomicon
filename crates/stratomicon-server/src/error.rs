@@ -204,11 +204,11 @@ impl IntoResponse for ServerError {
 const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
     match error {
         CoreError::ConfigScopeForbidden => StatusCode::FORBIDDEN,
-        CoreError::DocumentNotFound
+        CoreError::EntityNotFound
         | CoreError::FileNotFound
         | CoreError::FolderNotFound
         | CoreError::VaultNotFound => StatusCode::NOT_FOUND,
-        CoreError::DuplicateDocumentId
+        CoreError::DuplicateEntityId
         | CoreError::FolderAlreadyExists
         | CoreError::TargetPathExists
         | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
@@ -231,8 +231,9 @@ const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
         | CoreError::ConfigMaxScopesExceeded { .. }
         | CoreError::ConfigUnexpectedToken { .. }
         | CoreError::ConfigUnterminatedString { .. }
-        | CoreError::DocumentIdMismatch
         | CoreError::EmptyVaultPath
+        | CoreError::EntityDirectiveMismatch
+        | CoreError::EntityIdMismatch
         | CoreError::InvalidFileHandlerSelection
         | CoreError::InvalidFolderName
         | CoreError::InvalidIdentifier
@@ -244,21 +245,10 @@ const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
         | CoreError::InvalidRelativeVaultPath
         | CoreError::InvalidVaultName
         | CoreError::InvalidVaultPathSegment
-        | CoreError::NomControlCharacter { .. }
-        | CoreError::NomDuplicateBlockId
-        | CoreError::NomInvalidEscape { .. }
-        | CoreError::NomInvalidHeadingLevel { .. }
-        | CoreError::NomInvalidValue { .. }
-        | CoreError::NomMaxArgsExceeded { .. }
-        | CoreError::NomMaxBlocksExceeded { .. }
-        | CoreError::NomMaxDepthExceeded { .. }
-        | CoreError::NomMaxStatementsExceeded { .. }
-        | CoreError::NomMissingField { .. }
-        | CoreError::NomTokenTooLong { .. }
-        | CoreError::NomUnexpectedToken { .. }
-        | CoreError::NomUnterminatedString { .. }
+        | CoreError::NomBase(_)
         | CoreError::NullByteInVaultPath
         | CoreError::RawTextInvalidContent
+        | CoreError::SchemaValidationFailed { .. }
         | CoreError::UnsupportedFileHandlerExtension
         | CoreError::VaultMoveIntoSelf
         | CoreError::VaultNotOpen => StatusCode::BAD_REQUEST,
@@ -270,7 +260,8 @@ const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> 
     match error {
         stratomicon_core::PluginError::AssetNotFound
         | stratomicon_core::PluginError::PluginNotFound
-        | stratomicon_core::PluginError::RulesetFileNotFound { .. } => StatusCode::NOT_FOUND,
+        | stratomicon_core::PluginError::RulesetFileNotFound { .. }
+        | stratomicon_core::PluginError::SeedFileNotFound { .. } => StatusCode::NOT_FOUND,
         stratomicon_core::PluginError::DuplicatePluginId => StatusCode::CONFLICT,
         stratomicon_core::PluginError::CorePluginHashMismatch
         | stratomicon_core::PluginError::CorePluginNotWhitelisted
@@ -283,6 +274,7 @@ const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> 
         | stratomicon_core::PluginError::AssetTooLarge { .. }
         | stratomicon_core::PluginError::ManifestFileTooLarge { .. }
         | stratomicon_core::PluginError::RulesetFileTooLarge { .. }
+        | stratomicon_core::PluginError::SeedFileTooLarge { .. }
         | stratomicon_core::PluginError::WasmModuleTooLarge { .. }
         | stratomicon_core::PluginError::WasmPayloadTooLarge { .. } => {
             StatusCode::PAYLOAD_TOO_LARGE
@@ -294,6 +286,7 @@ const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> 
         }
         stratomicon_core::PluginError::InvalidArchive { .. }
         | stratomicon_core::PluginError::InvalidCommandName
+        | stratomicon_core::PluginError::InvalidDirectiveNamespace
         | stratomicon_core::PluginError::InvalidIdentifier
         | stratomicon_core::PluginError::InvalidRelativePath
         | stratomicon_core::PluginError::InvalidVersion
@@ -309,6 +302,7 @@ const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> 
         | stratomicon_core::PluginError::OriginMismatch
         | stratomicon_core::PluginError::RegistryLimitExceeded { .. }
         | stratomicon_core::PluginError::RulesetInvalidUtf8 { .. }
+        | stratomicon_core::PluginError::SeedInvalidUtf8 { .. }
         | stratomicon_core::PluginError::UnsupportedPluginSpec { .. }
         | stratomicon_core::PluginError::WasmArtifactMissing
         | stratomicon_core::PluginError::WasmNotDeclared => StatusCode::BAD_REQUEST,
@@ -358,9 +352,11 @@ mod tests {
                 "nom_file_too_large",
             ),
             (
-                ServerError::Core(CoreError::NomInvalidHeadingLevel { line: 3 }),
+                ServerError::Core(CoreError::SchemaValidationFailed {
+                    detail: "MissingRequiredField at line 3".to_owned(),
+                }),
                 StatusCode::BAD_REQUEST,
-                "nom_invalid_heading_level",
+                "schema_validation_failed",
             ),
             (
                 ServerError::ExternalOpenUnsupported,

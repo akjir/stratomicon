@@ -9,8 +9,8 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
 
 /**
  * @typedef {{
- *   documentId: string | null,
  *   editMode: boolean,
+ *   entityId: string | null,
  *   highlightedBlockId: string | null,
  *   history: Array<string>,
  *   historyIndex: number,
@@ -53,7 +53,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  */
 
 /**
- * @typedef {DocumentSummary | VaultTreeVaultFile} VaultTreeFileEntry
+ * @typedef {EntitySummary | VaultTreeVaultFile} VaultTreeFileEntry
  */
 
 /**
@@ -82,10 +82,13 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
 
 /**
  * @typedef {{
- *   activeDetail: DocumentDetail | null,
+ *   activeDetail: EntityDetail | null,
+ *   activeDisplayView: { dispose: () => void } | null,
  *   activeInvalidNom: OpenedInvalidNomFile | null,
+ *   activeLayer2Validation: ValidationReport | null,
  *   activeNomDiagnostic: NomDiagnostic | null,
  *   activePluginHost: { dispose: () => void } | null,
+ *   activeRulesetErrors: Array<CompileError>,
  *   activeVaultFile: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null,
  *   autoSaveTimerId: ReturnType<typeof setTimeout> | null,
  *   blockDragController: {
@@ -95,11 +98,13 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *     isDragging: () => boolean,
  *   } | null,
  *   container: HTMLElement | null,
+ *   displayRenderPromise: Promise<HTMLElement | null> | null,
+ *   displayRenderSeq: number,
  *   disposers: Array<() => void>,
- *   draftDocument: NomDocument | null,
+ *   draftFile: NomFile | null,
  *   draftTitle: string | null,
  *   editMode: boolean,
- *   externalChangeConflict: { deleted?: boolean, documentId?: string | null, message?: string, relativePath?: string } | null,
+ *   externalChangeConflict: { deleted?: boolean, entityId?: string | null, message?: string, relativePath?: string } | null,
  *   highlightedBlockId: string | null,
  *   inlineAutoSaved: boolean,
  *   inlineBlurState: {
@@ -111,7 +116,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *     } | null,
  *     pendingTimerId: ReturnType<typeof setTimeout> | null,
  *   },
- *   inlineOriginDocument: NomDocument | null,
+ *   inlineOriginFile: NomFile | null,
  *   inlineTarget: AppBaseInlineTarget | null,
  *   isCommittingInline: boolean,
  *   lastSavedRawSource: string,
@@ -127,7 +132,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
 
 /**
  * @typedef {{
- *   addBlock: (blockType: string, insertAfterIndex: number | null, paneId?: ViewportPaneId) => void,
+ *   addBlock: (blockDirective: string, insertAfterIndex: number | null, paneId?: ViewportPaneId) => void,
  *   applyInlineFormat: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "italic" | "link") => boolean,
  *   closeOtherTabs: (paneId: ViewportPaneId, keepTabId: string) => void,
  *   closeSplitPane: (paneId: ViewportPaneId) => void,
@@ -135,7 +140,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   copyInterlink: (token: string) => void,
  *   copyText: (text: string, label?: string) => void,
  *   createEmptyFile: (folderPath: string) => void,
- *   deleteDocument: (documentId: string) => void,
+ *   deleteEntity: (entityId: string) => void,
  *   duplicateBlock: (blockIndex: number, paneId?: ViewportPaneId) => void,
  *   formatRawSource: (paneId?: ViewportPaneId) => void,
  *   jumpToRawError: (paneId?: ViewportPaneId) => void,
@@ -144,16 +149,16 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   navigateLink: (targetId: string, blockId: string | null, paneId?: ViewportPaneId) => void,
  *   newTab: (paneId?: ViewportPaneId) => void,
  *   openCreateDrawer: (preset: string, folderPath?: string) => void,
- *   openDocument: (documentId: string, inNewTab: boolean, paneId?: ViewportPaneId) => void,
  *   openEditorSettings: () => void,
+ *   openEntity: (entityId: string, inNewTab: boolean, paneId?: ViewportPaneId) => void,
  *   openFolderDrawer: (folderPath: string) => void,
  *   openQuickSwitcher: () => void,
  *   openVaultFile: (relativePath: string, inNewTab: boolean, paneId?: ViewportPaneId) => void,
  *   rebuildIndex: () => void,
  *   removeBlock: (blockIndex: number, paneId?: ViewportPaneId) => void,
  *   revealInExplorer: (relativePath: string) => void,
- *   revertRawDocument: (paneId?: ViewportPaneId) => void,
- *   saveRawDocument: (paneId?: ViewportPaneId) => void,
+ *   revertRawEntity: (paneId?: ViewportPaneId) => void,
+ *   saveRawEntity: (paneId?: ViewportPaneId) => void,
  *   setEditMode: (editMode: boolean, paneId?: ViewportPaneId) => void,
  *   setRawMode: (rawMode: boolean, paneId?: ViewportPaneId) => void,
  *   splitPane: (sourcePaneId: ViewportPaneId, tabId?: string | null) => void,
@@ -173,9 +178,13 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   onCommitInline: () => void,
  *   onCommitInlineTags: (rawTags: string, fromBlur?: boolean) => void,
  *   onCopyDeepLink: (blockId: string) => void,
+ *   onCreateFromTemplate: (templateDetail: EntityDetail) => void,
  *   onDirtyChange: () => void,
  *   onDraftTitleChange: (nextValue: string) => void,
  *   onInlineFocusOut: (editorRoot: HTMLElement, event: FocusEvent, commitAction: () => void) => void,
+ *   onInputFile: (updatedFile: NomFile) => void,
+ *   onMutateBlock: (blockIndex: number, updatedBlock: NomBlock) => void,
+ *   onMutateFile: (updatedFile: NomFile) => void,
  *   onNavigateLink: (targetId: string, blockId: string | null) => void,
  *   onQuickDuplicateBlock: (blockIndex: number) => void,
  *   onQuickMoveBlock: (blockIndex: number, delta: number) => void,
@@ -186,28 +195,28 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   onStartInlineBlock: (blockId: string, focusHint?: { entryIndex?: number, field?: string } | null) => void,
  *   onStartInlineTags: () => void,
  *   onStartInlineTitle: () => void,
- *   onToggleChecklist: (blockIndex: number, itemIndex: number) => void,
  *   registerInlineField: (inputElement: HTMLInputElement | HTMLTextAreaElement, onValueChange: (nextValue: string) => void) => void,
  * }} AppBaseDisplayCallbacks
  */
 
 /**
  * @typedef {{
- *   allDocuments: Array<DocumentSummary>,
+ *   activeSchema: ActiveSchema | null,
+ *   allEntities: Array<EntitySummary>,
  *   backlinksFilter: string,
  *   collapsedFolders: Set<string>,
- *   documentLookup: Map<string, DocumentSummary>,
  *   editorConfig: import("./raw_editor_editing.js").EditorConfig,
+ *   entityLookup: Map<string, EntitySummary>,
  *   fileTree: VaultTreeRoot,
- *   filterKind: string,
+ *   filterDirective: string,
  *   inFlightSavePromise: Promise<unknown> | null,
  *   isCommittingRename: boolean,
  *   outgoingFilter: string,
  *   outlineFilter: string,
- *   pendingActiveDocRefresh: boolean,
+ *   pendingActiveEntityRefresh: boolean,
  *   pendingActiveFileRefresh: boolean,
  *   pendingActiveLinksRefresh: boolean,
- *   quickSwitcherCandidates: Array<DocumentSummary>,
+ *   quickSwitcherCandidates: Array<EntitySummary>,
  *   quickSwitcherIndex: number,
  *   quickSwitcherOpen: boolean,
  *   reactiveRefreshTimerId: ReturnType<typeof setTimeout> | null,
@@ -282,11 +291,12 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   copyPlainText: (text: string, label?: string) => Promise<void>,
  *   createEmptyFileInFolder: (folderPath?: string) => Promise<void>,
  *   createFolderPath: (rawFolderPath: string) => Promise<void>,
- *   handleCreateDocumentSubmit: (event: SubmitEvent) => Promise<void>,
- *   handleMoveDocumentSubmit: (event: SubmitEvent, paneId?: ViewportPaneId) => Promise<void>,
+ *   createFromTemplate: (templateDetail: EntityDetail, paneId?: ViewportPaneId) => Promise<void>,
+ *   handleCreateEntitySubmit: (event: SubmitEvent) => Promise<void>,
+ *   handleMoveEntitySubmit: (event: SubmitEvent, paneId?: ViewportPaneId) => Promise<void>,
  *   moveFileToFolder: (sourceRelativePath: string, targetFolderPath: string) => Promise<boolean>,
  *   moveVaultFileToPath: (oldRelativePath: string, newRelativePath: string, options?: { actionVerb?: string }) => Promise<boolean>,
- *   openCreateDrawer: (templatePreset?: string, folderPrefix?: string) => void,
+ *   openCreateDrawer: (preset?: string, folderPrefix?: string) => void,
  *   openFolderDrawer: (folderPrefix?: string) => void,
  *   openQuickSwitcher: () => void,
  *   rebuildLookupAndSelectors: () => void,
@@ -297,6 +307,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   startInlineFileRename: (relativePath: string) => void,
  *   startInlineFolderRename: (folderPath: string) => void,
  *   syncRightPanelViews: () => void,
+ *   syncSearchFilters: () => void,
  *   toggleCollapseAllFolders: () => void,
  *   toggleFolderCollapsed: (folderPath: string) => void,
  *   updateQuickSwitcherList: () => void,
@@ -311,20 +322,22 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   commitInlineTags: (rawTags: string, fromBlur?: boolean, paneId?: ViewportPaneId) => Promise<void>,
  *   handleCapturePointerDown: (event: MouseEvent) => void,
  *   handleCapturePointerUp: () => void,
- *   handleDisplayAddBlock: (blockType: string, insertAfterIndex?: number | null, paneId?: ViewportPaneId) => Promise<void>,
+ *   handleDisplayAddBlock: (blockDirective: string, insertAfterIndex?: number | null, paneId?: ViewportPaneId) => Promise<void>,
  *   handleInlineFocusOut: (editorRoot: HTMLElement, event: FocusEvent, commitAction: () => void, paneId?: ViewportPaneId) => void,
+ *   handleInputFile: (updatedFile: NomFile, paneId?: ViewportPaneId) => void,
+ *   handleMutateBlock: (blockIndex: number, updatedBlock: NomBlock, paneId?: ViewportPaneId) => Promise<void>,
+ *   handleMutateFile: (updatedFile: NomFile, paneId?: ViewportPaneId) => Promise<void>,
  *   handleQuickDuplicateBlock: (blockIndex: number, paneId?: ViewportPaneId) => Promise<void>,
  *   handleQuickMoveBlock: (blockIndex: number, delta: number, paneId?: ViewportPaneId) => Promise<void>,
  *   handleQuickRemoveBlock: (blockIndex: number, paneId?: ViewportPaneId) => Promise<void>,
  *   handleQuickRemoveTag: (tagToRemove: string, paneId?: ViewportPaneId) => Promise<void>,
- *   handleToggleChecklist: (blockIndex: number, itemIndex: number, paneId?: ViewportPaneId) => Promise<void>,
  *   startInlineEdit: (nextTarget: AppBaseInlineTarget, paneId?: ViewportPaneId) => Promise<void>,
  * }} AppBaseInlineController
  */
 
 /**
  * @typedef {{
- *   deleteDocumentById: (targetId: string) => Promise<void>,
+ *   deleteEntityById: (targetId: string) => Promise<void>,
  *   handleActivateTab: (paneId: ViewportPaneId, tabId: string) => Promise<void>,
  *   handleCloseOtherTabs: (paneId: ViewportPaneId, keepTabId: string) => Promise<void>,
  *   handleCloseSplitPane: (paneId: ViewportPaneId) => Promise<void>,
@@ -337,7 +350,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   handleToggleAlwaysOpenExternally: (extension: string, enabled: boolean, checkboxElement: HTMLInputElement, paneId?: ViewportPaneId) => Promise<void>,
  *   loadActiveTabFromBackend: (paneId?: ViewportPaneId, announceBlock?: boolean) => Promise<void>,
  *   loadVaultFileIntoActiveTab: (relativePath: string, paneId?: ViewportPaneId) => Promise<void>,
- *   openDocumentById: (documentId: string, blockId?: string | null, openOptions?: { announceBlock?: boolean, inNewTab?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
+ *   openEntityById: (entityId: string, blockId?: string | null, openOptions?: { announceBlock?: boolean, inNewTab?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
  *   openExternalVaultFile: (relativePath: string) => Promise<void>,
  *   openVaultFileByPath: (relativePath: string, openOptions?: { inNewTab?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
  *   pushTabsToShell: () => void,
@@ -355,18 +368,19 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   clearReactiveRefreshTimer: () => void,
  *   hideExternalChangeBanner: (paneId?: ViewportPaneId | "all") => void,
  *   registerCoreEventHandlers: (disposers: Array<() => void>) => void,
- *   reloadActiveDocumentFromDisk: (reloadOptions?: { force?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
+ *   reloadActiveEntityFromDisk: (reloadOptions?: { force?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
  *   reloadActiveVaultFileFromDisk: (reloadOptions?: { force?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
- *   showExternalChangeBanner: (paneId: ViewportPaneId, message: string, conflictInfo: { deleted?: boolean, documentId?: string | null, message?: string, relativePath?: string }) => void,
+ *   showExternalChangeBanner: (paneId: ViewportPaneId, message: string, conflictInfo: { deleted?: boolean, entityId?: string | null, message?: string, relativePath?: string }) => void,
  * }} AppBaseReactiveController
  */
 
 /**
  * @typedef {{
+ *   disposeActiveDisplayView: (paneId?: ViewportPaneId | "all") => void,
  *   disposeActivePluginHost: (paneId?: ViewportPaneId | "all") => void,
  *   renderActiveVaultFilePane: (paneId?: ViewportPaneId) => void,
  *   renderActiveWorkspace: (paneId?: ViewportPaneId, optionsObject?: { focusInlineTarget?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
- *   syncDocumentChrome: (paneId?: ViewportPaneId, syncRawText?: boolean) => void,
+ *   syncEntityChrome: (paneId?: ViewportPaneId, syncRawText?: boolean) => void,
  * }} AppBaseRendererController
  */
 
@@ -380,24 +394,25 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   ensureActiveChangesSaved: (paneId?: ViewportPaneId) => Promise<boolean>,
  *   flushPendingAutoSave: (paneId?: ViewportPaneId | "all") => Promise<void>,
  *   formatRawBuffer: (paneId?: ViewportPaneId) => boolean,
- *   getActiveDocumentTitle: (paneId?: ViewportPaneId) => string,
+ *   getActiveEntityTitle: (paneId?: ViewportPaneId) => string,
  *   isRawDirty: (paneId?: ViewportPaneId) => boolean,
  *   isStructuredDirty: (paneId?: ViewportPaneId) => boolean,
  *   isTitleDirty: (paneId?: ViewportPaneId) => boolean,
  *   jumpToRawError: (paneId?: ViewportPaneId) => boolean,
+ *   refreshActiveSchema: () => Promise<void>,
  *   refreshCatalogAndStats: () => Promise<void>,
  *   refreshEditorConfig: () => Promise<void>,
  *   refreshRawMetrics: (paneId?: ViewportPaneId) => void,
  *   refreshStatsBar: () => void,
- *   revertRawDocument: (paneId?: ViewportPaneId) => boolean,
+ *   revertRawEntity: (paneId?: ViewportPaneId) => boolean,
  *   saveActiveRawTextFile: (saveOptions?: { fromAutoSave?: boolean }, paneId?: ViewportPaneId) => Promise<boolean>,
- *   saveRawDocument: (saveOptions?: { fromAutoSave?: boolean }, paneId?: ViewportPaneId) => Promise<boolean>,
- *   saveStructuredDocument: (documentPayload: NomDocument, successMessage: string, undoDocument?: NomDocument | null, paneId?: ViewportPaneId) => Promise<boolean>,
+ *   saveRawEntity: (saveOptions?: { fromAutoSave?: boolean }, paneId?: ViewportPaneId) => Promise<boolean>,
+ *   saveStructuredEntity: (filePayload: NomFile, successMessage: string, undoFile?: NomFile | null, paneId?: ViewportPaneId) => Promise<boolean>,
  *   scheduleAutoSave: (paneId?: ViewportPaneId) => void,
  *   scheduleRawValidation: (paneId?: ViewportPaneId) => void,
- *   setNotice: (message: string, tone?: string, undoDocument?: NomDocument | null, paneId?: ViewportPaneId) => void,
+ *   setNotice: (message: string, tone?: string, undoFile?: NomFile | null, paneId?: ViewportPaneId) => void,
  *   syncRawEditorVisuals: (options?: { scrollToError?: boolean }, paneId?: ViewportPaneId) => void,
- *   syncSiblingPaneAfterDocumentSave: (sourcePane: AppBasePaneRuntime, savedDetail: DocumentDetail) => void,
+ *   syncSiblingPaneAfterEntitySave: (sourcePane: AppBasePaneRuntime, savedDetail: EntityDetail) => void,
  *   waitForInFlightSave: () => Promise<void>,
  * }} AppBaseSaveController
  */
@@ -440,14 +455,14 @@ export function activateTab(workspace, tabId, paneId = null) {
 
 /**
  * Allocates the next unused `Untitled.nom` (or `Untitled <n>.nom`) path inside `rawFolderPath`.
- * @param {Array<{ relativePath?: string }>} documents Existing indexed vault documents.
+ * @param {Array<{ relativePath?: string }>} entities Existing indexed vault entities or files.
  * @param {string} [rawFolderPath] Optional target folder path (empty string for vault root).
  * @returns {string}
  */
-export function allocateUntitledDocumentPath(documents, rawFolderPath = "") {
+export function allocateUntitledEntityPath(entities, rawFolderPath = "") {
     const folderPrefix = normalizeRelativePath(rawFolderPath);
     const existingPaths = new Set();
-    for (const summary of documents ?? []) {
+    for (const summary of entities ?? []) {
         const normalized = normalizeRelativePath(summary?.relativePath);
         if (normalized.length > 0) {
             existingPaths.add(normalized.toLowerCase());
@@ -465,13 +480,13 @@ export function allocateUntitledDocumentPath(documents, rawFolderPath = "") {
 }
 
 /**
- * Builds a deterministic sorted hierarchical folder/file tree from indexed documents, disk folders, and non-`.nom` files.
- * @param {Array<DocumentSummary>} documents Indexed document summaries.
+ * Builds a deterministic sorted hierarchical folder/file tree from indexed entities, disk folders, and non-`.nom` files.
+ * @param {Array<EntitySummary>} entities Indexed entity summaries.
  * @param {Array<string>} [folders] Normalized relative folder paths discovered on disk.
  * @param {Array<VaultFileEntry>} [vaultFiles] Optional vault file entries including non-`.nom` files.
  * @returns {VaultTreeRoot}
  */
-export function buildVaultFileTree(documents, folders = [], vaultFiles = []) {
+export function buildVaultFileTree(entities, folders = [], vaultFiles = []) {
     /** @type {VaultTreeRoot} */
     const root = { files: [], folders: [] };
     /** @type {Map<string, VaultTreeFolder>} */
@@ -487,7 +502,7 @@ export function buildVaultFileTree(documents, folders = [], vaultFiles = []) {
 
     /** @type {Set<string>} */
     const indexedNomPaths = new Set();
-    for (const summary of documents ?? []) {
+    for (const summary of entities ?? []) {
         const normalizedPath = normalizeRelativePath(summary.relativePath);
         if (normalizedPath.length > 0) {
             indexedNomPaths.add(normalizedPath);
@@ -506,7 +521,7 @@ export function buildVaultFileTree(documents, folders = [], vaultFiles = []) {
         if (normalizedPath.length === 0) {
             continue;
         }
-        const isInvalidNom = Boolean(fileEntry.isNom) && !fileEntry.documentId;
+        const isInvalidNom = Boolean(fileEntry.isNom) && !fileEntry.entityId;
         if (fileEntry.isNom && (!isInvalidNom || indexedNomPaths.has(normalizedPath))) {
             continue;
         }
@@ -693,10 +708,7 @@ export function collectFolderPaths(tree) {
     while (stack.length > 0) {
         const folder = stack.pop();
         paths.push(folder.path);
-        const childFolders = folder.folders ?? [];
-        for (let i = childFolders.length - 1; i >= 0; i -= 1) {
-            stack.push(childFolders[i]);
-        }
+        pushReversedFolders(stack, folder.folders ?? []);
     }
     return paths;
 }
@@ -930,20 +942,20 @@ export function navigateTabHistory(workspace, delta, paneId = null) {
         return null;
     }
     activeTab.historyIndex = nextIndex;
-    activeTab.documentId = activeTab.history[nextIndex];
+    activeTab.entityId = activeTab.history[nextIndex];
     activeTab.vaultFilePath = null;
     activeTab.highlightedBlockId = null;
-    return activeTab.documentId;
+    return activeTab.entityId;
 }
 
 /**
- * Opens a document in the target pane's active tab or in a newly appended tab, opening a split when targeting `"right"`.
+ * Opens an entity in the target pane's active tab or in a newly appended tab, opening a split when targeting `"right"`.
  * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
- * @param {string} documentId Stable document identifier.
+ * @param {string} entityId Stable entity identifier.
  * @param {{ blockId?: string | null, inNewTab?: boolean, paneId?: ViewportPaneId | null }} [options] Open behavior options.
  * @returns {{ opened: boolean, paneId: ViewportPaneId, splitChanged: boolean, tab: WorkspaceTab | null }}
  */
-export function openDocumentInWorkspace(workspace, documentId, options = {}) {
+export function openEntityInWorkspace(workspace, entityId, options = {}) {
     const blockId = options.blockId ?? null;
     const inNewTab = Boolean(options.inNewTab);
     const targetPaneId = resolveWritablePaneId(workspace, options.paneId ?? null);
@@ -953,10 +965,10 @@ export function openDocumentInWorkspace(workspace, documentId, options = {}) {
             return { opened: false, paneId: "right", splitChanged: false, tab: null };
         }
         const nextTab = createEmptyTab(workspace);
-        nextTab.documentId = documentId;
+        nextTab.entityId = entityId;
         nextTab.vaultFilePath = null;
         nextTab.highlightedBlockId = blockId;
-        nextTab.history = [documentId];
+        nextTab.history = [entityId];
         nextTab.historyIndex = 0;
         workspace.split = true;
         workspace.panes.right.tabs = [nextTab];
@@ -971,10 +983,10 @@ export function openDocumentInWorkspace(workspace, documentId, options = {}) {
             return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
         }
         const nextTab = createEmptyTab(workspace);
-        nextTab.documentId = documentId;
+        nextTab.entityId = entityId;
         nextTab.vaultFilePath = null;
         nextTab.highlightedBlockId = blockId;
-        nextTab.history = [documentId];
+        nextTab.history = [entityId];
         nextTab.historyIndex = 0;
         targetPane.tabs.push(nextTab);
         targetPane.activeTabId = nextTab.id;
@@ -988,7 +1000,7 @@ export function openDocumentInWorkspace(workspace, documentId, options = {}) {
     }
     workspace.focusedPaneId = targetPaneId;
 
-    if (activeTab.documentId === documentId && activeTab.vaultFilePath === null) {
+    if (activeTab.entityId === entityId && activeTab.vaultFilePath === null) {
         activeTab.highlightedBlockId = blockId;
         return { opened: true, paneId: targetPaneId, splitChanged: false, tab: activeTab };
     }
@@ -997,9 +1009,9 @@ export function openDocumentInWorkspace(workspace, documentId, options = {}) {
         activeTab.historyIndex >= 0
             ? activeTab.history.slice(0, activeTab.historyIndex + 1)
             : [];
-    truncatedHistory.push(documentId);
+    truncatedHistory.push(entityId);
 
-    activeTab.documentId = documentId;
+    activeTab.entityId = entityId;
     activeTab.vaultFilePath = null;
     activeTab.highlightedBlockId = blockId;
     activeTab.history = truncatedHistory;
@@ -1052,7 +1064,7 @@ export function openVaultFileInWorkspace(workspace, relativePath, options = {}) 
         return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
     }
     workspace.focusedPaneId = targetPaneId;
-    activeTab.documentId = null;
+    activeTab.entityId = null;
     activeTab.highlightedBlockId = null;
     activeTab.vaultFilePath = normalizedPath;
     return { opened: true, paneId: targetPaneId, splitChanged: false, tab: activeTab };
@@ -1125,27 +1137,20 @@ export function remapCollapsedFoldersForRename(collapsedFolders, oldFolderPath, 
 }
 
 /**
- * Purges a deleted document ID from all open tabs and history stacks across both panes cleanly.
+ * Purges a deleted entity ID from all open tabs and history stacks across both panes cleanly.
  * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
- * @param {string} documentId Deleted document ID.
- * @returns {{ activeDocumentChanged: boolean, activeTab: WorkspaceTab | null, collapsedSplit: boolean, promotedRightToLeft: boolean, touchedPanes: Array<ViewportPaneId> }}
+ * @param {string} entityId Deleted entity ID.
+ * @returns {{ activeEntityChanged: boolean, activeTab: WorkspaceTab | null, collapsedSplit: boolean, promotedRightToLeft: boolean, touchedPanes: Array<ViewportPaneId> }}
  */
-export function removeDocumentFromWorkspace(workspace, documentId) {
-    const previousActiveDocumentId = getActiveTab(workspace)?.documentId ?? null;
+export function removeEntityFromWorkspace(workspace, entityId) {
+    const previousActiveEntityId = getActiveTab(workspace)?.entityId ?? null;
+    /** @type {Array<string>} */
     const tabsToClose = [];
     /** @type {Set<ViewportPaneId>} */
     const touchedSet = new Set();
 
-    for (const paneId of /** @type {const} */ (["right", "left"])) {
-        const pane = workspace.panes[paneId];
-        for (const tab of pane.tabs) {
-            scrubHistoryForDeletedDocument(tab, documentId);
-            if (tab.documentId === documentId) {
-                tabsToClose.push(tab.id);
-                touchedSet.add(paneId);
-            }
-        }
-    }
+    collectDeletedTabsInPane(workspace.panes.right, "right", entityId, tabsToClose, touchedSet);
+    collectDeletedTabsInPane(workspace.panes.left, "left", entityId, tabsToClose, touchedSet);
 
     let collapsedSplit = false;
     let promotedRightToLeft = false;
@@ -1159,7 +1164,7 @@ export function removeDocumentFromWorkspace(workspace, documentId) {
 
     const activeTab = getActiveTab(workspace);
     return {
-        activeDocumentChanged: (activeTab?.documentId ?? null) !== previousActiveDocumentId,
+        activeEntityChanged: (activeTab?.entityId ?? null) !== previousActiveEntityId,
         activeTab,
         collapsedSplit,
         promotedRightToLeft,
@@ -1239,11 +1244,11 @@ export function splitPaneWithTab(workspace, sourcePaneId = null, sourceTabId = n
         getActiveTab(workspace, resolvedSourcePaneId);
     const clonedTab = createEmptyTab(workspace);
     if (sourceTab !== null) {
-        clonedTab.documentId = sourceTab.documentId;
+        clonedTab.entityId = sourceTab.entityId;
         clonedTab.vaultFilePath = sourceTab.vaultFilePath;
         clonedTab.highlightedBlockId = sourceTab.highlightedBlockId;
-        clonedTab.history = sourceTab.documentId ? [sourceTab.documentId] : [];
-        clonedTab.historyIndex = sourceTab.documentId ? 0 : -1;
+        clonedTab.history = sourceTab.entityId ? [sourceTab.entityId] : [];
+        clonedTab.historyIndex = sourceTab.entityId ? 0 : -1;
     }
     const splitChanged = !workspace.split;
     workspace.split = true;
@@ -1271,20 +1276,9 @@ export function updateFolderPrefixInWorkspace(workspace, oldFolderPath, newFolde
     if (normalizedOld.length === 0 || normalizedNew.length === 0 || normalizedOld === normalizedNew) {
         return false;
     }
-    let updated = false;
-    for (const paneId of /** @type {const} */ (["left", "right"])) {
-        for (const tab of workspace.panes[paneId].tabs) {
-            if (typeof tab.vaultFilePath !== "string" || tab.vaultFilePath.length === 0) {
-                continue;
-            }
-            const rewritten = rewriteFolderPrefix(tab.vaultFilePath, normalizedOld, normalizedNew);
-            if (rewritten !== null) {
-                tab.vaultFilePath = rewritten;
-                updated = true;
-            }
-        }
-    }
-    return updated;
+    const leftUpdated = rewriteFolderPrefixInPane(workspace.panes.left, normalizedOld, normalizedNew);
+    const rightUpdated = rewriteFolderPrefixInPane(workspace.panes.right, normalizedOld, normalizedNew);
+    return leftUpdated || rightUpdated;
 }
 
 /**
@@ -1300,16 +1294,27 @@ export function updateVaultFilePathInWorkspace(workspace, oldRelativePath, newRe
     if (normalizedOld.length === 0 || normalizedNew.length === 0 || normalizedOld === normalizedNew) {
         return false;
     }
-    let updated = false;
-    for (const paneId of /** @type {const} */ (["left", "right"])) {
-        for (const tab of workspace.panes[paneId].tabs) {
-            if (tab.vaultFilePath === normalizedOld) {
-                tab.vaultFilePath = normalizedNew;
-                updated = true;
-            }
+    const leftUpdated = rewriteVaultFilePathInPane(workspace.panes.left, normalizedOld, normalizedNew);
+    const rightUpdated = rewriteVaultFilePathInPane(workspace.panes.right, normalizedOld, normalizedNew);
+    return leftUpdated || rightUpdated;
+}
+
+/**
+ * Collects tab IDs matching `deletedEntityId` and scrubs history across one pane's tabs.
+ * @param {WorkspaceTabPane} pane Pane tab container.
+ * @param {ViewportPaneId} paneId Pane identifier.
+ * @param {string} deletedEntityId Deleted entity identifier.
+ * @param {Array<string>} tabsToClose Mutable list of tab IDs to close.
+ * @param {Set<ViewportPaneId>} touchedSet Mutable set of affected pane IDs.
+ */
+function collectDeletedTabsInPane(pane, paneId, deletedEntityId, tabsToClose, touchedSet) {
+    for (const tab of pane.tabs) {
+        scrubHistoryForDeletedEntity(tab, deletedEntityId);
+        if (tab.entityId === deletedEntityId) {
+            tabsToClose.push(tab.id);
+            touchedSet.add(paneId);
         }
     }
-    return updated;
 }
 
 /**
@@ -1321,8 +1326,8 @@ function createEmptyTab(workspace) {
     const tabId = `tab-${workspace.nextTabNumber}`;
     workspace.nextTabNumber += 1;
     return {
-        documentId: null,
         editMode: false,
+        entityId: null,
         highlightedBlockId: null,
         history: [],
         historyIndex: -1,
@@ -1432,17 +1437,68 @@ function resolveWritablePaneId(workspace, paneId) {
 }
 
 /**
- * Removes all occurrences of `deletedDocumentId` from one tab's navigation history while keeping `historyIndex` valid.
- * @param {WorkspaceTab} tab Target tab object.
- * @param {string} deletedDocumentId Deleted document identifier.
+ * Pushes child folders onto a DFS traversal stack in reverse order.
+ * @param {Array<VaultTreeFolder>} stack Mutable DFS folder stack.
+ * @param {Array<VaultTreeFolder>} childFolders Child folder array.
  */
-function scrubHistoryForDeletedDocument(tab, deletedDocumentId) {
+function pushReversedFolders(stack, childFolders) {
+    for (let index = childFolders.length - 1; index >= 0; index -= 1) {
+        stack.push(childFolders[index]);
+    }
+}
+
+/**
+ * Rewrites `vaultFilePath` across all tabs in one pane nested under `normalizedOld`.
+ * @param {WorkspaceTabPane} pane Target pane.
+ * @param {string} normalizedOld Previous normalized folder prefix.
+ * @param {string} normalizedNew Updated normalized folder prefix.
+ * @returns {boolean}
+ */
+function rewriteFolderPrefixInPane(pane, normalizedOld, normalizedNew) {
+    let updated = false;
+    for (const tab of pane.tabs) {
+        if (typeof tab.vaultFilePath !== "string" || tab.vaultFilePath.length === 0) {
+            continue;
+        }
+        const rewritten = rewriteFolderPrefix(tab.vaultFilePath, normalizedOld, normalizedNew);
+        if (rewritten !== null) {
+            tab.vaultFilePath = rewritten;
+            updated = true;
+        }
+    }
+    return updated;
+}
+
+/**
+ * Rewrites `vaultFilePath` across all tabs in one pane matching `normalizedOld`.
+ * @param {WorkspaceTabPane} pane Target pane.
+ * @param {string} normalizedOld Previous normalized relative path.
+ * @param {string} normalizedNew Updated normalized relative path.
+ * @returns {boolean}
+ */
+function rewriteVaultFilePathInPane(pane, normalizedOld, normalizedNew) {
+    let updated = false;
+    for (const tab of pane.tabs) {
+        if (tab.vaultFilePath === normalizedOld) {
+            tab.vaultFilePath = normalizedNew;
+            updated = true;
+        }
+    }
+    return updated;
+}
+
+/**
+ * Removes all occurrences of `deletedEntityId` from one tab's navigation history while keeping `historyIndex` valid.
+ * @param {WorkspaceTab} tab Target tab object.
+ * @param {string} deletedEntityId Deleted entity identifier.
+ */
+function scrubHistoryForDeletedEntity(tab, deletedEntityId) {
     const nextHistory = [];
     let nextIndex = -1;
 
     for (let i = 0; i < tab.history.length; i += 1) {
         const entry = tab.history[i];
-        if (entry === deletedDocumentId) {
+        if (entry === deletedEntityId) {
             continue;
         }
         if (nextHistory.length > 0 && nextHistory[nextHistory.length - 1] === entry) {
@@ -1459,6 +1515,17 @@ function scrubHistoryForDeletedDocument(tab, deletedDocumentId) {
 
     tab.history = nextHistory;
     tab.historyIndex = nextHistory.length === 0 ? -1 : Math.max(0, nextIndex);
+}
+
+/**
+ * Appends child folders onto the sort traversal queue.
+ * @param {Array<VaultTreeRoot | VaultTreeFolder>} pending Pending traversal queue.
+ * @param {Array<VaultTreeFolder>} folders Child folders to enqueue.
+ */
+function enqueueSortFolders(pending, folders) {
+    for (const childFolder of folders) {
+        pending.push(childFolder);
+    }
 }
 
 /**
@@ -1496,8 +1563,6 @@ function sortTreeNode(rootNode) {
             const rightKey = "id" in right && right.id ? right.id : right.relativePath;
             return String(leftKey).localeCompare(String(rightKey));
         });
-        for (const childFolder of node.folders) {
-            pending.push(childFolder);
-        }
+        enqueueSortFolders(pending, node.folders);
     }
 }

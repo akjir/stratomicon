@@ -41,6 +41,8 @@ pub enum PluginError {
     },
     /// Requested or declared command/hook name is invalid or undeclared.
     InvalidCommandName,
+    /// External `entity_handler` or `block_handler` directive did not start with `<plugin_id>_`.
+    InvalidDirectiveNamespace,
     /// Plugin identifier failed `[a-z][a-z0-9-]{0,31}` or reserved `"core"` validation.
     InvalidIdentifier,
     /// Relative asset, UI, WASM, or ruleset path failed containment, extension, or excluded-dir rules.
@@ -139,7 +141,24 @@ pub enum PluginError {
         /// Normalized relative path of the invalid ruleset file.
         path: String,
     },
-    /// Missing, wrong-form, or non-`0.2.0` `plugin_spec` Field in `plugin.nom`.
+    /// Declared `vault_seed.source` was missing from the Core plugin package.
+    SeedFileNotFound {
+        /// Normalized relative path of the missing vault seed file.
+        path: String,
+    },
+    /// Declared `vault_seed` exceeded `MAX_SEED_FILE_BYTES`.
+    SeedFileTooLarge {
+        /// Byte length of the rejected vault seed file.
+        length: usize,
+        /// Maximum allowed byte length.
+        max_length: usize,
+    },
+    /// Declared `vault_seed` did not decode as valid UTF-8.
+    SeedInvalidUtf8 {
+        /// Normalized relative path of the invalid vault seed file.
+        path: String,
+    },
+    /// Missing, wrong-form, or non-`0.3.0` `plugin_spec` Field in `plugin.nom`.
     UnsupportedPluginSpec {
         /// One-based line number of the manifest entity or `plugin_spec` statement.
         line: usize,
@@ -188,6 +207,7 @@ impl PluginError {
             Self::DuplicatePluginId => "duplicate_plugin_id",
             Self::InvalidArchive { .. } => "invalid_plugin_archive",
             Self::InvalidCommandName => "invalid_plugin_command",
+            Self::InvalidDirectiveNamespace => "invalid_plugin_directive_namespace",
             Self::InvalidIdentifier => "invalid_plugin_identifier",
             Self::InvalidRelativePath => "invalid_plugin_relative_path",
             Self::InvalidVersion => "invalid_plugin_version",
@@ -211,6 +231,9 @@ impl PluginError {
             Self::RulesetFileNotFound { .. } => "plugin_ruleset_not_found",
             Self::RulesetFileTooLarge { .. } => "plugin_ruleset_too_large",
             Self::RulesetInvalidUtf8 { .. } => "plugin_ruleset_invalid_utf8",
+            Self::SeedFileNotFound { .. } => "plugin_seed_not_found",
+            Self::SeedFileTooLarge { .. } => "plugin_seed_too_large",
+            Self::SeedInvalidUtf8 { .. } => "plugin_seed_invalid_utf8",
             Self::UnsupportedPluginSpec { .. } => "unsupported_plugin_spec",
             Self::WasmApprovalRequired => "wasm_approval_required",
             Self::WasmArtifactMissing => "wasm_artifact_missing",
@@ -243,6 +266,9 @@ impl PluginError {
                 "Plugin package archive is malformed or violates security rules."
             }
             Self::InvalidCommandName => "Plugin command or hook identifier is invalid or undeclared.",
+            Self::InvalidDirectiveNamespace => {
+                "External plugin entity or block handler directive must begin with the plugin ID prefix."
+            }
             Self::InvalidIdentifier => {
                 "Plugin identifier must use 1 to 32 lowercase ASCII letters, digits, or hyphens and cannot be core."
             }
@@ -294,8 +320,17 @@ impl PluginError {
             Self::RulesetInvalidUtf8 { .. } => {
                 "Declared plugin ruleset file must be valid UTF-8."
             }
+            Self::SeedFileNotFound { .. } => {
+                "Declared plugin vault seed file was not found in the package."
+            }
+            Self::SeedFileTooLarge { .. } => {
+                "Declared plugin vault seed file exceeds the maximum allowed size."
+            }
+            Self::SeedInvalidUtf8 { .. } => {
+                "Declared plugin vault seed file must be valid UTF-8."
+            }
             Self::UnsupportedPluginSpec { .. } => {
-                "Plugin manifest must declare supported plugin_spec 0.2.0."
+                "Plugin manifest must declare supported plugin_spec 0.3.0."
             }
             Self::WasmApprovalRequired => {
                 "External WASM plugin requires explicit approval before execution."
@@ -340,6 +375,7 @@ impl Display for PluginError {
             | Self::AssetTooLarge { length, max_length }
             | Self::ManifestFileTooLarge { length, max_length }
             | Self::RulesetFileTooLarge { length, max_length }
+            | Self::SeedFileTooLarge { length, max_length }
             | Self::WasmModuleTooLarge { length, max_length }
             | Self::WasmPayloadTooLarge { length, max_length } => {
                 write!(
@@ -369,7 +405,10 @@ impl Display for PluginError {
             Self::RegistryLimitExceeded { max_plugins } => {
                 write!(formatter, "{} (max {max_plugins})", self.public_message())
             }
-            Self::RulesetFileNotFound { path } | Self::RulesetInvalidUtf8 { path } => {
+            Self::RulesetFileNotFound { path }
+            | Self::RulesetInvalidUtf8 { path }
+            | Self::SeedFileNotFound { path }
+            | Self::SeedInvalidUtf8 { path } => {
                 write!(formatter, "{} ({path})", self.public_message())
             }
             Self::AssetNotFound
@@ -377,6 +416,7 @@ impl Display for PluginError {
             | Self::CorePluginNotWhitelisted
             | Self::DuplicatePluginId
             | Self::InvalidCommandName
+            | Self::InvalidDirectiveNamespace
             | Self::InvalidIdentifier
             | Self::InvalidRelativePath
             | Self::InvalidVersion
@@ -407,6 +447,7 @@ impl Error for PluginError {
             | Self::DuplicatePluginId
             | Self::InvalidArchive { .. }
             | Self::InvalidCommandName
+            | Self::InvalidDirectiveNamespace
             | Self::InvalidIdentifier
             | Self::InvalidRelativePath
             | Self::InvalidVersion
@@ -428,6 +469,9 @@ impl Error for PluginError {
             | Self::RulesetFileNotFound { .. }
             | Self::RulesetFileTooLarge { .. }
             | Self::RulesetInvalidUtf8 { .. }
+            | Self::SeedFileNotFound { .. }
+            | Self::SeedFileTooLarge { .. }
+            | Self::SeedInvalidUtf8 { .. }
             | Self::UnsupportedPluginSpec { .. }
             | Self::WasmApprovalRequired
             | Self::WasmArtifactMissing
@@ -551,6 +595,25 @@ mod tests {
                 "plugin_ruleset_invalid_utf8",
             ),
             (
+                PluginError::SeedFileNotFound {
+                    path: "assets/starter/Welcome.nom".into(),
+                },
+                "plugin_seed_not_found",
+            ),
+            (
+                PluginError::SeedFileTooLarge {
+                    length: 300_000,
+                    max_length: 262_144,
+                },
+                "plugin_seed_too_large",
+            ),
+            (
+                PluginError::SeedInvalidUtf8 {
+                    path: "assets/starter/Welcome.nom".into(),
+                },
+                "plugin_seed_invalid_utf8",
+            ),
+            (
                 PluginError::UnsupportedPluginSpec { line: 4 },
                 "unsupported_plugin_spec",
             ),
@@ -594,6 +657,10 @@ mod tests {
                 "invalid_plugin_archive",
             ),
             (PluginError::InvalidCommandName, "invalid_plugin_command"),
+            (
+                PluginError::InvalidDirectiveNamespace,
+                "invalid_plugin_directive_namespace",
+            ),
             (PluginError::InvalidIdentifier, "invalid_plugin_identifier"),
             (
                 PluginError::InvalidRelativePath,

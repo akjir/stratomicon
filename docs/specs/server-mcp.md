@@ -6,7 +6,7 @@ Status: **Prototype v1**.
 
 ## 1. Host Modes and Capabilities
 
-1. **HTTP API matching `frontend/transport.js`:** Exposes every `/api/*` endpoint used by `createHttpTransport` (runtime status, `config.nom` read/write/raw save, capability-gated plugin config read/set/remove with optional Core-owned module scope, server status, vault lifecycle, `.nom` document CRUD/move/strict raw save/faulty raw file save (`POST /api/documents/save-raw-file`)/live raw validation (`POST /api/documents/validate-raw`), folders, `SQLite` index rebuild, vault file dispatch including `invalid_nom` diagnostics, raw text editing, base64/raw binary previews, capability-gated plugin file/folder/sync routes (`POST /api/plugins/files/move`, `POST /api/plugins/files/read-base64`, `POST /api/plugins/files/save-raw-text`, `POST /api/plugins/folders/rename`, `POST /api/plugins/sync-rules`), plugin listing, plugin assets, WASM command invocation, plugin/WASM trust toggles, and diagnostic logs), `GET /api/events` SSE push replay (see [`docs/specs/core-state-events.md`](core-state-events.md)), and `GET /health`.
+1. **HTTP API matching `frontend/transport.js`:** Exposes every `/api/*` endpoint used by `createHttpTransport` (runtime status, active compiled schema `GET /api/schema`, `config.nom` read/write/raw save, capability-gated plugin config read/set/remove with optional Core-owned module scope, server status, vault lifecycle, entity-blind `.nom` entity CRUD/move (`POST /api/entities/list`, `GET /api/entities/{entity_id}`, `POST /api/entities/create`, `POST /api/entities/save`, `POST /api/entities/move`, `POST /api/entities/delete`, returning HTTP `400` / `schema_validation_failed` on structured Layer 2 `Matched`-entity errors), strict raw save (`POST /api/entities/save-raw`), faulty raw file save (`POST /api/entities/save-raw-file`), live Layer 1 + Layer 2 raw validation (`POST /api/entities/validate-raw`), folders, `SQLite` index rebuild, vault file dispatch including `nom_entity` and `invalid_nom` diagnostics, raw text editing, base64/raw binary previews, capability-gated plugin file/folder/sync routes (`POST /api/plugins/files/move`, `POST /api/plugins/files/read-base64`, `POST /api/plugins/files/save-raw-text`, `POST /api/plugins/folders/rename`, `POST /api/plugins/sync-rules`), plugin listing, plugin assets, WASM command invocation, plugin/WASM trust toggles, and diagnostic logs), `GET /api/events` SSE push replay (see [`docs/specs/core-state-events.md`](core-state-events.md)), and `GET /health`.
 2. **Embedded desktop mode and standalone mode:**
    - **Embedded (`ServerHostMode::Embedded`):** On Linux and Windows, `stratomicon-app` starts and stops `stratomicon-server` in-process sharing the live `Arc<Mutex<CoreApi>>` via `ServerState::from_shared_core` and `spawn_http_server` (controlled manually or automatically via `server.auto_start` in `config.nom`). Remote vault lifecycle operations (open, close, switch, create, move, rename, and `set_vault_path`) are locked by default (`409 Conflict` / `vault_switch_locked_by_app`) unless `server.allow_remote_vault_switch` is `true` in `config.nom`. Embedded server support is excluded on Android mobile (`cfg(not(target_os = "android"))`).
    - **Standalone (`ServerHostMode::Standalone`):** Runs as a headless CLI binary honoring `--config <PATH>` / `STRATOMICON_CONFIG_PATH` or falling back to `<vault>/.stratomicon/config.nom`. Remote active-vault switching is permitted.
@@ -21,15 +21,16 @@ Status: **Prototype v1**.
 
 ### MCP Surface
 
-- **Tools (`21`):** `create_document`, `create_folder`, `delete_document`, `get_config`, `get_document`, `get_runtime_status`, `get_sync_rules_for`, `invoke_plugin_command`, `list_documents`, `list_folders`, `list_plugins`, `list_vault_files`, `move_document`, `move_vault_file`, `open_vault`, `open_vault_file`, `rebuild_index`, `rename_folder`, `save_document`, `save_raw_nom`, `save_raw_text_file`.
+- **Tools (`22`):** `create_entity`, `create_folder`, `delete_entity`, `get_active_schema`, `get_config`, `get_entity`, `get_runtime_status`, `get_sync_rules_for`, `invoke_plugin_command`, `list_entities`, `list_folders`, `list_plugins`, `list_vault_files`, `move_entity`, `move_vault_file`, `open_vault`, `open_vault_file`, `rebuild_index`, `rename_folder`, `save_entity`, `save_raw_nom`, `save_raw_text_file`.
 - **Resources and templates:**
   - `stratomicon://config`
+  - `stratomicon://schema`
   - `stratomicon://runtime/status`
   - `stratomicon://plugins`
-  - `stratomicon://documents/{document_id}`
-  - `stratomicon://documents/{document_id}/detail`
+  - `stratomicon://entities/{entity_id}`
+  - `stratomicon://entities/{entity_id}/detail`
   - `stratomicon://files/{relative_path}`
-- **Prompts:** `summarize_document`, `draft_nom_document`.
+- **Prompts:** `summarize_entity`, `draft_nom_entity`.
 
 ## 3. Security Controls
 
@@ -65,7 +66,7 @@ cargo run -p stratomicon-server -- \
 
 ## 5. CLI Flags and Environment Variables
 
-Precedence: CLI flags > Environment variables > `config.nom` > Built-in defaults (see [`docs/specs/config.md`](config.md)).
+Precedence: CLI flags > Environment variables > `config.nom` > Built-in defaults (see [`docs/specs/strat-config-spec-0.8.0.md`](strat-config-spec-0.8.0.md)).
 
 - `--bind <ADDR>` / `STRATOMICON_SERVER_BIND`: HTTP bind socket address (default `127.0.0.1:3847`).
 - `--transport <http|stdio>` (`--stdio`) / `STRATOMICON_SERVER_TRANSPORT`: Transport mode (`http` or `stdio`, default `http`).

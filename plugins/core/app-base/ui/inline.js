@@ -5,6 +5,8 @@
  * Single-pass O(N) inline parser and safe DOM renderer for `.nom` inline syntax.
  */
 
+import { parseNodeAddress } from "./nom_ast_helpers.js";
+
 export const MAX_IDENTIFIER_BYTES = 64;
 export const MAX_INLINE_SPANS = 512;
 
@@ -24,17 +26,17 @@ export function hasSelectedText(documentObject, globalObject = null) {
 /**
  * Strips inline formatting delimiters and resolves interlinks to their rendered display text.
  * @param {string} input Raw inline syntax string.
- * @param {Map<string, { id: string, titlePlain: string }> | null} [documentLookup] Indexed document lookup map.
+ * @param {Map<string, { id: string, titlePlain: string }> | null} [entityLookup] Indexed document lookup map.
  * @returns {string}
  */
-export function inlineToDisplayText(input, documentLookup = null) {
+export function inlineToDisplayText(input, entityLookup = null) {
     if (typeof input !== "string" || input.length === 0) {
         return "";
     }
     const parts = [];
     for (const span of parseInline(input)) {
         if (span.type === "link") {
-            parts.push(resolveLinkDisplayText(span, documentLookup));
+            parts.push(resolveLinkDisplayText(span, entityLookup));
         } else {
             parts.push(span.text ?? "");
         }
@@ -114,7 +116,7 @@ export function parseInline(input) {
  * Renders `.nom` inline syntax into safe DOM child nodes using element creation APIs.
  * @param {Document} documentObject DOM document factory.
  * @param {string} input Raw inline syntax string.
- * @param {Map<string, { id: string, titlePlain: string }>} documentLookup Indexed document lookup map.
+ * @param {Map<string, { id: string, titlePlain: string }>} entityLookup Indexed document lookup map.
  * @param {(targetId: string, blockId: string | null) => void} onNavigateLink Callback invoked when a link chip is clicked.
  * @param {{ globalObject?: StratomiconGlobalObject | null }} [renderOptions] Optional host global for selection checks.
  * @returns {DocumentFragment}
@@ -122,7 +124,7 @@ export function parseInline(input) {
 export function renderInlineFragment(
     documentObject,
     input,
-    documentLookup,
+    entityLookup,
     onNavigateLink,
     renderOptions = {}
 ) {
@@ -132,7 +134,7 @@ export function renderInlineFragment(
 
     for (const span of spans) {
         fragment.appendChild(
-            createSpanNode(documentObject, span, documentLookup, onNavigateLink, globalObject)
+            createSpanNode(documentObject, span, entityLookup, onNavigateLink, globalObject)
         );
     }
     return fragment;
@@ -153,12 +155,12 @@ function createDelimiterCache() {
  * Converts one parsed inline span into a safe DOM node.
  * @param {Document} documentObject DOM document factory.
  * @param {{ type: string, text?: string, targetId?: string, blockId?: string | null, label?: string | null }} span Parsed span.
- * @param {Map<string, { id: string, titlePlain: string }>} documentLookup Indexed document lookup map.
+ * @param {Map<string, { id: string, titlePlain: string }>} entityLookup Indexed document lookup map.
  * @param {(targetId: string, blockId: string | null) => void} onNavigateLink Link click callback.
  * @param {StratomiconGlobalObject | null} globalObject Optional host window/global object.
  * @returns {Node}
  */
-function createSpanNode(documentObject, span, documentLookup, onNavigateLink, globalObject) {
+function createSpanNode(documentObject, span, entityLookup, onNavigateLink, globalObject) {
     if (span.type === "bold") {
         const element = documentObject.createElement("strong");
         element.textContent = span.text ?? "";
@@ -178,7 +180,7 @@ function createSpanNode(documentObject, span, documentLookup, onNavigateLink, gl
         return createLinkChipNode(
             documentObject,
             span,
-            documentLookup,
+            entityLookup,
             onNavigateLink,
             globalObject
         );
@@ -191,15 +193,15 @@ function createSpanNode(documentObject, span, documentLookup, onNavigateLink, gl
  * Renders display text directly inside an inline `<span>` so drag selection and copy capture display text cleanly.
  * @param {Document} documentObject DOM document factory.
  * @param {{ targetId?: string, blockId?: string | null, label?: string | null }} span Link span.
- * @param {Map<string, { id: string, titlePlain: string }>} documentLookup Indexed document lookup map.
+ * @param {Map<string, { id: string, titlePlain: string }>} entityLookup Indexed document lookup map.
  * @param {(targetId: string, blockId: string | null) => void} onNavigateLink Link click callback.
  * @param {StratomiconGlobalObject | null} globalObject Optional host window/global object.
  * @returns {HTMLSpanElement}
  */
-function createLinkChipNode(documentObject, span, documentLookup, onNavigateLink, globalObject) {
+function createLinkChipNode(documentObject, span, entityLookup, onNavigateLink, globalObject) {
     const targetId = span.targetId ?? "";
     const blockId = span.blockId ?? null;
-    const resolvedTarget = documentLookup instanceof Map ? documentLookup.get(targetId) ?? null : null;
+    const resolvedTarget = entityLookup instanceof Map ? entityLookup.get(targetId) ?? null : null;
 
     const linkElement = documentObject.createElement("span");
     linkElement.className = resolvedTarget !== null ? "nom-link" : "nom-link nom-link-broken";
@@ -210,8 +212,8 @@ function createLinkChipNode(documentObject, span, documentLookup, onNavigateLink
         linkElement.dataset.linkBlockId = blockId;
     }
 
-    linkElement.textContent = resolveLinkDisplayText(span, documentLookup);
-    linkElement.title = blockId !== null ? `${targetId}#${blockId}` : targetId;
+    linkElement.textContent = resolveLinkDisplayText(span, entityLookup);
+    linkElement.title = blockId !== null ? `${targetId}:${blockId}` : targetId;
 
     linkElement.addEventListener("click", (event) => {
         event.stopPropagation();
@@ -271,7 +273,8 @@ function flushText(state) {
 }
 
 /**
- * Parses the inner body of `[[...]]` into a validated link span object or `null`.
+ * Parses the inner body of `[[<entity_id>[:<block_id>]*[|<label>]]]` (`NOM-ADDR-001`) into a
+ * validated link span object or `null`.
  * @param {string} inner Substring between `[[` and `]]`.
  * @returns {{ blockId: string | null, label: string | null, targetId: string, type: "link" } | null}
  */
@@ -292,23 +295,15 @@ function parseLinkInner(inner) {
         label = trimmedLabel;
     }
 
-    const hashIndex = targetPart.indexOf("#");
-    let targetId = targetPart;
-    let blockId = null;
-    if (hashIndex !== -1) {
-        targetId = targetPart.slice(0, hashIndex);
-        blockId = targetPart.slice(hashIndex + 1);
-        if (!isValidIdentifier(targetId) || !isValidIdentifier(blockId)) {
-            return null;
-        }
-    } else if (!isValidIdentifier(targetId)) {
+    const parsedAddress = parseNodeAddress(targetPart);
+    if (parsedAddress === null) {
         return null;
     }
 
     return {
-        blockId,
+        blockId: parsedAddress.blockPath,
         label,
-        targetId,
+        targetId: parsedAddress.entityId,
         type: "link",
     };
 }
@@ -338,18 +333,18 @@ function readSelectionObject(documentObject, globalObject) {
 /**
  * Resolves the exact visible display label for a parsed interlink span.
  * @param {{ targetId?: string, blockId?: string | null, label?: string | null }} span Parsed link span.
- * @param {Map<string, { id: string, titlePlain: string }> | null} documentLookup Indexed document lookup map.
+ * @param {Map<string, { id: string, titlePlain: string }> | null} entityLookup Indexed document lookup map.
  * @returns {string}
  */
-function resolveLinkDisplayText(span, documentLookup) {
+function resolveLinkDisplayText(span, entityLookup) {
     const targetId = span.targetId ?? "";
     const blockId = span.blockId ?? null;
     const resolvedTarget =
-        documentLookup instanceof Map ? documentLookup.get(targetId) ?? null : null;
+        entityLookup instanceof Map ? entityLookup.get(targetId) ?? null : null;
     const displayLabel =
         span.label ??
         (resolvedTarget !== null ? resolvedTarget.titlePlain : `${targetId} (missing)`);
-    return blockId !== null ? `${displayLabel} #${blockId}` : displayLabel;
+    return blockId !== null ? `${displayLabel} :${blockId}` : displayLabel;
 }
 
 /**
@@ -457,7 +452,7 @@ function tryParseItalic(state) {
 }
 
 /**
- * Attempts to consume a validated `[[target_id#block_id|label]]` interlink span.
+ * Attempts to consume a validated `[[<entity_id>[:<block_id>]*[|<label>]]]` interlink span.
  * @param {InlineScannerState} state Scanner state.
  * @returns {boolean}
  */
