@@ -12,6 +12,7 @@
 
 pub mod base64;
 pub mod identifier;
+pub mod nom_base;
 pub mod nom_id;
 pub mod path;
 pub mod sha256;
@@ -20,7 +21,14 @@ pub mod uri;
 
 pub use crate::base64::encode_base64;
 pub use crate::identifier::{
-    is_valid_custom_element_tag, is_valid_identifier, sanitize_slug_token, MAX_IDENTIFIER_BYTES,
+    is_valid_config_section_suffix, is_valid_custom_element_tag, is_valid_identifier,
+    is_valid_lowercase_identifier, is_valid_namespace, is_valid_plugin_id, sanitize_slug_token,
+    MAX_CONFIG_SECTION_SUFFIX_BYTES, MAX_IDENTIFIER_BYTES, MAX_PLUGIN_ID_BYTES,
+};
+pub use crate::nom_base::{
+    parse_nom_base, parse_nom_base_str, serialize_nom_base, ArgumentToken, BlockMember, BlockNode,
+    DeletedBlockRecord, EntityNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode,
+    SourceSpan, NOM_BASE_VERSION,
 };
 pub use crate::nom_id::{
     generate_base62_id, generate_base62_id_from_seed, generate_block_id, generate_entity_id,

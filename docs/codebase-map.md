@@ -12,8 +12,7 @@ All project documentation, specifications, architecture records, guides, and fut
 - `docs/specs/nom-sync-spec-1.0.0.md`: `NOM Sync 1.0.0` revision advancement, tombstone retention/expiry, and six-step deterministic reconciliation.
 - `docs/specs/strat-ruleset-spec-0.5.0.md`: `STRAT-RULESET 0.5.0` declarative Layer 2 meta-schema, 13 regex-free primitives, namespace isolation, deterministic compilation, `check_ruleset`, pure validation, and Schema Introspection.
 - `docs/specs/strat-config-spec-0.8.0.md`: `STRAT-CONFIG 0.8.0` three-tier `config.nom` entity schema, plugin config ownership, quotas, secret hygiene, and sync merge extension.
-- `docs/specs/plugin-package.md`: Plugin runtime, `plugin.nom`, directory/`.nomp` packaging, SemVer precedence, SHA-256 whitelist, risk/trust policy, file routing, sync contracts, and WASM ABI v1.
-- `docs/specs/config.md`: `config.nom` schema, precedence, plugin `config:read`/`config:write` mediation, file-handling overrides, and server options.
+- `docs/specs/strat-plugin-spec-0.2.0.md`: `STRAT-PLUGIN 0.2.0` plugin runtime, `NOM 1.0.0` `plugin.nom` (`ruleset_file`, `config_section`, `bottom_panel`), directory/`.nomp` packaging, SemVer precedence, SHA-256 whitelist, risk/trust policy, active-plugin ruleset delivery, file routing, sync contracts, and WASM ABI v1.
 - `docs/specs/core-state-events.md`: Single-vault state machine, deterministic teardown, `EventBus`, embedded vault-switch lock, and IPC/SSE reactive delivery.
 - `docs/specs/logging.md`: Unified core/plugin structured logging, secret sanitization, `7`-day/`5`-file retention, Clear/Disable deletion, and `app-log`.
 - `docs/specs/ui-framework.md`: Seven-region vanilla App Shell, desktop Titlebar/Right panel chrome, active-plugin side and bottom panels, `ribbon_bottom`, `app-base`, and `app-log`.
@@ -27,7 +26,8 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 
 ### `crates/stratomicon-library/src/` (DAG rank 0, `std`-only)
 - `base64.rs`: RFC 4648 Base64 encoding.
-- `identifier.rs`: Canonical lowercase identifier and HTML custom-element tag validation.
+- `identifier.rs`: Canonical lowercase identifier, `<plugin_id>`/`<namespace>`/`<section>` suffix, and HTML custom-element tag validation.
+- `nom_base/{mod,model,parser,serializer}.rs`: Shared rule-blind `NOM Base 1.0.0` Layer 1 AST (with span-insensitive `NOM-MODEL-003` equality and 1-based `SourceSpan`s), single-pass `O(N)` parser, and canonical byte serializer.
 - `nom_id.rs`: `NOM Base 1.0.0` Base62 Entity/Vault ID and Block ID generators/validators, directive validation, and canonical node address parsing.
 - `path.rs`: Pure vault-relative path segment, control/BiDi, unsafe-pattern, MIME type, and folder name validation, stem/extension splitting, and file/folder move/rename path composition.
 - `sha256.rs`: FIPS 180-4 SHA-256, `CanonicalDigestHasher`, and constant-time comparison.
@@ -35,8 +35,8 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `uri.rs`: Strict UTF-8 percent-decoding, truthy environment flag parsing, and UTF-8 boundary truncation.
 
 ### `crates/stratomicon-plugin/src/` (Transport-agnostic plugin runtime)
-- `manifest_types.rs`: `PluginManifest`, `PluginPermission`, `UiRegion`, `UiSlotSpec`, `FileHandlerSpec`, `WasmMode`, and path/identifier validators.
-- `manifest_lexer.rs`, `manifest.rs`: Single-pass lexer and parser for `plugin.nom`.
+- `manifest_types.rs`: `PluginManifest`, `PluginPermission`, `UiRegion` (including `BottomPanel`), `UiSlotSpec`, `FileHandlerSpec`, `RulesetDeclSpec`, `ConfigSectionSpec`, `ConfigTierPolicy`, `WasmMode`, and path/identifier validators.
+- `manifest.rs`: `STRAT-PLUGIN 0.2.0` `plugin.nom` parser built directly on `stratomicon_library::nom_base`.
 - `package.rs`: Unpacked directory and `.nomp` ZIP archive reader with bounded streaming and SHA-256 package hashing.
 - `version.rs`: SemVer 2.0.0 parsing and comparison.
 - `security.rs`: Risk classification (`Low`/`Medium`/`High`) and `PluginTrustPolicy`.
@@ -54,11 +54,10 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `api/documents.rs`: Document CRUD, move, folder creation/rename (`rename_folder` and `file:write`-gated `plugin_rename_folder`), and `SQLite` index rebuild.
 - `api/files.rs`: Non-`.nom` file opening, unified `.nom`/non-`.nom` file move/rename (`move_vault_file` and `file:write`-gated `plugin_move_vault_file`), raw/base64 access, file handler preferences, and sync rules.
 - `api/config.rs`: `config.nom` persistence and capability-gated plugin config mediation.
-- `api/plugins.rs`: Core/external plugin loading, policy persistence, asset reads, and WASM execution mediation.
+- `api/plugins.rs`: Core/external plugin loading, active-plugin `STRAT-RULESET 0.5.0` recompilation, config tier-policy lookup, policy persistence, asset reads, and WASM execution mediation.
 - `api/ruleset.rs`: Pure `STRAT-RULESET 0.5.0` authoring checks (`check_ruleset_nom`), stateless registry compilation, read-only validation, and active `CompiledRegistry` Schema Introspection.
 - `api/logging.rs`: Core/plugin diagnostic logging, secret redaction, and file retention triggers.
 - `api/events.rs`: `EventBus` subscriptions, replay, mutation source scoping, and `reconcile_external_file_change`.
-- `nom_base/{mod,model,parser,serializer}.rs`: Rule-blind `NOM Base 1.0.0` Layer 1 AST (with span-insensitive `NOM-MODEL-003` equality and 1-based `SourceSpan`s), single-pass `O(N)` parser, and canonical byte serializer.
 - `ruleset/{mod,diagnostics,model,registry,primitives,arg_parser,meta_parser,compiler,validator}.rs`: Pure, I/O-free `STRAT-RULESET 0.5.0` compiler (`compile`, `check_ruleset`), 13 `O(L)` regex-free primitives, immutable `CompiledRegistry` introspector, and read-only Layer 2 validator (`validate`).
 - `nom_diagnostic.rs`, `nom_lexer.rs`, `nom_parser.rs`, `nom_serializer.rs`, `inline.rs`, `model.rs`: Deprecated legacy pre-1.0 `.nom` document processing modules kept temporarily until full `NOM Base 1.0.0` document migration.
 - `index.rs`, `vault.rs`, `vault_registry.rs`, `starter_vault.rs`: `rayon`-parallel `SQLite` index, vault filesystem service, and Base62 vault registry.
@@ -72,7 +71,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `events.rs`: `CoreEventDto`, `CoreEventEnvelopeDto`.
 - `files.rs`: `MovedVaultFileDto`, `RenamedFolderDto`, `OpenedVaultFileDto`, `VaultFileEntryDto`, `VaultBinaryFileDto`, `RawTextFileDetailDto`, file handler DTOs.
 - `logging.rs`: `LogSnapshotDto`, `LogLineEntryDto`, `LogMetadataDto`, `LogRecordResponseDto`.
-- `plugins.rs`: `PluginDescriptorDto` (including explicit `wasm_approved`).
+- `plugins.rs`: `PluginDescriptorDto` (including `wasm_approved`, `config_sections`, and `rulesets`).
 - `vault.rs`: `VaultSnapshotDto`, `VaultRegistrySnapshotDto`, `VaultMutationResultDto`, `VaultEntryDto`, `RuntimeStatusDto`, `ServerStatusDto`.
 
 ### `crates/stratomicon-server/src/` (`axum` HTTP/SSE + MCP server)
@@ -136,7 +135,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 1. Schema default/validation in `crates/stratomicon-core/src/config.rs` (and parser if syntax changes in `config_parser.rs`).
 2. Core reaction in `crates/stratomicon-core/src/api/config.rs` (or `plugins.rs`/`logging.rs`) + `CoreEvent::ConfigChanged` emission.
 3. UI control in `frontend/settings_view.js`, `frontend/file_handling_view.js`, or plugin settings view (`app-base/ui/editor_settings_view.js`, `app-log/ui/log_settings_view.js`).
-4. Spec sync in `docs/specs/config.md`.
+4. Spec sync in `docs/specs/strat-config-spec-0.8.0.md`.
 
 ### Adding a New `.nom` Block Type
 1. Update `docs/specs/nom.md` first (`nom-spec-workflow`).

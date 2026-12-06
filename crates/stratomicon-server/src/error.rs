@@ -269,7 +269,8 @@ const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
 const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> StatusCode {
     match error {
         stratomicon_core::PluginError::AssetNotFound
-        | stratomicon_core::PluginError::PluginNotFound => StatusCode::NOT_FOUND,
+        | stratomicon_core::PluginError::PluginNotFound
+        | stratomicon_core::PluginError::RulesetFileNotFound { .. } => StatusCode::NOT_FOUND,
         stratomicon_core::PluginError::DuplicatePluginId => StatusCode::CONFLICT,
         stratomicon_core::PluginError::CorePluginHashMismatch
         | stratomicon_core::PluginError::CorePluginNotWhitelisted
@@ -281,6 +282,7 @@ const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> 
         stratomicon_core::PluginError::ArchiveTooLarge { .. }
         | stratomicon_core::PluginError::AssetTooLarge { .. }
         | stratomicon_core::PluginError::ManifestFileTooLarge { .. }
+        | stratomicon_core::PluginError::RulesetFileTooLarge { .. }
         | stratomicon_core::PluginError::WasmModuleTooLarge { .. }
         | stratomicon_core::PluginError::WasmPayloadTooLarge { .. } => {
             StatusCode::PAYLOAD_TOO_LARGE
@@ -295,18 +297,19 @@ const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> 
         | stratomicon_core::PluginError::InvalidIdentifier
         | stratomicon_core::PluginError::InvalidRelativePath
         | stratomicon_core::PluginError::InvalidVersion
-        | stratomicon_core::PluginError::ManifestControlCharacter { .. }
-        | stratomicon_core::PluginError::ManifestInvalidEscape { .. }
+        | stratomicon_core::PluginError::ManifestDuplicateBlock { .. }
+        | stratomicon_core::PluginError::ManifestDuplicateField { .. }
+        | stratomicon_core::PluginError::ManifestInvalidEntity { .. }
         | stratomicon_core::PluginError::ManifestInvalidValue { .. }
-        | stratomicon_core::PluginError::ManifestMaxArgsExceeded { .. }
+        | stratomicon_core::PluginError::ManifestLimitExceeded { .. }
         | stratomicon_core::PluginError::ManifestMaxDepthExceeded { .. }
-        | stratomicon_core::PluginError::ManifestMaxStatementsExceeded { .. }
         | stratomicon_core::PluginError::ManifestMissingField { .. }
-        | stratomicon_core::PluginError::ManifestTokenTooLong { .. }
-        | stratomicon_core::PluginError::ManifestUnexpectedToken { .. }
-        | stratomicon_core::PluginError::ManifestUnterminatedString { .. }
+        | stratomicon_core::PluginError::ManifestNomBase(_)
+        | stratomicon_core::PluginError::ManifestUnexpectedDirective { .. }
         | stratomicon_core::PluginError::OriginMismatch
         | stratomicon_core::PluginError::RegistryLimitExceeded { .. }
+        | stratomicon_core::PluginError::RulesetInvalidUtf8 { .. }
+        | stratomicon_core::PluginError::UnsupportedPluginSpec { .. }
         | stratomicon_core::PluginError::WasmArtifactMissing
         | stratomicon_core::PluginError::WasmNotDeclared => StatusCode::BAD_REQUEST,
     }

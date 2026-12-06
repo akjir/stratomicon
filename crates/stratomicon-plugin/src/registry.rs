@@ -34,10 +34,10 @@ use serde_json::Value as JsonValue;
 use crate::error::PluginError;
 use crate::file_routing::{self, HandlerMatchRef};
 use crate::manifest::{
-    self, FileHandlerSpec, PluginManifest, PluginOrigin, PluginPermission, UiSlotSpec, UiSpec,
-    WasmMode,
+    self, ConfigSectionSpec, ConfigTierPolicy, FileHandlerSpec, PluginManifest, PluginOrigin,
+    PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, WasmMode, MAX_MANIFEST_BYTES,
+    MAX_RULESET_FILE_BYTES,
 };
-use crate::manifest_lexer::MAX_MANIFEST_BYTES;
 use crate::package::{self, NompArchive, PluginPackageFormat, PluginPackageSource};
 use crate::security::{
     self, PluginLifecycleState, PluginStatus, PluginTrustPolicy, RiskLevel, WasmAccessState,
@@ -59,12 +59,27 @@ pub const MAX_REGISTERED_PLUGINS: usize = 128;
 /// Maximum number of candidate plugin packages scanned in a single plugin directory.
 const MAX_DISCOVERED_PACKAGES: usize = MAX_REGISTERED_PLUGINS * 4;
 
+/// Validated active-plugin `STRAT-RULESET 0.5.0` `.nom` source ready for host compilation (`STRAT-PLUGIN-014`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivePluginRuleset {
+    /// Verified loader provenance (`core` or `external`).
+    pub origin: PluginOrigin,
+    /// Normalized relative `.nom` path inside the plugin package.
+    pub path: String,
+    /// Verified canonical `<plugin_id>` of the active plugin.
+    pub plugin_id: String,
+    /// Decoded UTF-8 `NOM 1.0.0` `ruleset` source text.
+    pub raw_nom: String,
+}
+
 /// Serializable metadata snapshot describing one loaded plugin and its current policy status.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginDescriptor {
     /// True when the plugin is currently active under user preference and trust policy.
     pub active: bool,
+    /// Declared `STRAT-CONFIG 0.8.0` configuration section and tier policy overrides.
+    pub config_sections: Vec<ConfigSectionSpec>,
     /// Human-readable description from `plugin.nom`.
     pub description: String,
     /// Persisted user enablement preference (`true` for mandatory Core plugins).
@@ -89,6 +104,8 @@ pub struct PluginDescriptor {
     pub risk_category: String,
     /// Automatic risk level (`low`, `medium`, or `high`).
     pub risk_level: RiskLevel,
+    /// Declared `STRAT-RULESET 0.5.0` schema files bundled with this plugin.
+    pub rulesets: Vec<RulesetDeclSpec>,
     /// Operational status under the active [`PluginTrustPolicy`].
     pub status: PluginStatus,
     /// Optional declarative sync rules.
@@ -350,8 +367,13 @@ impl PluginRegistry {
             return Ok(CorePluginLoadReport::default());
         }
 
-        let winners =
-            self.discover_winning_packages(directory, PluginOrigin::Core, excluded_ids, None)?;
+        let winners = self.discover_winning_packages(
+            directory,
+            PluginOrigin::Core,
+            excluded_ids,
+            None,
+            false,
+        )?;
         let mut report = CorePluginLoadReport::default();
         let mut verified = Vec::with_capacity(winners.len());
 
@@ -359,7 +381,13 @@ impl PluginRegistry {
             match whitelist::verify_core_candidate(&winner.manifest.id, whitelist, || {
                 winner.package_source.compute_sha256_hex()
             }) {
-                Ok(digest) => verified.push((winner, digest)),
+                Ok(digest) if winner.manifest.origin == PluginOrigin::Core => {
+                    verified.push((winner, digest));
+                }
+                Ok(_) => report.rejected.push(whitelist::rejected_core_plugin(
+                    &winner.manifest.id,
+                    &PluginError::OriginMismatch,
+                )),
                 Err(rejection) => report.rejected.push(rejection),
             }
         }
@@ -376,6 +404,7 @@ impl PluginRegistry {
             self.plugins.insert(
                 plugin_id,
                 RegisteredPlugin {
+                    inline_rulesets: BTreeMap::new(),
                     inline_wasm_bytes: None,
                     manifest: winner.manifest,
                     origin: PluginOrigin::Core,
@@ -435,6 +464,20 @@ impl PluginRegistry {
         matches
     }
 
+    /// Returns the declared [`ConfigTierPolicy`] for `<plugin_id>_<section>`, defaulting to `Portable` (`STRAT-PLUGIN-015`).
+    #[must_use]
+    pub fn plugin_config_tier_policy(&self, plugin_id: &str, section: &str) -> ConfigTierPolicy {
+        let Some(entry) = self.plugins.get(plugin_id) else {
+            return ConfigTierPolicy::Portable;
+        };
+        entry
+            .manifest
+            .config_sections
+            .iter()
+            .find(|spec| spec.section == section)
+            .map_or(ConfigTierPolicy::Portable, |spec| spec.tier_policy)
+    }
+
     /// Returns a read-only reference to the active [`PluginTrustPolicy`].
     #[must_use]
     pub const fn policy(&self) -> &PluginTrustPolicy {
@@ -470,6 +513,7 @@ impl PluginRegistry {
             PluginOrigin::External,
             &[],
             Some(PluginOrigin::External),
+            true,
         )?;
         let retained_count = self
             .plugins
@@ -486,6 +530,7 @@ impl PluginRegistry {
         for winner in winners {
             let package_sha256 = winner.package_source.compute_sha256_hex()?;
             entries.push(RegisteredPlugin {
+                inline_rulesets: BTreeMap::new(),
                 inline_wasm_bytes: None,
                 manifest: winner.manifest,
                 origin: PluginOrigin::External,
@@ -494,6 +539,25 @@ impl PluginRegistry {
             });
         }
         Ok(StagedExternalPlugins { entries })
+    }
+
+    /// Reads all `STRAT-RULESET 0.5.0` `.nom` files declared by currently active plugins (`STRAT-PLUGIN-014`).
+    ///
+    /// Returns results in deterministic ascending `(plugin_id, path)` order and strictly excludes
+    /// disabled, external-blocked, or WASM-blocked plugins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when reading or decoding a declared ruleset file fails.
+    pub fn read_active_plugin_rulesets(&self) -> Result<Vec<ActivePluginRuleset>, PluginError> {
+        let mut collected = Vec::new();
+        for entry in self.plugins.values() {
+            if !self.is_entry_active(entry) || entry.manifest.rulesets.is_empty() {
+                continue;
+            }
+            collect_entry_rulesets(entry, &mut collected)?;
+        }
+        Ok(collected)
     }
 
     /// Reads a validated read-only plugin UI asset directly from either a directory or `.nomp` archive.
@@ -512,6 +576,41 @@ impl PluginRegistry {
         entry.package_source.read_file(raw_asset_path, max_bytes)
     }
 
+    /// Attaches an in-memory `STRAT-RULESET 0.5.0` `.nom` source to an inline-registered plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when `plugin_id` is absent, `path` is not declared in its manifest,
+    /// or `raw_nom` exceeds [`MAX_RULESET_FILE_BYTES`].
+    pub fn register_inline_ruleset(
+        &mut self,
+        plugin_id: &str,
+        path: &str,
+        raw_nom: String,
+    ) -> Result<(), PluginError> {
+        let normalized = manifest::validate_manifest_runtime_path(path)?;
+        if raw_nom.len() > MAX_RULESET_FILE_BYTES {
+            return Err(PluginError::RulesetFileTooLarge {
+                length: raw_nom.len(),
+                max_length: MAX_RULESET_FILE_BYTES,
+            });
+        }
+        let entry = self
+            .plugins
+            .get_mut(plugin_id)
+            .ok_or(PluginError::PluginNotFound)?;
+        if !entry
+            .manifest
+            .rulesets
+            .iter()
+            .any(|spec| spec.path == normalized)
+        {
+            return Err(PluginError::RulesetFileNotFound { path: normalized });
+        }
+        entry.inline_rulesets.insert(normalized, raw_nom);
+        Ok(())
+    }
+
     /// Registers a parsed [`PluginManifest`] with an optional root directory and optional in-memory WASM bytes.
     ///
     /// # Errors
@@ -526,8 +625,8 @@ impl PluginRegistry {
         inline_wasm_bytes: Option<Vec<u8>>,
     ) -> Result<(), PluginError> {
         manifest.validate()?;
-        if origin == PluginOrigin::External
-            && (manifest.origin == Some(PluginOrigin::Core) || manifest.uses_core_only_features())
+        if manifest.origin != origin
+            || (origin == PluginOrigin::External && manifest.uses_core_only_features())
         {
             return Err(PluginError::OriginMismatch);
         }
@@ -541,7 +640,11 @@ impl PluginRegistry {
         }
 
         let package_source = match root_directory {
-            Some(path) => PluginPackageSource::Directory(fs::canonicalize(path)?),
+            Some(path) => {
+                let source = PluginPackageSource::Directory(fs::canonicalize(path)?);
+                verify_package_rulesets(&manifest, &source)?;
+                source
+            }
             None => PluginPackageSource::Inline,
         };
         let package_sha256 = package_source.compute_sha256_hex()?;
@@ -549,6 +652,7 @@ impl PluginRegistry {
         self.plugins.insert(
             plugin_id,
             RegisteredPlugin {
+                inline_rulesets: BTreeMap::new(),
                 inline_wasm_bytes,
                 manifest,
                 origin,
@@ -763,6 +867,7 @@ impl PluginRegistry {
 
         PluginDescriptor {
             active: lifecycle.active,
+            config_sections: entry.manifest.config_sections.clone(),
             description: entry.manifest.description.clone(),
             enabled: lifecycle.enabled,
             file_handlers: entry.manifest.file_handlers.clone(),
@@ -775,6 +880,7 @@ impl PluginRegistry {
             required: entry.manifest.required,
             risk_category: risk_level.category().to_owned(),
             risk_level,
+            rulesets: entry.manifest.rulesets.clone(),
             status: lifecycle.status,
             sync: entry.manifest.sync,
             ui: entry.manifest.ui.clone(),
@@ -799,11 +905,13 @@ impl PluginRegistry {
         origin: PluginOrigin,
         excluded_ids: &[&str],
         replacing_origin: Option<PluginOrigin>,
+        strict_origin_match: bool,
     ) -> Result<Vec<DiscoveredPlugin>, PluginError> {
         let child_paths = collect_sorted_child_paths(directory)?;
         let mut grouped: BTreeMap<String, Vec<DiscoveredPlugin>> = BTreeMap::new();
         for path in child_paths {
-            let Some(candidate) = discover_plugin_candidate(&path, origin)? else {
+            let Some(candidate) = discover_plugin_candidate(&path, origin, strict_origin_match)?
+            else {
                 continue;
             };
             if is_excluded_plugin_id(&candidate.manifest.id, excluded_ids) {
@@ -868,7 +976,8 @@ impl PluginRegistry {
             return Ok(0);
         }
 
-        let winners = self.discover_winning_packages(directory, origin, excluded_ids, None)?;
+        let winners =
+            self.discover_winning_packages(directory, origin, excluded_ids, None, true)?;
         if self.plugins.len().saturating_add(winners.len()) > MAX_REGISTERED_PLUGINS {
             return Err(PluginError::RegistryLimitExceeded {
                 max_plugins: MAX_REGISTERED_PLUGINS,
@@ -882,6 +991,7 @@ impl PluginRegistry {
             self.plugins.insert(
                 plugin_id,
                 RegisteredPlugin {
+                    inline_rulesets: BTreeMap::new(),
                     inline_wasm_bytes: None,
                     manifest: winner.manifest,
                     origin,
@@ -961,11 +1071,77 @@ struct DiscoveredPlugin {
 
 /// Internal registry record pairing a validated manifest with provenance and package backend.
 struct RegisteredPlugin {
+    inline_rulesets: BTreeMap<String, String>,
     inline_wasm_bytes: Option<Vec<u8>>,
     manifest: PluginManifest,
     origin: PluginOrigin,
     package_sha256: Option<String>,
     package_source: PluginPackageSource,
+}
+
+/// Reads all declared ruleset files for one active [`RegisteredPlugin`] in sorted path order.
+fn collect_entry_rulesets(
+    entry: &RegisteredPlugin,
+    output: &mut Vec<ActivePluginRuleset>,
+) -> Result<(), PluginError> {
+    let mut paths: Vec<&str> = entry
+        .manifest
+        .rulesets
+        .iter()
+        .map(|spec| spec.path.as_str())
+        .collect();
+    paths.sort_unstable();
+
+    for path in paths {
+        let raw_nom = read_entry_ruleset(entry, path)?;
+        output.push(ActivePluginRuleset {
+            origin: entry.origin,
+            path: path.to_owned(),
+            plugin_id: entry.manifest.id.clone(),
+            raw_nom,
+        });
+    }
+    Ok(())
+}
+
+/// Reads one declared ruleset UTF-8 source from an inline cache or backing package.
+fn read_entry_ruleset(entry: &RegisteredPlugin, path: &str) -> Result<String, PluginError> {
+    if let Some(inline) = entry.inline_rulesets.get(path) {
+        return Ok(inline.clone());
+    }
+    read_package_ruleset(&entry.package_source, path)
+}
+
+/// Reads and UTF-8-validates one declared ruleset file from `package_source` within `MAX_RULESET_FILE_BYTES`.
+fn read_package_ruleset(
+    package_source: &PluginPackageSource,
+    path: &str,
+) -> Result<String, PluginError> {
+    let bytes = package_source
+        .read_file(path, MAX_RULESET_FILE_BYTES)
+        .map_err(|error| match error {
+            PluginError::AssetNotFound => PluginError::RulesetFileNotFound {
+                path: path.to_owned(),
+            },
+            PluginError::AssetTooLarge { length, max_length } => {
+                PluginError::RulesetFileTooLarge { length, max_length }
+            }
+            other => other,
+        })?;
+    String::from_utf8(bytes).map_err(|_| PluginError::RulesetInvalidUtf8 {
+        path: path.to_owned(),
+    })
+}
+
+/// Verifies every declared `ruleset_file` exists, fits within size caps, and decodes as UTF-8.
+fn verify_package_rulesets(
+    manifest: &PluginManifest,
+    package_source: &PluginPackageSource,
+) -> Result<(), PluginError> {
+    for spec in &manifest.rulesets {
+        let _ = read_package_ruleset(package_source, &spec.path)?;
+    }
+    Ok(())
 }
 
 /// Collects direct non-symlink child paths of `directory` in sorted order enforcing [`MAX_DISCOVERED_PACKAGES`].
@@ -1003,6 +1179,7 @@ fn compare_package_precedence(left: &DiscoveredPlugin, right: &DiscoveredPlugin)
 fn discover_plugin_candidate(
     candidate_path: &Path,
     origin: PluginOrigin,
+    strict_origin_match: bool,
 ) -> Result<Option<DiscoveredPlugin>, PluginError> {
     let link_meta = fs::symlink_metadata(candidate_path)?;
     if link_meta.file_type().is_symlink() {
@@ -1010,7 +1187,7 @@ fn discover_plugin_candidate(
     }
 
     if link_meta.is_dir() {
-        return load_directory_candidate(candidate_path, origin);
+        return load_directory_candidate(candidate_path, origin, strict_origin_match);
     }
 
     if link_meta.is_file() {
@@ -1018,7 +1195,7 @@ fn discover_plugin_candidate(
             return Ok(None);
         };
         if package::has_nomp_extension(file_name) {
-            return load_archive_candidate(candidate_path, origin).map(Some);
+            return load_archive_candidate(candidate_path, origin, strict_origin_match).map(Some);
         }
     }
 
@@ -1040,6 +1217,7 @@ fn is_excluded_plugin_id(plugin_id: &str, excluded_ids: &[&str]) -> bool {
 fn load_archive_candidate(
     archive_path: &Path,
     origin: PluginOrigin,
+    strict_origin_match: bool,
 ) -> Result<DiscoveredPlugin, PluginError> {
     let archive = NompArchive::open(archive_path)?;
     let raw_manifest = archive
@@ -1053,13 +1231,19 @@ fn load_archive_candidate(
     let source = String::from_utf8(raw_manifest).map_err(|_| PluginError::InvalidArchive {
         reason: "plugin.nom inside archive must be valid UTF-8".into(),
     })?;
-    parse_discovered_manifest(&source, origin, PluginPackageSource::Archive(archive))
+    parse_discovered_manifest(
+        &source,
+        origin,
+        strict_origin_match,
+        PluginPackageSource::Archive(archive),
+    )
 }
 
 /// Loads `plugin.nom` from an unpacked directory when present and builds a [`DiscoveredPlugin`].
 fn load_directory_candidate(
     plugin_dir: &Path,
     origin: PluginOrigin,
+    strict_origin_match: bool,
 ) -> Result<Option<DiscoveredPlugin>, PluginError> {
     let manifest_path = plugin_dir.join(PLUGIN_MANIFEST_FILE_NAME);
     let Ok(link_meta) = fs::symlink_metadata(&manifest_path) else {
@@ -1100,24 +1284,30 @@ fn load_directory_candidate(
     parse_discovered_manifest(
         &source,
         origin,
+        strict_origin_match,
         PluginPackageSource::Directory(canonical_root),
     )
     .map(Some)
 }
 
-/// Parses and validates a candidate `plugin.nom` manifest together with origin and `SemVer` rules.
+/// Parses and validates a candidate `plugin.nom` manifest together with origin, rulesets, and `SemVer` rules.
 fn parse_discovered_manifest(
     source: &str,
     origin: PluginOrigin,
+    strict_origin_match: bool,
     package_source: PluginPackageSource,
 ) -> Result<DiscoveredPlugin, PluginError> {
     let manifest = manifest::parse_plugin_manifest(source)?;
     manifest.validate()?;
     if origin == PluginOrigin::External
-        && (manifest.origin == Some(PluginOrigin::Core) || manifest.uses_core_only_features())
+        && (manifest.origin != PluginOrigin::External || manifest.uses_core_only_features())
     {
         return Err(PluginError::OriginMismatch);
     }
+    if strict_origin_match && manifest.origin != origin {
+        return Err(PluginError::OriginMismatch);
+    }
+    verify_package_rulesets(&manifest, &package_source)?;
     let version = PluginVersion::parse(&manifest.version)?;
     Ok(DiscoveredPlugin {
         manifest,

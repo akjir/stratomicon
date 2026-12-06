@@ -50,7 +50,6 @@ mod logging_store;
     note = "Legacy pre-1.0 NOM document model; kept temporarily until full NOM Base 1.0.0 document migration"
 )]
 mod model;
-mod nom_base;
 #[deprecated(
     note = "Legacy pre-1.0 NOM diagnostic type; kept temporarily until full NOM Base 1.0.0 document migration"
 )]
@@ -75,12 +74,14 @@ mod vault_registry;
 
 pub use serde_json::Value as JsonValue;
 pub use stratomicon_plugin::{
-    ConflictResolutionPolicy, CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry,
-    ExternalChangePolicy, FileDispatchResult, FileHandlerMode, FileHandlerSpec, MemoryAuthority,
-    PluginDescriptor, PluginError, PluginOrigin, PluginPackageFormat, PluginPermission,
-    PluginStatus, RejectedCorePlugin, ResolvedSyncRules, RiskLevel, SyncRuleSpec, SyncStrategy,
+    ActivePluginRuleset, ConfigSectionSpec, ConfigTierPolicy, ConflictResolutionPolicy,
+    CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry, ExternalChangePolicy,
+    FileDispatchResult, FileHandlerMode, FileHandlerSpec, MemoryAuthority, PluginDescriptor,
+    PluginError, PluginOrigin, PluginPackageFormat, PluginPermission, PluginStatus,
+    RejectedCorePlugin, ResolvedSyncRules, RiskLevel, RulesetDeclSpec, SyncRuleSpec, SyncStrategy,
     UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec, WasmDependencyMode, WasmMode,
-    MAX_MANIFEST_UI_SLOTS, PLUGIN_PACKAGE_EXTENSION,
+    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS,
+    MAX_RULESET_FILE_BYTES, PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION,
 };
 
 pub use crate::api::{CoreApi, RuntimeStatus};
@@ -110,7 +111,6 @@ pub use crate::model::{
     DocumentSummary, IndexStats, NomBlock, NomDocument, OutgoingLinkEntry, PropertyEntry,
     QueryBlock, QueryBlockResult, DEFAULT_QUERY_LIMIT, MAX_HEADING_LEVEL, MIN_HEADING_LEVEL,
 };
-pub use crate::nom_base::{NomBaseError, NomBaseErrorCode};
 pub use crate::nom_diagnostic::NomDiagnostic;
 pub use crate::ruleset::{
     ArgSlotKind, ArgSlotRule, BlockRefBound, BlockRule, BlocksMode, CompileError, CompileErrorCode,
@@ -128,3 +128,4 @@ pub use crate::vault::{CreateDocumentRequest, DocumentDetail, RawNomSaveResult, 
 pub use crate::vault_registry::{
     VaultEntry, VaultMutationResult, VaultRegistrySnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,
 };
+pub use stratomicon_library::{NomBaseError, NomBaseErrorCode};

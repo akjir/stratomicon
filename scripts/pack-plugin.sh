@@ -34,13 +34,17 @@ manifest_path = os.path.join(plugin_dir, "plugin.nom")
 with open(manifest_path, "r", encoding="utf-8") as handle:
     manifest_text = handle.read()
 
-id_match = re.search(r'\bplugin\s+"([^"]+)"', manifest_text)
-version_match = re.search(r'\bversion\s+"([^"]+)"', manifest_text)
-if not id_match or not version_match:
-    sys.stderr.write("Could not extract plugin ID and version from plugin.nom\n")
+spec_match = re.search(r'(?m)^\s*plugin_spec\s+0\.2\.0\s*$', manifest_text)
+id_match = re.search(r'(?m)^\s*id\s+([a-z][a-z0-9-]{0,31})\s*$', manifest_text)
+version_match = re.search(r'(?m)^\s*version\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*$', manifest_text)
+if not spec_match or not id_match or not version_match:
+    sys.stderr.write("Could not extract STRAT-PLUGIN 0.2.0 plugin_spec, id, and version from plugin.nom\n")
     sys.exit(1)
 
 plugin_id = id_match.group(1)
+if plugin_id == "core":
+    sys.stderr.write("Plugin id must not be reserved namespace 'core'\n")
+    sys.exit(1)
 plugin_version = version_match.group(1)
 output_path = explicit_output or os.path.join(
     repo_root,

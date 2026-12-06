@@ -161,7 +161,7 @@ where
 }
 
 /// Builds a [`RejectedCorePlugin`] diagnostic record from a verification [`PluginError`].
-fn rejected_core_plugin(plugin_id: &str, error: &PluginError) -> RejectedCorePlugin {
+pub(crate) fn rejected_core_plugin(plugin_id: &str, error: &PluginError) -> RejectedCorePlugin {
     RejectedCorePlugin {
         detail: error.public_message().to_owned(),
         plugin_id: plugin_id.to_owned(),

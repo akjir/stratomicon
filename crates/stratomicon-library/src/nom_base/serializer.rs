@@ -6,8 +6,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use stratomicon_library::{is_valid_block_id, is_valid_directive_name, is_valid_entity_id};
-
 use crate::nom_base::model::{
     is_forbidden_nom_scalar, is_valid_bare_word, ArgumentToken, BlockMember, BlockNode,
     DeletedBlockRecord, EntityNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode,
@@ -15,13 +13,14 @@ use crate::nom_base::model::{
     MAX_IDENTIFIER_LENGTH, MAX_NESTING_DEPTH, MAX_STMTS_PER_BLOCK, MAX_TOKEN_BYTES,
     NOM_BASE_VERSION,
 };
+use crate::{is_valid_block_id, is_valid_directive_name, is_valid_entity_id};
 
 /// Validates a complete [`FileNode`] against all Layer 1 rules and emits canonical `NOM 1.0.0` UTF-8.
 ///
 /// # Errors
 ///
 /// Returns [`NomBaseError`] at `(1, 1)` on any structural, lexical, identifier, or bound violation.
-pub(crate) fn serialize_nom_base(file: &FileNode) -> Result<String, NomBaseError> {
+pub fn serialize_nom_base(file: &FileNode) -> Result<String, NomBaseError> {
     if file.nom_version != NOM_BASE_VERSION {
         return Err(NomBaseError::at_origin(
             NomBaseErrorCode::UnsupportedVersion,
@@ -336,7 +335,7 @@ fn check_output_limit(output: &str) -> Result<(), NomBaseError> {
 
 #[cfg(test)]
 mod tests {
-    use stratomicon_library::NomUtcTimestamp;
+    use crate::NomUtcTimestamp;
 
     use super::*;
     use crate::nom_base::parser::parse_nom_base_str;

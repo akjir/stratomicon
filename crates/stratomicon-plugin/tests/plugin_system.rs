@@ -165,44 +165,47 @@ fn file_classifier_routes_all_four_dispatch_paths_accurately() {
     ));
 }
 
-#[test]
-fn trust_policy_blocks_external_wasm_until_opt_in_and_gracefully_degrades_when_disabled() {
-    let external_manifest = parse_plugin_manifest(
-        r#"
-plugin "tiertask" {
-    name "TierTask sync"
-    version "0.2.0"
-    origin "external"
-    permissions "file:read" "sync:rules" "wasm:execute"
+const TIERTASK_EXTERNAL_MANIFEST: &str = r#"NOM 1.0.0
 
-    file_handler {
+plugin 1tIeRtAsK1 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id tiertask
+    name "TierTask sync"
+    version 0.2.0
+    origin external
+    permissions file:read sync:rules wasm:execute
+
+    file_handler fh-ttask 2026-12-06T00:00:00Z {
         extensions ".ttask"
         priority 120
-        mode "edit"
+        mode edit
     }
 
-    ui {
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/board.js"
-        tag_name "stratomicon-tiertask-board"
+        tag_name stratomicon-tiertask-board
     }
 
-    wasm {
+    wasm wasm-main 2026-12-06T00:00:00Z {
         path "tiertask.wasm"
-        mode "optional"
-        commands "reconcile"
-        hooks "on_sync_conflict"
+        mode optional
+        commands reconcile
+        hooks on_sync_conflict
     }
 
-    sync {
-        strategy "structured_custom"
-        on_conflict "delegate_plugin"
-        watch_external_changes "delegate_plugin"
-        memory_authority "plugin_decide"
+    sync sync-main 2026-12-06T00:00:00Z {
+        strategy structured_custom
+        on_conflict delegate_plugin
+        watch_external_changes delegate_plugin
+        memory_authority plugin_decide
     }
 }
-"#,
-    )
-    .expect("external manifest must parse");
+"#;
+
+#[test]
+fn trust_policy_blocks_external_wasm_until_opt_in_and_gracefully_degrades_when_disabled() {
+    let external_manifest =
+        parse_plugin_manifest(TIERTASK_EXTERNAL_MANIFEST).expect("external manifest must parse");
 
     let mut registry =
         PluginRegistry::with_engine(PluginTrustPolicy::new(), Arc::new(MockSyncWasmEngine));
@@ -306,14 +309,19 @@ fn sync_rule_resolution_returns_pdf_binary_atomic_keep_both_and_handler_preceden
 
     // Equal-priority external plugin must not hijack the Core .pdf handler.
     let equal_priority_external = parse_plugin_manifest(
-        r#"
-plugin "aaa-external-pdf" {
+        r#"NOM 1.0.0
+
+plugin 2eXtPdF001 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id aaa-external-pdf
     name "External PDF"
-    version "1.0.0"
-    file_handler {
+    version 1.0.0
+    origin external
+
+    file_handler fh-pdf 2026-12-06T00:00:00Z {
         extensions ".pdf"
         priority 100
-        mode "view"
+        mode view
     }
 }
 "#,
@@ -333,14 +341,19 @@ plugin "aaa-external-pdf" {
 
     // Higher-priority external plugin explicitly overrides Core.
     let high_priority_external = parse_plugin_manifest(
-        r#"
-plugin "pro-pdf" {
+        r#"NOM 1.0.0
+
+plugin 3pRoPdF001 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id pro-pdf
     name "Pro PDF"
-    version "1.0.0"
-    file_handler {
+    version 1.0.0
+    origin external
+
+    file_handler fh-pdf 2026-12-06T00:00:00Z {
         extensions ".pdf"
         priority 200
-        mode "edit"
+        mode edit
     }
 }
 "#,
@@ -456,11 +469,14 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
 #[test]
 fn external_plugin_cannot_spoof_core_origin() {
     let spoofed = parse_plugin_manifest(
-        r#"
-plugin "spoofed" {
+        r#"NOM 1.0.0
+
+plugin 4sPoOfEd01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id spoofed
     name "Spoofed"
-    version "0.1.0"
-    origin "core"
+    version 0.1.0
+    origin core
 }
 "#,
     )
@@ -477,11 +493,15 @@ fn registry_enforces_config_read_and_write_permissions() {
     use stratomicon_plugin::PluginPermission;
 
     let manifest = parse_plugin_manifest(
-        r#"
-plugin "reader-only" {
+        r#"NOM 1.0.0
+
+plugin 5rEaDeR001 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id reader-only
     name "Reader only"
-    version "0.1.0"
-    permissions "config:read"
+    version 0.1.0
+    origin external
+    permissions config:read
 }
 "#,
     )
@@ -509,90 +529,109 @@ plugin "reader-only" {
     ));
 }
 
-#[test]
-fn manifest_parses_required_flag_and_all_ui_slot_regions() {
-    use stratomicon_plugin::{classify_risk, UiRegion, UiSlotAlignment};
+const ALL_UI_SLOT_REGIONS_MANIFEST: &str = r#"NOM 1.0.0
 
-    let manifest = parse_plugin_manifest(
-        r#"
-plugin "app-base" {
+plugin 6aPpBaSe01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id app-base
     name "Workspace"
-    version "0.1.0"
+    version 0.1.0
     description "Default visual workspace plugin."
-    origin "core"
+    origin core
     required true
-    permissions "config:read" "config:write" "file:read" "file:write"
+    permissions config:read config:write file:read file:write
 
-    ui {
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/app-base.js"
         styles "ui/app-base.css"
     }
 
-    ui_slot "nom-workspace" {
-        region "viewport"
+    ui_slot slot-viewport 2026-12-06T00:00:00Z {
+        id nom-workspace
+        region viewport
         title "Workspace"
         tabs true
         default true
         order 10
     }
 
-    ui_slot "files" {
-        region "left_panel"
+    ui_slot slot-left 2026-12-06T00:00:00Z {
+        id files
+        region left_panel
         title "Files"
-        icon "folder"
+        icon folder
         default true
         order 10
     }
 
-    ui_slot "left-footer-info" {
-        region "left_panel_footer"
+    ui_slot slot-left-footer 2026-12-06T00:00:00Z {
+        id left-footer-info
+        region left_panel_footer
         title "Left footer"
-        align "left"
+        align left
         order 10
     }
 
-    ui_slot "backlinks" {
-        region "right_panel"
+    ui_slot slot-right 2026-12-06T00:00:00Z {
+        id backlinks
+        region right_panel
         title "Backlinks"
-        icon "links-in"
+        icon links-in
         default true
         order 10
     }
 
-    ui_slot "right-footer-info" {
-        region "right_panel_footer"
+    ui_slot slot-right-footer 2026-12-06T00:00:00Z {
+        id right-footer-info
+        region right_panel_footer
         title "Right footer"
-        align "right"
+        align right
         order 10
     }
 
-    ui_slot "new-note" {
-        region "ribbon"
+    ui_slot slot-bottom 2026-12-06T00:00:00Z {
+        id bottom-drawer
+        region bottom_panel
+        title "Bottom drawer"
+        default true
+        order 10
+    }
+
+    ui_slot slot-ribbon 2026-12-06T00:00:00Z {
+        id new-note
+        region ribbon
         title "New note"
-        icon "file-plus"
+        icon file-plus
         order 10
     }
 
-    ui_slot "header-badge" {
-        region "titlebar"
+    ui_slot slot-titlebar 2026-12-06T00:00:00Z {
+        id header-badge
+        region titlebar
         title "Workspace badge"
         order 10
     }
 
-    ui_slot "vault-stats" {
-        region "status_bar"
+    ui_slot slot-status 2026-12-06T00:00:00Z {
+        id vault-stats
+        region status_bar
         title "Vault stats"
-        align "right"
-        tag_name "stratomicon-vault-stats"
+        align right
+        tag_name stratomicon-vault-stats
         order 10
     }
 }
-"#,
-    )
-    .expect("app-base UI slot manifest must parse");
+"#;
+
+#[test]
+fn manifest_parses_required_flag_and_all_ui_slot_regions() {
+    use stratomicon_plugin::{classify_risk, UiRegion, UiSlotAlignment};
+
+    let manifest = parse_plugin_manifest(ALL_UI_SLOT_REGIONS_MANIFEST)
+        .expect("app-base UI slot manifest must parse");
 
     assert!(manifest.required);
-    assert_eq!(manifest.ui_slots.len(), 8);
+    assert_eq!(manifest.ui_slots.len(), 9);
     assert_eq!(manifest.ui_slots[0].id, "nom-workspace");
     assert_eq!(manifest.ui_slots[0].region, UiRegion::Viewport);
     assert!(manifest.ui_slots[0].tabs);
@@ -604,11 +643,13 @@ plugin "app-base" {
     assert_eq!(manifest.ui_slots[3].region, UiRegion::RightPanel);
     assert_eq!(manifest.ui_slots[4].region, UiRegion::RightPanelFooter);
     assert_eq!(manifest.ui_slots[4].align, Some(UiSlotAlignment::Right));
-    assert_eq!(manifest.ui_slots[5].region, UiRegion::Ribbon);
-    assert_eq!(manifest.ui_slots[6].region, UiRegion::Titlebar);
-    assert_eq!(manifest.ui_slots[7].region, UiRegion::StatusBar);
+    assert_eq!(manifest.ui_slots[5].region, UiRegion::BottomPanel);
+    assert_eq!(manifest.ui_slots[5].region.as_str(), "bottom_panel");
+    assert_eq!(manifest.ui_slots[6].region, UiRegion::Ribbon);
+    assert_eq!(manifest.ui_slots[7].region, UiRegion::Titlebar);
+    assert_eq!(manifest.ui_slots[8].region, UiRegion::StatusBar);
     assert_eq!(
-        manifest.ui_slots[7].tag_name.as_deref(),
+        manifest.ui_slots[8].tag_name.as_deref(),
         Some("stratomicon-vault-stats")
     );
     assert_eq!(classify_risk(&manifest), RiskLevel::Medium);
@@ -620,7 +661,7 @@ plugin "app-base" {
     let listed = registry.list_plugins();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].required);
-    assert_eq!(listed[0].ui_slots.len(), 8);
+    assert_eq!(listed[0].ui_slots.len(), 9);
     assert_eq!(listed[0].risk_level, RiskLevel::Medium);
 }
 
@@ -631,16 +672,24 @@ fn manifest_enforces_ui_slot_uniqueness_and_exact_capacity_bounds() {
     use stratomicon_plugin::MAX_MANIFEST_UI_SLOTS;
 
     let duplicate_slot = parse_plugin_manifest(
-        r#"
-plugin "dup-slots" {
+        r#"NOM 1.0.0
+
+plugin 7dUpSlOt01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id dup-slots
     name "Dup"
-    version "0.1.0"
-    ui_slot "files" {
-        region "left_panel"
+    version 0.1.0
+    origin external
+
+    ui_slot slot-a 2026-12-06T00:00:00Z {
+        id files
+        region left_panel
         title "Files"
     }
-    ui_slot "files" {
-        region "right_panel"
+
+    ui_slot slot-b 2026-12-06T00:00:00Z {
+        id files
+        region right_panel
         title "Files duplicate"
     }
 }
@@ -651,12 +700,13 @@ plugin "dup-slots" {
         Err(PluginError::ManifestInvalidValue { .. })
     ));
 
-    let mut at_limit =
-        String::from("plugin \"limit\" {\n    name \"Limit\"\n    version \"0.1.0\"\n");
+    let mut at_limit = String::from(
+        "NOM 1.0.0\n\nplugin 7lImIt0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id limit\n    name \"Limit\"\n    version 0.1.0\n    origin external\n",
+    );
     for index in 0..MAX_MANIFEST_UI_SLOTS {
         let _ = writeln!(
             at_limit,
-            "    ui_slot \"slot-{index}\" {{\n        region \"ribbon\"\n        title \"Slot {index}\"\n    }}"
+            "    ui_slot b-{index} 2026-12-06T00:00:00Z {{\n        id slot-{index}\n        region ribbon\n        title \"Slot {index}\"\n    }}"
         );
     }
     at_limit.push_str("}\n");
@@ -668,19 +718,20 @@ plugin "dup-slots" {
         MAX_MANIFEST_UI_SLOTS
     );
 
-    let mut over_limit =
-        String::from("plugin \"over\" {\n    name \"Over\"\n    version \"0.1.0\"\n");
+    let mut over_limit = String::from(
+        "NOM 1.0.0\n\nplugin 7oVeRlIm01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id over\n    name \"Over\"\n    version 0.1.0\n    origin external\n",
+    );
     for index in 0..=MAX_MANIFEST_UI_SLOTS {
         let _ = writeln!(
             over_limit,
-            "    ui_slot \"slot-{index}\" {{\n        region \"ribbon\"\n        title \"Slot {index}\"\n    }}"
+            "    ui_slot b-{index} 2026-12-06T00:00:00Z {{\n        id slot-{index}\n        region ribbon\n        title \"Slot {index}\"\n    }}"
         );
     }
     over_limit.push_str("}\n");
     assert!(matches!(
         parse_plugin_manifest(&over_limit),
-        Err(PluginError::ManifestMaxStatementsExceeded {
-            max_statements: MAX_MANIFEST_UI_SLOTS
+        Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_UI_SLOTS
         })
     ));
 }
@@ -688,20 +739,19 @@ plugin "dup-slots" {
 #[test]
 fn external_plugin_cannot_declare_required_true() {
     let manifest = parse_plugin_manifest(
-        r#"
-plugin "ext-required" {
+        r#"NOM 1.0.0
+
+plugin 8eXtReQ001 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id ext-required
     name "External required"
-    version "0.1.0"
+    version 0.1.0
+    origin external
     required true
 }
 "#,
-    )
-    .expect("manifest syntax is valid before origin enforcement");
-    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
-    assert!(matches!(
-        registry.register_plugin(manifest, PluginOrigin::External, None, None),
-        Err(PluginError::OriginMismatch)
-    ));
+    );
+    assert!(matches!(manifest, Err(PluginError::OriginMismatch)));
 }
 
 #[test]
@@ -861,12 +911,12 @@ fn load_core_plugins_dir_excluding_supports_prefix_wildcards_for_all_app_plugins
     fs::create_dir_all(&utility_dir).expect("create utility dir");
     fs::write(
         future_app_dir.join("plugin.nom"),
-        "plugin \"app-future\" {\n    name \"Future app\"\n    version \"0.1.0\"\n    origin \"core\"\n}\n",
+        "NOM 1.0.0\n\nplugin 9fUtUrE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id app-future\n    name \"Future app\"\n    version 0.1.0\n    origin core\n}\n",
     )
     .expect("write future app manifest");
     fs::write(
         utility_dir.join("plugin.nom"),
-        "plugin \"tool-helper\" {\n    name \"Tool helper\"\n    version \"0.1.0\"\n    origin \"core\"\n}\n",
+        "NOM 1.0.0\n\nplugin 9tOoLhElP1 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id tool-helper\n    name \"Tool helper\"\n    version 0.1.0\n    origin core\n}\n",
     )
     .expect("write tool manifest");
 
@@ -899,19 +949,23 @@ fn settings_ui_slot_region_parses_for_core_and_external_plugins() {
     use stratomicon_plugin::UiRegion;
 
     let external_manifest = parse_plugin_manifest(
-        r#"
-plugin "custom-settings" {
-    name "Custom settings"
-    version "0.1.0"
-    origin "external"
-    permissions "config:read" "config:write"
+        r#"NOM 1.0.0
 
-    ui {
+plugin 1sEtTiNgS1 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id custom-settings
+    name "Custom settings"
+    version 0.1.0
+    origin external
+    permissions config:read config:write
+
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/settings.js"
     }
 
-    ui_slot "options" {
-        region "settings"
+    ui_slot slot-options 2026-12-06T00:00:00Z {
+        id options
+        region settings
         title "Custom options"
         order 20
     }
@@ -933,13 +987,16 @@ plugin "custom-settings" {
 #[test]
 fn ui_plugin_manifest_parses_without_explicit_ui_slots_or_tag_name() {
     let implicit_ui_manifest = parse_plugin_manifest(
-        r#"
-plugin "implicit-tool" {
-    name "Implicit tool"
-    version "0.1.0"
-    origin "external"
+        r#"NOM 1.0.0
 
-    ui {
+plugin 2iMpLiCiT1 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id implicit-tool
+    name "Implicit tool"
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/implicit-tool.js"
     }
 }
@@ -955,17 +1012,20 @@ plugin "implicit-tool" {
         .expect("UI plugin without explicit ui_slot declarations must register");
 
     let file_handler_missing_tag = parse_plugin_manifest(
-        r#"
-plugin "bad-handler" {
-    name "Bad handler"
-    version "0.1.0"
-    origin "external"
+        r#"NOM 1.0.0
 
-    file_handler {
+plugin 3bAdHaNdL1 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id bad-handler
+    name "Bad handler"
+    version 0.1.0
+    origin external
+
+    file_handler fh-xyz 2026-12-06T00:00:00Z {
         extensions ".xyz"
     }
 
-    ui {
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/handler.js"
     }
 }
@@ -985,27 +1045,32 @@ fn core_plugin_declares_ribbon_bottom_and_log_permissions() {
     use stratomicon_plugin::{PluginPermission, UiRegion};
 
     let core_log_manifest = parse_plugin_manifest(
-        r#"
-plugin "app-log" {
-    name "Diagnostic logs"
-    version "0.1.0"
-    origin "core"
-    permissions "config:read" "log:read" "log:manage"
+        r#"NOM 1.0.0
 
-    ui {
+plugin 4aPpLoG001 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id app-log
+    name "Diagnostic logs"
+    version 0.1.0
+    origin core
+    permissions config:read log:read log:manage
+
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/app-log.js"
         styles "ui/app-log.css"
     }
 
-    ui_slot "log-ribbon" {
-        region "ribbon_bottom"
+    ui_slot slot-ribbon 2026-12-06T00:00:00Z {
+        id log-ribbon
+        region ribbon_bottom
         title "Diagnostic logs"
-        icon "logs"
+        icon logs
         order 10
     }
 
-    ui_slot "log-viewer" {
-        region "viewport"
+    ui_slot slot-viewer 2026-12-06T00:00:00Z {
+        id log-viewer
+        region viewport
         title "Diagnostic logs"
         tabs false
         order 90
@@ -1032,14 +1097,22 @@ fn external_plugins_cannot_declare_ribbon_bottom_or_log_permissions() {
     let cases = [
         (
             "ribbon_bottom",
-            r#"
-plugin "sneaky-bottom" {
+            r#"NOM 1.0.0
+
+plugin 5sNeAkYb01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id sneaky-bottom
     name "Sneaky bottom"
-    version "0.1.0"
-    origin "external"
-    ui { entry "ui/main.js" }
-    ui_slot "bottom-btn" {
-        region "ribbon_bottom"
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/main.js"
+    }
+
+    ui_slot slot-bottom 2026-12-06T00:00:00Z {
+        id bottom-btn
+        region ribbon_bottom
         title "Sneaky"
     }
 }
@@ -1047,34 +1120,38 @@ plugin "sneaky-bottom" {
         ),
         (
             "log:read",
-            r#"
-plugin "sneaky-log-reader" {
+            r#"NOM 1.0.0
+
+plugin 5sNeAkYr01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id sneaky-log-reader
     name "Sneaky reader"
-    version "0.1.0"
-    origin "external"
-    permissions "log:read"
+    version 0.1.0
+    origin external
+    permissions log:read
 }
 "#,
         ),
         (
             "log:manage",
-            r#"
-plugin "sneaky-log-manager" {
+            r#"NOM 1.0.0
+
+plugin 5sNeAkYm01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id sneaky-log-manager
     name "Sneaky manager"
-    version "0.1.0"
-    origin "external"
-    permissions "log:manage"
+    version 0.1.0
+    origin external
+    permissions log:manage
 }
 "#,
         ),
     ];
 
-    let mut external_registry = PluginRegistry::new(PluginTrustPolicy::new());
     for (label, manifest_source) in cases {
-        let parsed = parse_plugin_manifest(manifest_source).expect("syntax parses");
         assert!(
             matches!(
-                external_registry.register_plugin(parsed, PluginOrigin::External, None, None),
+                parse_plugin_manifest(manifest_source),
                 Err(PluginError::OriginMismatch)
             ),
             "external plugin declaring {label} must be rejected"
@@ -1082,77 +1159,54 @@ plugin "sneaky-log-manager" {
     }
 }
 
+fn wasm_mode_manifest(id: &str, origin: &str, required: bool, mode_line: &str) -> String {
+    let required_line = if required { "    required true\n" } else { "" };
+    format!(
+        "NOM 1.0.0\n\nplugin 6wAsMmOdE1 2026-12-06T00:00:00Z {{\n    plugin_spec 0.2.0\n    id {id}\n    name \"WASM mode test\"\n    version 0.1.0\n    origin {origin}\n{required_line}    permissions wasm:execute\n\n    wasm wasm-main 2026-12-06T00:00:00Z {{\n        path \"mod.wasm\"\n{mode_line}    }}\n}}\n"
+    )
+}
+
 #[test]
 fn wasm_block_requires_explicit_mode_and_forbids_required_core_with_required_wasm() {
-    let missing_mode = parse_plugin_manifest(
-        r#"
-plugin "no-mode" {
-    name "No mode"
-    version "0.1.0"
-    permissions "wasm:execute"
-    wasm {
-        path "mod.wasm"
-        commands "run"
-    }
-}
-"#,
-    );
+    let missing_mode = parse_plugin_manifest(&wasm_mode_manifest(
+        "no-mode",
+        "external",
+        false,
+        "        commands run\n",
+    ));
     assert!(matches!(
         missing_mode,
         Err(PluginError::ManifestMissingField { field: "wasm.mode" })
     ));
 
-    let invalid_mode = parse_plugin_manifest(
-        r#"
-plugin "bad-mode" {
-    name "Bad mode"
-    version "0.1.0"
-    permissions "wasm:execute"
-    wasm {
-        path "mod.wasm"
-        mode "maybe"
-    }
-}
-"#,
-    );
+    let invalid_mode = parse_plugin_manifest(&wasm_mode_manifest(
+        "bad-mode",
+        "external",
+        false,
+        "        mode maybe\n",
+    ));
     assert!(matches!(
         invalid_mode,
         Err(PluginError::ManifestInvalidValue { .. })
     ));
 
-    let required_core_required_wasm = parse_plugin_manifest(
-        r#"
-plugin "bad-core" {
-    name "Bad core"
-    version "0.1.0"
-    origin "core"
-    required true
-    permissions "wasm:execute"
-    wasm {
-        path "mod.wasm"
-        mode "required"
-    }
-}
-"#,
-    );
+    let required_core_required_wasm = parse_plugin_manifest(&wasm_mode_manifest(
+        "bad-core",
+        "core",
+        true,
+        "        mode required\n",
+    ));
     assert!(matches!(
         required_core_required_wasm,
         Err(PluginError::ManifestInvalidValue { .. })
     ));
 
-    let optional_manifest = parse_plugin_manifest(
-        r#"
-plugin "opt-wasm" {
-    name "Optional WASM"
-    version "0.1.0"
-    permissions "wasm:execute"
-    wasm {
-        path "mod.wasm"
-        mode "optional"
-    }
-}
-"#,
-    )
+    let optional_manifest = parse_plugin_manifest(&wasm_mode_manifest(
+        "opt-wasm",
+        "external",
+        false,
+        "        mode optional\n",
+    ))
     .expect("optional wasm manifest must parse");
     assert_eq!(optional_manifest.wasm_mode(), WasmMode::Optional);
     assert_eq!(
@@ -1160,19 +1214,12 @@ plugin "opt-wasm" {
         Some(WasmDependencyMode::Optional)
     );
 
-    let required_manifest = parse_plugin_manifest(
-        r#"
-plugin "req-wasm" {
-    name "Required WASM"
-    version "0.1.0"
-    permissions "wasm:execute"
-    wasm {
-        path "mod.wasm"
-        mode "required"
-    }
-}
-"#,
-    )
+    let required_manifest = parse_plugin_manifest(&wasm_mode_manifest(
+        "req-wasm",
+        "external",
+        false,
+        "        mode required\n",
+    ))
     .expect("required wasm manifest must parse");
     assert_eq!(required_manifest.wasm_mode(), WasmMode::Required);
     assert_eq!(
@@ -1255,21 +1302,26 @@ fn disabling_core_pdf_plugin_unloads_runtime_access_while_required_plugins_stay_
 #[test]
 fn external_policy_and_required_wasm_auto_disable_enforce_clean_activation_boundaries() {
     let required_wasm_core = parse_plugin_manifest(
-        r#"
-plugin "wasm-core-tool" {
+        r#"NOM 1.0.0
+
+plugin 7wAsMcOrE1 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id wasm-core-tool
     name "WASM core tool"
-    version "0.1.0"
-    origin "core"
-    permissions "file:read" "wasm:execute"
-    file_handler {
+    version 0.1.0
+    origin core
+    permissions file:read wasm:execute
+
+    file_handler fh-wtool 2026-12-06T00:00:00Z {
         extensions ".wtool"
         priority 100
-        mode "view"
+        mode view
     }
-    wasm {
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
         path "tool.wasm"
-        mode "required"
-        commands "reconcile"
+        mode required
+        commands reconcile
     }
 }
 "#,
@@ -1277,16 +1329,20 @@ plugin "wasm-core-tool" {
     .expect("required wasm core manifest must parse");
 
     let external_script = parse_plugin_manifest(
-        r#"
-plugin "ext-script" {
+        r#"NOM 1.0.0
+
+plugin 7eXtScRp01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id ext-script
     name "External script"
-    version "0.1.0"
-    origin "external"
-    permissions "file:read"
-    file_handler {
+    version 0.1.0
+    origin external
+    permissions file:read
+
+    file_handler fh-extx 2026-12-06T00:00:00Z {
         extensions ".extx"
         priority 100
-        mode "view"
+        mode view
     }
 }
 "#,
@@ -1439,20 +1495,25 @@ fn registry_matches_active_handlers_and_resolves_explicit_plugin_overrides() {
         .expect("core plugins must load");
 
     let external_alt_pdf = parse_plugin_manifest(
-        r#"
-plugin "alt-pdf" {
+        r#"NOM 1.0.0
+
+plugin 8aLtPdF001 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id alt-pdf
     name "Alt PDF Viewer"
-    version "0.1.0"
-    origin "external"
-    permissions "file:read"
-    file_handler {
+    version 0.1.0
+    origin external
+    permissions file:read
+
+    file_handler fh-pdf 2026-12-06T00:00:00Z {
         extensions ".pdf" ".ttask"
         priority 50
-        mode "view"
+        mode view
     }
-    ui {
+
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/alt-pdf.js"
-        tag_name "stratomicon-alt-pdf"
+        tag_name stratomicon-alt-pdf
     }
 }
 "#,
@@ -1528,22 +1589,27 @@ plugin "alt-pdf" {
 #[test]
 fn sync_rules_require_sync_rules_permission() {
     let unpermitted_sync = parse_plugin_manifest(
-        r#"
-plugin "silent-sync" {
+        r#"NOM 1.0.0
+
+plugin 9sIlEnTs01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id silent-sync
     name "Silent sync"
-    version "0.1.0"
-    origin "external"
-    permissions "file:read"
-    file_handler {
+    version 0.1.0
+    origin external
+    permissions file:read
+
+    file_handler fh-custom 2026-12-06T00:00:00Z {
         extensions ".custom"
         priority 100
-        mode "view"
+        mode view
     }
-    sync {
-        strategy "ignore"
-        on_conflict "keep_both"
-        watch_external_changes "reload"
-        memory_authority "disk_first"
+
+    sync sync-main 2026-12-06T00:00:00Z {
+        strategy ignore
+        on_conflict keep_both
+        watch_external_changes reload
+        memory_authority disk_first
     }
 }
 "#,
@@ -1567,16 +1633,20 @@ plugin "silent-sync" {
 #[test]
 fn external_wasm_approval_rejects_core_plugins_and_tracks_explicit_approval() {
     let core_pdf = parse_plugin_manifest(
-        r#"
-plugin "core-pdf" {
+        r#"NOM 1.0.0
+
+plugin 1cOrEpDf01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id core-pdf
     name "Core PDF"
-    version "0.1.0"
-    origin "core"
-    permissions "file:read" "wasm:execute"
-    wasm {
+    version 0.1.0
+    origin core
+    permissions file:read wasm:execute
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
         path "pdf.wasm"
-        mode "optional"
-        commands "inspect_pdf"
+        mode optional
+        commands inspect_pdf
     }
 }
 "#,
@@ -1584,16 +1654,20 @@ plugin "core-pdf" {
     .expect("core pdf manifest must parse");
 
     let external_wasm = parse_plugin_manifest(
-        r#"
-plugin "ext-wasm" {
+        r#"NOM 1.0.0
+
+plugin 1eXtWaSm02 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id ext-wasm
     name "External WASM"
-    version "0.1.0"
-    origin "external"
-    permissions "wasm:execute"
-    wasm {
+    version 0.1.0
+    origin external
+    permissions wasm:execute
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
         path "ext.wasm"
-        mode "optional"
-        commands "ping"
+        mode optional
+        commands ping
     }
 }
 "#,
@@ -1652,4 +1726,93 @@ plugin "ext-wasm" {
         .expect("revoking external wasm must succeed");
     assert!(!revoked.wasm_approved);
     assert!(!revoked.wasm_enabled);
+}
+
+#[test]
+fn config_section_tier_policy_and_active_rulesets_respect_activation_lifecycle() {
+    use stratomicon_plugin::ConfigTierPolicy;
+
+    let manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id board-view
+    name "Board view"
+    version 0.1.0
+    origin external
+    permissions config:read config:write
+
+    ruleset_file rs-board 2026-12-06T00:00:00Z {
+        path "rulesets/board.nom"
+    }
+
+    config_section cfg-ui 2026-12-06T00:00:00Z {
+        section ui
+        tier_policy device_only
+        description "Device-local UI preferences."
+    }
+
+    config_section cfg-cache 2026-12-06T00:00:00Z {
+        section cache
+        tier_policy local_only
+    }
+}
+"#,
+    )
+    .expect("manifest with ruleset_file and config_section must parse");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .register_plugin(manifest, PluginOrigin::External, None, None)
+        .expect("board-view must register");
+    registry
+        .register_inline_ruleset(
+            "board-view",
+            "rulesets/board.nom",
+            "NOM 1.0.0\n\nruleset 2bOaRdRs01 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    version 0.1.0\n    namespace board-view\n}\n"
+                .to_owned(),
+        )
+        .expect("inline ruleset registration must succeed");
+
+    assert_eq!(
+        registry.plugin_config_tier_policy("board-view", "ui"),
+        ConfigTierPolicy::DeviceOnly
+    );
+    assert_eq!(
+        registry.plugin_config_tier_policy("board-view", "cache"),
+        ConfigTierPolicy::LocalOnly
+    );
+    assert_eq!(
+        registry.plugin_config_tier_policy("board-view", "config"),
+        ConfigTierPolicy::Portable
+    );
+    assert_eq!(
+        registry.plugin_config_tier_policy("unknown-plugin", "ui"),
+        ConfigTierPolicy::Portable
+    );
+
+    // External plugin starts inactive while allow_external_plugins is false.
+    assert!(registry
+        .read_active_plugin_rulesets()
+        .expect("inactive external rulesets skipped")
+        .is_empty());
+
+    // Activating external plugins publishes the ruleset.
+    registry.set_allow_external_plugins(true);
+    let active = registry
+        .read_active_plugin_rulesets()
+        .expect("active external rulesets returned");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].plugin_id, "board-view");
+    assert_eq!(active[0].path, "rulesets/board.nom");
+
+    // Disabling the plugin immediately removes its rulesets from active compilation.
+    registry
+        .set_plugin_enabled("board-view", false)
+        .expect("disable board-view");
+    assert!(registry
+        .read_active_plugin_rulesets()
+        .expect("disabled plugin rulesets excluded")
+        .is_empty());
 }

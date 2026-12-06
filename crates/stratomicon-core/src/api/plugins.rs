@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_library::{constant_time_eq_bytes, NomUtcTimestamp};
 use stratomicon_plugin::{
-    CorePluginLoadReport, CorePluginWhitelist, PluginDescriptor, PluginError, PluginOrigin,
-    PluginPermission,
+    ActivePluginRuleset, ConfigTierPolicy, CorePluginLoadReport, CorePluginWhitelist,
+    PluginDescriptor, PluginError, PluginOrigin, PluginPermission,
 };
 
 use crate::api::CoreApi;
@@ -21,6 +22,7 @@ use crate::events::CoreEvent;
 use crate::files::{self, MAX_PLUGIN_ASSET_BYTES};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::logging_store::LogStore;
+use crate::ruleset::{compile as compile_rulesets, CompiledRegistry, RulesetInput, RulesetOrigin};
 use crate::runtime::{
     RelativeVaultPath, EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY,
 };
@@ -52,6 +54,7 @@ impl CoreApi {
         let count = self
             .plugins
             .load_core_plugins_dir_excluding(directory, excluded_ids)?;
+        self.sync_active_rulesets_from_plugins();
         let mut fields = BTreeMap::new();
         fields.insert("count".to_owned(), count.to_string());
         let recorded = self.logger.record(
@@ -82,6 +85,7 @@ impl CoreApi {
         let report =
             self.plugins
                 .load_core_plugins_dir_verified(directory, whitelist, excluded_ids)?;
+        self.sync_active_rulesets_from_plugins();
         let mut loaded_fields = BTreeMap::new();
         loaded_fields.insert("count".to_owned(), report.loaded_ids.len().to_string());
         loaded_fields.insert("plugins".to_owned(), report.loaded_ids.join(","));
@@ -153,6 +157,13 @@ impl CoreApi {
         self.plugins.list_plugins()
     }
 
+    /// Returns the declared [`ConfigTierPolicy`] for `(plugin_id, section)`, defaulting to
+    /// [`ConfigTierPolicy::Portable`] when undeclared (`STRAT-PLUGIN-015`).
+    #[must_use]
+    pub fn plugin_config_tier_policy(&self, plugin_id: &str, section: &str) -> ConfigTierPolicy {
+        self.plugins.plugin_config_tier_policy(plugin_id, section)
+    }
+
     /// Reads a validated read-only plugin UI asset directly from a plugin directory or `.nomp` archive.
     ///
     /// # Errors
@@ -207,6 +218,7 @@ impl CoreApi {
             self.plugins.apply_staged_external_plugins(staged);
             let _ = self.sync_plugins_policy_from_config();
         }
+        self.sync_active_rulesets_from_plugins();
         self.record_plugin_policy_log("plugins.external.policy", None, allowed);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(self.plugins.list_plugins())
@@ -228,6 +240,7 @@ impl CoreApi {
             *self.plugins.policy_mut() = previous_policy;
             return Err(error);
         }
+        self.sync_active_rulesets_from_plugins();
         self.record_plugin_policy_log("plugins.wasm.policy", None, enabled);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(self.plugins.list_plugins())
@@ -249,6 +262,7 @@ impl CoreApi {
             *self.plugins.policy_mut() = previous_policy;
             return Err(error);
         }
+        self.sync_active_rulesets_from_plugins();
         self.record_plugin_policy_log("plugin.enabled", Some(plugin_id), enabled);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(descriptor)
@@ -272,9 +286,54 @@ impl CoreApi {
             *self.plugins.policy_mut() = previous_policy;
             return Err(error);
         }
+        self.sync_active_rulesets_from_plugins();
         self.record_plugin_policy_log("plugin.wasm.approval", Some(plugin_id), approved);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(descriptor)
+    }
+
+    /// Recompiles the active [`CompiledRegistry`] strictly from currently active plugins (`STRAT-PLUGIN-014`).
+    ///
+    /// If reading or compiling all active plugin rulesets fails due to an invalid External ruleset,
+    /// records a diagnostic `ERROR` under `PLUGIN` and falls back deterministically to compiling
+    /// active verified Core plugin rulesets alone.
+    pub(super) fn sync_active_rulesets_from_plugins(&mut self) {
+        let active_entries = match self.plugins.read_active_plugin_rulesets() {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.record_ruleset_compile_failure(error.code(), error.public_message());
+                self.rulesets = CompiledRegistry::empty();
+                return;
+            }
+        };
+
+        match compile_active_ruleset_entries(&active_entries) {
+            Ok(compiled) => {
+                let count = active_entries.len();
+                self.rulesets = compiled;
+                if count > 0 {
+                    let mut fields = BTreeMap::new();
+                    fields.insert("count".to_owned(), count.to_string());
+                    let recorded = self.logger.record(
+                        LogLevel::Debug,
+                        &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+                        "plugins.rulesets.compiled",
+                        &fields,
+                        None,
+                    );
+                    self.emit_log_update_if_recorded(recorded);
+                }
+            }
+            Err((error_code, detail)) => {
+                self.record_ruleset_compile_failure(error_code, &detail);
+                let core_only: Vec<ActivePluginRuleset> = active_entries
+                    .into_iter()
+                    .filter(|entry| entry.origin == PluginOrigin::Core)
+                    .collect();
+                self.rulesets = compile_active_ruleset_entries(&core_only)
+                    .unwrap_or_else(|_| CompiledRegistry::empty());
+            }
+        }
     }
 
     /// Synchronizes [`stratomicon_plugin::PluginTrustPolicy`] from `plugins` (`STRAT-CONFIG 0.8.0`).
@@ -488,6 +547,20 @@ impl CoreApi {
         Ok(JsonValue::Object(enriched))
     }
 
+    /// Records a structured diagnostic error when active plugin ruleset compilation fails.
+    fn record_ruleset_compile_failure(&mut self, error_code: &str, detail: &str) {
+        let mut fields = BTreeMap::new();
+        fields.insert("error_code".to_owned(), error_code.to_owned());
+        let recorded = self.logger.record(
+            LogLevel::Error,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugins.rulesets.compile_failed",
+            &fields,
+            Some(detail),
+        );
+        self.emit_log_update_if_recorded(recorded);
+    }
+
     /// Records a structured diagnostic entry for a plugin policy or enablement change.
     fn record_plugin_policy_log(&mut self, event: &str, plugin_id: Option<&str>, enabled: bool) {
         let mut fields = BTreeMap::new();
@@ -608,6 +681,43 @@ fn record_single_wasm_log_entry(logger: &mut LogStore, plugin_id: &str, entry: &
         &fields,
         message,
     )
+}
+
+/// Decodes and compiles a list of active plugin ruleset files into a [`CompiledRegistry`].
+fn compile_active_ruleset_entries(
+    entries: &[ActivePluginRuleset],
+) -> Result<CompiledRegistry, (&'static str, String)> {
+    if entries.is_empty() {
+        return Ok(CompiledRegistry::empty());
+    }
+    let mut parsed_nodes: Vec<FileNode> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let node = parse_nom_base_str(&entry.raw_nom).map_err(|error| {
+            (
+                "ruleset_nom_base_error",
+                format!(
+                    "Plugin '{}' ruleset '{}' failed NOM Base 1.0.0 parsing: {error}",
+                    entry.plugin_id, entry.path
+                ),
+            )
+        })?;
+        parsed_nodes.push(node);
+    }
+
+    let mut compiler_inputs: Vec<RulesetInput<'_>> = Vec::with_capacity(entries.len());
+    for (entry, file_node) in entries.iter().zip(parsed_nodes.iter()) {
+        let (origin, verified_namespace) = match entry.origin {
+            PluginOrigin::Core => (RulesetOrigin::Core, "core"),
+            PluginOrigin::External => (RulesetOrigin::External, entry.plugin_id.as_str()),
+        };
+        compiler_inputs.push(RulesetInput {
+            file_node,
+            origin,
+            verified_namespace,
+        });
+    }
+
+    compile_rulesets(&compiler_inputs).map_err(|error| ("ruleset_compile_error", error.to_string()))
 }
 
 /// Converts a JSON value into a compact single-line string for structured log fields.

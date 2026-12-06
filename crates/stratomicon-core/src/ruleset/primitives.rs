@@ -4,12 +4,12 @@
 //! Single-pass `O(L)` regex-free primitive value validators, constraint evaluators, and namespace
 //! helpers for `STRAT-RULESET 0.5.0` (`STRAT-RULESET-008`, `STRAT-RULESET-009`, `STRAT-RULESET-010`).
 
+use stratomicon_library::nom_base::model::ArgumentToken;
 use stratomicon_library::{
     is_valid_directive_name, is_valid_entity_id, is_valid_nom_date, parse_node_address,
     NomUtcTimestamp, NOM_MAX_DIRECTIVE_LEN,
 };
 
-use crate::nom_base::model::ArgumentToken;
 use crate::ruleset::diagnostics::DiagnosticCode;
 use crate::ruleset::model::{
     ArgSlotRule, DefaultValue, FloatRange, IntRange, LengthRange, PrimitiveType,

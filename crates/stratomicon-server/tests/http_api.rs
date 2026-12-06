@@ -998,7 +998,7 @@ mod tests {
         assert!(fs::create_dir_all(&external_dir).is_ok());
         assert!(fs::write(
             external_dir.join("plugin.nom"),
-            "plugin \"ext-echo\" {\n    name \"External echo\"\n    version \"0.1.0\"\n    origin \"external\"\n}\n",
+            "NOM 1.0.0\n\nplugin 1eXtEcHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-echo\n    name \"External echo\"\n    version 0.1.0\n    origin external\n}\n",
         )
         .is_ok());
 

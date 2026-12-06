@@ -55,9 +55,9 @@ On desktop (Windows and Linux), the top chrome band maintains a fixed height (`-
      - **Plugin-locked / plugin-designed mode (`resizable: false`):** The App Shell hides `#bottom-panel-resize-handle` and fixes the panel height to the plugin's declared height or intrinsic plugin design/content height, still clamped by the App Shell so the central viewport retains at least `180px` height.
 
 > [!NOTE]
-> No bundled Core plugin (`app-base`, `app-log`, `pdf`) currently registers views in `bottom_panel`, so Region 7 stays hidden in the default workspace. Planned uses include user-resizable IDE terminal/output consoles and plugin-sized TierTask quick task creation panels. Runtime wiring for Region 7 in `stratomicon-plugin` (`UiRegion::BottomPanel`) and `frontend/` follows this specification contract.
+> No bundled Core plugin (`app-base`, `app-log`, `pdf`) currently registers views in `bottom_panel`, so Region 7 stays hidden in the default workspace. Planned uses include user-resizable IDE terminal/output consoles and plugin-sized TierTask quick task creation panels. `stratomicon-plugin` implements `UiRegion::BottomPanel` per [`docs/specs/strat-plugin-spec-0.2.0.md`](strat-plugin-spec-0.2.0.md), and `frontend/` runtime wiring for Region 7 follows this specification contract.
 
-Region 4 (`ribbon`) serves as the plugin app bar in the middle (`actions`), where `app-base` and other plugins register one icon per app-style workspace or view, and permanently anchors **Vault switcher** (hover tooltip displaying the active vault name, clicking opens an Obsidian-aligned quick vault switcher popover with active-vault checkmark and `Manage vaults...`, which opens the two-column Manage vaults popup modal featuring the known-vault list with `⋮` context actions for Copy vault ID, Rename, Move, Reveal in system explorer, and Remove from list, enlarged `128px` Stratomicon crystal SVG emblem matching the desktop/mobile app icons, app name, version, Create new vault, Open folder as vault, and placeholder language selector, dismissed via backdrop click or `Escape` with no close buttons) and **Settings** (built-in Appearance/Window frame, File handling, Local server, and unified alphabetical Plugins manager merged alphabetically with Core plugin settings sections, plus a **Plugin options** group rendered only when non-Core plugins register settings via `shell.registerSettingsSection`) at the bottom so recovery, vault selection, and plugin administration remain accessible even when running the bare App Shell skeleton without any UI plugins. Directly above the Vault switcher, Region 4 reserves a Core-only bottom slot (`ribbon_bottom`) accessible exclusively to verified Core plugins declaring `region "ribbon_bottom"` in `plugin.nom`.
+Region 4 (`ribbon`) serves as the plugin app bar in the middle (`actions`), where `app-base` and other plugins register one icon per app-style workspace or view, and permanently anchors **Vault switcher** (hover tooltip displaying the active vault name, clicking opens an Obsidian-aligned quick vault switcher popover with active-vault checkmark and `Manage vaults...`, which opens the two-column Manage vaults popup modal featuring the known-vault list with `⋮` context actions for Copy vault ID, Rename, Move, Reveal in system explorer, and Remove from list, enlarged `128px` Stratomicon crystal SVG emblem matching the desktop/mobile app icons, app name, version, Create new vault, Open folder as vault, and placeholder language selector, dismissed via backdrop click or `Escape` with no close buttons) and **Settings** (built-in Appearance/Window frame, File handling, Local server, and unified alphabetical Plugins manager merged alphabetically with Core plugin settings sections, plus a **Plugin options** group rendered only when non-Core plugins register settings via `shell.registerSettingsSection`) at the bottom so recovery, vault selection, and plugin administration remain accessible even when running the bare App Shell skeleton without any UI plugins. Directly above the Vault switcher, Region 4 reserves a Core-only bottom slot (`ribbon_bottom`) accessible exclusively to verified Core plugins declaring `region ribbon_bottom` in `plugin.nom`.
 
 In **Settings -> File handling** (`frontend/file_handling_view.js`), users inspect and override handlers for known non-`.nom` extensions only (`.nom` remains strictly native). Registered active plugins are selected automatically unless overridden to **Open externally** (`external`), **None** (`none`), or another active plugin (`plugin:<id>`), persisted per device in `config.nom` (`section "file_handling"`) separately from vault WebDAV sync rules. In the binary fallback view (`frontend/file_views.js`), the metadata card displays the full relative **Folder** path (for example `notes/daily/friday`, or `Vault root` for root files), **Size**, **Detected type**, **Open externally**, and an **Always open externally** checkbox for known extensions.
 
@@ -71,21 +71,22 @@ In **Settings -> Plugins** (`frontend/plugins_view.js`), Core and External plugi
 
 ## 4. Declarative `plugin.nom` Extensions
 
-Manifests remain backward-compatible with v1 (`plugins/core/pdf/plugin.nom`). Additional fields support GUI framework plugins:
+Manifests conform to `NOM Base 1.0.0` and [`STRAT-PLUGIN 0.2.0`](strat-plugin-spec-0.2.0.md) (`plugin <entity_id> <modified_utc> { plugin_spec 0.2.0 ... }`). The following manifest directives support GUI framework plugins:
 
-- **`required true | false`** (top-level boolean directive, default `false`): Marks a bundled Core plugin as mandatory and always active. External plugins (`origin "external"`) declaring `required true` are rejected with `PluginError::OriginMismatch`.
-- **Optional `ui.tag_name`:** Inside `ui { ... }`, `tag_name` is required only for file-handler-only Web Component plugins (plugins declaring `file_handler` without `ui_slot` blocks); general shell UI plugins can omit both `tag_name` and `ui_slot` blocks and register views, panels, tabs, and settings directly at runtime.
-- **`ui_slot "<slot_id>" { ... }` blocks** (depth 2 inside `plugin "<id>"`, up to `MAX_MANIFEST_UI_SLOTS = 32` per plugin):
-  - `region` (required): `"status_bar"`, `"left_panel"`, `"left_panel_footer"`, `"right_panel"`, `"right_panel_footer"`, `"bottom_panel"`, `"ribbon"`, `"ribbon_bottom"` (Core-only), `"settings"`, `"viewport"`, or `"titlebar"`.
-  - `title` (required): Sentence-case display label or tooltip.
-  - `icon` (optional): Validated lowercase icon token identifier.
-  - `tag_name` (optional): Validated custom HTML element tag name.
-  - `tabs` (optional boolean, default `false`): Enables shell Titlebar tabs when `region "viewport"` is active.
-  - `default` (optional boolean, default `false`): Marks the preferred initial contribution for its region.
-  - `order` (optional `u32`, default `100`): Deterministic sort weight (lower sorts first).
-  - `align` (optional): `"left"` or `"right"` (used by `status_bar` and footer bars).
+- **`required true | false`** (top-level boolean directive, default `false`): Marks a bundled Core plugin as mandatory and always active. External plugins (`origin external`) declaring `required true` are rejected with `PluginError::OriginMismatch`.
+- **Optional `ui.tag_name`:** Inside `ui <block_id> <modified_utc> { ... }`, `tag_name` is required only for file-handler-only Web Component plugins (plugins declaring `file_handler` without `ui_slot` blocks); general shell UI plugins can omit both `tag_name` and `ui_slot` blocks and register views, panels, tabs, and settings directly at runtime.
+- **`ui_slot <block_id> <modified_utc> { ... }` blocks** (depth 2 inside `plugin`, up to `MAX_MANIFEST_UI_SLOTS = 32` per plugin):
+  - `id` (required `BareWord`): Unique lowercase slot identifier within the plugin.
+  - `region` (required `BareWord`): `status_bar`, `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `bottom_panel`, `ribbon`, `ribbon_bottom` (Core-only), `settings`, `viewport`, or `titlebar`.
+  - `title` (required `QuotedString`): Sentence-case display label or tooltip.
+  - `icon` (optional `BareWord`): Validated lowercase icon token identifier.
+  - `tag_name` (optional `BareWord`): Validated custom HTML element tag name.
+  - `tabs` (optional `BareWord` boolean, default `false`): Enables shell Titlebar tabs when `region viewport` is active.
+  - `default` (optional `BareWord` boolean, default `false`): Marks the preferred initial contribution for its region.
+  - `order` (optional `BareWord` `u32`, default `100`): Deterministic sort weight (lower sorts first).
+  - `align` (optional `BareWord`): `left` or `right` (used by `status_bar` and footer bars).
 
-External plugins declaring `ribbon_bottom`, `log:read`, or `log:manage` are rejected at registry load time (`PluginError::OriginMismatch`), and `frontend/shell_plugins.js` rejects `registerRibbonAction({ placement: "bottom", ... })` for any plugin that is not a verified Core plugin declaring `ribbon_bottom`.
+External plugins declaring `ribbon_bottom`, `log:read`, or `log:manage` are rejected at manifest parse and registry load time (`PluginError::OriginMismatch`), and `frontend/shell_plugins.js` rejects `registerRibbonAction({ placement: "bottom", ... })` for any plugin that is not a verified Core plugin declaring `ribbon_bottom`.
 
 Every activated UI plugin receives `context.log` (`debug`, `info`, `warn`, `error`, `event`) for structured diagnostic events attributed strictly to its verified `PLUGIN:<id>` tag, `context.config` (manifest-checked `config:read`/`config:write` mediation), `context.files` (`moveVaultFile` and `renameFolder`, enforced by both `plugin_sandbox.js` and `CoreApi` against manifest `file:write` permission), a frozen capability-scoped `context.transport` proxy, and `shell.getPlatformCapabilities()` for read-only platform feature detection.
 
@@ -109,7 +110,7 @@ The App Shell enforces defense-in-depth permission boundaries across every loade
 
 ## 5. Mandatory Core Base Plugin (`plugins/core/app-base/`)
 
-`app-base` is a pure vanilla JS/CSS first-party Core plugin (`origin "core"`, `required true`, zero WASM) loaded through the exact same runtime discovery and asset protocol (`stratomicon-plugin://plugins/app-base/...` or `/api/plugins/app-base/assets/...`) as `plugins/core/pdf/`.
+`app-base` is a pure vanilla JS/CSS first-party Core plugin (`origin core`, `required true`, zero WASM) loaded through the exact same runtime discovery and asset protocol (`stratomicon-plugin://plugins/app-base/...` or `/api/plugins/app-base/assets/...`) as `plugins/core/pdf/`.
 
 All domain processing stays inside `stratomicon-core` behind `CoreApi`; `app-base` communicates strictly through `context.transport` and `context.shell`:
 
@@ -131,7 +132,7 @@ STRATOMICON_DISABLE_APP_PLUGINS=1 cargo run -p stratomicon-app
 
 ## 6. Core Diagnostic Log Viewer Plugin (`plugins/core/app-log/`)
 
-`app-log` is a mandatory pure vanilla JS/CSS first-party Core plugin (`origin "core"`, `required true`, permissions `config:read`, `config:write`, `log:read`, `log:manage`, zero WASM) authorized in `stratomicon-app`'s compile-time Core plugin SHA-256 whitelist:
+`app-log` is a mandatory pure vanilla JS/CSS first-party Core plugin (`origin core`, `required true`, permissions `config:read`, `config:write`, `log:read`, `log:manage`, zero WASM) authorized in `stratomicon-app`'s compile-time Core plugin SHA-256 whitelist:
 
 - **`settings` (`diagnostics-settings`):** Registers the **Diagnostics** section inside Settings (`shell.registerSettingsSection`) controlling core `section "logging"` options in `config.nom`. When `app-log` is not loaded, no Diagnostics or logging UI controls appear in Settings, while `section "logging"` remains editable directly in `config.nom`.
 - **`ribbon_bottom` (`log-ribbon`, icon `logs`):** Mounts directly above the Vault switcher inside `#ribbon-bottom-actions` only when `logging.enabled` is true in `config.nom`. Disabling logging removes the button and exits the log viewer back to the default Viewport.

@@ -1,6 +1,6 @@
 # Stratomicon Plugin Development and App Shell Guide
 
-This guide explains how plugins integrate with Stratomicon's seven-region App Shell, which panels and surfaces plugins can populate, the rules governing ownership and isolation, and how to build, package, and verify reference Core and External plugins. Normative contracts live in [`docs/specs/ui-framework.md`](../specs/ui-framework.md), [`docs/specs/plugin-package.md`](../specs/plugin-package.md), [`docs/specs/config.md`](../specs/config.md), [`docs/specs/core-state-events.md`](../specs/core-state-events.md), and [`docs/specs/logging.md`](../specs/logging.md).
+This guide explains how plugins integrate with Stratomicon's seven-region App Shell, which panels and surfaces plugins can populate, the rules governing ownership and isolation, and how to build, package, and verify reference Core and External plugins. Normative contracts live in [`docs/specs/ui-framework.md`](../specs/ui-framework.md), [`docs/specs/strat-plugin-spec-0.2.0.md`](../specs/strat-plugin-spec-0.2.0.md), [`docs/specs/strat-config-spec-0.8.0.md`](../specs/strat-config-spec-0.8.0.md), [`docs/specs/core-state-events.md`](../specs/core-state-events.md), and [`docs/specs/logging.md`](../specs/logging.md).
 
 ## 1. Visual Overview of the Seven-Region App Shell
 
@@ -69,7 +69,7 @@ flowchart LR
 | **3. Right panel** | `right_panel` | `registerPanelView("right", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Full-height right column symmetric to Left panel. Header shares top chrome with desktop window controls when open. |
 | **3. Right footer** | `right_panel_footer` | `registerPanelFooter("right", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Hidden automatically when active plugin registers no right footer items. |
 | **4. Ribbon (main)** | `ribbon` | `registerRibbonAction(spec)` | Global (all active plugins) | `order` asc, then ASCII `id` | Default `placement: "top"`. Place one app-level icon per workspace or major view. |
-| **4. Ribbon (bottom)** | `ribbon_bottom` | `registerRibbonAction({ placement: "bottom", ... })` | Global (Core plugins only) | `order` asc, then ASCII `id` | **Core-only.** Requires `origin "core"` AND an explicit `ui_slot` declaring `region "ribbon_bottom"` in `plugin.nom`. |
+| **4. Ribbon (bottom)** | `ribbon_bottom` | `registerRibbonAction({ placement: "bottom", ... })` | Global (Core plugins only) | `order` asc, then ASCII `id` | **Core-only.** Requires `origin core` AND an explicit `ui_slot` declaring `region ribbon_bottom` in `plugin.nom`. |
 | **5. Viewport** | `viewport` | `registerViewport(spec)` | Single active owner | Default flag, then `order`, then `id` | Replaces `#viewport-host` between Regions 2 and 3 above Region 7. Switching viewports runs the previous cleanup handle and swaps Regions 2, 3, 6, and 7. |
 | **6. Titlebar** | `titlebar` | `setTabsState`, `setTitlebarTitle`, `registerTitlebarItem` | Active Viewport plugin only | `order` asc, then ASCII `id` | Tab strip (`tabs: true` or non-null `setTabsState`) hides `#titlebar-surface-header` (including titlebar items). Inactive plugin calls are ignored. |
 | **7. Bottom panel** | `bottom_panel` | `registerPanelView("bottom", spec)` | Active Viewport plugin only | `order` asc, then ASCII `id` | Sits between Regions 2 and 3 directly below Region 5 and above Region 1. Optional multi-view header tab bar, no separate footer. **No Shell toggle button**: the plugin dynamically shows/hides it via `setPanelOpen("bottom", ...)` and chooses user-resizable (`120..480px`) or plugin-locked/designed sizing. Currently unused by bundled Core plugins (intended for IDE terminals or TierTask task creation). |
@@ -83,7 +83,7 @@ flowchart LR
 2. **No cross-plugin panel leakage:** Views, footers, tabs, titles, and titlebar items registered by inactive plugins stay detached while another plugin owns the active Viewport. Calling `shell.setTabsState(...)` or `shell.setTitlebarTitle(...)` from an inactive plugin is a no-op.
 3. **Last-selected panel memory:** The shell remembers the last selected Left panel view, Right panel view, and Bottom panel view per plugin ID (`default: true` selects the initial tab; otherwise the first view by `order`, then `id`).
 4. **Implicit surface activation:** Plugins do not need to declare `ui_slot` entries in `plugin.nom` before calling `registerPanelView`, `registerPanelFooter`, `registerViewport`, `registerRibbonAction` (`placement: "top"`), `registerStatusItem`, `registerTitlebarItem`, or `registerSettingsSection`. Declaring `ui_slot` blocks in `plugin.nom` is still recommended so **Settings -> Plugins** displays the plugin's UI regions accurately and the loader knows to activate the UI module eagerly.
-5. **Core-only `ribbon_bottom` enforcement:** External plugins cannot declare `region "ribbon_bottom"` (rejected at registry load with `PluginError::OriginMismatch`) and cannot call `registerRibbonAction({ placement: "bottom", ... })` (throws in `shell_plugins.js`). Shell-owned **Vault switcher** and **Settings** stay pinned below `ribbon_bottom`.
+5. **Core-only `ribbon_bottom` enforcement:** External plugins cannot declare `region ribbon_bottom` (rejected at parse/load with `PluginError::OriginMismatch`) and cannot call `registerRibbonAction({ placement: "bottom", ... })` (throws in `shell_plugins.js`). Shell-owned **Vault switcher** and **Settings** stay pinned below `ribbon_bottom`.
 
 ### Side-Panel and Bottom-Panel Availability, Resizing, and Responsive Rules
 
@@ -158,68 +158,89 @@ Choose one of two UI entry models:
 - **Shell UI plugin** (contributes Viewports, side panels, Ribbon actions, Status bar items, or Settings): export `activate(context)` from `ui.entry` and declare matching `ui_slot` blocks (omit `ui.tag_name`).
 - **File-handler-only Web Component plugin** (renders a specific non-`.nom` extension inside an existing workspace, like `pdf`): declare `file_handler` and `ui { entry ... tag_name ... }` with zero `ui_slot` blocks. The shell leaves it lazy until a matching file opens, then mounts `<tag_name>` via `shell.fileViews.mountPluginHostView(...)` and passes `PluginFileHostContext` containing a capability-scoped `transport`, `config`, and plugin-attributed `log` pinned strictly to the handler plugin's own manifest permissions.
 
-Example `plugin.nom` for a Shell UI plugin using Ribbon, Viewport, Left panel, optional Left footer, Right panel, Status bar, and Settings:
+Example `NOM 1.0.0` (`STRAT-PLUGIN 0.2.0`) `plugin.nom` for a Shell UI plugin using Ribbon, Viewport, Left panel, optional Left footer, Right panel, Bottom panel, Status bar, Settings, a `STRAT-RULESET 0.5.0` schema file, and a `config_section` tier policy:
 
-```nom
-plugin "board-view" {
+```text
+NOM 1.0.0
+
+plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id board-view
     name "Board view"
-    version "0.1.0"
+    version 0.1.0
     description "Displays vault tasks as a column board with filter and details side panels."
-    origin "external"
-    permissions "config:read" "config:write"
+    origin external
+    permissions config:read config:write
 
-    ui {
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/board-view.js"
         styles "ui/board-view.css"
     }
 
-    ui_slot "board-ribbon" {
-        region "ribbon"
+    ui_slot slot-ribbon 2026-12-06T00:00:00Z {
+        id board-ribbon
+        region ribbon
         title "Board view"
-        icon "outline"
+        icon outline
         order 40
     }
 
-    ui_slot "board-main" {
-        region "viewport"
+    ui_slot slot-viewport 2026-12-06T00:00:00Z {
+        id board-main
+        region viewport
         title "Board view"
         tabs false
         order 40
     }
 
-    ui_slot "board-filters" {
-        region "left_panel"
+    ui_slot slot-left 2026-12-06T00:00:00Z {
+        id board-filters
+        region left_panel
         title "Filters"
-        icon "search"
+        icon search
         default true
         order 10
     }
 
-    ui_slot "board-filter-footer" {
-        region "left_panel_footer"
+    ui_slot slot-left-footer 2026-12-06T00:00:00Z {
+        id board-filter-footer
+        region left_panel_footer
         title "Filter summary"
         order 10
     }
 
-    ui_slot "board-inspector" {
-        region "right_panel"
+    ui_slot slot-right 2026-12-06T00:00:00Z {
+        id board-inspector
+        region right_panel
         title "Inspector"
-        icon "file-text"
+        icon file-text
         default true
         order 10
     }
 
-    ui_slot "board-status" {
-        region "status_bar"
+    ui_slot slot-status 2026-12-06T00:00:00Z {
+        id board-status
+        region status_bar
         title "Board status"
-        align "right"
+        align right
         order 50
     }
 
-    ui_slot "board-settings" {
-        region "settings"
+    ui_slot slot-settings 2026-12-06T00:00:00Z {
+        id board-settings
+        region settings
         title "Board view"
         order 50
+    }
+
+    ruleset_file rs-board 2026-12-06T00:00:00Z {
+        path "rulesets/board.nom"
+    }
+
+    config_section cfg-ui 2026-12-06T00:00:00Z {
+        section ui
+        tier_policy device_only
+        description "Device-local board view panel visibility toggles."
     }
 }
 ```
@@ -450,7 +471,7 @@ Bundle the runtime files (`plugin.nom`, `ui/`, `pdf_inspector.wasm`) into a stan
 
 ## 6. Reference External Example Plugin: `mock-external` (`plugins/examples/mock-external/`)
 
-Minimal pure vanilla JS external plugin example for verifying Stratomicon's external plugin discovery, locked startup state, security warning confirmation dialog, scoped config persistence, and clean teardown.
+Minimal pure vanilla JS external plugin example (with `STRAT-PLUGIN 0.2.0` `plugin.nom` and a bundled `STRAT-RULESET 0.5.0` schema in `rulesets/config.nom`) for verifying Stratomicon's external plugin discovery, locked startup state, security warning confirmation dialog, active-plugin ruleset compilation, scoped config persistence, and clean teardown.
 
 This plugin stays outside `plugins/core/` and is never included in Stratomicon's Core SHA-256 whitelist.
 

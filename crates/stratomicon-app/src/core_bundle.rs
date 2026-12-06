@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use stratomicon_library::{has_unsafe_relative_path_pattern, is_valid_identifier};
+use stratomicon_library::{has_unsafe_relative_path_pattern, is_valid_plugin_id};
 
 /// Hidden marker file written after staging completes to confirm an intact bundle directory.
 const BUNDLE_READY_MARKER_FILE: &str = ".bundle-ready";
@@ -116,7 +116,7 @@ fn is_bundle_ready(target_dir: &Path) -> bool {
 
 /// Validates a Core plugin identifier segment before joining it onto a filesystem path.
 fn is_safe_plugin_id(plugin_id: &str) -> bool {
-    is_valid_identifier(plugin_id)
+    is_valid_plugin_id(plugin_id)
 }
 
 /// Validates a normalized forward-slash relative asset path against traversal and hidden segments.

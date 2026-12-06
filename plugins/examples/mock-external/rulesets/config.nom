@@ -1,0 +1,25 @@
+NOM 1.0.0
+
+ruleset 9mCkExRs01 2026-12-06T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace mock-external
+    description "Declarative configuration schema for the mock-external example plugin."
+
+    block_rule cfg-mock-external 2026-12-06T00:00:00Z {
+        directive mock-external_config
+        applies_to config
+        description "Persisted ping counter configuration for mock-external."
+        unknown_fields reject
+        field ping-count {
+            name ping_count
+            cardinality 0 1
+            description "Recorded test ping count."
+            arg 1 {
+                type int
+                range 0 1000000
+                default 0
+            }
+        }
+    }
+}

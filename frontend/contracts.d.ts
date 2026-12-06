@@ -531,6 +531,18 @@ interface ConfigSnapshot {
     rawNom: string;
 }
 
+/** Declarative `STRAT-CONFIG 0.8.0` section and tier policy override from `plugin.nom`. */
+interface ConfigSectionSpec {
+    description: string;
+    section: string;
+    tierPolicy: string;
+}
+
+/** Declarative `STRAT-RULESET 0.5.0` `.nom` file reference from `plugin.nom`. */
+interface RulesetDeclSpec {
+    path: string;
+}
+
 /** Declarative App Shell UI slot contribution from `plugin.nom`. */
 interface UiSlotSpec {
     align: string | null;
@@ -554,6 +566,7 @@ interface UiSpec {
 /** Loaded plugin metadata and lifecycle status DTO. */
 interface PluginDescriptor {
     active: boolean;
+    configSections?: ConfigSectionSpec[];
     description?: string;
     enabled: boolean;
     fileHandlers?: FileHandlerSpec[];
@@ -567,6 +580,7 @@ interface PluginDescriptor {
     riskCategory?: string;
     riskLabel?: string;
     riskLevel: string;
+    rulesets?: RulesetDeclSpec[];
     status: string;
     sync?: SyncRuleSpec | null;
     ui?: UiSpec | null;

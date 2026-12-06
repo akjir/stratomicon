@@ -11,9 +11,10 @@ description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions)
 | `AGENTS.md` | Engineering/TDD/layout/security/logging/testing (`P-*`, `M-*`) rules + high-level crate/plugin boundaries. Keep well below `24,000` bytes; no file inventories or duplicated spec prose. |
 | `docs/architecture.md` | Vision, core principles, platform scope, workspace crate boundaries, storage/transport overview, implementation baselines, open design boundaries. |
 | `docs/codebase-map.md` | Docs/crate/module index and vertical-slice checklists; sync when modules, crates, scripts, or harnesses move. |
-| `docs/specs/nom.md` | `.nom` grammar, IDs, inline syntax, blocks, templates, bounds, SQLite parity (implementation-agnostic). |
-| `docs/specs/plugin-package.md` | `plugin.nom`, SemVer precedence, dir/`.nomp`, `stratomicon-plugin-sha256-v1`, `CorePluginWhitelist`, risk/trust, file routing, sync contracts, `wasmi` ABI v1. |
-| `docs/specs/config.md` | `config.nom` schema, sections, plugin `config:read`/`config:write` mediation, file-handling overrides, embedded server options. |
+| `docs/specs/nom-base-spec-1.0.0.md` | Universal Layer 1 `NOM Base 1.0.0` grammar, four-level AST, Base62 IDs, UTC revisions, `deleted` tombstones, canonical addressing, resource bounds, serialization. |
+| `docs/specs/strat-ruleset-spec-0.5.0.md` | Declarative `STRAT-RULESET 0.5.0` Layer 2 meta-schema, 13 primitives, namespace isolation, deterministic compilation, `check_ruleset`, pure validation, Schema Introspection. |
+| `docs/specs/strat-plugin-spec-0.2.0.md` | `STRAT-PLUGIN 0.2.0` `NOM 1.0.0` `plugin.nom`, `ruleset_file`, `config_section`, SemVer precedence, dir/`.nomp`, `stratomicon-plugin-sha256-v1`, `CorePluginWhitelist`, risk/trust, file routing, sync contracts, `wasmi` ABI v1. |
+| `docs/specs/strat-config-spec-0.8.0.md` | `STRAT-CONFIG 0.8.0` three-tier `config.nom` schema, plugin `config:read`/`config:write` mediation, file-handling overrides, embedded server options. |
 | `docs/specs/core-state-events.md` | Single-vault state (`CoreVaultPhase`, `vault_epoch`, `close_vault`), `EventBus`, `CoreEventEnvelope`, IPC/SSE replay, `reconcile_external_file_change`. |
 | `docs/specs/logging.md` | Structured log format, tags, redaction, `7`-day/`5`-file retention, Clear/Disable deletion, `app-log` contract. |
 | `docs/specs/ui-framework.md` | 7-region vanilla App Shell, active-plugin side/bottom-panel scoping, `ribbon_bottom`, `app-base`, `stratomicon-plugin://`, `transport.js`. |

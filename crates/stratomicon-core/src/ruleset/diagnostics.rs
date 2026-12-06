@@ -7,7 +7,7 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use crate::nom_base::model::SourceSpan;
+use stratomicon_library::nom_base::model::SourceSpan;
 
 /// Deterministic `STRAT-RULESET 0.5.0` compilation or authoring error (`STRAT-RULESET-011`).
 #[derive(Clone, Debug, Eq, PartialEq)]

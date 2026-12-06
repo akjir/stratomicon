@@ -9,7 +9,7 @@ Stratomicon is a local-first knowledge management system built around plain-text
 
 - **Plain-text `.nom` vault:** Human-readable, semicolon-free brace-block documents act as the single source of truth, with filename-stem titles, path-independent IDs, structured headings, universal interlinks, and reusable `.nom` templates.
 - **Disposable `SQLite` cache:** Local search, backlinks, outgoing links, tag and property filtering, and `query` blocks rebuild deterministically from `.nom` files in parallel via `rayon`.
-- **Modular plugin runtime:** Declarative `plugin.nom` manifests, unpacked directory and `.nomp` archive packaging, compile-time SHA-256 Core plugin whitelisting (`app-base`, `app-log`, `pdf`), risk classification, vanilla Web Component UI, and sandboxed `wasmi` WebAssembly execution.
+- **Modular plugin runtime:** `NOM 1.0.0` `plugin.nom` manifests (`STRAT-PLUGIN 0.2.0`), active-plugin `STRAT-RULESET 0.5.0` schema delivery, unpacked directory and `.nomp` archive packaging, compile-time SHA-256 Core plugin whitelisting (`app-base`, `app-log`, `pdf`), risk classification, vanilla Web Component UI, and sandboxed `wasmi` WebAssembly execution.
 - **Vanilla frontend App Shell:** Seven-region interface in vanilla HTML, CSS, and ES-module JavaScript with zero frontend build step, decoupled from Tauri IPC via `frontend/transport.js`.
 - **Local HTTP/SSE API and MCP server:** `stratomicon-server` exposes `/api/*`, `/api/events`, and MCP JSON-RPC 2.0 over Streamable HTTP (`/mcp`) and `stdio` (`--stdio`) for local AI clients and desktop in-app embedding.
 
@@ -27,8 +27,8 @@ Stratomicon is a local-first knowledge management system built around plain-text
 
 The Rust workspace enforces a unidirectional crate DAG:
 
-- `crates/stratomicon-library`: Zero-dependency `std`-only pure primitives (SHA-256, Base64, identifiers, paths, UTC time).
-- `crates/stratomicon-plugin`: Plugin runtime (`plugin.nom`, directory and `.nomp` packages, SHA-256 whitelist, risk/trust policy, file routing, sync contracts, `wasmi` sandbox).
+- `crates/stratomicon-library`: Zero-dependency `std`-only pure primitives (`NOM Base 1.0.0` parser/serializer, SHA-256, Base64, identifiers, paths, UTC time).
+- `crates/stratomicon-plugin`: Plugin runtime (`STRAT-PLUGIN 0.2.0` `plugin.nom`, directory and `.nomp` packages, SHA-256 whitelist, risk/trust policy, file routing, sync contracts, `wasmi` sandbox).
 - `crates/stratomicon-core`: Passive core behind `CoreApi` (`.nom` processing, `SQLite` index, single-vault state, reactive event bus, `config.nom`, diagnostic logging).
 - `crates/stratomicon-protocol`: Shared wire DTOs enforcing compile-time parity between desktop/mobile and HTTP/MCP transports.
 - `crates/stratomicon-server`: `axum` HTTP/SSE API and MCP JSON-RPC 2.0 server (`Standalone` and desktop `Embedded` modes).
@@ -90,9 +90,10 @@ Run fast inner-loop checks (rules, formatting, frontend tests, and static JS typ
 
 - [Architecture Overview](docs/architecture.md)
 - [Codebase Map](docs/codebase-map.md)
-- [`.nom` Format Specification](docs/specs/nom.md)
-- [Plugin Package Specification](docs/specs/plugin-package.md)
-- [Configuration Specification](docs/specs/config.md)
+- [`NOM Base 1.0.0` Specification](docs/specs/nom-base-spec-1.0.0.md)
+- [`STRAT-RULESET 0.5.0` Specification](docs/specs/strat-ruleset-spec-0.5.0.md)
+- [`STRAT-CONFIG 0.8.0` Specification](docs/specs/strat-config-spec-0.8.0.md)
+- [`STRAT-PLUGIN 0.2.0` Specification](docs/specs/strat-plugin-spec-0.2.0.md)
 - [Core State and Events Specification](docs/specs/core-state-events.md)
 - [Diagnostic Logging Specification](docs/specs/logging.md)
 - [UI Framework Specification](docs/specs/ui-framework.md)

@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Declarative data model and validation helpers for `plugin.nom` plugin manifests.
+//! Declarative `STRAT-PLUGIN 0.2.0` data model and validation helpers for `plugin.nom` manifests.
 
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_library::{
-    is_forbidden_control_or_bidi,
-    is_valid_custom_element_tag as library_is_valid_custom_element_tag, MAX_IDENTIFIER_BYTES,
+    is_forbidden_control_or_bidi, is_valid_config_section_suffix,
+    is_valid_custom_element_tag as library_is_valid_custom_element_tag, is_valid_entity_id,
+    is_valid_lowercase_identifier, is_valid_plugin_id, MAX_PLUGIN_ID_BYTES,
+    PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS,
 };
 
 use crate::error::PluginError;
@@ -21,20 +23,95 @@ pub const DEFAULT_HANDLER_PRIORITY: u32 = 100;
 /// Default sort order applied to UI slot contributions when omitted in `plugin.nom`.
 pub const DEFAULT_UI_SLOT_ORDER: u32 = 100;
 
+/// Maximum permitted raw UTF-8 byte length of a single `plugin.nom` manifest (`256 KiB`).
+pub const MAX_MANIFEST_BYTES: usize = 262_144;
+
+/// Maximum permitted `config_section` blocks inside a single plugin manifest (`STRAT-CONFIG-012`).
+pub const MAX_MANIFEST_CONFIG_SECTIONS: usize = 8;
+
+/// Maximum permitted open-brace nesting depth inside `plugin.nom` (`STRAT-PLUGIN-006`).
+pub const MAX_MANIFEST_DEPTH: usize = 2;
+
+/// Maximum permitted Unicode scalar count for `description` fields in `plugin.nom`.
+pub const MAX_MANIFEST_DESCRIPTION_SCALARS: usize = 512;
+
 /// Maximum permitted `file_handler` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_FILE_HANDLERS: usize = 32;
 
-/// Maximum permitted identifier byte length matching `.nom` identifier rules.
-pub const MAX_MANIFEST_IDENTIFIER_BYTES: usize = MAX_IDENTIFIER_BYTES;
+/// Maximum permitted Unicode scalar count for `plugin.name` and `ui_slot.title`.
+pub const MAX_MANIFEST_NAME_SCALARS: usize = 128;
+
+/// Maximum permitted capability tokens inside `plugin.permissions`.
+pub const MAX_MANIFEST_PERMISSIONS: usize = 16;
+
+/// Maximum permitted `ruleset_file` blocks inside a single plugin manifest.
+pub const MAX_MANIFEST_RULESETS: usize = 16;
 
 /// Maximum permitted `ui_slot` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_UI_SLOTS: usize = 32;
 
-/// Maximum permitted byte length of a relative plugin asset path.
+/// Maximum permitted byte length of a relative plugin asset path (`STRAT-PLUGIN-007`).
 pub const MAX_PLUGIN_ASSET_PATH_BYTES: usize = 256;
+
+/// Maximum permitted ASCII byte length of a canonical `<plugin_id>` (`STRAT-PLUGIN-004`).
+pub const MAX_MANIFEST_PLUGIN_ID_BYTES: usize = MAX_PLUGIN_ID_BYTES;
+
+/// Maximum permitted UTF-8 byte length of one packaged `ruleset_file` `.nom` file (`256 KiB`).
+pub const MAX_RULESET_FILE_BYTES: usize = 262_144;
 
 /// Canonical manifest filename at the root of every plugin directory or `.nomp` archive.
 pub const PLUGIN_MANIFEST_FILE_NAME: &str = "plugin.nom";
+
+/// Exact supported `STRAT-PLUGIN` manifest specification version (`STRAT-PLUGIN-004`).
+pub const PLUGIN_SPEC_VERSION: &str = "0.2.0";
+
+/// Declarative `STRAT-CONFIG 0.8.0` section declaration inside `plugin.nom` (`STRAT-PLUGIN-005`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSectionSpec {
+    /// Optional plain-text documentation for Settings UI and MCP schema inspection.
+    pub description: Option<String>,
+    /// Validated `<section>` suffix (`[a-z][a-z0-9-]{0,30}`, zero `_`) owning `<plugin_id>_<section>`.
+    pub section: String,
+    /// Storage tier restriction enforced by `STRAT-CONFIG 0.8.0` (`portable`, `local_only`, or `device_only`).
+    pub tier_policy: ConfigTierPolicy,
+}
+
+/// Storage tier policy restricting where a plugin configuration section may persist (`STRAT-CONFIG-009`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigTierPolicy {
+    /// Permitted strictly in `tier device` (`vault_shared` and `vault_local` forbidden).
+    DeviceOnly,
+    /// Permitted in `tier device` and `tier vault_local` (`vault_shared` forbidden).
+    LocalOnly,
+    /// Permitted across all three tiers (`device`, `vault_shared`, and `vault_local`).
+    #[default]
+    Portable,
+}
+
+impl ConfigTierPolicy {
+    /// Returns the canonical lowercase `BareWord` tier policy token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeviceOnly => "device_only",
+            Self::LocalOnly => "local_only",
+            Self::Portable => "portable",
+        }
+    }
+
+    /// Parses a manifest `tier_policy` token into [`ConfigTierPolicy`].
+    #[must_use]
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "device_only" => Some(Self::DeviceOnly),
+            "local_only" => Some(Self::LocalOnly),
+            "portable" => Some(Self::Portable),
+            _ => None,
+        }
+    }
+}
 
 /// Interaction mode supported by a registered plugin file handler.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,7 +134,7 @@ impl FileHandlerMode {
         }
     }
 
-    /// Parses a manifest mode string into [`FileHandlerMode`].
+    /// Parses a manifest mode token into [`FileHandlerMode`].
     #[must_use]
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
@@ -72,7 +149,7 @@ impl FileHandlerMode {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileHandlerSpec {
-    /// Lowercase dot-prefixed file extensions handled by this entry (for example `.pdf`).
+    /// Lowercase dot-prefixed non-`.nom` file extensions handled by this entry (for example `.pdf`).
     pub extensions: Vec<String>,
     /// Optional lowercase MIME types handled by this entry (for example `application/pdf`).
     pub mime_types: Vec<String>,
@@ -82,31 +159,39 @@ pub struct FileHandlerSpec {
     pub priority: u32,
 }
 
-/// Validated parsed representation of a `plugin.nom` manifest file.
+/// Validated parsed representation of a `STRAT-PLUGIN 0.2.0` `plugin.nom` manifest file.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
-    /// Concise human-readable plugin description.
+    /// Optional explicit `STRAT-CONFIG 0.8.0` section and tier policy declarations.
+    pub config_sections: Vec<ConfigSectionSpec>,
+    /// Concise human-readable plugin description (empty when omitted).
     pub description: String,
+    /// Stable 10-character Base62 `NOM Base 1.0.0` Entity ID from `plugin <entity_id> <modified>`.
+    pub entity_id: String,
     /// Declared file handlers for non-`.nom` vault file types.
     pub file_handlers: Vec<FileHandlerSpec>,
-    /// Stable lowercase plugin identifier.
+    /// Canonical lowercase plugin identifier (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
     pub id: String,
-    /// Human-readable plugin display name.
+    /// Human-readable Sentence-case plugin display name.
     pub name: String,
-    /// Optional declared origin validated against loader provenance.
-    pub origin: Option<PluginOrigin>,
+    /// Declared provenance verified against loader scan tier (`core` or `external`).
+    pub origin: PluginOrigin,
     /// Explicit capability permissions requested by the plugin.
     pub permissions: Vec<PluginPermission>,
+    /// Declared `STRAT-PLUGIN` manifest specification version (`"0.2.0"`).
+    pub plugin_spec: String,
     /// True when this bundled Core plugin is mandatory and must stay active.
     pub required: bool,
+    /// Declared `STRAT-RULESET 0.5.0` schema files packaged inside the plugin.
+    pub rulesets: Vec<RulesetDeclSpec>,
     /// Optional declarative sync and external-change rules.
     pub sync: Option<SyncRuleSpec>,
     /// Optional vanilla JavaScript Web Component UI entrypoint.
     pub ui: Option<UiSpec>,
     /// Declarative App Shell region contributions registered by this plugin.
     pub ui_slots: Vec<UiSlotSpec>,
-    /// Semantic version string.
+    /// Strict Semantic Versioning 2.0.0 version string.
     pub version: String,
     /// Optional compiled WebAssembly module specification.
     pub wasm: Option<WasmSpec>,
@@ -135,38 +220,44 @@ impl PluginManifest {
             })
     }
 
-    /// Validates all manifest fields, identifiers, relative paths, and bounds.
+    /// Validates all manifest fields, identifiers, relative paths, cross-field rules, and bounds.
     ///
     /// # Errors
     ///
-    /// Returns [`PluginError`] if any identifier, tag name, path, or handler rule is invalid.
+    /// Returns [`PluginError`] if any identifier, version, origin rule, path, or bound fails.
     pub fn validate(&self) -> Result<(), PluginError> {
+        if self.plugin_spec != PLUGIN_SPEC_VERSION {
+            return Err(PluginError::UnsupportedPluginSpec { line: 1 });
+        }
+        if !is_valid_entity_id(&self.entity_id) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
         if !is_valid_plugin_identifier(&self.id) {
             return Err(PluginError::InvalidIdentifier);
         }
-        if self.name.trim().is_empty() {
-            return Err(PluginError::ManifestMissingField { field: "name" });
+        validate_display_text(&self.name, MAX_MANIFEST_NAME_SCALARS, "name")?;
+        if self.description.chars().count() > MAX_MANIFEST_DESCRIPTION_SCALARS {
+            return Err(PluginError::ManifestLimitExceeded {
+                limit: MAX_MANIFEST_DESCRIPTION_SCALARS,
+            });
         }
         if self.version.trim().is_empty() {
             return Err(PluginError::ManifestMissingField { field: "version" });
         }
         let _ = PluginVersion::parse(&self.version)?;
-        if self.file_handlers.len() > MAX_MANIFEST_FILE_HANDLERS {
-            return Err(PluginError::ManifestMaxStatementsExceeded {
-                max_statements: MAX_MANIFEST_FILE_HANDLERS,
-            });
+        validate_permissions_list(&self.permissions)?;
+        if self.origin == PluginOrigin::External && self.uses_core_only_features() {
+            return Err(PluginError::OriginMismatch);
         }
-        if self.ui_slots.len() > MAX_MANIFEST_UI_SLOTS {
-            return Err(PluginError::ManifestMaxStatementsExceeded {
-                max_statements: MAX_MANIFEST_UI_SLOTS,
-            });
-        }
+        validate_file_handlers(&self.file_handlers)?;
+        validate_ui_slots(&self.ui_slots)?;
         validate_optional_ui(
             self.ui.as_ref(),
             !self.file_handlers.is_empty() && self.ui_slots.is_empty(),
         )?;
-        validate_ui_slots(&self.ui_slots)?;
         validate_optional_wasm(self.wasm.as_ref())?;
+        validate_rulesets(&self.rulesets)?;
+        validate_config_sections(&self.config_sections)?;
         if self.required && self.wasm_mode() == WasmMode::Required {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
@@ -205,7 +296,7 @@ impl PluginOrigin {
         }
     }
 
-    /// Parses a manifest origin string into [`PluginOrigin`].
+    /// Parses a manifest origin token into [`PluginOrigin`].
     #[must_use]
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
@@ -219,7 +310,7 @@ impl PluginOrigin {
 /// Explicit capability permission declared in a plugin manifest.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum PluginPermission {
-    /// Read module and plugin configuration options through `CoreApi`.
+    /// Read allowed module and plugin configuration options through `CoreApi`.
     #[serde(rename = "config:read")]
     ConfigRead,
     /// Write configuration options within the plugin's own scope through `CoreApi`.
@@ -261,7 +352,7 @@ impl PluginPermission {
         }
     }
 
-    /// Parses a capability string into [`PluginPermission`].
+    /// Parses a capability token into [`PluginPermission`].
     #[must_use]
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
@@ -278,10 +369,20 @@ impl PluginPermission {
     }
 }
 
-/// Canonical App Shell region targeted by a plugin UI contribution.
+/// Declarative `STRAT-RULESET 0.5.0` schema file entry declared inside `plugin.nom`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesetDeclSpec {
+    /// Normalized relative `.nom` path inside the plugin package (for example `rulesets/board.nom`).
+    pub path: String,
+}
+
+/// Canonical App Shell region targeted by a plugin UI contribution (`UI Framework v1`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiRegion {
+    /// Collapsible lower panel between Left and Right panels below Viewport (region 7).
+    BottomPanel,
     /// Left collapsible side panel view (region 2).
     LeftPanel,
     /// Optional bottom bar inside the left side panel (region 2 footer).
@@ -309,6 +410,7 @@ impl UiRegion {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::BottomPanel => "bottom_panel",
             Self::LeftPanel => "left_panel",
             Self::LeftPanelFooter => "left_panel_footer",
             Self::Ribbon => "ribbon",
@@ -322,10 +424,11 @@ impl UiRegion {
         }
     }
 
-    /// Parses a manifest region string into [`UiRegion`].
+    /// Parses a manifest region token into [`UiRegion`].
     #[must_use]
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
+            "bottom_panel" => Some(Self::BottomPanel),
             "left_panel" => Some(Self::LeftPanel),
             "left_panel_footer" => Some(Self::LeftPanelFooter),
             "ribbon" => Some(Self::Ribbon),
@@ -361,7 +464,7 @@ impl UiSlotAlignment {
         }
     }
 
-    /// Parses a manifest alignment string into [`UiSlotAlignment`].
+    /// Parses a manifest alignment token into [`UiSlotAlignment`].
     #[must_use]
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
@@ -428,7 +531,7 @@ impl WasmDependencyMode {
         }
     }
 
-    /// Parses a manifest `wasm.mode` string into [`WasmDependencyMode`].
+    /// Parses a manifest `wasm.mode` token into [`WasmDependencyMode`].
     #[must_use]
     pub fn from_str_name(value: &str) -> Option<Self> {
         match value {
@@ -478,60 +581,156 @@ pub struct WasmSpec {
     pub path: String,
 }
 
-/// Validates a custom HTML element tag name (lowercase ASCII with at least one hyphen).
+/// Validates a custom HTML element tag name (`[a-z][a-z0-9-]*-[a-z0-9-]*[a-z0-9]`, `3..=64` bytes).
 #[must_use]
 pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
     library_is_valid_custom_element_tag(candidate)
 }
 
-/// Validates a stable lowercase plugin or command identifier matching `.nom` ID rules.
+/// Validates a canonical `STRAT-PLUGIN 0.2.0` plugin ID (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
 #[must_use]
 pub fn is_valid_plugin_identifier(candidate: &str) -> bool {
-    stratomicon_library::is_valid_identifier(candidate)
+    is_valid_plugin_id(candidate)
 }
 
-/// Validates and normalizes a relative path inside a plugin directory (allowing one leading `./`).
+/// Validates a strict relative path inside a plugin package (`STRAT-PLUGIN-007`).
+///
+/// Rejects empty strings, leading/trailing whitespace, leading `/`, `./`, or `\`, trailing `/`,
+/// backslashes, colons, `.` / `..` / hidden dot-segments, NUL/control/BiDi scalars, and paths
+/// longer than [`MAX_PLUGIN_ASSET_PATH_BYTES`].
 ///
 /// # Errors
 ///
-/// Returns [`PluginError::InvalidRelativePath`] when the path is empty, absolute,
-/// contains traversal segments, hidden segments, drive prefixes, null bytes, or control bytes.
+/// Returns [`PluginError::InvalidRelativePath`] on any path syntax or containment violation.
 pub fn normalize_plugin_relative_path(raw_path: &str) -> Result<String, PluginError> {
-    if raw_path.len() > MAX_PLUGIN_ASSET_PATH_BYTES || raw_path.as_bytes().contains(&0) {
-        return Err(PluginError::InvalidRelativePath);
-    }
-
-    let trimmed = raw_path.trim();
-    let without_dot_prefix = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    if without_dot_prefix.is_empty()
-        || without_dot_prefix.starts_with('/')
-        || without_dot_prefix.starts_with('\\')
-        || without_dot_prefix.ends_with('/')
-        || without_dot_prefix.ends_with('\\')
-        || without_dot_prefix.contains(':')
-        || without_dot_prefix.contains('\\')
+    if raw_path.is_empty()
+        || raw_path.len() > MAX_PLUGIN_ASSET_PATH_BYTES
+        || raw_path.trim() != raw_path
+        || raw_path.as_bytes().contains(&0)
+        || raw_path.starts_with('/')
+        || raw_path.starts_with('\\')
+        || raw_path.ends_with('/')
+        || raw_path.ends_with('\\')
+        || raw_path.contains(':')
+        || raw_path.contains('\\')
     {
         return Err(PluginError::InvalidRelativePath);
     }
 
-    let mut normalized = String::with_capacity(without_dot_prefix.len());
     let mut segment_count: usize = 0;
-    for segment in without_dot_prefix.split('/') {
+    for segment in raw_path.split('/') {
         validate_plugin_path_segment(segment)?;
-        if segment_count > 0 {
-            normalized.push('/');
-        }
-        normalized.push_str(segment);
         segment_count += 1;
     }
-
     if segment_count == 0 {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(raw_path.to_owned())
+}
+
+/// Validates a manifest-declared runtime path (`ui.entry`, `ui.styles`, `wasm.path`, `ruleset_file.path`),
+/// rejecting excluded top-level development directories (`node_modules`, `target`, `tests`, `wasm`).
+///
+/// # Errors
+///
+/// Returns [`PluginError::InvalidRelativePath`] when path rules or dev-tree exclusions fail.
+pub fn validate_manifest_runtime_path(raw_path: &str) -> Result<String, PluginError> {
+    let normalized = normalize_plugin_relative_path(raw_path)?;
+    let top_segment = normalized.split('/').next().unwrap_or("");
+    if PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&top_segment) {
         return Err(PluginError::InvalidRelativePath);
     }
     Ok(normalized)
 }
 
-/// Validates optional UI specification paths and tag name.
+/// Returns true when `path` ends with `extension` (ASCII case-insensitive) and has a non-empty stem.
+fn has_non_empty_extension(path: &str, extension: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name.len() > extension.len()
+        && file_name[file_name.len() - extension.len()..].eq_ignore_ascii_case(extension)
+}
+
+/// Validates `config_section` bounds, suffix syntax, uniqueness, and optional descriptions.
+fn validate_config_sections(sections: &[ConfigSectionSpec]) -> Result<(), PluginError> {
+    if sections.len() > MAX_MANIFEST_CONFIG_SECTIONS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_CONFIG_SECTIONS,
+        });
+    }
+    let mut seen_sections = HashSet::with_capacity(sections.len());
+    for spec in sections {
+        if !is_valid_config_section_suffix(&spec.section)
+            || !seen_sections.insert(spec.section.as_str())
+        {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+        if let Some(description) = &spec.description {
+            let scalar_count = description.chars().count();
+            if scalar_count == 0 {
+                return Err(PluginError::ManifestInvalidValue { line: 1 });
+            }
+            if scalar_count > MAX_MANIFEST_DESCRIPTION_SCALARS {
+                return Err(PluginError::ManifestLimitExceeded {
+                    limit: MAX_MANIFEST_DESCRIPTION_SCALARS,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a required non-blank display label against a Unicode scalar length cap.
+fn validate_display_text(
+    text: &str,
+    max_scalars: usize,
+    field: &'static str,
+) -> Result<(), PluginError> {
+    if text.trim().is_empty() {
+        return Err(PluginError::ManifestMissingField { field });
+    }
+    if text.chars().count() > max_scalars {
+        return Err(PluginError::ManifestLimitExceeded { limit: max_scalars });
+    }
+    Ok(())
+}
+
+/// Validates declared `file_handler` entries against bounds and non-`.nom` rules.
+fn validate_file_handlers(handlers: &[FileHandlerSpec]) -> Result<(), PluginError> {
+    if handlers.len() > MAX_MANIFEST_FILE_HANDLERS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_FILE_HANDLERS,
+        });
+    }
+    for handler in handlers {
+        if handler.extensions.is_empty() && handler.mime_types.is_empty() {
+            return Err(PluginError::ManifestMissingField {
+                field: "extensions",
+            });
+        }
+        validate_handler_extensions(&handler.extensions)?;
+    }
+    Ok(())
+}
+
+/// Validates normalized dot-prefixed non-`.nom` extensions inside one [`FileHandlerSpec`].
+fn validate_handler_extensions(extensions: &[String]) -> Result<(), PluginError> {
+    let mut seen = HashSet::with_capacity(extensions.len());
+    for extension in extensions {
+        let Some(stripped) = extension.strip_prefix('.') else {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        };
+        if stripped.is_empty()
+            || stripped.len() > 32
+            || stripped.eq_ignore_ascii_case("nom")
+            || !seen.insert(extension.as_str())
+        {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+    }
+    Ok(())
+}
+
+/// Validates optional UI specification paths, file extensions, and custom-element tag name.
 fn validate_optional_ui(
     ui_spec: Option<&UiSpec>,
     require_tag_name: bool,
@@ -539,9 +738,15 @@ fn validate_optional_ui(
     let Some(spec) = ui_spec else {
         return Ok(());
     };
-    let _ = normalize_plugin_relative_path(&spec.entry)?;
+    let entry = validate_manifest_runtime_path(&spec.entry)?;
+    if !(has_non_empty_extension(&entry, ".js") || has_non_empty_extension(&entry, ".mjs")) {
+        return Err(PluginError::InvalidRelativePath);
+    }
     if let Some(styles) = &spec.styles {
-        let _ = normalize_plugin_relative_path(styles)?;
+        let normalized_styles = validate_manifest_runtime_path(styles)?;
+        if !has_non_empty_extension(&normalized_styles, ".css") {
+            return Err(PluginError::InvalidRelativePath);
+        }
     }
     match &spec.tag_name {
         Some(tag) => {
@@ -557,20 +762,44 @@ fn validate_optional_ui(
     Ok(())
 }
 
-/// Validates optional WASM specification path and command identifiers.
+/// Validates optional WASM specification path, command identifiers, and hook uniqueness.
 fn validate_optional_wasm(wasm_spec: Option<&WasmSpec>) -> Result<(), PluginError> {
     let Some(spec) = wasm_spec else {
         return Ok(());
     };
-    let normalized = normalize_plugin_relative_path(&spec.path)?;
-    let has_wasm_ext =
-        normalized.len() > 5 && normalized[normalized.len() - 5..].eq_ignore_ascii_case(".wasm");
-    if !has_wasm_ext {
+    let normalized = validate_manifest_runtime_path(&spec.path)?;
+    if !has_non_empty_extension(&normalized, ".wasm") {
         return Err(PluginError::InvalidRelativePath);
     }
+    let mut seen_commands = HashSet::with_capacity(spec.commands.len());
     for command in &spec.commands {
-        if !is_valid_plugin_identifier(command) {
+        if !is_valid_lowercase_identifier(command) {
             return Err(PluginError::InvalidCommandName);
+        }
+        if !seen_commands.insert(command.as_str()) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+    }
+    let mut seen_hooks = HashSet::with_capacity(spec.hooks.len());
+    for hook in &spec.hooks {
+        if !seen_hooks.insert(*hook) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+    }
+    Ok(())
+}
+
+/// Validates permission count bounds and uniqueness.
+fn validate_permissions_list(permissions: &[PluginPermission]) -> Result<(), PluginError> {
+    if permissions.len() > MAX_MANIFEST_PERMISSIONS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_PERMISSIONS,
+        });
+    }
+    let mut seen = HashSet::with_capacity(permissions.len());
+    for permission in permissions {
+        if !seen.insert(*permission) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
     }
     Ok(())
@@ -587,18 +816,43 @@ fn validate_plugin_path_segment(segment: &str) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Validates declared UI slot identifiers, titles, optional icons/tag names, and uniqueness.
-fn validate_ui_slots(ui_slots: &[UiSlotSpec]) -> Result<(), PluginError> {
-    let mut seen_ids = HashSet::with_capacity(ui_slots.len());
-    for slot in ui_slots {
-        if !is_valid_plugin_identifier(&slot.id) || !seen_ids.insert(slot.id.as_str()) {
+/// Validates declared `ruleset_file` entries for bounds, `.nom` suffix, non-`plugin.nom`, and uniqueness.
+fn validate_rulesets(rulesets: &[RulesetDeclSpec]) -> Result<(), PluginError> {
+    if rulesets.len() > MAX_MANIFEST_RULESETS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_RULESETS,
+        });
+    }
+    let mut seen_paths = HashSet::with_capacity(rulesets.len());
+    for spec in rulesets {
+        let normalized = validate_manifest_runtime_path(&spec.path)?;
+        if !has_non_empty_extension(&normalized, ".nom")
+            || normalized.eq_ignore_ascii_case(PLUGIN_MANIFEST_FILE_NAME)
+        {
+            return Err(PluginError::InvalidRelativePath);
+        }
+        if !seen_paths.insert(normalized) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
-        if slot.title.trim().is_empty() {
-            return Err(PluginError::ManifestMissingField { field: "title" });
+    }
+    Ok(())
+}
+
+/// Validates declared UI slot identifiers, titles, optional icons/tag names, bounds, and uniqueness.
+fn validate_ui_slots(ui_slots: &[UiSlotSpec]) -> Result<(), PluginError> {
+    if ui_slots.len() > MAX_MANIFEST_UI_SLOTS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_UI_SLOTS,
+        });
+    }
+    let mut seen_ids = HashSet::with_capacity(ui_slots.len());
+    for slot in ui_slots {
+        if !is_valid_lowercase_identifier(&slot.id) || !seen_ids.insert(slot.id.as_str()) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
+        validate_display_text(&slot.title, MAX_MANIFEST_NAME_SCALARS, "title")?;
         if let Some(icon) = &slot.icon {
-            if !is_valid_plugin_identifier(icon) {
+            if !is_valid_lowercase_identifier(icon) {
                 return Err(PluginError::ManifestInvalidValue { line: 1 });
             }
         }

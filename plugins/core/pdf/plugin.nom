@@ -1,34 +1,37 @@
-# Core PDF viewer plugin manifest
-plugin "pdf" {
-    name "PDF viewer"
-    version "0.1.0"
-    description "Displays PDF files inside the workspace and inspects PDF metadata with an optional sandboxed WASM module."
-    origin "core"
-    permissions "config:read" "config:write" "file:read" "sync:rules" "wasm:execute"
+NOM 1.0.0
 
-    file_handler {
+plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id pdf
+    name "PDF viewer"
+    version 0.1.0
+    description "Displays PDF files inside the workspace and inspects PDF metadata with an optional sandboxed WASM module."
+    origin core
+    permissions config:read config:write file:read sync:rules wasm:execute
+
+    file_handler fh-pdf 2026-12-06T00:00:00Z {
         extensions ".pdf"
         mime_types "application/pdf"
         priority 100
-        mode "view"
+        mode view
     }
 
-    ui {
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/pdf-viewer.js"
-        tag_name "stratomicon-pdf-viewer"
+        tag_name stratomicon-pdf-viewer
         styles "ui/pdf-viewer.css"
     }
 
-    wasm {
-        path "./pdf_inspector.wasm"
-        mode "optional"
-        commands "inspect_pdf"
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "pdf_inspector.wasm"
+        mode optional
+        commands inspect_pdf
     }
 
-    sync {
-        strategy "binary_atomic"
-        on_conflict "keep_both"
-        watch_external_changes "reload"
-        memory_authority "disk_first"
+    sync sync-main 2026-12-06T00:00:00Z {
+        strategy binary_atomic
+        on_conflict keep_both
+        watch_external_changes reload
+        memory_authority disk_first
     }
 }

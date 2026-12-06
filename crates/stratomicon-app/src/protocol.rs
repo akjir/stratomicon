@@ -8,7 +8,7 @@
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, is_valid_identifier, percent_decode_utf8, PercentDecodeError,
+    has_unsafe_relative_path_pattern, is_valid_plugin_id, percent_decode_utf8, PercentDecodeError,
 };
 
 use crate::error::IpcError;
@@ -67,7 +67,7 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
             };
             let plugin_id = percent_decode_path(raw_plugin_id)?;
             let asset_path = percent_decode_path(raw_asset_path)?;
-            if !is_valid_identifier(&plugin_id)
+            if !is_valid_plugin_id(&plugin_id)
                 || asset_path.is_empty()
                 || has_unsafe_relative_path_pattern(&asset_path)
             {
@@ -296,7 +296,7 @@ mod tests {
         std::fs::create_dir_all(temp_dir.join("sample").join("ui")).expect("create folder");
         std::fs::write(
             temp_dir.join("sample").join("plugin.nom"),
-            "plugin \"sample\" {\n    name \"Sample\"\n    version \"0.1.0\"\n    origin \"core\"\n    ui {\n        entry \"ui/app.js\"\n        tag_name \"stratomicon-sample\"\n    }\n}\n",
+            "NOM 1.0.0\n\nplugin 1sAmPlE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id sample\n    name \"Sample\"\n    version 0.1.0\n    origin core\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n        tag_name stratomicon-sample\n    }\n}\n",
         )
         .expect("write old folder manifest");
         std::fs::write(
@@ -308,7 +308,7 @@ mod tests {
         let archive_bytes = build_stored_zip(&[
             (
                 "plugin.nom",
-                b"plugin \"sample\" {\n    name \"Sample\"\n    version \"0.2.0\"\n    origin \"core\"\n    ui {\n        entry \"ui/app.js\"\n        tag_name \"stratomicon-sample\"\n    }\n}\n",
+                b"NOM 1.0.0\n\nplugin 1sAmPlE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id sample\n    name \"Sample\"\n    version 0.2.0\n    origin core\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n        tag_name stratomicon-sample\n    }\n}\n",
             ),
             ("ui/app.js", b"export const version = '0.2.0-nomp';"),
         ]);

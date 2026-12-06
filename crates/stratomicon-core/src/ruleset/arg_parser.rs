@@ -7,11 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use stratomicon_library::is_valid_directive_name;
-
-use crate::nom_base::model::{
+use stratomicon_library::nom_base::model::{
     ArgumentToken, BlockMember, BlockNode, FieldNode, SourceSpan, MAX_ARGS_PER_STMT,
     MAX_STMTS_PER_BLOCK,
 };
+
 use crate::ruleset::diagnostics::{CompileError, CompileErrorCode};
 use crate::ruleset::model::{
     ArgSlotKind, ArgSlotParts, ArgSlotRule, DefaultValue, FieldRule, FieldRuleParts, FloatRange,

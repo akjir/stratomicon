@@ -1,19 +1,33 @@
-# Minimal external mock plugin manifest
-plugin "mock-external" {
-    name "Mock external plugin"
-    version "0.1.0"
-    description "Minimal external test plugin for verifying external plugin discovery, warning gating, and activation."
-    origin "external"
-    permissions "config:read" "config:write"
+NOM 1.0.0
 
-    ui {
+plugin 8mCkExT4rN 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id mock-external
+    name "Mock external plugin"
+    version 0.1.0
+    description "Minimal external test plugin for verifying external plugin discovery, warning gating, and activation."
+    origin external
+    permissions config:read config:write
+
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/mock-external.js"
         styles "ui/mock-external.css"
     }
 
-    ui_slot "mock-external-settings" {
-        region "settings"
+    ui_slot slot-settings 2026-12-06T00:00:00Z {
+        id mock-external-settings
+        region settings
         title "Mock external"
         order 50
+    }
+
+    ruleset_file rs-config 2026-12-06T00:00:00Z {
+        path "rulesets/config.nom"
+    }
+
+    config_section cfg-default 2026-12-06T00:00:00Z {
+        section config
+        tier_policy portable
+        description "Persisted test ping counter for the mock-external plugin."
     }
 }

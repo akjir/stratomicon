@@ -1,79 +1,91 @@
-# Core App Base visual workspace plugin manifest
-plugin "app-base" {
-    name "Workspace"
-    version "0.1.0"
-    description "Mandatory core visual workspace providing file explorer, search, tabbed .nom block and raw editing, and Obsidian-style backlinks, outgoing links, and blocks outline."
-    origin "core"
-    required true
-    permissions "config:read" "config:write" "file:read" "file:write"
+NOM 1.0.0
 
-    ui {
+plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id app-base
+    name "Workspace"
+    version 0.1.0
+    description "Mandatory core visual workspace providing file explorer, search, tabbed .nom block and raw editing, and Obsidian-style backlinks, outgoing links, and blocks outline."
+    origin core
+    required true
+    permissions config:read config:write file:read file:write
+
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/app-base.js"
         styles "ui/app-base.css"
     }
 
-    ui_slot "nom-workspace" {
-        region "viewport"
+    ui_slot slot-workspace 2026-12-06T00:00:00Z {
+        id nom-workspace
+        region viewport
         title "Workspace"
         tabs true
         default true
         order 10
     }
 
-    ui_slot "files" {
-        region "left_panel"
+    ui_slot slot-files 2026-12-06T00:00:00Z {
+        id files
+        region left_panel
         title "Files"
-        icon "folder"
+        icon folder
         default true
         order 10
     }
 
-    ui_slot "search" {
-        region "left_panel"
+    ui_slot slot-search 2026-12-06T00:00:00Z {
+        id search
+        region left_panel
         title "Search"
-        icon "search"
+        icon search
         order 20
     }
 
-    ui_slot "backlinks" {
-        region "right_panel"
+    ui_slot slot-backlinks 2026-12-06T00:00:00Z {
+        id backlinks
+        region right_panel
         title "Backlinks"
-        icon "links-in"
+        icon links-in
         default true
         order 10
     }
 
-    ui_slot "outgoing-links" {
-        region "right_panel"
+    ui_slot slot-outgoing-links 2026-12-06T00:00:00Z {
+        id outgoing-links
+        region right_panel
         title "Outgoing links"
-        icon "links-out"
+        icon links-out
         order 20
     }
 
-    ui_slot "blocks-outline" {
-        region "right_panel"
+    ui_slot slot-blocks-outline 2026-12-06T00:00:00Z {
+        id blocks-outline
+        region right_panel
         title "Blocks outline"
-        icon "outline"
+        icon outline
         order 30
     }
 
-    ui_slot "workspace" {
-        region "ribbon"
+    ui_slot slot-ribbon-workspace 2026-12-06T00:00:00Z {
+        id workspace
+        region ribbon
         title "Workspace"
-        icon "workspace"
+        icon workspace
         default true
         order 10
     }
 
-    ui_slot "vault-stats" {
-        region "status_bar"
+    ui_slot slot-vault-stats 2026-12-06T00:00:00Z {
+        id vault-stats
+        region status_bar
         title "Vault stats"
-        align "right"
+        align right
         order 10
     }
 
-    ui_slot "editor-settings" {
-        region "settings"
+    ui_slot slot-editor-settings 2026-12-06T00:00:00Z {
+        id editor-settings
+        region settings
         title "Editor"
         order 20
     }

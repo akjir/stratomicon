@@ -1,32 +1,38 @@
-# Core App Log diagnostic viewer plugin manifest
-plugin "app-log" {
-    name "Diagnostic logs"
-    version "0.1.0"
-    description "Core diagnostic log viewer rendering core subsystem and plugin logs in the main viewport when diagnostic logging is enabled."
-    origin "core"
-    required true
-    permissions "config:read" "config:write" "log:read" "log:manage"
+NOM 1.0.0
 
-    ui {
+plugin 5lOgV2nK8q 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id app-log
+    name "Diagnostic logs"
+    version 0.1.0
+    description "Core diagnostic log viewer rendering core subsystem and plugin logs in the main viewport when diagnostic logging is enabled."
+    origin core
+    required true
+    permissions config:read config:write log:read log:manage
+
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/app-log.js"
         styles "ui/app-log.css"
     }
 
-    ui_slot "diagnostics-settings" {
-        region "settings"
+    ui_slot slot-diagnostics-settings 2026-12-06T00:00:00Z {
+        id diagnostics-settings
+        region settings
         title "Diagnostics"
         order 10
     }
 
-    ui_slot "log-ribbon" {
-        region "ribbon_bottom"
+    ui_slot slot-log-ribbon 2026-12-06T00:00:00Z {
+        id log-ribbon
+        region ribbon_bottom
         title "Diagnostic logs"
-        icon "logs"
+        icon logs
         order 10
     }
 
-    ui_slot "log-viewer" {
-        region "viewport"
+    ui_slot slot-log-viewer 2026-12-06T00:00:00Z {
+        id log-viewer
+        region viewport
         title "Diagnostic logs"
         tabs false
         order 90

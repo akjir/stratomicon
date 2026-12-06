@@ -1,41 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Single-pass `.nom` parser for `plugin.nom` plugin manifests.
+//! `STRAT-PLUGIN 0.2.0` `plugin.nom` manifest decoder built directly on `NOM Base 1.0.0`.
+
+use std::collections::HashSet;
+
+use stratomicon_library::nom_base::{
+    parse_nom_base_str, ArgumentToken, BlockMember, BlockNode, FieldNode,
+};
+use stratomicon_library::{is_valid_config_section_suffix, is_valid_lowercase_identifier};
 
 use crate::error::PluginError;
-use crate::manifest_lexer::{self, ManifestToken, ManifestTokenKind};
 use crate::sync_contract::{
     ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, SyncHookKind, SyncRuleSpec,
     SyncStrategy,
 };
+use crate::version::PluginVersion;
 
 pub use crate::manifest_types::{
     is_valid_custom_element_tag, is_valid_plugin_identifier, normalize_plugin_relative_path,
-    FileHandlerMode, FileHandlerSpec, PluginManifest, PluginOrigin, PluginPermission, UiRegion,
+    validate_manifest_runtime_path, ConfigSectionSpec, ConfigTierPolicy, FileHandlerMode,
+    FileHandlerSpec, PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, UiRegion,
     UiSlotAlignment, UiSlotSpec, UiSpec, WasmDependencyMode, WasmMode, WasmSpec,
-    DEFAULT_HANDLER_PRIORITY, DEFAULT_UI_SLOT_ORDER, MAX_MANIFEST_FILE_HANDLERS,
-    MAX_MANIFEST_IDENTIFIER_BYTES, MAX_MANIFEST_UI_SLOTS, MAX_PLUGIN_ASSET_PATH_BYTES,
+    DEFAULT_HANDLER_PRIORITY, DEFAULT_UI_SLOT_ORDER, MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPTH, MAX_MANIFEST_DESCRIPTION_SCALARS,
+    MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
+    MAX_MANIFEST_PLUGIN_ID_BYTES, MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS,
+    MAX_PLUGIN_ASSET_PATH_BYTES, MAX_RULESET_FILE_BYTES, PLUGIN_MANIFEST_FILE_NAME,
+    PLUGIN_SPEC_VERSION,
 };
 
-/// Maximum permitted arguments per statement inside a `plugin.nom` manifest.
-pub const MAX_MANIFEST_ARGS: usize = 32;
-
-/// Maximum permitted brace nesting depth (`plugin` containing section blocks).
-pub const MAX_MANIFEST_DEPTH: usize = 2;
-
-/// Maximum permitted statements inside a manifest section block.
-pub const MAX_MANIFEST_STATEMENTS: usize = 64;
-
-/// Internal accumulator populated while parsing `plugin "<id>" { ... }`.
+/// Internal accumulator populated while decoding a `NOM Base 1.0.0` `plugin` Entity.
 struct ManifestBuilder {
+    config_sections: Vec<ConfigSectionSpec>,
     description: String,
+    entity_id: String,
     file_handlers: Vec<FileHandlerSpec>,
-    id: String,
+    id: Option<String>,
     name: Option<String>,
     origin: Option<PluginOrigin>,
     permissions: Vec<PluginPermission>,
+    plugin_spec: Option<String>,
     required: bool,
+    rulesets: Vec<RulesetDeclSpec>,
+    seen_fields: HashSet<&'static str>,
     sync: Option<SyncRuleSpec>,
     ui: Option<UiSpec>,
     ui_slots: Vec<UiSlotSpec>,
@@ -44,16 +52,21 @@ struct ManifestBuilder {
 }
 
 impl ManifestBuilder {
-    /// Creates an empty manifest builder for `id`.
-    const fn new(id: String) -> Self {
+    /// Creates an empty manifest builder anchored to `entity_id`.
+    fn new(entity_id: String) -> Self {
         Self {
+            config_sections: Vec::new(),
             description: String::new(),
+            entity_id,
             file_handlers: Vec::new(),
-            id,
+            id: None,
             name: None,
             origin: None,
             permissions: Vec::new(),
+            plugin_spec: None,
             required: false,
+            rulesets: Vec::new(),
+            seen_fields: HashSet::with_capacity(8),
             sync: None,
             ui: None,
             ui_slots: Vec::new(),
@@ -62,61 +75,183 @@ impl ManifestBuilder {
         }
     }
 
-    /// Applies one top-level directive statement inside `plugin "<id>" { ... }`.
-    fn apply_statement(&mut self, statement: &RawStatement) -> Result<(), PluginError> {
-        match statement.keyword.as_str() {
-            "description" => {
-                self.description = single_quoted_arg(statement)?;
+    /// Applies one direct Entity Field (`depth == 1`) inside `plugin <entity_id> <modified>`.
+    fn apply_direct_field(&mut self, field: &FieldNode) -> Result<(), PluginError> {
+        let line = field.location().line;
+        match field.name.as_str() {
+            "plugin_spec" => {
+                mark_unique_field(&mut self.seen_fields, "plugin_spec", line)?;
+                let raw = single_bare_arg(field)
+                    .map_err(|_| PluginError::UnsupportedPluginSpec { line })?;
+                if raw != PLUGIN_SPEC_VERSION {
+                    return Err(PluginError::UnsupportedPluginSpec { line });
+                }
+                self.plugin_spec = Some(raw.to_owned());
+                Ok(())
+            }
+            "id" => {
+                mark_unique_field(&mut self.seen_fields, "id", line)?;
+                let raw = single_bare_arg(field).map_err(|_| PluginError::InvalidIdentifier)?;
+                if !is_valid_plugin_identifier(raw) {
+                    return Err(PluginError::InvalidIdentifier);
+                }
+                self.id = Some(raw.to_owned());
                 Ok(())
             }
             "name" => {
-                self.name = Some(single_quoted_arg(statement)?);
-                Ok(())
-            }
-            "origin" => {
-                let raw = single_quoted_arg(statement)?;
-                let parsed =
-                    PluginOrigin::from_str_name(&raw).ok_or(PluginError::ManifestInvalidValue {
-                        line: statement.line,
-                    })?;
-                self.origin = Some(parsed);
-                Ok(())
-            }
-            "permissions" => {
-                self.permissions = parse_permissions(statement)?;
-                Ok(())
-            }
-            "required" => {
-                self.required = parse_bool_arg(statement)?;
+                mark_unique_field(&mut self.seen_fields, "name", line)?;
+                let raw = single_quoted_arg(field)?;
+                validate_non_blank_text(raw, MAX_MANIFEST_NAME_SCALARS, line)?;
+                self.name = Some(raw.to_owned());
                 Ok(())
             }
             "version" => {
-                self.version = Some(single_quoted_arg(statement)?);
+                mark_unique_field(&mut self.seen_fields, "version", line)?;
+                let raw = single_bare_arg(field).map_err(|_| PluginError::InvalidVersion)?;
+                let _ = PluginVersion::parse(raw)?;
+                self.version = Some(raw.to_owned());
                 Ok(())
             }
-            _ => Err(PluginError::ManifestUnexpectedToken {
-                line: statement.line,
+            "origin" => {
+                mark_unique_field(&mut self.seen_fields, "origin", line)?;
+                let raw = single_bare_arg(field)?;
+                let parsed = PluginOrigin::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?;
+                self.origin = Some(parsed);
+                Ok(())
+            }
+            "description" => {
+                mark_unique_field(&mut self.seen_fields, "description", line)?;
+                let raw = single_quoted_arg(field)?;
+                validate_non_empty_text(raw, MAX_MANIFEST_DESCRIPTION_SCALARS, line)?;
+                raw.clone_into(&mut self.description);
+                Ok(())
+            }
+            "required" => {
+                mark_unique_field(&mut self.seen_fields, "required", line)?;
+                self.required = parse_bool_arg(field)?;
+                Ok(())
+            }
+            "permissions" => {
+                mark_unique_field(&mut self.seen_fields, "permissions", line)?;
+                self.permissions = parse_permissions_field(field)?;
+                Ok(())
+            }
+            other => Err(PluginError::ManifestUnexpectedDirective {
+                directive: other.to_owned(),
+                line,
+            }),
+        }
+    }
+
+    /// Applies one Top-Level Block (`depth == 2`) inside `plugin`.
+    fn apply_top_level_block(&mut self, block: &BlockNode) -> Result<(), PluginError> {
+        let line = block.location().line;
+        match block.directive.as_str() {
+            "ui" => {
+                if self.ui.is_some() {
+                    return Err(PluginError::ManifestDuplicateBlock {
+                        directive: "ui".to_owned(),
+                        line,
+                    });
+                }
+                self.ui = Some(parse_ui_block(block)?);
+                Ok(())
+            }
+            "ui_slot" => {
+                if self.ui_slots.len() >= MAX_MANIFEST_UI_SLOTS {
+                    return Err(PluginError::ManifestLimitExceeded {
+                        limit: MAX_MANIFEST_UI_SLOTS,
+                    });
+                }
+                self.ui_slots.push(parse_ui_slot_block(block)?);
+                Ok(())
+            }
+            "file_handler" => {
+                if self.file_handlers.len() >= MAX_MANIFEST_FILE_HANDLERS {
+                    return Err(PluginError::ManifestLimitExceeded {
+                        limit: MAX_MANIFEST_FILE_HANDLERS,
+                    });
+                }
+                self.file_handlers.push(parse_file_handler_block(block)?);
+                Ok(())
+            }
+            "wasm" => {
+                if self.wasm.is_some() {
+                    return Err(PluginError::ManifestDuplicateBlock {
+                        directive: "wasm".to_owned(),
+                        line,
+                    });
+                }
+                self.wasm = Some(parse_wasm_block(block)?);
+                Ok(())
+            }
+            "sync" => {
+                if self.sync.is_some() {
+                    return Err(PluginError::ManifestDuplicateBlock {
+                        directive: "sync".to_owned(),
+                        line,
+                    });
+                }
+                self.sync = Some(parse_sync_block(block)?);
+                Ok(())
+            }
+            "ruleset_file" => {
+                if self.rulesets.len() >= MAX_MANIFEST_RULESETS {
+                    return Err(PluginError::ManifestLimitExceeded {
+                        limit: MAX_MANIFEST_RULESETS,
+                    });
+                }
+                self.rulesets.push(parse_ruleset_file_block(block)?);
+                Ok(())
+            }
+            "config_section" => {
+                if self.config_sections.len() >= MAX_MANIFEST_CONFIG_SECTIONS {
+                    return Err(PluginError::ManifestLimitExceeded {
+                        limit: MAX_MANIFEST_CONFIG_SECTIONS,
+                    });
+                }
+                self.config_sections
+                    .push(parse_config_section_block(block)?);
+                Ok(())
+            }
+            other => Err(PluginError::ManifestUnexpectedDirective {
+                directive: other.to_owned(),
+                line,
             }),
         }
     }
 
     /// Finalizes and validates the constructed [`PluginManifest`].
-    fn build(self) -> Result<PluginManifest, PluginError> {
+    fn build(self, entity_line: usize) -> Result<PluginManifest, PluginError> {
+        let plugin_spec = self
+            .plugin_spec
+            .ok_or(PluginError::UnsupportedPluginSpec { line: entity_line })?;
+        let id = self
+            .id
+            .ok_or(PluginError::ManifestMissingField { field: "id" })?;
         let name = self
             .name
             .ok_or(PluginError::ManifestMissingField { field: "name" })?;
         let version = self
             .version
             .ok_or(PluginError::ManifestMissingField { field: "version" })?;
+        let origin = self
+            .origin
+            .ok_or(PluginError::ManifestMissingField { field: "origin" })?;
 
         let manifest = PluginManifest {
+            config_sections: self.config_sections,
             description: self.description,
+            entity_id: self.entity_id,
             file_handlers: self.file_handlers,
-            id: self.id,
+            id,
             name,
-            origin: self.origin,
+            origin,
             permissions: self.permissions,
+            plugin_spec,
             required: self.required,
+            rulesets: self.rulesets,
             sync: self.sync,
             ui: self.ui,
             ui_slots: self.ui_slots,
@@ -128,162 +263,12 @@ impl ManifestBuilder {
     }
 }
 
-/// Parsed directive statement inside a manifest block.
-struct RawStatement {
-    arguments: Vec<ManifestToken>,
-    keyword: String,
-    line: usize,
-}
-
-/// Cursor walking lexed `plugin.nom` tokens in a single pass.
-struct TokenCursor<'a> {
-    position: usize,
-    tokens: &'a [ManifestToken],
-}
-
-impl<'a> TokenCursor<'a> {
-    /// Creates a cursor positioned at token index zero.
-    const fn new(tokens: &'a [ManifestToken]) -> Self {
-        Self {
-            position: 0,
-            tokens,
-        }
-    }
-
-    /// Consumes one argument or terminator token inside a directive statement.
-    fn consume_statement_token(
-        &mut self,
-        token: &ManifestToken,
-        arguments: &mut Vec<ManifestToken>,
-    ) -> Result<bool, PluginError> {
-        match token.kind {
-            ManifestTokenKind::Bare(_) | ManifestTokenKind::Quoted(_) => {
-                if arguments.len() >= MAX_MANIFEST_ARGS {
-                    return Err(PluginError::ManifestMaxArgsExceeded {
-                        max_arguments: MAX_MANIFEST_ARGS,
-                    });
-                }
-                arguments.push(token.clone());
-                self.position += 1;
-                Ok(true)
-            }
-            ManifestTokenKind::LeftBrace => Err(PluginError::ManifestMaxDepthExceeded {
-                max_depth: MAX_MANIFEST_DEPTH,
-            }),
-            ManifestTokenKind::Newline => {
-                self.position += 1;
-                Ok(false)
-            }
-            ManifestTokenKind::RightBrace => Ok(false),
-        }
-    }
-
-    /// Consumes the next token expecting a bare keyword.
-    fn expect_bare(&mut self) -> Result<(String, usize), PluginError> {
-        let token = self.next_required()?;
-        match &token.kind {
-            ManifestTokenKind::Bare(value) => Ok((value.clone(), token.line)),
-            ManifestTokenKind::LeftBrace
-            | ManifestTokenKind::Newline
-            | ManifestTokenKind::Quoted(_)
-            | ManifestTokenKind::RightBrace => {
-                Err(PluginError::ManifestUnexpectedToken { line: token.line })
-            }
-        }
-    }
-
-    /// Consumes the next token expecting `{`.
-    fn expect_left_brace(&mut self) -> Result<(), PluginError> {
-        let token = self.next_required()?;
-        if token.kind == ManifestTokenKind::LeftBrace {
-            Ok(())
-        } else {
-            Err(PluginError::ManifestUnexpectedToken { line: token.line })
-        }
-    }
-
-    /// Consumes the next token expecting a quoted string.
-    fn expect_quoted(&mut self) -> Result<(String, usize), PluginError> {
-        let token = self.next_required()?;
-        match &token.kind {
-            ManifestTokenKind::Quoted(value) => Ok((value.clone(), token.line)),
-            ManifestTokenKind::Bare(_)
-            | ManifestTokenKind::LeftBrace
-            | ManifestTokenKind::Newline
-            | ManifestTokenKind::RightBrace => {
-                Err(PluginError::ManifestUnexpectedToken { line: token.line })
-            }
-        }
-    }
-
-    /// Consumes the next token expecting `}`.
-    fn expect_right_brace(&mut self) -> Result<(), PluginError> {
-        let token = self.next_required()?;
-        if token.kind == ManifestTokenKind::RightBrace {
-            Ok(())
-        } else {
-            Err(PluginError::ManifestUnexpectedToken { line: token.line })
-        }
-    }
-
-    /// Returns the last observed line number or `1` when empty.
-    fn last_line(&self) -> usize {
-        self.tokens
-            .get(self.position.saturating_sub(1))
-            .map_or(1, |token| token.line)
-    }
-
-    /// Consumes the next token or errors on premature end of input.
-    fn next_required(&mut self) -> Result<&'a ManifestToken, PluginError> {
-        let Some(token) = self.tokens.get(self.position) else {
-            return Err(PluginError::ManifestUnexpectedToken {
-                line: self.last_line(),
-            });
-        };
-        self.position += 1;
-        Ok(token)
-    }
-
-    /// Peeks at the next token without advancing.
-    fn peek(&self) -> Option<&'a ManifestToken> {
-        self.tokens.get(self.position)
-    }
-
-    /// Reads directive arguments up to a line break or closing `}`, rejecting nested `{` blocks.
-    fn read_statement_arguments(
-        &mut self,
-        keyword: String,
-        line: usize,
-    ) -> Result<RawStatement, PluginError> {
-        let mut arguments = Vec::new();
-        while let Some(token) = self.peek() {
-            if !self.consume_statement_token(token, &mut arguments)? {
-                return Ok(RawStatement {
-                    arguments,
-                    keyword,
-                    line,
-                });
-            }
-        }
-        Err(PluginError::ManifestUnexpectedToken { line })
-    }
-
-    /// Skips any consecutive line-break tokens at the cursor.
-    fn skip_newlines(&mut self) {
-        while matches!(
-            self.peek(),
-            Some(token) if token.kind == ManifestTokenKind::Newline
-        ) {
-            self.position += 1;
-        }
-    }
-}
-
-/// Internal accumulator populated while parsing a `ui_slot "<id>" { ... }` block.
+/// Internal accumulator populated while decoding a `ui_slot` Top-Level Block.
 struct UiSlotAccumulator {
     align: Option<UiSlotAlignment>,
     default: bool,
     icon: Option<String>,
+    id: Option<String>,
     order: u32,
     region: Option<UiRegion>,
     tabs: bool,
@@ -298,6 +283,7 @@ impl UiSlotAccumulator {
             align: None,
             default: false,
             icon: None,
+            id: None,
             order: DEFAULT_UI_SLOT_ORDER,
             region: None,
             tabs: false,
@@ -307,211 +293,74 @@ impl UiSlotAccumulator {
     }
 }
 
-/// Parses a complete `plugin.nom` plain-text manifest into a validated [`PluginManifest`].
+/// Parses a `STRAT-PLUGIN 0.2.0` `plugin.nom` file using `NOM Base 1.0.0` into a validated [`PluginManifest`].
 ///
 /// # Errors
 ///
-/// Returns [`PluginError`] when lexical scanning, syntax, bounds, or semantic checks fail.
+/// Returns [`PluginError`] when size limits, Layer 1 `NOM Base 1.0.0` parsing, manifest framing,
+/// relative paths, bounds, or semantic invariants fail.
 pub fn parse_plugin_manifest(source: &str) -> Result<PluginManifest, PluginError> {
-    let tokens = manifest_lexer::tokenize_manifest(source)?;
-    let mut cursor = TokenCursor::new(&tokens);
-
-    let (keyword, line) = cursor.expect_bare()?;
-    if keyword != "plugin" {
-        return Err(PluginError::ManifestUnexpectedToken { line });
-    }
-    let (plugin_id, _) = cursor.expect_quoted()?;
-    cursor.expect_left_brace()?;
-
-    let mut builder = ManifestBuilder::new(plugin_id);
-    parse_plugin_body(&mut cursor, &mut builder)?;
-    cursor.expect_right_brace()?;
-    cursor.skip_newlines();
-
-    if let Some(trailing) = cursor.peek() {
-        return Err(PluginError::ManifestUnexpectedToken {
-            line: trailing.line,
+    if source.len() > MAX_MANIFEST_BYTES {
+        return Err(PluginError::ManifestFileTooLarge {
+            length: source.len(),
+            max_length: MAX_MANIFEST_BYTES,
         });
     }
 
-    builder.build()
-}
-
-/// Extracts all arguments of a statement as quoted strings.
-fn all_quoted_args(statement: &RawStatement) -> Result<Vec<String>, PluginError> {
-    let mut values = Vec::with_capacity(statement.arguments.len());
-    for token in &statement.arguments {
-        match &token.kind {
-            ManifestTokenKind::Quoted(value) => values.push(value.clone()),
-            ManifestTokenKind::Bare(_)
-            | ManifestTokenKind::LeftBrace
-            | ManifestTokenKind::Newline
-            | ManifestTokenKind::RightBrace => {
-                return Err(PluginError::ManifestUnexpectedToken { line: token.line });
-            }
-        }
+    let file_node = parse_nom_base_str(source)?;
+    let entity = &file_node.entity;
+    let entity_line = entity.location().line;
+    if entity.directive != "plugin" {
+        return Err(PluginError::ManifestInvalidEntity { line: entity_line });
     }
-    Ok(values)
-}
 
-/// Applies one directive statement to a [`FileHandlerSpec`] accumulator.
-fn apply_file_handler_statement(
-    extensions: &mut Vec<String>,
-    mime_types: &mut Vec<String>,
-    mode: &mut FileHandlerMode,
-    priority: &mut u32,
-    statement: &RawStatement,
-) -> Result<(), PluginError> {
-    match statement.keyword.as_str() {
-        "extensions" => {
-            *extensions = parse_extensions(statement)?;
-            Ok(())
-        }
-        "mime_types" => {
-            *mime_types = parse_mime_types(statement)?;
-            Ok(())
-        }
-        "mode" => {
-            let raw = single_quoted_arg(statement)?;
-            *mode =
-                FileHandlerMode::from_str_name(&raw).ok_or(PluginError::ManifestInvalidValue {
-                    line: statement.line,
-                })?;
-            Ok(())
-        }
-        "priority" => {
-            *priority = parse_priority_arg(statement)?;
-            Ok(())
-        }
-        _ => Err(PluginError::ManifestUnexpectedToken {
-            line: statement.line,
-        }),
+    let mut builder = ManifestBuilder::new(entity.id.clone());
+    for field in &entity.fields {
+        builder.apply_direct_field(field)?;
     }
-}
-
-/// Applies one directive statement to a [`SyncRuleSpec`] accumulator.
-fn apply_sync_statement(
-    rules: &mut SyncRuleSpec,
-    statement: &RawStatement,
-) -> Result<(), PluginError> {
-    match statement.keyword.as_str() {
-        "memory_authority" => {
-            let raw = single_quoted_arg(statement)?;
-            rules.memory_authority =
-                MemoryAuthority::from_str_name(&raw).ok_or(PluginError::ManifestInvalidValue {
-                    line: statement.line,
-                })?;
-            Ok(())
-        }
-        "on_conflict" => {
-            let raw = single_quoted_arg(statement)?;
-            rules.on_conflict = ConflictResolutionPolicy::from_str_name(&raw).ok_or(
-                PluginError::ManifestInvalidValue {
-                    line: statement.line,
-                },
-            )?;
-            Ok(())
-        }
-        "strategy" => {
-            let raw = single_quoted_arg(statement)?;
-            rules.strategy =
-                SyncStrategy::from_str_name(&raw).ok_or(PluginError::ManifestInvalidValue {
-                    line: statement.line,
-                })?;
-            Ok(())
-        }
-        "watch_external_changes" => {
-            let raw = single_quoted_arg(statement)?;
-            rules.watch_external_changes = ExternalChangePolicy::from_str_name(&raw).ok_or(
-                PluginError::ManifestInvalidValue {
-                    line: statement.line,
-                },
-            )?;
-            Ok(())
-        }
-        _ => Err(PluginError::ManifestUnexpectedToken {
-            line: statement.line,
-        }),
+    for block in &entity.blocks {
+        builder.apply_top_level_block(block)?;
     }
+    builder.build(entity_line)
 }
 
-/// Applies one directive statement to a [`UiSlotAccumulator`].
-fn apply_ui_slot_statement(
-    accumulator: &mut UiSlotAccumulator,
-    statement: &RawStatement,
-) -> Result<(), PluginError> {
-    match statement.keyword.as_str() {
-        "align" => {
-            let raw = single_quoted_arg(statement)?;
-            accumulator.align = Some(UiSlotAlignment::from_str_name(&raw).ok_or(
-                PluginError::ManifestInvalidValue {
-                    line: statement.line,
-                },
-            )?);
-            Ok(())
-        }
-        "default" => {
-            accumulator.default = parse_bool_arg(statement)?;
-            Ok(())
-        }
-        "icon" => {
-            let raw = single_quoted_arg(statement)?;
-            if !is_valid_plugin_identifier(&raw) {
-                return Err(PluginError::ManifestInvalidValue {
-                    line: statement.line,
+/// Extracts all direct fields from a Top-Level Block, rejecting any Nested Sub-Block (`depth > 2`).
+fn collect_block_fields(block: &BlockNode) -> Result<Vec<&FieldNode>, PluginError> {
+    let mut fields = Vec::with_capacity(block.children.len());
+    for member in &block.children {
+        match member {
+            BlockMember::Field(field) => fields.push(field),
+            BlockMember::SubBlock(_) => {
+                return Err(PluginError::ManifestMaxDepthExceeded {
+                    max_depth: MAX_MANIFEST_DEPTH,
                 });
             }
-            accumulator.icon = Some(raw);
-            Ok(())
         }
-        "order" => {
-            accumulator.order = parse_priority_arg(statement)?;
-            Ok(())
-        }
-        "region" => {
-            let raw = single_quoted_arg(statement)?;
-            accumulator.region = Some(UiRegion::from_str_name(&raw).ok_or(
-                PluginError::ManifestInvalidValue {
-                    line: statement.line,
-                },
-            )?);
-            Ok(())
-        }
-        "tabs" => {
-            accumulator.tabs = parse_bool_arg(statement)?;
-            Ok(())
-        }
-        "tag_name" => {
-            let raw = single_quoted_arg(statement)?;
-            if !is_valid_custom_element_tag(&raw) {
-                return Err(PluginError::ManifestInvalidValue {
-                    line: statement.line,
-                });
-            }
-            accumulator.tag_name = Some(raw);
-            Ok(())
-        }
-        "title" => {
-            let raw = single_quoted_arg(statement)?;
-            if raw.trim().is_empty() {
-                return Err(PluginError::ManifestInvalidValue {
-                    line: statement.line,
-                });
-            }
-            accumulator.title = Some(raw);
-            Ok(())
-        }
-        _ => Err(PluginError::ManifestUnexpectedToken {
-            line: statement.line,
-        }),
     }
+    Ok(fields)
 }
 
-/// Normalizes a single extension string to lowercase with a leading dot (for example `.pdf`).
+/// Records `field_name` in `seen` or fails with [`PluginError::ManifestDuplicateField`].
+fn mark_unique_field(
+    seen: &mut HashSet<&'static str>,
+    field_name: &'static str,
+    line: usize,
+) -> Result<(), PluginError> {
+    if !seen.insert(field_name) {
+        return Err(PluginError::ManifestDuplicateField {
+            field: field_name.to_owned(),
+            line,
+        });
+    }
+    Ok(())
+}
+
+/// Normalizes a dot-prefixed extension string (`".pdf"`) rejecting `.nom` and invalid syntax.
 fn normalize_extension(raw: &str, line: usize) -> Result<String, PluginError> {
-    let trimmed = raw.trim();
-    let stripped = trimmed.strip_prefix('.').unwrap_or(trimmed);
-    if stripped.is_empty() || stripped.len() > 32 {
+    let Some(stripped) = raw.strip_prefix('.') else {
+        return Err(PluginError::ManifestInvalidValue { line });
+    };
+    if stripped.is_empty() || stripped.len() > 32 || stripped.eq_ignore_ascii_case("nom") {
         return Err(PluginError::ManifestInvalidValue { line });
     }
     if !stripped
@@ -523,61 +372,132 @@ fn normalize_extension(raw: &str, line: usize) -> Result<String, PluginError> {
     Ok(format!(".{}", stripped.to_ascii_lowercase()))
 }
 
-/// Parses a bare boolean (`true` or `false`) directive argument.
-fn parse_bool_arg(statement: &RawStatement) -> Result<bool, PluginError> {
-    if statement.arguments.len() != 1 {
-        return Err(PluginError::ManifestUnexpectedToken {
-            line: statement.line,
-        });
+/// Parses and validates a single MIME type (`type/subtype`, `3..=128` bytes, ASCII `[a-z0-9.+_-]`).
+fn normalize_mime_type(raw: &str, line: usize) -> Result<String, PluginError> {
+    if raw.len() < 3 || raw.len() > 128 || raw.trim() != raw {
+        return Err(PluginError::ManifestInvalidValue { line });
     }
-    let ManifestTokenKind::Bare(raw_value) = &statement.arguments[0].kind else {
-        return Err(PluginError::ManifestInvalidValue {
-            line: statement.line,
-        });
+    let lowered = raw.to_ascii_lowercase();
+    let Some((media_type, subtype)) = lowered.split_once('/') else {
+        return Err(PluginError::ManifestInvalidValue { line });
     };
-    match raw_value.as_str() {
+    if media_type.is_empty()
+        || subtype.is_empty()
+        || subtype.contains('/')
+        || !is_valid_mime_part(media_type)
+        || !is_valid_mime_part(subtype)
+    {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    Ok(lowered)
+}
+
+/// Returns true when every byte of a MIME type or subtype part uses ASCII `[a-z0-9.+_-]`.
+fn is_valid_mime_part(part: &str) -> bool {
+    part.bytes().all(|byte| {
+        byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || matches!(byte, b'.' | b'+' | b'_' | b'-')
+    })
+}
+
+/// Parses a single `BareWord` boolean argument (`true` or `false`).
+fn parse_bool_arg(field: &FieldNode) -> Result<bool, PluginError> {
+    let raw = single_bare_arg(field)?;
+    match raw {
         "true" => Ok(true),
         "false" => Ok(false),
         _ => Err(PluginError::ManifestInvalidValue {
-            line: statement.line,
+            line: field.location().line,
         }),
     }
 }
 
-/// Parses a quoted extension list inside a `file_handler` block.
-fn parse_extensions(statement: &RawStatement) -> Result<Vec<String>, PluginError> {
-    let raw_values = all_quoted_args(statement)?;
-    if raw_values.is_empty() {
-        return Err(PluginError::ManifestInvalidValue {
-            line: statement.line,
-        });
+/// Parses a `config_section` Top-Level Block (`STRAT-PLUGIN-005`).
+fn parse_config_section_block(block: &BlockNode) -> Result<ConfigSectionSpec, PluginError> {
+    let fields = collect_block_fields(block)?;
+    let mut seen = HashSet::with_capacity(3);
+    let mut section: Option<String> = None;
+    let mut tier_policy = ConfigTierPolicy::Portable;
+    let mut description: Option<String> = None;
+
+    for field in fields {
+        let line = field.location().line;
+        match field.name.as_str() {
+            "section" => {
+                mark_unique_field(&mut seen, "section", line)?;
+                let raw = single_bare_arg(field)?;
+                if !is_valid_config_section_suffix(raw) {
+                    return Err(PluginError::ManifestInvalidValue { line });
+                }
+                section = Some(raw.to_owned());
+            }
+            "tier_policy" => {
+                mark_unique_field(&mut seen, "tier_policy", line)?;
+                let raw = single_bare_arg(field)?;
+                tier_policy = ConfigTierPolicy::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?;
+            }
+            "description" => {
+                mark_unique_field(&mut seen, "description", line)?;
+                let raw = single_quoted_arg(field)?;
+                validate_non_empty_text(raw, MAX_MANIFEST_DESCRIPTION_SCALARS, line)?;
+                description = Some(raw.to_owned());
+            }
+            other => {
+                return Err(PluginError::ManifestUnexpectedDirective {
+                    directive: other.to_owned(),
+                    line,
+                });
+            }
+        }
     }
-    let mut normalized = Vec::with_capacity(raw_values.len());
-    for raw in raw_values {
-        normalized.push(normalize_extension(&raw, statement.line)?);
-    }
-    Ok(normalized)
+
+    let resolved_section = section.ok_or(PluginError::ManifestMissingField { field: "section" })?;
+    Ok(ConfigSectionSpec {
+        description,
+        section: resolved_section,
+        tier_policy,
+    })
 }
 
-/// Parses a `file_handler { ... }` manifest section block.
-fn parse_file_handler_block(cursor: &mut TokenCursor<'_>) -> Result<FileHandlerSpec, PluginError> {
-    cursor.expect_left_brace()?;
-    let statements = read_section_statements(cursor)?;
-    cursor.expect_right_brace()?;
-
+/// Parses a `file_handler` Top-Level Block (`STRAT-PLUGIN-005`).
+fn parse_file_handler_block(block: &BlockNode) -> Result<FileHandlerSpec, PluginError> {
+    let fields = collect_block_fields(block)?;
+    let mut seen = HashSet::with_capacity(4);
     let mut extensions = Vec::new();
     let mut mime_types = Vec::new();
     let mut mode = FileHandlerMode::View;
     let mut priority = DEFAULT_HANDLER_PRIORITY;
 
-    for statement in &statements {
-        apply_file_handler_statement(
-            &mut extensions,
-            &mut mime_types,
-            &mut mode,
-            &mut priority,
-            statement,
-        )?;
+    for field in fields {
+        let line = field.location().line;
+        match field.name.as_str() {
+            "extensions" => {
+                mark_unique_field(&mut seen, "extensions", line)?;
+                extensions = parse_extensions_field(field)?;
+            }
+            "mime_types" => {
+                mark_unique_field(&mut seen, "mime_types", line)?;
+                mime_types = parse_mime_types_field(field)?;
+            }
+            "mode" => {
+                mark_unique_field(&mut seen, "mode", line)?;
+                let raw = single_bare_arg(field)?;
+                mode = FileHandlerMode::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?;
+            }
+            "priority" => {
+                mark_unique_field(&mut seen, "priority", line)?;
+                priority = parse_u32_arg(field)?;
+            }
+            other => {
+                return Err(PluginError::ManifestUnexpectedDirective {
+                    directive: other.to_owned(),
+                    line,
+                });
+            }
+        }
     }
 
     if extensions.is_empty() && mime_types.is_empty() {
@@ -585,7 +505,6 @@ fn parse_file_handler_block(cursor: &mut TokenCursor<'_>) -> Result<FileHandlerS
             field: "extensions",
         });
     }
-
     Ok(FileHandlerSpec {
         extensions,
         mime_types,
@@ -594,183 +513,190 @@ fn parse_file_handler_block(cursor: &mut TokenCursor<'_>) -> Result<FileHandlerS
     })
 }
 
-/// Parses a quoted MIME type list inside a `file_handler` block.
-fn parse_mime_types(statement: &RawStatement) -> Result<Vec<String>, PluginError> {
-    let raw_values = all_quoted_args(statement)?;
-    let mut normalized = Vec::with_capacity(raw_values.len());
-    for raw in raw_values {
-        let trimmed = raw.trim().to_ascii_lowercase();
-        if !trimmed.contains('/') || trimmed.len() > 128 {
-            return Err(PluginError::ManifestInvalidValue {
-                line: statement.line,
-            });
+/// Parses a quoted dot-prefixed `extensions` field rejecting duplicates and `.nom`.
+fn parse_extensions_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
+    let line = field.location().line;
+    let mut normalized = Vec::with_capacity(field.arguments.len());
+    let mut seen = HashSet::with_capacity(field.arguments.len());
+    for token in &field.arguments {
+        let ArgumentToken::QuotedString(raw) = token else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        let ext = normalize_extension(raw, line)?;
+        if !seen.insert(ext.clone()) {
+            return Err(PluginError::ManifestInvalidValue { line });
         }
-        normalized.push(trimmed);
+        normalized.push(ext);
     }
     Ok(normalized)
 }
 
-/// Parses a `permissions "..." ...` statement into typed [`PluginPermission`] values.
-fn parse_permissions(statement: &RawStatement) -> Result<Vec<PluginPermission>, PluginError> {
-    let raw_values = all_quoted_args(statement)?;
-    let mut parsed = Vec::with_capacity(raw_values.len());
-    for raw in raw_values {
-        let permission =
-            PluginPermission::from_str_name(&raw).ok_or(PluginError::ManifestInvalidValue {
-                line: statement.line,
-            })?;
-        if !parsed.contains(&permission) {
-            parsed.push(permission);
+/// Parses a quoted `mime_types` field rejecting duplicates and malformed values.
+fn parse_mime_types_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
+    let line = field.location().line;
+    let mut normalized = Vec::with_capacity(field.arguments.len());
+    let mut seen = HashSet::with_capacity(field.arguments.len());
+    for token in &field.arguments {
+        let ArgumentToken::QuotedString(raw) = token else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        let mime = normalize_mime_type(raw, line)?;
+        if !seen.insert(mime.clone()) {
+            return Err(PluginError::ManifestInvalidValue { line });
         }
+        normalized.push(mime);
+    }
+    Ok(normalized)
+}
+
+/// Parses a `permissions` multi-argument `BareWord` field enforcing bounds and uniqueness.
+fn parse_permissions_field(field: &FieldNode) -> Result<Vec<PluginPermission>, PluginError> {
+    let line = field.location().line;
+    if field.arguments.len() > MAX_MANIFEST_PERMISSIONS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_PERMISSIONS,
+        });
+    }
+    let mut parsed = Vec::with_capacity(field.arguments.len());
+    let mut seen = HashSet::with_capacity(field.arguments.len());
+    for token in &field.arguments {
+        let ArgumentToken::BareWord(raw) = token else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        let permission = PluginPermission::from_str_name(raw)
+            .ok_or(PluginError::ManifestInvalidValue { line })?;
+        if !seen.insert(permission) {
+            return Err(PluginError::ManifestInvalidValue { line });
+        }
+        parsed.push(permission);
     }
     Ok(parsed)
 }
 
-/// Parses top-level directives and section blocks inside `plugin "<id>" { ... }`.
-fn parse_plugin_body(
-    cursor: &mut TokenCursor<'_>,
-    builder: &mut ManifestBuilder,
-) -> Result<(), PluginError> {
-    loop {
-        cursor.skip_newlines();
-        let Some(token) = cursor.peek() else {
-            break;
-        };
-        if token.kind == ManifestTokenKind::RightBrace {
-            break;
-        }
-        parse_plugin_item(cursor, builder)?;
-    }
-    Ok(())
-}
+/// Parses a `ruleset_file` Top-Level Block (`STRAT-PLUGIN-005`).
+fn parse_ruleset_file_block(block: &BlockNode) -> Result<RulesetDeclSpec, PluginError> {
+    let fields = collect_block_fields(block)?;
+    let mut seen = HashSet::with_capacity(1);
+    let mut path: Option<String> = None;
 
-/// Parses one directive or named section block inside a `plugin` body.
-fn parse_plugin_item(
-    cursor: &mut TokenCursor<'_>,
-    builder: &mut ManifestBuilder,
-) -> Result<(), PluginError> {
-    let (keyword, line) = cursor.expect_bare()?;
-    match keyword.as_str() {
-        "file_handler" => {
-            if builder.file_handlers.len() >= MAX_MANIFEST_FILE_HANDLERS {
-                return Err(PluginError::ManifestMaxStatementsExceeded {
-                    max_statements: MAX_MANIFEST_FILE_HANDLERS,
+    for field in fields {
+        let line = field.location().line;
+        match field.name.as_str() {
+            "path" => {
+                mark_unique_field(&mut seen, "path", line)?;
+                let raw = single_quoted_arg(field)?;
+                path = Some(validate_manifest_runtime_path(raw)?);
+            }
+            other => {
+                return Err(PluginError::ManifestUnexpectedDirective {
+                    directive: other.to_owned(),
+                    line,
                 });
             }
-            builder
-                .file_handlers
-                .push(parse_file_handler_block(cursor)?);
-            Ok(())
-        }
-        "sync" => {
-            if builder.sync.is_some() {
-                return Err(PluginError::ManifestUnexpectedToken { line });
-            }
-            builder.sync = Some(parse_sync_block(cursor)?);
-            Ok(())
-        }
-        "ui" => {
-            if builder.ui.is_some() {
-                return Err(PluginError::ManifestUnexpectedToken { line });
-            }
-            builder.ui = Some(parse_ui_block(cursor)?);
-            Ok(())
-        }
-        "ui_slot" => {
-            if builder.ui_slots.len() >= MAX_MANIFEST_UI_SLOTS {
-                return Err(PluginError::ManifestMaxStatementsExceeded {
-                    max_statements: MAX_MANIFEST_UI_SLOTS,
-                });
-            }
-            builder.ui_slots.push(parse_ui_slot_block(cursor)?);
-            Ok(())
-        }
-        "wasm" => {
-            if builder.wasm.is_some() {
-                return Err(PluginError::ManifestUnexpectedToken { line });
-            }
-            builder.wasm = Some(parse_wasm_block(cursor)?);
-            Ok(())
-        }
-        _ => {
-            let statement = cursor.read_statement_arguments(keyword, line)?;
-            builder.apply_statement(&statement)
         }
     }
+
+    let resolved_path = path.ok_or(PluginError::ManifestMissingField { field: "path" })?;
+    Ok(RulesetDeclSpec {
+        path: resolved_path,
+    })
 }
 
-/// Parses a `priority <u32>` statement argument.
-fn parse_priority_arg(statement: &RawStatement) -> Result<u32, PluginError> {
-    if statement.arguments.len() != 1 {
-        return Err(PluginError::ManifestUnexpectedToken {
-            line: statement.line,
-        });
-    }
-    let ManifestTokenKind::Bare(raw_number) = &statement.arguments[0].kind else {
-        return Err(PluginError::ManifestInvalidValue {
-            line: statement.line,
-        });
-    };
-    raw_number
-        .parse::<u32>()
-        .map_err(|_| PluginError::ManifestInvalidValue {
-            line: statement.line,
-        })
-}
-
-/// Parses a `sync { ... }` section block.
-fn parse_sync_block(cursor: &mut TokenCursor<'_>) -> Result<SyncRuleSpec, PluginError> {
-    cursor.expect_left_brace()?;
-    let statements = read_section_statements(cursor)?;
-    cursor.expect_right_brace()?;
-
+/// Parses a `sync` Top-Level Block (`STRAT-PLUGIN-005`).
+fn parse_sync_block(block: &BlockNode) -> Result<SyncRuleSpec, PluginError> {
+    let fields = collect_block_fields(block)?;
+    let mut seen = HashSet::with_capacity(4);
     let mut rules = SyncRuleSpec::default_binary();
-    for statement in &statements {
-        apply_sync_statement(&mut rules, statement)?;
+
+    for field in fields {
+        let line = field.location().line;
+        match field.name.as_str() {
+            "strategy" => {
+                mark_unique_field(&mut seen, "strategy", line)?;
+                let raw = single_bare_arg(field)?;
+                rules.strategy = SyncStrategy::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?;
+            }
+            "on_conflict" => {
+                mark_unique_field(&mut seen, "on_conflict", line)?;
+                let raw = single_bare_arg(field)?;
+                rules.on_conflict = ConflictResolutionPolicy::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?;
+            }
+            "watch_external_changes" => {
+                mark_unique_field(&mut seen, "watch_external_changes", line)?;
+                let raw = single_bare_arg(field)?;
+                rules.watch_external_changes = ExternalChangePolicy::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?;
+            }
+            "memory_authority" => {
+                mark_unique_field(&mut seen, "memory_authority", line)?;
+                let raw = single_bare_arg(field)?;
+                rules.memory_authority = MemoryAuthority::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?;
+            }
+            other => {
+                return Err(PluginError::ManifestUnexpectedDirective {
+                    directive: other.to_owned(),
+                    line,
+                });
+            }
+        }
     }
     Ok(rules)
 }
 
-/// Parses a `ui { ... }` section block.
-fn parse_ui_block(cursor: &mut TokenCursor<'_>) -> Result<UiSpec, PluginError> {
-    cursor.expect_left_brace()?;
-    let statements = read_section_statements(cursor)?;
-    cursor.expect_right_brace()?;
+/// Parses a single `BareWord` non-negative `u32` integer argument (rejecting leading zeros).
+fn parse_u32_arg(field: &FieldNode) -> Result<u32, PluginError> {
+    let line = field.location().line;
+    let raw = single_bare_arg(field)?;
+    if raw.len() > 1 && raw.starts_with('0') {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    raw.parse::<u32>()
+        .map_err(|_| PluginError::ManifestInvalidValue { line })
+}
 
+/// Parses a `ui` Top-Level Block (`STRAT-PLUGIN-005`).
+fn parse_ui_block(block: &BlockNode) -> Result<UiSpec, PluginError> {
+    let fields = collect_block_fields(block)?;
+    let mut seen = HashSet::with_capacity(3);
     let mut entry: Option<String> = None;
     let mut styles: Option<String> = None;
     let mut tag_name: Option<String> = None;
 
-    for statement in &statements {
-        match statement.keyword.as_str() {
+    for field in fields {
+        let line = field.location().line;
+        match field.name.as_str() {
             "entry" => {
-                entry = Some(normalize_plugin_relative_path(&single_quoted_arg(
-                    statement,
-                )?)?);
+                mark_unique_field(&mut seen, "entry", line)?;
+                entry = Some(validate_manifest_runtime_path(single_quoted_arg(field)?)?);
             }
             "styles" => {
-                styles = Some(normalize_plugin_relative_path(&single_quoted_arg(
-                    statement,
-                )?)?);
+                mark_unique_field(&mut seen, "styles", line)?;
+                styles = Some(validate_manifest_runtime_path(single_quoted_arg(field)?)?);
             }
             "tag_name" => {
-                tag_name = Some(single_quoted_arg(statement)?);
+                mark_unique_field(&mut seen, "tag_name", line)?;
+                let raw = single_bare_arg(field)?;
+                if !is_valid_custom_element_tag(raw) {
+                    return Err(PluginError::ManifestInvalidValue { line });
+                }
+                tag_name = Some(raw.to_owned());
             }
-            _ => {
-                return Err(PluginError::ManifestUnexpectedToken {
-                    line: statement.line,
+            other => {
+                return Err(PluginError::ManifestUnexpectedDirective {
+                    directive: other.to_owned(),
+                    line,
                 });
             }
         }
     }
 
     let resolved_entry = entry.ok_or(PluginError::ManifestMissingField { field: "entry" })?;
-    if let Some(tag) = &tag_name {
-        if !is_valid_custom_element_tag(tag) {
-            return Err(PluginError::ManifestInvalidValue { line: 1 });
-        }
-    }
-
     Ok(UiSpec {
         entry: resolved_entry,
         styles,
@@ -778,21 +704,19 @@ fn parse_ui_block(cursor: &mut TokenCursor<'_>) -> Result<UiSpec, PluginError> {
     })
 }
 
-/// Parses a `ui_slot "<slot_id>" { ... }` section block.
-fn parse_ui_slot_block(cursor: &mut TokenCursor<'_>) -> Result<UiSlotSpec, PluginError> {
-    let (slot_id, id_line) = cursor.expect_quoted()?;
-    if !is_valid_plugin_identifier(&slot_id) {
-        return Err(PluginError::ManifestInvalidValue { line: id_line });
-    }
-    cursor.expect_left_brace()?;
-    let statements = read_section_statements(cursor)?;
-    cursor.expect_right_brace()?;
-
+/// Parses a `ui_slot` Top-Level Block (`STRAT-PLUGIN-005`).
+fn parse_ui_slot_block(block: &BlockNode) -> Result<UiSlotSpec, PluginError> {
+    let fields = collect_block_fields(block)?;
+    let mut seen = HashSet::with_capacity(9);
     let mut accumulator = UiSlotAccumulator::new();
-    for statement in &statements {
-        apply_ui_slot_statement(&mut accumulator, statement)?;
+
+    for field in fields {
+        apply_ui_slot_field(&mut accumulator, &mut seen, field)?;
     }
 
+    let id = accumulator
+        .id
+        .ok_or(PluginError::ManifestMissingField { field: "id" })?;
     let region = accumulator
         .region
         .ok_or(PluginError::ManifestMissingField { field: "region" })?;
@@ -804,7 +728,7 @@ fn parse_ui_slot_block(cursor: &mut TokenCursor<'_>) -> Result<UiSlotSpec, Plugi
         align: accumulator.align,
         default: accumulator.default,
         icon: accumulator.icon,
-        id: slot_id,
+        id,
         order: accumulator.order,
         region,
         tabs: accumulator.tabs,
@@ -813,41 +737,123 @@ fn parse_ui_slot_block(cursor: &mut TokenCursor<'_>) -> Result<UiSlotSpec, Plugi
     })
 }
 
-/// Parses a `wasm { ... }` section block.
-fn parse_wasm_block(cursor: &mut TokenCursor<'_>) -> Result<WasmSpec, PluginError> {
-    cursor.expect_left_brace()?;
-    let statements = read_section_statements(cursor)?;
-    cursor.expect_right_brace()?;
+/// Applies one direct field inside a `ui_slot` block to `accumulator`.
+fn apply_ui_slot_field(
+    accumulator: &mut UiSlotAccumulator,
+    seen: &mut HashSet<&'static str>,
+    field: &FieldNode,
+) -> Result<(), PluginError> {
+    let line = field.location().line;
+    match field.name.as_str() {
+        "id" => {
+            mark_unique_field(seen, "id", line)?;
+            let raw = single_bare_arg(field)?;
+            if !is_valid_lowercase_identifier(raw) {
+                return Err(PluginError::ManifestInvalidValue { line });
+            }
+            accumulator.id = Some(raw.to_owned());
+            Ok(())
+        }
+        "region" => {
+            mark_unique_field(seen, "region", line)?;
+            let raw = single_bare_arg(field)?;
+            accumulator.region = Some(
+                UiRegion::from_str_name(raw).ok_or(PluginError::ManifestInvalidValue { line })?,
+            );
+            Ok(())
+        }
+        "title" => {
+            mark_unique_field(seen, "title", line)?;
+            let raw = single_quoted_arg(field)?;
+            validate_non_blank_text(raw, MAX_MANIFEST_NAME_SCALARS, line)?;
+            accumulator.title = Some(raw.to_owned());
+            Ok(())
+        }
+        "icon" => {
+            mark_unique_field(seen, "icon", line)?;
+            let raw = single_bare_arg(field)?;
+            if !is_valid_lowercase_identifier(raw) {
+                return Err(PluginError::ManifestInvalidValue { line });
+            }
+            accumulator.icon = Some(raw.to_owned());
+            Ok(())
+        }
+        "tag_name" => {
+            mark_unique_field(seen, "tag_name", line)?;
+            let raw = single_bare_arg(field)?;
+            if !is_valid_custom_element_tag(raw) {
+                return Err(PluginError::ManifestInvalidValue { line });
+            }
+            accumulator.tag_name = Some(raw.to_owned());
+            Ok(())
+        }
+        "tabs" => {
+            mark_unique_field(seen, "tabs", line)?;
+            accumulator.tabs = parse_bool_arg(field)?;
+            Ok(())
+        }
+        "default" => {
+            mark_unique_field(seen, "default", line)?;
+            accumulator.default = parse_bool_arg(field)?;
+            Ok(())
+        }
+        "order" => {
+            mark_unique_field(seen, "order", line)?;
+            accumulator.order = parse_u32_arg(field)?;
+            Ok(())
+        }
+        "align" => {
+            mark_unique_field(seen, "align", line)?;
+            let raw = single_bare_arg(field)?;
+            accumulator.align = Some(
+                UiSlotAlignment::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?,
+            );
+            Ok(())
+        }
+        other => Err(PluginError::ManifestUnexpectedDirective {
+            directive: other.to_owned(),
+            line,
+        }),
+    }
+}
 
+/// Parses a `wasm` Top-Level Block (`STRAT-PLUGIN-005`).
+fn parse_wasm_block(block: &BlockNode) -> Result<WasmSpec, PluginError> {
+    let fields = collect_block_fields(block)?;
+    let mut seen = HashSet::with_capacity(4);
     let mut commands = Vec::new();
     let mut hooks = Vec::new();
     let mut mode: Option<WasmDependencyMode> = None;
     let mut path: Option<String> = None;
 
-    for statement in &statements {
-        match statement.keyword.as_str() {
-            "commands" => {
-                commands = parse_wasm_commands(statement)?;
-            }
-            "hooks" => {
-                hooks = parse_wasm_hooks(statement)?;
+    for field in fields {
+        let line = field.location().line;
+        match field.name.as_str() {
+            "path" => {
+                mark_unique_field(&mut seen, "path", line)?;
+                path = Some(validate_manifest_runtime_path(single_quoted_arg(field)?)?);
             }
             "mode" => {
-                let raw = single_quoted_arg(statement)?;
-                mode = Some(WasmDependencyMode::from_str_name(&raw).ok_or(
-                    PluginError::ManifestInvalidValue {
-                        line: statement.line,
-                    },
-                )?);
+                mark_unique_field(&mut seen, "mode", line)?;
+                let raw = single_bare_arg(field)?;
+                mode = Some(
+                    WasmDependencyMode::from_str_name(raw)
+                        .ok_or(PluginError::ManifestInvalidValue { line })?,
+                );
             }
-            "path" => {
-                path = Some(normalize_plugin_relative_path(&single_quoted_arg(
-                    statement,
-                )?)?);
+            "commands" => {
+                mark_unique_field(&mut seen, "commands", line)?;
+                commands = parse_wasm_commands_field(field)?;
             }
-            _ => {
-                return Err(PluginError::ManifestUnexpectedToken {
-                    line: statement.line,
+            "hooks" => {
+                mark_unique_field(&mut seen, "hooks", line)?;
+                hooks = parse_wasm_hooks_field(field)?;
+            }
+            other => {
+                return Err(PluginError::ManifestUnexpectedDirective {
+                    directive: other.to_owned(),
+                    line,
                 });
             }
         }
@@ -863,319 +869,354 @@ fn parse_wasm_block(cursor: &mut TokenCursor<'_>) -> Result<WasmSpec, PluginErro
     })
 }
 
-/// Parses declared WASM command identifiers.
-fn parse_wasm_commands(statement: &RawStatement) -> Result<Vec<String>, PluginError> {
-    let raw_values = all_quoted_args(statement)?;
-    let mut commands = Vec::with_capacity(raw_values.len());
-    for raw in raw_values {
-        if !is_valid_plugin_identifier(&raw) {
-            return Err(PluginError::ManifestInvalidValue {
-                line: statement.line,
-            });
-        }
-        if !commands.contains(&raw) {
-            commands.push(raw);
-        }
-    }
-    Ok(commands)
-}
-
-/// Parses declared WASM sync hook names.
-fn parse_wasm_hooks(statement: &RawStatement) -> Result<Vec<SyncHookKind>, PluginError> {
-    let raw_values = all_quoted_args(statement)?;
-    let mut hooks = Vec::with_capacity(raw_values.len());
-    for raw in raw_values {
-        let hook = SyncHookKind::from_str_name(&raw).ok_or(PluginError::ManifestInvalidValue {
-            line: statement.line,
-        })?;
-        if !hooks.contains(&hook) {
-            hooks.push(hook);
-        }
-    }
-    Ok(hooks)
-}
-
-/// Reads statements inside a nested manifest block enforcing [`MAX_MANIFEST_STATEMENTS`].
-fn read_section_statements(cursor: &mut TokenCursor<'_>) -> Result<Vec<RawStatement>, PluginError> {
-    let mut statements = Vec::new();
-    loop {
-        cursor.skip_newlines();
-        let Some(token) = cursor.peek() else {
-            break;
+/// Parses a `commands` `BareWord` list inside `wasm`, rejecting invalid or duplicate names.
+fn parse_wasm_commands_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
+    let line = field.location().line;
+    let mut parsed = Vec::with_capacity(field.arguments.len());
+    let mut seen = HashSet::with_capacity(field.arguments.len());
+    for token in &field.arguments {
+        let ArgumentToken::BareWord(raw) = token else {
+            return Err(PluginError::ManifestInvalidValue { line });
         };
-        if token.kind == ManifestTokenKind::RightBrace {
-            break;
+        if !is_valid_lowercase_identifier(raw) {
+            return Err(PluginError::InvalidCommandName);
         }
-        if token.kind == ManifestTokenKind::LeftBrace {
-            return Err(PluginError::ManifestMaxDepthExceeded {
-                max_depth: MAX_MANIFEST_DEPTH,
-            });
+        if !seen.insert(raw.as_str()) {
+            return Err(PluginError::ManifestInvalidValue { line });
         }
-        if statements.len() >= MAX_MANIFEST_STATEMENTS {
-            return Err(PluginError::ManifestMaxStatementsExceeded {
-                max_statements: MAX_MANIFEST_STATEMENTS,
-            });
-        }
-        let (keyword, line) = cursor.expect_bare()?;
-        let statement = cursor.read_statement_arguments(keyword, line)?;
-        statements.push(statement);
+        parsed.push(raw.clone());
     }
-    Ok(statements)
+    Ok(parsed)
 }
 
-/// Extracts exactly one quoted string argument from `statement`.
-fn single_quoted_arg(statement: &RawStatement) -> Result<String, PluginError> {
-    if statement.arguments.len() != 1 {
-        return Err(PluginError::ManifestUnexpectedToken {
-            line: statement.line,
-        });
+/// Parses a `hooks` `BareWord` list inside `wasm`, rejecting unknown or duplicate hook kinds.
+fn parse_wasm_hooks_field(field: &FieldNode) -> Result<Vec<SyncHookKind>, PluginError> {
+    let line = field.location().line;
+    let mut parsed = Vec::with_capacity(field.arguments.len());
+    let mut seen = HashSet::with_capacity(field.arguments.len());
+    for token in &field.arguments {
+        let ArgumentToken::BareWord(raw) = token else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        let hook =
+            SyncHookKind::from_str_name(raw).ok_or(PluginError::ManifestInvalidValue { line })?;
+        if !seen.insert(hook) {
+            return Err(PluginError::ManifestInvalidValue { line });
+        }
+        parsed.push(hook);
     }
-    match &statement.arguments[0].kind {
-        ManifestTokenKind::Quoted(value) => Ok(value.clone()),
-        ManifestTokenKind::Bare(_)
-        | ManifestTokenKind::LeftBrace
-        | ManifestTokenKind::Newline
-        | ManifestTokenKind::RightBrace => Err(PluginError::ManifestUnexpectedToken {
-            line: statement.line,
-        }),
+    Ok(parsed)
+}
+
+/// Extracts a single `BareWord` argument from `field`.
+fn single_bare_arg(field: &FieldNode) -> Result<&str, PluginError> {
+    let line = field.location().line;
+    if field.arguments.len() != 1 {
+        return Err(PluginError::ManifestInvalidValue { line });
     }
+    match &field.arguments[0] {
+        ArgumentToken::BareWord(raw) => Ok(raw.as_str()),
+        ArgumentToken::QuotedString(_) => Err(PluginError::ManifestInvalidValue { line }),
+    }
+}
+
+/// Extracts a single `QuotedString` argument from `field`.
+fn single_quoted_arg(field: &FieldNode) -> Result<&str, PluginError> {
+    let line = field.location().line;
+    if field.arguments.len() != 1 {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    match &field.arguments[0] {
+        ArgumentToken::QuotedString(raw) => Ok(raw.as_str()),
+        ArgumentToken::BareWord(_) => Err(PluginError::ManifestInvalidValue { line }),
+    }
+}
+
+/// Validates that `text` is non-blank and fits within `max_scalars` Unicode scalar values.
+fn validate_non_blank_text(text: &str, max_scalars: usize, line: usize) -> Result<(), PluginError> {
+    if text.trim().is_empty() {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    if text.chars().count() > max_scalars {
+        return Err(PluginError::ManifestLimitExceeded { limit: max_scalars });
+    }
+    Ok(())
+}
+
+/// Validates that `text` is non-empty and fits within `max_scalars` Unicode scalar values.
+fn validate_non_empty_text(text: &str, max_scalars: usize, line: usize) -> Result<(), PluginError> {
+    if text.is_empty() {
+        return Err(PluginError::ManifestInvalidValue { line });
+    }
+    if text.chars().count() > max_scalars {
+        return Err(PluginError::ManifestLimitExceeded { limit: max_scalars });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const FULL_MANIFEST_WITH_WASM: &str = r#"
-# Core PDF plugin manifest
-plugin "pdf" {
-    name "PDF viewer"
-    version "0.1.0"
-    description "Displays PDF documents with optional WASM metadata inspection."
-    origin "core"
-    permissions "file:read" "sync:rules" "wasm:execute"
+    const FULL_MANIFEST_WITH_WASM: &str = r#"NOM 1.0.0
 
-    file_handler {
+plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id pdf
+    name "PDF viewer"
+    version 0.1.0
+    description "Displays PDF files and inspects metadata."
+    origin core
+    permissions config:read config:write file:read sync:rules wasm:execute
+
+    file_handler fh-pdf 2026-12-06T00:00:00Z {
         extensions ".pdf"
         mime_types "application/pdf"
         priority 100
-        mode "view"
+        mode view
     }
 
-    ui {
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/pdf-viewer.js"
-        tag_name "stratomicon-pdf-viewer"
+        tag_name stratomicon-pdf-viewer
         styles "ui/pdf-viewer.css"
     }
 
-    wasm {
-        path "./pdf_inspector.wasm"
-        mode "optional"
-        commands "inspect_pdf"
-        hooks "on_file_read"
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "pdf_inspector.wasm"
+        mode optional
+        commands inspect_pdf
+        hooks on_file_read
     }
 
-    sync {
-        strategy "binary_atomic"
-        on_conflict "keep_both"
-        watch_external_changes "reload"
-        memory_authority "disk_first"
+    sync sync-main 2026-12-06T00:00:00Z {
+        strategy binary_atomic
+        on_conflict keep_both
+        watch_external_changes reload
+        memory_authority disk_first
     }
 }
 "#;
 
-    const MANIFEST_WITHOUT_WASM: &str = r#"
-plugin "csv-rules" {
-    name "CSV sync rules"
-    version "1.0.0"
-    permissions "file:read" "sync:rules"
+    const EXTERNAL_RULESET_AND_CONFIG_MANIFEST: &str = r#"NOM 1.0.0
 
-    file_handler {
-        extensions "csv" ".tsv"
-        priority 80
-        mode "edit"
+plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id board-view
+    name "Board view"
+    version 0.2.0
+    origin external
+    permissions config:read config:write
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/board-view.js"
+        styles "ui/board-view.css"
     }
 
-    sync {
-        strategy "text_line_merge"
-        on_conflict "local_wins"
-        watch_external_changes "prompt"
-        memory_authority "memory_first"
+    ui_slot slot-bottom 2026-12-06T00:00:00Z {
+        id quick-add
+        region bottom_panel
+        title "Quick add"
+        default true
+        order 10
+    }
+
+    ruleset_file rs-board 2026-12-06T00:00:00Z {
+        path "rulesets/board.nom"
+    }
+
+    config_section cfg-ui 2026-12-06T00:00:00Z {
+        section ui
+        tier_policy device_only
+        description "Device-local bottom panel state."
     }
 }
 "#;
 
     #[test]
-    fn parser_parses_manifest_with_and_without_wasm_block() {
-        let with_wasm =
-            parse_plugin_manifest(FULL_MANIFEST_WITH_WASM).expect("manifest with WASM must parse");
-        assert_eq!(with_wasm.id, "pdf");
-        assert_eq!(with_wasm.name, "PDF viewer");
-        assert_eq!(with_wasm.version, "0.1.0");
-        assert_eq!(with_wasm.origin, Some(PluginOrigin::Core));
+    fn parser_reads_full_strat_plugin_0_2_0_manifest_with_wasm_and_sync() {
+        let manifest =
+            parse_plugin_manifest(FULL_MANIFEST_WITH_WASM).expect("valid manifest must parse");
+        assert_eq!(manifest.entity_id, "7pDfV1eW2x");
+        assert_eq!(manifest.plugin_spec, "0.2.0");
+        assert_eq!(manifest.id, "pdf");
+        assert_eq!(manifest.name, "PDF viewer");
+        assert_eq!(manifest.version, "0.1.0");
+        assert_eq!(manifest.origin, PluginOrigin::Core);
+        assert_eq!(manifest.permissions.len(), 5);
+        assert!(manifest.has_permission(PluginPermission::WasmExecute));
+        assert_eq!(manifest.file_handlers.len(), 1);
+        assert_eq!(manifest.file_handlers[0].extensions, vec![".pdf"]);
         assert_eq!(
-            with_wasm.permissions,
-            vec![
-                PluginPermission::FileRead,
-                PluginPermission::SyncRules,
-                PluginPermission::WasmExecute
-            ]
-        );
-        assert_eq!(with_wasm.file_handlers.len(), 1);
-        assert_eq!(with_wasm.file_handlers[0].extensions, vec![".pdf"]);
-        assert_eq!(
-            with_wasm.file_handlers[0].mime_types,
+            manifest.file_handlers[0].mime_types,
             vec!["application/pdf"]
         );
-        assert_eq!(with_wasm.file_handlers[0].priority, 100);
-        assert_eq!(with_wasm.file_handlers[0].mode, FileHandlerMode::View);
+        assert_eq!(manifest.file_handlers[0].priority, 100);
+        assert_eq!(manifest.file_handlers[0].mode, FileHandlerMode::View);
 
-        let ui = with_wasm.ui.expect("ui spec must be present");
+        let ui = manifest.ui.expect("ui block must be present");
         assert_eq!(ui.entry, "ui/pdf-viewer.js");
         assert_eq!(ui.tag_name.as_deref(), Some("stratomicon-pdf-viewer"));
         assert_eq!(ui.styles.as_deref(), Some("ui/pdf-viewer.css"));
 
-        let wasm = with_wasm.wasm.expect("wasm spec must be present");
+        let wasm = manifest.wasm.expect("wasm block must be present");
         assert_eq!(wasm.path, "pdf_inspector.wasm");
+        assert_eq!(wasm.mode, WasmDependencyMode::Optional);
         assert_eq!(wasm.commands, vec!["inspect_pdf"]);
         assert_eq!(wasm.hooks, vec![SyncHookKind::OnFileRead]);
 
-        let sync = with_wasm.sync.expect("sync spec must be present");
+        let sync = manifest.sync.expect("sync block must be present");
         assert_eq!(sync.strategy, SyncStrategy::BinaryAtomic);
         assert_eq!(sync.on_conflict, ConflictResolutionPolicy::KeepBoth);
         assert_eq!(sync.watch_external_changes, ExternalChangePolicy::Reload);
         assert_eq!(sync.memory_authority, MemoryAuthority::DiskFirst);
-
-        let without_wasm =
-            parse_plugin_manifest(MANIFEST_WITHOUT_WASM).expect("manifest without WASM must parse");
-        assert_eq!(without_wasm.id, "csv-rules");
-        assert!(without_wasm.ui.is_none());
-        assert!(without_wasm.wasm.is_none());
-        assert_eq!(
-            without_wasm.file_handlers[0].extensions,
-            vec![".csv", ".tsv"]
-        );
-        assert_eq!(without_wasm.file_handlers[0].mode, FileHandlerMode::Edit);
     }
 
     #[test]
-    fn parser_rejects_semicolons_traversal_paths_invalid_tags_missing_fields_and_deep_nesting() {
-        let with_semicolon = "plugin \"semi\" {\n    name \"Semi\";\n    version \"0.1.0\"\n}\n";
+    fn parser_reads_bottom_panel_ruleset_file_and_config_section_blocks() {
+        let manifest = parse_plugin_manifest(EXTERNAL_RULESET_AND_CONFIG_MANIFEST)
+            .expect("external ruleset/config manifest must parse");
+        assert_eq!(manifest.id, "board-view");
+        assert_eq!(manifest.origin, PluginOrigin::External);
+        assert_eq!(manifest.ui_slots.len(), 1);
+        assert_eq!(manifest.ui_slots[0].id, "quick-add");
+        assert_eq!(manifest.ui_slots[0].region, UiRegion::BottomPanel);
+        assert_eq!(manifest.rulesets.len(), 1);
+        assert_eq!(manifest.rulesets[0].path, "rulesets/board.nom");
+        assert_eq!(manifest.config_sections.len(), 1);
+        assert_eq!(manifest.config_sections[0].section, "ui");
+        assert_eq!(
+            manifest.config_sections[0].tier_policy,
+            ConfigTierPolicy::DeviceOnly
+        );
+    }
+
+    #[test]
+    fn parser_rejects_legacy_syntax_wrong_spec_bad_ids_traversal_and_duplicates() {
         assert!(matches!(
-            parse_plugin_manifest(with_semicolon),
-            Err(PluginError::ManifestUnexpectedToken { line: 2 })
+            parse_plugin_manifest(
+                "plugin \"legacy\" {\n    name \"Old\"\n    version \"0.1.0\"\n}\n"
+            ),
+            Err(PluginError::ManifestNomBase(_))
         ));
 
-        let traversal = r#"
-plugin "bad" {
-    name "Bad"
-    version "0.1.0"
-    wasm {
-        path "../escape.wasm"
-    }
-}
-"#;
         assert!(matches!(
-            parse_plugin_manifest(traversal),
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nconfig 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n}\n"
+            ),
+            Err(PluginError::ManifestInvalidEntity { .. })
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.1.0\n    id bad\n    name \"Bad\"\n    version 0.1.0\n    origin external\n}\n"
+            ),
+            Err(PluginError::UnsupportedPluginSpec { .. })
+        ));
+
+        for bad_id in ["core", "my_plugin", "0leading", "Upper"] {
+            let src = format!(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {{\n    plugin_spec 0.2.0\n    id {bad_id}\n    name \"Bad\"\n    version 0.1.0\n    origin external\n}}\n"
+            );
+            assert!(
+                matches!(
+                    parse_plugin_manifest(&src),
+                    Err(PluginError::InvalidIdentifier)
+                ),
+                "expected InvalidIdentifier for `{bad_id}`"
+            );
+        }
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id bad-path\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"./ui/view.js\"\n    }\n}\n"
+            ),
             Err(PluginError::InvalidRelativePath)
         ));
 
-        let invalid_tag = r#"
-plugin "bad-tag" {
-    name "Bad Tag"
-    version "0.1.0"
-    ui {
-        entry "ui/view.js"
-        tag_name "div"
-    }
-}
-"#;
         assert!(matches!(
-            parse_plugin_manifest(invalid_tag),
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id dev-path\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"wasm/module.wasm\"\n        mode optional\n    }\n}\n"
+            ),
+            Err(PluginError::InvalidRelativePath)
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id bad-nom-ext\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    file_handler fh-1 2026-12-06T00:00:00Z {\n        extensions \".nom\"\n    }\n}\n"
+            ),
             Err(PluginError::ManifestInvalidValue { .. })
         ));
 
-        let missing_version = "plugin \"missing\" { name \"Missing\" }";
         assert!(matches!(
-            parse_plugin_manifest(missing_version),
-            Err(PluginError::ManifestMissingField { field: "version" })
-        ));
-
-        let nested = r#"
-plugin "deep" {
-    name "Deep"
-    version "0.1.0"
-    sync {
-        nested {
-            strategy "ignore"
-        }
-    }
-}
-"#;
-        assert!(matches!(
-            parse_plugin_manifest(nested),
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id deep\n    name \"Deep\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n        nested sub-1 {\n            key \"val\"\n        }\n    }\n}\n"
+            ),
             Err(PluginError::ManifestMaxDepthExceeded { max_depth: 2 })
         ));
 
-        assert_eq!(
-            normalize_plugin_relative_path("./pdf_inspector.wasm").ok(),
-            Some("pdf_inspector.wasm".into())
-        );
-        for unsafe_path in [
-            "",
-            "/etc/passwd",
-            "..\\escape.wasm",
-            "ui/../secret.js",
-            "ui/./dot.js",
-            ".hidden/mod.wasm",
-            "C:/plugin/mod.wasm",
-            "ui/bad\0.js",
-            "ui/bad\u{0085}.js",
-            "ui/bad\u{202E}.js",
-        ] {
-            assert!(
-                matches!(
-                    normalize_plugin_relative_path(unsafe_path),
-                    Err(PluginError::InvalidRelativePath)
-                ),
-                "expected rejection for `{unsafe_path:?}`"
-            );
-        }
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id dup-ui\n    name \"Dup\"\n    version 0.1.0\n    origin external\n    ui ui-1 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    ui ui-2 2026-12-06T00:00:00Z {\n        entry \"ui/b.js\"\n    }\n}\n"
+            ),
+            Err(PluginError::ManifestDuplicateBlock { .. })
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id bad-rs\n    name \"Bad RS\"\n    version 0.1.0\n    origin external\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"plugin.nom\"\n    }\n}\n"
+            ),
+            Err(PluginError::InvalidRelativePath)
+        ));
     }
 
     #[test]
-    fn parser_rejects_duplicate_singleton_sections() {
-        for duplicate_manifest in [
-            r#"
-plugin "dup-ui" {
-    name "Dup UI"
-    version "0.1.0"
-    ui { entry "ui/a.js" }
-    ui { entry "ui/b.js" }
-}
-"#,
-            r#"
-plugin "dup-sync" {
-    name "Dup Sync"
-    version "0.1.0"
-    sync { strategy "ignore" }
-    sync { strategy "binary_atomic" }
-}
-"#,
-            r#"
-plugin "dup-wasm" {
-    name "Dup WASM"
-    version "0.1.0"
-    wasm { path "a.wasm" mode "optional" }
-    wasm { path "b.wasm" mode "optional" }
-}
-"#,
+    fn relative_path_normalizer_rejects_traversal_hidden_dot_slash_and_dev_dirs() {
+        assert_eq!(
+            normalize_plugin_relative_path("ui/pdf-viewer.js").expect("valid path"),
+            "ui/pdf-viewer.js"
+        );
+        assert_eq!(
+            validate_manifest_runtime_path("rulesets/board.nom").expect("valid ruleset path"),
+            "rulesets/board.nom"
+        );
+
+        for invalid in [
+            "",
+            " ui/a.js",
+            "./ui/a.js",
+            "/etc/passwd",
+            "../secret.js",
+            "ui/../secret.js",
+            "ui/.hidden.js",
+            ".env",
+            "ui\\windows.js",
+            "C:drive.js",
+            "ui/bad\0.js",
+            "ui//double.js",
+            "ui/",
         ] {
             assert!(
                 matches!(
-                    parse_plugin_manifest(duplicate_manifest),
-                    Err(PluginError::ManifestUnexpectedToken { .. })
+                    normalize_plugin_relative_path(invalid),
+                    Err(PluginError::InvalidRelativePath)
                 ),
-                "duplicate singleton block must be rejected"
+                "expected rejection for `{invalid}`"
+            );
+        }
+
+        for excluded in [
+            "wasm/mod.wasm",
+            "target/out.js",
+            "node_modules/pkg/index.js",
+            "tests/fixture.nom",
+        ] {
+            assert!(
+                matches!(
+                    validate_manifest_runtime_path(excluded),
+                    Err(PluginError::InvalidRelativePath)
+                ),
+                "expected excluded dev dir rejection for `{excluded}`"
             );
         }
     }

@@ -5,16 +5,13 @@
 
 use std::collections::BTreeSet;
 
-use stratomicon_library::{
-    is_valid_block_id, is_valid_directive_name, is_valid_entity_id, NomUtcTimestamp,
-};
-
 use crate::nom_base::model::{
     is_forbidden_nom_scalar, ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode,
     FieldNode, FileNode, NomBaseError, NomBaseErrorCode, SourceSpan, MAX_ARGS_PER_STMT,
     MAX_BLOCKS_PER_FILE, MAX_DELETED_RECORDS, MAX_FILE_BYTES, MAX_IDENTIFIER_LENGTH,
     MAX_NESTING_DEPTH, MAX_STMTS_PER_BLOCK, MAX_TOKEN_BYTES, NOM_BASE_VERSION,
 };
+use crate::{is_valid_block_id, is_valid_directive_name, is_valid_entity_id, NomUtcTimestamp};
 
 /// Decoded single physical statement line with 1-based coordinates.
 enum ParsedLine {
@@ -640,7 +637,7 @@ fn push_deleted_field(
 /// # Errors
 ///
 /// Returns [`NomBaseError`] with normative Appendix A.1 code and 1-based `(line, column)`.
-pub(crate) fn parse_nom_base(input: &[u8]) -> Result<FileNode, NomBaseError> {
+pub fn parse_nom_base(input: &[u8]) -> Result<FileNode, NomBaseError> {
     if input.len() > MAX_FILE_BYTES {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
@@ -663,7 +660,7 @@ pub(crate) fn parse_nom_base(input: &[u8]) -> Result<FileNode, NomBaseError> {
 /// # Errors
 ///
 /// Returns [`NomBaseError`] with normative Appendix A.1 code and 1-based `(line, column)`.
-pub(crate) fn parse_nom_base_str(input: &str) -> Result<FileNode, NomBaseError> {
+pub fn parse_nom_base_str(input: &str) -> Result<FileNode, NomBaseError> {
     if input.len() > MAX_FILE_BYTES {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }

@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::nom_base::model::{FileNode, SourceSpan};
+use stratomicon_library::nom_base::model::{FileNode, SourceSpan};
+
 use crate::ruleset::arg_parser::ErrorSink;
 use crate::ruleset::diagnostics::{CompileError, CompileErrorCode};
 use crate::ruleset::meta_parser::{
@@ -739,13 +740,13 @@ fn first_error(sink: ErrorSink) -> CompileError {
 
 #[cfg(test)]
 mod tests {
+    use stratomicon_library::nom_base::model::{
+        ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, NOM_BASE_VERSION,
+    };
+    use stratomicon_library::nom_base::parser::parse_nom_base_str;
     use stratomicon_library::NomUtcTimestamp;
 
     use super::*;
-    use crate::nom_base::model::{
-        ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, NOM_BASE_VERSION,
-    };
-    use crate::nom_base::parser::parse_nom_base_str;
     use crate::ruleset::diagnostics::DiagnosticCode;
     use crate::ruleset::model::MAX_ENUM_VALUES;
     use crate::ruleset::validator::validate;

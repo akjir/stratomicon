@@ -5,7 +5,8 @@
 
 use serde::Serialize;
 use stratomicon_core::{
-    FileHandlerSpec, PluginDescriptor, PluginPermission, SyncRuleSpec, UiSlotSpec, UiSpec,
+    ConfigSectionSpec, FileHandlerSpec, PluginDescriptor, PluginPermission, RulesetDeclSpec,
+    SyncRuleSpec, UiSlotSpec, UiSpec,
 };
 
 /// Serializable plugin metadata DTO returned by `list_plugins` and policy mutations.
@@ -14,6 +15,8 @@ use stratomicon_core::{
 pub struct PluginDescriptorDto {
     /// True when the plugin is currently active under user preference and trust policy.
     pub active: bool,
+    /// Declared `STRAT-CONFIG 0.8.0` configuration sections and tier policies.
+    pub config_sections: Vec<ConfigSectionSpec>,
     /// Plugin description from `plugin.nom`.
     pub description: String,
     /// Persisted user enablement preference (`true` for mandatory Core plugins).
@@ -40,6 +43,8 @@ pub struct PluginDescriptorDto {
     pub risk_label: &'static str,
     /// Lowercase risk level identifier (`low`, `medium`, or `high`).
     pub risk_level: &'static str,
+    /// Declared `STRAT-RULESET 0.5.0` `.nom` files bundled with this plugin.
+    pub rulesets: Vec<RulesetDeclSpec>,
     /// Operational lifecycle status (`active`, `active_without_wasm`, `disabled`, `disabled_by_external_policy`, `disabled_by_wasm`, or `pending_wasm_approval`).
     pub status: &'static str,
     /// Optional declarative sync rules.
@@ -68,6 +73,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
     fn from(descriptor: PluginDescriptor) -> Self {
         Self {
             active: descriptor.active,
+            config_sections: descriptor.config_sections,
             description: descriptor.description,
             enabled: descriptor.enabled,
             file_handlers: descriptor.file_handlers,
@@ -85,6 +91,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
             risk_category: descriptor.risk_category,
             risk_label: descriptor.risk_level.display_label(),
             risk_level: descriptor.risk_level.as_str(),
+            rulesets: descriptor.rulesets,
             status: descriptor.status.as_str(),
             sync: descriptor.sync,
             ui: descriptor.ui,

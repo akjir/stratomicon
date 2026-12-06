@@ -355,6 +355,15 @@ function buildPluginRowCard(documentObject, plugin, cardOptions) {
     if (regions.length > 0) {
         appendDetailRow(documentObject, detailGrid, "UI regions", regions.join(", "), true);
     }
+
+    const rulesets = Array.isArray(plugin.rulesets)
+        ? plugin.rulesets
+              .map((entry) => (typeof entry?.path === "string" ? entry.path : ""))
+              .filter((path) => path.length > 0)
+        : [];
+    if (rulesets.length > 0) {
+        appendDetailRow(documentObject, detailGrid, "Rulesets", rulesets.join(", "), true);
+    }
     details.appendChild(detailGrid);
 
     if (

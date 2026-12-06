@@ -393,16 +393,20 @@ fn core_api_loads_external_vault_plugins_and_enforces_wasm_trust_policy() {
     fs::create_dir_all(&external_dir).expect("external plugin dir must create");
     fs::write(
         external_dir.join("plugin.nom"),
-        r#"
-plugin "custom-wasm" {
+        r#"NOM 1.0.0
+
+plugin 1cUsTwSm01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id custom-wasm
     name "Custom WASM"
-    version "0.1.0"
-    origin "external"
-    permissions "wasm:execute"
-    wasm {
+    version 0.1.0
+    origin external
+    permissions wasm:execute
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
         path "custom.wasm"
-        mode "optional"
-        commands "ping"
+        mode optional
+        commands ping
     }
 }
 "#,
@@ -475,7 +479,7 @@ fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope
     fs::create_dir_all(&external_no_config).expect("external plugin dir must create");
     fs::write(
         external_no_config.join("plugin.nom"),
-        "plugin \"silent-plugin\" {\n    name \"Silent\"\n    version \"0.1.0\"\n    origin \"external\"\n}\n",
+        "NOM 1.0.0\n\nplugin 2sIlEnTp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id silent-plugin\n    name \"Silent\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("manifest must write");
 
@@ -590,15 +594,18 @@ fn external_plugin_config_enforces_least_privilege_read_and_sha256_wasm_pinning(
     fs::write(
         plugin_dir.join("plugin.nom"),
         concat!(
-            "plugin \"sample-ext\" {\n",
+            "NOM 1.0.0\n\n",
+            "plugin 3sAmPlEx01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.2.0\n",
+            "    id sample-ext\n",
             "    name \"Sample external\"\n",
-            "    version \"0.1.0\"\n",
-            "    origin \"external\"\n",
-            "    permissions \"config:read\" \"config:write\" \"wasm:execute\"\n",
-            "    wasm {\n",
-            "        path \"./mod.wasm\"\n",
-            "        mode \"required\"\n",
-            "        commands \"ping\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions config:read config:write wasm:execute\n",
+            "    wasm wasm-main 2026-12-06T00:00:00Z {\n",
+            "        path \"mod.wasm\"\n",
+            "        mode required\n",
+            "        commands ping\n",
             "    }\n",
             "}\n",
         ),
@@ -688,7 +695,7 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     fs::create_dir_all(&external_dir).expect("external plugin dir must create");
     fs::write(
         external_dir.join("plugin.nom"),
-        "plugin \"custom-note-tool\" {\n    name \"Custom note tool\"\n    version \"0.1.0\"\n    origin \"external\"\n}\n",
+        "NOM 1.0.0\n\nplugin 4cUsTnOt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id custom-note-tool\n    name \"Custom note tool\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("external manifest must write");
 
@@ -749,16 +756,22 @@ fn seed_synthetic_logging_plugins(
     fs::write(
         app_log_dir.join("plugin.nom"),
         concat!(
-            "plugin \"app-log\" {\n",
+            "NOM 1.0.0\n\n",
+            "plugin 5aPpLoGs01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.2.0\n",
+            "    id app-log\n",
             "    name \"Diagnostic logs\"\n",
-            "    version \"0.1.0\"\n",
-            "    origin \"core\"\n",
-            "    permissions \"config:read\" \"log:read\" \"log:manage\"\n",
-            "    ui { entry \"ui/app-log.js\" }\n",
-            "    ui_slot \"log-ribbon\" {\n",
-            "        region \"ribbon_bottom\"\n",
+            "    version 0.1.0\n",
+            "    origin core\n",
+            "    permissions config:read log:read log:manage\n",
+            "    ui ui-main 2026-12-06T00:00:00Z {\n",
+            "        entry \"ui/app-log.js\"\n",
+            "    }\n",
+            "    ui_slot slot-ribbon 2026-12-06T00:00:00Z {\n",
+            "        id log-ribbon\n",
+            "        region ribbon_bottom\n",
             "        title \"Logs\"\n",
-            "        icon \"logs\"\n",
+            "        icon logs\n",
             "    }\n",
             "}\n",
         ),
@@ -776,7 +789,7 @@ fn seed_synthetic_logging_plugins(
     fs::create_dir_all(&external_dir)?;
     fs::write(
         external_dir.join("plugin.nom"),
-        "plugin \"ext-notes\" {\n    name \"External notes\"\n    version \"0.1.0\"\n    origin \"external\"\n}\n",
+        "NOM 1.0.0\n\nplugin 5eXtNoTe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-notes\n    name \"External notes\"\n    version 0.1.0\n    origin external\n}\n",
     )?;
     Ok(app_log_hash)
 }
@@ -1057,20 +1070,23 @@ fn seed_plugin_persistence_fixture(
     fs::write(
         ext_req_wasm.join("plugin.nom"),
         concat!(
-            "plugin \"req-wasm-ext\" {\n",
+            "NOM 1.0.0\n\n",
+            "plugin 6rEqWaSm01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.2.0\n",
+            "    id req-wasm-ext\n",
             "    name \"Required WASM tool\"\n",
-            "    version \"0.1.0\"\n",
-            "    origin \"external\"\n",
-            "    permissions \"file:read\" \"wasm:execute\"\n",
-            "    file_handler {\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions file:read wasm:execute\n",
+            "    file_handler fh-reqw 2026-12-06T00:00:00Z {\n",
             "        extensions \".reqw\"\n",
             "        priority 100\n",
-            "        mode \"view\"\n",
+            "        mode view\n",
             "    }\n",
-            "    wasm {\n",
+            "    wasm wasm-main 2026-12-06T00:00:00Z {\n",
             "        path \"tool.wasm\"\n",
-            "        mode \"required\"\n",
-            "        commands \"run\"\n",
+            "        mode required\n",
+            "        commands run\n",
             "    }\n",
             "}\n",
         ),
@@ -1687,7 +1703,7 @@ fn core_api_discovers_mock_external_plugin_exposes_path_rescans_and_enforces_iso
     fs::create_dir_all(&late_dir).expect("create late-external dir");
     fs::write(
         late_dir.join("plugin.nom"),
-        "plugin \"late-external\" {\n    name \"Late External\"\n    version \"0.1.0\"\n    origin \"external\"\n    description \"Added after startup.\"\n}\n",
+        "NOM 1.0.0\n\nplugin 7lAtEeXt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id late-external\n    name \"Late External\"\n    version 0.1.0\n    origin external\n    description \"Added after startup.\"\n}\n",
     )
     .expect("write late-external manifest");
 
@@ -1741,11 +1757,11 @@ fn seed_move_permission_workspace(
     fs::create_dir_all(&reader_ext)?;
     fs::write(
         writer_ext.join("plugin.nom"),
-        "plugin \"ext-writer\" {\n    name \"Ext Writer\"\n    version \"0.1.0\"\n    origin \"external\"\n    permissions \"file:write\"\n}\n",
+        "NOM 1.0.0\n\nplugin 8eXtWrIt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-writer\n    name \"Ext Writer\"\n    version 0.1.0\n    origin external\n    permissions file:write\n}\n",
     )?;
     fs::write(
         reader_ext.join("plugin.nom"),
-        "plugin \"ext-reader\" {\n    name \"Ext Reader\"\n    version \"0.1.0\"\n    origin \"external\"\n    permissions \"file:read\"\n}\n",
+        "NOM 1.0.0\n\nplugin 8eXtReAd01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-reader\n    name \"Ext Reader\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
     )?;
 
     let core_plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2429,4 +2445,127 @@ fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
     ));
 
     let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn active_plugin_rulesets_compile_strictly_while_active_and_remove_on_disable_or_close() {
+    use stratomicon_core::ConfigTierPolicy;
+
+    let workspace = unique_temp_vault("active-plugin-rulesets");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("examples")
+        .join("mock-external");
+    let vault_plugins_dir = vault_dir.join(".stratomicon").join("plugins");
+    copy_directory_tree(&mock_source, &vault_plugins_dir.join("mock-external"))
+        .expect("copy mock-external");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("config init");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    // External plugin starts inactive while allow_external is false -> ruleset must not compile.
+    assert!(core.ruleset_registry().rulesets().is_empty());
+    assert_eq!(
+        core.plugin_config_tier_policy("mock-external", "config"),
+        ConfigTierPolicy::Portable
+    );
+
+    // Enabling external plugins activates mock-external and compiles its rulesets/config.nom.
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("allow external plugins");
+    assert_eq!(core.ruleset_registry().rulesets().len(), 1);
+    assert_eq!(
+        core.ruleset_registry().rulesets()[0].namespace,
+        "mock-external"
+    );
+    assert!(core
+        .ruleset_registry()
+        .all_block_rules()
+        .iter()
+        .any(|rule| rule.directive() == "mock-external_config"));
+
+    // Disabling mock-external immediately recompiles without its ruleset.
+    let _ = core
+        .set_plugin_enabled("mock-external", false)
+        .expect("disable mock-external");
+    assert!(core.ruleset_registry().rulesets().is_empty());
+
+    // Re-enabling restores the ruleset, and closing the vault removes it again.
+    let _ = core
+        .set_plugin_enabled("mock-external", true)
+        .expect("re-enable mock-external");
+    assert_eq!(core.ruleset_registry().rulesets().len(), 1);
+    assert!(core.close_vault());
+    assert!(core.ruleset_registry().rulesets().is_empty());
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manifests() {
+    use stratomicon_core::{EntityValidationStatus, RulesetOrigin};
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let spec_text = fs::read_to_string(
+        repo_root
+            .join("docs")
+            .join("specs")
+            .join("strat-plugin-spec-0.2.0.md"),
+    )
+    .expect("read strat-plugin-spec-0.2.0.md");
+
+    let section_marker = "### B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)";
+    let section_start = spec_text
+        .find(section_marker)
+        .expect("Appendix B.4 heading must exist");
+    let fence_start = spec_text[section_start..]
+        .find("```text\n")
+        .expect("Appendix B.4 fenced ruleset start must exist")
+        + section_start
+        + "```text\n".len();
+    let fence_end = spec_text[fence_start..]
+        .find("\n```")
+        .expect("Appendix B.4 fenced ruleset end must exist")
+        + fence_start;
+    let manifest_ruleset_nom = &spec_text[fence_start..fence_end];
+
+    let compiled =
+        CoreApi::compile_ruleset_registry(&[(RulesetOrigin::Core, "core", manifest_ruleset_nom)])
+            .expect("Appendix B.4 ruleset must parse as valid NOM Base 1.0.0")
+            .expect("Appendix B.4 ruleset must compile cleanly under STRAT-RULESET 0.5.0");
+
+    let manifest_paths = [
+        repo_root.join("plugins/core/app-base/plugin.nom"),
+        repo_root.join("plugins/core/app-log/plugin.nom"),
+        repo_root.join("plugins/core/pdf/plugin.nom"),
+        repo_root.join("plugins/examples/mock-external/plugin.nom"),
+    ];
+    for manifest_path in &manifest_paths {
+        let raw_manifest = fs::read_to_string(manifest_path).expect("read repository plugin.nom");
+        let report = CoreApi::validate_nom_with_registry(&raw_manifest, &compiled)
+            .expect("repository plugin.nom must parse as valid NOM Base 1.0.0");
+        assert!(
+            matches!(report.entity_status, EntityValidationStatus::Matched { .. }),
+            "manifest {} must match Core plugin entity_rule",
+            manifest_path.display()
+        );
+        assert!(
+            report.diagnostics.is_empty(),
+            "manifest {} produced unexpected Layer 2 diagnostics: {:?}",
+            manifest_path.display(),
+            report.diagnostics
+        );
+    }
 }

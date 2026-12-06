@@ -6,34 +6,34 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use stratomicon_library::NomUtcTimestamp;
+use crate::NomUtcTimestamp;
 
 /// Maximum tokens following `<directive_name>` on any statement line (`NOM-VAL-002`).
-pub(crate) const MAX_ARGS_PER_STMT: usize = 64;
+pub const MAX_ARGS_PER_STMT: usize = 64;
 
 /// Maximum total Block nodes inside the Entity (`NOM-VAL-002`).
-pub(crate) const MAX_BLOCKS_PER_FILE: usize = 4_096;
+pub const MAX_BLOCKS_PER_FILE: usize = 4_096;
 
 /// Maximum `block` tombstone entries inside trailing `deleted` (`NOM-VAL-002`).
-pub(crate) const MAX_DELETED_RECORDS: usize = 4_096;
+pub const MAX_DELETED_RECORDS: usize = 4_096;
 
 /// Maximum input or canonical serialized `.nom` file size in UTF-8 bytes (`4 MiB`, `NOM-VAL-002`).
-pub(crate) const MAX_FILE_BYTES: usize = 4_194_304;
+pub const MAX_FILE_BYTES: usize = 4_194_304;
 
 /// Maximum raw ASCII byte length of `<directive_name>` or `<block_id>` (`NOM-VAL-002`).
-pub(crate) const MAX_IDENTIFIER_LENGTH: usize = 64;
+pub const MAX_IDENTIFIER_LENGTH: usize = 64;
 
 /// Maximum open-brace nesting `depth` (`NOM-VAL-002`).
-pub(crate) const MAX_NESTING_DEPTH: usize = 8;
+pub const MAX_NESTING_DEPTH: usize = 8;
 
 /// Maximum direct child statements inside the Entity or any Block (`NOM-VAL-002`).
-pub(crate) const MAX_STMTS_PER_BLOCK: usize = 2_048;
+pub const MAX_STMTS_PER_BLOCK: usize = 2_048;
 
 /// Maximum raw UTF-8 byte length of one bare-word or quoted-string token (`64 KiB`, `NOM-VAL-002`).
-pub(crate) const MAX_TOKEN_BYTES: usize = 65_536;
+pub const MAX_TOKEN_BYTES: usize = 65_536;
 
 /// Exact required `NOM Base` version header token (`NOM-COMPAT-001`).
-pub(crate) const NOM_BASE_VERSION: &str = "1.0.0";
+pub const NOM_BASE_VERSION: &str = "1.0.0";
 
 /// Typed `NOM Base 1.0.0` parse or canonical serialization error with 1-based `(line, column)` (`NOM-VAL-001`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,7 +136,7 @@ impl NomBaseErrorCode {
 
 /// Single Layer 1 Field argument preserving `BareWord` vs. `QuotedString` token form (`NOM-MODEL-003`).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ArgumentToken {
+pub enum ArgumentToken {
     /// Unquoted contiguous printable ASCII token (`0x21..=0x7E` excluding `{`, `}`, `"`, `#`).
     BareWord(String),
     /// Decoded double-quoted UTF-8 string value.
@@ -146,7 +146,7 @@ pub(crate) enum ArgumentToken {
 impl ArgumentToken {
     /// Returns the decoded token string content regardless of lexical form.
     #[must_use]
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::BareWord(raw) | Self::QuotedString(raw) => raw.as_str(),
         }
@@ -155,7 +155,7 @@ impl ArgumentToken {
 
 /// Ordered child statement inside a Top-Level Block or Nested Sub-Block (`NOM-MODEL-003`).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum BlockMember {
+pub enum BlockMember {
     /// Direct single-line Field statement (`<field_name> <arg1> ...`).
     Field(FieldNode),
     /// Nested Sub-Block (`<block_directive> <block_id> { ... }`, `modified == None`).
@@ -166,23 +166,23 @@ pub(crate) enum BlockMember {
 ///
 /// Structural equality ignores optional source spans per `NOM-MODEL-003`.
 #[derive(Clone, Debug)]
-pub(crate) struct BlockNode {
+pub struct BlockNode {
     /// Ordered child Fields and Nested Sub-Blocks.
-    pub(crate) children: Vec<BlockMember>,
+    pub children: Vec<BlockMember>,
     /// Case-sensitive `<block_directive>` name.
-    pub(crate) directive: String,
+    pub directive: String,
     /// Sibling-unique safe-ASCII `<block_id>` (`1..=64` bytes).
-    pub(crate) id: String,
+    pub id: String,
     /// Mandatory UTC revision timestamp on Top-Level Blocks; `None` on Nested Sub-Blocks.
-    pub(crate) modified: Option<NomUtcTimestamp>,
+    pub modified: Option<NomUtcTimestamp>,
     /// Optional 1-based UTF-8 byte source coordinate of the block header directive.
-    pub(crate) span: Option<SourceSpan>,
+    pub span: Option<SourceSpan>,
 }
 
 impl BlockNode {
     /// Returns the parsed block header coordinate, or `(1, 1)` for in-memory models.
     #[must_use]
-    pub(crate) const fn location(&self) -> SourceSpan {
+    pub const fn location(&self) -> SourceSpan {
         match self.span {
             Some(span) => span,
             None => SourceSpan::ORIGIN,
@@ -203,36 +203,36 @@ impl PartialEq for BlockNode {
 
 /// Single tombstone entry inside trailing root `deleted { ... }` (`NOM-MODEL-003`).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DeletedBlockRecord {
+pub struct DeletedBlockRecord {
     /// Tombstoned Top-Level `<block_id>`.
-    pub(crate) block_id: String,
+    pub block_id: String,
     /// UTC timestamp when the Top-Level Block was deleted.
-    pub(crate) deleted_at: NomUtcTimestamp,
+    pub deleted_at: NomUtcTimestamp,
 }
 
 /// Decoded root Entity node (`depth == 0` header, `depth == 1` body) (`NOM-MODEL-003`).
 ///
 /// Structural equality ignores optional source spans per `NOM-MODEL-003`.
 #[derive(Clone, Debug)]
-pub(crate) struct EntityNode {
+pub struct EntityNode {
     /// Ordered Top-Level Block children.
-    pub(crate) blocks: Vec<BlockNode>,
+    pub blocks: Vec<BlockNode>,
     /// Case-sensitive `<entity_directive>` (`!= "deleted"`).
-    pub(crate) directive: String,
+    pub directive: String,
     /// Ordered direct Entity Fields (strictly preceding Top-Level Blocks).
-    pub(crate) fields: Vec<FieldNode>,
+    pub fields: Vec<FieldNode>,
     /// Immutable 10-character Base62 `<entity_id>`.
-    pub(crate) id: String,
+    pub id: String,
     /// Mandatory Entity UTC revision timestamp.
-    pub(crate) modified: NomUtcTimestamp,
+    pub modified: NomUtcTimestamp,
     /// Optional 1-based UTF-8 byte source coordinate of the Entity header directive.
-    pub(crate) span: Option<SourceSpan>,
+    pub span: Option<SourceSpan>,
 }
 
 impl EntityNode {
     /// Returns the parsed Entity header coordinate, or `(1, 1)` for in-memory models.
     #[must_use]
-    pub(crate) const fn location(&self) -> SourceSpan {
+    pub const fn location(&self) -> SourceSpan {
         match self.span {
             Some(span) => span,
             None => SourceSpan::ORIGIN,
@@ -256,21 +256,21 @@ impl PartialEq for EntityNode {
 ///
 /// Structural equality ignores optional source spans per `NOM-MODEL-003`.
 #[derive(Clone, Debug)]
-pub(crate) struct FieldNode {
+pub struct FieldNode {
     /// Optional per-argument 1-based source coordinates (empty for in-memory models).
-    pub(crate) argument_spans: Vec<SourceSpan>,
+    pub argument_spans: Vec<SourceSpan>,
     /// Non-empty ordered list of lexical arguments (`1..=64`).
-    pub(crate) arguments: Vec<ArgumentToken>,
+    pub arguments: Vec<ArgumentToken>,
     /// Case-sensitive `<field_name>`.
-    pub(crate) name: String,
+    pub name: String,
     /// Optional 1-based UTF-8 byte source coordinate of the Field directive name.
-    pub(crate) span: Option<SourceSpan>,
+    pub span: Option<SourceSpan>,
 }
 
 impl FieldNode {
     /// Returns the parsed coordinate of the 0-based `index`-th argument, falling back to the Field or `(1, 1)`.
     #[must_use]
-    pub(crate) fn argument_location(&self, index: usize) -> SourceSpan {
+    pub fn argument_location(&self, index: usize) -> SourceSpan {
         self.argument_spans
             .get(index)
             .copied()
@@ -280,7 +280,7 @@ impl FieldNode {
 
     /// Returns the parsed Field statement coordinate, or `(1, 1)` for in-memory models.
     #[must_use]
-    pub(crate) const fn location(&self) -> SourceSpan {
+    pub const fn location(&self) -> SourceSpan {
         match self.span {
             Some(span) => span,
             None => SourceSpan::ORIGIN,
@@ -298,32 +298,32 @@ impl PartialEq for FieldNode {
 
 /// Complete decoded `NOM Base 1.0.0` file model (`NOM-MODEL-003`).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FileNode {
+pub struct FileNode {
     /// Sorted unique tombstoned Top-Level Block records (empty when omitted or empty).
-    pub(crate) deleted: Vec<DeletedBlockRecord>,
+    pub deleted: Vec<DeletedBlockRecord>,
     /// Single root Entity node.
-    pub(crate) entity: EntityNode,
+    pub entity: EntityNode,
     /// Base format version string (exact `"1.0.0"`).
-    pub(crate) nom_version: String,
+    pub nom_version: String,
 }
 
 /// One-based UTF-8 byte source coordinate attached to parsed `NOM Base` AST nodes (`NOM-VAL-001`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SourceSpan {
+pub struct SourceSpan {
     /// One-based UTF-8 byte offset within `line`.
-    pub(crate) column: usize,
+    pub column: usize,
     /// One-based physical line number.
-    pub(crate) line: usize,
+    pub line: usize,
 }
 
 impl SourceSpan {
     /// Fallback origin coordinate `(1, 1)` for in-memory models without parsed spans.
-    pub(crate) const ORIGIN: Self = Self { column: 1, line: 1 };
+    pub const ORIGIN: Self = Self { column: 1, line: 1 };
 }
 
 /// Returns true when `scalar` is forbidden anywhere in a `NOM Base 1.0.0` byte stream (`NOM-LEX-001`).
 #[must_use]
-pub(crate) const fn is_forbidden_nom_scalar(scalar: char) -> bool {
+pub const fn is_forbidden_nom_scalar(scalar: char) -> bool {
     let code = scalar as u32;
     matches!(
         code,
@@ -339,7 +339,7 @@ pub(crate) const fn is_forbidden_nom_scalar(scalar: char) -> bool {
 
 /// Returns true when `raw` is a valid non-empty `NOM Base 1.0.0` `BareWord` token (`NOM-LEX-003`).
 #[must_use]
-pub(crate) fn is_valid_bare_word(raw: &str) -> bool {
+pub fn is_valid_bare_word(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_TOKEN_BYTES {
         return false;

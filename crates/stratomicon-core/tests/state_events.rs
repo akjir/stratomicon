@@ -36,11 +36,15 @@ fn write_external_ui_plugin(vault_dir: &Path, plugin_id: &str) -> std::io::Resul
     fs::write(
         plugin_dir.join("plugin.nom"),
         format!(
-            "plugin \"{plugin_id}\" {{\n\
+            "NOM 1.0.0\n\n\
+             plugin 1sTaTeEv01 2026-12-06T00:00:00Z {{\n\
+             \tplugin_spec 0.2.0\n\
+             \tid {plugin_id}\n\
              \tname \"External {plugin_id}\"\n\
-             \tversion \"1.0.0\"\n\
+             \tversion 1.0.0\n\
              \tdescription \"Test external plugin.\"\n\
-             \tui {{\n\
+             \torigin external\n\
+             \tui ui-main 2026-12-06T00:00:00Z {{\n\
              \t\tentry \"ui/index.js\"\n\
              \t}}\n\
              }}\n"

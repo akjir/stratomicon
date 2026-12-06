@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Typed domain error definitions for `stratomicon-plugin`.
+//! Typed domain error definitions for `stratomicon-plugin` (`STRAT-PLUGIN-ERR-001`).
 
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::io::Error as IoError;
 
-/// Represents a manifest parsing, security policy, asset validation, or WASM runtime failure.
+use stratomicon_library::NomBaseError;
+
+/// Represents a manifest parsing, package, security policy, ruleset, asset, or WASM runtime failure.
 #[derive(Debug)]
 pub enum PluginError {
     /// Packaged `.nomp` archive file exceeded the maximum permitted byte length.
@@ -30,26 +32,35 @@ pub enum PluginError {
     CorePluginHashMismatch,
     /// Bundled Core plugin identifier is not present in the verified application whitelist.
     CorePluginNotWhitelisted,
-    /// Two loaded plugins declared the same plugin identifier.
+    /// Two loaded plugins declared the same plugin identifier or tied at the winning precedence.
     DuplicatePluginId,
     /// Packaged `.nomp` archive is malformed, corrupted, or violates security rules.
     InvalidArchive {
         /// Sanitized reason describing the archive failure.
         reason: String,
     },
-    /// Requested command was not declared by the target plugin manifest.
+    /// Requested or declared command/hook name is invalid or undeclared.
     InvalidCommandName,
-    /// Plugin identifier failed syntax or length validation.
+    /// Plugin identifier failed `[a-z][a-z0-9-]{0,31}` or reserved `"core"` validation.
     InvalidIdentifier,
-    /// Relative asset or vault path failed traversal or character validation.
+    /// Relative asset, UI, WASM, or ruleset path failed containment, extension, or excluded-dir rules.
     InvalidRelativePath,
     /// Plugin version failed Semantic Versioning 2.0.0 validation.
     InvalidVersion,
     /// Filesystem I/O failed with a wrapped OS error.
     Io(IoError),
-    /// Quoted string in `plugin.nom` contained an unescaped ASCII control character.
-    ManifestControlCharacter {
-        /// One-based line number where the control character appeared.
+    /// Singleton Top-Level Block (`ui`, `wasm`, or `sync`) appeared more than once in `plugin.nom`.
+    ManifestDuplicateBlock {
+        /// Duplicated singleton block directive name.
+        directive: String,
+        /// One-based line number of the duplicate block header.
+        line: usize,
+    },
+    /// Direct Field appeared more than once inside `plugin` or one Top-Level Block.
+    ManifestDuplicateField {
+        /// Duplicated field name.
+        field: String,
+        /// One-based line number of the duplicate field statement.
         line: usize,
     },
     /// Raw `plugin.nom` input exceeded the maximum permitted byte length.
@@ -59,52 +70,41 @@ pub enum PluginError {
         /// Maximum allowed byte length.
         max_length: usize,
     },
-    /// Quoted string in `plugin.nom` contained an unsupported escape sequence.
-    ManifestInvalidEscape {
-        /// One-based line number where the invalid escape appeared.
+    /// Root Entity directive of `plugin.nom` was not exact `"plugin"`.
+    ManifestInvalidEntity {
+        /// One-based line number of the root entity header.
         line: usize,
     },
-    /// Directive argument in `plugin.nom` had an invalid semantic value.
+    /// Directive argument in `plugin.nom` had an invalid form, arity, duplicate logical key, or value.
     ManifestInvalidValue {
         /// One-based line number where the invalid value appeared.
         line: usize,
     },
-    /// Statement in `plugin.nom` exceeded the maximum argument count.
-    ManifestMaxArgsExceeded {
-        /// Maximum permitted arguments per statement.
-        max_arguments: usize,
+    /// Manifest block count, permission count, or string scalar length exceeded `STRAT-PLUGIN-006` bounds.
+    ManifestLimitExceeded {
+        /// Maximum permitted count or scalar length.
+        limit: usize,
     },
-    /// Block nesting in `plugin.nom` exceeded the maximum permitted depth.
+    /// Nested Sub-Block encountered inside a Top-Level Block (`depth > MAX_MANIFEST_DEPTH`).
     ManifestMaxDepthExceeded {
         /// Maximum permitted nesting depth.
         max_depth: usize,
-    },
-    /// Block in `plugin.nom` exceeded the maximum statement count.
-    ManifestMaxStatementsExceeded {
-        /// Maximum permitted statements per block.
-        max_statements: usize,
     },
     /// Required manifest field was omitted.
     ManifestMissingField {
         /// Static name of the missing required field.
         field: &'static str,
     },
-    /// Single token in `plugin.nom` exceeded the maximum byte length.
-    ManifestTokenTooLong {
-        /// Maximum permitted token byte length.
-        max_length: usize,
-    },
-    /// Parser encountered an unexpected token or end of input.
-    ManifestUnexpectedToken {
-        /// One-based line number where parsing failed.
+    /// Layer 1 `NOM Base 1.0.0` decoding error inside `plugin.nom`.
+    ManifestNomBase(NomBaseError),
+    /// Unrecognized Field or Top-Level Block directive appeared in `plugin.nom`.
+    ManifestUnexpectedDirective {
+        /// Unrecognized directive name.
+        directive: String,
+        /// One-based line number where the unrecognized directive appeared.
         line: usize,
     },
-    /// Quoted string reached end of input without a closing quote.
-    ManifestUnterminatedString {
-        /// One-based line number where the string started.
-        line: usize,
-    },
-    /// External plugin attempted to declare `origin "core"`.
+    /// Manifest origin contradicted scan tier, external plugin used Core-only features, or approval targeted Core.
     OriginMismatch,
     /// Plugin lacks a required declared capability permission.
     PermissionDenied {
@@ -115,14 +115,36 @@ pub enum PluginError {
     PluginDisabled,
     /// Requested plugin identifier is not registered.
     PluginNotFound,
-    /// Registry exceeded the maximum permitted number of plugins.
+    /// Registry exceeded the maximum permitted number of plugins or scanned package entries.
     RegistryLimitExceeded {
         /// Maximum permitted plugins in one registry.
         max_plugins: usize,
     },
     /// Mandatory Core plugin cannot be disabled.
     RequiredPluginCannotBeDisabled,
-    /// External plugin requires explicit user approval before executing WASM.
+    /// Declared `ruleset_file.path` was missing from the plugin package.
+    RulesetFileNotFound {
+        /// Normalized relative path of the missing ruleset file.
+        path: String,
+    },
+    /// Declared `ruleset_file` exceeded `MAX_RULESET_FILE_BYTES`.
+    RulesetFileTooLarge {
+        /// Byte length of the rejected ruleset file.
+        length: usize,
+        /// Maximum allowed byte length.
+        max_length: usize,
+    },
+    /// Declared `ruleset_file` did not decode as valid UTF-8.
+    RulesetInvalidUtf8 {
+        /// Normalized relative path of the invalid ruleset file.
+        path: String,
+    },
+    /// Missing, wrong-form, or non-`0.2.0` `plugin_spec` Field in `plugin.nom`.
+    UnsupportedPluginSpec {
+        /// One-based line number of the manifest entity or `plugin_spec` statement.
+        line: usize,
+    },
+    /// External plugin requires explicit hash-pinned user approval before executing WASM.
     WasmApprovalRequired,
     /// Plugin declares a WASM module whose compiled `.wasm` artifact is missing.
     WasmArtifactMissing,
@@ -154,7 +176,7 @@ pub enum PluginError {
 }
 
 impl PluginError {
-    /// Returns a stable machine-readable error code for transport boundaries.
+    /// Returns a stable machine-readable error code for transport boundaries (`STRAT-PLUGIN-ERR-001`).
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -170,23 +192,26 @@ impl PluginError {
             Self::InvalidRelativePath => "invalid_plugin_relative_path",
             Self::InvalidVersion => "invalid_plugin_version",
             Self::Io(_) => "plugin_io_error",
-            Self::ManifestControlCharacter { .. } => "manifest_control_character",
+            Self::ManifestDuplicateBlock { .. } => "manifest_duplicate_block",
+            Self::ManifestDuplicateField { .. } => "manifest_duplicate_field",
             Self::ManifestFileTooLarge { .. } => "manifest_file_too_large",
-            Self::ManifestInvalidEscape { .. } => "manifest_invalid_escape",
+            Self::ManifestInvalidEntity { .. } => "manifest_invalid_entity",
             Self::ManifestInvalidValue { .. } => "manifest_invalid_value",
-            Self::ManifestMaxArgsExceeded { .. } => "manifest_max_args_exceeded",
+            Self::ManifestLimitExceeded { .. } => "manifest_limit_exceeded",
             Self::ManifestMaxDepthExceeded { .. } => "manifest_max_depth_exceeded",
-            Self::ManifestMaxStatementsExceeded { .. } => "manifest_max_statements_exceeded",
             Self::ManifestMissingField { .. } => "manifest_missing_field",
-            Self::ManifestTokenTooLong { .. } => "manifest_token_too_long",
-            Self::ManifestUnexpectedToken { .. } => "manifest_unexpected_token",
-            Self::ManifestUnterminatedString { .. } => "manifest_unterminated_string",
+            Self::ManifestNomBase(_) => "manifest_nom_base_error",
+            Self::ManifestUnexpectedDirective { .. } => "manifest_unexpected_directive",
             Self::OriginMismatch => "plugin_origin_mismatch",
             Self::PermissionDenied { .. } => "plugin_permission_denied",
             Self::PluginDisabled => "plugin_disabled",
             Self::PluginNotFound => "plugin_not_found",
             Self::RegistryLimitExceeded { .. } => "plugin_registry_limit_exceeded",
             Self::RequiredPluginCannotBeDisabled => "required_plugin_cannot_be_disabled",
+            Self::RulesetFileNotFound { .. } => "plugin_ruleset_not_found",
+            Self::RulesetFileTooLarge { .. } => "plugin_ruleset_too_large",
+            Self::RulesetInvalidUtf8 { .. } => "plugin_ruleset_invalid_utf8",
+            Self::UnsupportedPluginSpec { .. } => "unsupported_plugin_spec",
             Self::WasmApprovalRequired => "wasm_approval_required",
             Self::WasmArtifactMissing => "wasm_artifact_missing",
             Self::WasmDisabled => "wasm_disabled",
@@ -217,45 +242,42 @@ impl PluginError {
             Self::InvalidArchive { .. } => {
                 "Plugin package archive is malformed or violates security rules."
             }
-            Self::InvalidCommandName => "Plugin does not declare the requested command.",
+            Self::InvalidCommandName => "Plugin command or hook identifier is invalid or undeclared.",
             Self::InvalidIdentifier => {
-                "Plugin identifier must use lowercase ASCII letters, digits, hyphens, or underscores."
+                "Plugin identifier must use 1 to 32 lowercase ASCII letters, digits, or hyphens and cannot be core."
             }
-            Self::InvalidRelativePath => "Plugin path must stay inside the plugin package.",
+            Self::InvalidRelativePath => {
+                "Plugin path must stay inside the plugin package runtime tree."
+            }
             Self::InvalidVersion => "Plugin version must follow Semantic Versioning 2.0.0.",
             Self::Io(_) => "Plugin file operation failed.",
-            Self::ManifestControlCharacter { .. } => {
-                "Plugin manifest string contains an unescaped control character."
+            Self::ManifestDuplicateBlock { .. } => {
+                "Plugin manifest contains a duplicate singleton block."
+            }
+            Self::ManifestDuplicateField { .. } => {
+                "Plugin manifest contains a duplicate directive field."
             }
             Self::ManifestFileTooLarge { .. } => {
                 "Plugin manifest exceeds the maximum allowed size."
             }
-            Self::ManifestInvalidEscape { .. } => {
-                "Plugin manifest string contains an unsupported escape sequence."
+            Self::ManifestInvalidEntity { .. } => {
+                "Plugin manifest root entity directive must be plugin."
             }
             Self::ManifestInvalidValue { .. } => {
                 "Plugin manifest contains an invalid directive value."
             }
-            Self::ManifestMaxArgsExceeded { .. } => {
-                "Plugin manifest statement exceeds the maximum argument count."
+            Self::ManifestLimitExceeded { .. } => {
+                "Plugin manifest exceeds the maximum allowed count or length."
             }
             Self::ManifestMaxDepthExceeded { .. } => {
                 "Plugin manifest exceeds the maximum block nesting depth."
             }
-            Self::ManifestMaxStatementsExceeded { .. } => {
-                "Plugin manifest block exceeds the maximum statement count."
-            }
             Self::ManifestMissingField { .. } => "Plugin manifest is missing a required field.",
-            Self::ManifestTokenTooLong { .. } => {
-                "Plugin manifest token exceeds the maximum length."
+            Self::ManifestNomBase(_) => "Plugin manifest failed NOM Base 1.0.0 parsing.",
+            Self::ManifestUnexpectedDirective { .. } => {
+                "Plugin manifest contains an unrecognized directive."
             }
-            Self::ManifestUnexpectedToken { .. } => {
-                "Plugin manifest syntax contains an unexpected token."
-            }
-            Self::ManifestUnterminatedString { .. } => {
-                "Plugin manifest contains an unterminated quoted string."
-            }
-            Self::OriginMismatch => "External plugin manifest must not claim core origin.",
+            Self::OriginMismatch => "Plugin origin does not match loader provenance or capabilities.",
             Self::PermissionDenied { .. } => "Plugin lacks a required permission for this action.",
             Self::PluginDisabled => "Plugin is currently disabled.",
             Self::PluginNotFound => "Plugin was not found.",
@@ -263,6 +285,18 @@ impl PluginError {
                 "Plugin registry exceeds the maximum plugin count."
             }
             Self::RequiredPluginCannotBeDisabled => "Required core plugin cannot be disabled.",
+            Self::RulesetFileNotFound { .. } => {
+                "Declared plugin ruleset file was not found in the package."
+            }
+            Self::RulesetFileTooLarge { .. } => {
+                "Declared plugin ruleset file exceeds the maximum allowed size."
+            }
+            Self::RulesetInvalidUtf8 { .. } => {
+                "Declared plugin ruleset file must be valid UTF-8."
+            }
+            Self::UnsupportedPluginSpec { .. } => {
+                "Plugin manifest must declare supported plugin_spec 0.2.0."
+            }
             Self::WasmApprovalRequired => {
                 "External WASM plugin requires explicit approval before execution."
             }
@@ -282,16 +316,30 @@ impl PluginError {
 impl Display for PluginError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         match self {
-            Self::ManifestControlCharacter { line }
-            | Self::ManifestInvalidEscape { line }
+            Self::ManifestInvalidEntity { line }
             | Self::ManifestInvalidValue { line }
-            | Self::ManifestUnexpectedToken { line }
-            | Self::ManifestUnterminatedString { line } => {
+            | Self::UnsupportedPluginSpec { line } => {
                 write!(formatter, "{} (line {line})", self.public_message())
+            }
+            Self::ManifestDuplicateBlock { directive, line }
+            | Self::ManifestUnexpectedDirective { directive, line } => {
+                write!(
+                    formatter,
+                    "{} ({directive}, line {line})",
+                    self.public_message()
+                )
+            }
+            Self::ManifestDuplicateField { field, line } => {
+                write!(
+                    formatter,
+                    "{} ({field}, line {line})",
+                    self.public_message()
+                )
             }
             Self::ArchiveTooLarge { length, max_length }
             | Self::AssetTooLarge { length, max_length }
             | Self::ManifestFileTooLarge { length, max_length }
+            | Self::RulesetFileTooLarge { length, max_length }
             | Self::WasmModuleTooLarge { length, max_length }
             | Self::WasmPayloadTooLarge { length, max_length } => {
                 write!(
@@ -303,34 +351,26 @@ impl Display for PluginError {
             Self::InvalidArchive { reason } | Self::WasmExecutionFailed { reason } => {
                 write!(formatter, "{} ({reason})", self.public_message())
             }
-            Self::ManifestMaxArgsExceeded { max_arguments } => {
-                write!(formatter, "{} (max {max_arguments})", self.public_message())
+            Self::ManifestLimitExceeded { limit } => {
+                write!(formatter, "{} (max {limit})", self.public_message())
             }
             Self::ManifestMaxDepthExceeded { max_depth } => {
                 write!(formatter, "{} (max {max_depth})", self.public_message())
             }
-            Self::ManifestMaxStatementsExceeded { max_statements } => {
-                write!(
-                    formatter,
-                    "{} (max {max_statements})",
-                    self.public_message()
-                )
-            }
             Self::ManifestMissingField { field } => {
                 write!(formatter, "{} ({field})", self.public_message())
             }
-            Self::ManifestTokenTooLong { max_length } => {
-                write!(
-                    formatter,
-                    "{} (max {max_length} bytes)",
-                    self.public_message()
-                )
+            Self::ManifestNomBase(error) => {
+                write!(formatter, "{} ({error})", self.public_message())
             }
             Self::PermissionDenied { permission } => {
                 write!(formatter, "{} ({permission})", self.public_message())
             }
             Self::RegistryLimitExceeded { max_plugins } => {
                 write!(formatter, "{} (max {max_plugins})", self.public_message())
+            }
+            Self::RulesetFileNotFound { path } | Self::RulesetInvalidUtf8 { path } => {
+                write!(formatter, "{} ({path})", self.public_message())
             }
             Self::AssetNotFound
             | Self::CorePluginHashMismatch
@@ -358,6 +398,7 @@ impl Error for PluginError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io(source) => Some(source),
+            Self::ManifestNomBase(source) => Some(source),
             Self::ArchiveTooLarge { .. }
             | Self::AssetNotFound
             | Self::AssetTooLarge { .. }
@@ -369,23 +410,25 @@ impl Error for PluginError {
             | Self::InvalidIdentifier
             | Self::InvalidRelativePath
             | Self::InvalidVersion
-            | Self::ManifestControlCharacter { .. }
+            | Self::ManifestDuplicateBlock { .. }
+            | Self::ManifestDuplicateField { .. }
             | Self::ManifestFileTooLarge { .. }
-            | Self::ManifestInvalidEscape { .. }
+            | Self::ManifestInvalidEntity { .. }
             | Self::ManifestInvalidValue { .. }
-            | Self::ManifestMaxArgsExceeded { .. }
+            | Self::ManifestLimitExceeded { .. }
             | Self::ManifestMaxDepthExceeded { .. }
-            | Self::ManifestMaxStatementsExceeded { .. }
             | Self::ManifestMissingField { .. }
-            | Self::ManifestTokenTooLong { .. }
-            | Self::ManifestUnexpectedToken { .. }
-            | Self::ManifestUnterminatedString { .. }
+            | Self::ManifestUnexpectedDirective { .. }
             | Self::OriginMismatch
             | Self::PermissionDenied { .. }
             | Self::PluginDisabled
             | Self::PluginNotFound
             | Self::RegistryLimitExceeded { .. }
             | Self::RequiredPluginCannotBeDisabled
+            | Self::RulesetFileNotFound { .. }
+            | Self::RulesetFileTooLarge { .. }
+            | Self::RulesetInvalidUtf8 { .. }
+            | Self::UnsupportedPluginSpec { .. }
             | Self::WasmApprovalRequired
             | Self::WasmArtifactMissing
             | Self::WasmDisabled
@@ -404,9 +447,17 @@ impl From<IoError> for PluginError {
     }
 }
 
+impl From<NomBaseError> for PluginError {
+    fn from(error: NomBaseError) -> Self {
+        Self::ManifestNomBase(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
+
+    use stratomicon_library::NomBaseErrorCode;
 
     use super::*;
 
@@ -425,11 +476,22 @@ mod tests {
     }
 
     #[test]
-    fn manifest_errors_expose_stable_codes_and_messages() {
+    fn manifest_and_ruleset_errors_expose_stable_codes_and_source_chaining() {
+        let nom_error = NomBaseError::new(NomBaseErrorCode::MissingVersionHeader, 1, 1);
         assert_error_codes(vec![
             (
-                PluginError::ManifestControlCharacter { line: 2 },
-                "manifest_control_character",
+                PluginError::ManifestDuplicateBlock {
+                    directive: "ui".into(),
+                    line: 9,
+                },
+                "manifest_duplicate_block",
+            ),
+            (
+                PluginError::ManifestDuplicateField {
+                    field: "name".into(),
+                    line: 5,
+                },
+                "manifest_duplicate_field",
             ),
             (
                 PluginError::ManifestFileTooLarge {
@@ -439,42 +501,63 @@ mod tests {
                 "manifest_file_too_large",
             ),
             (
-                PluginError::ManifestInvalidEscape { line: 3 },
-                "manifest_invalid_escape",
+                PluginError::ManifestInvalidEntity { line: 3 },
+                "manifest_invalid_entity",
             ),
             (
                 PluginError::ManifestInvalidValue { line: 4 },
                 "manifest_invalid_value",
             ),
             (
-                PluginError::ManifestMaxArgsExceeded { max_arguments: 32 },
-                "manifest_max_args_exceeded",
+                PluginError::ManifestLimitExceeded { limit: 32 },
+                "manifest_limit_exceeded",
             ),
             (
                 PluginError::ManifestMaxDepthExceeded { max_depth: 2 },
                 "manifest_max_depth_exceeded",
             ),
             (
-                PluginError::ManifestMaxStatementsExceeded { max_statements: 64 },
-                "manifest_max_statements_exceeded",
-            ),
-            (
                 PluginError::ManifestMissingField { field: "name" },
                 "manifest_missing_field",
             ),
             (
-                PluginError::ManifestTokenTooLong { max_length: 16_384 },
-                "manifest_token_too_long",
+                PluginError::ManifestNomBase(nom_error),
+                "manifest_nom_base_error",
             ),
             (
-                PluginError::ManifestUnexpectedToken { line: 5 },
-                "manifest_unexpected_token",
+                PluginError::ManifestUnexpectedDirective {
+                    directive: "unknown".into(),
+                    line: 7,
+                },
+                "manifest_unexpected_directive",
             ),
             (
-                PluginError::ManifestUnterminatedString { line: 6 },
-                "manifest_unterminated_string",
+                PluginError::RulesetFileNotFound {
+                    path: "rulesets/board.nom".into(),
+                },
+                "plugin_ruleset_not_found",
+            ),
+            (
+                PluginError::RulesetFileTooLarge {
+                    length: 300_000,
+                    max_length: 262_144,
+                },
+                "plugin_ruleset_too_large",
+            ),
+            (
+                PluginError::RulesetInvalidUtf8 {
+                    path: "rulesets/board.nom".into(),
+                },
+                "plugin_ruleset_invalid_utf8",
+            ),
+            (
+                PluginError::UnsupportedPluginSpec { line: 4 },
+                "unsupported_plugin_spec",
             ),
         ]);
+
+        let wrapped_nom = PluginError::ManifestNomBase(nom_error);
+        assert!(wrapped_nom.source().is_some());
     }
 
     #[test]

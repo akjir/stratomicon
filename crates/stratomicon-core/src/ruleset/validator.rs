@@ -5,9 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::nom_base::model::{
+use stratomicon_library::nom_base::model::{
     BlockMember, BlockNode, EntityNode, FieldNode, FileNode, SourceSpan, MAX_NESTING_DEPTH,
 };
+
 use crate::ruleset::diagnostics::{
     DiagnosticCode, DiagnosticSeverity, EntityValidationStatus, ValidationDiagnostic,
     ValidationReport,

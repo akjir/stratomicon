@@ -142,22 +142,25 @@ fn unique_temp_dir(label: &str) -> io::Result<PathBuf> {
 
 fn simple_ui_manifest(plugin_id: &str, version: &str, origin: &str) -> String {
     format!(
-        r#"
-plugin "{plugin_id}" {{
-    name "Plugin {plugin_id}"
-    version "{version}"
-    origin "{origin}"
-    permissions "file:read"
+        r#"NOM 1.0.0
 
-    file_handler {{
+plugin 1pKgTeSt01 2026-12-06T00:00:00Z {{
+    plugin_spec 0.2.0
+    id {plugin_id}
+    name "Plugin {plugin_id}"
+    version {version}
+    origin {origin}
+    permissions file:read
+
+    file_handler fh-demo 2026-12-06T00:00:00Z {{
         extensions ".demo"
         priority 100
-        mode "view"
+        mode view
     }}
 
-    ui {{
+    ui ui-main 2026-12-06T00:00:00Z {{
         entry "ui/view.js"
-        tag_name "stratomicon-{plugin_id}-view"
+        tag_name stratomicon-{plugin_id}-view
     }}
 }}
 "#
@@ -745,16 +748,20 @@ fn nomp_archive_rejects_corrupted_crc_zip_bombs_and_extreme_bounds() {
 #[test]
 fn external_nomp_with_wasm_enforces_pending_approval_policy() {
     let temp = unique_temp_dir("external-nomp-wasm").expect("temp dir");
-    let manifest = r#"
-plugin "ext-wasm" {
+    let manifest = r#"NOM 1.0.0
+
+plugin 2eXtWaSm01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id ext-wasm
     name "External archive WASM"
-    version "0.1.0"
-    origin "external"
-    permissions "wasm:execute"
-    wasm {
+    version 0.1.0
+    origin external
+    permissions wasm:execute
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
         path "module.wasm"
-        mode "optional"
-        commands "ping"
+        mode optional
+        commands ping
     }
 }
 "#;
@@ -872,4 +879,112 @@ fn canonical_package_sha256_matches_between_directory_and_nomp_and_enforces_core
 
     let _ = fs::remove_dir_all(&temp);
     let _ = fs::remove_dir_all(&archive_temp);
+}
+
+#[test]
+fn nomp_archive_and_directory_validate_and_read_active_ruleset_files() {
+    use stratomicon_plugin::{PluginOrigin, MAX_RULESET_FILE_BYTES};
+
+    let manifest = r#"NOM 1.0.0
+
+plugin 3rUlEsEt01 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id rule-demo
+    name "Rule demo"
+    version 0.1.0
+    origin external
+
+    ruleset_file rs-main 2026-12-06T00:00:00Z {
+        path "rulesets/demo.nom"
+    }
+}
+"#;
+    let ruleset_source = "NOM 1.0.0\n\nruleset 4rUlEdEmO1 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    version 0.1.0\n    namespace rule-demo\n}\n";
+
+    // 1. Valid .nomp archive loads and serves ruleset strictly when active.
+    let archive_dir = unique_temp_dir("ruleset-nomp").expect("temp dir");
+    let archive_bytes = build_zip_bytes(&[
+        ZipTestEntry::deflated("plugin.nom", manifest.as_bytes()),
+        ZipTestEntry::stored("rulesets/", b""),
+        ZipTestEntry::deflated("rulesets/demo.nom", ruleset_source.as_bytes()),
+    ])
+    .expect("build ruleset nomp");
+    fs::write(archive_dir.join("rule-demo-0.1.0.nomp"), archive_bytes).expect("write nomp");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert_eq!(
+        registry
+            .load_external_plugins_dir(&archive_dir)
+            .expect("valid ruleset .nomp must load"),
+        1
+    );
+    assert!(
+        registry
+            .read_active_plugin_rulesets()
+            .expect("inactive external plugin rulesets must be skipped")
+            .is_empty(),
+        "inactive external plugins must not yield rulesets"
+    );
+
+    registry.set_allow_external_plugins(true);
+    let active_rulesets = registry
+        .read_active_plugin_rulesets()
+        .expect("active plugin rulesets must read from .nomp");
+    assert_eq!(active_rulesets.len(), 1);
+    assert_eq!(active_rulesets[0].plugin_id, "rule-demo");
+    assert_eq!(active_rulesets[0].origin, PluginOrigin::External);
+    assert_eq!(active_rulesets[0].path, "rulesets/demo.nom");
+    assert_eq!(active_rulesets[0].raw_nom, ruleset_source);
+
+    // 2. Missing ruleset file fails discovery with RulesetFileNotFound.
+    let missing_dir = unique_temp_dir("ruleset-missing").expect("temp dir");
+    let missing_bytes =
+        build_zip_bytes(&[ZipTestEntry::deflated("plugin.nom", manifest.as_bytes())])
+            .expect("build missing ruleset nomp");
+    fs::write(missing_dir.join("rule-demo-0.1.0.nomp"), missing_bytes).expect("write missing");
+    let mut missing_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(matches!(
+        missing_registry.load_external_plugins_dir(&missing_dir),
+        Err(PluginError::RulesetFileNotFound { ref path }) if path == "rulesets/demo.nom"
+    ));
+
+    // 3. Invalid UTF-8 ruleset file fails discovery with RulesetInvalidUtf8.
+    let utf8_dir = unique_temp_dir("ruleset-utf8").expect("temp dir");
+    let plugin_root = utf8_dir.join("rule-demo");
+    fs::create_dir_all(plugin_root.join("rulesets")).expect("mkdir");
+    fs::write(plugin_root.join("plugin.nom"), manifest).expect("write manifest");
+    fs::write(
+        plugin_root.join("rulesets").join("demo.nom"),
+        [0xFF, 0xFE, 0xFD],
+    )
+    .expect("write bad utf8");
+    let mut utf8_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(matches!(
+        utf8_registry.load_external_plugins_dir(&utf8_dir),
+        Err(PluginError::RulesetInvalidUtf8 { ref path }) if path == "rulesets/demo.nom"
+    ));
+
+    // 4. Oversized ruleset file (> MAX_RULESET_FILE_BYTES) fails discovery with RulesetFileTooLarge.
+    let big_dir = unique_temp_dir("ruleset-big").expect("temp dir");
+    let big_root = big_dir.join("rule-demo");
+    fs::create_dir_all(big_root.join("rulesets")).expect("mkdir");
+    fs::write(big_root.join("plugin.nom"), manifest).expect("write manifest");
+    fs::write(
+        big_root.join("rulesets").join("demo.nom"),
+        vec![b'a'; MAX_RULESET_FILE_BYTES + 1],
+    )
+    .expect("write oversized");
+    let mut big_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    assert!(matches!(
+        big_registry.load_external_plugins_dir(&big_dir),
+        Err(PluginError::RulesetFileTooLarge {
+            max_length: MAX_RULESET_FILE_BYTES,
+            ..
+        })
+    ));
+
+    let _ = fs::remove_dir_all(&archive_dir);
+    let _ = fs::remove_dir_all(&missing_dir);
+    let _ = fs::remove_dir_all(&utf8_dir);
+    let _ = fs::remove_dir_all(&big_dir);
 }

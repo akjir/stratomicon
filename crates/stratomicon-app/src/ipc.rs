@@ -1698,7 +1698,7 @@ mod tests {
         fs::create_dir_all(&ext_dir).expect("external plugin dir");
         fs::write(
             ext_dir.join("plugin.nom"),
-            "plugin \"ext-tool\" {\n    name \"External Tool\"\n    version \"0.1.0\"\n    origin \"external\"\n    permissions \"file:read\"\n}\n",
+            "NOM 1.0.0\n\nplugin 1eXtToOl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id ext-tool\n    name \"External Tool\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
         )
         .expect("write external plugin manifest");
 

@@ -4,8 +4,9 @@
 //! Pure `STRAT-RULESET 0.5.0` authoring checks, compilation, read-only validation, and Schema
 //! Introspection methods on [`CoreApi`].
 
+use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseError};
+
 use crate::api::CoreApi;
-use crate::nom_base::{parse_nom_base_str, FileNode, NomBaseError};
 use crate::ruleset::{
     check_ruleset, compile, validate, CompileError, CompileErrorCode, CompiledRegistry,
     RulesetInput, RulesetOrigin, ValidationReport, MAX_ACTIVE_RULESETS,

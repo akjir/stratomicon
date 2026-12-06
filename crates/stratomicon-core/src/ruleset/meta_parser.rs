@@ -6,10 +6,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::nom_base::model::{
+use stratomicon_library::nom_base::model::{
     ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, FileNode, SourceSpan,
     MAX_ARGS_PER_STMT, MAX_BLOCKS_PER_FILE, MAX_STMTS_PER_BLOCK,
 };
+
 use crate::ruleset::arg_parser::{
     bare_arg, extract_single_bare_word, parse_description_field, parse_named_field_block,
     parse_wildcard_field_block, push_constraint_error, push_duplicate_field, push_meta_arg_error,

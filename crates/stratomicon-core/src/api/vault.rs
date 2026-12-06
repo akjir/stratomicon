@@ -42,6 +42,9 @@ impl CoreApi {
 
         let had_external_plugins = self.plugins.has_origin(PluginOrigin::External);
         self.plugins.clear_origin(PluginOrigin::External);
+        if had_external_plugins {
+            self.sync_active_rulesets_from_plugins();
+        }
         self.vault = None;
         self.session.mark_vault_closed();
         self.logger.set_vault_context(None);
@@ -200,6 +203,7 @@ impl CoreApi {
             .plugins
             .load_external_plugins_dir(&external_plugins_dir)?;
         let _ = self.sync_plugins_policy_from_config();
+        self.sync_active_rulesets_from_plugins();
 
         self.vault = Some(service);
         self.session.mark_vault_open(opened_vault_path);
@@ -447,6 +451,7 @@ impl CoreApi {
             .plugins
             .load_external_plugins_dir(&external_plugins_dir)?;
         let _ = self.sync_plugins_policy_from_config();
+        self.sync_active_rulesets_from_plugins();
         self.vault = Some(service);
         self.session.mark_vault_open(opened_vault_path);
         self.emit_event(CoreEvent::VaultOpened {

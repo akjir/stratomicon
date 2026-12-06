@@ -413,10 +413,18 @@ mod tests {
     #[test]
     fn risk_classification_distinguishes_declarative_script_and_opaque_wasm() {
         let low_manifest = parse_plugin_manifest(
-            r#"
-plugin "declarative" {
+            r#"NOM 1.0.0
+
+plugin 1dEcLaR123 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id declarative
     name "Declarative"
-    version "0.1.0"
+    version 0.1.0
+    origin external
+
+    ruleset_file rs-1 2026-12-06T00:00:00Z {
+        path "rulesets/declarative.nom"
+    }
 }
 "#,
         )
@@ -426,13 +434,18 @@ plugin "declarative" {
         assert_eq!(RiskLevel::Low.display_label(), "Low");
 
         let medium_manifest = parse_plugin_manifest(
-            r#"
-plugin "script-ui" {
+            r#"NOM 1.0.0
+
+plugin 2sCrIpT456 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id script-ui
     name "Script UI"
-    version "0.1.0"
-    ui {
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/view.js"
-        tag_name "stratomicon-script-ui"
+        tag_name stratomicon-script-ui
     }
 }
 "#,
@@ -443,13 +456,18 @@ plugin "script-ui" {
         assert_eq!(RiskLevel::Medium.display_label(), "Medium");
 
         let high_manifest = parse_plugin_manifest(
-            r#"
-plugin "wasm-plugin" {
+            r#"NOM 1.0.0
+
+plugin 3wAsMpL789 2026-12-06T00:00:00Z {
+    plugin_spec 0.2.0
+    id wasm-plugin
     name "WASM plugin"
-    version "0.1.0"
-    wasm {
+    version 0.1.0
+    origin external
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
         path "module.wasm"
-        mode "optional"
+        mode optional
     }
 }
 "#,

@@ -5,6 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use stratomicon_library::nom_base::{
+    parse_nom_base, parse_nom_base_str, serialize_nom_base, ArgumentToken, BlockMember, BlockNode,
+    EntityNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode, NOM_BASE_VERSION,
+};
 use stratomicon_library::{
     generate_entity_id, generate_unique_block_id, generate_unique_entity_id, is_valid_entity_id,
     is_valid_sha256_hex, NomUtcTimestamp,
@@ -15,10 +19,6 @@ use crate::config_types::{
     MAX_CONFIG_SCOPES, MAX_CONFIG_STRING_BYTES,
 };
 use crate::error::CoreError;
-use crate::nom_base::{
-    parse_nom_base, parse_nom_base_str, serialize_nom_base, ArgumentToken, BlockMember, BlockNode,
-    EntityNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode, NOM_BASE_VERSION,
-};
 
 /// Canonical `STRAT-CONFIG` entity schema version (`STRAT-CONFIG-004`).
 pub(crate) const CONFIG_SPEC_VERSION: &str = "0.8.0";

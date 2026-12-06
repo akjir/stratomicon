@@ -31,6 +31,7 @@ impl CoreApi {
         }
         self.sync_logger_from_config();
         if self.sync_plugins_policy_from_config() {
+            self.sync_active_rulesets_from_plugins();
             self.emit_event(CoreEvent::PluginsChanged);
         }
         Ok(snapshot)
@@ -176,6 +177,7 @@ impl CoreApi {
             scope: scope.clone(),
         });
         if plugins_changed {
+            self.sync_active_rulesets_from_plugins();
             self.emit_event(CoreEvent::PluginsChanged);
         }
         Ok(snapshot)
@@ -195,6 +197,7 @@ impl CoreApi {
             scope: ConfigScope::Module("global".to_owned()),
         });
         if plugins_changed {
+            self.sync_active_rulesets_from_plugins();
             self.emit_event(CoreEvent::PluginsChanged);
         }
         Ok(snapshot)
@@ -219,6 +222,7 @@ impl CoreApi {
             scope,
         });
         if plugins_changed {
+            self.sync_active_rulesets_from_plugins();
             self.emit_event(CoreEvent::PluginsChanged);
         }
         Ok(snapshot)
