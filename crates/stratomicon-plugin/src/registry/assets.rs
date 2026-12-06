@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Bounded ruleset, vault-seed, and inline-asset verification and reading helpers for registered plugins.
+
+use std::collections::BTreeMap;
+
+use crate::error::PluginError;
+use crate::manifest::types::{
+    PluginManifest, PluginOrigin, VaultSeedSpec, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
+};
+use crate::manifest::validate;
+use crate::package::directory::PluginPackageSource;
+use crate::registry::types::{ActiveCoreVaultSeed, ActivePluginRuleset, RegisteredPlugin};
+
+/// Reads all declared ruleset files for one active [`RegisteredPlugin`] in sorted path order.
+pub(crate) fn collect_entry_rulesets(
+    entry: &RegisteredPlugin,
+    output: &mut Vec<ActivePluginRuleset>,
+) -> Result<(), PluginError> {
+    let mut paths: Vec<&str> = entry
+        .manifest
+        .rulesets
+        .iter()
+        .map(|spec| spec.path.as_str())
+        .collect();
+    paths.sort_unstable();
+
+    for path in paths {
+        let raw_nom = read_entry_ruleset(entry, path)?;
+        output.push(ActivePluginRuleset {
+            origin: entry.origin,
+            path: path.to_owned(),
+            plugin_id: entry.manifest.id.clone(),
+            raw_nom,
+        });
+    }
+    Ok(())
+}
+
+/// Reads all declared starter vault seeds for one active Core [`RegisteredPlugin`] in sorted target order.
+pub(crate) fn collect_entry_vault_seeds(
+    entry: &RegisteredPlugin,
+    output: &mut Vec<ActiveCoreVaultSeed>,
+) -> Result<(), PluginError> {
+    let mut specs: Vec<&VaultSeedSpec> = entry.manifest.vault_seeds.iter().collect();
+    specs.sort_by(|left, right| left.target.cmp(&right.target));
+
+    for spec in specs {
+        let raw_nom = read_entry_vault_seed(entry, &spec.source)?;
+        output.push(ActiveCoreVaultSeed {
+            plugin_id: entry.manifest.id.clone(),
+            raw_nom,
+            source: spec.source.clone(),
+            target: spec.target.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Attaches an in-memory `STRAT-RULESET 0.5.0` `.nom` source to an inline-registered plugin.
+pub(crate) fn register_inline_ruleset(
+    plugins: &mut BTreeMap<String, RegisteredPlugin>,
+    plugin_id: &str,
+    path: &str,
+    raw_nom: String,
+) -> Result<(), PluginError> {
+    let normalized = validate::validate_manifest_runtime_path(path)?;
+    if raw_nom.len() > MAX_RULESET_FILE_BYTES {
+        return Err(PluginError::RulesetFileTooLarge {
+            length: raw_nom.len(),
+            max_length: MAX_RULESET_FILE_BYTES,
+        });
+    }
+    let entry = plugins
+        .get_mut(plugin_id)
+        .ok_or(PluginError::PluginNotFound)?;
+    if !entry
+        .manifest
+        .rulesets
+        .iter()
+        .any(|spec| spec.path == normalized)
+    {
+        return Err(PluginError::RulesetFileNotFound { path: normalized });
+    }
+    entry.inline_rulesets.insert(normalized, raw_nom);
+    Ok(())
+}
+
+/// Attaches an in-memory starter vault seed `.nom` source to an inline-registered Core plugin.
+pub(crate) fn register_inline_vault_seed(
+    plugins: &mut BTreeMap<String, RegisteredPlugin>,
+    plugin_id: &str,
+    source: &str,
+    raw_nom: String,
+) -> Result<(), PluginError> {
+    let normalized = validate::validate_manifest_runtime_path(source)?;
+    if raw_nom.len() > MAX_SEED_FILE_BYTES {
+        return Err(PluginError::SeedFileTooLarge {
+            length: raw_nom.len(),
+            max_length: MAX_SEED_FILE_BYTES,
+        });
+    }
+    let entry = plugins
+        .get_mut(plugin_id)
+        .ok_or(PluginError::PluginNotFound)?;
+    if entry.origin != PluginOrigin::Core {
+        return Err(PluginError::OriginMismatch);
+    }
+    if !entry
+        .manifest
+        .vault_seeds
+        .iter()
+        .any(|spec| spec.source == normalized)
+    {
+        return Err(PluginError::SeedFileNotFound { path: normalized });
+    }
+    entry.inline_vault_seeds.insert(normalized, raw_nom);
+    Ok(())
+}
+
+/// Verifies every declared `ruleset_file` exists, fits within size caps, and decodes as UTF-8.
+pub(crate) fn verify_package_rulesets(
+    manifest: &PluginManifest,
+    package_source: &PluginPackageSource,
+) -> Result<(), PluginError> {
+    for spec in &manifest.rulesets {
+        let _ = read_package_ruleset(package_source, &spec.path)?;
+    }
+    Ok(())
+}
+
+/// Verifies every declared `vault_seed` exists, fits within size caps, and decodes as UTF-8.
+pub(crate) fn verify_package_vault_seeds(
+    manifest: &PluginManifest,
+    package_source: &PluginPackageSource,
+) -> Result<(), PluginError> {
+    for spec in &manifest.vault_seeds {
+        let _ = read_package_vault_seed(package_source, &spec.source)?;
+    }
+    Ok(())
+}
+
+/// Reads one declared ruleset UTF-8 source from an inline cache or backing package.
+fn read_entry_ruleset(entry: &RegisteredPlugin, path: &str) -> Result<String, PluginError> {
+    if let Some(inline) = entry.inline_rulesets.get(path) {
+        return Ok(inline.clone());
+    }
+    read_package_ruleset(&entry.package_source, path)
+}
+
+/// Reads one declared vault seed UTF-8 source from an inline cache or backing package.
+fn read_entry_vault_seed(entry: &RegisteredPlugin, source: &str) -> Result<String, PluginError> {
+    if let Some(inline) = entry.inline_vault_seeds.get(source) {
+        return Ok(inline.clone());
+    }
+    read_package_vault_seed(&entry.package_source, source)
+}
+
+/// Reads and UTF-8-validates one declared ruleset file from `package_source` within `MAX_RULESET_FILE_BYTES`.
+fn read_package_ruleset(
+    package_source: &PluginPackageSource,
+    path: &str,
+) -> Result<String, PluginError> {
+    let bytes = package_source
+        .read_file(path, MAX_RULESET_FILE_BYTES)
+        .map_err(|error| match error {
+            PluginError::AssetNotFound => PluginError::RulesetFileNotFound {
+                path: path.to_owned(),
+            },
+            PluginError::AssetTooLarge { length, max_length } => {
+                PluginError::RulesetFileTooLarge { length, max_length }
+            }
+            other => other,
+        })?;
+    String::from_utf8(bytes).map_err(|_| PluginError::RulesetInvalidUtf8 {
+        path: path.to_owned(),
+    })
+}
+
+/// Reads and UTF-8-validates one declared vault seed file from `package_source` within `MAX_SEED_FILE_BYTES`.
+fn read_package_vault_seed(
+    package_source: &PluginPackageSource,
+    path: &str,
+) -> Result<String, PluginError> {
+    let bytes = package_source
+        .read_file(path, MAX_SEED_FILE_BYTES)
+        .map_err(|error| match error {
+            PluginError::AssetNotFound => PluginError::SeedFileNotFound {
+                path: path.to_owned(),
+            },
+            PluginError::AssetTooLarge { length, max_length } => {
+                PluginError::SeedFileTooLarge { length, max_length }
+            }
+            other => other,
+        })?;
+    String::from_utf8(bytes).map_err(|_| PluginError::SeedInvalidUtf8 {
+        path: path.to_owned(),
+    })
+}

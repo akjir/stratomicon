@@ -19,11 +19,11 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::{json, Value};
     use stratomicon_core::{CoreError, RuntimeMode};
+    use stratomicon_library::constant_time_eq_bytes;
     use stratomicon_server::config::{ServerConfig, TransportMode, MAX_AUTH_TOKEN_BYTES};
     use stratomicon_server::error::ServerError;
     use stratomicon_server::security::{
-        constant_time_eq, extract_bearer_token, is_allowed_loopback_origin,
-        percent_decode_relative_path,
+        extract_bearer_token, is_allowed_loopback_origin, percent_decode_relative_path,
     };
     use stratomicon_server::{build_router, ServerState};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -196,9 +196,9 @@ mod tests {
 
     #[test]
     fn security_validators_enforce_loopback_origins_bearer_auth_and_safe_paths() {
-        assert!(constant_time_eq(b"secret", b"secret"));
-        assert!(!constant_time_eq(b"secret", b"secrex"));
-        assert!(!constant_time_eq(b"secret", b"short"));
+        assert!(constant_time_eq_bytes(b"secret", b"secret"));
+        assert!(!constant_time_eq_bytes(b"secret", b"secrex"));
+        assert!(!constant_time_eq_bytes(b"secret", b"short"));
 
         assert_eq!(extract_bearer_token("Bearer abc-123"), Some("abc-123"));
         assert_eq!(extract_bearer_token("bearer token"), Some("token"));

@@ -5,11 +5,8 @@
 
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::error::ServerError;
-use crate::mcp::{
-    handle_mcp_raw_message, jsonrpc_error, McpOutcome, JSONRPC_INVALID_REQUEST,
-    MAX_MCP_MESSAGE_BYTES,
-};
+use crate::error::{ServerError, JSONRPC_INVALID_REQUEST};
+use crate::mcp::{handle_mcp_raw_message, jsonrpc_error, McpOutcome, MAX_MCP_MESSAGE_BYTES};
 use crate::state::ServerState;
 
 /// Processes newline-delimited JSON-RPC 2.0 MCP messages from `reader` and writes replies to `writer`.

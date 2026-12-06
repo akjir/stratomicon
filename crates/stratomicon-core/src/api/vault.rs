@@ -16,8 +16,10 @@ use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::runtime::{
     CoreVaultPhase, VaultPath, EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY,
 };
-use crate::vault::{ensure_vault_directories, VaultService, VaultSnapshot};
-use crate::vault_registry::{self, VaultEntry, VaultMutationResult, VaultRegistrySnapshot};
+use crate::storage::vault::registry::{
+    self, VaultEntry, VaultMutationResult, VaultRegistrySnapshot,
+};
+use crate::storage::vault::{ensure_vault_directories, VaultService, VaultSnapshot};
 
 impl CoreApi {
     /// Cleanly unloads the currently active vault and all vault-scoped subsystems (`SQLite` index,
@@ -79,9 +81,8 @@ impl CoreApi {
         seed_if_empty: bool,
     ) -> Result<VaultMutationResult, CoreError> {
         let validated_parent = VaultPath::parse(parent_path)?;
-        let validated_name = vault_registry::validate_vault_name(vault_name)?;
-        let target_vault_path =
-            vault_registry::join_parent_and_name(&validated_parent, &validated_name)?;
+        let validated_name = registry::validate_vault_name(vault_name)?;
+        let target_vault_path = registry::join_parent_and_name(&validated_parent, &validated_name)?;
         let target_fs_path = PathBuf::from(target_vault_path.as_str());
         if target_fs_path.exists() {
             return Err(CoreError::TargetPathExists);
@@ -117,7 +118,7 @@ impl CoreApi {
             .vault
             .as_ref()
             .map(|service| service.vault_path().as_str());
-        vault_registry::read_registry_from_config(&self.config, open_path)
+        registry::read_registry_from_config(&self.config, open_path)
     }
 
     /// Moves a registered vault directory into `new_parent_path` while preserving its stable vault ID.
@@ -137,11 +138,10 @@ impl CoreApi {
         if !destination_parent.is_dir() {
             return Err(CoreError::VaultNotFound);
         }
-        if vault_registry::is_same_or_descendant_path(validated_parent.as_str(), &entry.path) {
+        if registry::is_same_or_descendant_path(validated_parent.as_str(), &entry.path) {
             return Err(CoreError::VaultMoveIntoSelf);
         }
-        let target_vault_path =
-            vault_registry::join_parent_and_name(&validated_parent, &entry.name)?;
+        let target_vault_path = registry::join_parent_and_name(&validated_parent, &entry.name)?;
         self.relocate_registered_vault(vault_id, &target_vault_path, "vault.move")
     }
 
@@ -181,8 +181,7 @@ impl CoreApi {
         let vault_config_path = internal_dir.join(CONFIG_FILE_NAME);
 
         self.config.attach_default_if_unset(&vault_config_path)?;
-        let registered =
-            vault_registry::register_active_vault(&mut self.config, validated.as_str())?;
+        let registered = registry::register_active_vault(&mut self.config, validated.as_str())?;
         if !self.has_explicit_log_directory {
             let log_root = self
                 .config
@@ -283,7 +282,7 @@ impl CoreApi {
             .as_ref()
             .map(|service| service.vault_path().as_str().to_owned());
         let snapshot =
-            vault_registry::remove_vault_entry(&mut self.config, vault_id, open_path.as_deref())?;
+            registry::remove_vault_entry(&mut self.config, vault_id, open_path.as_deref())?;
         self.emit_event(CoreEvent::VaultRegistryChanged);
         Ok(snapshot)
     }
@@ -299,14 +298,14 @@ impl CoreApi {
         new_name: &str,
     ) -> Result<VaultMutationResult, CoreError> {
         let entry = self.find_registered_vault(vault_id)?;
-        let validated_name = vault_registry::validate_vault_name(new_name)?;
+        let validated_name = registry::validate_vault_name(new_name)?;
         let target_vault_path = if entry.parent_path.is_empty() {
             VaultPath::parse(&validated_name)?
         } else if entry.parent_path == "/" {
             VaultPath::parse(&format!("/{validated_name}"))?
         } else {
             let parent = VaultPath::parse(&entry.parent_path)?;
-            vault_registry::join_parent_and_name(&parent, &validated_name)?
+            registry::join_parent_and_name(&parent, &validated_name)?
         };
         self.relocate_registered_vault(vault_id, &target_vault_path, "vault.rename")
     }
@@ -403,9 +402,7 @@ impl CoreApi {
             let _ = self.close_vault();
         }
 
-        if let Err(move_error) =
-            vault_registry::move_directory_with_fallback(&source_dir, &target_dir)
-        {
+        if let Err(move_error) = registry::move_directory_with_fallback(&source_dir, &target_dir) {
             if is_active {
                 let _ = self.reopen_moved_active_vault(&entry.path, Some(entry.id.clone()));
             }
@@ -421,7 +418,7 @@ impl CoreApi {
                 .as_ref()
                 .map(|service| service.vault_path().as_str().to_owned())
         };
-        let updated_entry = vault_registry::update_vault_entry_path(
+        let updated_entry = registry::update_vault_entry_path(
             &mut self.config,
             vault_id,
             target_str,

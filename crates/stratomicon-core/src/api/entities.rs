@@ -10,14 +10,14 @@ use stratomicon_plugin::PluginPermission;
 use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
-use crate::files::{DeletedFolder, RenamedFolder};
-use crate::index::EntityFilter;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
-use crate::model::{
+use crate::nom::{
     CreateEntityRequest, EntityDetail, EntitySummary, FileNode, IndexStats, RawNomSaveResult,
     RawNomValidation,
 };
 use crate::runtime::RelativeFolderPath;
+use crate::storage::files::{DeletedFolder, RenamedFolder};
+use crate::storage::index::EntityFilter;
 
 impl CoreApi {
     /// Creates a new `.nom` entity in the open vault and returns its resolved detail view.

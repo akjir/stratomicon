@@ -9,7 +9,7 @@ Enforce `AGENTS.md`, **`rust-standards`** (`.agents/skills/rust-standards/SKILL.
 
 ## 1. Orientation & Scripts
 - Check `docs/codebase-map.md` first for module locations and vertical-slice checklists; range-read large files (`P-FILE-SIZE`).
-- Preserve DAG (`stratomicon-library` < `stratomicon-plugin` < `stratomicon-core` < `stratomicon-protocol` < `stratomicon-server`/`stratomicon-app`); reuse `stratomicon-library` primitives and `stratomicon-protocol` DTOs; ask user before adding deps (`P-MINIMAL-DEPS`).
+- Preserve DAG (`stratomicon-library` < `stratomicon-plugin` / `stratomicon-ruleset` < `stratomicon-core` < `stratomicon-protocol` < `stratomicon-server`/`stratomicon-app`); reuse `stratomicon-library` primitives and `stratomicon-protocol` DTOs/`CoreBridge`; ask user before adding deps (`P-MINIMAL-DEPS`).
 - Scripts: `scripts/verify.sh` (`--fast` for inner loop; default full gates), `scripts/build-plugin-wasm.sh` (Core WASM crates), `scripts/pack-plugin.sh` (`.nomp` archive).
 
 ## 2. TDD Cycle (`P-TDD-FIRST`)

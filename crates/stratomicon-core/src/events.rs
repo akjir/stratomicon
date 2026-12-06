@@ -6,9 +6,9 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::config_types::ConfigScope;
+use crate::config::ConfigScope;
 use crate::error::CoreError;
-use crate::model::IndexStats;
+use crate::nom::IndexStats;
 
 /// Maximum concurrent synchronous event subscribers registered on a single [`crate::CoreApi`].
 pub const MAX_EVENT_SUBSCRIBERS: usize = 64;

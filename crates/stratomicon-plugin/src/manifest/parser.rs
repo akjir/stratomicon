@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Top-level `STRAT-PLUGIN 0.3.0` `plugin.nom` manifest decoder built directly on `NOM Base 1.0.0`.
+
+use std::collections::HashSet;
+
+use stratomicon_library::nom_base::{parse_nom_base_str, ArgumentToken, BlockNode, FieldNode};
+
+use crate::error::PluginError;
+use crate::manifest::blocks;
+use crate::manifest::types::{
+    BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
+    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec, WasmSpec,
+    MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES, MAX_MANIFEST_CONFIG_SECTIONS,
+    MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
+    MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS,
+    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, PLUGIN_SPEC_VERSION,
+};
+use crate::manifest::validate;
+use crate::package::version::PluginVersion;
+use crate::sync_contract::SyncRuleSpec;
+
+/// Internal accumulator populated while decoding a `NOM Base 1.0.0` `plugin` Entity.
+struct ManifestBuilder {
+    block_handlers: Vec<BlockHandlerSpec>,
+    config_sections: Vec<ConfigSectionSpec>,
+    description: String,
+    entity_handlers: Vec<EntityHandlerSpec>,
+    entity_id: String,
+    file_handlers: Vec<FileHandlerSpec>,
+    id: Option<String>,
+    name: Option<String>,
+    origin: Option<PluginOrigin>,
+    permissions: Vec<PluginPermission>,
+    plugin_spec: Option<String>,
+    required: bool,
+    rulesets: Vec<RulesetDeclSpec>,
+    seen_fields: HashSet<&'static str>,
+    sync: Option<SyncRuleSpec>,
+    ui: Option<UiSpec>,
+    ui_slots: Vec<UiSlotSpec>,
+    vault_seeds: Vec<VaultSeedSpec>,
+    version: Option<String>,
+    wasm: Option<WasmSpec>,
+}
+
+impl ManifestBuilder {
+    /// Creates an empty manifest builder anchored to `entity_id`.
+    fn new(entity_id: String) -> Self {
+        Self {
+            block_handlers: Vec::new(),
+            config_sections: Vec::new(),
+            description: String::new(),
+            entity_handlers: Vec::new(),
+            entity_id,
+            file_handlers: Vec::new(),
+            id: None,
+            name: None,
+            origin: None,
+            permissions: Vec::new(),
+            plugin_spec: None,
+            required: false,
+            rulesets: Vec::new(),
+            seen_fields: HashSet::with_capacity(8),
+            sync: None,
+            ui: None,
+            ui_slots: Vec::new(),
+            vault_seeds: Vec::new(),
+            version: None,
+            wasm: None,
+        }
+    }
+
+    /// Applies one direct Entity Field (`depth == 1`) inside `plugin <entity_id> <modified>`.
+    fn apply_direct_field(&mut self, field: &FieldNode) -> Result<(), PluginError> {
+        let line = field.location().line;
+        match field.name.as_str() {
+            "plugin_spec" => {
+                blocks::mark_unique_field(&mut self.seen_fields, "plugin_spec", line)?;
+                let raw = blocks::single_bare_arg(field)
+                    .map_err(|_| PluginError::UnsupportedPluginSpec { line })?;
+                if raw != PLUGIN_SPEC_VERSION {
+                    return Err(PluginError::UnsupportedPluginSpec { line });
+                }
+                self.plugin_spec = Some(raw.to_owned());
+                Ok(())
+            }
+            "id" => {
+                blocks::mark_unique_field(&mut self.seen_fields, "id", line)?;
+                let raw =
+                    blocks::single_bare_arg(field).map_err(|_| PluginError::InvalidIdentifier)?;
+                if !validate::is_valid_plugin_identifier(raw) {
+                    return Err(PluginError::InvalidIdentifier);
+                }
+                self.id = Some(raw.to_owned());
+                Ok(())
+            }
+            "name" => {
+                blocks::mark_unique_field(&mut self.seen_fields, "name", line)?;
+                let raw = blocks::single_quoted_arg(field)?;
+                validate::validate_non_blank_text(raw, MAX_MANIFEST_NAME_SCALARS, line)?;
+                self.name = Some(raw.to_owned());
+                Ok(())
+            }
+            "version" => {
+                blocks::mark_unique_field(&mut self.seen_fields, "version", line)?;
+                let raw =
+                    blocks::single_bare_arg(field).map_err(|_| PluginError::InvalidVersion)?;
+                let _ = PluginVersion::parse(raw)?;
+                self.version = Some(raw.to_owned());
+                Ok(())
+            }
+            "origin" => {
+                blocks::mark_unique_field(&mut self.seen_fields, "origin", line)?;
+                let raw = blocks::single_bare_arg(field)?;
+                let parsed = PluginOrigin::from_str_name(raw)
+                    .ok_or(PluginError::ManifestInvalidValue { line })?;
+                self.origin = Some(parsed);
+                Ok(())
+            }
+            "description" => {
+                blocks::mark_unique_field(&mut self.seen_fields, "description", line)?;
+                let raw = blocks::single_quoted_arg(field)?;
+                validate::validate_non_empty_text(raw, MAX_MANIFEST_DESCRIPTION_SCALARS, line)?;
+                raw.clone_into(&mut self.description);
+                Ok(())
+            }
+            "required" => {
+                blocks::mark_unique_field(&mut self.seen_fields, "required", line)?;
+                self.required = blocks::parse_bool_arg(field)?;
+                Ok(())
+            }
+            "permissions" => {
+                blocks::mark_unique_field(&mut self.seen_fields, "permissions", line)?;
+                self.permissions = parse_permissions_field(field)?;
+                Ok(())
+            }
+            other => Err(PluginError::ManifestUnexpectedDirective {
+                directive: other.to_owned(),
+                line,
+            }),
+        }
+    }
+
+    /// Applies one Top-Level Block (`depth == 2`) inside `plugin`.
+    fn apply_top_level_block(&mut self, block: &BlockNode) -> Result<(), PluginError> {
+        let line = block.location().line;
+        match block.directive.as_str() {
+            "ui" => set_singleton_block(&mut self.ui, "ui", line, || blocks::parse_ui_block(block)),
+            "wasm" => set_singleton_block(&mut self.wasm, "wasm", line, || {
+                blocks::parse_wasm_block(block)
+            }),
+            "sync" => set_singleton_block(&mut self.sync, "sync", line, || {
+                blocks::parse_sync_block(block)
+            }),
+            "ui_slot" => push_bounded_block(&mut self.ui_slots, MAX_MANIFEST_UI_SLOTS, || {
+                blocks::parse_ui_slot_block(block)
+            }),
+            "file_handler" => {
+                push_bounded_block(&mut self.file_handlers, MAX_MANIFEST_FILE_HANDLERS, || {
+                    blocks::parse_file_handler_block(block)
+                })
+            }
+            "entity_handler" => push_bounded_block(
+                &mut self.entity_handlers,
+                MAX_MANIFEST_ENTITY_HANDLERS,
+                || blocks::parse_entity_handler_block(block),
+            ),
+            "block_handler" => push_bounded_block(
+                &mut self.block_handlers,
+                MAX_MANIFEST_BLOCK_HANDLERS,
+                || blocks::parse_block_handler_block(block),
+            ),
+            "ruleset_file" => push_bounded_block(&mut self.rulesets, MAX_MANIFEST_RULESETS, || {
+                blocks::parse_ruleset_file_block(block)
+            }),
+            "config_section" => push_bounded_block(
+                &mut self.config_sections,
+                MAX_MANIFEST_CONFIG_SECTIONS,
+                || blocks::parse_config_section_block(block),
+            ),
+            "vault_seed" => {
+                push_bounded_block(&mut self.vault_seeds, MAX_MANIFEST_VAULT_SEEDS, || {
+                    blocks::parse_vault_seed_block(block)
+                })
+            }
+            other => Err(PluginError::ManifestUnexpectedDirective {
+                directive: other.to_owned(),
+                line,
+            }),
+        }
+    }
+
+    /// Finalizes and validates the constructed [`PluginManifest`].
+    fn build(self, entity_line: usize) -> Result<PluginManifest, PluginError> {
+        let plugin_spec = self
+            .plugin_spec
+            .ok_or(PluginError::UnsupportedPluginSpec { line: entity_line })?;
+        let id = self
+            .id
+            .ok_or(PluginError::ManifestMissingField { field: "id" })?;
+        let name = self
+            .name
+            .ok_or(PluginError::ManifestMissingField { field: "name" })?;
+        let version = self
+            .version
+            .ok_or(PluginError::ManifestMissingField { field: "version" })?;
+        let origin = self
+            .origin
+            .ok_or(PluginError::ManifestMissingField { field: "origin" })?;
+
+        let manifest = PluginManifest {
+            block_handlers: self.block_handlers,
+            config_sections: self.config_sections,
+            description: self.description,
+            entity_handlers: self.entity_handlers,
+            entity_id: self.entity_id,
+            file_handlers: self.file_handlers,
+            id,
+            name,
+            origin,
+            permissions: self.permissions,
+            plugin_spec,
+            required: self.required,
+            rulesets: self.rulesets,
+            sync: self.sync,
+            ui: self.ui,
+            ui_slots: self.ui_slots,
+            vault_seeds: self.vault_seeds,
+            version,
+            wasm: self.wasm,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+}
+
+/// Parses a `STRAT-PLUGIN 0.3.0` `plugin.nom` file using `NOM Base 1.0.0` into a validated [`PluginManifest`].
+///
+/// # Errors
+///
+/// Returns [`PluginError`] when size limits, Layer 1 `NOM Base 1.0.0` parsing, manifest framing,
+/// relative paths, bounds, or semantic invariants fail.
+pub fn parse_plugin_manifest(source: &str) -> Result<PluginManifest, PluginError> {
+    if source.len() > MAX_MANIFEST_BYTES {
+        return Err(PluginError::ManifestFileTooLarge {
+            length: source.len(),
+            max_length: MAX_MANIFEST_BYTES,
+        });
+    }
+
+    let file_node = parse_nom_base_str(source)?;
+    let entity = &file_node.entity;
+    let entity_line = entity.location().line;
+    if entity.directive != "plugin" {
+        return Err(PluginError::ManifestInvalidEntity { line: entity_line });
+    }
+
+    let mut builder = ManifestBuilder::new(entity.id.clone());
+    for field in &entity.fields {
+        builder.apply_direct_field(field)?;
+    }
+    for block in &entity.blocks {
+        builder.apply_top_level_block(block)?;
+    }
+    builder.build(entity_line)
+}
+
+/// Parses a `permissions` multi-argument `BareWord` field enforcing bounds and uniqueness.
+fn parse_permissions_field(field: &FieldNode) -> Result<Vec<PluginPermission>, PluginError> {
+    let line = field.location().line;
+    if field.arguments.len() > MAX_MANIFEST_PERMISSIONS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_PERMISSIONS,
+        });
+    }
+    let mut parsed = Vec::with_capacity(field.arguments.len());
+    let mut seen = HashSet::with_capacity(field.arguments.len());
+    for token in &field.arguments {
+        let ArgumentToken::BareWord(raw) = token else {
+            return Err(PluginError::ManifestInvalidValue { line });
+        };
+        let permission = PluginPermission::from_str_name(raw)
+            .ok_or(PluginError::ManifestInvalidValue { line })?;
+        if !seen.insert(permission) {
+            return Err(PluginError::ManifestInvalidValue { line });
+        }
+        parsed.push(permission);
+    }
+    Ok(parsed)
+}
+
+/// Pushes one parsed repeatable Top-Level Block onto `items` after enforcing `limit`.
+fn push_bounded_block<T, F>(items: &mut Vec<T>, limit: usize, parse: F) -> Result<(), PluginError>
+where
+    F: FnOnce() -> Result<T, PluginError>,
+{
+    if items.len() >= limit {
+        return Err(PluginError::ManifestLimitExceeded { limit });
+    }
+    items.push(parse()?);
+    Ok(())
+}
+
+/// Sets one parsed singleton Top-Level Block slot or rejects duplicates.
+fn set_singleton_block<T, F>(
+    slot: &mut Option<T>,
+    directive: &'static str,
+    line: usize,
+    parse: F,
+) -> Result<(), PluginError>
+where
+    F: FnOnce() -> Result<T, PluginError>,
+{
+    if slot.is_some() {
+        return Err(PluginError::ManifestDuplicateBlock {
+            directive: directive.to_owned(),
+            line,
+        });
+    }
+    *slot = Some(parse()?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::types::{
+        ConfigTierPolicy, FileHandlerMode, UiRegion, WasmDependencyMode, DEFAULT_HANDLER_PRIORITY,
+    };
+    use crate::manifest::validate::{
+        normalize_plugin_relative_path, validate_manifest_runtime_path,
+    };
+    use crate::sync_contract::{
+        ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, SyncHookKind, SyncStrategy,
+    };
+
+    const FULL_MANIFEST_WITH_WASM: &str = r#"NOM 1.0.0
+
+plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id pdf
+    name "PDF viewer"
+    version 0.1.0
+    description "Displays PDF files and inspects metadata."
+    origin core
+    permissions config:read config:write file:read sync:rules wasm:execute
+
+    file_handler fh-pdf 2026-12-06T00:00:00Z {
+        extensions ".pdf"
+        mime_types "application/pdf"
+        priority 100
+        mode view
+    }
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/pdf-viewer.js"
+        tag_name stratomicon-pdf-viewer
+        styles "ui/pdf-viewer.css"
+    }
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "pdf_inspector.wasm"
+        mode optional
+        commands inspect_pdf
+        hooks on_file_read
+    }
+
+    sync sync-main 2026-12-06T00:00:00Z {
+        strategy binary_atomic
+        on_conflict keep_both
+        watch_external_changes reload
+        memory_authority disk_first
+    }
+}
+"#;
+
+    const EXTERNAL_RULESET_AND_CONFIG_MANIFEST: &str = r#"NOM 1.0.0
+
+plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id board-view
+    name "Board view"
+    version 0.2.0
+    origin external
+    permissions config:read config:write
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/board-view.js"
+        styles "ui/board-view.css"
+    }
+
+    ui_slot slot-bottom 2026-12-06T00:00:00Z {
+        id quick-add
+        region bottom_panel
+        title "Quick add"
+        default true
+        order 10
+    }
+
+    ruleset_file rs-board 2026-12-06T00:00:00Z {
+        path "rulesets/board.nom"
+    }
+
+    config_section cfg-ui 2026-12-06T00:00:00Z {
+        section ui
+        tier_policy device_only
+        description "Device-local bottom panel state."
+    }
+}
+"#;
+
+    #[test]
+    fn parser_reads_full_strat_plugin_0_3_0_manifest_with_wasm_and_sync() {
+        let manifest =
+            parse_plugin_manifest(FULL_MANIFEST_WITH_WASM).expect("valid manifest must parse");
+        assert_eq!(manifest.entity_id, "7pDfV1eW2x");
+        assert_eq!(manifest.plugin_spec, "0.3.0");
+        assert_eq!(manifest.id, "pdf");
+        assert_eq!(manifest.name, "PDF viewer");
+        assert_eq!(manifest.version, "0.1.0");
+        assert_eq!(manifest.origin, PluginOrigin::Core);
+        assert_eq!(manifest.permissions.len(), 5);
+        assert!(manifest.has_permission(PluginPermission::WasmExecute));
+        assert_eq!(manifest.file_handlers.len(), 1);
+        assert_eq!(manifest.file_handlers[0].extensions, vec![".pdf"]);
+        assert_eq!(
+            manifest.file_handlers[0].mime_types,
+            vec!["application/pdf"]
+        );
+        assert_eq!(manifest.file_handlers[0].priority, 100);
+        assert_eq!(manifest.file_handlers[0].mode, FileHandlerMode::View);
+
+        let ui = manifest.ui.expect("ui block must be present");
+        assert_eq!(ui.entry, "ui/pdf-viewer.js");
+        assert_eq!(ui.tag_name.as_deref(), Some("stratomicon-pdf-viewer"));
+        assert_eq!(ui.styles.as_deref(), Some("ui/pdf-viewer.css"));
+
+        let wasm = manifest.wasm.expect("wasm block must be present");
+        assert_eq!(wasm.path, "pdf_inspector.wasm");
+        assert_eq!(wasm.mode, WasmDependencyMode::Optional);
+        assert_eq!(wasm.commands, vec!["inspect_pdf"]);
+        assert_eq!(wasm.hooks, vec![SyncHookKind::OnFileRead]);
+
+        let sync = manifest.sync.expect("sync block must be present");
+        assert_eq!(sync.strategy, SyncStrategy::BinaryAtomic);
+        assert_eq!(sync.on_conflict, ConflictResolutionPolicy::KeepBoth);
+        assert_eq!(sync.watch_external_changes, ExternalChangePolicy::Reload);
+        assert_eq!(sync.memory_authority, MemoryAuthority::DiskFirst);
+    }
+
+    #[test]
+    fn parser_reads_bottom_panel_ruleset_file_and_config_section_blocks() {
+        let manifest = parse_plugin_manifest(EXTERNAL_RULESET_AND_CONFIG_MANIFEST)
+            .expect("external ruleset/config manifest must parse");
+        assert_eq!(manifest.id, "board-view");
+        assert_eq!(manifest.origin, PluginOrigin::External);
+        assert_eq!(manifest.ui_slots.len(), 1);
+        assert_eq!(manifest.ui_slots[0].id, "quick-add");
+        assert_eq!(manifest.ui_slots[0].region, UiRegion::BottomPanel);
+        assert_eq!(manifest.rulesets.len(), 1);
+        assert_eq!(manifest.rulesets[0].path, "rulesets/board.nom");
+        assert_eq!(manifest.config_sections.len(), 1);
+        assert_eq!(manifest.config_sections[0].section, "ui");
+        assert_eq!(
+            manifest.config_sections[0].tier_policy,
+            ConfigTierPolicy::DeviceOnly
+        );
+    }
+
+    #[test]
+    fn parser_rejects_legacy_syntax_wrong_spec_bad_ids_traversal_and_duplicates() {
+        assert!(matches!(
+            parse_plugin_manifest(
+                "plugin \"legacy\" {\n    name \"Old\"\n    version \"0.1.0\"\n}\n"
+            ),
+            Err(PluginError::ManifestNomBase(_))
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nconfig 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n}\n"
+            ),
+            Err(PluginError::ManifestInvalidEntity { .. })
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.2.0\n    id bad\n    name \"Bad\"\n    version 0.1.0\n    origin external\n}\n"
+            ),
+            Err(PluginError::UnsupportedPluginSpec { .. })
+        ));
+
+        for bad_id in ["core", "my_plugin", "0leading", "Upper"] {
+            let src = format!(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {{\n    plugin_spec 0.3.0\n    id {bad_id}\n    name \"Bad\"\n    version 0.1.0\n    origin external\n}}\n"
+            );
+            assert!(
+                matches!(
+                    parse_plugin_manifest(&src),
+                    Err(PluginError::InvalidIdentifier)
+                ),
+                "expected InvalidIdentifier for `{bad_id}`"
+            );
+        }
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id bad-path\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"./ui/view.js\"\n    }\n}\n"
+            ),
+            Err(PluginError::InvalidRelativePath)
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id dev-path\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"wasm/module.wasm\"\n        mode optional\n    }\n}\n"
+            ),
+            Err(PluginError::InvalidRelativePath)
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id bad-nom-ext\n    name \"Bad\"\n    version 0.1.0\n    origin external\n    file_handler fh-1 2026-12-06T00:00:00Z {\n        extensions \".nom\"\n    }\n}\n"
+            ),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id deep\n    name \"Deep\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n        nested sub-1 {\n            key \"val\"\n        }\n    }\n}\n"
+            ),
+            Err(PluginError::ManifestMaxDepthExceeded { max_depth: 2 })
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id dup-ui\n    name \"Dup\"\n    version 0.1.0\n    origin external\n    ui ui-1 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    ui ui-2 2026-12-06T00:00:00Z {\n        entry \"ui/b.js\"\n    }\n}\n"
+            ),
+            Err(PluginError::ManifestDuplicateBlock { .. })
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id bad-rs\n    name \"Bad RS\"\n    version 0.1.0\n    origin external\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"plugin.nom\"\n    }\n}\n"
+            ),
+            Err(PluginError::InvalidRelativePath)
+        ));
+    }
+
+    #[test]
+    fn parser_validates_entity_block_handlers_and_core_only_vault_seeds() {
+        let core_src = r#"NOM 1.0.0
+
+plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id app-base
+    name "Workspace"
+    version 0.1.0
+    origin core
+    required true
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/app-base.js"
+    }
+
+    entity_handler eh-doc 2026-12-06T00:00:00Z {
+        directive document
+        tag_name stratomicon-document-view
+        priority 120
+    }
+
+    block_handler bh-text 2026-12-06T00:00:00Z {
+        directive text
+        applies_to document template
+        tag_name stratomicon-text-block
+    }
+
+    vault_seed seed-welcome 2026-12-06T00:00:00Z {
+        source "assets/starter/Welcome to Stratomicon.nom"
+        target "Welcome to Stratomicon.nom"
+    }
+}
+"#;
+        let parsed = parse_plugin_manifest(core_src).expect("valid 0.3.0 core manifest must parse");
+        assert_eq!(parsed.entity_handlers.len(), 1);
+        assert_eq!(parsed.entity_handlers[0].directive, "document");
+        assert_eq!(parsed.entity_handlers[0].priority, 120);
+        assert_eq!(parsed.block_handlers.len(), 1);
+        assert_eq!(parsed.block_handlers[0].directive, "text");
+        assert_eq!(
+            parsed.block_handlers[0].applies_to,
+            vec!["document", "template"]
+        );
+        assert_eq!(parsed.block_handlers[0].priority, DEFAULT_HANDLER_PRIORITY);
+        assert_eq!(parsed.vault_seeds.len(), 1);
+        assert_eq!(parsed.vault_seeds[0].target, "Welcome to Stratomicon.nom");
+
+        let external_ok = r#"NOM 1.0.0
+
+plugin 9aCmEbRd01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id acme-board
+    name "Acme board"
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/board.js"
+    }
+
+    entity_handler eh-board 2026-12-06T00:00:00Z {
+        directive acme-board_board
+        tag_name acme-board-view
+    }
+
+    block_handler bh-card 2026-12-06T00:00:00Z {
+        directive acme-board_card
+        tag_name acme-card-block
+    }
+}
+"#;
+        let parsed_ext =
+            parse_plugin_manifest(external_ok).expect("prefixed external handlers must parse");
+        assert_eq!(parsed_ext.block_handlers[0].applies_to, vec!["*"]);
+    }
+
+    #[test]
+    fn parser_rejects_invalid_handler_namespaces_missing_ui_external_seeds_and_mixed_applies_to() {
+        assert!(matches!(
+            parse_plugin_manifest(
+                r#"NOM 1.0.0
+
+plugin 9aCmEbRd02 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id acme-board
+    name "Acme board"
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/board.js"
+    }
+
+    entity_handler eh-hijack 2026-12-06T00:00:00Z {
+        directive document
+        tag_name acme-hijack-view
+    }
+}
+"#
+            ),
+            Err(PluginError::InvalidDirectiveNamespace)
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                r#"NOM 1.0.0
+
+plugin 9aCmEbRd03 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id acme-board
+    name "Acme board"
+    version 0.1.0
+    origin external
+
+    block_handler bh-noui 2026-12-06T00:00:00Z {
+        directive acme-board_card
+        tag_name acme-card-block
+    }
+}
+"#
+            ),
+            Err(PluginError::ManifestMissingField { field: "ui" })
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                r#"NOM 1.0.0
+
+plugin 9aCmEbRd04 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id acme-board
+    name "Acme board"
+    version 0.1.0
+    origin external
+
+    vault_seed seed-bad 2026-12-06T00:00:00Z {
+        source "assets/starter/Note.nom"
+        target "Note.nom"
+    }
+}
+"#
+            ),
+            Err(PluginError::OriginMismatch)
+        ));
+
+        assert!(matches!(
+            parse_plugin_manifest(
+                r#"NOM 1.0.0
+
+plugin 9aCmEbRd05 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id app-base
+    name "Workspace"
+    version 0.1.0
+    origin core
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/app-base.js"
+    }
+
+    block_handler bh-mix 2026-12-06T00:00:00Z {
+        directive text
+        applies_to * document
+        tag_name stratomicon-text-block
+    }
+}
+"#
+            ),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn relative_path_normalizer_rejects_traversal_hidden_dot_slash_and_dev_dirs() {
+        assert_eq!(
+            normalize_plugin_relative_path("ui/pdf-viewer.js").expect("valid path"),
+            "ui/pdf-viewer.js"
+        );
+        assert_eq!(
+            validate_manifest_runtime_path("rulesets/board.nom").expect("valid ruleset path"),
+            "rulesets/board.nom"
+        );
+
+        for invalid in [
+            "",
+            " ui/a.js",
+            "./ui/a.js",
+            "/etc/passwd",
+            "../secret.js",
+            "ui/../secret.js",
+            "ui/.hidden.js",
+            ".env",
+            "ui\\windows.js",
+            "C:drive.js",
+            "ui/bad\0.js",
+            "ui//double.js",
+            "ui/",
+        ] {
+            assert!(
+                matches!(
+                    normalize_plugin_relative_path(invalid),
+                    Err(PluginError::InvalidRelativePath)
+                ),
+                "expected rejection for `{invalid}`"
+            );
+        }
+
+        for excluded in [
+            "wasm/mod.wasm",
+            "target/out.js",
+            "node_modules/pkg/index.js",
+            "tests/fixture.nom",
+        ] {
+            assert!(
+                matches!(
+                    validate_manifest_runtime_path(excluded),
+                    Err(PluginError::InvalidRelativePath)
+                ),
+                "expected excluded dev dir rejection for `{excluded}`"
+            );
+        }
+    }
+}

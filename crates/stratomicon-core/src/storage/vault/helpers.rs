@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Vault snapshots, external reconciliation outcomes, seeding, folder scanning, and validation helpers.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
+use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base, FileNode};
+use stratomicon_library::rewrite_relative_path_prefix;
+use stratomicon_plugin::ActiveCoreVaultSeed;
+use stratomicon_ruleset::{
+    check_ruleset, validate, CompileError, CompiledRegistry, EntityValidationStatus,
+};
+
+use crate::error::CoreError;
+use crate::nom::{format_blocking_validation_detail, EntitySummary, IndexStats};
+use crate::runtime::{
+    RelativeFolderPath, RelativeNomPath, EXTERNAL_PLUGINS_SUBDIRECTORY,
+    INTERNAL_METADATA_DIRECTORY, NOM_EXTENSION,
+};
+use crate::storage::files::VaultFileEntry;
+use crate::storage::fs_util::write_utf8_atomically;
+
+/// Fallback filename stem used when creating an entity with an empty or unsanitizable title.
+const DEFAULT_UNTITLED_STEM: &str = "Untitled";
+
+/// Maximum UTF-8 byte length for a filename stem derived from a requested entity title.
+const MAX_DERIVED_FILENAME_STEM_BYTES: usize = 200;
+
+/// Maximum number of non-hidden directories scanned inside a single vault.
+const MAX_VAULT_FOLDERS: usize = 5_000;
+
+/// High-level vault snapshot returned after opening or switching a vault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultSnapshot {
+    /// Indexed summaries for all Layer-1-valid `.nom` entities in the vault.
+    pub entities: Vec<EntitySummary>,
+    /// Sorted list of all non-hidden regular files in the vault (`.nom` and non-`.nom`).
+    pub files: Vec<VaultFileEntry>,
+    /// Sorted normalized relative paths of all non-hidden folders in the vault.
+    pub folders: Vec<String>,
+    /// Aggregate `SQLite` index statistics.
+    pub stats: IndexStats,
+    /// Normalized local vault directory path.
+    pub vault_path: String,
+}
+
+/// Outcome produced when reconciling an external `.nom` file change against the `SQLite` index.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ExternalNomReconcile {
+    /// A new `.nom` file was parsed and inserted into the index.
+    Created {
+        /// Root `<entity_directive>` name of the discovered entity.
+        entity_directive: String,
+        /// Stable 10-character Base62 entity identifier.
+        entity_id: String,
+        /// Normalized relative `.nom` file path.
+        relative_path: String,
+    },
+    /// A previously indexed `.nom` file was removed from disk and deleted from the index.
+    Deleted {
+        /// Stable identifier of the removed entity.
+        entity_id: String,
+        /// Normalized relative `.nom` file path.
+        relative_path: String,
+    },
+    /// A `.nom` file on disk failed Layer 1 parsing or collided on entity ID and was removed from the index.
+    Invalidated {
+        /// Normalized relative `.nom` file path.
+        relative_path: String,
+    },
+    /// An existing entity identifier appeared at a different `.nom` path.
+    Moved {
+        /// Stable entity identifier.
+        entity_id: String,
+        /// Normalized relative `.nom` path after relocation.
+        new_relative_path: String,
+        /// Normalized relative `.nom` path before relocation.
+        old_relative_path: String,
+    },
+    /// File was absent on disk and not present in the index.
+    Unchanged,
+    /// An existing `.nom` file changed on disk and was re-indexed in place.
+    Updated {
+        /// Stable entity identifier.
+        entity_id: String,
+        /// Normalized relative `.nom` file path.
+        relative_path: String,
+    },
+}
+
+/// Ensures the vault root, `.stratomicon/`, and `.stratomicon/plugins/` directories exist.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] if directory creation fails.
+pub(crate) fn ensure_vault_directories(vault_root: &Path) -> Result<(), CoreError> {
+    fs::create_dir_all(vault_root)?;
+    let internal_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
+    fs::create_dir_all(&internal_dir)?;
+    fs::create_dir_all(internal_dir.join(EXTERNAL_PLUGINS_SUBDIRECTORY))?;
+    Ok(())
+}
+
+/// Collects isolated `STRAT-RULESET 0.5.0` authoring errors when `file.entity.directive == "ruleset"`.
+pub(super) fn collect_ruleset_authoring_errors(file: &FileNode) -> Vec<CompileError> {
+    if file.entity.directive != "ruleset" {
+        return Vec::new();
+    }
+    check_ruleset(file, None).err().unwrap_or_default()
+}
+
+/// Derives a safe cross-platform readable `.nom` filename stem from an arbitrary title string.
+pub(super) fn derive_filename_stem_from_title(raw_title: &str) -> String {
+    let capacity = raw_title.len().min(MAX_DERIVED_FILENAME_STEM_BYTES);
+    let mut sanitized = String::with_capacity(capacity);
+    let mut previous_was_space = true;
+
+    for character in raw_title.chars() {
+        let is_forbidden = character.is_control()
+            || matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            );
+        if is_forbidden || character.is_whitespace() {
+            if !previous_was_space && sanitized.len() < MAX_DERIVED_FILENAME_STEM_BYTES {
+                sanitized.push(' ');
+                previous_was_space = true;
+            }
+            continue;
+        }
+        if sanitized.len() + character.len_utf8() > MAX_DERIVED_FILENAME_STEM_BYTES {
+            break;
+        }
+        sanitized.push(character);
+        previous_was_space = false;
+    }
+
+    let cleaned = sanitized.trim().trim_start_matches(['.', ' ']).trim();
+    if cleaned.is_empty() {
+        DEFAULT_UNTITLED_STEM.to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+/// Checks whether `vault_root` already contains at least one non-hidden `.nom` file.
+pub(super) fn directory_has_nom_files(vault_root: &Path) -> Result<bool, CoreError> {
+    let mut pending = vec![vault_root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        if scan_dir_for_any_nom(&directory, &mut pending)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Discovers all non-hidden directories inside `vault_root` sorted lexicographically.
+pub(super) fn discover_vault_folders(vault_root: &Path) -> Result<Vec<String>, CoreError> {
+    let mut pending = vec![vault_root.to_path_buf()];
+    let mut discovered = Vec::new();
+    while let Some(directory) = pending.pop() {
+        scan_dir_for_folders(vault_root, &directory, &mut pending, &mut discovered)?;
+    }
+    discovered.sort();
+    Ok(discovered)
+}
+
+/// Enforces Decision 4A on structured entity writes: rejects Layer 2 `Error` diagnostics when
+/// `entity_status == Matched`, while permitting `UnrecognizedEntity`, `MetaRuleset`, and `Warning`s.
+pub(super) fn enforce_structured_ruleset_validation(
+    file: &FileNode,
+    registry: &CompiledRegistry,
+) -> Result<(), CoreError> {
+    let report = validate(file, registry);
+    if matches!(report.entity_status, EntityValidationStatus::Matched { .. }) && report.has_errors()
+    {
+        return Err(CoreError::SchemaValidationFailed {
+            detail: format_blocking_validation_detail(&report),
+        });
+    }
+    Ok(())
+}
+
+/// Reads a bounded `.nom` file from disk enforcing [`MAX_FILE_BYTES`].
+pub(super) fn read_bounded_nom_file(path: &Path) -> Result<String, CoreError> {
+    let metadata = fs::metadata(path)?;
+    let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+    if length > MAX_FILE_BYTES {
+        return Err(CoreError::NomFileTooLarge {
+            length,
+            max_length: MAX_FILE_BYTES,
+        });
+    }
+    Ok(fs::read_to_string(path)?)
+}
+
+/// Removes a file from disk if present, ignoring `NotFound`.
+pub(super) fn remove_file_if_exists(path: &Path) -> Result<(), CoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
+/// Validates and writes active Core plugin starter `.nom` seeds into an empty `vault_root`.
+pub(super) fn seed_vault_from_core_plugins(
+    vault_root: &Path,
+    seeds: &[ActiveCoreVaultSeed],
+) -> Result<(), CoreError> {
+    for seed in seeds {
+        let validated_target = RelativeNomPath::parse(&seed.target)?;
+        let parsed = parse_nom_base_str(&seed.raw_nom)?;
+        let canonical = serialize_nom_base(&parsed)?;
+        let target_path = vault_root.join(validated_target.as_str());
+        if let Some(parent_directory) = target_path.parent() {
+            fs::create_dir_all(parent_directory)?;
+        }
+        write_file_atomically(&target_path, &canonical)?;
+    }
+    Ok(())
+}
+
+/// Verifies every descendant folder path under `old_folder` remains valid after prefix rewrite.
+pub(super) fn validate_descendant_folder_paths(
+    all_folders: &[String],
+    old_folder: &str,
+    new_folder: &str,
+) -> Result<(), CoreError> {
+    for folder in all_folders {
+        if let Some(rewritten) = rewrite_relative_path_prefix(folder, old_folder, new_folder) {
+            let _ = RelativeFolderPath::parse(&rewritten)?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes UTF-8 `.nom` content via sibling temporary file rename.
+pub(super) fn write_file_atomically(target_path: &Path, content: &str) -> Result<(), CoreError> {
+    write_utf8_atomically(
+        target_path,
+        "stratomicon-nom-tmp",
+        ".nom",
+        content,
+        true,
+        CoreError::InvalidRelativeNomPath,
+    )
+}
+
+/// Scans one directory for any non-hidden `.nom` file, queueing subdirectories.
+fn scan_dir_for_any_nom(directory: &Path, pending: &mut Vec<PathBuf>) -> Result<bool, CoreError> {
+    for entry_result in fs::read_dir(directory)? {
+        let entry = entry_result?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if file_type.is_dir() {
+            pending.push(entry.path());
+        } else if file_type.is_file() && name_str.ends_with(NOM_EXTENSION) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Scans one directory for non-hidden child folders, enforcing [`MAX_VAULT_FOLDERS`].
+fn scan_dir_for_folders(
+    vault_root: &Path,
+    directory: &Path,
+    pending: &mut Vec<PathBuf>,
+    discovered: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    for entry_result in fs::read_dir(directory)? {
+        let entry = entry_result?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let entry_path = entry.path();
+        if let Ok(relative) = entry_path.strip_prefix(vault_root) {
+            if let Some(relative_str) = relative.to_str() {
+                if let Ok(validated) = RelativeFolderPath::parse(relative_str) {
+                    if discovered.len() >= MAX_VAULT_FOLDERS {
+                        return Err(CoreError::VaultFileLimitExceeded {
+                            max_files: MAX_VAULT_FOLDERS,
+                        });
+                    }
+                    discovered.push(validated.as_str().to_owned());
+                    pending.push(entry_path);
+                }
+            }
+        }
+    }
+    Ok(())
+}

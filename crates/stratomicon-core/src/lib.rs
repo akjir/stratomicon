@@ -30,27 +30,12 @@
 
 mod api;
 mod config;
-mod config_nom;
-#[deprecated(
-    note = "Legacy pre-1.0 config.nom parser; kept temporarily for one-time migration into STRAT-CONFIG 0.8.0"
-)]
-mod config_parser;
-mod config_types;
 mod error;
 mod events;
-mod files;
-mod fs_util;
-mod index;
-mod inline;
 mod logging;
-mod logging_store;
-mod model;
-mod nom_diagnostic;
-mod nom_sync;
-mod ruleset;
+mod nom;
 mod runtime;
-mod vault;
-mod vault_registry;
+mod storage;
 
 pub use serde_json::Value as JsonValue;
 pub use stratomicon_library::{NomBaseError, NomBaseErrorCode, NomUtcTimestamp};
@@ -67,40 +52,7 @@ pub use stratomicon_plugin::{
     MAX_MANIFEST_VAULT_SEEDS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
     PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION,
 };
-
-pub use crate::api::{CoreApi, RuntimeStatus};
-pub use crate::config::{
-    ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue, CONFIG_FILE_NAME,
-    DEFAULT_EDITOR_TAB_WIDTH, DEFAULT_SERVER_BIND_ADDRESS, MAX_CONFIG_FILE_BYTES,
-    MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES,
-    MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH, MIN_EDITOR_TAB_WIDTH,
-};
-pub use crate::error::CoreError;
-pub use crate::events::{
-    CoreEvent, CoreEventEnvelope, EventCallback, EventReplay, EventSubscriptionId,
-    ExternalFileReconcileOutcome, MutationSource, VaultFileChangeKind, MAX_EVENT_SUBSCRIBERS,
-    MAX_RETAINED_EVENTS,
-};
-pub use crate::files::{
-    DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
-    OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
-};
-pub use crate::index::{
-    EntityFilter, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
-    MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
-};
-pub use crate::logging::{
-    LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem, MAX_LOG_FILE_BYTES,
-    MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
-};
-pub use crate::model::{
-    ArgumentToken, BacklinkEntry, BlockMember, BlockNode, CreateEntityRequest, DeletedBlockRecord,
-    EntityDetail, EntityLink, EntityNode, EntitySummary, FieldNode, FileNode, IndexStats, LinkKind,
-    OutgoingLinkEntry, RawNomSaveResult, RawNomValidation,
-};
-pub use crate::nom_diagnostic::NomDiagnostic;
-pub use crate::nom_sync::{DEFAULT_TOMBSTONE_RETENTION_DAYS, MAX_TOMBSTONE_RETENTION_DAYS};
-pub use crate::ruleset::{
+pub use stratomicon_ruleset::{
     ArgSlotKind, ArgSlotRule, BlockRefBound, BlockRule, BlocksMode, CompileError, CompileErrorCode,
     CompiledRegistry, CompiledRulesetMeta, DefaultValue, DiagnosticCode, DiagnosticSeverity,
     EntityRule, EntityValidationStatus, FieldRule, FloatRange, IntRange, LengthRange,
@@ -111,8 +63,40 @@ pub use crate::ruleset::{
     MAX_SEMVER_BYTES, MAX_STRING_LENGTH_SCALARS, MAX_SUB_BLOCK_REFS_PER_RULE, MAX_URL_BYTES,
     RULESET_SPEC_VERSION,
 };
+
+pub use crate::api::{CoreApi, RuntimeStatus};
+pub use crate::config::{
+    config_value_to_json, json_to_config_value, ConfigDocument, ConfigScope, ConfigSnapshot,
+    ConfigValue, CONFIG_FILE_NAME, DEFAULT_EDITOR_TAB_WIDTH, DEFAULT_SERVER_BIND_ADDRESS,
+    MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES,
+    MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH, MIN_EDITOR_TAB_WIDTH,
+};
+pub use crate::error::CoreError;
+pub use crate::events::{
+    CoreEvent, CoreEventEnvelope, EventCallback, EventReplay, EventSubscriptionId,
+    ExternalFileReconcileOutcome, MutationSource, VaultFileChangeKind, MAX_EVENT_SUBSCRIBERS,
+    MAX_RETAINED_EVENTS,
+};
+pub use crate::logging::{
+    LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem, MAX_LOG_FILE_BYTES,
+    MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
+};
+pub use crate::nom::{
+    ArgumentToken, BacklinkEntry, BlockMember, BlockNode, CreateEntityRequest, DeletedBlockRecord,
+    EntityDetail, EntityLink, EntityNode, EntitySummary, FieldNode, FileNode, IndexStats, LinkKind,
+    NomDiagnostic, OutgoingLinkEntry, RawNomSaveResult, RawNomValidation,
+    DEFAULT_TOMBSTONE_RETENTION_DAYS, MAX_TOMBSTONE_RETENTION_DAYS,
+};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
-pub use crate::vault::VaultSnapshot;
-pub use crate::vault_registry::{
-    VaultEntry, VaultMutationResult, VaultRegistrySnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,
+pub use crate::storage::files::{
+    DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
+    OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
+};
+pub use crate::storage::index::{
+    EntityFilter, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
+    MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
+};
+pub use crate::storage::vault::{
+    VaultEntry, VaultMutationResult, VaultRegistrySnapshot, VaultSnapshot, MAX_KNOWN_VAULTS,
+    MAX_VAULT_NAME_BYTES,
 };

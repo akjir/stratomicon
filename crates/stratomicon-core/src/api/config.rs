@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use stratomicon_library::is_valid_identifier;
 use stratomicon_plugin::{PluginPermission, PluginRegistry};
 
 use crate::api::{CoreApi, LOGS_SUBDIRECTORY};
-use crate::config::{ConfigScope, ConfigSnapshot, ConfigValue};
+use crate::config::{config_value_to_json, ConfigScope, ConfigSnapshot, ConfigValue};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
-use crate::inline;
 
 impl CoreApi {
     /// Attaches an on-disk `config.nom` path, loading existing options or writing built-in defaults.
@@ -54,7 +54,7 @@ impl CoreApi {
         key: &str,
     ) -> Result<Option<ConfigValue>, CoreError> {
         scope.validate()?;
-        if !inline::is_valid_identifier(key) {
+        if !is_valid_identifier(key) {
             return Err(CoreError::ConfigInvalidKey);
         }
         Ok(self.config.document().get(scope, key).cloned())
@@ -238,44 +238,6 @@ pub(super) fn config_section_to_json(
         map.insert(key.clone(), config_value_to_json(value));
     }
     map
-}
-
-/// Parses a JSON scalar or string-array value into a [`ConfigValue`].
-pub(super) fn config_value_from_json(value: &JsonValue) -> Result<ConfigValue, CoreError> {
-    match value {
-        JsonValue::Bool(flag) => Ok(ConfigValue::Bool(*flag)),
-        JsonValue::Number(number) => number
-            .as_i64()
-            .map(ConfigValue::Integer)
-            .ok_or(CoreError::ConfigInvalidValue { line: 1 }),
-        JsonValue::String(text) => Ok(ConfigValue::String(text.clone())),
-        JsonValue::Array(items) => {
-            let mut strings = Vec::with_capacity(items.len());
-            for item in items {
-                let text = item
-                    .as_str()
-                    .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
-                strings.push(text.to_owned());
-            }
-            Ok(ConfigValue::StringList(strings))
-        }
-        JsonValue::Null | JsonValue::Object(_) => Err(CoreError::ConfigInvalidValue { line: 1 }),
-    }
-}
-
-/// Converts a [`ConfigValue`] into its canonical JSON representation.
-fn config_value_to_json(value: &ConfigValue) -> JsonValue {
-    match value {
-        ConfigValue::Bool(flag) => JsonValue::Bool(*flag),
-        ConfigValue::Integer(number) => JsonValue::from(*number),
-        ConfigValue::String(text) => JsonValue::String(text.clone()),
-        ConfigValue::StringList(items) => JsonValue::Array(
-            items
-                .iter()
-                .map(|item| JsonValue::String(item.clone()))
-                .collect(),
-        ),
-    }
 }
 
 /// Verifies that a plugin config read complies with least-privilege rules (`STRAT-CONFIG-010`).

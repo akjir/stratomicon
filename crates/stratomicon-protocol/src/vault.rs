@@ -3,9 +3,12 @@
 
 //! Shared wire DTOs for vault snapshots, vault registries, index statistics, and runtime status.
 
+use std::net::SocketAddr;
+
 use serde::Serialize;
 use stratomicon_core::{
-    RuntimeStatus, VaultEntry, VaultMutationResult, VaultRegistrySnapshot, VaultSnapshot,
+    ConfigDocument, ConfigScope, RuntimeStatus, VaultEntry, VaultMutationResult,
+    VaultRegistrySnapshot, VaultSnapshot, DEFAULT_SERVER_BIND_ADDRESS,
 };
 
 use crate::entities::EntitySummaryDto;
@@ -183,5 +186,106 @@ impl From<VaultSnapshot> for VaultSnapshotDto {
             stats: IndexStatsDto::from(snapshot.stats),
             vault_path: snapshot.vault_path,
         }
+    }
+}
+
+/// Builds a normalized [`ServerStatusDto`] from `config.nom` and current server lifecycle state.
+#[must_use]
+pub fn build_server_status(
+    document: &ConfigDocument,
+    listen_address: Option<SocketAddr>,
+    mode: &'static str,
+    supported: bool,
+) -> ServerStatusDto {
+    let server_scope = ConfigScope::Module("server".to_owned());
+    let bind_address = document
+        .get_str(&server_scope, "bind_address")
+        .unwrap_or(DEFAULT_SERVER_BIND_ADDRESS)
+        .to_owned();
+    let mcp_enabled = document
+        .get_bool(&server_scope, "mcp_enabled")
+        .unwrap_or(true);
+
+    if !supported {
+        return ServerStatusDto {
+            allow_remote_vault_switch: false,
+            auto_start: false,
+            bind_address,
+            listen_address: None,
+            mcp_enabled,
+            mcp_url: None,
+            mode: "unavailable",
+            state: "unavailable",
+        };
+    }
+
+    let allow_remote_vault_switch = document
+        .get_bool(&server_scope, "allow_remote_vault_switch")
+        .unwrap_or(false);
+    let auto_start = document
+        .get_bool(&server_scope, "auto_start")
+        .unwrap_or(false);
+    let formatted_listen = listen_address.map(|addr| addr.to_string());
+    let mcp_url = if mcp_enabled {
+        formatted_listen
+            .as_deref()
+            .map(|addr| format!("http://{addr}/mcp"))
+    } else {
+        None
+    };
+
+    ServerStatusDto {
+        allow_remote_vault_switch,
+        auto_start,
+        bind_address,
+        listen_address: formatted_listen,
+        mcp_enabled,
+        mcp_url,
+        mode,
+        state: if listen_address.is_some() {
+            "running"
+        } else {
+            "stopped"
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratomicon_core::ConfigValue;
+
+    use super::*;
+
+    #[test]
+    fn build_server_status_covers_unavailable_stopped_and_running_modes() {
+        let mut document = ConfigDocument::with_defaults();
+        document
+            .set(
+                ConfigScope::module("server").expect("scope"),
+                "auto_start",
+                ConfigValue::Bool(true),
+            )
+            .expect("set auto_start");
+
+        let unavailable = build_server_status(&document, None, "embedded", false);
+        assert_eq!(unavailable.mode, "unavailable");
+        assert_eq!(unavailable.state, "unavailable");
+        assert!(!unavailable.auto_start);
+        assert!(unavailable.mcp_url.is_none());
+
+        let stopped = build_server_status(&document, None, "standalone", true);
+        assert_eq!(stopped.mode, "standalone");
+        assert_eq!(stopped.state, "stopped");
+        assert!(stopped.auto_start);
+
+        let bound: SocketAddr = "127.0.0.1:4173".parse().expect("valid socket addr");
+        let running = build_server_status(&document, Some(bound), "embedded", true);
+        assert_eq!(running.mode, "embedded");
+        assert_eq!(running.state, "running");
+        assert_eq!(running.listen_address.as_deref(), Some("127.0.0.1:4173"));
+        assert_eq!(
+            running.mcp_url.as_deref(),
+            Some("http://127.0.0.1:4173/mcp")
+        );
     }
 }

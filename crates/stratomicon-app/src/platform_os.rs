@@ -201,6 +201,10 @@ pub fn pick_folder(
     initial_path: Option<&str>,
     title: Option<&str>,
 ) -> Result<Option<String>, IpcError> {
+    if cfg!(not(desktop)) {
+        return Err(IpcError::FolderPickerUnavailable);
+    }
+
     #[cfg(desktop)]
     {
         let resolved_title =

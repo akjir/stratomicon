@@ -2,6 +2,7 @@
 members = [
     "crates/stratomicon-library",
     "crates/stratomicon-plugin",
+    "crates/stratomicon-ruleset",
     "crates/stratomicon-core",
     "crates/stratomicon-protocol",
     "crates/stratomicon-server",
@@ -17,9 +18,19 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 version = "0.1.0"
 
+[workspace.dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+stratomicon-core = { path = "crates/stratomicon-core" }
+stratomicon-library = { path = "crates/stratomicon-library" }
+stratomicon-plugin = { path = "crates/stratomicon-plugin" }
+stratomicon-protocol = { path = "crates/stratomicon-protocol" }
+stratomicon-ruleset = { path = "crates/stratomicon-ruleset" }
+stratomicon-server = { path = "crates/stratomicon-server" }
+tokio = "1"
+
 [workspace.lints.rust]
-# Temporary during staged NOM Base 1.0.0 migration while legacy pre-1.0 modules remain active so the app boots.
-deprecated = "allow"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]

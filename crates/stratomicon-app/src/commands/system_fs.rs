@@ -46,7 +46,9 @@ pub(crate) async fn plugin_system_fs_compress_entries(
     options: Option<SystemFsCompressOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    state.require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
+    state
+        .core()
+        .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
     let opts = options.unwrap_or_default();
     let runtime = state.system_fs_runtime();
     let lease = runtime.register_job(opts.job_id.as_deref())?;
@@ -72,7 +74,9 @@ pub(crate) async fn plugin_system_fs_copy_entries(
     options: Option<SystemFsTransferOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
-    state.require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
+    state
+        .core()
+        .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
     let opts = options.unwrap_or_default();
     let runtime = state.system_fs_runtime();
     let lease = runtime.register_job(opts.job_id.as_deref())?;
@@ -97,7 +101,9 @@ pub(crate) fn plugin_system_fs_create_directory(
     name: &str,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsWrite)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsWrite)?;
     let created = system_fs::create_directory(parent_path, name)?;
     commands::log_debug(
         "system_fs",
@@ -115,7 +121,9 @@ pub(crate) fn plugin_system_fs_create_file(
     name: &str,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsWrite)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsWrite)?;
     let created = system_fs::create_file(parent_path, name)?;
     commands::log_debug(
         "system_fs",
@@ -133,7 +141,9 @@ pub(crate) async fn plugin_system_fs_delete_permanently(
     options: Option<SystemFsDeleteOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    state.require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
+    state
+        .core()
+        .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
     let opts = options.unwrap_or_default();
     let runtime = state.system_fs_runtime();
     let lease = runtime.register_job(opts.job_id.as_deref())?;
@@ -156,7 +166,9 @@ pub(crate) fn plugin_system_fs_empty_trash(
     plugin_id: &str,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsTrash)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsTrash)?;
     system_fs::empty_trash()?;
     commands::log_debug(
         "system_fs",
@@ -189,7 +201,9 @@ pub(crate) fn plugin_system_fs_list_directory(
     options: Option<SystemFsListOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<SystemDirListingDto, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
     let include_hidden = options.is_some_and(|opts| opts.include_hidden);
     let listing = system_fs::list_directory(path, include_hidden)?;
     commands::log_debug(
@@ -207,7 +221,9 @@ pub(crate) fn plugin_system_fs_list_open_with_apps(
     path: &str,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemAppInfoDto>, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::OsLaunch)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::OsLaunch)?;
     let apps = system_fs::list_open_with_apps(path)?;
     commands::log_debug(
         "system_fs",
@@ -223,7 +239,9 @@ pub(crate) fn plugin_system_fs_list_places(
     plugin_id: &str,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemPlaceEntryDto>, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
     let places = system_fs::list_places()?;
     commands::log_debug(
         "system_fs",
@@ -240,7 +258,9 @@ pub(crate) fn plugin_system_fs_list_recents(
     options: Option<SystemFsRecentsOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemFsEntryDto>, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
     let limit = options.and_then(|opts| opts.limit);
     let recents = system_fs::list_recents(limit)?;
     commands::log_debug(
@@ -257,7 +277,9 @@ pub(crate) fn plugin_system_fs_list_trash(
     plugin_id: &str,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemTrashEntryDto>, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsTrash)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsTrash)?;
     let entries = system_fs::list_trash()?;
     commands::log_debug(
         "system_fs",
@@ -276,7 +298,9 @@ pub(crate) async fn plugin_system_fs_move_entries(
     options: Option<SystemFsTransferOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
-    state.require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
+    state
+        .core()
+        .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
     let opts = options.unwrap_or_default();
     let runtime = state.system_fs_runtime();
     let lease = runtime.register_job(opts.job_id.as_deref())?;
@@ -300,7 +324,9 @@ pub(crate) fn plugin_system_fs_open_terminal(
     directory_path: &str,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::OsLaunch)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::OsLaunch)?;
     system_fs::open_terminal(directory_path)?;
     commands::log_debug(
         "system_fs",
@@ -319,7 +345,9 @@ pub(crate) fn plugin_system_fs_open_with_app(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::OsLaunch)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::OsLaunch)?;
     system_fs::open_with_app(path, app_id.as_deref(), &app_handle)?;
     commands::log_debug(
         "system_fs",
@@ -337,7 +365,9 @@ pub(crate) fn plugin_system_fs_rename_entry(
     new_name: &str,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsWrite)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsWrite)?;
     let renamed = system_fs::rename_entry(path, new_name)?;
     commands::log_debug(
         "system_fs",
@@ -354,7 +384,9 @@ pub(crate) fn plugin_system_fs_restore_trash_entries(
     ids: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsTrash)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsTrash)?;
     system_fs::restore_trash_entries(&ids)?;
     commands::log_debug(
         "system_fs",
@@ -372,7 +404,9 @@ pub(crate) async fn plugin_system_fs_search_directory(
     options: Option<SystemFsSearchOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemFsEntryDto>, IpcError> {
-    state.require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsRead)?;
+    state
+        .core()
+        .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsRead)?;
     let opts = options.unwrap_or_default();
     let runtime = state.system_fs_runtime();
     let lease = runtime.register_job(opts.job_id.as_deref())?;
@@ -397,7 +431,9 @@ pub(crate) fn plugin_system_fs_set_executable(
     executable: bool,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsWrite)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsWrite)?;
     let updated = system_fs::set_executable(path, executable)?;
     commands::log_debug(
         "system_fs",
@@ -414,7 +450,9 @@ pub(crate) fn plugin_system_fs_stat_path(
     path: &str,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
     let entry = system_fs::stat_path(path)?;
     commands::log_debug(
         "system_fs",
@@ -431,7 +469,9 @@ pub(crate) fn plugin_system_fs_trash_entries(
     paths: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    state.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsTrash)?;
+    state
+        .core()
+        .require_plugin_host_permission(plugin_id, PluginPermission::SystemFsTrash)?;
     system_fs::trash_entries(&paths)?;
     commands::log_debug(
         "system_fs",

@@ -10,7 +10,7 @@ use crate::events::{
     MutationSource, VaultFileChangeKind,
 };
 use crate::runtime::{RelativeNomPath, RelativeVaultPath, NOM_EXTENSION};
-use crate::vault::ExternalNomReconcile;
+use crate::storage::vault::ExternalNomReconcile;
 
 impl CoreApi {
     /// Returns the sequence number of the latest committed domain event (`0` if none emitted yet).

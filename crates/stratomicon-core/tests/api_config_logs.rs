@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! External integration tests verifying [`CoreApi`] `config.nom` persistence, plugin config
+//! permission/scope isolation, WASM SHA-256 pinning, and diagnostic logging gates.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use stratomicon_core::{
+    ConfigScope, ConfigValue, CoreApi, CoreError, CorePluginWhitelist, LogLevel, LogSubsystem,
+    PluginError, PluginStatus, RuntimeMode,
+};
+
+fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry_result in fs::read_dir(source)? {
+        let entry = entry_result?;
+        let source_path = entry.path();
+        let target_path = destination.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_directory_tree(&source_path, &target_path)?;
+        } else if source_path.is_file() {
+            fs::copy(&source_path, &target_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn seed_synthetic_logging_plugins(
+    core_dir: &Path,
+    temp_vault: &Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let app_log_dir = core_dir.join("app-log");
+    fs::create_dir_all(app_log_dir.join("ui"))?;
+    fs::write(
+        app_log_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 5aPpLoGs01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.3.0\n",
+            "    id app-log\n",
+            "    name \"Diagnostic logs\"\n",
+            "    version 0.1.0\n",
+            "    origin core\n",
+            "    permissions config:read log:read log:manage\n",
+            "    ui ui-main 2026-12-06T00:00:00Z {\n",
+            "        entry \"ui/app-log.js\"\n",
+            "    }\n",
+            "    ui_slot slot-ribbon 2026-12-06T00:00:00Z {\n",
+            "        id log-ribbon\n",
+            "        region ribbon_bottom\n",
+            "        title \"Logs\"\n",
+            "        icon logs\n",
+            "    }\n",
+            "}\n",
+        ),
+    )?;
+    fs::write(
+        app_log_dir.join("ui").join("app-log.js"),
+        "export function activate() {}\n",
+    )?;
+    let app_log_hash = stratomicon_plugin::compute_directory_package_sha256(&app_log_dir)?;
+
+    let external_dir = temp_vault
+        .join(".stratomicon")
+        .join("plugins")
+        .join("ext-notes");
+    fs::create_dir_all(&external_dir)?;
+    fs::write(
+        external_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 5eXtNoTe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-notes\n    name \"External notes\"\n    version 0.1.0\n    origin external\n}\n",
+    )?;
+    Ok(app_log_hash)
+}
+
+fn setup_plugin_permissions_vault(label: &str) -> Result<(PathBuf, CoreApi), String> {
+    let vault_dir = common::unique_temp_vault(label);
+    let config_file = vault_dir.join("config.nom");
+    let core_plugins = common::repo_core_plugins_dir();
+    let mock_external_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("examples")
+        .join("mock-external");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_config_path(&config_file)
+        .map_err(|error| format!("config path: {error}"))?;
+    core.configure_core_plugins_dir(&core_plugins)
+        .map_err(|error| format!("core plugins: {error}"))?;
+    let vault_path_str = vault_dir
+        .to_str()
+        .ok_or_else(|| String::from("non-utf8 vault path"))?;
+    let _ = core
+        .open_vault(vault_path_str, true)
+        .map_err(|error| format!("open vault: {error}"))?;
+
+    fs::write(vault_dir.join("notes.txt"), "hello world")
+        .map_err(|error| format!("write notes.txt: {error}"))?;
+    let vault_external_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("mock-external");
+    copy_directory_tree(&mock_external_src, &vault_external_dir)
+        .map_err(|error| format!("copy mock-external: {error}"))?;
+    core.set_allow_external_plugins(true)
+        .map_err(|error| format!("allow external plugins: {error}"))?;
+    Ok((vault_dir, core))
+}
+
+#[test]
+fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope_isolation() {
+    let temp_vault = common::unique_temp_vault("config-nom-plugins");
+    let config_file = temp_vault.join(".stratomicon").join("config.nom");
+
+    let external_no_config = temp_vault
+        .join(".stratomicon")
+        .join("plugins")
+        .join("silent-plugin");
+    fs::create_dir_all(&external_no_config).expect("external plugin dir must create");
+    fs::write(
+        external_no_config.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 2sIlEnTp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id silent-plugin\n    name \"Silent\"\n    version 0.1.0\n    origin external\n}\n",
+    )
+    .expect("manifest must write");
+
+    let mut core = common::core_with_app_plugins();
+    let initial = core
+        .configure_config_path(&config_file)
+        .expect("config.nom must initialize on disk");
+    assert!(config_file.is_file());
+    assert_eq!(
+        initial
+            .document
+            .get_bool(&ConfigScope::module("server").expect("scope"), "auto_start"),
+        Some(false)
+    );
+
+    let _ = core
+        .open_vault(temp_vault.to_str().expect("utf8 path"), true)
+        .expect("vault must open");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("allowing external plugins must succeed");
+
+    let server_scope = ConfigScope::module("server").expect("server scope");
+    let pdf_scope = ConfigScope::plugin("pdf").expect("pdf scope");
+    let other_plugin_scope = ConfigScope::plugin("silent-plugin").expect("other plugin scope");
+
+    let updated = core
+        .set_config_option(server_scope.clone(), "auto_start", ConfigValue::Bool(true))
+        .expect("host config update must succeed");
+    assert!(
+        updated.raw_nom.starts_with("NOM 1.0.0\n\nconfig ")
+            && updated.raw_nom.contains("auto_start true\n")
+    );
+
+    // Core pdf plugin holds config:read and config:write: can read server/global and write own scope
+    let read_server_auto = core
+        .plugin_get_config_option("pdf", &server_scope, "auto_start")
+        .expect("pdf plugin with config:read must read module options");
+    assert_eq!(read_server_auto, Some(ConfigValue::Bool(true)));
+
+    let pdf_section = core
+        .plugin_set_config_option("pdf", &pdf_scope, "default_zoom", ConfigValue::Integer(150))
+        .expect("pdf plugin with config:write must write its own scope");
+    assert_eq!(
+        pdf_section.get("default_zoom"),
+        Some(&ConfigValue::Integer(150))
+    );
+
+    // Plugin CANNOT write to module scopes (server/core/global) or another plugin's scope!
+    assert!(matches!(
+        core.plugin_set_config_option("pdf", &server_scope, "auto_start", ConfigValue::Bool(false)),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "pdf",
+            &other_plugin_scope,
+            "hijack",
+            ConfigValue::Bool(true)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    // Plugin without config:read / config:write is denied by capability policy
+    assert!(matches!(
+        core.plugin_get_config_option("silent-plugin", &server_scope, "auto_start"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "config:read"
+        }))
+    ));
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "silent-plugin",
+            &other_plugin_scope,
+            "flag",
+            ConfigValue::Bool(true)
+        ),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "config:write"
+        }))
+    ));
+
+    // Reloading config.nom into a fresh CoreApi reproduces exact persisted state
+    let mut reloaded_core = CoreApi::new(RuntimeMode::LocalVault);
+    let reloaded = reloaded_core
+        .configure_config_path(&config_file)
+        .expect("reloading persisted config.nom must succeed");
+    assert_eq!(
+        reloaded.document.get_bool(&server_scope, "auto_start"),
+        Some(true)
+    );
+    assert_eq!(
+        reloaded.document.get(&pdf_scope, "default_zoom"),
+        Some(&ConfigValue::Integer(150))
+    );
+
+    let _ = fs::remove_dir_all(&temp_vault);
+}
+
+#[test]
+fn external_plugin_config_enforces_least_privilege_read_and_sha256_wasm_pinning() {
+    let workspace = common::unique_temp_vault("config-least-priv-sha256");
+    let config_file = workspace.join("app").join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("sample-ext");
+    fs::create_dir_all(&plugin_dir).expect("external plugin dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 3sAmPlEx01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.3.0\n",
+            "    id sample-ext\n",
+            "    name \"Sample external\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions config:read config:write wasm:execute\n",
+            "    wasm wasm-main 2026-12-06T00:00:00Z {\n",
+            "        path \"mod.wasm\"\n",
+            "        mode required\n",
+            "        commands ping\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("manifest");
+    fs::write(plugin_dir.join("mod.wasm"), b"\0asm\x01\0\0\0").expect("initial wasm");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("config init");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("vault open");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+    let approved = core
+        .set_plugin_wasm_approval("sample-ext", true)
+        .expect("approve wasm");
+    assert!(approved.active && approved.wasm_approved);
+
+    let saved_raw = core.get_config().raw_nom;
+    assert!(saved_raw.contains("        plugin sample-ext {\n"));
+    assert!(saved_raw.contains("            wasm_approved true\n"));
+    assert!(saved_raw.contains("            wasm_sha256 \""));
+
+    let global_scope = ConfigScope::module("global").expect("global");
+    let editor_scope = ConfigScope::module("editor").expect("editor");
+    let server_scope = ConfigScope::module("server").expect("server");
+    let vaults_scope = ConfigScope::module("vaults").expect("vaults");
+    let own_scope = ConfigScope::plugin("sample-ext").expect("own");
+    assert!(core
+        .plugin_get_config_option("sample-ext", &global_scope, "theme")
+        .is_ok());
+    assert!(core
+        .plugin_get_config_option("sample-ext", &editor_scope, "tab_width")
+        .is_ok());
+    assert!(core
+        .plugin_set_config_option(
+            "sample-ext",
+            &own_scope,
+            "mode",
+            ConfigValue::String("compact".into())
+        )
+        .is_ok());
+    assert!(matches!(
+        core.plugin_get_config_option("sample-ext", &server_scope, "bind_address"),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    assert!(matches!(
+        core.plugin_get_config_section("sample-ext", &vaults_scope),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    fs::write(plugin_dir.join("mod.wasm"), b"\0asm\x01\0\0\0tampered").expect("tamper wasm");
+    let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = reloaded
+        .configure_config_path(&config_file)
+        .expect("reload config");
+    let _ = reloaded
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("reopen vault");
+    let after_tamper = reloaded
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "sample-ext")
+        .expect("sample-ext listed");
+    assert!(!after_tamper.wasm_approved);
+    assert_eq!(after_tamper.status, PluginStatus::PendingWasmApproval);
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn core_api_logging_respects_config_plugin_attribution_and_core_read_clear_gates() {
+    let temp_vault = common::unique_temp_vault("logging-plugins");
+    let synthetic_core_dir = common::unique_temp_vault("logging-core-plugins");
+    let config_file = temp_vault.join(".stratomicon").join("config.nom");
+    let app_log_hash =
+        seed_synthetic_logging_plugins(&synthetic_core_dir, &temp_vault).expect("seed plugins");
+    let whitelist =
+        CorePluginWhitelist::from_static_pairs(&[("app-log", &app_log_hash)]).expect("whitelist");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let config_snap = core
+        .configure_config_path(&config_file)
+        .expect("config.nom must load");
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    assert_eq!(
+        config_snap.document.get_bool(&logging_scope, "enabled"),
+        Some(false)
+    );
+    let report = core
+        .configure_core_plugins_dir_verified(&synthetic_core_dir, &whitelist, &[])
+        .expect("verified core load must succeed");
+    assert_eq!(report.loaded_ids, vec!["app-log".to_owned()]);
+    let _ = core
+        .open_vault(temp_vault.to_str().expect("utf8 path"), true)
+        .expect("open vault");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("allow external plugins");
+
+    let _ = core
+        .set_config_option(logging_scope.clone(), "enabled", ConfigValue::Bool(true))
+        .expect("enable logging");
+    let _ = core
+        .set_config_option(
+            logging_scope,
+            "level",
+            ConfigValue::String("debug".to_owned()),
+        )
+        .expect("set debug level");
+
+    let mut core_fields = BTreeMap::new();
+    core_fields.insert("token".to_owned(), "secret-token-xyz".to_owned());
+    assert!(core.log_event(
+        LogLevel::Info,
+        LogSubsystem::Transport,
+        "ipc.test",
+        &core_fields,
+        Some("Bearer secret-token-xyz")
+    ));
+    assert!(core
+        .plugin_log_event(
+            "ext-notes",
+            LogLevel::Warn,
+            "sync.retry",
+            &BTreeMap::new(),
+            Some("retrying")
+        )
+        .expect("external plugin must emit own logs"));
+    assert!(matches!(
+        core.plugin_log_event("ghost", LogLevel::Info, "ping", &BTreeMap::new(), None),
+        Err(CoreError::Plugin(PluginError::PluginNotFound))
+    ));
+    assert!(matches!(
+        core.plugin_get_logs("ext-notes"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "log:read"
+        }))
+    ));
+    assert!(matches!(
+        core.plugin_clear_logs("ext-notes"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "log:manage"
+        }))
+    ));
+
+    let snapshot = core
+        .plugin_get_logs("app-log")
+        .expect("verified core app-log must read diagnostic snapshot");
+    assert!(snapshot.enabled);
+    assert_eq!(snapshot.plugin_sources, vec!["ext-notes".to_owned()]);
+    assert!(snapshot
+        .lines
+        .iter()
+        .any(|line| line.text.contains("[PLUGIN:ext-notes] sync.retry")));
+    assert!(snapshot
+        .lines
+        .iter()
+        .all(|line| !line.text.contains("secret-token-xyz")));
+
+    let cleared = core
+        .plugin_clear_logs("app-log")
+        .expect("verified core app-log must clear diagnostic logs");
+    assert_eq!(cleared.total_entries, 0);
+    let _ = fs::remove_dir_all(&temp_vault);
+    let _ = fs::remove_dir_all(&synthetic_core_dir);
+}
+
+#[test]
+fn core_api_verified_core_load_logs_unwhitelisted_rejections() {
+    let temp_vault = common::unique_temp_vault("logging-whitelist");
+    let config_file = temp_vault.join(".stratomicon").join("config.nom");
+    let core_plugins_dir = common::repo_core_plugins_dir();
+    let pdf_hash =
+        stratomicon_plugin::compute_directory_package_sha256(&core_plugins_dir.join("pdf"))
+            .expect("hash pdf");
+    let whitelist = CorePluginWhitelist::from_static_pairs(&[("pdf", &pdf_hash)]).expect("list");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("config.nom must load");
+    let _ = core
+        .set_config_option(
+            ConfigScope::module("logging").expect("scope"),
+            "enabled",
+            ConfigValue::Bool(true),
+        )
+        .expect("enable logging");
+    let report = core
+        .configure_core_plugins_dir_verified(&core_plugins_dir, &whitelist, &[])
+        .expect("verified load must succeed");
+    assert_eq!(report.loaded_ids, vec!["pdf".to_owned()]);
+    assert!(!report.rejected.is_empty());
+
+    let snapshot = core.get_log_snapshot();
+    assert!(snapshot
+        .lines
+        .iter()
+        .any(|line| line.text.contains("plugins.core.rejected")));
+    let _ = fs::remove_dir_all(&temp_vault);
+}
+
+#[test]
+fn plugin_scoped_config_apis_enforce_core_module_ownership() {
+    let (vault_dir, mut core) =
+        setup_plugin_permissions_vault("plugin-scoped-config").expect("setup vault");
+    let editor_scope = ConfigScope::module("editor").expect("editor scope");
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let plugins_scope = ConfigScope::module("plugins").expect("plugins scope");
+
+    let editor_section = core
+        .plugin_set_config_option(
+            "app-base",
+            &editor_scope,
+            "tab_width",
+            ConfigValue::Integer(2),
+        )
+        .expect("app-base must update editor section");
+    assert_eq!(
+        editor_section.get("tab_width"),
+        Some(&ConfigValue::Integer(2))
+    );
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "app-base",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(true)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "app-base",
+            &plugins_scope,
+            "allow_external",
+            ConfigValue::Bool(false)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    let logging_section = core
+        .plugin_set_config_option(
+            "app-log",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(true),
+        )
+        .expect("app-log must update logging section");
+    assert_eq!(
+        logging_section.get("enabled"),
+        Some(&ConfigValue::Bool(true))
+    );
+    assert!(
+        core.get_log_snapshot().enabled,
+        "logging section update via app-log must immediately synchronize active logger"
+    );
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "app-log",
+            &editor_scope,
+            "tab_width",
+            ConfigValue::Integer(8)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    assert!(matches!(
+        core.plugin_set_config_option("pdf", &editor_scope, "tab_width", ConfigValue::Integer(8)),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "mock-external",
+            &editor_scope,
+            "tab_width",
+            ConfigValue::Integer(8)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "mock-external",
+            &logging_scope,
+            "enabled",
+            ConfigValue::Bool(false)
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

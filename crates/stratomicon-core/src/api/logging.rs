@@ -88,7 +88,7 @@ impl CoreApi {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Plugin(PluginError::PluginNotFound)`] if `plugin_id` is not registered.
+    /// Returns [`CoreError::Plugin`] ([`PluginError::PluginNotFound`]) if `plugin_id` is not registered.
     pub fn plugin_log_event(
         &mut self,
         plugin_id: &str,
@@ -133,7 +133,7 @@ impl CoreApi {
         });
     }
 
-    /// Synchronizes [`crate::logging_store::LogStore`] configuration from `section "logging"` in `config.nom`.
+    /// Synchronizes [`crate::logging::LogStore`] configuration from `section "logging"` in `config.nom`.
     pub(super) fn sync_logger_from_config(&mut self) {
         let logging_scope = ConfigScope::Module("logging".to_owned());
         let document = self.config.document();

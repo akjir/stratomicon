@@ -21,7 +21,9 @@ pub(crate) fn copy_vault_file(
     target_relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<VaultFileEntryDto, IpcError> {
-    let response = state.copy_vault_file(source_relative_path, target_relative_path)?;
+    let response = state
+        .core()
+        .copy_vault_file(source_relative_path, target_relative_path)?;
     commands::log_debug("vault", "Handled copy_vault_file IPC request.");
     Ok(response)
 }
@@ -33,7 +35,7 @@ pub(crate) fn delete_vault_file(
     relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<IndexStatsDto, IpcError> {
-    let response = state.delete_vault_file(relative_path)?;
+    let response = state.core().delete_vault_file(relative_path)?;
     commands::log_debug("vault", "Handled delete_vault_file IPC request.");
     Ok(response)
 }
@@ -45,7 +47,7 @@ pub(crate) fn get_sync_rules_for(
     relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<ResolvedSyncRules, IpcError> {
-    let response = state.get_sync_rules_for(relative_path)?;
+    let response = state.core().get_sync_rules_for(relative_path)?;
     commands::log_debug("sync", "Handled get_sync_rules_for IPC request.");
     Ok(response)
 }
@@ -56,7 +58,7 @@ pub(crate) fn get_sync_rules_for(
 pub(crate) fn list_file_handlers(
     state: State<'_, AppState>,
 ) -> Result<Vec<FileHandlerPreferenceDto>, IpcError> {
-    let response = state.list_file_handlers()?;
+    let response = state.core().list_file_handlers()?;
     commands::log_debug("core", "Handled list_file_handlers IPC request.");
     Ok(response)
 }
@@ -67,7 +69,7 @@ pub(crate) fn list_file_handlers(
 pub(crate) fn list_vault_files(
     state: State<'_, AppState>,
 ) -> Result<Vec<VaultFileEntryDto>, IpcError> {
-    let response = state.list_vault_files()?;
+    let response = state.core().list_vault_files()?;
     commands::log_debug("vault", "Handled list_vault_files IPC request.");
     Ok(response)
 }
@@ -80,7 +82,9 @@ pub(crate) fn move_vault_file(
     new_relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<MovedVaultFileDto, IpcError> {
-    let response = state.move_vault_file(old_relative_path, new_relative_path)?;
+    let response = state
+        .core()
+        .move_vault_file(old_relative_path, new_relative_path)?;
     commands::log_debug("vault", "Handled move_vault_file IPC request.");
     Ok(response)
 }
@@ -93,7 +97,9 @@ pub(crate) fn open_vault_file(
     mime_type: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<OpenedVaultFileDto, IpcError> {
-    let response = state.open_vault_file(relative_path, mime_type.as_deref())?;
+    let response = state
+        .core()
+        .open_vault_file(relative_path, mime_type.as_deref())?;
     commands::log_debug("vault", "Handled open_vault_file IPC request.");
     Ok(response)
 }
@@ -107,8 +113,11 @@ pub(crate) fn plugin_copy_vault_file(
     target_relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<VaultFileEntryDto, IpcError> {
-    let response =
-        state.plugin_copy_vault_file(plugin_id, source_relative_path, target_relative_path)?;
+    let response = state.core().plugin_copy_vault_file(
+        plugin_id,
+        source_relative_path,
+        target_relative_path,
+    )?;
     commands::log_debug("vault", "Handled plugin_copy_vault_file IPC request.");
     Ok(response)
 }
@@ -121,7 +130,9 @@ pub(crate) fn plugin_delete_vault_file(
     relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<IndexStatsDto, IpcError> {
-    let response = state.plugin_delete_vault_file(plugin_id, relative_path)?;
+    let response = state
+        .core()
+        .plugin_delete_vault_file(plugin_id, relative_path)?;
     commands::log_debug("vault", "Handled plugin_delete_vault_file IPC request.");
     Ok(response)
 }
@@ -134,7 +145,9 @@ pub(crate) fn plugin_get_sync_rules_for(
     relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<ResolvedSyncRules, IpcError> {
-    let response = state.plugin_get_sync_rules_for(plugin_id, relative_path)?;
+    let response = state
+        .core()
+        .plugin_get_sync_rules_for(plugin_id, relative_path)?;
     commands::log_debug("sync", "Handled plugin_get_sync_rules_for IPC request.");
     Ok(response)
 }
@@ -148,7 +161,10 @@ pub(crate) fn plugin_move_vault_file(
     new_relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<MovedVaultFileDto, IpcError> {
-    let response = state.plugin_move_vault_file(plugin_id, old_relative_path, new_relative_path)?;
+    let response =
+        state
+            .core()
+            .plugin_move_vault_file(plugin_id, old_relative_path, new_relative_path)?;
     commands::log_debug("vault", "Handled plugin_move_vault_file IPC request.");
     Ok(response)
 }
@@ -161,7 +177,9 @@ pub(crate) fn plugin_read_vault_file_base64(
     relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<VaultBinaryFileDto, IpcError> {
-    let response = state.plugin_read_vault_file_base64(plugin_id, relative_path)?;
+    let response = state
+        .core()
+        .plugin_read_vault_file_base64(plugin_id, relative_path)?;
     commands::log_debug(
         "vault",
         "Handled plugin_read_vault_file_base64 IPC request.",
@@ -178,7 +196,9 @@ pub(crate) fn plugin_save_raw_text_file(
     content: &str,
     state: State<'_, AppState>,
 ) -> Result<RawTextFileDetailDto, IpcError> {
-    let response = state.plugin_save_raw_text_file(plugin_id, relative_path, content)?;
+    let response = state
+        .core()
+        .plugin_save_raw_text_file(plugin_id, relative_path, content)?;
     commands::log_debug("vault", "Handled plugin_save_raw_text_file IPC request.");
     Ok(response)
 }
@@ -190,7 +210,7 @@ pub(crate) fn read_vault_file_base64(
     relative_path: &str,
     state: State<'_, AppState>,
 ) -> Result<VaultBinaryFileDto, IpcError> {
-    let response = state.read_vault_file_base64(relative_path)?;
+    let response = state.core().read_vault_file_base64(relative_path)?;
     commands::log_debug("vault", "Handled read_vault_file_base64 IPC request.");
     Ok(response)
 }
@@ -203,7 +223,7 @@ pub(crate) fn save_raw_text_file(
     content: &str,
     state: State<'_, AppState>,
 ) -> Result<RawTextFileDetailDto, IpcError> {
-    let response = state.save_raw_text_file(relative_path, content)?;
+    let response = state.core().save_raw_text_file(relative_path, content)?;
     commands::log_debug("vault", "Handled save_raw_text_file IPC request.");
     Ok(response)
 }
@@ -216,7 +236,7 @@ pub(crate) fn set_file_handler(
     handler: &str,
     state: State<'_, AppState>,
 ) -> Result<Vec<FileHandlerPreferenceDto>, IpcError> {
-    let response = state.set_file_handler(extension, handler)?;
+    let response = state.core().set_file_handler(extension, handler)?;
     commands::log_debug("core", "Handled set_file_handler IPC request.");
     Ok(response)
 }

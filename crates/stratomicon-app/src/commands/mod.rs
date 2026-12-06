@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Tauri v2 IPC command handlers grouped by domain responsibility.
+//! Tauri v2 IPC command handlers and audited invoke-handler registration grouped by domain.
 
 pub(crate) mod config_logs;
 pub(crate) mod entities;
@@ -16,6 +16,118 @@ use std::env;
 /// Environment variable name enabling verbose stderr diagnostics.
 const LOG_LEVEL_ENV_VAR: &str = "STRATOMICON_LOG";
 
+/// Builds the complete audited Tauri v2 IPC invoke handler table.
+macro_rules! build_tauri_invoke_handler {
+    () => {
+        tauri::generate_handler![
+            config_logs::clear_logs,
+            config_logs::get_config,
+            config_logs::get_logs,
+            config_logs::log_event,
+            config_logs::plugin_clear_logs,
+            config_logs::plugin_get_config,
+            config_logs::plugin_get_logs,
+            config_logs::plugin_log_event,
+            config_logs::plugin_remove_config_option,
+            config_logs::plugin_set_config_option,
+            config_logs::remove_config_option,
+            config_logs::save_raw_config_nom,
+            config_logs::set_config_option,
+            entities::create_entity,
+            entities::create_folder,
+            entities::delete_entity,
+            entities::delete_folder,
+            entities::get_active_schema,
+            entities::get_entity,
+            entities::list_entities,
+            entities::list_folders,
+            entities::move_entity,
+            entities::move_folder,
+            entities::plugin_delete_folder,
+            entities::plugin_move_folder,
+            entities::plugin_rename_folder,
+            entities::rebuild_index,
+            entities::rename_folder,
+            entities::save_entity,
+            entities::save_raw_nom,
+            entities::save_raw_nom_file,
+            entities::validate_raw_nom,
+            files::copy_vault_file,
+            files::delete_vault_file,
+            files::get_sync_rules_for,
+            files::list_file_handlers,
+            files::list_vault_files,
+            files::move_vault_file,
+            files::open_vault_file,
+            files::plugin_copy_vault_file,
+            files::plugin_delete_vault_file,
+            files::plugin_get_sync_rules_for,
+            files::plugin_move_vault_file,
+            files::plugin_read_vault_file_base64,
+            files::plugin_save_raw_text_file,
+            files::read_vault_file_base64,
+            files::save_raw_text_file,
+            files::set_file_handler,
+            platform_window::get_platform_capabilities,
+            platform_window::open_file_externally,
+            platform_window::pick_file,
+            platform_window::pick_files,
+            platform_window::pick_folder,
+            platform_window::reveal_file_in_explorer,
+            platform_window::reveal_vault_in_explorer,
+            platform_window::save_file,
+            platform_window::window_close,
+            platform_window::window_get_state,
+            platform_window::window_minimize,
+            platform_window::window_start_dragging,
+            platform_window::window_toggle_maximize,
+            plugins::invoke_plugin_command,
+            plugins::list_plugins,
+            plugins::set_allow_external_plugins,
+            plugins::set_global_wasm_enabled,
+            plugins::set_plugin_enabled,
+            plugins::set_plugin_host_permissions,
+            plugins::set_plugin_wasm_approval,
+            system_fs::plugin_system_fs_cancel_job,
+            system_fs::plugin_system_fs_compress_entries,
+            system_fs::plugin_system_fs_copy_entries,
+            system_fs::plugin_system_fs_create_directory,
+            system_fs::plugin_system_fs_create_file,
+            system_fs::plugin_system_fs_delete_permanently,
+            system_fs::plugin_system_fs_empty_trash,
+            system_fs::plugin_system_fs_get_capabilities,
+            system_fs::plugin_system_fs_list_directory,
+            system_fs::plugin_system_fs_list_open_with_apps,
+            system_fs::plugin_system_fs_list_places,
+            system_fs::plugin_system_fs_list_recents,
+            system_fs::plugin_system_fs_list_trash,
+            system_fs::plugin_system_fs_move_entries,
+            system_fs::plugin_system_fs_open_terminal,
+            system_fs::plugin_system_fs_open_with_app,
+            system_fs::plugin_system_fs_rename_entry,
+            system_fs::plugin_system_fs_restore_trash_entries,
+            system_fs::plugin_system_fs_search_directory,
+            system_fs::plugin_system_fs_set_executable,
+            system_fs::plugin_system_fs_stat_path,
+            system_fs::plugin_system_fs_trash_entries,
+            system_fs::plugin_system_fs_unwatch_directory,
+            system_fs::plugin_system_fs_watch_directory,
+            vault::close_vault,
+            vault::create_vault,
+            vault::get_runtime_status,
+            vault::get_server_status,
+            vault::list_vaults,
+            vault::move_vault,
+            vault::open_vault,
+            vault::remove_vault_from_list,
+            vault::rename_vault,
+            vault::set_vault_path,
+            vault::start_server,
+            vault::stop_server,
+        ]
+    };
+}
+
 /// Returns true when the raw log-level string selects debug diagnostics.
 pub(crate) fn is_debug_log_value(raw_value: Option<&str>) -> bool {
     raw_value.is_some_and(|value| value.trim().eq_ignore_ascii_case("debug"))
@@ -27,4 +139,11 @@ pub(crate) fn log_debug(subsystem: &str, message: &str) {
     if is_debug_log_value(env_value.as_deref()) {
         eprintln!("[debug][{subsystem}] {message}");
     }
+}
+
+/// Registers all audited Tauri v2 IPC command handlers on the application builder.
+pub(crate) fn register_ipc_handlers(
+    builder: tauri::Builder<tauri::Wry>,
+) -> tauri::Builder<tauri::Wry> {
+    builder.invoke_handler(build_tauri_invoke_handler!())
 }

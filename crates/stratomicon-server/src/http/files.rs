@@ -160,8 +160,9 @@ async fn handle_copy_vault_file(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: CopyVaultFileBody = super::parse_json_body(&body)?;
-    let copied =
-        state.copy_vault_file(&payload.source_relative_path, &payload.target_relative_path)?;
+    let copied = state
+        .core()
+        .copy_vault_file(&payload.source_relative_path, &payload.target_relative_path)?;
     super::log_debug("transport", "Handled POST /api/files/copy.");
     Ok(Json(copied).into_response())
 }
@@ -172,7 +173,7 @@ async fn handle_delete_vault_file(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: RelativePathBody = super::parse_json_body(&body)?;
-    let index_stats = state.delete_vault_file(&payload.relative_path)?;
+    let index_stats = state.core().delete_vault_file(&payload.relative_path)?;
     super::log_debug("transport", "Handled POST /api/files/delete.");
     Ok(Json(index_stats).into_response())
 }
@@ -184,8 +185,10 @@ async fn handle_get_sync_rules(
 ) -> Result<Response, ServerError> {
     let payload: SyncRulesBody = super::parse_json_body(&body)?;
     let rules = match payload.plugin_id.as_deref() {
-        Some(plugin_id) => state.plugin_get_sync_rules_for(plugin_id, &payload.relative_path)?,
-        None => state.get_sync_rules_for(&payload.relative_path)?,
+        Some(plugin_id) => state
+            .core()
+            .plugin_get_sync_rules_for(plugin_id, &payload.relative_path)?,
+        None => state.core().get_sync_rules_for(&payload.relative_path)?,
     };
     super::log_debug("sync", "Handled POST /api/plugins/sync-rules.");
     Ok(Json(rules).into_response())
@@ -195,7 +198,7 @@ async fn handle_get_sync_rules(
 async fn handle_list_file_handlers(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
-    let handlers = state.list_file_handlers()?;
+    let handlers = state.core().list_file_handlers()?;
     super::log_debug("transport", "Handled GET /api/file-handlers.");
     Ok(Json(handlers).into_response())
 }
@@ -204,7 +207,7 @@ async fn handle_list_file_handlers(
 async fn handle_list_vault_files(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
-    let files = state.list_vault_files()?;
+    let files = state.core().list_vault_files()?;
     super::log_debug("transport", "Handled GET /api/files.");
     Ok(Json(files).into_response())
 }
@@ -215,7 +218,9 @@ async fn handle_move_vault_file(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: MoveVaultFileBody = super::parse_json_body(&body)?;
-    let moved = state.move_vault_file(&payload.old_relative_path, &payload.new_relative_path)?;
+    let moved = state
+        .core()
+        .move_vault_file(&payload.old_relative_path, &payload.new_relative_path)?;
     super::log_debug("transport", "Handled POST /api/files/move.");
     Ok(Json(moved).into_response())
 }
@@ -226,7 +231,9 @@ async fn handle_open_file_externally(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: RelativePathBody = super::parse_json_body(&body)?;
-    let _ = state.resolve_vault_file_path(&payload.relative_path)?;
+    let _ = state
+        .core()
+        .resolve_vault_file_path(&payload.relative_path)?;
     Err(ServerError::ExternalOpenUnsupported)
 }
 
@@ -236,7 +243,9 @@ async fn handle_open_vault_file(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: OpenVaultFileBody = super::parse_json_body(&body)?;
-    let opened = state.open_vault_file(&payload.relative_path, payload.mime_type.as_deref())?;
+    let opened = state
+        .core()
+        .open_vault_file(&payload.relative_path, payload.mime_type.as_deref())?;
     super::log_debug("transport", "Handled POST /api/files/open.");
     Ok(Json(opened).into_response())
 }
@@ -247,7 +256,7 @@ async fn handle_plugin_copy_vault_file(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginCopyVaultFileBody = super::parse_json_body(&body)?;
-    let copied = state.plugin_copy_vault_file(
+    let copied = state.core().plugin_copy_vault_file(
         &payload.plugin_id,
         &payload.source_relative_path,
         &payload.target_relative_path,
@@ -262,7 +271,9 @@ async fn handle_plugin_delete_vault_file(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginDeleteVaultFileBody = super::parse_json_body(&body)?;
-    let index_stats = state.plugin_delete_vault_file(&payload.plugin_id, &payload.relative_path)?;
+    let index_stats = state
+        .core()
+        .plugin_delete_vault_file(&payload.plugin_id, &payload.relative_path)?;
     super::log_debug("transport", "Handled POST /api/plugins/files/delete.");
     Ok(Json(index_stats).into_response())
 }
@@ -273,7 +284,7 @@ async fn handle_plugin_move_vault_file(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginMoveVaultFileBody = super::parse_json_body(&body)?;
-    let moved = state.plugin_move_vault_file(
+    let moved = state.core().plugin_move_vault_file(
         &payload.plugin_id,
         &payload.old_relative_path,
         &payload.new_relative_path,
@@ -288,8 +299,9 @@ async fn handle_plugin_read_vault_file_base64(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginReadFileBody = super::parse_json_body(&body)?;
-    let encoded =
-        state.plugin_read_vault_file_base64(&payload.plugin_id, &payload.relative_path)?;
+    let encoded = state
+        .core()
+        .plugin_read_vault_file_base64(&payload.plugin_id, &payload.relative_path)?;
     super::log_debug("transport", "Handled POST /api/plugins/files/read-base64.");
     Ok(Json(encoded).into_response())
 }
@@ -300,7 +312,7 @@ async fn handle_plugin_save_raw_text(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginSaveRawTextBody = super::parse_json_body(&body)?;
-    let saved = state.plugin_save_raw_text_file(
+    let saved = state.core().plugin_save_raw_text_file(
         &payload.plugin_id,
         &payload.relative_path,
         &payload.content,
@@ -322,7 +334,7 @@ async fn handle_raw_vault_file(
         .strip_prefix("/api/files/raw/")
         .ok_or(ServerError::InvalidPathSegment)?;
     let relative_path = security::percent_decode_relative_path(raw_relative)?;
-    let (bytes, content_type) = state.read_vault_file_bytes(&relative_path)?;
+    let (bytes, content_type) = state.core().read_vault_file_bytes(&relative_path)?;
     super::log_debug("transport", "Handled GET /api/files/raw.");
     Ok(super::build_binary_response(bytes, content_type))
 }
@@ -333,7 +345,9 @@ async fn handle_read_vault_file_base64(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: RelativePathBody = super::parse_json_body(&body)?;
-    let encoded = state.read_vault_file_base64(&payload.relative_path)?;
+    let encoded = state
+        .core()
+        .read_vault_file_base64(&payload.relative_path)?;
     super::log_debug("transport", "Handled POST /api/files/read-base64.");
     Ok(Json(encoded).into_response())
 }
@@ -344,7 +358,9 @@ async fn handle_reveal_file_in_explorer(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: RelativePathBody = super::parse_json_body(&body)?;
-    let _ = state.resolve_vault_file_path(&payload.relative_path)?;
+    let _ = state
+        .core()
+        .resolve_vault_file_path(&payload.relative_path)?;
     Err(ServerError::ExternalOpenUnsupported)
 }
 
@@ -354,7 +370,9 @@ async fn handle_save_raw_text(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SaveRawTextBody = super::parse_json_body(&body)?;
-    let saved = state.save_raw_text_file(&payload.relative_path, &payload.content)?;
+    let saved = state
+        .core()
+        .save_raw_text_file(&payload.relative_path, &payload.content)?;
     super::log_debug("transport", "Handled POST /api/files/save-raw-text.");
     Ok(Json(saved).into_response())
 }
@@ -365,7 +383,9 @@ async fn handle_set_file_handler(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SetFileHandlerBody = super::parse_json_body(&body)?;
-    let handlers = state.set_file_handler(&payload.extension, &payload.handler)?;
+    let handlers = state
+        .core()
+        .set_file_handler(&payload.extension, &payload.handler)?;
     super::log_debug("transport", "Handled POST /api/file-handlers/set.");
     Ok(Json(handlers).into_response())
 }

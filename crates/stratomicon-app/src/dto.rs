@@ -7,21 +7,20 @@ use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 
 pub use stratomicon_protocol::{
-    config_section_to_json, config_value_to_json, json_to_config_value, ActiveSchemaDto,
-    BacklinkEntryDto, CompileErrorDto, ConfigScopeDto, ConfigSnapshotDto, CoreEventDto,
-    CoreEventEnvelopeDto, CreateEntityRequestDto, DeletedBlockRecordDto, DeletedFolderDto,
-    EntityDetailDto, EntityFilterDto, EntitySummaryDto, FileHandlerPluginOptionDto,
-    FileHandlerPreferenceDto, IndexStatsDto, LogLineEntryDto, LogMetadataDto, LogRecordResponseDto,
-    LogSnapshotDto, MovedVaultFileDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto,
-    NomDiagnosticDto, NomEntityDto, NomFieldDto, NomFileDto, OpenedVaultFileDto,
-    OutgoingLinkEntryDto, PluginDescriptorDto, RawNomSaveResultDto, RawNomValidationDto,
-    RawTextFileDetailDto, RenamedFolderDto, RuntimeStatusDto, ServerStatusDto, SystemAppInfoDto,
-    SystemDirListingDto, SystemFsBatchOutcomeDto, SystemFsCapabilitiesDto,
+    ActiveSchemaDto, ConfigScopeDto, ConfigSnapshotDto, CoreEventEnvelopeDto,
+    CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
+    FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto, LogSnapshotDto,
+    MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto, RawNomSaveResultDto,
+    RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto, RuntimeStatusDto, ServerStatusDto,
+    VaultBinaryFileDto, VaultFileEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto,
+    VaultSnapshotDto,
+};
+
+pub use crate::system_fs::dto::{
+    SystemAppInfoDto, SystemDirListingDto, SystemFsBatchOutcomeDto, SystemFsCapabilitiesDto,
     SystemFsCompressOptionsDto, SystemFsDeleteOptionsDto, SystemFsEntryDto, SystemFsListOptionsDto,
     SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
-    SystemPlaceEntryDto, SystemTrashEntryDto, ValidationDiagnosticDto, ValidationReportDto,
-    VaultBinaryFileDto, VaultEntryDto, VaultFileEntryDto, VaultMutationResultDto,
-    VaultRegistrySnapshotDto, VaultSnapshotDto,
+    SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 
 /// Capability bit indicating support for opening verified vault files in external system apps.

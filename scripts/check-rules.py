@@ -40,6 +40,7 @@ HASH_HEADER_EXTENSIONS = {".sh", ".py"}
 CORE_LIB_CRATES = (
     "crates/stratomicon-library/src",
     "crates/stratomicon-plugin/src",
+    "crates/stratomicon-ruleset/src",
     "crates/stratomicon-core/src",
     "crates/stratomicon-protocol/src",
 )

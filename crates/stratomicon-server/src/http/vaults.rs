@@ -121,7 +121,7 @@ async fn handle_get_server_status(
 
 /// Handles `GET /api/vaults`.
 async fn handle_list_vaults(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let registry = state.list_vaults()?;
+    let registry = state.core().list_vaults()?;
     super::log_debug("transport", "Handled GET /api/vaults.");
     Ok(Json(registry).into_response())
 }
@@ -165,7 +165,7 @@ async fn handle_remove_vault(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: VaultIdOnlyBody = super::parse_json_body(&body)?;
-    let registry = state.remove_vault_from_list(&payload.vault_id)?;
+    let registry = state.core().remove_vault_from_list(&payload.vault_id)?;
     super::log_debug("transport", "Handled POST /api/vaults/remove.");
     Ok(Json(registry).into_response())
 }
@@ -187,7 +187,9 @@ async fn handle_reveal_vault(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: VaultIdOnlyBody = super::parse_json_body(&body)?;
-    let _ = state.resolve_vault_directory_path(&payload.vault_id)?;
+    let _ = state
+        .core()
+        .resolve_vault_directory_path(&payload.vault_id)?;
     Err(ServerError::ExternalOpenUnsupported)
 }
 

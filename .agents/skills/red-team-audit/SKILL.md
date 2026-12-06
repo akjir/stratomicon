@@ -15,7 +15,7 @@ Audit **every file in an isolated context window**:
    - `/red changed`: verify `git rev-parse --is-inside-work-tree` (abort if not Git); collect non-deleted tracked + untracked (`git diff --name-only --diff-filter=d HEAD -- '*.rs' '*.js' '*.css' '*.html' '*/plugin.nom'` and `git ls-files --others --exclude-standard -- '*.rs' '*.js' '*.css' '*.html' '*/plugin.nom'`); stop if empty.
    - Spawn **1 `research` subagent per file** (`Model: "inherit"`) with Sec 2 rules, directing `.rs` -> `.agents/skills/rust-standards/SKILL.md` (+ `references/` as needed) and `.js`/`.mjs` -> `.agents/skills/javascript-standards/SKILL.md` (+ `references/` as needed). Audit ONLY the assigned file (read external files solely to verify contracts/helpers).
 3. **Full Project (`/red`, `/red all`):** 1 `research` subagent per hand-written prod file in bottom-up waves (wait per wave):
-   - **Wave 1:** `crates/stratomicon-library/src/**`, `crates/stratomicon-plugin/src/**`, `plugins/core/pdf/wasm/src/**`
+   - **Wave 1:** `crates/stratomicon-library/src/**`, `crates/stratomicon-plugin/src/**`, `crates/stratomicon-ruleset/src/**`, `plugins/core/pdf/wasm/src/**`
    - **Wave 2:** `crates/stratomicon-core/src/**`, `crates/stratomicon-protocol/src/**`
    - **Wave 3:** `crates/stratomicon-server/src/**`, `crates/stratomicon-app/src/**`, `crates/stratomicon-app/build.rs`
    - **Wave 4:** `frontend/*.{js,html,css}`, `plugins/core/*/ui/*.{js,css}`, `plugins/core/*/plugin.nom`
@@ -34,6 +34,6 @@ Assume the file is flawed. Enforce full `rust-standards` (`.rs`) and `javascript
 ## 3. Report, Approval & Remediation
 - **Pragmatic Boundary:** Bounded required allocations (`P-BOUND-ALLOC`, `Cow::Owned` unescaped text, `OsString` args, `format!` errors) = `"SECURE"`. Flag only unbounded (OOM/DoS), thrashing, leaks, or avoidable waste.
 - **All Clean:** Report **"SECURE"** and stop.
-- **Findings:** Present one **Audit Report & Remediation Plan** and **wait for explicit user approval**: (1) **SECURE** files, (2) findings grouped bottom-up (`library` -> `plugin` -> `core` -> `protocol` -> `server` -> `app` -> `frontend/` -> `plugins/core/`) with pillar, file:lines, vector, rule IDs, TDD fix + test.
+- **Findings:** Present one **Audit Report & Remediation Plan** and **wait for explicit user approval**: (1) **SECURE** files, (2) findings grouped bottom-up (`library` -> `plugin` / `ruleset` -> `core` -> `protocol` -> `server` -> `app` -> `frontend/` -> `plugins/core/`) with pillar, file:lines, vector, rule IDs, TDD fix + test.
 - **Remediation (after approval):** 1-2 files direct; 3+ files via disjoint `self` subagents (`P-SUBAGENT-ISOLATION`) in bottom-up waves (or sequential Rust if Cargo lock contends). Per file: Red failing `M-*` tests -> Green & Refactor + diagnostic logs -> targeted tests.
 - **Finalization:** Run `scripts/verify.sh` once at wave barrier; report concisely; never `git commit`.

@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::Path;
 
 use stratomicon_library::{
-    constant_time_eq_bytes, has_unsafe_relative_path_pattern, mime_type_for_path,
+    has_unsafe_relative_path_pattern, mime_type_for_path,
     percent_decode_utf8 as library_percent_decode_utf8,
 };
 
@@ -19,12 +19,6 @@ const MAX_DECODED_PATH_BYTES: usize = 1024;
 
 /// Maximum permitted byte length for a static frontend debug asset (4 MiB).
 const MAX_STATIC_ASSET_BYTES: usize = 4 * 1024 * 1024;
-
-/// Compares two byte slices in constant time with respect to matching lengths.
-#[must_use]
-pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    constant_time_eq_bytes(left, right)
-}
 
 /// Extracts the raw bearer token from an HTTP `Authorization` header value.
 #[must_use]

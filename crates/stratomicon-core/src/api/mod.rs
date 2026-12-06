@@ -13,17 +13,17 @@ mod ruleset;
 mod vault;
 
 use stratomicon_plugin::{PluginRegistry, PluginTrustPolicy};
+use stratomicon_ruleset::CompiledRegistry;
 
 use crate::config::ConfigStore;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
-use crate::logging_store::LogStore;
-use crate::ruleset::CompiledRegistry;
+use crate::logging::LogStore;
 use crate::runtime::{
     CoreSession, CoreVaultPhase, RuntimeHealth, RuntimeMode, EXTERNAL_PLUGINS_SUBDIRECTORY,
     INTERNAL_METADATA_DIRECTORY,
 };
-use crate::vault::VaultService;
+use crate::storage::vault::VaultService;
 
 /// Subdirectory name storing daily diagnostic log files alongside `config.nom`.
 const LOGS_SUBDIRECTORY: &str = "logs";

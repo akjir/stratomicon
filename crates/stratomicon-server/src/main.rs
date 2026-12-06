@@ -69,8 +69,9 @@ fn resolve_effective_bind_address(
         return Ok(config.bind_address);
     }
     let server_scope = ConfigScope::Module("server".to_owned());
-    if let Some(ConfigValue::String(raw_address)) =
-        state.get_config_option(&server_scope, "bind_address")?
+    if let Some(ConfigValue::String(raw_address)) = state
+        .core()
+        .get_config_option(&server_scope, "bind_address")?
     {
         if let Ok(parsed) = raw_address.trim().parse::<SocketAddr>() {
             return Ok(parsed);
@@ -86,6 +87,7 @@ fn resolve_effective_seed_flag(config: &ServerConfig, state: &ServerState) -> bo
     }
     let core_scope = ConfigScope::Module("core".to_owned());
     match state
+        .core()
         .get_config_option(&core_scope, "seed_starter_vault")
         .ok()
         .flatten()

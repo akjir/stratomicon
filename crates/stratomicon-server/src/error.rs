@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use stratomicon_core::CoreError;
-use stratomicon_protocol::ErrorEnvelopeDto;
+use stratomicon_protocol::{CoreBridgeError, ErrorEnvelopeDto};
 
 /// JSON-RPC 2.0 error code for internal server errors.
 pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
@@ -173,6 +173,15 @@ impl Error for ServerError {
             | Self::StateUnavailable
             | Self::StaticAssetNotFound
             | Self::VaultSwitchLockedByApp => None,
+        }
+    }
+}
+
+impl From<CoreBridgeError> for ServerError {
+    fn from(error: CoreBridgeError) -> Self {
+        match error {
+            CoreBridgeError::Core(core_error) => Self::Core(core_error),
+            CoreBridgeError::StateUnavailable => Self::StateUnavailable,
         }
     }
 }

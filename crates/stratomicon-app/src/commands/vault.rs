@@ -7,14 +7,16 @@ use stratomicon_core::CoreError;
 use tauri::State;
 
 use crate::commands;
-use crate::dto::{VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto};
-use crate::ipc::{AppState, IpcError, RuntimeStatusResponse};
-use crate::server_manager::EmbeddedServerStatusDto;
+use crate::dto::{
+    RuntimeStatusDto, ServerStatusDto, VaultMutationResultDto, VaultRegistrySnapshotDto,
+    VaultSnapshotDto,
+};
+use crate::ipc::{AppState, IpcError};
 
 /// Handles the `close_vault` IPC command, cleanly unloading the active vault and external plugins.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn close_vault(state: State<'_, AppState>) -> Result<RuntimeStatusResponse, IpcError> {
+pub(crate) fn close_vault(state: State<'_, AppState>) -> Result<RuntimeStatusDto, IpcError> {
     let response = state.close_vault()?;
     commands::log_debug("vault", "Handled close_vault IPC request.");
     Ok(response)
@@ -29,7 +31,10 @@ pub(crate) fn create_vault(
     seed_if_empty: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<VaultMutationResultDto, IpcError> {
-    let response = state.create_vault(parent_path, vault_name, seed_if_empty.unwrap_or(false))?;
+    let response =
+        state
+            .core()
+            .create_vault(parent_path, vault_name, seed_if_empty.unwrap_or(false))?;
     commands::log_debug("vault", "Handled create_vault IPC request.");
     Ok(response)
 }
@@ -37,10 +42,8 @@ pub(crate) fn create_vault(
 /// Handles the `get_runtime_status` IPC command.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn get_runtime_status(
-    state: State<'_, AppState>,
-) -> Result<RuntimeStatusResponse, IpcError> {
-    let response = state.get_runtime_status()?;
+pub(crate) fn get_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatusDto, IpcError> {
+    let response = state.core().get_runtime_status()?;
     commands::log_debug("transport", "Handled get_runtime_status IPC request.");
     Ok(response)
 }
@@ -48,9 +51,7 @@ pub(crate) fn get_runtime_status(
 /// Handles the `get_server_status` IPC command.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn get_server_status(
-    state: State<'_, AppState>,
-) -> Result<EmbeddedServerStatusDto, IpcError> {
+pub(crate) fn get_server_status(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
     let response = state.get_server_status()?;
     commands::log_debug("transport", "Handled get_server_status IPC request.");
     Ok(response)
@@ -62,7 +63,7 @@ pub(crate) fn get_server_status(
 pub(crate) fn list_vaults(
     state: State<'_, AppState>,
 ) -> Result<VaultRegistrySnapshotDto, IpcError> {
-    let response = state.list_vaults()?;
+    let response = state.core().list_vaults()?;
     commands::log_debug("vault", "Handled list_vaults IPC request.");
     Ok(response)
 }
@@ -75,7 +76,7 @@ pub(crate) fn move_vault(
     new_parent_path: &str,
     state: State<'_, AppState>,
 ) -> Result<VaultMutationResultDto, IpcError> {
-    let response = state.move_vault(vault_id, new_parent_path)?;
+    let response = state.core().move_vault(vault_id, new_parent_path)?;
     commands::log_debug("vault", "Handled move_vault IPC request.");
     Ok(response)
 }
@@ -94,14 +95,16 @@ pub(crate) fn open_vault(
             .as_deref()
             .and_then(trim_non_empty)
             .ok_or(IpcError::Core(CoreError::EmptyVaultPath))?;
-        let response = state.open_existing_vault(&explicit)?;
+        let response = state.core().open_existing_vault(&explicit)?;
         commands::log_debug("vault", "Handled open_vault (existing) IPC request.");
         return Ok(response);
     }
 
-    let preferred = state.preferred_startup_vault_path().ok().flatten();
+    let preferred = state.core().preferred_startup_vault_path().ok().flatten();
     let target_path = resolve_open_vault_target(raw_path.as_deref(), preferred.as_deref())?;
-    let response = state.open_vault(&target_path, seed_if_empty.unwrap_or(true))?;
+    let response = state
+        .core()
+        .open_vault(&target_path, seed_if_empty.unwrap_or(true))?;
     commands::log_debug("vault", "Handled open_vault IPC request.");
     Ok(response)
 }
@@ -113,7 +116,7 @@ pub(crate) fn remove_vault_from_list(
     vault_id: &str,
     state: State<'_, AppState>,
 ) -> Result<VaultRegistrySnapshotDto, IpcError> {
-    let response = state.remove_vault_from_list(vault_id)?;
+    let response = state.core().remove_vault_from_list(vault_id)?;
     commands::log_debug("vault", "Handled remove_vault_from_list IPC request.");
     Ok(response)
 }
@@ -126,7 +129,7 @@ pub(crate) fn rename_vault(
     new_name: &str,
     state: State<'_, AppState>,
 ) -> Result<VaultMutationResultDto, IpcError> {
-    let response = state.rename_vault(vault_id, new_name)?;
+    let response = state.core().rename_vault(vault_id, new_name)?;
     commands::log_debug("vault", "Handled rename_vault IPC request.");
     Ok(response)
 }
@@ -137,8 +140,8 @@ pub(crate) fn rename_vault(
 pub(crate) fn set_vault_path(
     raw_path: &str,
     state: State<'_, AppState>,
-) -> Result<RuntimeStatusResponse, IpcError> {
-    let response = state.set_vault_path(raw_path)?;
+) -> Result<RuntimeStatusDto, IpcError> {
+    let response = state.core().set_vault_path(raw_path)?;
     commands::log_debug("transport", "Handled set_vault_path IPC request.");
     Ok(response)
 }
@@ -146,9 +149,7 @@ pub(crate) fn set_vault_path(
 /// Handles the `start_server` IPC command (desktop only; returns error on mobile).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn start_server(
-    state: State<'_, AppState>,
-) -> Result<EmbeddedServerStatusDto, IpcError> {
+pub(crate) fn start_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
     let response = state.start_server()?;
     commands::log_debug("transport", "Handled start_server IPC request.");
     Ok(response)
@@ -157,7 +158,7 @@ pub(crate) fn start_server(
 /// Handles the `stop_server` IPC command (desktop only; returns error on mobile).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn stop_server(state: State<'_, AppState>) -> Result<EmbeddedServerStatusDto, IpcError> {
+pub(crate) fn stop_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
     let response = state.stop_server()?;
     commands::log_debug("transport", "Handled stop_server IPC request.");
     Ok(response)

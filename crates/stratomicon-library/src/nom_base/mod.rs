@@ -3,6 +3,7 @@
 
 //! Rule-blind `NOM Base 1.0.0` Layer 1 AST, single-pass parser, and canonical serializer.
 
+mod lexer;
 pub mod model;
 pub mod parser;
 pub mod serializer;

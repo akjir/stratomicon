@@ -9,7 +9,7 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use serde::ser::Serializer;
 use serde::Serialize;
 use stratomicon_core::CoreError;
-use stratomicon_protocol::ErrorEnvelopeDto;
+use stratomicon_protocol::{CoreBridgeError, ErrorEnvelopeDto};
 
 /// Typed boundary error returned by Tauri IPC commands with sanitized JSON serialization.
 #[derive(Debug)]
@@ -168,6 +168,15 @@ impl Error for IpcError {
             | Self::SystemFsOperationFailed
             | Self::SystemFsUnavailable
             | Self::SystemFsUnsupported => None,
+        }
+    }
+}
+
+impl From<CoreBridgeError> for IpcError {
+    fn from(error: CoreBridgeError) -> Self {
+        match error {
+            CoreBridgeError::Core(core_error) => Self::Core(core_error),
+            CoreBridgeError::StateUnavailable => Self::StateUnavailable,
         }
     }
 }

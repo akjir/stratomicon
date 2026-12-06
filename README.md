@@ -27,10 +27,11 @@ Stratomicon is a local-first knowledge management system built around plain-text
 
 The Rust workspace enforces a unidirectional crate DAG:
 
-- `crates/stratomicon-library`: Zero-dependency `std`-only pure primitives (`NOM Base 1.0.0` parser/serializer, SHA-256, Base64, identifiers, paths, UTC time).
+- `crates/stratomicon-library`: Zero-dependency `std`-only pure primitives (`NOM Base 1.0.0` lexer/parser/serializer, SHA-256, Base64, identifiers, paths, UTC time).
 - `crates/stratomicon-plugin`: Plugin runtime (`STRAT-PLUGIN 0.3.0` `plugin.nom`, directory and `.nomp` packages, SHA-256 whitelist, risk/trust policy, `entity_handler`/`block_handler`/`vault_seed`, file routing, sync contracts, `wasmi` sandbox).
-- `crates/stratomicon-core`: Entity-blind passive core behind `CoreApi` (`NOM Base 1.0.0` processing, active-plugin `STRAT-RULESET 0.5.0` validation and schema introspection, rule-blind `SQLite` v3 index, single-vault state, reactive event bus, `config.nom`, diagnostic logging).
-- `crates/stratomicon-protocol`: Shared wire DTOs enforcing compile-time parity between desktop/mobile and HTTP/MCP transports.
+- `crates/stratomicon-ruleset`: Pure, I/O-free `STRAT-RULESET 0.5.0` Layer 2 schema compiler, authoring checker, read-only validator, and Schema Introspector.
+- `crates/stratomicon-core`: Entity-blind passive core behind `CoreApi` (`NOM Base 1.0.0` processing, active-plugin `STRAT-RULESET 0.5.0` orchestration, rule-blind `SQLite` v3 index, single-vault state, reactive event bus, `config.nom`, diagnostic logging).
+- `crates/stratomicon-protocol`: Shared wire DTOs and `CoreBridge` adapter enforcing compile-time parity between desktop/mobile and HTTP/MCP transports.
 - `crates/stratomicon-server`: `axum` HTTP/SSE API and MCP JSON-RPC 2.0 server (`Standalone` and desktop `Embedded` modes).
 - `crates/stratomicon-app`: Tauri v2 shell for Linux, Windows, and Android.
 - `frontend/`: Vanilla seven-region App Shell and transport abstraction (`frontend/transport.js`).

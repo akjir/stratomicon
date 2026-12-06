@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Plugin lifecycle evaluation, descriptor projection, handler dispatch resolution,
+//! declarative sync rules, and sandboxed WebAssembly invocation helpers.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value as JsonValue;
+
+use crate::error::PluginError;
+use crate::manifest::types::{
+    BlockHandlerSpec, EntityHandlerSpec, FileHandlerSpec, PluginOrigin, PluginPermission,
+};
+use crate::registry::types::{PluginDescriptor, RegisteredPlugin};
+use crate::routing::file::{self, FileHandlerCandidate, HandlerMatchRef, ResolvedFileHandler};
+use crate::routing::nom::{
+    self, BlockHandlerMatchRef, EntityHandlerMatchRef, ResolvedBlockHandler, ResolvedEntityHandler,
+};
+use crate::security::{self, PluginLifecycleState, PluginTrustPolicy, WasmAccessState};
+use crate::sync_contract::{ResolvedSyncRules, SyncDecision, SyncHookContext, SyncRuleSpec};
+use crate::wasm_runtime::{WasmEngine, WasmPluginInfo};
+
+/// Returns a sorted deduplicated list of normalized non-`.nom` extensions declared by active plugins.
+#[must_use]
+pub(crate) fn active_file_handler_extensions(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+) -> Vec<String> {
+    let mut extensions = BTreeSet::new();
+    for entry in plugins.values() {
+        if is_entry_active(policy, entry) {
+            file::collect_plugin_handler_extensions(
+                &entry.manifest.file_handlers,
+                file::normalize_handled_extension,
+                &mut extensions,
+            );
+        }
+    }
+    extensions.into_iter().collect()
+}
+
+/// Builds a [`PluginDescriptor`] for one registered plugin.
+#[must_use]
+pub(crate) fn describe_plugin(
+    policy: &PluginTrustPolicy,
+    entry: &RegisteredPlugin,
+) -> PluginDescriptor {
+    let (risk_level, risk_category, risk_label) = security::classify_risk_metadata(&entry.manifest);
+    let wasm_artifact_available = has_wasm_artifact(entry);
+    let lifecycle = evaluate_plugin_lifecycle(policy, entry);
+    let wasm_commands = entry
+        .manifest
+        .wasm
+        .as_ref()
+        .map_or_else(Vec::new, |wasm| wasm.commands.clone());
+    let host_permissions_declared = entry.manifest.host_privileged_permissions();
+    let approved_host_permissions = effective_approved_host_permissions(policy, entry);
+
+    PluginDescriptor {
+        active: lifecycle.active,
+        approved_host_permissions,
+        block_handlers: entry.manifest.block_handlers.clone(),
+        config_sections: entry.manifest.config_sections.clone(),
+        description: entry.manifest.description.clone(),
+        enabled: lifecycle.enabled,
+        entity_handlers: entry.manifest.entity_handlers.clone(),
+        file_handlers: entry.manifest.file_handlers.clone(),
+        host_permissions_declared,
+        id: entry.manifest.id.clone(),
+        name: entry.manifest.name.clone(),
+        origin: entry.origin,
+        package_format: entry.package_source.format(),
+        package_sha256: entry.package_sha256.clone(),
+        permissions: entry.manifest.permissions.clone(),
+        required: entry.manifest.required,
+        risk_category: risk_category.to_owned(),
+        risk_label: risk_label.to_owned(),
+        risk_level,
+        rulesets: entry.manifest.rulesets.clone(),
+        status: lifecycle.status,
+        sync: entry.manifest.sync,
+        ui: entry.manifest.ui.clone(),
+        ui_slots: entry.manifest.ui_slots.clone(),
+        vault_seeds: entry.manifest.vault_seeds.clone(),
+        version: entry.manifest.version.clone(),
+        wasm_approved: entry.manifest.wasm.is_some()
+            && (entry.origin == PluginOrigin::Core
+                || policy.is_external_wasm_approved(&entry.manifest.id)),
+        wasm_artifact_available,
+        wasm_commands,
+        wasm_declared: entry.manifest.wasm.is_some(),
+        wasm_enabled: lifecycle.active && lifecycle.wasm_access.is_executable(),
+        wasm_mode: entry.manifest.wasm_mode(),
+    }
+}
+
+/// Returns the sorted intersection of declared and policy-approved desktop host permissions.
+#[must_use]
+pub(crate) fn effective_approved_host_permissions(
+    policy: &PluginTrustPolicy,
+    entry: &RegisteredPlugin,
+) -> Vec<PluginPermission> {
+    entry
+        .manifest
+        .host_privileged_permissions()
+        .into_iter()
+        .filter(|permission| policy.is_host_permission_approved(&entry.manifest.id, *permission))
+        .collect()
+}
+
+/// Evaluates full runtime lifecycle state for `entry` against the active trust policy.
+#[must_use]
+pub(crate) fn evaluate_plugin_lifecycle(
+    policy: &PluginTrustPolicy,
+    entry: &RegisteredPlugin,
+) -> PluginLifecycleState {
+    policy.evaluate_lifecycle(
+        &entry.manifest.id,
+        entry.origin,
+        entry.manifest.required,
+        entry.manifest.wasm_mode(),
+        entry.manifest.has_permission(PluginPermission::WasmExecute),
+        has_wasm_artifact(entry),
+    )
+}
+
+/// Returns true when at least one currently active plugin handles normalized `extension`.
+#[must_use]
+pub(crate) fn has_active_file_handler_for_extension(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    extension: &str,
+) -> bool {
+    let Some(normalized) = file::normalize_handled_extension(extension) else {
+        return false;
+    };
+    for entry in plugins.values() {
+        if !is_entry_active(policy, entry) {
+            continue;
+        }
+        if file::find_best_handler(&entry.manifest.file_handlers, Some(&normalized), None).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Queries `stratomicon_plugin_info` from an active registered plugin's sandboxed WASM module.
+pub(crate) fn inspect_wasm_plugin_info(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    engine: &dyn WasmEngine,
+    plugin_id: &str,
+) -> Result<WasmPluginInfo, PluginError> {
+    let entry = require_active_plugin(plugins, policy, plugin_id)?;
+    let wasm_bytes = require_executable_wasm_bytes(policy, entry)?;
+    engine.plugin_info(&wasm_bytes, policy.sandbox_limits())
+}
+
+/// Executes a declared WASM command on `plugin_id` under active trust policy and sandbox limits.
+pub(crate) fn invoke_command(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    engine: &dyn WasmEngine,
+    plugin_id: &str,
+    command: &str,
+    payload: &JsonValue,
+) -> Result<JsonValue, PluginError> {
+    let entry = require_active_plugin(plugins, policy, plugin_id)?;
+    let wasm_spec = entry
+        .manifest
+        .wasm
+        .as_ref()
+        .ok_or(PluginError::WasmNotDeclared)?;
+    if !wasm_spec
+        .commands
+        .iter()
+        .any(|declared| declared == command)
+    {
+        return Err(PluginError::InvalidCommandName);
+    }
+
+    let wasm_bytes = require_executable_wasm_bytes(policy, entry)?;
+    engine.invoke_command(&wasm_bytes, command, payload, policy.sandbox_limits())
+}
+
+/// Executes a declared programmatic sync hook on `plugin_id` under active trust policy and sandbox limits.
+pub(crate) fn invoke_sync_hook(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    engine: &dyn WasmEngine,
+    plugin_id: &str,
+    context: &SyncHookContext,
+) -> Result<SyncDecision, PluginError> {
+    let entry = require_active_plugin(plugins, policy, plugin_id)?;
+    if !entry.manifest.has_permission(PluginPermission::SyncRules) {
+        return Err(PluginError::PermissionDenied {
+            permission: PluginPermission::SyncRules.as_str(),
+        });
+    }
+    let wasm_spec = entry
+        .manifest
+        .wasm
+        .as_ref()
+        .ok_or(PluginError::WasmNotDeclared)?;
+    if !wasm_spec.hooks.contains(&context.hook) {
+        return Err(PluginError::InvalidCommandName);
+    }
+
+    let wasm_bytes = require_executable_wasm_bytes(policy, entry)?;
+    engine.invoke_sync_hook(&wasm_bytes, context, policy.sandbox_limits())
+}
+
+/// Returns true when `entry` is currently active under the trust policy.
+#[must_use]
+pub(crate) fn is_entry_active(policy: &PluginTrustPolicy, entry: &RegisteredPlugin) -> bool {
+    evaluate_plugin_lifecycle(policy, entry).active
+}
+
+/// Returns all currently active plugins declaring a file handler for `extension`, sorted in
+/// deterministic precedence order.
+#[must_use]
+pub(crate) fn matching_file_handlers_for_extension(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    extension: &str,
+) -> Vec<FileHandlerCandidate> {
+    let Some(normalized) = file::normalize_handled_extension(extension) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for entry in plugins.values() {
+        if !is_entry_active(policy, entry) {
+            continue;
+        }
+        if let Some(handler) =
+            file::find_best_handler(&entry.manifest.file_handlers, Some(&normalized), None)
+        {
+            matches.push(FileHandlerCandidate {
+                handler: handler.clone(),
+                origin: entry.origin,
+                plugin_id: entry.manifest.id.clone(),
+                plugin_name: entry.manifest.name.clone(),
+            });
+        }
+    }
+    matches.sort_by(file::compare_candidate_precedence);
+    matches
+}
+
+/// Looks up `plugin_id` and rejects missing or currently inactive plugins.
+pub(crate) fn require_active_plugin<'a>(
+    plugins: &'a BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    plugin_id: &str,
+) -> Result<&'a RegisteredPlugin, PluginError> {
+    let entry = plugins.get(plugin_id).ok_or(PluginError::PluginNotFound)?;
+    if !is_entry_active(policy, entry) {
+        return Err(PluginError::PluginDisabled);
+    }
+    Ok(entry)
+}
+
+/// Resolves the highest-precedence active `block_handler` for `(<entity_directive>, <block_directive>)`.
+#[must_use]
+pub(crate) fn resolve_block_handler(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    entity_directive: &str,
+    block_directive: &str,
+) -> Option<ResolvedBlockHandler> {
+    let mut best: Option<(&RegisteredPlugin, &BlockHandlerSpec, bool)> = None;
+    for entry in plugins.values() {
+        if !is_entry_active(policy, entry) || entry.manifest.ui.is_none() {
+            continue;
+        }
+        if let Some((handler, explicit_match)) = nom::find_best_block_handler(
+            &entry.manifest.block_handlers,
+            entity_directive,
+            block_directive,
+        ) {
+            best = Some(select_higher_block_handler(
+                best,
+                (entry, handler, explicit_match),
+            ));
+        }
+    }
+    let (winner, handler, explicit_match) = best?;
+    nom::build_resolved_block_handler(&winner.manifest, winner.origin, handler, explicit_match)
+}
+
+/// Resolves the highest-precedence active `entity_handler` for `<entity_directive>`.
+#[must_use]
+pub(crate) fn resolve_entity_handler(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    entity_directive: &str,
+) -> Option<ResolvedEntityHandler> {
+    let mut best: Option<(&RegisteredPlugin, &EntityHandlerSpec)> = None;
+    for entry in plugins.values() {
+        if !is_entry_active(policy, entry) || entry.manifest.ui.is_none() {
+            continue;
+        }
+        if let Some(handler) =
+            nom::find_matching_entity_handler(&entry.manifest.entity_handlers, entity_directive)
+        {
+            best = Some(select_higher_entity_handler(best, (entry, handler)));
+        }
+    }
+    let (winner, handler) = best?;
+    nom::build_resolved_entity_handler(&winner.manifest, winner.origin, handler)
+}
+
+/// Resolves the highest-priority active registered file handler matching `relative_path` or `mime_type`.
+#[must_use]
+pub(crate) fn resolve_file_handler(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    relative_path: &str,
+    mime_type: Option<&str>,
+) -> Option<ResolvedFileHandler> {
+    if file::has_nom_extension(relative_path) {
+        return None;
+    }
+
+    let extension = file::extract_lowercase_extension(relative_path);
+    let normalized_mime = file::normalize_mime_type(mime_type);
+
+    let mut best_match: Option<(&RegisteredPlugin, &FileHandlerSpec)> = None;
+    for entry in plugins.values() {
+        if !is_entry_active(policy, entry) {
+            continue;
+        }
+        if let Some(handler) = file::find_best_handler(
+            &entry.manifest.file_handlers,
+            extension.as_deref(),
+            normalized_mime.as_deref(),
+        ) {
+            best_match = Some(select_higher_precedence_match(best_match, (entry, handler)));
+        }
+    }
+
+    let (winner, handler) = best_match?;
+    Some(build_resolved_file_handler(policy, winner, handler))
+}
+
+/// Resolves a matching active file handler belonging strictly to `plugin_id`.
+#[must_use]
+pub(crate) fn resolve_file_handler_for_plugin(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    plugin_id: &str,
+    relative_path: &str,
+    mime_type: Option<&str>,
+) -> Option<ResolvedFileHandler> {
+    if file::has_nom_extension(relative_path) {
+        return None;
+    }
+    let entry = plugins.get(plugin_id)?;
+    if !is_entry_active(policy, entry) {
+        return None;
+    }
+    let extension = file::extract_lowercase_extension(relative_path);
+    let normalized_mime = file::normalize_mime_type(mime_type);
+    let handler = file::find_best_handler(
+        &entry.manifest.file_handlers,
+        extension.as_deref(),
+        normalized_mime.as_deref(),
+    )?;
+    Some(build_resolved_file_handler(policy, entry, handler))
+}
+
+/// Resolves effective declarative sync rules for `relative_path`.
+#[must_use]
+pub(crate) fn sync_rules_for(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    relative_path: &str,
+) -> ResolvedSyncRules {
+    if file::has_nom_extension(relative_path) {
+        return ResolvedSyncRules {
+            plugin_id: None,
+            rules: SyncRuleSpec::default_text(),
+        };
+    }
+
+    if let Some(resolved) = resolve_file_handler(plugins, policy, relative_path, None) {
+        if let Some(entry) = plugins.get(&resolved.plugin_id) {
+            if entry.manifest.has_permission(PluginPermission::SyncRules) {
+                if let Some(rules) = entry.manifest.sync {
+                    return ResolvedSyncRules {
+                        plugin_id: Some(entry.manifest.id.clone()),
+                        rules,
+                    };
+                }
+            }
+        }
+    }
+
+    ResolvedSyncRules {
+        plugin_id: None,
+        rules: SyncRuleSpec::default_binary(),
+    }
+}
+
+/// Builds a [`ResolvedFileHandler`] from an already-selected active plugin and handler spec.
+fn build_resolved_file_handler(
+    policy: &PluginTrustPolicy,
+    winner: &RegisteredPlugin,
+    handler: &FileHandlerSpec,
+) -> ResolvedFileHandler {
+    let lifecycle = evaluate_plugin_lifecycle(policy, winner);
+    file::build_resolved_file_handler(
+        &winner.manifest,
+        winner.origin,
+        handler,
+        lifecycle.active && lifecycle.wasm_access.is_executable(),
+    )
+}
+
+/// Returns true when the plugin's declared `.wasm` binary exists in memory or inside its package.
+fn has_wasm_artifact(entry: &RegisteredPlugin) -> bool {
+    let Some(wasm_spec) = &entry.manifest.wasm else {
+        return false;
+    };
+    if entry.inline_wasm_bytes.is_some() {
+        return true;
+    }
+    entry.package_source.has_file(&wasm_spec.path)
+}
+
+/// Enforces trust policy and loads validated `.wasm` binary bytes from directory or `.nomp` archive.
+fn require_executable_wasm_bytes(
+    policy: &PluginTrustPolicy,
+    entry: &RegisteredPlugin,
+) -> Result<Vec<u8>, PluginError> {
+    let access = evaluate_plugin_lifecycle(policy, entry).wasm_access;
+    match access {
+        WasmAccessState::Allowed => {}
+        WasmAccessState::ArtifactMissing => return Err(PluginError::WasmArtifactMissing),
+        WasmAccessState::DisabledGlobally => return Err(PluginError::WasmDisabled),
+        WasmAccessState::MissingPermission => {
+            return Err(PluginError::PermissionDenied {
+                permission: PluginPermission::WasmExecute.as_str(),
+            });
+        }
+        WasmAccessState::NotDeclared => return Err(PluginError::WasmNotDeclared),
+        WasmAccessState::PendingApproval => return Err(PluginError::WasmApprovalRequired),
+    }
+
+    if let Some(inline_bytes) = &entry.inline_wasm_bytes {
+        return Ok(inline_bytes.clone());
+    }
+
+    let wasm_spec = entry
+        .manifest
+        .wasm
+        .as_ref()
+        .ok_or(PluginError::WasmNotDeclared)?;
+    let max_bytes = policy.sandbox_limits().max_module_bytes;
+    entry
+        .package_source
+        .read_file(&wasm_spec.path, max_bytes)
+        .map_err(|error| match error {
+            PluginError::AssetNotFound => PluginError::WasmArtifactMissing,
+            PluginError::AssetTooLarge { length, max_length } => {
+                PluginError::WasmModuleTooLarge { length, max_length }
+            }
+            other => other,
+        })
+}
+
+/// Compares two matching `(plugin, block_handler, explicit_match)` candidates by `STRAT-PLUGIN-019` precedence.
+fn select_higher_block_handler<'a>(
+    current: Option<(&'a RegisteredPlugin, &'a BlockHandlerSpec, bool)>,
+    candidate: (&'a RegisteredPlugin, &'a BlockHandlerSpec, bool),
+) -> (&'a RegisteredPlugin, &'a BlockHandlerSpec, bool) {
+    let Some(best) = current else {
+        return candidate;
+    };
+    let candidate_ref = BlockHandlerMatchRef {
+        explicit_match: candidate.2,
+        handler: candidate.1,
+        origin: candidate.0.origin,
+        plugin_id: &candidate.0.manifest.id,
+    };
+    let best_ref = BlockHandlerMatchRef {
+        explicit_match: best.2,
+        handler: best.1,
+        origin: best.0.origin,
+        plugin_id: &best.0.manifest.id,
+    };
+    if nom::is_higher_block_precedence(candidate_ref, best_ref) {
+        candidate
+    } else {
+        best
+    }
+}
+
+/// Compares two matching `(plugin, entity_handler)` candidates by `STRAT-PLUGIN-019` precedence.
+fn select_higher_entity_handler<'a>(
+    current: Option<(&'a RegisteredPlugin, &'a EntityHandlerSpec)>,
+    candidate: (&'a RegisteredPlugin, &'a EntityHandlerSpec),
+) -> (&'a RegisteredPlugin, &'a EntityHandlerSpec) {
+    let Some(best) = current else {
+        return candidate;
+    };
+    let candidate_ref = EntityHandlerMatchRef {
+        handler: candidate.1,
+        origin: candidate.0.origin,
+        plugin_id: &candidate.0.manifest.id,
+    };
+    let best_ref = EntityHandlerMatchRef {
+        handler: best.1,
+        origin: best.0.origin,
+        plugin_id: &best.0.manifest.id,
+    };
+    if nom::is_higher_entity_precedence(candidate_ref, best_ref) {
+        candidate
+    } else {
+        best
+    }
+}
+
+/// Compares two matching `(plugin, handler)` candidates using the deterministic precedence order.
+fn select_higher_precedence_match<'a>(
+    current: Option<(&'a RegisteredPlugin, &'a FileHandlerSpec)>,
+    candidate: (&'a RegisteredPlugin, &'a FileHandlerSpec),
+) -> (&'a RegisteredPlugin, &'a FileHandlerSpec) {
+    let Some(best) = current else {
+        return candidate;
+    };
+    let candidate_ref = HandlerMatchRef {
+        handler: candidate.1,
+        origin: candidate.0.origin,
+        plugin_id: &candidate.0.manifest.id,
+    };
+    let best_ref = HandlerMatchRef {
+        handler: best.1,
+        origin: best.0.origin,
+        plugin_id: &best.0.manifest.id,
+    };
+    if file::is_higher_precedence(candidate_ref, best_ref) {
+        candidate
+    } else {
+        best
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "stratomicon-ruleset"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+stratomicon-library.workspace = true
+
+[lints]
+workspace = true

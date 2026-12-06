@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
+pub use stratomicon_core::{config_value_to_json, json_to_config_value};
 use stratomicon_core::{ConfigScope, ConfigSnapshot, ConfigValue, CoreError};
 
 /// Serializable configuration scope selector targeting a module (`section`) or plugin (`plugin`).
@@ -79,49 +80,6 @@ pub fn config_section_to_json(options: &BTreeMap<String, ConfigValue>) -> JsonVa
     JsonValue::Object(map)
 }
 
-/// Converts a typed [`ConfigValue`] into a JSON scalar or string array.
-#[must_use]
-pub fn config_value_to_json(value: &ConfigValue) -> JsonValue {
-    match value {
-        ConfigValue::Bool(flag) => JsonValue::Bool(*flag),
-        ConfigValue::Integer(number) => JsonValue::from(*number),
-        ConfigValue::String(text) => JsonValue::String(text.clone()),
-        ConfigValue::StringList(items) => JsonValue::Array(
-            items
-                .iter()
-                .map(|item| JsonValue::String(item.clone()))
-                .collect(),
-        ),
-    }
-}
-
-/// Parses a JSON value into a validated [`ConfigValue`].
-///
-/// # Errors
-///
-/// Returns [`CoreError::ConfigInvalidValue`] for unsupported JSON shapes.
-pub fn json_to_config_value(value: &JsonValue) -> Result<ConfigValue, CoreError> {
-    match value {
-        JsonValue::Bool(flag) => Ok(ConfigValue::Bool(*flag)),
-        JsonValue::Number(number) => number
-            .as_i64()
-            .map(ConfigValue::Integer)
-            .ok_or(CoreError::ConfigInvalidValue { line: 1 }),
-        JsonValue::String(text) => Ok(ConfigValue::String(text.clone())),
-        JsonValue::Array(items) => {
-            let mut strings = Vec::with_capacity(items.len());
-            for item in items {
-                let text = item
-                    .as_str()
-                    .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
-                strings.push(text.to_owned());
-            }
-            Ok(ConfigValue::StringList(strings))
-        }
-        JsonValue::Null | JsonValue::Object(_) => Err(CoreError::ConfigInvalidValue { line: 1 }),
-    }
-}
-
 /// Converts a scoped option map into a sorted map of JSON values.
 fn config_section_to_map(options: &BTreeMap<String, ConfigValue>) -> BTreeMap<String, JsonValue> {
     let mut mapped = BTreeMap::new();
@@ -129,4 +87,62 @@ fn config_section_to_map(options: &BTreeMap<String, ConfigValue>) -> BTreeMap<St
         mapped.insert(key.clone(), config_value_to_json(value));
     }
     mapped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_scope_and_value_conversions_round_trip_and_reject_invalid_inputs() {
+        assert_eq!(
+            ConfigScope::try_from(ConfigScopeDto {
+                kind: "module".to_owned(),
+                name: "editor".to_owned(),
+            })
+            .expect("module scope"),
+            ConfigScope::Module("editor".to_owned())
+        );
+        assert_eq!(
+            ConfigScope::try_from(ConfigScopeDto {
+                kind: "section".to_owned(),
+                name: "global".to_owned(),
+            })
+            .expect("section alias"),
+            ConfigScope::Module("global".to_owned())
+        );
+        assert_eq!(
+            ConfigScope::try_from(ConfigScopeDto {
+                kind: "plugin".to_owned(),
+                name: "pdf".to_owned(),
+            })
+            .expect("plugin scope"),
+            ConfigScope::Plugin("pdf".to_owned())
+        );
+        assert!(matches!(
+            ConfigScope::try_from(ConfigScopeDto {
+                kind: "unknown".to_owned(),
+                name: "editor".to_owned(),
+            }),
+            Err(CoreError::ConfigInvalidScope)
+        ));
+
+        let mut section = BTreeMap::new();
+        section.insert("flag".to_owned(), ConfigValue::Bool(true));
+        section.insert("count".to_owned(), ConfigValue::Integer(4));
+        section.insert("label".to_owned(), ConfigValue::String("auto".to_owned()));
+        section.insert(
+            "items".to_owned(),
+            ConfigValue::StringList(vec!["a".to_owned(), "b".to_owned()]),
+        );
+        let json = config_section_to_json(&section);
+        assert_eq!(json["flag"], JsonValue::Bool(true));
+        assert_eq!(json["count"], JsonValue::from(4));
+        assert_eq!(json["label"], JsonValue::String("auto".to_owned()));
+        assert_eq!(
+            json_to_config_value(&json["items"]).expect("string list"),
+            ConfigValue::StringList(vec!["a".to_owned(), "b".to_owned()])
+        );
+        assert!(json_to_config_value(&JsonValue::Null).is_err());
+    }
 }

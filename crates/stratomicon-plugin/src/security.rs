@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{PluginManifest, PluginOrigin, PluginPermission, WasmMode};
+use crate::manifest::types::{PluginManifest, PluginOrigin, PluginPermission, WasmMode};
 
 /// Default maximum input payload passed into a WASM invocation (8 MiB).
 pub const DEFAULT_WASM_MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;

@@ -8,24 +8,26 @@ use std::path::Path;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
-use stratomicon_library::{constant_time_eq_bytes, NomUtcTimestamp};
+use stratomicon_library::{
+    constant_time_eq_bytes, encode_base64, mime_type_for_path, NomUtcTimestamp,
+};
 use stratomicon_plugin::{
     ActivePluginRuleset, ConfigTierPolicy, CorePluginLoadReport, CorePluginWhitelist,
     PluginDescriptor, PluginError, PluginOrigin, PluginPermission,
 };
+use stratomicon_ruleset::{
+    compile as compile_rulesets, CompiledRegistry, RulesetInput, RulesetOrigin,
+};
 
 use crate::api::CoreApi;
-use crate::config::{ConfigDocument, ConfigScope, ConfigStore};
-use crate::config_nom::StoredPluginPolicy;
+use crate::config::{ConfigDocument, ConfigScope, ConfigStore, StoredPluginPolicy};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
-use crate::files::{self, MAX_PLUGIN_ASSET_BYTES};
-use crate::logging::{LogLevel, LogSource, LogSubsystem};
-use crate::logging_store::LogStore;
-use crate::ruleset::{compile as compile_rulesets, CompiledRegistry, RulesetInput, RulesetOrigin};
+use crate::logging::{LogLevel, LogSource, LogStore, LogSubsystem};
 use crate::runtime::{
     RelativeVaultPath, EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY,
 };
+use crate::storage::files::{self, MAX_PLUGIN_ASSET_BYTES};
 
 /// Maximum structured log entries accepted from a single WASM command response.
 const MAX_WASM_LOG_ENTRIES_PER_CALL: usize = 32;
@@ -179,7 +181,7 @@ impl CoreApi {
             asset_relative_path,
             MAX_PLUGIN_ASSET_BYTES,
         )?;
-        let mime_type = files::mime_type_for_path(asset_relative_path);
+        let mime_type = mime_type_for_path(asset_relative_path);
         Ok((bytes, mime_type))
     }
 
@@ -663,7 +665,7 @@ impl CoreApi {
 
         enriched.insert(
             "fileBytesBase64".to_owned(),
-            JsonValue::String(files::encode_base64(&bytes)),
+            JsonValue::String(encode_base64(&bytes)),
         );
         Ok(JsonValue::Object(enriched))
     }
@@ -724,7 +726,7 @@ fn apply_single_wasm_config_mutation(
     let raw_value = object
         .get("value")
         .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
-    let parsed_value = crate::api::config::config_value_from_json(raw_value)?;
+    let parsed_value = crate::config::json_to_config_value(raw_value)?;
     let _ = store.set_option_with_quota(own_scope, key, parsed_value, enforce_external_quota)?;
     Ok(key.to_owned())
 }

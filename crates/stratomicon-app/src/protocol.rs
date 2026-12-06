@@ -10,6 +10,7 @@
 use stratomicon_library::{
     has_unsafe_relative_path_pattern, is_valid_plugin_id, percent_decode_utf8, PercentDecodeError,
 };
+use tauri::http::Response as HttpResponse;
 
 use crate::error::IpcError;
 use crate::ipc::AppState;
@@ -107,10 +108,14 @@ pub fn resolve_protocol_response(state: &AppState, raw_uri_path: &str) -> Protoc
         PluginProtocolRoute::PluginAsset {
             asset_path,
             plugin_id,
-        } => state.read_plugin_asset(&plugin_id, &asset_path),
-        PluginProtocolRoute::VaultFile { relative_path } => {
-            state.read_vault_file_bytes(&relative_path)
-        }
+        } => state
+            .core()
+            .read_plugin_asset(&plugin_id, &asset_path)
+            .map_err(IpcError::from),
+        PluginProtocolRoute::VaultFile { relative_path } => state
+            .core()
+            .read_vault_file_bytes(&relative_path)
+            .map_err(IpcError::from),
     };
 
     match result {
@@ -124,6 +129,37 @@ pub fn resolve_protocol_response(state: &AppState, raw_uri_path: &str) -> Protoc
             content_type: "text/plain; charset=utf-8",
             status_code: status_code_for_ipc_error(&error),
         },
+    }
+}
+
+/// Builds a sanitized HTTP response for a `stratomicon-plugin://` request with validated CORS.
+pub(crate) fn build_plugin_protocol_http_response(
+    state: &AppState,
+    uri_path: &str,
+    raw_origin: Option<&str>,
+) -> HttpResponse<Vec<u8>> {
+    let resolved = resolve_protocol_response(state, uri_path);
+    let mut builder = HttpResponse::builder()
+        .status(resolved.status_code)
+        .header("Content-Type", resolved.content_type)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Vary", "Origin");
+    if let Some(allowed_origin) = allowed_plugin_protocol_origin(raw_origin) {
+        builder = builder.header("Access-Control-Allow-Origin", allowed_origin);
+    }
+    builder
+        .body(resolved.body)
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+}
+
+/// Returns the validated Tauri `WebView` origin permitted to receive CORS headers for
+/// `stratomicon-plugin://` assets, rejecting external web origins.
+fn allowed_plugin_protocol_origin(raw_origin: Option<&str>) -> Option<&'static str> {
+    match raw_origin.map(str::trim) {
+        Some("tauri://localhost") => Some("tauri://localhost"),
+        Some("http://tauri.localhost") => Some("http://tauri.localhost"),
+        Some("https://tauri.localhost") => Some("https://tauri.localhost"),
+        _ => None,
     }
 }
 
@@ -200,6 +236,7 @@ mod tests {
             .join("core");
         let state = AppState::new(RuntimeMode::LocalVault);
         state
+            .core()
             .configure_core_plugins_dir(&core_plugins)
             .expect("core plugins must load");
 
@@ -317,11 +354,12 @@ mod tests {
 
         let state = AppState::new(RuntimeMode::LocalVault);
         let count = state
+            .core()
             .configure_core_plugins_dir(&temp_dir)
             .expect("plugins dir with folder + newer .nomp must load");
         assert_eq!(count, 1);
 
-        let plugins = state.list_plugins().expect("list plugins");
+        let plugins = state.core().list_plugins().expect("list plugins");
         assert_eq!(plugins[0].version, "0.2.0");
         assert_eq!(plugins[0].package_format, "archive");
 
@@ -342,11 +380,12 @@ mod tests {
             .join("core");
         let state = AppState::new(RuntimeMode::LocalVault);
         let count = state
+            .core()
             .configure_core_plugins_dir_excluding(&core_plugins, &["app-*"])
             .expect("core plugins must load with app-* excluded");
         assert!(count >= 1);
 
-        let plugins = state.list_plugins().expect("list plugins");
+        let plugins = state.core().list_plugins().expect("list plugins");
         assert!(!plugins.iter().any(|entry| entry.id.starts_with("app-")));
         assert!(plugins.iter().any(|entry| entry.id == "pdf"));
 
@@ -369,6 +408,7 @@ mod tests {
             .join("core");
         let state = AppState::new(RuntimeMode::LocalVault);
         state
+            .core()
             .configure_core_plugins_dir(&core_plugins)
             .expect("core plugins must load");
 
@@ -393,5 +433,36 @@ mod tests {
             resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
             200
         );
+    }
+
+    #[test]
+    fn plugin_protocol_cors_allows_only_tauri_webview_origins() {
+        assert_eq!(
+            allowed_plugin_protocol_origin(Some("tauri://localhost")),
+            Some("tauri://localhost")
+        );
+        assert_eq!(
+            allowed_plugin_protocol_origin(Some("http://tauri.localhost")),
+            Some("http://tauri.localhost")
+        );
+        assert_eq!(
+            allowed_plugin_protocol_origin(Some("https://tauri.localhost")),
+            Some("https://tauri.localhost")
+        );
+        for blocked in [
+            None,
+            Some(""),
+            Some("*"),
+            Some("null"),
+            Some("https://evil.example"),
+            Some("http://tauri.localhost.evil.com"),
+            Some("http://127.0.0.1:3847"),
+        ] {
+            assert_eq!(
+                allowed_plugin_protocol_origin(blocked),
+                None,
+                "expected CORS rejection for `{blocked:?}`"
+            );
+        }
     }
 }

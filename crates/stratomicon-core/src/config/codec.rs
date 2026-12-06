@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Pure, I/O-free `STRAT-CONFIG 0.8.0` codec, effective-document projection, and structured readers.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use stratomicon_library::nom_base::{
+    parse_nom_base, parse_nom_base_str, serialize_nom_base, ArgumentToken, BlockMember, BlockNode,
+    EntityNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode, NOM_BASE_VERSION,
+};
+use stratomicon_library::{
+    generate_entity_id, is_valid_entity_id, is_valid_sha256_hex, NomUtcTimestamp,
+};
+use stratomicon_plugin::PluginPermission;
+
+use super::types::{
+    ConfigDocument, ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord,
+    MAX_CONFIG_FILE_BYTES,
+};
+use super::validation::{
+    directive_to_scope, is_tier_allowed_for_directive, is_valid_config_key,
+    is_valid_plugin_namespace, parse_config_entity_headers, validate_config_bounds,
+    validate_config_scopes, CONFIG_SPEC_VERSION,
+};
+use crate::error::CoreError;
+
+/// Validated in-memory `STRAT-CONFIG 0.8.0` file backed directly by a lossless `NOM Base 1.0.0` [`FileNode`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoredConfigFile {
+    /// Lossless `NOM Base 1.0.0` AST preserving IDs, timestamps, sub-blocks, and unknown scopes.
+    pub(super) file_node: FileNode,
+    /// Verified tier declared in the file's `tier` direct Entity Field.
+    pub(super) tier: ConfigTier,
+}
+
+impl StoredConfigFile {
+    /// Creates a minimal valid `STRAT-CONFIG 0.8.0` file with zero blocks (`STRAT-CONFIG-014`).
+    #[must_use]
+    pub(crate) fn new_minimal(tier: ConfigTier, now: NomUtcTimestamp) -> Self {
+        let fields = vec![
+            FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord(CONFIG_SPEC_VERSION.to_owned())],
+                name: "config_spec".to_owned(),
+                span: None,
+            },
+            FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord(tier.as_str().to_owned())],
+                name: "tier".to_owned(),
+                span: None,
+            },
+        ];
+        let file_node = FileNode {
+            deleted: Vec::new(),
+            entity: EntityNode {
+                blocks: Vec::new(),
+                directive: "config".to_owned(),
+                fields,
+                id: generate_entity_id(),
+                modified: now,
+                span: None,
+            },
+            nom_version: NOM_BASE_VERSION.to_owned(),
+        };
+        Self { file_node, tier }
+    }
+
+    /// Parses UTF-8 bytes of a `STRAT-CONFIG 0.8.0` `NOM Base 1.0.0` file for read-only loading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when Layer 1 decoding, framing, tier verification, or bounds fail.
+    pub(crate) fn parse_strict_bytes(
+        bytes: &[u8],
+        expected_tier: Option<ConfigTier>,
+    ) -> Result<Self, CoreError> {
+        if bytes.len() > MAX_CONFIG_FILE_BYTES {
+            return Err(CoreError::ConfigFileTooLarge {
+                length: bytes.len(),
+                max_length: MAX_CONFIG_FILE_BYTES,
+            });
+        }
+        let file_node = parse_nom_base(bytes).map_err(map_nom_base_error)?;
+        validate_config_file_node(file_node, expected_tier, false)
+    }
+
+    /// Parses raw `STRAT-CONFIG 0.8.0` text for host `save_raw_config_nom`, rejecting duplicate scopes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on Layer 1 syntax, framing, duplicate scope, tier, or bound violations.
+    pub(crate) fn parse_strict_raw(
+        source: &str,
+        expected_tier: Option<ConfigTier>,
+    ) -> Result<Self, CoreError> {
+        if source.len() > MAX_CONFIG_FILE_BYTES {
+            return Err(CoreError::ConfigFileTooLarge {
+                length: source.len(),
+                max_length: MAX_CONFIG_FILE_BYTES,
+            });
+        }
+        let file_node = parse_nom_base_str(source).map_err(map_nom_base_error)?;
+        validate_config_file_node(file_node, expected_tier, true)
+    }
+
+    /// Reads structured per-plugin policy entries from the `plugins` Top-Level Block.
+    #[must_use]
+    pub(crate) fn read_plugin_policies(&self) -> BTreeMap<String, StoredPluginPolicy> {
+        let mut policies = BTreeMap::new();
+        for block in self.blocks_for_directive("plugins") {
+            collect_plugin_policy_sub_blocks(block, &mut policies);
+        }
+        policies
+    }
+
+    /// Reads the ordered vault list and optional `active_id` from the `vaults` Top-Level Block.
+    #[must_use]
+    pub(crate) fn read_vault_entries(&self) -> (Option<String>, Vec<StoredVaultRecord>) {
+        let mut active_id: Option<String> = None;
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for block in self.blocks_for_directive("vaults") {
+            collect_vault_entries_from_block(block, &mut active_id, &mut records, &mut seen);
+        }
+
+        if let Some(ref saved) = active_id {
+            if !records.iter().any(|entry| entry.id == *saved) {
+                active_id = None;
+            }
+        }
+        (active_id, records)
+    }
+
+    /// Serializes this [`StoredConfigFile`] into canonical `NOM Base 1.0.0` UTF-8 (`NOM-SER-002`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when serialization fails or output exceeds `MAX_CONFIG_FILE_BYTES`.
+    pub(crate) fn to_canonical_nom(&self) -> Result<String, CoreError> {
+        let rendered = serialize_nom_base(&self.file_node).map_err(map_nom_base_error)?;
+        if rendered.len() > MAX_CONFIG_FILE_BYTES {
+            return Err(CoreError::ConfigFileTooLarge {
+                length: rendered.len(),
+                max_length: MAX_CONFIG_FILE_BYTES,
+            });
+        }
+        Ok(rendered)
+    }
+
+    /// Resolves this file overlaid onto built-in Core defaults into a flat [`ConfigDocument`].
+    #[must_use]
+    pub(crate) fn to_effective_document(&self) -> ConfigDocument {
+        let mut document = ConfigDocument::with_defaults();
+        let folded_blocks = self.ordered_scope_blocks_folded();
+
+        for (directive, blocks) in folded_blocks {
+            if !is_tier_allowed_for_directive(self.tier, &directive) {
+                continue;
+            }
+            let Some(scope) = directive_to_scope(&directive) else {
+                continue;
+            };
+            apply_folded_blocks_to_document(&mut document, &scope, &directive, &blocks);
+        }
+        document
+    }
+
+    /// Returns all Top-Level Blocks matching `directive` in ascending `(modified, canonical_bytes)` order.
+    fn blocks_for_directive(&self, directive: &str) -> Vec<&BlockNode> {
+        let mut matched: Vec<&BlockNode> = self
+            .file_node
+            .entity
+            .blocks
+            .iter()
+            .filter(|block| block.directive == directive)
+            .collect();
+        matched.sort_by(|left, right| compare_duplicate_scope_blocks(left, right));
+        matched
+    }
+
+    /// Groups all Top-Level Blocks by `<scope_directive>`, each sorted for deterministic duplicate folding.
+    fn ordered_scope_blocks_folded(&self) -> BTreeMap<String, Vec<&BlockNode>> {
+        let mut grouped: BTreeMap<String, Vec<&BlockNode>> = BTreeMap::new();
+        for block in &self.file_node.entity.blocks {
+            grouped
+                .entry(block.directive.clone())
+                .or_default()
+                .push(block);
+        }
+        for blocks in grouped.values_mut() {
+            if blocks.len() > 1 {
+                blocks.sort_by(|left, right| compare_duplicate_scope_blocks(left, right));
+            }
+        }
+        grouped
+    }
+}
+
+/// Returns true when raw bytes begin with a `NOM 1.0.0` header (after optional blank lines and `#` comments).
+#[must_use]
+pub(crate) fn looks_like_nom_base_file(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        return trimmed.starts_with("NOM ") || trimmed.starts_with("NOM\t") || trimmed == "NOM";
+    }
+    false
+}
+
+/// Orders duplicate Top-Level Blocks sharing the same `<scope_directive>` per `NOM-SYNC-013`.
+pub(super) fn compare_duplicate_scope_blocks(left: &BlockNode, right: &BlockNode) -> Ordering {
+    left.modified
+        .cmp(&right.modified)
+        .then_with(|| left.id.as_bytes().cmp(right.id.as_bytes()))
+}
+
+/// Maps a Layer 1 [`NomBaseError`] onto the corresponding [`CoreError`].
+pub(super) fn map_nom_base_error(error: NomBaseError) -> CoreError {
+    match error.code {
+        NomBaseErrorCode::UnterminatedString => {
+            CoreError::ConfigUnterminatedString { line: error.line }
+        }
+        NomBaseErrorCode::InvalidEscapeSequence => {
+            CoreError::ConfigInvalidEscape { line: error.line }
+        }
+        NomBaseErrorCode::LimitExceeded => CoreError::ConfigValueTooLarge {
+            length: MAX_CONFIG_FILE_BYTES + 1,
+            max_length: MAX_CONFIG_FILE_BYTES,
+        },
+        NomBaseErrorCode::InvalidDirectiveName | NomBaseErrorCode::InvalidIdentifier => {
+            CoreError::ConfigInvalidScope
+        }
+        NomBaseErrorCode::InvalidTimestamp
+        | NomBaseErrorCode::MissingDirectiveArgument
+        | NomBaseErrorCode::UnsupportedVersion => {
+            CoreError::ConfigInvalidValue { line: error.line }
+        }
+        NomBaseErrorCode::DuplicateIdentifier
+        | NomBaseErrorCode::InvalidBlockHeader
+        | NomBaseErrorCode::InvalidStructure
+        | NomBaseErrorCode::MissingVersionHeader
+        | NomBaseErrorCode::UnclosedBlock
+        | NomBaseErrorCode::UnexpectedToken => {
+            CoreError::ConfigUnexpectedToken { line: error.line }
+        }
+    }
+}
+
+/// Projects one folded scope directive's blocks onto `document`.
+fn apply_folded_blocks_to_document(
+    document: &mut ConfigDocument,
+    scope: &ConfigScope,
+    directive: &str,
+    blocks: &[&BlockNode],
+) {
+    match directive {
+        "file-handling" => {
+            for block in blocks {
+                project_file_handling_block(document, scope, block);
+            }
+        }
+        "plugins" => {
+            let mut policies = BTreeMap::new();
+            for block in blocks {
+                project_scalar_fields(document, scope, block);
+                collect_plugin_policy_sub_blocks(block, &mut policies);
+            }
+            let disabled: Vec<String> = policies
+                .iter()
+                .filter(|(_, policy)| policy.enabled == Some(false))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let approved: Vec<String> = policies
+                .iter()
+                .filter(|(_, policy)| policy.wasm_approved)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let _ = document.set(scope.clone(), "disabled", ConfigValue::StringList(disabled));
+            let _ = document.set(
+                scope.clone(),
+                "approved_external_wasm",
+                ConfigValue::StringList(approved),
+            );
+        }
+        "vaults" => {
+            let mut active_id = None;
+            let mut records = Vec::new();
+            let mut seen = BTreeSet::new();
+            for block in blocks {
+                collect_vault_entries_from_block(block, &mut active_id, &mut records, &mut seen);
+            }
+            let mut ids = Vec::with_capacity(records.len());
+            for record in records {
+                ids.push(record.id.clone());
+                let _ = document.set(scope.clone(), &record.id, ConfigValue::String(record.path));
+            }
+            let _ = document.set(scope.clone(), "vault_ids", ConfigValue::StringList(ids));
+            if let Some(active) = active_id {
+                let _ = document.set(scope.clone(), "active_id", ConfigValue::String(active));
+            }
+        }
+        _ => {
+            for block in blocks {
+                project_scalar_fields(document, scope, block);
+            }
+        }
+    }
+}
+
+/// Applies fields from one `plugin <id>` sub-block onto `entry`.
+fn apply_plugin_sub_block_fields(sub: &BlockNode, entry: &mut StoredPluginPolicy) {
+    for member in &sub.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
+        let Some(first) = field.arguments.first() else {
+            continue;
+        };
+        match field.name.as_str() {
+            "approved_permissions" => {
+                let mut collected = BTreeSet::new();
+                for arg in &field.arguments {
+                    if let ArgumentToken::BareWord(raw) = arg {
+                        if PluginPermission::from_str_name(raw)
+                            .is_some_and(PluginPermission::is_host_privileged)
+                        {
+                            collected.insert(raw.clone());
+                        }
+                    }
+                }
+                entry.approved_permissions = collected.into_iter().collect();
+            }
+            "enabled" => {
+                if let ArgumentToken::BareWord(raw) = first {
+                    if let Ok(flag) = raw.parse::<bool>() {
+                        entry.enabled = Some(flag);
+                    }
+                }
+            }
+            "permissions_approved_at" => {
+                if let ArgumentToken::BareWord(raw) = first {
+                    entry.permissions_approved_at = NomUtcTimestamp::parse_strict(raw);
+                }
+            }
+            "permissions_sha256" => {
+                if let ArgumentToken::QuotedString(hex) = first {
+                    if is_valid_sha256_hex(hex) {
+                        entry.permissions_sha256 = Some(hex.clone());
+                    }
+                }
+            }
+            "wasm_approved" => {
+                if let ArgumentToken::BareWord(raw) = first {
+                    if let Ok(flag) = raw.parse::<bool>() {
+                        entry.wasm_approved = flag;
+                    }
+                }
+            }
+            "wasm_sha256" => {
+                if let ArgumentToken::QuotedString(hex) = first {
+                    if is_valid_sha256_hex(hex) {
+                        entry.wasm_sha256 = Some(hex.clone());
+                    }
+                }
+            }
+            "wasm_approved_at" => {
+                if let ArgumentToken::BareWord(raw) = first {
+                    entry.wasm_approved_at = NomUtcTimestamp::parse_strict(raw);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extracts `plugin <id>` sub-blocks from a `plugins` Top-Level Block.
+fn collect_plugin_policy_sub_blocks(
+    block: &BlockNode,
+    policies: &mut BTreeMap<String, StoredPluginPolicy>,
+) {
+    for member in &block.children {
+        let BlockMember::SubBlock(sub) = member else {
+            continue;
+        };
+        if sub.directive != "plugin" || !is_valid_plugin_namespace(&sub.id) {
+            continue;
+        }
+        let entry = policies.entry(sub.id.clone()).or_default();
+        apply_plugin_sub_block_fields(sub, entry);
+    }
+}
+
+/// Extracts `active_id` and ordered `vault <id> { path "..." }` entries from a `vaults` block.
+fn collect_vault_entries_from_block(
+    block: &BlockNode,
+    active_id: &mut Option<String>,
+    records: &mut Vec<StoredVaultRecord>,
+    seen: &mut BTreeSet<String>,
+) {
+    for member in &block.children {
+        match member {
+            BlockMember::Field(field) if field.name == "active_id" => {
+                if let Some(first) = field.arguments.first() {
+                    let candidate = first.as_str();
+                    if is_valid_entity_id(candidate) || is_valid_config_key(candidate) {
+                        *active_id = Some(candidate.to_owned());
+                    }
+                }
+            }
+            BlockMember::SubBlock(sub) if sub.directive == "vault" => {
+                let path = sub.children.iter().find_map(|child| match child {
+                    BlockMember::Field(field) if field.name == "path" => {
+                        match field.arguments.first() {
+                            Some(ArgumentToken::QuotedString(text)) => Some(text.clone()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+                if let Some(vault_path) = path {
+                    if seen.insert(sub.id.clone()) {
+                        records.push(StoredVaultRecord {
+                            id: sub.id.clone(),
+                            path: vault_path,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parses a `NOM Base 1.0.0` [`FieldNode`] into a typed [`ConfigValue`].
+fn parse_field_to_config_value(field: &FieldNode) -> Option<ConfigValue> {
+    if field.arguments.len() > 1 {
+        let mut items = Vec::with_capacity(field.arguments.len());
+        for token in &field.arguments {
+            items.push(token.as_str().to_owned());
+        }
+        return Some(ConfigValue::StringList(items));
+    }
+    let first = field.arguments.first()?;
+    match first {
+        ArgumentToken::QuotedString(text) => Some(ConfigValue::String(text.clone())),
+        ArgumentToken::BareWord(raw) => {
+            if raw == "true" {
+                Some(ConfigValue::Bool(true))
+            } else if raw == "false" {
+                Some(ConfigValue::Bool(false))
+            } else if let Ok(number) = raw.parse::<i64>() {
+                Some(ConfigValue::Integer(number))
+            } else {
+                Some(ConfigValue::String(raw.clone()))
+            }
+        }
+    }
+}
+
+/// Projects `file-handling` `handler <ext>` sub-blocks into flat `ConfigDocument` override strings.
+fn project_file_handling_block(
+    document: &mut ConfigDocument,
+    scope: &ConfigScope,
+    block: &BlockNode,
+) {
+    for member in &block.children {
+        let BlockMember::SubBlock(sub) = member else {
+            continue;
+        };
+        if sub.directive != "handler" {
+            continue;
+        }
+        let action = sub.children.iter().find_map(|child| match child {
+            BlockMember::Field(field) if field.name == "action" => {
+                field.arguments.first().map(ArgumentToken::as_str)
+            }
+            _ => None,
+        });
+        let plugin_id = sub.children.iter().find_map(|child| match child {
+            BlockMember::Field(field) if field.name == "plugin_id" => {
+                field.arguments.first().map(ArgumentToken::as_str)
+            }
+            _ => None,
+        });
+        let projected = match (action, plugin_id) {
+            (Some("external"), None) => Some("external".to_owned()),
+            (Some("none"), None) => Some("none".to_owned()),
+            (Some("plugin"), Some(id)) if is_valid_plugin_namespace(id) => {
+                Some(format!("plugin:{id}"))
+            }
+            _ => None,
+        };
+        if let Some(value) = projected {
+            let _ = document.set(scope.clone(), &sub.id, ConfigValue::String(value));
+        }
+    }
+}
+
+/// Projects direct scalar/list Fields of `block` into `document`.
+fn project_scalar_fields(document: &mut ConfigDocument, scope: &ConfigScope, block: &BlockNode) {
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
+        if let Some(value) = parse_field_to_config_value(field) {
+            let _ = document.set(scope.clone(), &field.name, value);
+        }
+    }
+}
+
+/// Validates a decoded `NOM Base 1.0.0` [`FileNode`] against `STRAT-CONFIG 0.8.0` framing and bounds.
+fn validate_config_file_node(
+    file_node: FileNode,
+    expected_tier: Option<ConfigTier>,
+    reject_duplicate_scopes: bool,
+) -> Result<StoredConfigFile, CoreError> {
+    if file_node.entity.directive != "config" {
+        return Err(CoreError::ConfigInvalidScope);
+    }
+
+    let (tier, vault_id) = parse_config_entity_headers(&file_node.entity.fields)?;
+    if let Some(required_tier) = expected_tier {
+        if tier != required_tier {
+            return Err(CoreError::ConfigInvalidScope);
+        }
+    }
+    if vault_id.is_some() && tier != ConfigTier::VaultLocal {
+        return Err(CoreError::ConfigInvalidValue { line: 1 });
+    }
+
+    validate_config_scopes(&file_node.entity.blocks, reject_duplicate_scopes)?;
+    validate_config_bounds(&file_node)?;
+    Ok(StoredConfigFile { file_node, tier })
+}

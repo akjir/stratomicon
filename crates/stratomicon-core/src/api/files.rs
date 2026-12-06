@@ -6,24 +6,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use stratomicon_library::{encode_base64, mime_type_for_path};
 use stratomicon_plugin::{
     FileClassifier, FileDispatchResult, PluginPermission, PluginRegistry, ResolvedSyncRules,
     KNOWN_HANDLED_EXTENSIONS,
 };
+use stratomicon_ruleset::CompiledRegistry;
 
 use crate::api::CoreApi;
 use crate::config::{ConfigScope, ConfigValue};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
-use crate::files::{
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::nom::IndexStats;
+use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::storage::files::{
     self, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,
     RawTextFileDetail, VaultBinaryFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
 };
-use crate::logging::{LogLevel, LogSource, LogSubsystem};
-use crate::model::IndexStats;
-use crate::ruleset::CompiledRegistry;
-use crate::runtime::{RelativeNomPath, RelativeVaultPath};
-use crate::vault::VaultService;
+use crate::storage::vault::VaultService;
 
 /// Handler value clearing an explicit extension override so automatic default routing applies.
 const FILE_HANDLER_AUTO: &str = "auto";
@@ -186,8 +187,8 @@ impl CoreApi {
 
     /// Moves or renames any `.nom` or non-`.nom` vault file inside the open vault.
     ///
-    /// Canonical `.nom` files preserve their stable document ID and update the `SQLite` index via
-    /// [`Self::move_document`]. Cross-kind moves between `.nom` and non-`.nom` extensions are rejected.
+    /// Canonical `.nom` files preserve their stable entity ID and update the `SQLite` index via
+    /// [`Self::move_entity`]. Cross-kind moves between `.nom` and non-`.nom` extensions are rejected.
     ///
     /// # Errors
     ///
@@ -454,7 +455,7 @@ impl CoreApi {
         let validated = RelativeVaultPath::parse(relative_path)?;
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         Ok(VaultBinaryFile {
-            bytes_base64: files::encode_base64(&bytes),
+            bytes_base64: encode_base64(&bytes),
             file_name: files::extract_file_name(validated.as_str()),
             mime_type: mime_type.to_owned(),
             relative_path: validated.as_str().to_owned(),
@@ -476,7 +477,7 @@ impl CoreApi {
         let absolute_path =
             files::resolve_contained_vault_file(vault.root_directory(), &validated)?;
         let bytes = files::read_bounded_bytes(&absolute_path, MAX_VAULT_BINARY_BYTES)?;
-        Ok((bytes, files::mime_type_for_path(validated.as_str())))
+        Ok((bytes, mime_type_for_path(validated.as_str())))
     }
 
     /// Resolves and verifies the canonical on-disk path of an existing vault file for OS external open.

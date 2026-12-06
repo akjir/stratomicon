@@ -5,12 +5,12 @@
 //! Introspection methods on [`CoreApi`].
 
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseError};
-
-use crate::api::CoreApi;
-use crate::ruleset::{
+use stratomicon_ruleset::{
     check_ruleset, compile, validate, CompileError, CompileErrorCode, CompiledRegistry,
     RulesetInput, RulesetOrigin, ValidationReport, MAX_ACTIVE_RULESETS,
 };
+
+use crate::api::CoreApi;
 
 impl CoreApi {
     /// Performs an isolated authoring check on a raw `NOM 1.0.0` `ruleset` string without activating it

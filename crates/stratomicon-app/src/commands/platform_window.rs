@@ -51,7 +51,7 @@ pub(crate) async fn open_file_externally(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let absolute_path = state.resolve_vault_file_path(&relative_path)?;
+    let absolute_path = state.core().resolve_vault_file_path(&relative_path)?;
     let outcome = platform_os::open_path_externally(&app_handle, &absolute_path);
     record_external_open_log(state.inner(), "transport.open_file_externally", &outcome);
     outcome?;
@@ -131,7 +131,7 @@ pub(crate) async fn reveal_file_in_explorer(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let absolute_path = state.resolve_vault_file_path(&relative_path)?;
+    let absolute_path = state.core().resolve_vault_file_path(&relative_path)?;
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         platform_os::reveal_file_in_explorer(&app_handle, &absolute_path)
     })
@@ -150,7 +150,7 @@ pub(crate) async fn reveal_vault_in_explorer(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let directory = state.resolve_vault_directory_path(&vault_id)?;
+    let directory = state.core().resolve_vault_directory_path(&vault_id)?;
     let outcome = platform_os::reveal_directory_in_explorer(&app_handle, &directory);
     record_external_open_log(
         state.inner(),
@@ -289,6 +289,7 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
 fn configured_window_frame_mode(state: &AppState) -> &'static str {
     let app_scope = ConfigScope::Module("app".to_owned());
     match state
+        .core()
         .get_config_option(&app_scope, "window_frame")
         .ok()
         .flatten()
@@ -310,11 +311,13 @@ fn record_external_open_log(state: &AppState, event: &str, outcome: &Result<(), 
     match outcome {
         Ok(()) => {
             fields.insert("outcome".to_owned(), "ok".to_owned());
-            let _ = state.log_event("info", "transport", event, &fields, None);
+            let _ = state
+                .core()
+                .log_event("info", "transport", event, &fields, None);
         }
         Err(error) => {
             fields.insert("outcome".to_owned(), error.code().to_owned());
-            let _ = state.log_event(
+            let _ = state.core().log_event(
                 "warn",
                 "transport",
                 event,

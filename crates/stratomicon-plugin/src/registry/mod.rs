@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Runtime plugin discovery (equal unpacked directories and `.nomp` ZIP archives),
+//! `SemVer` 2.0.0 version precedence, deterministic file-handler routing, bounded asset reading,
+//! and sandboxed command/hook invocation.
+//!
+//! # Package Version and Format Precedence
+//!
+//! When multiple packages inside the same plugin directory declare the same `plugin_id`:
+//! 1. Highest `SemVer` 2.0.0 `version` wins regardless of whether it is a directory or `.nomp` archive.
+//! 2. On equal `SemVer`, an unpacked directory takes precedence over a `.nomp` archive.
+//! 3. Ambiguous ties at the winning `(version, format)` pair return [`PluginError::DuplicatePluginId`].
+//!
+//! # File Handler Precedence Rule
+//!
+//! When multiple registered plugins match a vault file (by lowercase extension or MIME type),
+//! [`PluginRegistry::resolve_file_handler`] picks the winner deterministically by:
+//! 1. Highest numeric `priority` declared in `file_handler`.
+//! 2. `PluginOrigin::Core` over `PluginOrigin::External` on equal priority (prevents silent
+//!    hijacking of core handlers by untrusted external plugins).
+//! 3. Lexicographically smallest `plugin_id` as the final deterministic tie-breaker.
+
+mod assets;
+mod discovery;
+mod dispatch;
+pub(crate) mod types;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::Value as JsonValue;
+
+use crate::error::PluginError;
+use crate::manifest::types::{ConfigTierPolicy, PluginManifest, PluginOrigin, PluginPermission};
+use crate::package::whitelist::{CorePluginLoadReport, CorePluginWhitelist};
+use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
+use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
+use crate::security::PluginTrustPolicy;
+use crate::sync_contract::{ResolvedSyncRules, SyncDecision, SyncHookContext};
+use crate::wasm_runtime::{self, WasmEngine, WasmPluginInfo};
+
+pub use self::types::{
+    ActiveCoreVaultSeed, ActivePluginRuleset, PluginDescriptor, StagedExternalPlugins,
+    MAX_REGISTERED_PLUGINS,
+};
+
+use self::types::RegisteredPlugin;
+
+/// Central registry managing Core and External runtime plugins, trust policy, assets, and WASM calls.
+pub struct PluginRegistry {
+    engine: Arc<dyn WasmEngine>,
+    plugins: BTreeMap<String, RegisteredPlugin>,
+    policy: PluginTrustPolicy,
+}
+
+impl PluginRegistry {
+    /// Creates an empty plugin registry using the default sandboxed [`WasmEngine`].
+    #[must_use]
+    pub fn new(policy: PluginTrustPolicy) -> Self {
+        Self::with_engine(policy, wasm_runtime::default_wasm_engine())
+    }
+
+    /// Creates an empty plugin registry backed by a custom [`WasmEngine`] (for tests or alternate runtimes).
+    #[must_use]
+    pub fn with_engine(policy: PluginTrustPolicy, engine: Arc<dyn WasmEngine>) -> Self {
+        Self {
+            engine,
+            plugins: BTreeMap::new(),
+            policy,
+        }
+    }
+
+    /// Returns a sorted deduplicated list of normalized non-`.nom` extensions declared by active plugins.
+    #[must_use]
+    pub fn active_file_handler_extensions(&self) -> Vec<String> {
+        dispatch::active_file_handler_extensions(&self.plugins, &self.policy)
+    }
+
+    /// Atomically replaces all [`PluginOrigin::External`] entries with previously staged winners.
+    pub fn apply_staged_external_plugins(&mut self, staged: StagedExternalPlugins) {
+        self.clear_origin(PluginOrigin::External);
+        for entry in staged.entries {
+            self.plugins.insert(entry.manifest.id.clone(), entry);
+        }
+    }
+
+    /// Returns all declared and currently approved desktop host permissions for `plugin_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`] or [`PluginError::PluginDisabled`] when inactive.
+    pub fn approved_host_permissions_for_active(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<PluginPermission>, PluginError> {
+        let entry = dispatch::require_active_plugin(&self.plugins, &self.policy, plugin_id)?;
+        Ok(dispatch::effective_approved_host_permissions(
+            &self.policy,
+            entry,
+        ))
+    }
+
+    /// Removes all plugins with the specified [`PluginOrigin`] (used when switching vaults).
+    pub fn clear_origin(&mut self, origin: PluginOrigin) {
+        self.plugins.retain(|_, plugin| plugin.origin != origin);
+    }
+
+    /// Returns true when `plugin_id` is currently registered in this registry.
+    #[must_use]
+    pub fn contains_plugin(&self, plugin_id: &str) -> bool {
+        self.plugins.contains_key(plugin_id)
+    }
+
+    /// Returns true when at least one currently active plugin handles normalized `extension`.
+    #[must_use]
+    pub fn has_active_file_handler_for_extension(&self, extension: &str) -> bool {
+        dispatch::has_active_file_handler_for_extension(&self.plugins, &self.policy, extension)
+    }
+
+    /// Returns true when `plugin_id` is active, declares `permission`, and has explicit host approval
+    /// when `permission` is desktop host-privileged (`system_fs:*` or `os:launch`).
+    #[must_use]
+    pub fn has_approved_host_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> bool {
+        self.has_permission(plugin_id, permission)
+            && self
+                .policy
+                .is_host_permission_approved(plugin_id, permission)
+    }
+
+    /// Returns true when at least one registered plugin has `origin`.
+    #[must_use]
+    pub fn has_origin(&self, origin: PluginOrigin) -> bool {
+        self.plugins.values().any(|entry| entry.origin == origin)
+    }
+
+    /// Returns true when the active registered plugin `plugin_id` declares `permission`.
+    #[must_use]
+    pub fn has_permission(&self, plugin_id: &str, permission: PluginPermission) -> bool {
+        self.plugins.get(plugin_id).is_some_and(|entry| {
+            dispatch::is_entry_active(&self.policy, entry)
+                && entry.manifest.has_permission(permission)
+        })
+    }
+
+    /// Queries `stratomicon_plugin_info` from an active registered plugin's sandboxed WASM module.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin is missing, disabled, WASM is disallowed, or execution fails.
+    pub fn inspect_wasm_plugin_info(&self, plugin_id: &str) -> Result<WasmPluginInfo, PluginError> {
+        dispatch::inspect_wasm_plugin_info(
+            &self.plugins,
+            &self.policy,
+            self.engine.as_ref(),
+            plugin_id,
+        )
+    }
+
+    /// Executes a declared WASM command on `plugin_id` under active trust policy and sandbox limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin or command is missing, disabled, policy denies WASM,
+    /// the `.wasm` artifact is absent, or sandboxed execution fails.
+    pub fn invoke_command(
+        &self,
+        plugin_id: &str,
+        command: &str,
+        payload: &JsonValue,
+    ) -> Result<JsonValue, PluginError> {
+        dispatch::invoke_command(
+            &self.plugins,
+            &self.policy,
+            self.engine.as_ref(),
+            plugin_id,
+            command,
+            payload,
+        )
+    }
+
+    /// Executes a declared programmatic sync hook (`on_file_read`, `on_external_change`, `on_sync_conflict`)
+    /// on `plugin_id` under active trust policy and sandbox limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin is disabled, lacks `sync:rules`, does not declare
+    /// the hook, policy denies WASM, or sandboxed execution fails.
+    pub fn invoke_sync_hook(
+        &self,
+        plugin_id: &str,
+        context: &SyncHookContext,
+    ) -> Result<SyncDecision, PluginError> {
+        dispatch::invoke_sync_hook(
+            &self.plugins,
+            &self.policy,
+            self.engine.as_ref(),
+            plugin_id,
+            context,
+        )
+    }
+
+    /// Returns true when `plugin_id` is registered with verified [`PluginOrigin::Core`] provenance.
+    #[must_use]
+    pub fn is_core_plugin(&self, plugin_id: &str) -> bool {
+        self.plugins
+            .get(plugin_id)
+            .is_some_and(|entry| entry.origin == PluginOrigin::Core)
+    }
+
+    /// Returns true when `plugin_id` is registered and currently active under policy.
+    #[must_use]
+    pub fn is_plugin_active(&self, plugin_id: &str) -> bool {
+        self.plugins
+            .get(plugin_id)
+            .is_some_and(|entry| dispatch::is_entry_active(&self.policy, entry))
+    }
+
+    /// Returns a deterministic sorted list of all loaded plugins with risk, format, and policy metadata.
+    #[must_use]
+    pub fn list_plugins(&self) -> Vec<PluginDescriptor> {
+        self.plugins
+            .values()
+            .map(|entry| dispatch::describe_plugin(&self.policy, entry))
+            .collect()
+    }
+
+    /// Scans `directory` for Core plugin folders and `.nomp` archives and loads winning versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when reading manifests, validating archives/paths, or resolving fails.
+    pub fn load_core_plugins_dir(&mut self, directory: &Path) -> Result<usize, PluginError> {
+        self.load_core_plugins_dir_excluding(directory, &[])
+    }
+
+    /// Scans `directory` for Core plugin folders and `.nomp` archives, skipping any plugin ID in `excluded_ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when reading manifests, validating archives/paths, or resolving fails.
+    pub fn load_core_plugins_dir_excluding(
+        &mut self,
+        directory: &Path,
+        excluded_ids: &[&str],
+    ) -> Result<usize, PluginError> {
+        discovery::load_plugins_from_dir(
+            &mut self.plugins,
+            directory,
+            PluginOrigin::Core,
+            excluded_ids,
+        )
+    }
+
+    /// Scans `directory` for Core plugin packages and loads only candidates verified against `whitelist`.
+    ///
+    /// Unwhitelisted or hash-mismatched Core plugin candidates are rejected fail-closed and recorded
+    /// in [`CorePluginLoadReport::rejected`] while valid whitelisted Core plugins continue loading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when directory scanning, manifest parsing, archive validation,
+    /// duplicate resolution, or registry capacity bounds fail.
+    pub fn load_core_plugins_dir_verified(
+        &mut self,
+        directory: &Path,
+        whitelist: &CorePluginWhitelist,
+        excluded_ids: &[&str],
+    ) -> Result<CorePluginLoadReport, PluginError> {
+        discovery::load_core_plugins_dir_verified(
+            &mut self.plugins,
+            directory,
+            whitelist,
+            excluded_ids,
+        )
+    }
+
+    /// Scans a vault's external plugins directory (for example `.stratomicon/plugins/`) for folders
+    /// and `.nomp` archives and loads winning versions.
+    ///
+    /// Missing directories are treated as zero external plugins rather than an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when a manifest or archive fails parsing, security validation, or registration.
+    pub fn load_external_plugins_dir(&mut self, directory: &Path) -> Result<usize, PluginError> {
+        if !directory.exists() {
+            return Ok(0);
+        }
+        discovery::load_plugins_from_dir(&mut self.plugins, directory, PluginOrigin::External, &[])
+    }
+
+    /// Returns all currently active plugins declaring a file handler for `extension`, sorted in
+    /// deterministic precedence order (`priority` descending, `Core` before `External`, `plugin_id` ascending).
+    #[must_use]
+    pub fn matching_file_handlers_for_extension(
+        &self,
+        extension: &str,
+    ) -> Vec<FileHandlerCandidate> {
+        dispatch::matching_file_handlers_for_extension(&self.plugins, &self.policy, extension)
+    }
+
+    /// Returns the declared [`ConfigTierPolicy`] for `<plugin_id>_<section>`, defaulting to `Portable` (`STRAT-PLUGIN-015`).
+    #[must_use]
+    pub fn plugin_config_tier_policy(&self, plugin_id: &str, section: &str) -> ConfigTierPolicy {
+        let Some(entry) = self.plugins.get(plugin_id) else {
+            return ConfigTierPolicy::Portable;
+        };
+        entry
+            .manifest
+            .config_sections
+            .iter()
+            .find(|spec| spec.section == section)
+            .map_or(ConfigTierPolicy::Portable, |spec| spec.tier_policy)
+    }
+
+    /// Returns a read-only reference to the active [`PluginTrustPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> &PluginTrustPolicy {
+        &self.policy
+    }
+
+    /// Returns a mutable reference to the active [`PluginTrustPolicy`].
+    pub fn policy_mut(&mut self) -> &mut PluginTrustPolicy {
+        &mut self.policy
+    }
+
+    /// Scans `directory` and stages validated external plugins without mutating this registry,
+    /// allowing callers to commit or roll back atomically alongside policy persistence.
+    ///
+    /// Missing directories stage zero external plugins rather than failing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when a manifest, archive, origin rule, duplicate Core ID check,
+    /// or registry capacity bound fails.
+    pub fn prepare_external_plugins_reload(
+        &self,
+        directory: &Path,
+    ) -> Result<StagedExternalPlugins, PluginError> {
+        discovery::prepare_external_plugins_reload(&self.plugins, directory)
+    }
+
+    /// Reads all starter vault seed `.nom` files declared by active [`PluginOrigin::Core`] plugins (`STRAT-PLUGIN-019`).
+    ///
+    /// Returns results in deterministic ascending `(plugin_id, target)` order and strictly excludes
+    /// disabled or non-Core plugins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when reading or UTF-8-decoding a declared seed file fails.
+    pub fn read_active_core_vault_seeds(&self) -> Result<Vec<ActiveCoreVaultSeed>, PluginError> {
+        let mut collected = Vec::new();
+        for entry in self.plugins.values() {
+            if entry.origin != PluginOrigin::Core
+                || !dispatch::is_entry_active(&self.policy, entry)
+                || entry.manifest.vault_seeds.is_empty()
+            {
+                continue;
+            }
+            assets::collect_entry_vault_seeds(entry, &mut collected)?;
+        }
+        Ok(collected)
+    }
+
+    /// Reads all `STRAT-RULESET 0.5.0` `.nom` files declared by currently active plugins (`STRAT-PLUGIN-014`).
+    ///
+    /// Returns results in deterministic ascending `(plugin_id, path)` order and strictly excludes
+    /// disabled, external-blocked, or WASM-blocked plugins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when reading or decoding a declared ruleset file fails.
+    pub fn read_active_plugin_rulesets(&self) -> Result<Vec<ActivePluginRuleset>, PluginError> {
+        let mut collected = Vec::new();
+        for entry in self.plugins.values() {
+            if !dispatch::is_entry_active(&self.policy, entry) || entry.manifest.rulesets.is_empty()
+            {
+                continue;
+            }
+            assets::collect_entry_rulesets(entry, &mut collected)?;
+        }
+        Ok(collected)
+    }
+
+    /// Reads a validated read-only plugin UI asset directly from either a directory or `.nomp` archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin is unknown or disabled, the path attempts traversal
+    /// or symlink escape, the target file is missing, or the asset exceeds `max_bytes`.
+    pub fn read_plugin_asset(
+        &self,
+        plugin_id: &str,
+        raw_asset_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, PluginError> {
+        let entry = dispatch::require_active_plugin(&self.plugins, &self.policy, plugin_id)?;
+        entry.package_source.read_file(raw_asset_path, max_bytes)
+    }
+
+    /// Attaches an in-memory `STRAT-RULESET 0.5.0` `.nom` source to an inline-registered plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when `plugin_id` is absent, `path` is not declared in its manifest,
+    /// or `raw_nom` exceeds [`crate::manifest::types::MAX_RULESET_FILE_BYTES`].
+    pub fn register_inline_ruleset(
+        &mut self,
+        plugin_id: &str,
+        path: &str,
+        raw_nom: String,
+    ) -> Result<(), PluginError> {
+        assets::register_inline_ruleset(&mut self.plugins, plugin_id, path, raw_nom)
+    }
+
+    /// Attaches an in-memory starter vault seed `.nom` source to an inline-registered Core plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when `plugin_id` is absent, is not Core, `source` is not declared
+    /// in its manifest, or `raw_nom` exceeds [`crate::manifest::types::MAX_SEED_FILE_BYTES`].
+    pub fn register_inline_vault_seed(
+        &mut self,
+        plugin_id: &str,
+        source: &str,
+        raw_nom: String,
+    ) -> Result<(), PluginError> {
+        assets::register_inline_vault_seed(&mut self.plugins, plugin_id, source, raw_nom)
+    }
+
+    /// Registers a parsed [`PluginManifest`] with an optional root directory and optional in-memory WASM bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the manifest fails validation, origin mismatches, ID duplicates,
+    /// or the registry plugin cap is exceeded.
+    pub fn register_plugin(
+        &mut self,
+        manifest: PluginManifest,
+        origin: PluginOrigin,
+        root_directory: Option<PathBuf>,
+        inline_wasm_bytes: Option<Vec<u8>>,
+    ) -> Result<(), PluginError> {
+        discovery::register_plugin(
+            &mut self.plugins,
+            manifest,
+            origin,
+            root_directory,
+            inline_wasm_bytes,
+        )
+    }
+
+    /// Verifies that `plugin_id` is active, declares desktop host `permission`, and holds explicit
+    /// hash-pinned user approval for that permission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`], [`PluginError::PluginDisabled`],
+    /// [`PluginError::PermissionDenied`], or [`PluginError::HostPermissionApprovalRequired`].
+    pub fn require_host_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<(), PluginError> {
+        self.require_permission(plugin_id, permission)?;
+        if permission.is_host_privileged()
+            && !self
+                .policy
+                .is_host_permission_approved(plugin_id, permission)
+        {
+            return Err(PluginError::HostPermissionApprovalRequired {
+                permission: permission.as_str(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Verifies that `plugin_id` is registered, active, and declares `permission`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`] if the plugin is missing,
+    /// [`PluginError::PluginDisabled`] when the plugin is inactive, or
+    /// [`PluginError::PermissionDenied`] when the plugin lacks `permission`.
+    pub fn require_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<(), PluginError> {
+        let entry = dispatch::require_active_plugin(&self.plugins, &self.policy, plugin_id)?;
+        if entry.manifest.has_permission(permission) {
+            Ok(())
+        } else {
+            Err(PluginError::PermissionDenied {
+                permission: permission.as_str(),
+            })
+        }
+    }
+
+    /// Resolves the highest-precedence active `block_handler` for `(<entity_directive>, <block_directive>)` (`STRAT-PLUGIN-019`).
+    #[must_use]
+    pub fn resolve_block_handler(
+        &self,
+        entity_directive: &str,
+        block_directive: &str,
+    ) -> Option<ResolvedBlockHandler> {
+        dispatch::resolve_block_handler(
+            &self.plugins,
+            &self.policy,
+            entity_directive,
+            block_directive,
+        )
+    }
+
+    /// Resolves the highest-precedence active `entity_handler` for `<entity_directive>` (`STRAT-PLUGIN-019`).
+    #[must_use]
+    pub fn resolve_entity_handler(&self, entity_directive: &str) -> Option<ResolvedEntityHandler> {
+        dispatch::resolve_entity_handler(&self.plugins, &self.policy, entity_directive)
+    }
+
+    /// Resolves the highest-priority active registered file handler matching `relative_path` or `mime_type`.
+    ///
+    /// Native `.nom` files never route to plugin file handlers.
+    #[must_use]
+    pub fn resolve_file_handler(
+        &self,
+        relative_path: &str,
+        mime_type: Option<&str>,
+    ) -> Option<ResolvedFileHandler> {
+        dispatch::resolve_file_handler(&self.plugins, &self.policy, relative_path, mime_type)
+    }
+
+    /// Resolves a matching active file handler belonging strictly to `plugin_id`.
+    ///
+    /// Native `.nom` files never route to plugin file handlers.
+    #[must_use]
+    pub fn resolve_file_handler_for_plugin(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+        mime_type: Option<&str>,
+    ) -> Option<ResolvedFileHandler> {
+        dispatch::resolve_file_handler_for_plugin(
+            &self.plugins,
+            &self.policy,
+            plugin_id,
+            relative_path,
+            mime_type,
+        )
+    }
+
+    /// Enables or disables external plugin activation globally.
+    pub fn set_allow_external_plugins(&mut self, allowed: bool) {
+        self.policy.set_allow_external_plugins(allowed);
+    }
+
+    /// Grants or revokes explicit WASM approval for an external plugin and returns its updated descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`] if `plugin_id` is not registered or
+    /// [`PluginError::OriginMismatch`] when targeting a [`PluginOrigin::Core`] plugin.
+    pub fn set_external_wasm_approval(
+        &mut self,
+        plugin_id: &str,
+        approved: bool,
+    ) -> Result<PluginDescriptor, PluginError> {
+        let Some(existing) = self.plugins.get(plugin_id) else {
+            return Err(PluginError::PluginNotFound);
+        };
+        if existing.origin != PluginOrigin::External {
+            return Err(PluginError::OriginMismatch);
+        }
+        if approved {
+            self.policy.approve_external_wasm(plugin_id);
+        } else {
+            self.policy.revoke_external_wasm(plugin_id);
+        }
+        let entry = self
+            .plugins
+            .get(plugin_id)
+            .ok_or(PluginError::PluginNotFound)?;
+        Ok(dispatch::describe_plugin(&self.policy, entry))
+    }
+
+    /// Toggles global WASM execution across all plugins (including Core plugins).
+    pub fn set_global_wasm_enabled(&mut self, enabled: bool) {
+        self.policy.set_global_wasm_enabled(enabled);
+    }
+
+    /// Sets the explicitly approved desktop host permissions for `plugin_id` and returns its descriptor.
+    ///
+    /// Every requested permission must be host-privileged (`system_fs:*` or `os:launch`) and declared
+    /// in the plugin's manifest. Approving `system_fs:write` also confirms `system_fs:read` when declared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`] when missing or [`PluginError::PermissionDenied`]
+    /// when a requested permission is non-privileged or not declared by the plugin.
+    pub fn set_host_permissions_approval(
+        &mut self,
+        plugin_id: &str,
+        approved_permissions: &[PluginPermission],
+    ) -> Result<PluginDescriptor, PluginError> {
+        let Some(existing) = self.plugins.get(plugin_id) else {
+            return Err(PluginError::PluginNotFound);
+        };
+        let mut validated = Vec::with_capacity(approved_permissions.len());
+        for &permission in approved_permissions {
+            if !permission.is_host_privileged() || !existing.manifest.has_permission(permission) {
+                return Err(PluginError::PermissionDenied {
+                    permission: permission.as_str(),
+                });
+            }
+            validated.push(permission);
+        }
+        if validated.contains(&PluginPermission::SystemFsWrite)
+            && existing
+                .manifest
+                .has_permission(PluginPermission::SystemFsRead)
+        {
+            validated.push(PluginPermission::SystemFsRead);
+        }
+        self.policy.set_host_permissions(plugin_id, &validated);
+        let entry = self
+            .plugins
+            .get(plugin_id)
+            .ok_or(PluginError::PluginNotFound)?;
+        Ok(dispatch::describe_plugin(&self.policy, entry))
+    }
+
+    /// Enables or disables a registered plugin and returns its updated descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`] if `plugin_id` is not registered or
+    /// [`PluginError::RequiredPluginCannotBeDisabled`] when disabling a mandatory Core plugin.
+    pub fn set_plugin_enabled(
+        &mut self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<PluginDescriptor, PluginError> {
+        let Some(entry) = self.plugins.get(plugin_id) else {
+            return Err(PluginError::PluginNotFound);
+        };
+        if !enabled && entry.manifest.required {
+            return Err(PluginError::RequiredPluginCannotBeDisabled);
+        }
+        self.policy.set_plugin_enabled(plugin_id, enabled);
+        let updated_entry = self
+            .plugins
+            .get(plugin_id)
+            .ok_or(PluginError::PluginNotFound)?;
+        Ok(dispatch::describe_plugin(&self.policy, updated_entry))
+    }
+
+    /// Resolves effective declarative sync rules for `relative_path`.
+    #[must_use]
+    pub fn sync_rules_for(&self, relative_path: &str) -> ResolvedSyncRules {
+        dispatch::sync_rules_for(&self.plugins, &self.policy, relative_path)
+    }
+}

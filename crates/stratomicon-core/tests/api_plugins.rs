@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! External integration tests verifying [`CoreApi`] plugin discovery, exclusion, WASM/host
+//! trust policy persistence, active plugin rulesets, and Core manifest schema conformance.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use stratomicon_core::{
+    ConfigScope, ConfigTierPolicy, ConfigValue, CoreApi, CoreError, CorePluginWhitelist,
+    EntityValidationStatus, LogLevel, OpenedVaultFile, PluginError, PluginOrigin, PluginPermission,
+    PluginStatus, RiskLevel, RulesetOrigin, RuntimeMode, UiRegion, WasmMode,
+};
+
+fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry_result in fs::read_dir(source)? {
+        let entry = entry_result?;
+        let source_path = entry.path();
+        let target_path = destination.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_directory_tree(&source_path, &target_path)?;
+        } else if source_path.is_file() {
+            fs::copy(&source_path, &target_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn seed_plugin_persistence_fixture(vault_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all(vault_dir)?;
+    fs::write(
+        vault_dir.join("manual.pdf"),
+        "%PDF-1.5\n1 0 obj << /Type /Page >> endobj\ntrailer\n%%EOF\n",
+    )?;
+
+    let ext_req_wasm = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("req-wasm-ext");
+    fs::create_dir_all(&ext_req_wasm)?;
+    fs::write(
+        ext_req_wasm.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 6rEqWaSm01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.3.0\n",
+            "    id req-wasm-ext\n",
+            "    name \"Required WASM tool\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions file:read wasm:execute\n",
+            "    file_handler fh-reqw 2026-12-06T00:00:00Z {\n",
+            "        extensions \".reqw\"\n",
+            "        priority 100\n",
+            "        mode view\n",
+            "    }\n",
+            "    wasm wasm-main 2026-12-06T00:00:00Z {\n",
+            "        path \"tool.wasm\"\n",
+            "        mode required\n",
+            "        commands run\n",
+            "    }\n",
+            "}\n",
+        ),
+    )?;
+    fs::write(ext_req_wasm.join("tool.wasm"), b"\0asm\x01\0\0\0")?;
+    fs::write(vault_dir.join("sample.reqw"), b"payload")?;
+    Ok(())
+}
+
+fn verify_mock_external_config_rollback_and_whitelist(
+    core: &mut CoreApi,
+    workspace: &Path,
+    vault_plugins_dir: &Path,
+    mock_source: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let own_scope = ConfigScope::plugin("mock-external")?;
+    let saved_own = core.plugin_set_config_option(
+        "mock-external",
+        &own_scope,
+        "ping_count",
+        ConfigValue::Integer(1),
+    )?;
+    assert_eq!(saved_own.get("ping_count"), Some(&ConfigValue::Integer(1)));
+    assert!(matches!(
+        core.plugin_set_config_option(
+            "mock-external",
+            &ConfigScope::module("plugins")?,
+            "allow_external",
+            ConfigValue::Bool(false),
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+
+    let disabled_plugins = core.set_allow_external_plugins(false)?;
+    let mock_relocked = disabled_plugins
+        .iter()
+        .find(|descriptor| descriptor.id == "mock-external")
+        .ok_or("mock-external missing when disabled by policy")?;
+    assert_eq!(mock_relocked.status, PluginStatus::DisabledByExternalPolicy);
+    assert!(!mock_relocked.active);
+    assert!(matches!(
+        core.read_plugin_asset("mock-external", "ui/mock-external.js"),
+        Err(CoreError::Plugin(PluginError::PluginDisabled))
+    ));
+
+    let broken_dir = vault_plugins_dir.join("broken-external");
+    fs::create_dir_all(&broken_dir)?;
+    fs::write(broken_dir.join("plugin.nom"), "not_a_plugin { invalid")?;
+    assert!(core.set_allow_external_plugins(true).is_err());
+    let after_failed_enable = core.list_plugins();
+    let mock_after_rollback = after_failed_enable
+        .iter()
+        .find(|descriptor| descriptor.id == "mock-external")
+        .ok_or("rollback missing previously discovered external plugin")?;
+    assert_eq!(
+        mock_after_rollback.status,
+        PluginStatus::DisabledByExternalPolicy
+    );
+    assert!(!mock_after_rollback.active);
+    let _ = fs::remove_dir_all(&broken_dir);
+
+    assert!(core.close_vault());
+    assert_eq!(core.get_runtime_status().external_plugins_path, None);
+
+    let spoofed_core_dir = workspace.join("spoofed-core");
+    copy_directory_tree(mock_source, &spoofed_core_dir.join("mock-external"))?;
+    let whitelist = CorePluginWhitelist::new();
+    let report = core.configure_core_plugins_dir_verified(&spoofed_core_dir, &whitelist, &[])?;
+    assert!(report.loaded_ids.is_empty());
+    assert!(report.rejected.iter().any(|entry| {
+        entry.plugin_id == "mock-external" && entry.reason_code == "core_plugin_not_whitelisted"
+    }));
+    Ok(())
+}
+
+fn verify_reloaded_plugin_persistence(
+    config_file: &Path,
+    core_plugins_dir: &Path,
+    vault_dir: &Path,
+    plugins_scope: ConfigScope,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = reloaded.configure_config_path(config_file)?;
+    reloaded.configure_core_plugins_dir(core_plugins_dir)?;
+    let vault_path_str = vault_dir.to_str().ok_or("utf8 vault path")?;
+    let _ = reloaded.open_vault(vault_path_str, false)?;
+
+    let reloaded_plugins = reloaded.list_plugins();
+    let reloaded_pdf = reloaded_plugins
+        .iter()
+        .find(|entry| entry.id == "pdf")
+        .ok_or("reloaded pdf missing")?;
+    assert!(!reloaded_pdf.enabled);
+    assert!(!reloaded_pdf.active);
+    assert_eq!(reloaded_pdf.status, PluginStatus::Disabled);
+
+    let reloaded_ext = reloaded_plugins
+        .iter()
+        .find(|entry| entry.id == "req-wasm-ext")
+        .ok_or("reloaded external plugin missing")?;
+    assert_eq!(reloaded_ext.status, PluginStatus::DisabledByWasm);
+    assert!(!reloaded_ext.active);
+
+    let _ = reloaded.set_config_option(plugins_scope, "wasm_enabled", ConfigValue::Bool(true))?;
+    let restored_ext = reloaded
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "req-wasm-ext")
+        .ok_or("restored external plugin missing")?;
+    assert!(restored_ext.active);
+    assert_eq!(restored_ext.status, PluginStatus::Active);
+    Ok(())
+}
+
+#[test]
+fn core_api_loads_external_vault_plugins_and_enforces_wasm_trust_policy() {
+    let temp_vault = common::unique_temp_vault("external-plugins");
+
+    let external_dir = temp_vault
+        .join(".stratomicon")
+        .join("plugins")
+        .join("custom-wasm");
+    fs::create_dir_all(&external_dir).expect("external plugin dir must create");
+    fs::write(
+        external_dir.join("plugin.nom"),
+        r#"NOM 1.0.0
+
+plugin 1cUsTwSm01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id custom-wasm
+    name "Custom WASM"
+    version 0.1.0
+    origin external
+    permissions wasm:execute
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "custom.wasm"
+        mode optional
+        commands ping
+    }
+}
+"#,
+    )
+    .expect("external manifest must write");
+    fs::write(external_dir.join("custom.wasm"), b"\0asm\x01\0\0\0").expect("dummy wasm must write");
+
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(temp_vault.to_str().expect("utf8 path"), true)
+        .expect("vault must open and scan external plugins");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("allowing external plugins must succeed");
+
+    let plugins = core.list_plugins();
+    let pdf_plugin = plugins
+        .iter()
+        .find(|entry| entry.id == "pdf")
+        .expect("core pdf plugin must be listed");
+    assert_eq!(pdf_plugin.origin, PluginOrigin::Core);
+    assert_eq!(pdf_plugin.risk_level, RiskLevel::High);
+    assert_eq!(pdf_plugin.status, PluginStatus::Active);
+    assert!(pdf_plugin.wasm_enabled);
+
+    let external_plugin = plugins
+        .iter()
+        .find(|entry| entry.id == "custom-wasm")
+        .expect("external plugin must be listed");
+    assert_eq!(external_plugin.origin, PluginOrigin::External);
+    assert_eq!(external_plugin.risk_level, RiskLevel::High);
+    assert_eq!(external_plugin.status, PluginStatus::PendingWasmApproval);
+    assert!(!external_plugin.wasm_enabled);
+
+    let approved = core
+        .set_plugin_wasm_approval("custom-wasm", true)
+        .expect("external WASM approval must succeed");
+    assert_eq!(approved.status, PluginStatus::Active);
+    assert!(approved.wasm_enabled);
+
+    let degraded = core
+        .set_global_wasm_enabled(false)
+        .expect("disabling global WASM must succeed");
+    let pdf_degraded = degraded
+        .iter()
+        .find(|entry| entry.id == "pdf")
+        .expect("pdf plugin must remain listed");
+    assert_eq!(pdf_degraded.status, PluginStatus::ActiveWithoutWasm);
+    assert!(!pdf_degraded.wasm_enabled);
+
+    let _ = fs::remove_dir_all(&temp_vault);
+}
+
+#[test]
+fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
+    let temp_vault = common::unique_temp_vault("exclude-app-base");
+    let core_plugins_dir = common::repo_core_plugins_dir();
+    let external_dir = temp_vault
+        .join(".stratomicon")
+        .join("plugins")
+        .join("custom-note-tool");
+    fs::create_dir_all(&external_dir).expect("external plugin dir must create");
+    fs::write(
+        external_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 4cUsTnOt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id custom-note-tool\n    name \"Custom note tool\"\n    version 0.1.0\n    origin external\n}\n",
+    )
+    .expect("external manifest must write");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let core_count = core
+        .configure_core_plugins_dir_excluding(&core_plugins_dir, &["app-*"])
+        .expect("excluding app-* through CoreApi must succeed");
+    assert!(core_count >= 1, "expected pdf core plugin to load");
+
+    let _ = core
+        .open_vault(temp_vault.to_str().expect("utf8 path"), true)
+        .expect("vault must open without app-* core plugins");
+
+    let plugins = core.list_plugins();
+    assert!(
+        !plugins.iter().any(|entry| entry.id.starts_with("app-")),
+        "app-base and app-log must be absent from CoreApi plugin list"
+    );
+    assert!(
+        plugins.iter().any(|entry| entry.id == "pdf"),
+        "pdf core plugin must remain available"
+    );
+    assert!(
+        plugins.iter().any(|entry| entry.id == "custom-note-tool"),
+        "external vault plugins must still load when app-* core plugins are excluded"
+    );
+    assert!(matches!(
+        core.read_plugin_asset("app-base", "ui/app-base.js"),
+        Err(CoreError::Plugin(PluginError::PluginNotFound))
+    ));
+    assert!(matches!(
+        core.read_plugin_asset("app-log", "ui/app-log.js"),
+        Err(CoreError::Plugin(PluginError::PluginNotFound))
+    ));
+
+    let restored_count = core
+        .configure_core_plugins_dir(&core_plugins_dir)
+        .expect("reloading core plugins without exclusions must restore app-* plugins");
+    assert_eq!(restored_count, core_count + 2);
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-base"));
+    assert!(core
+        .list_plugins()
+        .iter()
+        .any(|entry| entry.id == "app-log"));
+
+    let _ = fs::remove_dir_all(&temp_vault);
+}
+
+#[test]
+fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_nom() {
+    let workspace = common::unique_temp_vault("plugin-persistence");
+    let config_file = workspace.join("app").join("config.nom");
+    let vault_dir = workspace.join("vault");
+    seed_plugin_persistence_fixture(&vault_dir).expect("seed plugin persistence fixture");
+
+    let core_plugins_dir = common::repo_core_plugins_dir();
+    let plugins_scope = ConfigScope::module("plugins").expect("plugins scope");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let initial_config = core
+        .configure_config_path(&config_file)
+        .expect("config.nom must initialize");
+    assert_eq!(
+        initial_config
+            .document
+            .get_bool(&plugins_scope, "allow_external"),
+        Some(false)
+    );
+    assert_eq!(
+        initial_config
+            .document
+            .get_bool(&plugins_scope, "wasm_enabled"),
+        Some(true)
+    );
+    assert_eq!(
+        initial_config
+            .document
+            .get_string_list(&plugins_scope, "disabled"),
+        Some(&[][..])
+    );
+
+    core.configure_core_plugins_dir(&core_plugins_dir)
+        .expect("core plugins must load");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("vault must open");
+
+    for required_id in ["app-base", "app-log"] {
+        assert!(matches!(
+            core.set_plugin_enabled(required_id, false),
+            Err(CoreError::Plugin(
+                PluginError::RequiredPluginCannotBeDisabled
+            ))
+        ));
+    }
+
+    let disabled_pdf = core
+        .set_plugin_enabled("pdf", false)
+        .expect("disabling core pdf must succeed");
+    assert!(!disabled_pdf.enabled && !disabled_pdf.active);
+    assert_eq!(disabled_pdf.status, PluginStatus::Disabled);
+    assert_eq!(disabled_pdf.wasm_mode, WasmMode::Optional);
+    assert!(matches!(
+        core.open_vault_file("manual.pdf", None)
+            .expect("pdf opens as binary fallback"),
+        OpenedVaultFile::BinaryUnsupported { .. }
+    ));
+    assert!(matches!(
+        core.read_plugin_asset("pdf", "ui/pdf-viewer.js"),
+        Err(CoreError::Plugin(PluginError::PluginDisabled))
+    ));
+    assert!(matches!(
+        core.plugin_get_config_option("pdf", &plugins_scope, "wasm_enabled"),
+        Err(CoreError::Plugin(PluginError::PluginDisabled))
+    ));
+    assert!(matches!(
+        core.plugin_log_event("pdf", LogLevel::Info, "pdf.test", &BTreeMap::new(), None),
+        Err(CoreError::Plugin(PluginError::PluginDisabled))
+    ));
+
+    let after_allow = core
+        .set_allow_external_plugins(true)
+        .expect("allowing external plugins must persist");
+    let ext_pending = after_allow
+        .iter()
+        .find(|entry| entry.id == "req-wasm-ext")
+        .expect("external plugin listed");
+    assert_eq!(ext_pending.status, PluginStatus::PendingWasmApproval);
+    assert_eq!(ext_pending.wasm_mode, WasmMode::Required);
+    assert!(!ext_pending.active);
+
+    let ext_approved = core
+        .set_plugin_wasm_approval("req-wasm-ext", true)
+        .expect("approving external wasm must persist");
+    assert!(ext_approved.active);
+
+    let after_wasm_off = core
+        .set_global_wasm_enabled(false)
+        .expect("disabling global wasm must persist");
+    let ext_disabled_by_wasm = after_wasm_off
+        .iter()
+        .find(|entry| entry.id == "req-wasm-ext")
+        .expect("external plugin still listed");
+    assert_eq!(ext_disabled_by_wasm.status, PluginStatus::DisabledByWasm);
+    assert!(!ext_disabled_by_wasm.active && ext_disabled_by_wasm.enabled);
+
+    verify_reloaded_plugin_persistence(&config_file, &core_plugins_dir, &vault_dir, plugins_scope)
+        .expect("verify reloaded plugin persistence");
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn core_api_discovers_mock_external_plugin_exposes_path_rescans_and_enforces_isolation() {
+    let workspace = common::unique_temp_vault("mock-external-lifecycle");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("examples")
+        .join("mock-external");
+    let core_plugins_dir = common::repo_core_plugins_dir();
+    let vault_plugins_dir = vault_dir.join(".stratomicon").join("plugins");
+    copy_directory_tree(&mock_source, &vault_plugins_dir.join("mock-external"))
+        .expect("copy mock-external");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_config_path(&config_file)
+        .expect("config.nom must initialize");
+    core.configure_core_plugins_dir(&core_plugins_dir)
+        .expect("core plugins must load");
+
+    assert_eq!(core.get_runtime_status().external_plugins_path, None);
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    let configured = core
+        .set_vault_path(vault_str)
+        .expect("configuring vault path must succeed");
+    assert_eq!(configured.external_plugins_path, None);
+
+    let snapshot = core
+        .open_vault(vault_str, false)
+        .expect("opening vault with mock-external must succeed");
+    let expected_external_path = format!("{}/.stratomicon/plugins", snapshot.vault_path);
+    assert_eq!(
+        core.get_runtime_status().external_plugins_path.as_deref(),
+        Some(expected_external_path.as_str())
+    );
+
+    let initial_plugins = core.list_plugins();
+    let mock_initial = initial_plugins
+        .iter()
+        .find(|descriptor| descriptor.id == "mock-external")
+        .expect("mock-external must be listed on startup even when allow_external is false");
+    assert_eq!(mock_initial.origin, PluginOrigin::External);
+    assert_eq!(mock_initial.status, PluginStatus::DisabledByExternalPolicy);
+    assert!(!mock_initial.active);
+    assert!(mock_initial
+        .ui_slots
+        .iter()
+        .any(|slot| { slot.id == "mock-external-settings" && slot.region == UiRegion::Settings }));
+    assert!(matches!(
+        core.read_plugin_asset("mock-external", "ui/mock-external.js"),
+        Err(CoreError::Plugin(PluginError::PluginDisabled))
+    ));
+
+    let late_dir = vault_plugins_dir.join("late-external");
+    fs::create_dir_all(&late_dir).expect("create late-external dir");
+    fs::write(
+        late_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7lAtEeXt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id late-external\n    name \"Late External\"\n    version 0.1.0\n    origin external\n    description \"Added after startup.\"\n}\n",
+    )
+    .expect("write late-external manifest");
+
+    let enabled_plugins = core
+        .set_allow_external_plugins(true)
+        .expect("enabling external plugins must rescan and activate");
+    assert!(enabled_plugins
+        .iter()
+        .any(|descriptor| descriptor.id == "mock-external" && descriptor.active));
+    assert!(enabled_plugins
+        .iter()
+        .any(|descriptor| descriptor.id == "late-external" && descriptor.active));
+
+    let (asset_bytes, mime_type) = core
+        .read_plugin_asset("mock-external", "ui/mock-external.js")
+        .expect("active mock-external must serve ui/mock-external.js");
+    assert_eq!(mime_type, "text/javascript; charset=utf-8");
+    let asset_text = String::from_utf8(asset_bytes).expect("valid utf8 script");
+    assert!(asset_text.contains("Mock external plugin is active."));
+
+    verify_mock_external_config_rollback_and_whitelist(
+        &mut core,
+        &workspace,
+        &vault_plugins_dir,
+        &mock_source,
+    )
+    .expect("config, rollback, and core whitelist verification must succeed");
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn active_plugin_rulesets_compile_strictly_while_active_and_remove_on_disable_or_close() {
+    let workspace = common::unique_temp_vault("active-plugin-rulesets");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("examples")
+        .join("mock-external");
+    let vault_plugins_dir = vault_dir.join(".stratomicon").join("plugins");
+    copy_directory_tree(&mock_source, &vault_plugins_dir.join("mock-external"))
+        .expect("copy mock-external");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("config init");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    // External plugin starts inactive while allow_external is false -> ruleset must not compile.
+    assert!(core.ruleset_registry().rulesets().is_empty());
+    assert_eq!(
+        core.plugin_config_tier_policy("mock-external", "config"),
+        ConfigTierPolicy::Portable
+    );
+
+    // Enabling external plugins activates mock-external and compiles its rulesets/config.nom.
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("allow external plugins");
+    assert_eq!(core.ruleset_registry().rulesets().len(), 1);
+    assert_eq!(
+        core.ruleset_registry().rulesets()[0].namespace,
+        "mock-external"
+    );
+    assert!(core
+        .ruleset_registry()
+        .all_block_rules()
+        .iter()
+        .any(|rule| rule.directive() == "mock-external_config"));
+
+    // Disabling mock-external immediately recompiles without its ruleset.
+    let _ = core
+        .set_plugin_enabled("mock-external", false)
+        .expect("disable mock-external");
+    assert!(core.ruleset_registry().rulesets().is_empty());
+
+    // Re-enabling restores the ruleset, and closing the vault removes it again.
+    let _ = core
+        .set_plugin_enabled("mock-external", true)
+        .expect("re-enable mock-external");
+    assert_eq!(core.ruleset_registry().rulesets().len(), 1);
+    assert!(core.close_vault());
+    assert!(core.ruleset_registry().rulesets().is_empty());
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manifests() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let spec_text = fs::read_to_string(
+        repo_root
+            .join("docs")
+            .join("specs")
+            .join("strat-plugin-spec-0.3.0.md"),
+    )
+    .expect("read strat-plugin-spec-0.3.0.md");
+
+    let section_marker = "### B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)";
+    let section_start = spec_text
+        .find(section_marker)
+        .expect("Appendix B.4 heading must exist");
+    let fence_start = spec_text[section_start..]
+        .find("```text\n")
+        .expect("Appendix B.4 fenced ruleset start must exist")
+        + section_start
+        + "```text\n".len();
+    let fence_end = spec_text[fence_start..]
+        .find("\n```")
+        .expect("Appendix B.4 fenced ruleset end must exist")
+        + fence_start;
+    let manifest_ruleset_nom = &spec_text[fence_start..fence_end];
+
+    let compiled =
+        CoreApi::compile_ruleset_registry(&[(RulesetOrigin::Core, "core", manifest_ruleset_nom)])
+            .expect("Appendix B.4 ruleset must parse as valid NOM Base 1.0.0")
+            .expect("Appendix B.4 ruleset must compile cleanly under STRAT-RULESET 0.5.0");
+
+    let manifest_paths = [
+        repo_root.join("plugins/core/app-base/plugin.nom"),
+        repo_root.join("plugins/core/app-log/plugin.nom"),
+        repo_root.join("plugins/core/pdf/plugin.nom"),
+        repo_root.join("plugins/examples/mock-external/plugin.nom"),
+    ];
+    for manifest_path in &manifest_paths {
+        let raw_manifest = fs::read_to_string(manifest_path).expect("read repository plugin.nom");
+        let report = CoreApi::validate_nom_with_registry(&raw_manifest, &compiled)
+            .expect("repository plugin.nom must parse as valid NOM Base 1.0.0");
+        assert!(
+            matches!(report.entity_status, EntityValidationStatus::Matched { .. }),
+            "manifest {} must match Core plugin entity_rule",
+            manifest_path.display()
+        );
+        assert!(
+            report.diagnostics.is_empty(),
+            "manifest {} produced unexpected Layer 2 diagnostics: {:?}",
+            manifest_path.display(),
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn desktop_host_permissions_persist_hash_pinned_and_invalidate_on_package_change() {
+    let workspace = common::unique_temp_vault("host-perm-pinning");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7fIlEsHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write os:launch\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/entry.js\"\n    }\n}\n",
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        plugin_dir.join("ui").join("entry.js"),
+        "export function activate() {}\n",
+    )
+    .expect("write plugin ui entry");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config.nom");
+    let vault_str = vault_dir.to_str().expect("utf8 vault path");
+    let _ = core.open_vault(vault_str, false).expect("open vault");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+
+    assert!(matches!(
+        core.require_plugin_host_permission("files-host", PluginPermission::SystemFsRead),
+        Err(CoreError::Plugin(
+            PluginError::HostPermissionApprovalRequired {
+                permission: "system_fs:read"
+            }
+        ))
+    ));
+    assert!(matches!(
+        core.set_plugin_host_permissions("files-host", &[PluginPermission::SystemFsTrash]),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "system_fs:trash"
+        }))
+    ));
+
+    let approved = core
+        .set_plugin_host_permissions(
+            "files-host",
+            &[PluginPermission::SystemFsWrite, PluginPermission::OsLaunch],
+        )
+        .expect("approving declared host permissions must succeed");
+    assert_eq!(approved.risk_label, "High (Host access)");
+    assert_eq!(
+        approved.approved_host_permissions,
+        vec![
+            PluginPermission::OsLaunch,
+            PluginPermission::SystemFsRead,
+            PluginPermission::SystemFsWrite,
+        ],
+        "approving system_fs:write must imply system_fs:read"
+    );
+    assert!(core
+        .require_plugin_host_permission("files-host", PluginPermission::SystemFsRead)
+        .is_ok());
+    assert!(core
+        .require_plugin_host_permission("files-host", PluginPermission::SystemFsWrite)
+        .is_ok());
+    assert!(core
+        .require_plugin_host_permission("files-host", PluginPermission::OsLaunch)
+        .is_ok());
+
+    let raw_config = fs::read_to_string(&config_file).expect("read config.nom");
+    assert!(raw_config.contains("approved_permissions"));
+    assert!(raw_config.contains("permissions_sha256"));
+
+    // Reloading with identical package hash preserves approval.
+    let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = reloaded
+        .configure_config_path(&config_file)
+        .expect("reload config");
+    let _ = reloaded.open_vault(vault_str, false).expect("reopen vault");
+    assert!(reloaded
+        .require_plugin_host_permission("files-host", PluginPermission::SystemFsWrite)
+        .is_ok());
+
+    // Mutating plugin code invalidates pinned SHA-256 approval automatically on reload.
+    fs::write(
+        plugin_dir.join("ui").join("entry.js"),
+        "export function activate() { /* modified */ }\n",
+    )
+    .expect("tamper plugin ui entry");
+    let mut tampered = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = tampered
+        .configure_config_path(&config_file)
+        .expect("reload config after tamper");
+    let _ = tampered
+        .open_vault(vault_str, false)
+        .expect("reopen vault after tamper");
+    assert!(matches!(
+        tampered.require_plugin_host_permission("files-host", PluginPermission::SystemFsRead),
+        Err(CoreError::Plugin(
+            PluginError::HostPermissionApprovalRequired {
+                permission: "system_fs:read"
+            }
+        ))
+    ));
+
+    let _ = fs::remove_dir_all(&workspace);
+}

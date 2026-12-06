@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Data contracts and size bounds for vault file discovery, dispatch, and folder mutations.
+
+use std::path::PathBuf;
+
+use stratomicon_plugin::{FileDispatchResult, PluginOrigin, ResolvedSyncRules};
+
+use crate::nom::{EntityDetail, NomDiagnostic};
+
+/// Maximum permitted plugin asset file size served through host protocols (4 MiB).
+pub const MAX_PLUGIN_ASSET_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum permitted non-`.nom` binary vault file size read into memory (32 MiB).
+pub const MAX_VAULT_BINARY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum number of vault files returned in a single directory discovery scan.
+pub const MAX_VAULT_LISTED_FILES: usize = 20_000;
+
+/// Outcome returned after deleting a folder inside the open vault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeletedFolder {
+    /// Number of indexed `.nom` entities removed from `SQLite` inside the deleted subtree.
+    pub deleted_entity_count: usize,
+    /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
+    pub folders: Vec<String>,
+    /// Normalized relative folder path removed from disk.
+    pub relative_path: String,
+}
+
+/// Active plugin option selectable as the handler for a known file extension.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileHandlerPluginOption {
+    /// Canonical handler token persisted in `config.nom` (`plugin:<plugin_id>`).
+    pub handler_id: String,
+    /// Provenance of the owning plugin (`core` or `external`).
+    pub origin: PluginOrigin,
+    /// Stable lowercase identifier of the owning plugin.
+    pub plugin_id: String,
+    /// Human-readable display name from `plugin.nom`.
+    pub plugin_name: String,
+}
+
+/// Resolved local file-handling configuration and active plugin options for one known extension.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileHandlerPreferenceEntry {
+    /// Active plugins declaring a handler for this extension in deterministic precedence order.
+    pub available_plugins: Vec<FileHandlerPluginOption>,
+    /// Explicit user override stored in `config.nom` (`"external"`, `"none"`, or `"plugin:<id>"`), when set.
+    pub configured_handler: Option<String>,
+    /// Highest-precedence active plugin ID selected automatically when no override is configured.
+    pub default_plugin_id: Option<String>,
+    /// Effective active handler applied by `open_vault_file` (`"external"`, `"none"`, or `"plugin:<id>"`).
+    pub effective_handler: String,
+    /// Normalized lowercase dot-prefixed file extension (for example `".pdf"`).
+    pub extension: String,
+    /// True when this extension belongs to Stratomicon's built-in known binary extension list.
+    pub is_binary: bool,
+}
+
+/// Outcome returned after moving or renaming any `.nom` or non-`.nom` file inside the open vault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MovedVaultFile {
+    /// Updated resolved entity detail when the moved file is a Layer-1-valid `.nom` entity.
+    pub entity: Option<Box<EntityDetail>>,
+    /// Stable 10-character Base62 entity ID when the moved file is an indexed `.nom` entity.
+    pub entity_id: Option<String>,
+    /// Base file name after moving or renaming.
+    pub file_name: String,
+    /// True when the moved file ends with `.nom`.
+    pub is_nom: bool,
+    /// Normalized relative vault path after moving or renaming.
+    pub new_relative_path: String,
+    /// Normalized relative vault path before moving or renaming.
+    pub old_relative_path: String,
+    /// File size in bytes on disk after the move.
+    pub size_bytes: u64,
+}
+
+/// Result of classifying and opening any relative file inside an active vault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OpenedVaultFile {
+    /// File has no registered plugin handler and is binary or exceeds the raw-text limit.
+    BinaryUnsupported {
+        /// Human-readable detected file category or MIME hint.
+        detected_type: String,
+        /// Normalized lowercase dot-prefixed extension when present.
+        extension: Option<String>,
+        /// Base file name without folder prefix.
+        file_name: String,
+        /// Normalized relative parent folder path (empty string at vault root).
+        folder_path: String,
+        /// True when `extension` is a known non-`.nom` extension configurable in File handling.
+        is_known_extension: bool,
+        /// Normalized relative vault path.
+        relative_path: String,
+        /// File size in bytes on disk.
+        size_bytes: u64,
+        /// Effective declarative sync rules resolved for this path.
+        sync_rules: ResolvedSyncRules,
+    },
+    /// User configured this known extension to always open externally via the operating system.
+    ExternalOpen {
+        /// Human-readable detected file category or MIME hint.
+        detected_type: String,
+        /// Normalized lowercase dot-prefixed extension when present.
+        extension: Option<String>,
+        /// Base file name without folder prefix.
+        file_name: String,
+        /// Normalized relative parent folder path (empty string at vault root).
+        folder_path: String,
+        /// Normalized relative vault path.
+        relative_path: String,
+        /// File size in bytes on disk.
+        size_bytes: u64,
+        /// Effective declarative sync rules resolved for this path.
+        sync_rules: ResolvedSyncRules,
+    },
+    /// `.nom` file with Layer 1 syntax or duplicate-ID errors opened directly in Raw mode.
+    InvalidNom {
+        /// Structured Layer 1 syntax or duplicate-ID diagnostic with exact highlight coordinates.
+        diagnostic: NomDiagnostic,
+        /// Base file name without folder prefix.
+        file_name: String,
+        /// Exact raw `.nom` text read from disk.
+        raw_nom: String,
+        /// Normalized relative `.nom` vault path.
+        relative_path: String,
+        /// File size in bytes on disk.
+        size_bytes: u64,
+        /// Display title derived from the `.nom` filename stem.
+        title: String,
+    },
+    /// Any Layer-1-valid `.nom` entity loaded via `stratomicon-core`'s universal entity pipeline.
+    NomEntity {
+        /// Complete resolved `.nom` entity detail.
+        detail: Box<EntityDetail>,
+        /// Normalized relative vault path.
+        relative_path: String,
+    },
+    /// File matched a registered plugin file handler.
+    PluginHandled {
+        /// Plugin dispatch metadata including UI entry and WASM status.
+        dispatch: FileDispatchResult,
+        /// Base file name without folder prefix.
+        file_name: String,
+        /// Normalized relative vault path.
+        relative_path: String,
+        /// File size in bytes on disk.
+        size_bytes: u64,
+        /// Effective declarative sync rules resolved for this path.
+        sync_rules: ResolvedSyncRules,
+    },
+    /// Unhandled valid UTF-8 plain text file opened for direct as-is editing.
+    RawText {
+        /// Unmodified UTF-8 file contents read from disk.
+        content: String,
+        /// Base file name without folder prefix.
+        file_name: String,
+        /// Normalized relative vault path.
+        relative_path: String,
+        /// File size in bytes on disk.
+        size_bytes: u64,
+        /// Effective declarative sync rules resolved for this path.
+        sync_rules: ResolvedSyncRules,
+    },
+}
+
+/// Detail snapshot returned after reading or saving a plain-text non-`.nom` file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawTextFileDetail {
+    /// Exact UTF-8 text persisted on disk.
+    pub content: String,
+    /// Base file name without folder prefix.
+    pub file_name: String,
+    /// Normalized relative vault path.
+    pub relative_path: String,
+    /// Byte length persisted on disk.
+    pub size_bytes: u64,
+    /// Effective declarative sync rules resolved for this path.
+    pub sync_rules: ResolvedSyncRules,
+}
+
+/// Outcome returned after renaming a folder inside the open vault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenamedFolder {
+    /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
+    pub folders: Vec<String>,
+    /// Number of indexed `.nom` entities whose relative paths updated inside the renamed subtree.
+    pub moved_entity_count: usize,
+    /// Normalized relative folder path after renaming.
+    pub new_relative_path: String,
+    /// Normalized relative folder path before renaming.
+    pub old_relative_path: String,
+}
+
+/// Binary vault file payload encoded as base64 for transport-agnostic plugin previews.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultBinaryFile {
+    /// RFC 4648 base64 representation of the file bytes.
+    pub bytes_base64: String,
+    /// Base file name without folder prefix.
+    pub file_name: String,
+    /// Inferred MIME content type.
+    pub mime_type: String,
+    /// Normalized relative vault path.
+    pub relative_path: String,
+    /// Exact byte length of the raw file.
+    pub size_bytes: u64,
+}
+
+/// Lightweight entry describing any non-hidden regular file discovered inside a vault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultFileEntry {
+    /// Optional file creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: Option<i64>,
+    /// Root `<entity_directive>` when this entry is an indexed `.nom` file.
+    pub entity_directive: Option<String>,
+    /// Stable 10-character Base62 entity ID when this entry is an indexed `.nom` file.
+    pub entity_id: Option<String>,
+    /// Base file name without folder prefix.
+    pub file_name: String,
+    /// True when any relative path segment starts with `.`.
+    pub is_hidden: bool,
+    /// True when the file ends with `.nom`.
+    pub is_nom: bool,
+    /// Inferred MIME content type from the file path.
+    pub mime_type: String,
+    /// Optional last modification timestamp in Unix epoch milliseconds.
+    pub modified_at_ms: Option<i64>,
+    /// Normalized relative path using forward slashes.
+    pub relative_path: String,
+    /// File size in bytes on disk.
+    pub size_bytes: u64,
+}
+
+/// Verified filesystem paths prepared for an in-place folder rename inside a vault.
+pub(crate) struct ResolvedFolderRename {
+    /// True when renaming changes only letter case of the same directory on a case-insensitive filesystem.
+    pub(crate) is_case_only_same_dir: bool,
+    /// Verified non-symlink source directory path inside the vault.
+    pub(crate) source_absolute: PathBuf,
+    /// Verified destination directory path inside the same parent directory.
+    pub(crate) target_absolute: PathBuf,
+}
