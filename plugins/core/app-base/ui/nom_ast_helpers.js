@@ -91,7 +91,7 @@ export function collectUsedBlockIds(file) {
 export function defaultArgTokenForSlot(slot) {
     const defaultValue = slot?.defaultValue ?? null;
     if (defaultValue !== null) {
-        if (defaultValue.type === "string") {
+        if (defaultValue.type === "string" || defaultValue.type === "url") {
             return { kind: "quoted", value: String(defaultValue.value ?? "") };
         }
         return { kind: "bare", value: String(defaultValue.value ?? "") };
@@ -127,7 +127,7 @@ export function defaultArgTokenForSlot(slot) {
         return { kind: "bare", value: "0.1.0" };
     }
     if (primitiveType === "url") {
-        return { kind: "bare", value: "https://example.invalid" };
+        return { kind: "quoted", value: "https://example.invalid" };
     }
     if (primitiveType === "entity_id" || primitiveType === "node_address") {
         return { kind: "bare", value: "0000000000" };

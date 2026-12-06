@@ -185,6 +185,9 @@ async function commitInlineEdit(runtime, controllers, paneId) {
  */
 async function commitInlineTags(runtime, controllers, rawTags, fromBlur = false, paneId) {
     const pane = runtime.getPane(paneId);
+    if (pane.isCommittingInline) {
+        return;
+    }
     controllers.save.clearAutoSaveTimer(pane.paneId);
     clearPendingInlineBlur(runtime, pane.paneId);
     if (pane.activeDetail === null) {
@@ -202,22 +205,33 @@ async function commitInlineTags(runtime, controllers, rawTags, fromBlur = false,
         }
         return;
     }
-    const nextFile = cloneNomFile(pane.activeDetail.file);
-    const mergedTags = getEntityTags(nextFile.entity.fields);
-    const existingSet = new Set(mergedTags);
-    for (const tag of addedTags) {
-        if (!existingSet.has(tag)) {
-            existingSet.add(tag);
-            mergedTags.push(tag);
+    pane.isCommittingInline = true;
+    try {
+        if (runtime.state.inFlightSavePromise !== null) {
+            await controllers.save.waitForInFlightSave();
         }
+        if (pane.activeDetail === null) {
+            return;
+        }
+        const nextFile = cloneNomFile(pane.activeDetail.file);
+        const mergedTags = getEntityTags(nextFile.entity.fields);
+        const existingSet = new Set(mergedTags);
+        for (const tag of addedTags) {
+            if (!existingSet.has(tag)) {
+                existingSet.add(tag);
+                mergedTags.push(tag);
+            }
+        }
+        setEntityTags(nextFile.entity, mergedTags);
+        await controllers.save.saveStructuredEntity(
+            nextFile,
+            "Updated entity tags.",
+            null,
+            pane.paneId
+        );
+    } finally {
+        pane.isCommittingInline = false;
     }
-    setEntityTags(nextFile.entity, mergedTags);
-    await controllers.save.saveStructuredEntity(
-        nextFile,
-        "Updated entity tags.",
-        null,
-        pane.paneId
-    );
 }
 
 /**

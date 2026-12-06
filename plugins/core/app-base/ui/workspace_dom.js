@@ -571,6 +571,11 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
     const displayTitleSlot = documentObject.createElement("div");
     displayTitleSlot.id = elementId("display-title-slot");
     displayHeader.appendChild(displayTitleSlot);
+    const displayHeaderMetaSlot = documentObject.createElement("div");
+    displayHeaderMetaSlot.className = "doc-header-meta-slot";
+    displayHeaderMetaSlot.id = elementId("display-header-meta-slot");
+    displayHeaderMetaSlot.hidden = true;
+    displayHeader.appendChild(displayHeaderMetaSlot);
     displayPane.appendChild(displayHeader);
 
     const displayValidationBanner = documentObject.createElement("div");
@@ -722,6 +727,7 @@ export function buildViewportDom(documentObject, container, createIcon, paneId =
         deleteConfirmGroup,
         deleteDocButton,
         displayBlocks,
+        displayHeaderMetaSlot,
         displayPane,
         displayTitleSlot,
         displayValidationBanner,

@@ -391,3 +391,129 @@ ruleset 8uSeRrS001 2026-12-06T12:00:00Z {
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+fn sample_simon_document_request() -> CreateEntityRequest {
+    CreateEntityRequest {
+        blocks: vec![BlockNode {
+            children: vec![BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::QuotedString("Was".into())],
+                name: "body".into(),
+                span: None,
+            })],
+            directive: "text".into(),
+            id: "b1tXt1".into(),
+            modified: None,
+            span: None,
+        }],
+        directive: "document".into(),
+        fields: vec![FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord("0.1.0".into())],
+            name: "doc_spec".into(),
+            span: None,
+        }],
+        relative_path: Some("Simon.nom".into()),
+        title: "Simon".into(),
+    }
+}
+
+#[test]
+fn document_and_template_tags_persist_to_nom_and_survive_index_rebuild() {
+    let vault_dir = unique_temp_dir("document-tags-persistence");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("empty vault must open without seeds");
+
+    // 1. Create a blank document (no tags initially).
+    let created = core
+        .create_entity(&sample_simon_document_request())
+        .expect("blank document must create");
+    assert!(created.validation.is_conformant());
+    assert!(!created.raw_nom.contains("tags "));
+
+    // 2. Add two tags and persist via CoreApi::save_entity.
+    let mut with_tags = created.file.clone();
+    with_tags.entity.fields.push(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![
+            ArgumentToken::QuotedString("alpha".into()),
+            ArgumentToken::QuotedString("beta".into()),
+        ],
+        name: "tags".into(),
+        span: None,
+    });
+    let saved_two = core
+        .save_entity(&with_tags)
+        .expect("document with two tags must save");
+    assert!(saved_two.validation.is_conformant());
+    assert!(
+        saved_two.raw_nom.contains("    tags \"alpha\" \"beta\"\n"),
+        "canonical .nom source must contain tags directive:\n{}",
+        saved_two.raw_nom
+    );
+    let disk_content = fs::read_to_string(vault_dir.join("Simon.nom")).expect("read Simon.nom");
+    assert_eq!(disk_content, saved_two.raw_nom);
+
+    // 3. Verify SQLite index queries and full rebuild preserve both tags losslessly.
+    let by_tag = core
+        .list_entities(&EntityFilter {
+            directive: Some("document".into()),
+            entity_field_name: Some("tags".into()),
+            entity_field_value: Some("beta".into()),
+            ..EntityFilter::default()
+        })
+        .expect("filter by tag");
+    assert_eq!(by_tag.len(), 1);
+    assert_eq!(by_tag[0].id, created.file.entity.id);
+    let tags_field = by_tag[0]
+        .fields
+        .iter()
+        .find(|field| field.name == "tags")
+        .expect("summary must reconstruct tags field");
+    assert_eq!(
+        tags_field.arguments,
+        vec![
+            ArgumentToken::QuotedString("alpha".into()),
+            ArgumentToken::QuotedString("beta".into()),
+        ]
+    );
+
+    let _ = core.rebuild_index().expect("rebuild sqlite index");
+    let reloaded = core
+        .get_entity(&created.file.entity.id)
+        .expect("get entity after rebuild");
+    assert!(reloaded.raw_nom.contains("    tags \"alpha\" \"beta\"\n"));
+
+    // 4. Empty tag string is rejected by STRAT-DOC 0.1.0 length 1..=64 rule.
+    let mut invalid_empty_tag = reloaded.file.clone();
+    if let Some(field) = invalid_empty_tag
+        .entity
+        .fields
+        .iter_mut()
+        .find(|field| field.name == "tags")
+    {
+        field.arguments = vec![ArgumentToken::QuotedString(String::new())];
+    }
+    assert!(matches!(
+        core.save_entity(&invalid_empty_tag),
+        Err(CoreError::SchemaValidationFailed { .. })
+    ));
+
+    // 5. Removing all tags omits the `tags` field cleanly per STRAT-DOC-003.
+    let mut without_tags = reloaded.file;
+    without_tags
+        .entity
+        .fields
+        .retain(|field| field.name != "tags");
+    let cleared = core
+        .save_entity(&without_tags)
+        .expect("clearing tags must save cleanly");
+    assert!(cleared.validation.is_conformant());
+    assert!(!cleared.raw_nom.contains("tags "));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

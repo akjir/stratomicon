@@ -291,10 +291,34 @@ test("Display inline checklist item edit, tag add/remove, add-block cancel/save,
             "First **updated** step"
         );
 
-        // 2. Inline tag add and remove
-        displayBlocks.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
+        // 2. Inline tag add, cancel, remove, and canonical .nom persistence in header under title
+        const displayHeader = documentObject
+            .getElementById("display-pane")
+            .querySelector(".doc-display-header");
+        const headerMetaSlot = documentObject.getElementById("display-header-meta-slot");
+        const addTagButton = headerMetaSlot.querySelector(".tag-chip-add");
+        assert.ok(addTagButton, "+ Add tag button must render in header under title");
+        assert.equal(addTagButton.classList.contains("tag-chip"), true);
+        assert.equal(addTagButton.textContent, "+ Add tag");
+        assert.equal(headerMetaSlot.parentNode, displayHeader);
+        assert.equal(displayBlocks.querySelector(".tag-chip-add"), null);
+
+        addTagButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const tagInput = displayBlocks.querySelector(".inline-tag-input");
+        const tagForm = headerMetaSlot.querySelector(".inline-tag-form");
+        assert.ok(tagForm, "Inline tag editor must use .inline-tag-form styling class");
+        const tagCancelButton = tagForm
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Cancel");
+        assert.ok(tagCancelButton, "Inline tag editor must include a Cancel button");
+        tagCancelButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(headerMetaSlot.querySelector(".inline-tag-input"), null);
+        assert.equal(transport.calls.saveEntity.length, 1, "Canceling inline tag editor must not save");
+
+        headerMetaSlot.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const tagInput = headerMetaSlot.querySelector(".inline-tag-input");
         tagInput.value = "#sprint, review";
         tagInput.parentNode.dispatchEvent({ type: "submit" });
         await flushMicrotasks();
@@ -303,13 +327,27 @@ test("Display inline checklist item edit, tag add/remove, add-block cancel/save,
             getEntityTags(transport.calls.saveEntity[1].entity.fields),
             ["guide", "sprint", "review"]
         );
+        assert.ok(
+            documentObject
+                .getElementById("raw-nom-editor")
+                .value.includes('tags "guide" "sprint" "review"'),
+            "Saved tags must persist into canonical .nom source"
+        );
+        assert.equal(
+            headerMetaSlot.querySelector(".tag-chip-add").textContent,
+            "+ Add tag",
+            "+ Add tag label must remain consistent when tags exist"
+        );
 
-        displayBlocks.querySelector(".tag-chip-remove").dispatchEvent({ type: "click" });
+        headerMetaSlot.querySelector(".tag-chip-remove").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 3);
         assert.deepEqual(
             getEntityTags(transport.calls.saveEntity[2].entity.fields),
             ["sprint", "review"]
+        );
+        assert.ok(
+            documentObject.getElementById("raw-nom-editor").value.includes('tags "sprint" "review"')
         );
 
         // 3. Add block inline then Escape cancels cleanly without saving
@@ -500,9 +538,10 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
         assert.equal(displayBlocks.querySelector(".block-card-editing"), null);
 
         // 8. Tags: blur with text auto-saves tags; blur while empty closes cleanly
-        displayBlocks.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
+        const headerMetaSlot = documentObject.getElementById("display-header-meta-slot");
+        headerMetaSlot.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const tagInput = displayBlocks.querySelector(".inline-tag-input");
+        const tagInput = headerMetaSlot.querySelector(".inline-tag-input");
         tagInput.value = "calm, focus";
         tagInput.dispatchEvent({ relatedTarget: workspaceScroll, type: "focusout" });
         await flushMicrotasks();
@@ -512,15 +551,15 @@ test("Display inline editors auto-save on focus loss while preserving Cancel, Es
             ["guide", "calm", "focus"]
         );
 
-        displayBlocks.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
+        headerMetaSlot.querySelector(".tag-chip-add").dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        displayBlocks.querySelector(".inline-tag-input").dispatchEvent({
+        headerMetaSlot.querySelector(".inline-tag-input").dispatchEvent({
             relatedTarget: workspaceScroll,
             type: "focusout",
         });
         await flushMicrotasks();
         assert.equal(transport.calls.saveEntity.length, 3, "Empty tag blur must not trigger a save");
-        assert.equal(displayBlocks.querySelector(".inline-tag-input"), null);
+        assert.equal(headerMetaSlot.querySelector(".inline-tag-input"), null);
 
         // 9. Holding mouse down on inline Cancel button does not trigger blur auto-save before click
         displayBlocks.querySelector(".block-text-body").dispatchEvent({ type: "click" });
@@ -1109,4 +1148,133 @@ test("viewport falls back to window resize listener when ResizeObserver is unava
         0,
         "disposing app must remove the window resize fallback listener"
     );
+});
+
+test("generic schema_form_view edits entity fields and variadic tags without mutating saved baseline or failing empty-string validation", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport();
+    const strictTransport = {
+        ...baseTransport,
+        async listPlugins() {
+            const plugins = await baseTransport.listPlugins();
+            return plugins.map((plugin) =>
+                plugin.id === "app-base" ? { ...plugin, entityHandlers: [] } : plugin
+            );
+        },
+        async saveEntity(file) {
+            const tagsField = file.entity.fields.find((field) => field.name === "tags");
+            if (
+                tagsField &&
+                tagsField.arguments.some(
+                    (token) => token.kind !== "quoted" || String(token.value ?? "").length < 1
+                )
+            ) {
+                throw new Error("String scalar length falls outside the declared bounds.");
+            }
+            return baseTransport.saveEntity(file);
+        },
+    };
+    const app = mountApp({
+        autoSaveDebounceMs: 10,
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport: strictTransport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Remove existing tags first via Edit mode in generic schema_form_view.
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        assert.ok(
+            displayBlocks.querySelector(".schema-entity-fields-panel"),
+            "Entity without entity_handler must render generic schema_form_view"
+        );
+        const removeTagsButton = displayBlocks
+            .querySelectorAll(".schema-field-row")
+            .find((row) => row.textContent.includes("Tags"))
+            ?.querySelectorAll("button")
+            .find((button) => button.textContent === "Remove");
+        assert.ok(removeTagsButton, "Optional tags field must be removable in generic view");
+        removeTagsButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(baseTransport.calls.saveEntity.length, 1);
+        assert.deepEqual(getEntityTags(baseTransport.calls.saveEntity[0].entity.fields), []);
+
+        // Adding + Tags must NOT immediately call saveEntity with an invalid empty string.
+        const addTagsButton = displayBlocks
+            .querySelector(".schema-add-field-bar")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "+ Tags");
+        assert.ok(addTagsButton, "Generic view must expose + Tags button when tags field is absent");
+        addTagsButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            baseTransport.calls.saveEntity.length,
+            1,
+            "Clicking + Tags must open an editable row before attempting a backend save"
+        );
+        assert.notEqual(
+            documentObject.getElementById("status-bar").dataset.tone,
+            "error",
+            "Clicking + Tags must not trigger a schema_validation_failed error"
+        );
+
+        const tagsRow = displayBlocks
+            .querySelectorAll(".schema-field-row")
+            .find((row) => row.textContent.includes("Tags"));
+        assert.ok(tagsRow, "Clicking + Tags must render an editable Tags row immediately");
+        const firstTagInput = tagsRow.querySelector("input");
+        assert.ok(firstTagInput);
+        firstTagInput.value = "alpha";
+        firstTagInput.dispatchEvent({ type: "input" });
+
+        // Add a second variadic tag value in generic view and commit via Enter.
+        const addArgButton = tagsRow
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "+ Value");
+        assert.ok(addArgButton, "Variadic arg rest field must expose + Value button");
+        addArgButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const tagInputs = displayBlocks
+            .querySelectorAll(".schema-field-row")
+            .find((row) => row.textContent.includes("Tags"))
+            .querySelectorAll("input");
+        assert.equal(tagInputs.length, 2);
+        tagInputs[1].value = "beta";
+        tagInputs[1].dispatchEvent({ type: "input" });
+        tagInputs[1].dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        assert.equal(baseTransport.calls.saveEntity.length, 2);
+        assert.deepEqual(
+            getEntityTags(baseTransport.calls.saveEntity[1].entity.fields),
+            ["alpha", "beta"]
+        );
+        assert.ok(
+            documentObject.getElementById("raw-nom-editor").value.includes('tags "alpha" "beta"')
+        );
+
+        // Editing an existing value in generic view must save via autosave cleanly (without corrupting baseline).
+        const updatedInputs = displayBlocks
+            .querySelectorAll(".schema-field-row")
+            .find((row) => row.textContent.includes("Tags"))
+            .querySelectorAll("input");
+        updatedInputs[1].value = "gamma";
+        updatedInputs[1].dispatchEvent({ type: "input" });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        await flushMicrotasks();
+
+        assert.equal(baseTransport.calls.saveEntity.length, 3);
+        assert.deepEqual(
+            getEntityTags(baseTransport.calls.saveEntity[2].entity.fields),
+            ["alpha", "gamma"]
+        );
+    } finally {
+        app.dispose();
+    }
 });

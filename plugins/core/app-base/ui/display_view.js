@@ -38,7 +38,7 @@ import {
 /**
  * Renders the entity title, optional Layer 2 validation banner, entity view, and Top-Level Block
  * stack via `shell.nomViews` (with generic `ActiveSchema` fallback).
- * @param {{ blocksContainer: HTMLElement, titleContainer: HTMLElement, validationContainer?: HTMLElement | null }} containers Display DOM targets.
+ * @param {{ blocksContainer: HTMLElement, headerMetaContainer?: HTMLElement | null, titleContainer: HTMLElement, validationContainer?: HTMLElement | null }} containers Display DOM targets.
  * @param {EntityDetail} detail Persisted `.nom` entity detail payload from core.
  * @param {NomFile} draftFile Mutable working draft `.nom` file AST.
  * @param {{ activeSchema?: ActiveSchema | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, readOnly?: boolean, vaultEpoch?: number | null }} viewState Active display UI state.
@@ -55,10 +55,16 @@ export function renderDisplayWorkspace(
     callbacks
 ) {
     const documentObject = containers.blocksContainer.ownerDocument;
+    const headerMetaContainer = containers.headerMetaContainer ?? null;
     const readOnly = Boolean(viewState.readOnly);
     const editingTarget = readOnly ? null : viewState.editingTarget;
-    const activeFile = editingTarget !== null ? draftFile : detail.file;
+    const activeFile = !readOnly && draftFile ? draftFile : detail.file;
     const activeEntity = activeFile.entity;
+
+    if (headerMetaContainer !== null) {
+        headerMetaContainer.hidden = true;
+        headerMetaContainer.replaceChildren();
+    }
 
     let focusTarget = renderInlineTitle(
         documentObject,
@@ -97,6 +103,10 @@ export function renderDisplayWorkspace(
             handle.dispose();
         }
         mountedHandles.length = 0;
+        if (headerMetaContainer !== null) {
+            headerMetaContainer.hidden = true;
+            headerMetaContainer.replaceChildren();
+        }
     };
 
     const mountBlock = (slotContainer, block, blockIndex) => {
@@ -133,6 +143,7 @@ export function renderDisplayWorkspace(
         entityRule: findEntityRule(viewState.activeSchema, activeEntity.directive),
         file: activeFile,
         globalObject: viewState.globalObject ?? null,
+        headerMetaContainer,
         mountBlock,
         onCancelInline: callbacks.onCancelInline,
         onCommitInlineTags: callbacks.onCommitInlineTags,
@@ -156,7 +167,9 @@ export function renderDisplayWorkspace(
     );
     if (hasEntityHandler && typeof viewState.nomViews?.mountEntityView === "function") {
         const entityMountPromise = viewState.nomViews
-            .mountEntityView(containers.blocksContainer, activeEntity.directive, entityNomContext)
+            .mountEntityView(containers.blocksContainer, activeEntity.directive, entityNomContext, {
+                isCurrentEpoch: () => !isRenderStale(),
+            })
             .then((handle) => {
                 if (isRenderStale()) {
                     handle?.dispose();
@@ -491,7 +504,8 @@ async function mountDisplayBlockCard(parameters) {
             bodySlot,
             activeEntity.directive,
             block.directive,
-            blockNomContext
+            blockNomContext,
+            { isCurrentEpoch: () => !isRenderStale() }
         );
         if (isRenderStale()) {
             handle?.dispose();
@@ -686,8 +700,8 @@ function renderInlineTitle(
 
     const heading = documentObject.createElement("h1");
     heading.className = readOnly
-        ? "doc-display-title doc-title-readonly"
-        : "doc-display-title inline-editable-surface";
+        ? "doc-title doc-title-readonly"
+        : "doc-title inline-editable-surface";
     heading.textContent = resolvedTitle || detail.file.entity.id;
     if (!readOnly) {
         heading.tabIndex = 0;

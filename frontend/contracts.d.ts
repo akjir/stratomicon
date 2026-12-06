@@ -1523,6 +1523,7 @@ interface NomHandlerViewContext {
     file?: NomFile | null;
     focusHint?: { entryIndex?: number; field?: string } | null;
     globalObject?: StratomiconGlobalObject | null;
+    headerMetaContainer?: HTMLElement | null;
     headingNumberLabel?: string | null;
     isEditing?: boolean;
     mountBlock?: (
@@ -1795,6 +1796,7 @@ interface ShellPluginApi {
     getFocusedViewportPane: () => ViewportPaneId;
     getPlatformCapabilities?: () => PlatformCapabilities | null;
     getTheme: () => string;
+    getVaultEpoch?: () => number;
     getVaultSnapshot: () => VaultSnapshot | null;
     getViewportLayout: () => ShellViewportLayout;
     isContextMenuOpen: () => boolean;

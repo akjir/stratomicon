@@ -157,6 +157,7 @@ export function createShellPluginManager(context) {
             getPlatformCapabilities: () =>
                 state.platformCapabilities ? { ...state.platformCapabilities } : null,
             getTheme: () => state.theme,
+            getVaultEpoch: () => state.activeVaultEpoch,
             getVaultSnapshot: () => state.vaultSnapshot,
             getViewportLayout: () => ({
                 focusedPaneId: state.focusedViewportPane,
@@ -487,13 +488,17 @@ function buildNomViewsApi(context) {
             }
             const capturedEpoch = Number.isFinite(nomContext?.vaultEpoch)
                 ? nomContext.vaultEpoch
-                : null;
+                : state.activeVaultEpoch;
+            const callerIsCurrent =
+                typeof mountOptions.isCurrentEpoch === "function"
+                    ? mountOptions.isCurrentEpoch
+                    : null;
             return mountNomPluginElement(container, match, nomContext, {
                 globalObject: mountOptions.globalObject ?? globalObject,
                 importModule: mountOptions.importModule ?? importPluginModule,
-                isCurrentEpoch:
-                    mountOptions.isCurrentEpoch ??
-                    (() => capturedEpoch === null || state.activeVaultEpoch === capturedEpoch),
+                isCurrentEpoch: () =>
+                    state.activeVaultEpoch === capturedEpoch &&
+                    (callerIsCurrent === null || Boolean(callerIsCurrent())),
                 isPluginActive: isPluginActiveNow,
                 transport: state.transport ?? mountOptions.transport,
             });
@@ -505,13 +510,17 @@ function buildNomViewsApi(context) {
             }
             const capturedEpoch = Number.isFinite(nomContext?.vaultEpoch)
                 ? nomContext.vaultEpoch
-                : null;
+                : state.activeVaultEpoch;
+            const callerIsCurrent =
+                typeof mountOptions.isCurrentEpoch === "function"
+                    ? mountOptions.isCurrentEpoch
+                    : null;
             return mountNomPluginElement(container, match, nomContext, {
                 globalObject: mountOptions.globalObject ?? globalObject,
                 importModule: mountOptions.importModule ?? importPluginModule,
-                isCurrentEpoch:
-                    mountOptions.isCurrentEpoch ??
-                    (() => capturedEpoch === null || state.activeVaultEpoch === capturedEpoch),
+                isCurrentEpoch: () =>
+                    state.activeVaultEpoch === capturedEpoch &&
+                    (callerIsCurrent === null || Boolean(callerIsCurrent())),
                 isPluginActive: isPluginActiveNow,
                 transport: state.transport ?? mountOptions.transport,
             });

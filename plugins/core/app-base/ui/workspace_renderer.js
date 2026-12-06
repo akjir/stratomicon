@@ -387,6 +387,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
         const displayHandle = renderDisplayWorkspace(
             {
                 blocksContainer: viewport.displayBlocks,
+                headerMetaContainer: viewport.displayHeaderMetaSlot,
                 titleContainer: viewport.displayTitleSlot,
                 validationContainer: viewport.displayValidationBanner,
             },
@@ -401,7 +402,10 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
                 isStale,
                 nomViews: runtime.shell.nomViews ?? null,
                 readOnly: !pane.editMode,
-                vaultEpoch: state.vaultGeneration,
+                vaultEpoch:
+                    typeof runtime.shell.getVaultEpoch === "function"
+                        ? runtime.shell.getVaultEpoch()
+                        : null,
             },
             state.entityLookup,
             buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail)

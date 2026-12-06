@@ -88,9 +88,24 @@ test("existing documents open in read-only Display mode with single Display/Edit
             true,
             "Display mode must hide Add block bar"
         );
+        const displayHeader = displayPane.querySelector(".doc-display-header");
         const displayBlocks = documentObject.getElementById("display-blocks");
-        const tagsSlot = displayBlocks.querySelector(".doc-tags-line");
-        assert.ok(tagsSlot, "Tags line must render inside entity view");
+        const headerMetaSlot = documentObject.getElementById("display-header-meta-slot");
+        const tagsSlot = headerMetaSlot?.querySelector(".doc-tags-line") ?? null;
+        assert.ok(displayHeader, "Display header must exist");
+        assert.ok(headerMetaSlot, "Header metadata slot must exist inside .doc-display-header");
+        assert.equal(
+            headerMetaSlot.parentNode,
+            displayHeader,
+            "Tags header slot must sit directly inside .doc-display-header above the divider"
+        );
+        assert.ok(tagsSlot, "Tags line must render inside .doc-display-header under the title");
+        assert.equal(
+            displayBlocks.querySelector(".doc-tags-line"),
+            null,
+            "Tags line must not render below the header divider inside #display-blocks"
+        );
+        assert.equal(headerMetaSlot.hidden, false, "Tags header slot stays visible when document has tags");
         assert.equal(tagsSlot.hidden, false, "Tags line stays visible when document has tags");
         assert.equal(tagsSlot.querySelector(".tag-chip-add"), null, "Display mode must omit + Add tag");
         assert.equal(
@@ -126,6 +141,7 @@ test("existing documents open in read-only Display mode with single Display/Edit
 
         // Clicking title, text, properties, or checklist text does not enter inline edit
         const titleHeading = documentObject.getElementById("display-title-slot").querySelector("h1");
+        assert.equal(titleHeading.classList.contains("doc-title"), true);
         assert.equal(titleHeading.classList.contains("doc-title-readonly"), true);
         titleHeading.dispatchEvent({ type: "click" });
         titleHeading.dispatchEvent({ key: "Enter", type: "keydown" });
@@ -189,13 +205,22 @@ test("existing documents open in read-only Display mode with single Display/Edit
         // Clicking single toggle switches into Edit mode and restores editing controls
         modeToggleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();
-        const editTagsSlot = displayBlocks.querySelector(".doc-tags-line");
+        const editTagsSlot = documentObject
+            .getElementById("display-header-meta-slot")
+            .querySelector(".doc-tags-line");
         assert.equal(modeToggleButton.textContent, "Display");
         assert.equal(modeToggleButton.dataset.mode, "edit");
         assert.equal(modeToggleButton.getAttribute("aria-pressed"), null);
         assert.equal(displayPane.classList.contains("display-pane-readonly"), false);
         assert.equal(documentObject.getElementById("display-add-block-bar").hidden, false);
-        assert.ok(editTagsSlot.querySelector(".tag-chip-add"), "Edit mode must restore + Add tag");
+        const editAddTagButton = editTagsSlot.querySelector(".tag-chip-add");
+        assert.ok(editAddTagButton, "Edit mode must restore + Add tag");
+        assert.equal(
+            editAddTagButton.classList.contains("tag-chip"),
+            true,
+            "+ Add tag button must carry .tag-chip styling class"
+        );
+        assert.equal(editAddTagButton.textContent, "+ Add tag");
         assert.ok(editTagsSlot.querySelector(".tag-chip-remove"), "Edit mode must restore tag remove button");
         assert.equal(displayBlocks.querySelectorAll(".block-reorder-handle").length, 3);
         assert.equal(
@@ -477,10 +502,21 @@ test("newly created empty files and documents open directly in Edit mode and Dis
             documentObject.getElementById("display-title-slot").querySelector("input"),
             "New empty file must focus inline title input"
         );
+        const headerMetaSlot = documentObject.getElementById("display-header-meta-slot");
         assert.equal(
-            documentObject.getElementById("display-blocks").querySelector(".doc-tags-line").hidden,
+            headerMetaSlot.hidden,
+            false,
+            "Edit mode keeps header tags slot visible for adding first tag"
+        );
+        assert.equal(
+            headerMetaSlot.querySelector(".doc-tags-line").hidden,
             false,
             "Edit mode keeps tags bar visible for adding first tag"
+        );
+        assert.equal(
+            documentObject.getElementById("display-blocks").querySelector(".doc-tags-line"),
+            null,
+            "Tags bar must not render inside #display-blocks"
         );
 
         // Switching to Display mode hides empty tag bar and add-block bar
@@ -489,7 +525,12 @@ test("newly created empty files and documents open directly in Edit mode and Dis
         assert.equal(modeToggleButton.textContent, "Edit");
         assert.equal(modeToggleButton.dataset.mode, "display");
         assert.equal(
-            documentObject.getElementById("display-blocks").querySelector(".doc-tags-line").hidden,
+            headerMetaSlot.hidden,
+            true,
+            "Display mode must hide header tags slot when document has zero tags"
+        );
+        assert.equal(
+            headerMetaSlot.querySelector(".doc-tags-line").hidden,
             true,
             "Display mode must hide tags slot when document has zero tags"
         );
@@ -717,6 +758,103 @@ test("adding, duplicating, and reordering blocks never leaves a persistent highl
             displayBlocks.querySelector(".block-card-highlighted"),
             null,
             "Reordering a block must not leave a stuck highlight border"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("initial startup with closed runtime vaultEpoch 0 and subsequent vault switches mount custom document view immediately", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport();
+    let backendVaultEpoch = 0;
+    let currentVaultPath = null;
+    const startupTransport = {
+        ...baseTransport,
+        async getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.1.0",
+                eventSeq: 0,
+                externalPluginsPath: null,
+                health: "ready",
+                mode: "local_vault",
+                vaultEpoch: backendVaultEpoch,
+                vaultPath: currentVaultPath,
+                vaultState: currentVaultPath === null ? "closed" : "open",
+            };
+        },
+        async listVaults() {
+            return {
+                activeVaultId: currentVaultPath === "/tmp/second-vault" ? "vlt-two" : "vlt-one",
+                activeVaultPath: currentVaultPath,
+                vaults: [
+                    {
+                        id: "vlt-one",
+                        name: "Primary",
+                        parentPath: "/tmp",
+                        path: "/tmp/demo-vault",
+                    },
+                    {
+                        id: "vlt-two",
+                        name: "Secondary",
+                        parentPath: "/tmp",
+                        path: "/tmp/second-vault",
+                    },
+                ],
+            };
+        },
+        async openVault(rawPath, seedIfEmpty, mustExist) {
+            // Simulate real CoreApi vault epoch progression: closed -> open (+1), open -> close + open (+2).
+            backendVaultEpoch += currentVaultPath === null ? 1 : 2;
+            currentVaultPath = rawPath ?? "/tmp/demo-vault";
+            const snapshot = await baseTransport.openVault(currentVaultPath, seedIfEmpty, mustExist);
+            return { ...snapshot, vaultPath: currentVaultPath };
+        },
+    };
+
+    const { globalObject } = createClipboardGlobal();
+    const app = mountApp({ documentObject, globalObject, transport: startupTransport });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        assert.ok(
+            displayBlocks.querySelector("stratomicon-document-view"),
+            "Initial document on app startup must mount <stratomicon-document-view> immediately"
+        );
+        assert.equal(
+            displayBlocks.querySelector(".schema-entity-fields-panel"),
+            null,
+            "Initial document on app startup must not fall back to generic schema_form_view"
+        );
+        assert.ok(
+            documentObject.getElementById("display-header-meta-slot").textContent.includes("#guide"),
+            "Initial document tags must render inside .doc-display-header on startup"
+        );
+
+        // Switch to second vault (backend epoch jumps 1 -> 3 while app-base vaultGeneration increments 1 -> 2).
+        documentObject.getElementById("ribbon-vault-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const vaultRows = documentObject
+            .getElementById("vault-manager-list")
+            .querySelectorAll(".vault-list-item-btn");
+        assert.equal(vaultRows.length, 2);
+        vaultRows[1].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        await flushMicrotasks();
+
+        assert.equal(backendVaultEpoch, 3);
+        assert.ok(
+            displayBlocks.querySelector("stratomicon-document-view"),
+            "Switching vaults (+2 backend vaultEpoch jump) must still mount <stratomicon-document-view>"
+        );
+        assert.equal(
+            displayBlocks.querySelector(".schema-entity-fields-panel"),
+            null,
+            "Switching vaults must not fall back to generic schema_form_view"
         );
     } finally {
         app.dispose();

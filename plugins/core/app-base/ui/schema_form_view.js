@@ -413,10 +413,7 @@ function buildEditableFieldRow(
 
     const argsWrap = documentObject.createElement("div");
     argsWrap.className = "schema-field-args";
-    for (let argIndex = 0; argIndex < field.arguments.length; argIndex += 1) {
-        const slotRule = resolveSlotRuleForIndex(fieldRule, argIndex);
-        appendEditableArgControl(documentObject, argsWrap, field, argIndex, slotRule, nomContext, tracker);
-    }
+    appendEditableFieldArgs(documentObject, argsWrap, field, fieldRule, nomContext, tracker);
     row.appendChild(argsWrap);
 
     if (typeof onRemove === "function") {
@@ -472,53 +469,9 @@ function buildGenericEntityFieldsSection(documentObject, nomContext) {
 
     const ruleByName = indexFieldRulesByName(entityRule?.fields ?? []);
     if (showEditor) {
-        const tracker = { firstControl: null, lastTextControl: null };
         const stack = documentObject.createElement("div");
         stack.className = "field-stack";
-        const entityEditContext = {
-            ...nomContext,
-            onCommitInline: () => {
-                if (nomContext.file) {
-                    nomContext.onMutateFile?.(nomContext.file);
-                }
-            },
-            onDirtyChange: () => {
-                if (nomContext.file) {
-                    nomContext.onInputFile?.(nomContext.file);
-                }
-            },
-        };
-        for (let index = 0; index < fields.length; index += 1) {
-            const field = fields[index];
-            const rule = ruleByName.get(field.name) ?? entityRule?.anyField ?? null;
-            const isRequiredSingle =
-                rule !== null && "name" in rule && rule.minOccurrences >= 1 && countFieldsByName(fields, field.name) <= rule.minOccurrences;
-            const allowNameEdit = !ruleByName.has(field.name);
-            const onRemove = isRequiredSingle
-                ? null
-                : () => {
-                      fields.splice(index, 1);
-                      if (nomContext.file) {
-                          nomContext.onMutateFile?.(nomContext.file);
-                      }
-                  };
-            stack.appendChild(
-                buildEditableFieldRow(
-                    documentObject,
-                    field,
-                    rule,
-                    allowNameEdit,
-                    onRemove,
-                    entityEditContext,
-                    tracker
-                )
-            );
-        }
-        appendAddFieldControls(documentObject, stack, fields, entityRule, () => {
-            if (nomContext.file) {
-                nomContext.onMutateFile?.(nomContext.file);
-            }
-        });
+        renderGenericEntityFieldsStack(documentObject, stack, entity, entityRule, ruleByName, nomContext, -1);
         section.appendChild(stack);
     } else if (fields.length > 0) {
         const grid = documentObject.createElement("dl");
@@ -1047,6 +1000,166 @@ function resolveSlotRuleForIndex(fieldRule, argIndex) {
 }
 
 /**
+ * Appends editable argument controls for `field`, including `+ Value` and remove buttons for variadic `arg rest` slots.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} argsWrap Target arguments wrapper element.
+ * @param {NomField} field Mutable field node.
+ * @param {FieldRule | WildcardFieldRule | null} fieldRule Matching compiled rule, if any.
+ * @param {NomHandlerViewContext} nomContext Active view context.
+ * @param {{ firstControl: HTMLElement | null, lastTextControl: HTMLInputElement | HTMLTextAreaElement | null }} tracker Focus tracker.
+ */
+function appendEditableFieldArgs(documentObject, argsWrap, field, fieldRule, nomContext, tracker) {
+    const restArg = fieldRule?.restArg ?? null;
+    const fixedCount = fieldRule?.fixedArgs?.length ?? 0;
+    const minTotalArgs =
+        restArg !== null
+            ? fixedCount + (Number.isSafeInteger(restArg.minArgs) ? restArg.minArgs : 1)
+            : fixedCount;
+    const maxTotalArgs =
+        restArg !== null
+            ? fixedCount + (Number.isSafeInteger(restArg.maxArgs) ? restArg.maxArgs : 64)
+            : fixedCount;
+
+    for (let argIndex = 0; argIndex < field.arguments.length; argIndex += 1) {
+        const slotRule = resolveSlotRuleForIndex(fieldRule, argIndex);
+        const canRemoveArg =
+            restArg !== null && argIndex >= fixedCount && field.arguments.length > minTotalArgs;
+        if (!canRemoveArg) {
+            appendEditableArgControl(documentObject, argsWrap, field, argIndex, slotRule, nomContext, tracker);
+            continue;
+        }
+        const itemWrap = documentObject.createElement("div");
+        itemWrap.className = "inline-group";
+        appendEditableArgControl(documentObject, itemWrap, field, argIndex, slotRule, nomContext, tracker);
+        const removeArgButton = documentObject.createElement("button");
+        removeArgButton.type = "button";
+        removeArgButton.className = "btn btn-xs btn-ghost btn-ghost-danger";
+        removeArgButton.textContent = "×";
+        removeArgButton.setAttribute("aria-label", `Remove ${field.name} value`);
+        removeArgButton.addEventListener("mousedown", (event) => event.preventDefault());
+        removeArgButton.addEventListener("click", () => {
+            field.arguments.splice(argIndex, 1);
+            notifyFieldChanged(nomContext);
+            nomContext.onRerender?.(null);
+        });
+        itemWrap.appendChild(removeArgButton);
+        argsWrap.appendChild(itemWrap);
+    }
+
+    if (restArg !== null && field.arguments.length < maxTotalArgs) {
+        const addValueButton = documentObject.createElement("button");
+        addValueButton.type = "button";
+        addValueButton.className = "btn btn-xs btn-subtle";
+        addValueButton.textContent = "+ Value";
+        addValueButton.addEventListener("mousedown", (event) => event.preventDefault());
+        addValueButton.addEventListener("click", () => {
+            field.arguments.push(defaultArgTokenForSlot(restArg));
+            nomContext.onRerender?.(null);
+        });
+        argsWrap.appendChild(addValueButton);
+    }
+}
+
+/**
+ * Renders and locally refreshes the editable direct-field stack for a generic entity view.
+ * Adding optional or variadic fields renders an editable row immediately without forcing a
+ * premature save on empty values that fail Layer 2 length constraints.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} stack Target `.field-stack` container.
+ * @param {NomEntity} entity Mutable draft entity node.
+ * @param {EntityRule | null} entityRule Matching compiled entity rule, if any.
+ * @param {Map<string, FieldRule>} ruleByName Indexed named entity field rules.
+ * @param {NomHandlerViewContext} nomContext Active entity view context.
+ * @param {number} focusFieldIndex Optional row index whose first input should receive focus (`-1` for none).
+ */
+function renderGenericEntityFieldsStack(
+    documentObject,
+    stack,
+    entity,
+    entityRule,
+    ruleByName,
+    nomContext,
+    focusFieldIndex
+) {
+    if (!Array.isArray(entity.fields)) {
+        entity.fields = [];
+    }
+    const fields = entity.fields;
+    stack.replaceChildren();
+    const rerenderStack = (nextFocusIndex = -1) =>
+        renderGenericEntityFieldsStack(
+            documentObject,
+            stack,
+            entity,
+            entityRule,
+            ruleByName,
+            nomContext,
+            nextFocusIndex
+        );
+    const entityEditContext = {
+        ...nomContext,
+        onCommitInline: () => {
+            if (nomContext.file) {
+                nomContext.onMutateFile?.(nomContext.file);
+            }
+        },
+        onDirtyChange: () => {
+            if (nomContext.file) {
+                nomContext.onInputFile?.(nomContext.file);
+            }
+        },
+        onRerender: () => {
+            rerenderStack(-1);
+        },
+    };
+
+    /** @type {HTMLElement | null} */
+    let focusElement = null;
+    for (let index = 0; index < fields.length; index += 1) {
+        const field = fields[index];
+        const rule = ruleByName.get(field.name) ?? entityRule?.anyField ?? null;
+        const isRequiredSingle =
+            rule !== null &&
+            "name" in rule &&
+            rule.minOccurrences >= 1 &&
+            countFieldsByName(fields, field.name) <= rule.minOccurrences;
+        const allowNameEdit = !ruleByName.has(field.name);
+        const onRemove = isRequiredSingle
+            ? null
+            : () => {
+                  fields.splice(index, 1);
+                  rerenderStack(-1);
+                  if (nomContext.file) {
+                      nomContext.onMutateFile?.(nomContext.file);
+                  }
+              };
+        const rowTracker = { firstControl: null, lastTextControl: null };
+        stack.appendChild(
+            buildEditableFieldRow(
+                documentObject,
+                field,
+                rule,
+                allowNameEdit,
+                onRemove,
+                entityEditContext,
+                rowTracker
+            )
+        );
+        if (index === focusFieldIndex && rowTracker.firstControl !== null) {
+            focusElement = rowTracker.firstControl;
+        }
+    }
+
+    appendAddFieldControls(documentObject, stack, fields, entityRule, () => {
+        rerenderStack(fields.length - 1);
+    });
+
+    if (focusElement !== null && typeof focusElement.focus === "function") {
+        focusElement.focus();
+    }
+}
+
+/**
  * Determines the canonical Layer 1 token kind (`bare` or `quoted`) for an edited value.
  * @param {string} primitiveType Resolved primitive type token.
  * @param {"bare" | "quoted"} currentKind Existing token form.
@@ -1054,7 +1167,7 @@ function resolveSlotRuleForIndex(fieldRule, argIndex) {
  * @returns {"bare" | "quoted"}
  */
 function resolveTokenKindForPrimitive(primitiveType, currentKind, nextValue) {
-    if (primitiveType === "string") {
+    if (primitiveType === "string" || primitiveType === "url") {
         return "quoted";
     }
     if (primitiveType === "any_scalar") {

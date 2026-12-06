@@ -127,8 +127,7 @@ async function autoSaveInlineDraft(runtime, controllers, pane) {
         pane.draftFile === null ||
         !pane.editMode ||
         pane.rawMode ||
-        pane.inlineTarget === null ||
-        pane.inlineTarget.kind === "title"
+        pane.inlineTarget?.kind === "title"
     ) {
         return false;
     }
@@ -427,12 +426,11 @@ async function flushPaneAutoSave(runtime, controllers, pane) {
         !pane.editMode ||
         pane.rawMode ||
         pane.activeDetail === null ||
-        pane.inlineTarget === null ||
-        pane.inlineTarget.kind === "title"
+        pane.inlineTarget?.kind === "title"
     ) {
         return;
     }
-    if (pane.inlineTarget.kind === "tags") {
+    if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
             pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
         if (parseTagsInput(rawTags).length > 0) {
@@ -571,7 +569,7 @@ async function persistInlineAutoSave(
         if (pane.viewport) {
             pane.viewport.rawNomEditor.value = saved.rawNom;
         }
-        if (pane.inlineTarget === originInlineTarget) {
+        if (originInlineTarget !== null && pane.inlineTarget === originInlineTarget) {
             pane.inlineAutoSaved = true;
         }
         await refreshCatalogAndStats(runtime, controllers);

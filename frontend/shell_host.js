@@ -453,6 +453,25 @@ export function createShellHost(options) {
 
     const activateVaultSnapshot = async (snapshot, statusMessage = null) => {
         state.vaultSnapshot = snapshot;
+        if (typeof state.transport?.getRuntimeStatus === "function") {
+            try {
+                const latestRuntime = await state.transport.getRuntimeStatus();
+                if (Number.isFinite(latestRuntime?.eventSeq)) {
+                    state.lastCoreEventSeq = Math.max(
+                        state.lastCoreEventSeq,
+                        latestRuntime.eventSeq
+                    );
+                }
+                if (Number.isFinite(latestRuntime?.vaultEpoch)) {
+                    state.activeVaultEpoch = Math.max(
+                        state.activeVaultEpoch,
+                        latestRuntime.vaultEpoch
+                    );
+                }
+            } catch {
+                // Retain existing epoch and event sequence on transient runtime status lookup error.
+            }
+        }
         vaultController.setVaultPath(snapshot.vaultPath);
         settingsController.setExternalPluginsPath(deriveExternalPluginsPath(snapshot.vaultPath));
         await vaultController.refreshVaults();

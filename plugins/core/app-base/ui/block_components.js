@@ -149,12 +149,12 @@ function renderDocumentEntityView(host, pluginContext) {
     }
 
     const fragment = documentObject.createDocumentFragment();
+    mountHeaderTagsSlot(documentObject, entity, nom, fragment);
+
     const metaBar = buildDocumentProvenanceBar(documentObject, entity, nom);
     if (metaBar !== null) {
         fragment.appendChild(metaBar);
     }
-
-    fragment.appendChild(buildInlineTagsSection(documentObject, entity, nom));
 
     const extraSection = buildUnrecognizedFieldsSection(
         documentObject,
@@ -190,8 +190,8 @@ function renderTemplateEntityView(host, pluginContext) {
     }
 
     const fragment = documentObject.createDocumentFragment();
+    mountHeaderTagsSlot(documentObject, entity, nom, fragment);
     fragment.appendChild(buildTemplateHeaderCard(documentObject, entity, nom));
-    fragment.appendChild(buildInlineTagsSection(documentObject, entity, nom));
 
     const extraSection = buildUnrecognizedFieldsSection(
         documentObject,
@@ -925,6 +925,7 @@ function buildInlineTagsSection(documentObject, entity, nom) {
             const removeButton = documentObject.createElement("button");
             removeButton.type = "button";
             removeButton.className = "tag-chip-remove";
+            removeButton.title = `Remove tag ${tag}`;
             removeButton.setAttribute("aria-label", `Remove tag ${tag}`);
             removeButton.textContent = "×";
             preventMouseDownFocusLoss(removeButton);
@@ -951,8 +952,8 @@ function buildInlineTagsSection(documentObject, entity, nom) {
 
     const addButton = documentObject.createElement("button");
     addButton.type = "button";
-    addButton.className = "tag-chip-add";
-    addButton.textContent = tags.length === 0 ? "+ Add tag" : "+ Tag";
+    addButton.className = "tag-chip tag-chip-add";
+    addButton.textContent = "+ Add tag";
     addButton.addEventListener("click", (event) => {
         event.stopPropagation();
         nom.onStartInlineTags?.();
@@ -969,14 +970,14 @@ function buildInlineTagsSection(documentObject, entity, nom) {
  */
 function buildInlineTagsEditor(documentObject, nom) {
     const form = documentObject.createElement("form");
-    form.className = "inline-tag-editor";
+    form.className = "inline-tag-form";
     form.dataset.inlineEditorRoot = "tags";
 
     const input = documentObject.createElement("input");
     input.type = "text";
     input.className = "text-input inline-tag-input";
-    input.placeholder = "Add tags (comma separated)";
-    input.setAttribute("aria-label", "Add entity tags");
+    input.placeholder = "Add tags (comma-separated)";
+    input.setAttribute("aria-label", "Add tags");
     form.appendChild(input);
 
     const addButton = documentObject.createElement("button");
@@ -985,6 +986,16 @@ function buildInlineTagsEditor(documentObject, nom) {
     addButton.textContent = "Add";
     preventMouseDownFocusLoss(addButton);
     form.appendChild(addButton);
+
+    const cancelButton = documentObject.createElement("button");
+    cancelButton.type = "button";
+    cancelButton.className = "btn btn-xs btn-subtle";
+    cancelButton.textContent = "Cancel";
+    preventMouseDownFocusLoss(cancelButton);
+    cancelButton.addEventListener("click", () => {
+        nom.onCancelInline?.();
+    });
+    form.appendChild(cancelButton);
 
     form.addEventListener("submit", (event) => {
         event.preventDefault();
@@ -1445,6 +1456,25 @@ function ensureChecklistFieldArgs(itemField) {
     if (!itemField.arguments[1]) {
         itemField.arguments[1] = { kind: "quoted", value: "" };
     }
+}
+
+/**
+ * Mounts the entity tags strip directly into `.doc-display-header` above the header divider
+ * when `nom.headerMetaContainer` is provided, falling back to `fallbackFragment` for standalone mounts.
+ * @param {Document} documentObject DOM document factory.
+ * @param {NomEntity} entity Active root entity AST.
+ * @param {NomHandlerViewContext} nom Entity view context.
+ * @param {DocumentFragment} fallbackFragment Host fragment used when no header slot is supplied.
+ */
+function mountHeaderTagsSlot(documentObject, entity, nom, fallbackFragment) {
+    const tagsSection = buildInlineTagsSection(documentObject, entity, nom);
+    const headerMetaSlot = nom.headerMetaContainer ?? null;
+    if (headerMetaSlot) {
+        headerMetaSlot.hidden = tagsSection.hidden;
+        headerMetaSlot.replaceChildren(tagsSection);
+        return;
+    }
+    fallbackFragment.appendChild(tagsSection);
 }
 
 /**
