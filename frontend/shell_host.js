@@ -34,6 +34,7 @@ import {
     syncWindowChromeElements,
 } from "./shell_dom.js";
 import { createShellEventController } from "./shell_events.js";
+import { createShellOverlayController } from "./shell_overlays.js";
 import { createShellPluginManager } from "./shell_plugins.js";
 import { createShellTabsController } from "./shell_tabs.js";
 import { createShellViewportController } from "./shell_viewport.js";
@@ -62,6 +63,7 @@ export function createShellHost(options) {
     };
 
     const contextMenu = createContextMenu({ documentObject, globalObject });
+    const overlayController = createShellOverlayController({ documentObject, globalObject });
     const state = createInitialShellState(documentObject);
 
     const emit = (eventName, payload) => {
@@ -548,11 +550,81 @@ export function createShellHost(options) {
 
     const isModalOpen = () =>
         Boolean(
-            (elements.settingsModal && !elements.settingsModal.hidden) ||
+            overlayController.isModalOpen() ||
+                (elements.settingsModal && !elements.settingsModal.hidden) ||
                 (elements.vaultModal && !elements.vaultModal.hidden) ||
                 (elements.externalPluginsWarningModal &&
                     !elements.externalPluginsWarningModal.hidden)
         );
+
+    const clearExternalDragHighlight = () => {
+        elements.viewportPaneLeft?.classList?.remove("is-external-drag-over");
+        elements.viewportPaneRight?.classList?.remove("is-external-drag-over");
+    };
+
+    const resolveDropPaneId = (clientX, clientY) => {
+        if (!state.viewportSplit) {
+            return "left";
+        }
+        const rightPane = elements.viewportPaneRight;
+        if (rightPane && typeof rightPane.getBoundingClientRect === "function") {
+            const rect = rightPane.getBoundingClientRect();
+            if (
+                clientX >= rect.left &&
+                clientX <= rect.right &&
+                clientY >= rect.top &&
+                clientY <= rect.bottom
+            ) {
+                return "right";
+            }
+        }
+        const leftPane = elements.viewportPaneLeft;
+        if (leftPane && typeof leftPane.getBoundingClientRect === "function") {
+            const rect = leftPane.getBoundingClientRect();
+            if (
+                clientX >= rect.left &&
+                clientX <= rect.right &&
+                clientY >= rect.top &&
+                clientY <= rect.bottom
+            ) {
+                return "left";
+            }
+        }
+        return state.focusedViewportPane;
+    };
+
+    const handleExternalFileDropEvent = (eventPayload) => {
+        if (!eventPayload || isModalOpen()) {
+            clearExternalDragHighlight();
+            return;
+        }
+        const clientX = Number.isFinite(eventPayload.clientX) ? eventPayload.clientX : 0;
+        const clientY = Number.isFinite(eventPayload.clientY) ? eventPayload.clientY : 0;
+        const paneId = resolveDropPaneId(clientX, clientY);
+        if (eventPayload.type === "enter" || eventPayload.type === "over") {
+            clearExternalDragHighlight();
+            const targetPane =
+                paneId === "right" ? elements.viewportPaneRight : elements.viewportPaneLeft;
+            targetPane?.classList?.add("is-external-drag-over");
+            return;
+        }
+        clearExternalDragHighlight();
+        if (eventPayload.type !== "drop") {
+            return;
+        }
+        const paths = Array.isArray(eventPayload.paths)
+            ? eventPayload.paths.filter((entry) => typeof entry === "string" && entry.length > 0)
+            : [];
+        if (paths.length === 0) {
+            return;
+        }
+        const payload = { clientX, clientY, paneId, paths };
+        const activeViewport = findViewport(state.activeViewportId);
+        if (activeViewport && typeof activeViewport.onExternalFileDrop === "function") {
+            activeViewport.onExternalFileDrop(payload);
+        }
+        emit("shell:external-file-drop", payload);
+    };
 
     const pluginManager = createShellPluginManager({
         activateDefaultViewport: viewportController.activateDefaultViewport,
@@ -572,6 +644,7 @@ export function createShellHost(options) {
         isPanelAvailable,
         on,
         openVaultPath,
+        overlayController,
         renderRibbonActions,
         renderSidePanel,
         renderSidePanelFooter,
@@ -688,6 +761,14 @@ export function createShellHost(options) {
                     { since: state.lastCoreEventSeq }
                 );
             }
+            if (typeof transport.subscribeExternalFileDrop === "function") {
+                if (typeof state.externalFileDropUnsubscribe === "function") {
+                    state.externalFileDropUnsubscribe();
+                }
+                state.externalFileDropUnsubscribe = transport.subscribeExternalFileDrop(
+                    (dropEvent) => handleExternalFileDropEvent(dropEvent)
+                );
+            }
             if (typeof transport.logEvent === "function") {
                 void transport
                     .logEvent("info", "ui", "shell.bootstrap", { transport: transport.kind }, null)
@@ -699,12 +780,18 @@ export function createShellHost(options) {
                 state.coreEventUnsubscribe();
                 state.coreEventUnsubscribe = null;
             }
+            if (typeof state.externalFileDropUnsubscribe === "function") {
+                state.externalFileDropUnsubscribe();
+                state.externalFileDropUnsubscribe = null;
+            }
+            clearExternalDragHighlight();
             tabsController.dispose();
             vaultController.closeQuickSwitcher();
             vaultController.closeVaultManager({ force: true });
             panelResizeController.dispose();
             viewportController.dispose();
             pluginManager.unloadAllPlugins();
+            overlayController.dispose();
             contextMenu.dispose();
             state.eventListeners.clear();
             for (const disposeListener of disposers) {

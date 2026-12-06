@@ -20,6 +20,7 @@ use crate::files::{
     RawTextFileDetail, VaultBinaryFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
 };
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::model::IndexStats;
 use crate::ruleset::CompiledRegistry;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::vault::VaultService;
@@ -40,6 +41,105 @@ const FILE_HANDLER_PLUGIN_PREFIX: &str = "plugin:";
 const FILE_HANDLING_CONFIG_SECTION: &str = "file-handling";
 
 impl CoreApi {
+    /// Copies a `.nom` or non-`.nom` vault file to a new path inside the open vault without
+    /// overwriting existing targets. Layer-1-valid `.nom` copies receive a fresh Base62 entity ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, either path is invalid or cross-kind, the source
+    /// is missing or symlinked, the target already exists, or copying fails.
+    pub fn copy_vault_file(
+        &mut self,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<VaultFileEntry, CoreError> {
+        let source = RelativeVaultPath::parse(source_relative_path)?;
+        let target = RelativeVaultPath::parse(target_relative_path)?;
+        let source_is_nom = stratomicon_plugin::has_nom_extension(source.as_str());
+        let target_is_nom = stratomicon_plugin::has_nom_extension(target.as_str());
+        if source_is_nom != target_is_nom {
+            return Err(if source_is_nom {
+                CoreError::InvalidRelativeNomPath
+            } else {
+                CoreError::InvalidRelativeVaultPath
+            });
+        }
+
+        if source_is_nom {
+            let tab_width = self.config.document().editor_format_options().tab_width;
+            let (entry, created_entity) = {
+                let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
+                vault.copy_nom_file(&source, &target, &self.rulesets, tab_width)?
+            };
+            if let Some((entity_id, entity_directive)) = created_entity {
+                self.emit_event(CoreEvent::EntityCreated {
+                    entity_directive,
+                    entity_id,
+                    relative_path: entry.relative_path.clone(),
+                });
+            } else {
+                self.emit_event(CoreEvent::VaultFileChanged {
+                    change_kind: VaultFileChangeKind::Created,
+                    relative_path: entry.relative_path.clone(),
+                });
+            }
+            return Ok(entry);
+        }
+
+        let vault_root = self.vault()?.root_directory().to_path_buf();
+        let entry = files::copy_non_nom_vault_file(&vault_root, &source, &target)?;
+        let mut fields = BTreeMap::new();
+        fields.insert("source_path".to_owned(), source.as_str().to_owned());
+        fields.insert("target_path".to_owned(), entry.relative_path.clone());
+        let recorded = self.logger.record(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "vault_file.copy",
+            &fields,
+            None,
+        );
+        self.emit_log_update_if_recorded(recorded);
+        self.emit_event(CoreEvent::VaultFileChanged {
+            change_kind: VaultFileChangeKind::Created,
+            relative_path: entry.relative_path.clone(),
+        });
+        Ok(entry)
+    }
+
+    /// Permanently deletes a `.nom` or non-`.nom` vault file inside the open vault.
+    ///
+    /// Indexed `.nom` files delegate to [`Self::delete_entity`] so the `SQLite` index stays in sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is invalid, missing, symlinked, or I/O fails.
+    pub fn delete_vault_file(&mut self, relative_path: &str) -> Result<IndexStats, CoreError> {
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        if stratomicon_plugin::has_nom_extension(validated.as_str()) {
+            if let Some(entity_id) = self.vault()?.find_entity_id_by_path(validated.as_str())? {
+                return self.delete_entity(&entity_id);
+            }
+        }
+        let vault_root = self.vault()?.root_directory().to_path_buf();
+        files::delete_contained_vault_file(&vault_root, &validated)?;
+        let stats = self.vault()?.get_index_stats()?;
+        let mut fields = BTreeMap::new();
+        fields.insert("path".to_owned(), validated.as_str().to_owned());
+        let recorded = self.logger.record(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "vault_file.delete",
+            &fields,
+            None,
+        );
+        self.emit_log_update_if_recorded(recorded);
+        self.emit_event(CoreEvent::VaultFileChanged {
+            change_kind: VaultFileChangeKind::Deleted,
+            relative_path: validated.as_str().to_owned(),
+        });
+        Ok(stats)
+    }
+
     /// Resolves effective declarative sync rules for a validated relative vault file path.
     ///
     /// # Errors
@@ -246,6 +346,37 @@ impl CoreApi {
                 sync_rules: self.plugins.sync_rules_for(normalized),
             }),
         }
+    }
+
+    /// Copies any vault file on behalf of `plugin_id` after enforcing `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or copying fails.
+    pub fn plugin_copy_vault_file(
+        &mut self,
+        plugin_id: &str,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<VaultFileEntry, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        self.copy_vault_file(source_relative_path, target_relative_path)
+    }
+
+    /// Permanently deletes any vault file on behalf of `plugin_id` after enforcing `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or deletion fails.
+    pub fn plugin_delete_vault_file(
+        &mut self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<IndexStats, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        self.delete_vault_file(relative_path)
     }
 
     /// Resolves declarative sync rules on behalf of `plugin_id` after enforcing `sync:rules`.

@@ -26,12 +26,28 @@ pub enum IpcError {
     FolderPickerUnavailable,
     /// Configured `server.bind_address` is not a valid IP:port socket address.
     InvalidServerBindAddress,
+    /// Launching a desktop application or terminal emulator failed.
+    OsLaunchFailed,
     /// Starting the embedded desktop server failed (for example port already in use).
     ServerStartFailed,
     /// Embedded HTTP/MCP server is disabled on mobile devices (Android).
     ServerUnavailableOnMobile,
     /// Managed application state could not be locked.
     StateUnavailable,
+    /// System filesystem target path already exists or conflicts with the requested mutation.
+    SystemFsConflict,
+    /// System filesystem path, filename segment, or option failed validation.
+    SystemFsInvalidPath,
+    /// Cancelable system filesystem job was cancelled by caller request.
+    SystemFsJobCancelled,
+    /// Referenced system filesystem entry or directory does not exist.
+    SystemFsNotFound,
+    /// Host OS filesystem or Trash operation failed due to permissions or I/O error.
+    SystemFsOperationFailed,
+    /// Desktop system filesystem APIs are unavailable on this platform.
+    SystemFsUnavailable,
+    /// Requested system filesystem action (for example POSIX `chmod` on Windows) is unsupported.
+    SystemFsUnsupported,
 }
 
 impl IpcError {
@@ -45,9 +61,17 @@ impl IpcError {
             Self::FilePickerUnavailable => "file_picker_unavailable",
             Self::FolderPickerUnavailable => "folder_picker_unavailable",
             Self::InvalidServerBindAddress => "invalid_server_bind_address",
+            Self::OsLaunchFailed => "os_launch_failed",
             Self::ServerStartFailed => "server_start_failed",
             Self::ServerUnavailableOnMobile => "server_unavailable_on_mobile",
             Self::StateUnavailable => "state_unavailable",
+            Self::SystemFsConflict => "system_fs_conflict",
+            Self::SystemFsInvalidPath => "system_fs_invalid_path",
+            Self::SystemFsJobCancelled => "system_fs_job_cancelled",
+            Self::SystemFsNotFound => "system_fs_not_found",
+            Self::SystemFsOperationFailed => "system_fs_operation_failed",
+            Self::SystemFsUnavailable => "system_fs_unavailable",
+            Self::SystemFsUnsupported => "system_fs_unsupported",
         }
     }
 
@@ -69,6 +93,7 @@ impl IpcError {
             Self::InvalidServerBindAddress => {
                 "Server bind address must be a valid IP:port socket address."
             }
+            Self::OsLaunchFailed => "Could not launch the requested desktop application or terminal.",
             Self::ServerStartFailed => {
                 "Could not start the embedded HTTP and MCP server on the configured address."
             }
@@ -76,6 +101,19 @@ impl IpcError {
                 "Embedded HTTP and MCP server is not available on mobile devices."
             }
             Self::StateUnavailable => "Application state is unavailable.",
+            Self::SystemFsConflict => "Target path already exists or conflicts with an existing entry.",
+            Self::SystemFsInvalidPath => {
+                "Filesystem path or name contains invalid, forbidden, or unsupported characters."
+            }
+            Self::SystemFsJobCancelled => "Filesystem operation was cancelled.",
+            Self::SystemFsNotFound => "Requested filesystem path was not found.",
+            Self::SystemFsOperationFailed => "System filesystem operation failed.",
+            Self::SystemFsUnavailable => {
+                "Desktop system filesystem access is not available on this platform."
+            }
+            Self::SystemFsUnsupported => {
+                "Requested system filesystem action is not supported on this operating system."
+            }
         }
     }
 
@@ -89,9 +127,17 @@ impl IpcError {
             | Self::FilePickerUnavailable
             | Self::FolderPickerUnavailable
             | Self::InvalidServerBindAddress
+            | Self::OsLaunchFailed
             | Self::ServerStartFailed
             | Self::ServerUnavailableOnMobile
-            | Self::StateUnavailable => self.public_message().to_owned(),
+            | Self::StateUnavailable
+            | Self::SystemFsConflict
+            | Self::SystemFsInvalidPath
+            | Self::SystemFsJobCancelled
+            | Self::SystemFsNotFound
+            | Self::SystemFsOperationFailed
+            | Self::SystemFsUnavailable
+            | Self::SystemFsUnsupported => self.public_message().to_owned(),
         }
     }
 }
@@ -111,9 +157,17 @@ impl Error for IpcError {
             | Self::FilePickerUnavailable
             | Self::FolderPickerUnavailable
             | Self::InvalidServerBindAddress
+            | Self::OsLaunchFailed
             | Self::ServerStartFailed
             | Self::ServerUnavailableOnMobile
-            | Self::StateUnavailable => None,
+            | Self::StateUnavailable
+            | Self::SystemFsConflict
+            | Self::SystemFsInvalidPath
+            | Self::SystemFsJobCancelled
+            | Self::SystemFsNotFound
+            | Self::SystemFsOperationFailed
+            | Self::SystemFsUnavailable
+            | Self::SystemFsUnsupported => None,
         }
     }
 }

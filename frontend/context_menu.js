@@ -2,14 +2,16 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Reusable safe-DOM custom context menu controller owned by the Stratomicon App Shell.
+ * Reusable safe-DOM custom context menu controller with cascading submenus owned by the App Shell.
  */
 
 import { createShellIcon } from "./shell_icons.js";
 
 const ESTIMATED_ITEM_HEIGHT_PX = 30;
 const ESTIMATED_MENU_WIDTH_PX = 220;
+const MAX_SUBMENU_DEPTH = 4;
 const MENU_MARGIN_PX = 8;
+const SUBMENU_OVERLAP_PX = 2;
 
 /**
  * Creates a reusable, leak-free custom context menu attached to `documentObject.body`.
@@ -20,51 +22,90 @@ export function createContextMenu(options) {
     const documentObject = options.documentObject;
     const globalObject = options.globalObject ?? globalThis;
 
-    const menuElement = documentObject.createElement("div");
-    menuElement.className = "context-menu";
-    menuElement.setAttribute("role", "menu");
-    menuElement.setAttribute("aria-label", "Context menu");
-    menuElement.hidden = true;
+    const rootMenuElement = documentObject.createElement("div");
+    rootMenuElement.className = "context-menu";
+    rootMenuElement.setAttribute("role", "menu");
+    rootMenuElement.setAttribute("aria-label", "Context menu");
+    rootMenuElement.hidden = true;
     if (documentObject.body) {
-        documentObject.body.appendChild(menuElement);
+        documentObject.body.appendChild(rootMenuElement);
     }
 
+    /** @type {{ panels: Array<{ actionEntries: Array<{ button: HTMLButtonElement, children: Array<ContextMenuItem> | null, item: ContextMenuItem }>, activeIndex: number, element: HTMLElement, parentButton: HTMLButtonElement | null }> }} */
     const state = {
-        actionButtons: [],
-        activeIndex: -1,
+        panels: [],
+    };
+
+    const closeSubmenusFrom = (startDepth) => {
+        while (state.panels.length > startDepth) {
+            const popped = state.panels.pop();
+            if (!popped) {
+                break;
+            }
+            if (popped.parentButton) {
+                popped.parentButton.setAttribute("aria-expanded", "false");
+            }
+            if (popped.element !== rootMenuElement && popped.element.parentNode) {
+                popped.element.parentNode.removeChild(popped.element);
+            }
+        }
     };
 
     const close = () => {
-        state.actionButtons = [];
-        state.activeIndex = -1;
-        menuElement.hidden = true;
-        menuElement.replaceChildren();
+        closeSubmenusFrom(0);
+        rootMenuElement.hidden = true;
+        rootMenuElement.replaceChildren();
     };
 
-    const highlightIndex = (nextIndex) => {
-        if (state.actionButtons.length === 0) {
-            state.activeIndex = -1;
+    const highlightPanelIndex = (panel, nextIndex) => {
+        if (!panel || panel.actionEntries.length === 0) {
+            if (panel) {
+                panel.activeIndex = -1;
+            }
             return;
         }
-        state.activeIndex = nextIndex;
-        state.actionButtons.forEach((button, index) => {
-            button.classList.toggle("context-menu-item-active", index === nextIndex);
+        panel.activeIndex = nextIndex;
+        panel.actionEntries.forEach((entry, index) => {
+            entry.button.classList.toggle("context-menu-item-active", index === nextIndex);
         });
-        const activeButton = state.actionButtons[nextIndex] ?? null;
-        if (activeButton !== null && typeof activeButton.focus === "function") {
-            activeButton.focus();
+        const activeEntry = panel.actionEntries[nextIndex] ?? null;
+        if (activeEntry !== null && typeof activeEntry.button.focus === "function") {
+            activeEntry.button.focus();
         }
     };
 
-    const open = (clientX, clientY, rawItems) => {
-        const cleanedItems = normalizeMenuItems(rawItems);
-        if (cleanedItems.length === 0) {
-            close();
-            return;
+    const openSubmenu = (parentDepth, parentButton, childItems, focusFirst) => {
+        const nextDepth = parentDepth + 1;
+        if (nextDepth >= MAX_SUBMENU_DEPTH) {
+            return null;
+        }
+        const cleanedChildren = normalizeMenuItems(childItems);
+        if (cleanedChildren.length === 0) {
+            return null;
+        }
+        closeSubmenusFrom(nextDepth);
+
+        const submenuElement = documentObject.createElement("div");
+        submenuElement.className = "context-menu context-menu-submenu";
+        submenuElement.setAttribute("role", "menu");
+        submenuElement.setAttribute("aria-label", parentButton.textContent || "Submenu");
+        if (documentObject.body) {
+            documentObject.body.appendChild(submenuElement);
         }
 
+        const panel = populateMenuPanel(submenuElement, cleanedChildren, nextDepth, parentButton);
+        state.panels.push(panel);
+        parentButton.setAttribute("aria-expanded", "true");
+        positionSubmenuPanel(submenuElement, parentButton, cleanedChildren.length, globalObject);
+        if (focusFirst && panel.actionEntries.length > 0) {
+            highlightPanelIndex(panel, 0);
+        }
+        return panel;
+    };
+
+    const populateMenuPanel = (panelElement, cleanedItems, depth, parentButton) => {
         const fragment = documentObject.createDocumentFragment();
-        const actionButtons = [];
+        const actionEntries = [];
 
         for (const item of cleanedItems) {
             if (item.type === "separator") {
@@ -75,73 +116,156 @@ export function createContextMenu(options) {
                 continue;
             }
 
-            const button = buildMenuItemButton(documentObject, item, () => {
+            const cleanedChildren = hasSubmenuChildren(item, depth)
+                ? normalizeMenuItems(item.children)
+                : null;
+            const hasChildren = cleanedChildren !== null && cleanedChildren.length > 0;
+            const actionIndex = actionEntries.length;
+
+            const button = buildMenuItemButton(documentObject, item, hasChildren, () => {
+                if (item.disabled) {
+                    return;
+                }
+                if (hasChildren) {
+                    openSubmenu(depth, button, cleanedChildren, true);
+                    return;
+                }
                 close();
-                if (!item.disabled && typeof item.onSelect === "function") {
+                if (typeof item.onSelect === "function") {
                     item.onSelect();
                 }
             });
+
             if (!item.disabled) {
-                actionButtons.push(button);
+                button.addEventListener("focus", () => {
+                    const currentPanel = state.panels[depth] ?? null;
+                    if (currentPanel) {
+                        currentPanel.activeIndex = actionIndex;
+                    }
+                });
+                button.addEventListener("mouseenter", () => {
+                    const currentPanel = state.panels[depth] ?? null;
+                    if (!currentPanel) {
+                        return;
+                    }
+                    highlightPanelIndex(currentPanel, actionIndex);
+                    if (hasChildren) {
+                        openSubmenu(depth, button, cleanedChildren, false);
+                    } else {
+                        closeSubmenusFrom(depth + 1);
+                    }
+                });
+                actionEntries.push({
+                    button,
+                    children: hasChildren ? cleanedChildren : null,
+                    item,
+                });
             }
             fragment.appendChild(button);
         }
 
-        state.actionButtons = actionButtons;
-        state.activeIndex = -1;
-        menuElement.replaceChildren(fragment);
-        menuElement.hidden = false;
-        positionContextMenu(menuElement, clientX, clientY, cleanedItems.length, globalObject);
+        panelElement.replaceChildren(fragment);
+        return {
+            actionEntries,
+            activeIndex: -1,
+            element: panelElement,
+            parentButton,
+        };
+    };
+
+    const open = (clientX, clientY, rawItems) => {
+        const cleanedItems = normalizeMenuItems(rawItems);
+        if (cleanedItems.length === 0) {
+            close();
+            return;
+        }
+
+        closeSubmenusFrom(0);
+        const rootPanel = populateMenuPanel(rootMenuElement, cleanedItems, 0, null);
+        state.panels = [rootPanel];
+        rootMenuElement.hidden = false;
+        positionContextMenu(rootMenuElement, clientX, clientY, cleanedItems.length, globalObject);
+    };
+
+    const containsNode = (node) => {
+        if (node === null || node === undefined) {
+            return false;
+        }
+        if (rootMenuElement.contains(node)) {
+            return true;
+        }
+        return state.panels.some((panel) => panel.element.contains(node));
     };
 
     const handlePointerDown = (event) => {
-        if (menuElement.hidden) {
-            return;
-        }
-        if (menuElement.contains(event.target)) {
+        if (rootMenuElement.hidden || containsNode(event.target)) {
             return;
         }
         close();
     };
 
     const handleKeyDown = (event) => {
-        if (menuElement.hidden) {
+        if (rootMenuElement.hidden || state.panels.length === 0) {
             return;
         }
+        const activeDepth = state.panels.length - 1;
+        const activePanel = state.panels[activeDepth];
         if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
             close();
-        } else if (event.key === "ArrowDown" && state.actionButtons.length > 0) {
+            return;
+        }
+        if (event.key === "ArrowDown" && activePanel.actionEntries.length > 0) {
             event.preventDefault();
-            const nextIndex = (state.activeIndex + 1) % state.actionButtons.length;
-            highlightIndex(nextIndex);
-        } else if (event.key === "ArrowUp" && state.actionButtons.length > 0) {
+            highlightPanelIndex(activePanel, (activePanel.activeIndex + 1) % activePanel.actionEntries.length);
+            return;
+        }
+        if (event.key === "ArrowUp" && activePanel.actionEntries.length > 0) {
             event.preventDefault();
             const nextIndex =
-                state.activeIndex <= 0
-                    ? state.actionButtons.length - 1
-                    : state.activeIndex - 1;
-            highlightIndex(nextIndex);
-        } else if (
-            (event.key === "Enter" || event.key === " ") &&
-            state.activeIndex >= 0 &&
-            state.actionButtons[state.activeIndex]
-        ) {
-            event.preventDefault();
-            const activeButton = state.actionButtons[state.activeIndex];
-            if (typeof activeButton.click === "function") {
-                activeButton.click();
-            } else {
-                activeButton.dispatchEvent(
-                    typeof Event === "function" ? new Event("click", { bubbles: true }) : { type: "click" }
+                activePanel.activeIndex <= 0
+                    ? activePanel.actionEntries.length - 1
+                    : activePanel.activeIndex - 1;
+            highlightPanelIndex(activePanel, nextIndex);
+            return;
+        }
+        if (event.key === "ArrowRight") {
+            let activeIndex = activePanel.activeIndex;
+            if (activeIndex < 0 && documentObject.activeElement) {
+                activeIndex = activePanel.actionEntries.findIndex(
+                    (entry) => entry.button === documentObject.activeElement
                 );
             }
+            const activeEntry = activePanel.actionEntries[activeIndex] ?? null;
+            if (activeEntry && activeEntry.children) {
+                activePanel.activeIndex = activeIndex;
+                event.preventDefault();
+                openSubmenu(activeDepth, activeEntry.button, activeEntry.children, true);
+            }
+            return;
+        }
+        if (event.key === "ArrowLeft" && activeDepth > 0) {
+            event.preventDefault();
+            const parentButton = activePanel.parentButton;
+            closeSubmenusFrom(activeDepth);
+            if (parentButton && typeof parentButton.focus === "function") {
+                parentButton.focus();
+            }
+            return;
+        }
+        if ((event.key === "Enter" || event.key === " ") && activePanel.activeIndex >= 0) {
+            const activeEntry = activePanel.actionEntries[activePanel.activeIndex] ?? null;
+            if (!activeEntry) {
+                return;
+            }
+            event.preventDefault();
+            triggerButtonActivation(activeEntry.button);
         }
     };
 
     const handleDismissEvent = () => {
-        if (!menuElement.hidden) {
+        if (!rootMenuElement.hidden) {
             close();
         }
     };
@@ -156,9 +280,7 @@ export function createContextMenu(options) {
 
     return {
         close,
-        containsNode(node) {
-            return node !== null && node !== undefined && menuElement.contains(node);
-        },
+        containsNode,
         dispose() {
             close();
             documentObject.removeEventListener("mousedown", handlePointerDown, true);
@@ -168,12 +290,12 @@ export function createContextMenu(options) {
                 globalObject.removeEventListener("resize", handleDismissEvent);
                 globalObject.removeEventListener("blur", handleDismissEvent);
             }
-            if (menuElement.parentNode) {
-                menuElement.parentNode.removeChild(menuElement);
+            if (rootMenuElement.parentNode) {
+                rootMenuElement.parentNode.removeChild(rootMenuElement);
             }
         },
         isOpen() {
-            return !menuElement.hidden;
+            return !rootMenuElement.hidden;
         },
         open,
     };
@@ -183,10 +305,11 @@ export function createContextMenu(options) {
  * Creates one clickable menu item button without using HTML string interpolation.
  * @param {Document} documentObject DOM document factory.
  * @param {{ checked?: boolean, danger?: boolean, disabled?: boolean, icon?: string, label: string, shortcut?: string }} item Menu item descriptor.
+ * @param {boolean} hasSubmenu True when the item opens a cascading submenu.
  * @param {() => void} onActivate Click callback.
  * @returns {HTMLButtonElement}
  */
-function buildMenuItemButton(documentObject, item, onActivate) {
+function buildMenuItemButton(documentObject, item, hasSubmenu, onActivate) {
     const button = documentObject.createElement("button");
     button.type = "button";
     button.className = item.danger
@@ -194,6 +317,10 @@ function buildMenuItemButton(documentObject, item, onActivate) {
         : "context-menu-item";
     button.setAttribute("role", "menuitem");
     button.disabled = Boolean(item.disabled);
+    if (hasSubmenu) {
+        button.setAttribute("aria-haspopup", "menu");
+        button.setAttribute("aria-expanded", "false");
+    }
 
     const mainSpan = documentObject.createElement("span");
     mainSpan.className = "context-menu-main";
@@ -207,7 +334,11 @@ function buildMenuItemButton(documentObject, item, onActivate) {
     mainSpan.appendChild(labelSpan);
     button.appendChild(mainSpan);
 
-    if (item.checked) {
+    if (hasSubmenu) {
+        button.appendChild(
+            createShellIcon(documentObject, "chevron-right", "ui-icon-xs context-menu-submenu-chevron")
+        );
+    } else if (item.checked) {
         button.appendChild(createShellIcon(documentObject, "check", "ui-icon-xs context-menu-check"));
     } else if (typeof item.shortcut === "string" && item.shortcut.length > 0) {
         const shortcutSpan = documentObject.createElement("span");
@@ -221,8 +352,23 @@ function buildMenuItemButton(documentObject, item, onActivate) {
 }
 
 /**
+ * Returns true when `item` declares nested submenu children within allowed depth.
+ * @param {ContextMenuItem} item Menu item descriptor.
+ * @param {number} depth Current panel nesting depth.
+ * @returns {boolean}
+ */
+function hasSubmenuChildren(item, depth) {
+    return (
+        item.type !== "separator" &&
+        depth + 1 < MAX_SUBMENU_DEPTH &&
+        Array.isArray(item.children) &&
+        item.children.length > 0
+    );
+}
+
+/**
  * Strips leading, trailing, and consecutive separators from candidate menu items.
- * @param {Array<ContextMenuItem>} rawItems Raw item list.
+ * @param {Array<ContextMenuItem> | null | undefined} rawItems Raw item list.
  * @returns {Array<ContextMenuItem>}
  */
 function normalizeMenuItems(rawItems) {
@@ -261,6 +407,61 @@ function positionContextMenu(menuElement, rawClientX, rawClientY, itemCount, glo
     const viewportWidth = Number.isFinite(globalObject.innerWidth) ? globalObject.innerWidth : 1024;
     const viewportHeight = Number.isFinite(globalObject.innerHeight) ? globalObject.innerHeight : 768;
 
+    const { menuHeight, menuWidth } = measureMenuDimensions(menuElement, itemCount);
+    const clampedLeft = Math.max(
+        MENU_MARGIN_PX,
+        Math.min(clientX, Math.max(MENU_MARGIN_PX, viewportWidth - menuWidth - MENU_MARGIN_PX))
+    );
+    const clampedTop = Math.max(
+        MENU_MARGIN_PX,
+        Math.min(clientY, Math.max(MENU_MARGIN_PX, viewportHeight - menuHeight - MENU_MARGIN_PX))
+    );
+
+    menuElement.style.left = `${Math.round(clampedLeft)}px`;
+    menuElement.style.top = `${Math.round(clampedTop)}px`;
+}
+
+/**
+ * Positions a cascading submenu beside `parentButton`, flipping left when near the right viewport edge.
+ * @param {HTMLElement} submenuElement Floating submenu element.
+ * @param {HTMLElement} parentButton Triggering menu item button.
+ * @param {number} itemCount Number of rendered child items.
+ * @param {StratomiconGlobalObject} globalObject Window or global scope.
+ */
+function positionSubmenuPanel(submenuElement, parentButton, itemCount, globalObject) {
+    const viewportWidth = Number.isFinite(globalObject.innerWidth) ? globalObject.innerWidth : 1024;
+    const viewportHeight = Number.isFinite(globalObject.innerHeight) ? globalObject.innerHeight : 768;
+    const parentRect =
+        typeof parentButton.getBoundingClientRect === "function"
+            ? parentButton.getBoundingClientRect()
+            : { left: MENU_MARGIN_PX, right: MENU_MARGIN_PX + ESTIMATED_MENU_WIDTH_PX, top: MENU_MARGIN_PX };
+    const { menuHeight, menuWidth } = measureMenuDimensions(submenuElement, itemCount);
+
+    const openRightLeft = parentRect.right - SUBMENU_OVERLAP_PX;
+    const fitsRight = openRightLeft + menuWidth + MENU_MARGIN_PX <= viewportWidth;
+    const preferredLeft = fitsRight
+        ? openRightLeft
+        : parentRect.left - menuWidth + SUBMENU_OVERLAP_PX;
+    const clampedLeft = Math.max(
+        MENU_MARGIN_PX,
+        Math.min(preferredLeft, Math.max(MENU_MARGIN_PX, viewportWidth - menuWidth - MENU_MARGIN_PX))
+    );
+    const clampedTop = Math.max(
+        MENU_MARGIN_PX,
+        Math.min(parentRect.top - 5, Math.max(MENU_MARGIN_PX, viewportHeight - menuHeight - MENU_MARGIN_PX))
+    );
+
+    submenuElement.style.left = `${Math.round(clampedLeft)}px`;
+    submenuElement.style.top = `${Math.round(clampedTop)}px`;
+}
+
+/**
+ * Measures rendered menu box dimensions with deterministic fallback estimates for headless DOMs.
+ * @param {HTMLElement} menuElement Menu container element.
+ * @param {number} itemCount Number of rendered items.
+ * @returns {{ menuHeight: number, menuWidth: number }}
+ */
+function measureMenuDimensions(menuElement, itemCount) {
     const measured =
         typeof menuElement.getBoundingClientRect === "function"
             ? menuElement.getBoundingClientRect()
@@ -273,16 +474,21 @@ function positionContextMenu(menuElement, rawClientX, rawClientY, itemCount, glo
         measured && Number.isFinite(measured.height) && measured.height > 0
             ? measured.height
             : itemCount * ESTIMATED_ITEM_HEIGHT_PX + 12;
+    return { menuHeight, menuWidth };
+}
 
-    const clampedLeft = Math.max(
-        MENU_MARGIN_PX,
-        Math.min(clientX, Math.max(MENU_MARGIN_PX, viewportWidth - menuWidth - MENU_MARGIN_PX))
-    );
-    const clampedTop = Math.max(
-        MENU_MARGIN_PX,
-        Math.min(clientY, Math.max(MENU_MARGIN_PX, viewportHeight - menuHeight - MENU_MARGIN_PX))
-    );
-
-    menuElement.style.left = `${Math.round(clampedLeft)}px`;
-    menuElement.style.top = `${Math.round(clampedTop)}px`;
+/**
+ * Activates a focused menu button across real browsers and lightweight test DOMs.
+ * @param {HTMLButtonElement} button Menu item button element.
+ */
+function triggerButtonActivation(button) {
+    if (typeof button.click === "function") {
+        button.click();
+    } else {
+        button.dispatchEvent(
+            typeof Event === "function"
+                ? new Event("click", { bubbles: true })
+                : /** @type {Event} */ ({ type: "click" })
+        );
+    }
 }

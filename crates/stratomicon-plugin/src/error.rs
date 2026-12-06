@@ -34,6 +34,11 @@ pub enum PluginError {
     CorePluginNotWhitelisted,
     /// Two loaded plugins declared the same plugin identifier or tied at the winning precedence.
     DuplicatePluginId,
+    /// Plugin declared a desktop host permission that has not received explicit hash-pinned user approval.
+    HostPermissionApprovalRequired {
+        /// Canonical name of the unapproved desktop host permission.
+        permission: &'static str,
+    },
     /// Packaged `.nomp` archive is malformed, corrupted, or violates security rules.
     InvalidArchive {
         /// Sanitized reason describing the archive failure.
@@ -205,6 +210,7 @@ impl PluginError {
             Self::CorePluginHashMismatch => "core_plugin_hash_mismatch",
             Self::CorePluginNotWhitelisted => "core_plugin_not_whitelisted",
             Self::DuplicatePluginId => "duplicate_plugin_id",
+            Self::HostPermissionApprovalRequired { .. } => "host_permission_approval_required",
             Self::InvalidArchive { .. } => "invalid_plugin_archive",
             Self::InvalidCommandName => "invalid_plugin_command",
             Self::InvalidDirectiveNamespace => "invalid_plugin_directive_namespace",
@@ -262,6 +268,9 @@ impl PluginError {
                 "Core plugin is not present in the verified application whitelist."
             }
             Self::DuplicatePluginId => "Plugin registry contains duplicate plugin IDs.",
+            Self::HostPermissionApprovalRequired { .. } => {
+                "Plugin requires explicit user approval for this desktop host permission."
+            }
             Self::InvalidArchive { .. } => {
                 "Plugin package archive is malformed or violates security rules."
             }
@@ -399,7 +408,8 @@ impl Display for PluginError {
             Self::ManifestNomBase(error) => {
                 write!(formatter, "{} ({error})", self.public_message())
             }
-            Self::PermissionDenied { permission } => {
+            Self::HostPermissionApprovalRequired { permission }
+            | Self::PermissionDenied { permission } => {
                 write!(formatter, "{} ({permission})", self.public_message())
             }
             Self::RegistryLimitExceeded { max_plugins } => {
@@ -445,6 +455,7 @@ impl Error for PluginError {
             | Self::CorePluginHashMismatch
             | Self::CorePluginNotWhitelisted
             | Self::DuplicatePluginId
+            | Self::HostPermissionApprovalRequired { .. }
             | Self::InvalidArchive { .. }
             | Self::InvalidCommandName
             | Self::InvalidDirectiveNamespace
@@ -650,6 +661,12 @@ mod tests {
                 "core_plugin_not_whitelisted",
             ),
             (PluginError::DuplicatePluginId, "duplicate_plugin_id"),
+            (
+                PluginError::HostPermissionApprovalRequired {
+                    permission: "system_fs:read",
+                },
+                "host_permission_approval_required",
+            ),
             (
                 PluginError::InvalidArchive {
                     reason: "bad zip".into(),

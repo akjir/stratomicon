@@ -254,6 +254,32 @@ impl VaultIndex {
         Ok(())
     }
 
+    /// Removes all indexed entities located directly or recursively inside `folder_prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if `SQLite` fails to delete matching rows.
+    pub fn delete_entities_in_folder(&mut self, folder_prefix: &str) -> Result<usize, CoreError> {
+        let mut escaped = String::with_capacity(folder_prefix.len() + 2);
+        for character in folder_prefix.chars() {
+            if matches!(character, '\\' | '%' | '_') {
+                escaped.push('\\');
+            }
+            escaped.push(character);
+        }
+        escaped.push_str("/%");
+
+        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
+        let deleted = transaction
+            .execute(
+                "DELETE FROM entities WHERE relative_path LIKE ?1 ESCAPE '\\'",
+                params![escaped],
+            )
+            .map_err(wrap_sqlite_error)?;
+        transaction.commit().map_err(wrap_sqlite_error)?;
+        Ok(deleted)
+    }
+
     /// Looks up the stable entity ID associated with a normalized relative `.nom` path.
     ///
     /// # Errors

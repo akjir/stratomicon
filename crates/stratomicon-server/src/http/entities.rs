@@ -25,6 +25,15 @@ struct CreateEntityBody {
     request: CreateEntityRequestDto,
 }
 
+/// Request wrapper for `POST /api/folders/delete`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteFolderBody {
+    #[serde(default)]
+    recursive: bool,
+    relative_path: String,
+}
+
 /// Request wrapper for `POST /api/entities/delete`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +55,33 @@ struct ListEntitiesBody {
 struct MoveEntityBody {
     entity_id: String,
     new_relative_path: String,
+}
+
+/// Request wrapper for `POST /api/folders/move`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveFolderBody {
+    new_relative_path: String,
+    old_relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/folders/delete`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginDeleteFolderBody {
+    plugin_id: String,
+    #[serde(default)]
+    recursive: bool,
+    relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/folders/move`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginMoveFolderBody {
+    new_relative_path: String,
+    old_relative_path: String,
+    plugin_id: String,
 }
 
 /// Request wrapper for `POST /api/plugins/folders/rename`.
@@ -115,7 +151,14 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/entities/{entity_id}", get(handle_get_entity))
         .route("/api/folders", get(handle_list_folders))
         .route("/api/folders/create", post(handle_create_folder))
+        .route("/api/folders/delete", post(handle_delete_folder))
+        .route("/api/folders/move", post(handle_move_folder))
         .route("/api/folders/rename", post(handle_rename_folder))
+        .route(
+            "/api/plugins/folders/delete",
+            post(handle_plugin_delete_folder),
+        )
+        .route("/api/plugins/folders/move", post(handle_plugin_move_folder))
         .route(
             "/api/plugins/folders/rename",
             post(handle_plugin_rename_folder),
@@ -154,6 +197,17 @@ async fn handle_delete_entity(
     let index_stats = state.delete_entity(&payload.entity_id)?;
     super::log_debug("transport", "Handled POST /api/entities/delete.");
     Ok(Json(index_stats).into_response())
+}
+
+/// Handles `POST /api/folders/delete`.
+async fn handle_delete_folder(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: DeleteFolderBody = super::parse_json_body(&body)?;
+    let deleted = state.delete_folder(&payload.relative_path, payload.recursive)?;
+    super::log_debug("transport", "Handled POST /api/folders/delete.");
+    Ok(Json(deleted).into_response())
 }
 
 /// Handles `GET /api/schema`.
@@ -207,6 +261,47 @@ async fn handle_move_entity(
     let detail = state.move_entity(&payload.entity_id, &payload.new_relative_path)?;
     super::log_debug("transport", "Handled POST /api/entities/move.");
     Ok(Json(detail).into_response())
+}
+
+/// Handles `POST /api/folders/move`.
+async fn handle_move_folder(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: MoveFolderBody = super::parse_json_body(&body)?;
+    let moved = state.move_folder(&payload.old_relative_path, &payload.new_relative_path)?;
+    super::log_debug("transport", "Handled POST /api/folders/move.");
+    Ok(Json(moved).into_response())
+}
+
+/// Handles `POST /api/plugins/folders/delete`, enforcing plugin `file:write` permission.
+async fn handle_plugin_delete_folder(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginDeleteFolderBody = super::parse_json_body(&body)?;
+    let deleted = state.plugin_delete_folder(
+        &payload.plugin_id,
+        &payload.relative_path,
+        payload.recursive,
+    )?;
+    super::log_debug("transport", "Handled POST /api/plugins/folders/delete.");
+    Ok(Json(deleted).into_response())
+}
+
+/// Handles `POST /api/plugins/folders/move`, enforcing plugin `file:write` permission.
+async fn handle_plugin_move_folder(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginMoveFolderBody = super::parse_json_body(&body)?;
+    let moved = state.plugin_move_folder(
+        &payload.plugin_id,
+        &payload.old_relative_path,
+        &payload.new_relative_path,
+    )?;
+    super::log_debug("transport", "Handled POST /api/plugins/folders/move.");
+    Ok(Json(moved).into_response())
 }
 
 /// Handles `POST /api/plugins/folders/rename`, enforcing plugin `file:write` permission.

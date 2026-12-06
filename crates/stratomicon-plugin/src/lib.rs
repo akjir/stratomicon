@@ -54,8 +54,8 @@ pub use crate::registry::{
     StagedExternalPlugins, MAX_REGISTERED_PLUGINS, PLUGIN_MANIFEST_FILE_NAME,
 };
 pub use crate::security::{
-    classify_risk, PluginLifecycleState, PluginStatus, PluginTrustPolicy, RiskLevel,
-    WasmAccessState, WasmSandboxLimits,
+    classify_risk, classify_risk_metadata, PluginLifecycleState, PluginStatus, PluginTrustPolicy,
+    RiskLevel, WasmAccessState, WasmSandboxLimits,
 };
 pub use crate::sync_contract::{
     ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, ResolvedSyncRules,

@@ -491,12 +491,198 @@ interface RawNomValidation {
 
 /** Vault file tree entry DTO covering `.nom` and non-`.nom` files. */
 interface VaultFileEntry {
+    createdAtMs?: number | null;
     entityDirective: string | null;
     entityId: string | null;
     fileName: string;
+    isHidden?: boolean;
     isNom: boolean;
+    mimeType?: string;
+    modifiedAtMs?: number | null;
     relativePath: string;
     sizeBytes: number;
+}
+
+/** Outcome DTO returned after deleting a folder inside the open vault. */
+interface DeletedFolder {
+    deletedEntityCount: number;
+    folders: string[];
+    relativePath: string;
+}
+
+/** OS well-known sidebar place or mount point DTO (`context.systemFs.listPlaces`). */
+interface SystemPlaceEntry {
+    icon: string;
+    id: string;
+    kind: string;
+    label: string;
+    path: string;
+}
+
+/** OS filesystem entry metadata DTO (`context.systemFs`). */
+interface SystemFsEntry {
+    childCount: number | null;
+    createdAtMs: number | null;
+    extension: string;
+    isDir: boolean;
+    isExecutable: boolean;
+    isHidden: boolean;
+    isReadonly: boolean;
+    isSymlink: boolean;
+    mimeType: string;
+    modifiedAtMs: number | null;
+    name: string;
+    path: string;
+    permissionsText: string | null;
+    sizeBytes: number;
+    symlinkTarget: string | null;
+}
+
+/** Directory listing response DTO (`context.systemFs.listDirectory`). */
+interface SystemDirListing {
+    entries: SystemFsEntry[];
+    parentPath: string | null;
+    path: string;
+    truncated: boolean;
+}
+
+/** OS Trash / Recycle Bin entry DTO (`context.systemFs.listTrash`). */
+interface SystemTrashEntry {
+    deletedAtMs: number | null;
+    id: string;
+    isDir: boolean;
+    name: string;
+    originalPath: string;
+    sizeBytes: number;
+    trashPath: string;
+}
+
+/** OS installed application descriptor DTO (`context.systemFs.listOpenWithApps`). */
+interface SystemAppInfo {
+    id: string;
+    isDefault: boolean;
+    name: string;
+}
+
+/** Platform and approval capability flags DTO (`context.systemFs.getCapabilities`). */
+interface SystemFsCapabilities {
+    canChmod: boolean;
+    canCompress: boolean;
+    canOpenTerminal: boolean;
+    canOpenWith: boolean;
+    canRead: boolean;
+    canRecents: boolean;
+    canTrash: boolean;
+    canWatch: boolean;
+    canWrite: boolean;
+    pathSeparator: "/" | "\\";
+    platform: string;
+}
+
+/** Per-item outcome DTO returned by `context.systemFs.moveEntries` and `copyEntries`. */
+interface SystemFsBatchOutcome {
+    destinationPath: string | null;
+    errorCode: string | null;
+    sourcePath: string;
+    status: "error" | "ok" | "skipped" | string;
+}
+
+/** Options accepted by `context.systemFs.listDirectory`. */
+interface SystemListDirectoryOptions {
+    includeHidden?: boolean;
+}
+
+/** Options accepted by `context.systemFs.searchDirectory`. */
+interface SystemSearchOptions {
+    extensions?: string[];
+    includeHidden?: boolean;
+    jobId?: string;
+    maxResults?: number;
+    query?: string;
+}
+
+/** Options accepted by `context.systemFs.listRecents`. */
+interface SystemRecentsOptions {
+    limit?: number;
+}
+
+/** Options accepted by `context.systemFs.moveEntries` and `copyEntries`. */
+interface SystemTransferOptions {
+    conflictPolicy?: "fail" | "overwrite" | "rename" | "skip";
+    jobId?: string;
+}
+
+/** Options accepted by `context.systemFs.deletePermanently`. */
+interface SystemDeleteOptions {
+    jobId?: string;
+}
+
+/** Options accepted by `context.systemFs.compressEntries`. */
+interface SystemCompressOptions {
+    format?: "tar.gz" | "zip";
+    jobId?: string;
+}
+
+/** Permission-gated desktop host filesystem API exposed at `pluginContext.systemFs`. */
+interface SystemFsHostApi {
+    cancelJob?: (jobId: string) => Promise<boolean>;
+    compressEntries?: (
+        paths: string[],
+        targetArchivePath: string,
+        options?: SystemCompressOptions | null
+    ) => Promise<SystemFsEntry>;
+    copyEntries?: (
+        sourcePaths: string[],
+        targetDir: string,
+        options?: SystemTransferOptions | null
+    ) => Promise<SystemFsBatchOutcome[]>;
+    createDirectory?: (parentPath: string, name: string) => Promise<SystemFsEntry>;
+    createFile?: (parentPath: string, name: string) => Promise<SystemFsEntry>;
+    deletePermanently?: (paths: string[], options?: SystemDeleteOptions | null) => Promise<null>;
+    emptyTrash?: () => Promise<null>;
+    getCapabilities: () => Promise<SystemFsCapabilities>;
+    listDirectory?: (
+        path: string,
+        options?: SystemListDirectoryOptions | null
+    ) => Promise<SystemDirListing>;
+    listOpenWithApps?: (path: string) => Promise<SystemAppInfo[]>;
+    listPlaces?: () => Promise<SystemPlaceEntry[]>;
+    listRecents?: (options?: SystemRecentsOptions | null) => Promise<SystemFsEntry[]>;
+    listTrash?: () => Promise<SystemTrashEntry[]>;
+    moveEntries?: (
+        sourcePaths: string[],
+        targetDir: string,
+        options?: SystemTransferOptions | null
+    ) => Promise<SystemFsBatchOutcome[]>;
+    openTerminal?: (directoryPath: string) => Promise<null>;
+    openWithApp?: (path: string, appId?: string | null) => Promise<null>;
+    renameEntry?: (path: string, newName: string) => Promise<SystemFsEntry>;
+    restoreTrashEntries?: (ids: string[]) => Promise<null>;
+    searchDirectory?: (
+        rootPath: string,
+        options?: SystemSearchOptions | null
+    ) => Promise<SystemFsEntry[]>;
+    setExecutable?: (path: string, executable: boolean) => Promise<SystemFsEntry>;
+    statPath?: (path: string) => Promise<SystemFsEntry>;
+    trashEntries?: (paths: string[]) => Promise<null>;
+    unwatchDirectory?: (watchId: string) => Promise<boolean>;
+    watchDirectory?: (path: string) => Promise<string | null>;
+}
+
+/** Normalized desktop OS external drag-and-drop payload from Tauri. */
+interface ExternalFileDropTransportEvent {
+    clientX: number;
+    clientY: number;
+    paths: string[];
+    type: "drop" | "enter" | "leave" | "over";
+}
+
+/** Normalized desktop external drop payload delivered to active Viewport plugins. */
+interface ExternalFileDropEvent {
+    clientX: number;
+    clientY: number;
+    paneId: ViewportPaneId;
+    paths: string[];
 }
 
 /** Declarative synchronization rules declared in `plugin.nom`. */
@@ -727,12 +913,14 @@ interface VaultSeedSpec {
 /** Loaded plugin metadata and lifecycle status DTO. */
 interface PluginDescriptor {
     active: boolean;
+    approvedHostPermissions?: string[];
     blockHandlers?: BlockHandlerSpec[];
     configSections?: ConfigSectionSpec[];
     description?: string;
     enabled: boolean;
     entityHandlers?: EntityHandlerSpec[];
     fileHandlers?: FileHandlerSpec[];
+    hostPermissionsDeclared?: boolean;
     id: string;
     name: string;
     origin: string;
@@ -807,6 +995,7 @@ interface CoreEvent {
     keys?: string[];
     newRelativePath?: string;
     oldRelativePath?: string;
+    path?: string;
     previousVaultPath?: string;
     reason?: string;
     relativePath?: string;
@@ -818,6 +1007,7 @@ interface CoreEvent {
     vaultId?: string | null;
     vaultPath?: string;
     warningCount?: number;
+    watchId?: string;
     [key: string]: unknown;
 }
 
@@ -849,6 +1039,10 @@ interface StratomiconTransport {
     clearLogs: () => Promise<LogSnapshot>;
     closeVault: () => Promise<RuntimeStatus>;
     closeWindow: () => Promise<null>;
+    copyVaultFile?: (
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<VaultFileEntry>;
     createEntity: (request: CreateEntityRequest) => Promise<EntityDetail>;
     createFolder: (relativePath: string) => Promise<string[]>;
     createVault: (
@@ -857,6 +1051,8 @@ interface StratomiconTransport {
         seedIfEmpty?: boolean
     ) => Promise<VaultMutationResult>;
     deleteEntity: (entityId: string) => Promise<IndexStats>;
+    deleteFolder?: (relativePath: string, recursive?: boolean) => Promise<DeletedFolder>;
+    deleteVaultFile?: (relativePath: string) => Promise<IndexStats>;
     getActiveSchema: () => Promise<ActiveSchema>;
     getConfig: () => Promise<ConfigSnapshot>;
     getEntity: (entityId: string) => Promise<EntityDetail>;
@@ -887,6 +1083,7 @@ interface StratomiconTransport {
     ) => Promise<LogRecordResponse>;
     minimizeWindow: () => Promise<null>;
     moveEntity: (entityId: string, newRelativePath: string) => Promise<EntityDetail>;
+    moveFolder?: (oldRelativePath: string, newRelativePath: string) => Promise<RenamedFolder>;
     moveVault: (vaultId: string, newParentPath: string) => Promise<VaultMutationResult>;
     moveVaultFile: (oldRelativePath: string, newRelativePath: string) => Promise<MovedVaultFile>;
     openFileExternally: (relativePath: string) => Promise<null>;
@@ -900,6 +1097,17 @@ interface StratomiconTransport {
     pickFiles: (options?: FilePickerOptions) => Promise<string[]>;
     pickFolder: (initialPath?: string | null, title?: string | null) => Promise<string | null>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginCopyVaultFile?: (
+        pluginId: string,
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<VaultFileEntry>;
+    pluginDeleteFolder?: (
+        pluginId: string,
+        relativePath: string,
+        recursive?: boolean
+    ) => Promise<DeletedFolder>;
+    pluginDeleteVaultFile?: (pluginId: string, relativePath: string) => Promise<IndexStats>;
     pluginGetConfig: (
         pluginId: string,
         scope: ConfigScope,
@@ -914,6 +1122,11 @@ interface StratomiconTransport {
         fields?: Record<string, unknown>,
         message?: string | null
     ) => Promise<LogRecordResponse>;
+    pluginMoveFolder?: (
+        pluginId: string,
+        oldRelativePath: string,
+        newRelativePath: string
+    ) => Promise<RenamedFolder>;
     pluginMoveVaultFile: (
         pluginId: string,
         oldRelativePath: string,
@@ -941,6 +1154,80 @@ interface StratomiconTransport {
         value: ConfigValue,
         scope?: ConfigScope | null
     ) => Promise<unknown>;
+    pluginSystemFsCancelJob?: (pluginId: string, jobId: string) => Promise<boolean>;
+    pluginSystemFsCompressEntries?: (
+        pluginId: string,
+        paths: string[],
+        targetArchivePath: string,
+        options?: SystemCompressOptions | null
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsCopyEntries?: (
+        pluginId: string,
+        sourcePaths: string[],
+        targetDir: string,
+        options?: SystemTransferOptions | null
+    ) => Promise<SystemFsBatchOutcome[]>;
+    pluginSystemFsCreateDirectory?: (
+        pluginId: string,
+        parentPath: string,
+        name: string
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsCreateFile?: (
+        pluginId: string,
+        parentPath: string,
+        name: string
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsDeletePermanently?: (
+        pluginId: string,
+        paths: string[],
+        options?: SystemDeleteOptions | null
+    ) => Promise<null>;
+    pluginSystemFsEmptyTrash?: (pluginId: string) => Promise<null>;
+    pluginSystemFsGetCapabilities?: (pluginId: string) => Promise<SystemFsCapabilities>;
+    pluginSystemFsListDirectory?: (
+        pluginId: string,
+        path: string,
+        options?: SystemListDirectoryOptions | null
+    ) => Promise<SystemDirListing>;
+    pluginSystemFsListOpenWithApps?: (pluginId: string, path: string) => Promise<SystemAppInfo[]>;
+    pluginSystemFsListPlaces?: (pluginId: string) => Promise<SystemPlaceEntry[]>;
+    pluginSystemFsListRecents?: (
+        pluginId: string,
+        options?: SystemRecentsOptions | null
+    ) => Promise<SystemFsEntry[]>;
+    pluginSystemFsListTrash?: (pluginId: string) => Promise<SystemTrashEntry[]>;
+    pluginSystemFsMoveEntries?: (
+        pluginId: string,
+        sourcePaths: string[],
+        targetDir: string,
+        options?: SystemTransferOptions | null
+    ) => Promise<SystemFsBatchOutcome[]>;
+    pluginSystemFsOpenTerminal?: (pluginId: string, directoryPath: string) => Promise<null>;
+    pluginSystemFsOpenWithApp?: (
+        pluginId: string,
+        path: string,
+        appId?: string | null
+    ) => Promise<null>;
+    pluginSystemFsRenameEntry?: (
+        pluginId: string,
+        path: string,
+        newName: string
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsRestoreTrashEntries?: (pluginId: string, ids: string[]) => Promise<null>;
+    pluginSystemFsSearchDirectory?: (
+        pluginId: string,
+        rootPath: string,
+        options?: SystemSearchOptions | null
+    ) => Promise<SystemFsEntry[]>;
+    pluginSystemFsSetExecutable?: (
+        pluginId: string,
+        path: string,
+        executable: boolean
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsStatPath?: (pluginId: string, path: string) => Promise<SystemFsEntry>;
+    pluginSystemFsTrashEntries?: (pluginId: string, paths: string[]) => Promise<null>;
+    pluginSystemFsUnwatchDirectory?: (pluginId: string, watchId: string) => Promise<boolean>;
+    pluginSystemFsWatchDirectory?: (pluginId: string, path: string) => Promise<string | null>;
     readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
     rebuildIndex: () => Promise<IndexStats>;
     removeConfigOption: (scope: ConfigScope, key: string) => Promise<ConfigSnapshot>;
@@ -966,6 +1253,10 @@ interface StratomiconTransport {
     setFileHandler: (extension: string, handler: string) => Promise<FileHandlerPreference[]>;
     setGlobalWasmEnabled: (enabled: boolean) => Promise<PluginDescriptor[]>;
     setPluginEnabled: (pluginId: string, enabled: boolean) => Promise<PluginDescriptor>;
+    setPluginHostPermissions?: (
+        pluginId: string,
+        permissions: string[]
+    ) => Promise<PluginDescriptor>;
     setPluginWasmApproval: (pluginId: string, approved: boolean) => Promise<PluginDescriptor>;
     setVaultPath: (rawPath: string) => Promise<RuntimeStatus>;
     startServer: () => Promise<ServerStatus>;
@@ -974,6 +1265,9 @@ interface StratomiconTransport {
     subscribeEvents: (
         handler: (envelope: CoreEventEnvelope) => void,
         options?: { retryDelayMs?: number; since?: number }
+    ) => () => void;
+    subscribeExternalFileDrop?: (
+        handler: (event: ExternalFileDropTransportEvent) => void
     ) => () => void;
     toggleMaximizeWindow: () => Promise<WindowState>;
     validateRawNom: (
@@ -1006,6 +1300,17 @@ interface ScopedPluginTransport {
     openFileExternally?: (relativePath: string) => Promise<null>;
     openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginCopyVaultFile: (
+        pluginId: string,
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<VaultFileEntry>;
+    pluginDeleteFolder: (
+        pluginId: string,
+        relativePath: string,
+        recursive?: boolean
+    ) => Promise<DeletedFolder>;
+    pluginDeleteVaultFile: (pluginId: string, relativePath: string) => Promise<IndexStats>;
     pluginGetConfig: (
         pluginId: string,
         scope: ConfigScope,
@@ -1020,6 +1325,11 @@ interface ScopedPluginTransport {
         fields?: Record<string, unknown>,
         message?: string | null
     ) => Promise<LogRecordResponse>;
+    pluginMoveFolder: (
+        pluginId: string,
+        oldRelativePath: string,
+        newRelativePath: string
+    ) => Promise<RenamedFolder>;
     pluginMoveVaultFile: (
         pluginId: string,
         oldRelativePath: string,
@@ -1061,13 +1371,14 @@ interface ScopedPluginTransport {
     ) => Promise<RawNomValidation>;
 }
 
-/** Context menu action or separator item descriptor. */
+/** Context menu action, submenu, or separator item descriptor. */
 type ContextMenuItem =
     | {
           type: "separator";
       }
     | {
           checked?: boolean;
+          children?: ContextMenuItem[];
           danger?: boolean;
           disabled?: boolean;
           icon?: string;
@@ -1076,6 +1387,48 @@ type ContextMenuItem =
           shortcut?: string;
           type?: "item";
       };
+
+/** Specification accepted by `shell.showConfirm` and `shell.showDialog`. */
+interface ShellDialogSpec {
+    body?: string | ((container: HTMLElement) => (() => void) | void);
+    cancelLabel?: string;
+    confirmDanger?: boolean;
+    confirmLabel?: string;
+    title: string;
+    width?: "lg" | "md" | "sm";
+}
+
+/** Specification accepted by `shell.showPrompt`. */
+interface ShellPromptSpec {
+    confirmLabel?: string;
+    defaultValue?: string;
+    label?: string;
+    placeholder?: string;
+    selectStem?: boolean;
+    title: string;
+    validate?: (value: string) => string | null;
+}
+
+/** Specification accepted by `shell.showPopover`. */
+interface ShellPopoverSpec {
+    align?: "end" | "start";
+    anchor: HTMLElement;
+    ariaLabel?: string;
+    mount: (container: HTMLElement, close: () => void) => (() => void) | void;
+    placement?: "bottom" | "top";
+}
+
+/** Reusable safe-DOM modal and popover controller owned by the App Shell. */
+interface ShellOverlayController {
+    closeForOwner: (ownerPluginId: string) => void;
+    dispose: () => void;
+    isModalOpen: () => boolean;
+    isPopoverOpen: () => boolean;
+    showConfirm: (spec: ShellDialogSpec, ownerPluginId?: string | null) => Promise<boolean>;
+    showDialog: (spec: ShellDialogSpec, ownerPluginId?: string | null) => { close: () => void };
+    showPopover: (spec: ShellPopoverSpec, ownerPluginId?: string | null) => { close: () => void };
+    showPrompt: (spec: ShellPromptSpec, ownerPluginId?: string | null) => Promise<string | null>;
+}
 
 /** Reusable safe-DOM context menu controller owned by the App Shell. */
 interface ContextMenuController {
@@ -1384,6 +1737,16 @@ interface PluginConfigApi {
 
 /** Plugin-scoped vault file mutation helper attached to `pluginContext.files`. */
 interface PluginFilesApi {
+    copyVaultFile: (
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<VaultFileEntry>;
+    deleteFolder: (
+        relativePath: string,
+        deleteOptions?: { recursive?: boolean }
+    ) => Promise<DeletedFolder>;
+    deleteVaultFile: (relativePath: string) => Promise<IndexStats>;
+    moveFolder: (oldRelativePath: string, newRelativePath: string) => Promise<RenamedFolder>;
     moveVaultFile: (oldRelativePath: string, newRelativePath: string) => Promise<MovedVaultFile>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
 }
@@ -1513,6 +1876,7 @@ interface ShellPluginApi {
         mount: (
             context: Readonly<ShellViewportPaneMountContext>
         ) => (() => void) | { dispose: () => void } | void;
+        onExternalFileDrop?: (event: ExternalFileDropEvent) => void;
         onFocusPane?: (paneId: ViewportPaneId) => void;
         order?: number;
         splittable?: boolean;
@@ -1529,7 +1893,11 @@ interface ShellPluginApi {
         split: boolean,
         splitOptions?: { focusPane?: ViewportPaneId; ratio?: number }
     ) => boolean;
+    showConfirm?: (spec: ShellDialogSpec) => Promise<boolean>;
     showContextMenu: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
+    showDialog?: (spec: ShellDialogSpec) => { close: () => void };
+    showPopover?: (spec: ShellPopoverSpec) => { close: () => void };
+    showPrompt?: (spec: ShellPromptSpec) => Promise<string | null>;
     toggleTheme: () => void;
 }
 
@@ -1544,6 +1912,7 @@ interface ShellPluginContext {
     log: Readonly<PluginLogApi>;
     plugin: PluginDescriptor;
     shell: ShellPluginApi;
+    systemFs?: Readonly<SystemFsHostApi>;
     transport: Readonly<ScopedPluginTransport>;
 }
 
@@ -1595,6 +1964,7 @@ interface ShellViewportEntry {
     mount: (
         context: Readonly<ShellViewportPaneMountContext>
     ) => (() => void) | { dispose: () => void } | void;
+    onExternalFileDrop?: ((event: ExternalFileDropEvent) => void) | null;
     onFocusPane?: ((paneId: ViewportPaneId) => void) | null;
     order: number;
     origin?: string;
@@ -1607,6 +1977,7 @@ interface ShellViewportEntry {
 /** Loaded UI plugin runtime handle stored in `ShellHostState.loadedPlugins`. */
 interface ShellLoadedPluginHandle {
     dispose: (() => void) | { dispose: () => void } | null;
+    hostPermissionsKey?: string;
     origin: string;
     registrationDisposers?: Set<() => void>;
     styleLink: HTMLLinkElement | null;
@@ -1620,6 +1991,7 @@ interface ShellHostState {
     activeViewportId: string | null;
     coreEventUnsubscribe: (() => void) | null;
     eventListeners: Map<string, Set<(payload?: unknown) => void>>;
+    externalFileDropUnsubscribe: (() => void) | null;
     focusedViewportPane: ViewportPaneId;
     lastCoreEventSeq: number;
     leftFooterItems: ShellSlotItemEntry[];
@@ -1735,6 +2107,7 @@ interface ShellPluginManagerContext {
         rawPath: string | null,
         openOptions?: { mustExist?: boolean; seedIfEmpty?: boolean; throwOnError?: boolean }
     ) => Promise<VaultSnapshot | null>;
+    overlayController?: ShellOverlayController;
     renderRibbonActions: () => void;
     renderSidePanel: (side: "left" | "right") => void;
     renderSidePanelFooter: (side: "left" | "right") => void;

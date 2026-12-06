@@ -13,6 +13,7 @@ import {
     normalizeBaseUrl,
     normalizeConfigSnapshot,
     normalizeCoreEventEnvelope,
+    normalizeDeletedFolder,
     normalizeEntityDetail,
     normalizeEntityList,
     normalizeFileHandlerList,
@@ -34,6 +35,7 @@ import {
     normalizeTimeoutMs,
     normalizeTransportError,
     normalizeVaultBinaryFile,
+    normalizeVaultFileEntry,
     normalizeVaultFileList,
     normalizeVaultMutationResult,
     normalizeVaultRegistrySnapshot,
@@ -106,6 +108,13 @@ export function createHttpTransport(configuration) {
         async closeWindow() {
             return null;
         },
+        async copyVaultFile(sourceRelativePath, targetRelativePath) {
+            const payload = await sendJson("POST", "/api/files/copy", {
+                sourceRelativePath,
+                targetRelativePath,
+            });
+            return normalizeVaultFileEntry(payload, "http");
+        },
         async createEntity(request) {
             const payload = await sendJson("POST", "/api/entities/create", { request });
             return normalizeEntityDetail(payload, "http");
@@ -124,6 +133,17 @@ export function createHttpTransport(configuration) {
         },
         async deleteEntity(entityId) {
             const payload = await sendJson("POST", "/api/entities/delete", { entityId });
+            return normalizeIndexStats(payload, "http");
+        },
+        async deleteFolder(relativePath, recursive = false) {
+            const payload = await sendJson("POST", "/api/folders/delete", {
+                recursive: Boolean(recursive),
+                relativePath,
+            });
+            return normalizeDeletedFolder(payload, "http");
+        },
+        async deleteVaultFile(relativePath) {
+            const payload = await sendJson("POST", "/api/files/delete", { relativePath });
             return normalizeIndexStats(payload, "http");
         },
         async getActiveSchema() {
@@ -212,6 +232,13 @@ export function createHttpTransport(configuration) {
             });
             return normalizeEntityDetail(payload, "http");
         },
+        async moveFolder(oldRelativePath, newRelativePath) {
+            const payload = await sendJson("POST", "/api/folders/move", {
+                newRelativePath,
+                oldRelativePath,
+            });
+            return normalizeRenamedFolder(payload, "http");
+        },
         async moveVault(vaultId, newParentPath) {
             const payload = await sendJson("POST", "/api/vaults/move", {
                 newParentPath,
@@ -258,6 +285,29 @@ export function createHttpTransport(configuration) {
             const payload = await sendJson("POST", "/api/plugins/logs/clear", { pluginId });
             return normalizeLogSnapshot(payload, "http");
         },
+        async pluginCopyVaultFile(pluginId, sourceRelativePath, targetRelativePath) {
+            const payload = await sendJson("POST", "/api/plugins/files/copy", {
+                pluginId,
+                sourceRelativePath,
+                targetRelativePath,
+            });
+            return normalizeVaultFileEntry(payload, "http");
+        },
+        async pluginDeleteFolder(pluginId, relativePath, recursive = false) {
+            const payload = await sendJson("POST", "/api/plugins/folders/delete", {
+                pluginId,
+                recursive: Boolean(recursive),
+                relativePath,
+            });
+            return normalizeDeletedFolder(payload, "http");
+        },
+        async pluginDeleteVaultFile(pluginId, relativePath) {
+            const payload = await sendJson("POST", "/api/plugins/files/delete", {
+                pluginId,
+                relativePath,
+            });
+            return normalizeIndexStats(payload, "http");
+        },
         async pluginGetConfig(pluginId, scope, key = null) {
             return sendJson("POST", "/api/plugins/config/get", {
                 key,
@@ -285,6 +335,14 @@ export function createHttpTransport(configuration) {
                 pluginId,
             });
             return normalizeLogRecordResponse(payload, "http");
+        },
+        async pluginMoveFolder(pluginId, oldRelativePath, newRelativePath) {
+            const payload = await sendJson("POST", "/api/plugins/folders/move", {
+                newRelativePath,
+                oldRelativePath,
+                pluginId,
+            });
+            return normalizeRenamedFolder(payload, "http");
         },
         async pluginMoveVaultFile(pluginId, oldRelativePath, newRelativePath) {
             const payload = await sendJson("POST", "/api/plugins/files/move", {
@@ -331,6 +389,21 @@ export function createHttpTransport(configuration) {
                 scope,
                 value,
             });
+        },
+        async pluginSystemFsGetCapabilities() {
+            return {
+                canChmod: false,
+                canCompress: false,
+                canOpenTerminal: false,
+                canOpenWith: false,
+                canRead: false,
+                canRecents: false,
+                canTrash: false,
+                canWatch: false,
+                canWrite: false,
+                pathSeparator: "/",
+                platform: "browser",
+            };
         },
         async readVaultFileBase64(relativePath) {
             const payload = await sendJson("POST", "/api/files/read-base64", { relativePath });
@@ -450,6 +523,13 @@ export function createHttpTransport(configuration) {
         async setPluginEnabled(pluginId, enabled) {
             const payload = await sendJson("POST", "/api/plugins/enabled", {
                 enabled: Boolean(enabled),
+                pluginId,
+            });
+            return normalizePluginDescriptor(payload, "http");
+        },
+        async setPluginHostPermissions(pluginId, permissions) {
+            const payload = await sendJson("POST", "/api/plugins/host-permissions", {
+                permissions: Array.isArray(permissions) ? permissions : [],
                 pluginId,
             });
             return normalizePluginDescriptor(payload, "http");

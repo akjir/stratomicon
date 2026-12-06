@@ -63,6 +63,12 @@ pub enum CoreEventDto {
         /// Normalized relative folder path.
         relative_path: String,
     },
+    /// A non-hidden folder was deleted from the active vault.
+    #[serde(rename_all = "camelCase")]
+    FolderDeleted {
+        /// Normalized relative folder path.
+        relative_path: String,
+    },
     /// A non-hidden folder was renamed inside the active vault.
     #[serde(rename_all = "camelCase")]
     FolderRenamed {
@@ -98,6 +104,16 @@ pub enum CoreEventDto {
     ResyncRequired {
         /// Machine-readable reason code.
         reason: String,
+    },
+    /// A watched desktop OS directory reported a filesystem change.
+    #[serde(rename_all = "camelCase")]
+    SystemFsChanged {
+        /// Lowercase change kind (`created`, `modified`, `deleted`, or `renamed`).
+        change_kind: String,
+        /// Absolute filesystem path reported by the watcher.
+        path: String,
+        /// Active watch handle identifier.
+        watch_id: String,
     },
     /// The previously active vault finished unloading.
     #[serde(rename_all = "camelCase")]
@@ -184,6 +200,7 @@ impl From<CoreEvent> for CoreEventDto {
                 relative_path,
             },
             CoreEvent::FolderCreated { relative_path } => Self::FolderCreated { relative_path },
+            CoreEvent::FolderDeleted { relative_path } => Self::FolderDeleted { relative_path },
             CoreEvent::FolderRenamed {
                 new_relative_path,
                 old_relative_path,
@@ -194,51 +211,70 @@ impl From<CoreEvent> for CoreEventDto {
             CoreEvent::IndexRebuilt { stats } => Self::IndexRebuilt {
                 stats: IndexStatsDto::from(stats),
             },
-            CoreEvent::LogsCleared => Self::LogsCleared,
-            CoreEvent::LogsUpdated {
-                error_count,
-                revision,
-                total_entries,
-                warning_count,
-            } => Self::LogsUpdated {
-                error_count,
-                revision,
-                total_entries,
-                warning_count,
-            },
-            CoreEvent::PluginsChanged => Self::PluginsChanged,
-            CoreEvent::ResyncRequired { reason } => Self::ResyncRequired { reason },
-            CoreEvent::VaultClosed {
-                previous_vault_path,
-            } => Self::VaultClosed {
-                previous_vault_path,
-            },
-            CoreEvent::VaultClosing { vault_path } => Self::VaultClosing { vault_path },
-            CoreEvent::VaultFileChanged {
-                change_kind,
-                relative_path,
-            } => Self::VaultFileChanged {
-                change_kind: change_kind.as_str(),
-                relative_path,
-            },
-            CoreEvent::VaultFileMoved {
-                new_relative_path,
-                old_relative_path,
-            } => Self::VaultFileMoved {
-                new_relative_path,
-                old_relative_path,
-            },
-            CoreEvent::VaultOpened {
-                stats,
-                vault_id,
-                vault_path,
-            } => Self::VaultOpened {
-                stats: IndexStatsDto::from(stats),
-                vault_id,
-                vault_path,
-            },
-            CoreEvent::VaultRegistryChanged => Self::VaultRegistryChanged,
+            other => map_runtime_and_vault_event(other),
         }
+    }
+}
+
+/// Converts runtime, log, system filesystem, and vault lifecycle [`CoreEvent`] variants into DTOs.
+fn map_runtime_and_vault_event(event: CoreEvent) -> CoreEventDto {
+    match event {
+        CoreEvent::LogsCleared => CoreEventDto::LogsCleared,
+        CoreEvent::LogsUpdated {
+            error_count,
+            revision,
+            total_entries,
+            warning_count,
+        } => CoreEventDto::LogsUpdated {
+            error_count,
+            revision,
+            total_entries,
+            warning_count,
+        },
+        CoreEvent::PluginsChanged => CoreEventDto::PluginsChanged,
+        CoreEvent::ResyncRequired { reason } => CoreEventDto::ResyncRequired { reason },
+        CoreEvent::SystemFsChanged {
+            change_kind,
+            path,
+            watch_id,
+        } => CoreEventDto::SystemFsChanged {
+            change_kind,
+            path,
+            watch_id,
+        },
+        CoreEvent::VaultClosed {
+            previous_vault_path,
+        } => CoreEventDto::VaultClosed {
+            previous_vault_path,
+        },
+        CoreEvent::VaultClosing { vault_path } => CoreEventDto::VaultClosing { vault_path },
+        CoreEvent::VaultFileChanged {
+            change_kind,
+            relative_path,
+        } => CoreEventDto::VaultFileChanged {
+            change_kind: change_kind.as_str(),
+            relative_path,
+        },
+        CoreEvent::VaultFileMoved {
+            new_relative_path,
+            old_relative_path,
+        } => CoreEventDto::VaultFileMoved {
+            new_relative_path,
+            old_relative_path,
+        },
+        CoreEvent::VaultOpened {
+            stats,
+            vault_id,
+            vault_path,
+        } => CoreEventDto::VaultOpened {
+            stats: IndexStatsDto::from(stats),
+            vault_id,
+            vault_path,
+        },
+        CoreEvent::VaultRegistryChanged => CoreEventDto::VaultRegistryChanged,
+        _ => CoreEventDto::ResyncRequired {
+            reason: "unmapped_core_event".to_owned(),
+        },
     }
 }
 

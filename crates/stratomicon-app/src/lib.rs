@@ -13,6 +13,7 @@ pub mod ipc;
 pub mod platform_os;
 pub mod protocol;
 pub mod server_manager;
+pub mod system_fs;
 
 mod commands;
 
@@ -102,7 +103,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
     let context = build_runtime_context();
     let app_state = AppState::new(RuntimeMode::LocalVault);
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
@@ -120,8 +121,14 @@ pub fn try_run() -> Result<(), tauri::Error> {
                 .get("origin")
                 .and_then(|value| value.to_str().ok());
             build_plugin_protocol_http_response(state.inner(), request.uri().path(), origin_header)
-        })
-        .invoke_handler(tauri::generate_handler![
+        });
+    register_ipc_handlers(builder).run(context)
+}
+
+/// Builds the complete audited Tauri v2 IPC invoke handler table.
+macro_rules! build_tauri_invoke_handler {
+    () => {
+        tauri::generate_handler![
             commands::config_logs::clear_logs,
             commands::config_logs::get_config,
             commands::config_logs::get_logs,
@@ -138,11 +145,15 @@ pub fn try_run() -> Result<(), tauri::Error> {
             commands::entities::create_entity,
             commands::entities::create_folder,
             commands::entities::delete_entity,
+            commands::entities::delete_folder,
             commands::entities::get_active_schema,
             commands::entities::get_entity,
             commands::entities::list_entities,
             commands::entities::list_folders,
             commands::entities::move_entity,
+            commands::entities::move_folder,
+            commands::entities::plugin_delete_folder,
+            commands::entities::plugin_move_folder,
             commands::entities::plugin_rename_folder,
             commands::entities::rebuild_index,
             commands::entities::rename_folder,
@@ -150,11 +161,15 @@ pub fn try_run() -> Result<(), tauri::Error> {
             commands::entities::save_raw_nom,
             commands::entities::save_raw_nom_file,
             commands::entities::validate_raw_nom,
+            commands::files::copy_vault_file,
+            commands::files::delete_vault_file,
             commands::files::get_sync_rules_for,
             commands::files::list_file_handlers,
             commands::files::list_vault_files,
             commands::files::move_vault_file,
             commands::files::open_vault_file,
+            commands::files::plugin_copy_vault_file,
+            commands::files::plugin_delete_vault_file,
             commands::files::plugin_get_sync_rules_for,
             commands::files::plugin_move_vault_file,
             commands::files::plugin_read_vault_file_base64,
@@ -180,7 +195,32 @@ pub fn try_run() -> Result<(), tauri::Error> {
             commands::plugins::set_allow_external_plugins,
             commands::plugins::set_global_wasm_enabled,
             commands::plugins::set_plugin_enabled,
+            commands::plugins::set_plugin_host_permissions,
             commands::plugins::set_plugin_wasm_approval,
+            commands::system_fs::plugin_system_fs_cancel_job,
+            commands::system_fs::plugin_system_fs_compress_entries,
+            commands::system_fs::plugin_system_fs_copy_entries,
+            commands::system_fs::plugin_system_fs_create_directory,
+            commands::system_fs::plugin_system_fs_create_file,
+            commands::system_fs::plugin_system_fs_delete_permanently,
+            commands::system_fs::plugin_system_fs_empty_trash,
+            commands::system_fs::plugin_system_fs_get_capabilities,
+            commands::system_fs::plugin_system_fs_list_directory,
+            commands::system_fs::plugin_system_fs_list_open_with_apps,
+            commands::system_fs::plugin_system_fs_list_places,
+            commands::system_fs::plugin_system_fs_list_recents,
+            commands::system_fs::plugin_system_fs_list_trash,
+            commands::system_fs::plugin_system_fs_move_entries,
+            commands::system_fs::plugin_system_fs_open_terminal,
+            commands::system_fs::plugin_system_fs_open_with_app,
+            commands::system_fs::plugin_system_fs_rename_entry,
+            commands::system_fs::plugin_system_fs_restore_trash_entries,
+            commands::system_fs::plugin_system_fs_search_directory,
+            commands::system_fs::plugin_system_fs_set_executable,
+            commands::system_fs::plugin_system_fs_stat_path,
+            commands::system_fs::plugin_system_fs_trash_entries,
+            commands::system_fs::plugin_system_fs_unwatch_directory,
+            commands::system_fs::plugin_system_fs_watch_directory,
             commands::vault::close_vault,
             commands::vault::create_vault,
             commands::vault::get_runtime_status,
@@ -193,8 +233,13 @@ pub fn try_run() -> Result<(), tauri::Error> {
             commands::vault::set_vault_path,
             commands::vault::start_server,
             commands::vault::stop_server,
-        ])
-        .run(context)
+        ]
+    };
+}
+
+/// Registers all audited Tauri v2 IPC command handlers on the application builder.
+fn register_ipc_handlers(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    builder.invoke_handler(build_tauri_invoke_handler!())
 }
 
 /// Generates the Tauri runtime context with profile-isolated storage directories and window branding.

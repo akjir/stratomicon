@@ -1230,6 +1230,180 @@ code {
     background: var(--border-subtle);
 }
 
+.context-menu-submenu {
+    z-index: 1310;
+}
+
+.context-menu-submenu-chevron {
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+/* Shell-Tracked Dialogs and Popovers */
+.shell-overlay-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1350;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: rgba(0, 0, 0, 0.56);
+    backdrop-filter: blur(2px);
+}
+
+.shell-dialog {
+    width: 100%;
+    max-height: 85vh;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 18px 20px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+}
+
+.shell-dialog-sm {
+    max-width: 400px;
+}
+
+.shell-dialog-md {
+    max-width: 560px;
+}
+
+.shell-dialog-lg {
+    max-width: 760px;
+}
+
+.shell-dialog-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.shell-dialog-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.shell-dialog-hint {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.shell-dialog-message {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-muted);
+}
+
+.shell-dialog-body {
+    min-width: 0;
+}
+
+.shell-dialog-input {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+}
+
+.shell-dialog-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.shell-dialog-error {
+    font-size: 12px;
+    color: var(--danger);
+}
+
+.shell-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.shell-dialog-btn {
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-alt);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.shell-dialog-btn:hover {
+    background: var(--surface-hover);
+}
+
+.shell-dialog-btn-primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #ffffff;
+}
+
+.shell-dialog-btn-danger {
+    border-color: var(--danger);
+    background: var(--danger);
+    color: #ffffff;
+}
+
+.shell-popover {
+    position: fixed;
+    z-index: 1320;
+    min-width: 180px;
+    max-width: 320px;
+    padding: 6px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+}
+
+.is-external-drag-over {
+    outline: 2px dashed var(--accent);
+    outline-offset: -4px;
+}
+
+.plugin-host-permissions-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.plugin-host-permissions-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.plugin-host-permission-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text);
+    cursor: pointer;
+}
+
 /* Quick Vault Switcher Popover (Ribbon Bottom) */
 .vault-switcher-popover {
     position: fixed;

@@ -7,8 +7,9 @@ use tauri::State;
 
 use crate::commands;
 use crate::dto::{
-    ActiveSchemaDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
-    IndexStatsDto, NomFileDto, RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
+    ActiveSchemaDto, CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto,
+    EntitySummaryDto, IndexStatsDto, NomFileDto, RawNomSaveResultDto, RawNomValidationDto,
+    RenamedFolderDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -45,6 +46,19 @@ pub(crate) fn delete_entity(
 ) -> Result<IndexStatsDto, IpcError> {
     let response = state.delete_entity(entity_id)?;
     commands::log_debug("vault", "Handled delete_entity IPC request.");
+    Ok(response)
+}
+
+/// Handles the `delete_folder` IPC command.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn delete_folder(
+    relative_path: &str,
+    recursive: bool,
+    state: State<'_, AppState>,
+) -> Result<DeletedFolderDto, IpcError> {
+    let response = state.delete_folder(relative_path, recursive)?;
+    commands::log_debug("vault", "Handled delete_folder IPC request.");
     Ok(response)
 }
 
@@ -100,6 +114,47 @@ pub(crate) fn move_entity(
 ) -> Result<EntityDetailDto, IpcError> {
     let response = state.move_entity(entity_id, new_relative_path)?;
     commands::log_debug("vault", "Handled move_entity IPC request.");
+    Ok(response)
+}
+
+/// Handles the `move_folder` IPC command.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn move_folder(
+    old_relative_path: &str,
+    new_relative_path: &str,
+    state: State<'_, AppState>,
+) -> Result<RenamedFolderDto, IpcError> {
+    let response = state.move_folder(old_relative_path, new_relative_path)?;
+    commands::log_debug("vault", "Handled move_folder IPC request.");
+    Ok(response)
+}
+
+/// Handles the `plugin_delete_folder` IPC command enforcing plugin `file:write` permission.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn plugin_delete_folder(
+    plugin_id: &str,
+    relative_path: &str,
+    recursive: bool,
+    state: State<'_, AppState>,
+) -> Result<DeletedFolderDto, IpcError> {
+    let response = state.plugin_delete_folder(plugin_id, relative_path, recursive)?;
+    commands::log_debug("vault", "Handled plugin_delete_folder IPC request.");
+    Ok(response)
+}
+
+/// Handles the `plugin_move_folder` IPC command enforcing plugin `file:write` permission.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn plugin_move_folder(
+    plugin_id: &str,
+    old_relative_path: &str,
+    new_relative_path: &str,
+    state: State<'_, AppState>,
+) -> Result<RenamedFolderDto, IpcError> {
+    let response = state.plugin_move_folder(plugin_id, old_relative_path, new_relative_path)?;
+    commands::log_debug("vault", "Handled plugin_move_folder IPC request.");
     Ok(response)
 }
 

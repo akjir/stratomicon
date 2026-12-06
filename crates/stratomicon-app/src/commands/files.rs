@@ -8,10 +8,35 @@ use tauri::State;
 
 use crate::commands;
 use crate::dto::{
-    FileHandlerPreferenceDto, MovedVaultFileDto, OpenedVaultFileDto, RawTextFileDetailDto,
-    VaultBinaryFileDto, VaultFileEntryDto,
+    FileHandlerPreferenceDto, IndexStatsDto, MovedVaultFileDto, OpenedVaultFileDto,
+    RawTextFileDetailDto, VaultBinaryFileDto, VaultFileEntryDto,
 };
 use crate::ipc::{AppState, IpcError};
+
+/// Handles the `copy_vault_file` IPC command for both `.nom` and non-`.nom` files.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn copy_vault_file(
+    source_relative_path: &str,
+    target_relative_path: &str,
+    state: State<'_, AppState>,
+) -> Result<VaultFileEntryDto, IpcError> {
+    let response = state.copy_vault_file(source_relative_path, target_relative_path)?;
+    commands::log_debug("vault", "Handled copy_vault_file IPC request.");
+    Ok(response)
+}
+
+/// Handles the `delete_vault_file` IPC command for both `.nom` and non-`.nom` files.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn delete_vault_file(
+    relative_path: &str,
+    state: State<'_, AppState>,
+) -> Result<IndexStatsDto, IpcError> {
+    let response = state.delete_vault_file(relative_path)?;
+    commands::log_debug("vault", "Handled delete_vault_file IPC request.");
+    Ok(response)
+}
 
 /// Handles the `get_sync_rules_for` IPC command.
 #[tauri::command]
@@ -70,6 +95,34 @@ pub(crate) fn open_vault_file(
 ) -> Result<OpenedVaultFileDto, IpcError> {
     let response = state.open_vault_file(relative_path, mime_type.as_deref())?;
     commands::log_debug("vault", "Handled open_vault_file IPC request.");
+    Ok(response)
+}
+
+/// Handles the `plugin_copy_vault_file` IPC command enforcing plugin `file:write` permission.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn plugin_copy_vault_file(
+    plugin_id: &str,
+    source_relative_path: &str,
+    target_relative_path: &str,
+    state: State<'_, AppState>,
+) -> Result<VaultFileEntryDto, IpcError> {
+    let response =
+        state.plugin_copy_vault_file(plugin_id, source_relative_path, target_relative_path)?;
+    commands::log_debug("vault", "Handled plugin_copy_vault_file IPC request.");
+    Ok(response)
+}
+
+/// Handles the `plugin_delete_vault_file` IPC command enforcing plugin `file:write` permission.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn plugin_delete_vault_file(
+    plugin_id: &str,
+    relative_path: &str,
+    state: State<'_, AppState>,
+) -> Result<IndexStatsDto, IpcError> {
+    let response = state.plugin_delete_vault_file(plugin_id, relative_path)?;
+    commands::log_debug("vault", "Handled plugin_delete_vault_file IPC request.");
     Ok(response)
 }
 

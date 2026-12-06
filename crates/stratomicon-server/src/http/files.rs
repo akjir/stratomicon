@@ -16,6 +16,14 @@ use crate::http::RelativePathBody;
 use crate::security;
 use crate::state::ServerState;
 
+/// Request wrapper for `POST /api/files/copy`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CopyVaultFileBody {
+    source_relative_path: String,
+    target_relative_path: String,
+}
+
 /// Request wrapper for `POST /api/files/move`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +37,23 @@ struct MoveVaultFileBody {
 #[serde(rename_all = "camelCase")]
 struct OpenVaultFileBody {
     mime_type: Option<String>,
+    relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/files/copy`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginCopyVaultFileBody {
+    plugin_id: String,
+    source_relative_path: String,
+    target_relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/files/delete`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginDeleteVaultFileBody {
+    plugin_id: String,
     relative_path: String,
 }
 
@@ -88,6 +113,8 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/files", get(handle_list_vault_files))
         .route("/api/file-handlers", get(handle_list_file_handlers))
         .route("/api/file-handlers/set", post(handle_set_file_handler))
+        .route("/api/files/copy", post(handle_copy_vault_file))
+        .route("/api/files/delete", post(handle_delete_vault_file))
         .route("/api/files/move", post(handle_move_vault_file))
         .route("/api/files/open", post(handle_open_vault_file))
         .route("/api/files/reveal", post(handle_reveal_file_in_explorer))
@@ -105,6 +132,14 @@ pub(super) fn router() -> Router<ServerState> {
             get(handle_raw_vault_file),
         )
         .route(
+            "/api/plugins/files/copy",
+            post(handle_plugin_copy_vault_file),
+        )
+        .route(
+            "/api/plugins/files/delete",
+            post(handle_plugin_delete_vault_file),
+        )
+        .route(
             "/api/plugins/files/move",
             post(handle_plugin_move_vault_file),
         )
@@ -117,6 +152,29 @@ pub(super) fn router() -> Router<ServerState> {
             post(handle_plugin_save_raw_text),
         )
         .route("/api/plugins/sync-rules", post(handle_get_sync_rules))
+}
+
+/// Handles `POST /api/files/copy`.
+async fn handle_copy_vault_file(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: CopyVaultFileBody = super::parse_json_body(&body)?;
+    let copied =
+        state.copy_vault_file(&payload.source_relative_path, &payload.target_relative_path)?;
+    super::log_debug("transport", "Handled POST /api/files/copy.");
+    Ok(Json(copied).into_response())
+}
+
+/// Handles `POST /api/files/delete`.
+async fn handle_delete_vault_file(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: RelativePathBody = super::parse_json_body(&body)?;
+    let index_stats = state.delete_vault_file(&payload.relative_path)?;
+    super::log_debug("transport", "Handled POST /api/files/delete.");
+    Ok(Json(index_stats).into_response())
 }
 
 /// Handles `POST /api/plugins/sync-rules`, enforcing `sync:rules` when `pluginId` is supplied.
@@ -181,6 +239,32 @@ async fn handle_open_vault_file(
     let opened = state.open_vault_file(&payload.relative_path, payload.mime_type.as_deref())?;
     super::log_debug("transport", "Handled POST /api/files/open.");
     Ok(Json(opened).into_response())
+}
+
+/// Handles `POST /api/plugins/files/copy`, enforcing plugin `file:write` permission.
+async fn handle_plugin_copy_vault_file(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginCopyVaultFileBody = super::parse_json_body(&body)?;
+    let copied = state.plugin_copy_vault_file(
+        &payload.plugin_id,
+        &payload.source_relative_path,
+        &payload.target_relative_path,
+    )?;
+    super::log_debug("transport", "Handled POST /api/plugins/files/copy.");
+    Ok(Json(copied).into_response())
+}
+
+/// Handles `POST /api/plugins/files/delete`, enforcing plugin `file:write` permission.
+async fn handle_plugin_delete_vault_file(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: PluginDeleteVaultFileBody = super::parse_json_body(&body)?;
+    let index_stats = state.plugin_delete_vault_file(&payload.plugin_id, &payload.relative_path)?;
+    super::log_debug("transport", "Handled POST /api/plugins/files/delete.");
+    Ok(Json(index_stats).into_response())
 }
 
 /// Handles `POST /api/plugins/files/move`, enforcing plugin `file:write` permission.

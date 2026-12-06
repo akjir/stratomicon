@@ -20,6 +20,7 @@ const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "panel-view:changed",
     "panel:toggled",
     "plugins:changed",
+    "shell:external-file-drop",
     "theme:changed",
     "vault:opened",
     "viewport:changed",
@@ -53,11 +54,198 @@ export function createScopedPluginConfigApi(scopedTransport, plugin) {
 export function createScopedPluginFilesApi(scopedTransport, plugin) {
     const pluginId = String(plugin?.id ?? "");
     return Object.freeze({
+        copyVaultFile: (sourceRelativePath, targetRelativePath) =>
+            scopedTransport.pluginCopyVaultFile(pluginId, sourceRelativePath, targetRelativePath),
+        deleteFolder: (relativePath, deleteOptions = {}) =>
+            scopedTransport.pluginDeleteFolder(
+                pluginId,
+                relativePath,
+                typeof deleteOptions === "boolean"
+                    ? deleteOptions
+                    : Boolean(deleteOptions?.recursive)
+            ),
+        deleteVaultFile: (relativePath) =>
+            scopedTransport.pluginDeleteVaultFile(pluginId, relativePath),
+        moveFolder: (oldRelativePath, newRelativePath) =>
+            scopedTransport.pluginMoveFolder(pluginId, oldRelativePath, newRelativePath),
         moveVaultFile: (oldRelativePath, newRelativePath) =>
             scopedTransport.pluginMoveVaultFile(pluginId, oldRelativePath, newRelativePath),
         renameFolder: (oldRelativePath, newName) =>
             scopedTransport.pluginRenameFolder(pluginId, oldRelativePath, newName),
     });
+}
+
+/**
+ * Builds the frozen desktop `context.systemFs` API gated strictly by BOTH manifest declarations
+ * and hash-pinned per-plugin user approvals (`approvedHostPermissions`).
+ *
+ * Methods whose permission is unapproved (or unavailable on HTTP/mobile) are intentionally omitted
+ * so plugins like `stratomicon-files` feature-detect `typeof context.systemFs?.listDirectory === "function"`
+ * and degrade cleanly to Vault v1 mode without throwing during activation.
+ * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
+ * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @returns {Readonly<SystemFsHostApi>}
+ */
+export function createScopedPluginSystemFsApi(rawTransport, plugin) {
+    const pluginId = String(plugin?.id ?? "");
+    const declared = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
+    const approved = new Set(
+        Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
+    );
+    const hasApprovedHost = (permission) => declared.has(permission) && approved.has(permission);
+    const rawRecord = /** @type {Record<string, any>} */ (rawTransport);
+
+    /** @type {Record<string, any>} */
+    const api = {
+        getCapabilities() {
+            if (typeof rawRecord?.pluginSystemFsGetCapabilities === "function") {
+                return rawRecord.pluginSystemFsGetCapabilities(pluginId);
+            }
+            return Promise.resolve({
+                canChmod: false,
+                canCompress: false,
+                canOpenTerminal: false,
+                canOpenWith: false,
+                canRead: false,
+                canRecents: false,
+                canTrash: false,
+                canWatch: false,
+                canWrite: false,
+                pathSeparator: "/",
+                platform: "browser",
+            });
+        },
+    };
+
+    /** @type {Array<[string, string, string, (...args: Array<any>) => Array<any>]>} */
+    const methodBindings = [
+        ["system_fs:read", "listPlaces", "pluginSystemFsListPlaces", () => [pluginId]],
+        [
+            "system_fs:read",
+            "listDirectory",
+            "pluginSystemFsListDirectory",
+            (path, options = null) => [pluginId, path, options],
+        ],
+        ["system_fs:read", "statPath", "pluginSystemFsStatPath", (path) => [pluginId, path]],
+        [
+            "system_fs:read",
+            "searchDirectory",
+            "pluginSystemFsSearchDirectory",
+            (rootPath, options = null) => [pluginId, rootPath, options],
+        ],
+        [
+            "system_fs:read",
+            "listRecents",
+            "pluginSystemFsListRecents",
+            (options = null) => [pluginId, options],
+        ],
+        [
+            "system_fs:read",
+            "watchDirectory",
+            "pluginSystemFsWatchDirectory",
+            (path) => [pluginId, path],
+        ],
+        [
+            "system_fs:read",
+            "unwatchDirectory",
+            "pluginSystemFsUnwatchDirectory",
+            (watchId) => [pluginId, watchId],
+        ],
+        ["system_fs:read", "cancelJob", "pluginSystemFsCancelJob", (jobId) => [pluginId, jobId]],
+        [
+            "system_fs:write",
+            "createDirectory",
+            "pluginSystemFsCreateDirectory",
+            (parentPath, name) => [pluginId, parentPath, name],
+        ],
+        [
+            "system_fs:write",
+            "createFile",
+            "pluginSystemFsCreateFile",
+            (parentPath, name) => [pluginId, parentPath, name],
+        ],
+        [
+            "system_fs:write",
+            "renameEntry",
+            "pluginSystemFsRenameEntry",
+            (path, newName) => [pluginId, path, newName],
+        ],
+        [
+            "system_fs:write",
+            "moveEntries",
+            "pluginSystemFsMoveEntries",
+            (sourcePaths, targetDir, options = null) => [pluginId, sourcePaths, targetDir, options],
+        ],
+        [
+            "system_fs:write",
+            "copyEntries",
+            "pluginSystemFsCopyEntries",
+            (sourcePaths, targetDir, options = null) => [pluginId, sourcePaths, targetDir, options],
+        ],
+        [
+            "system_fs:write",
+            "deletePermanently",
+            "pluginSystemFsDeletePermanently",
+            (paths, options = null) => [pluginId, paths, options],
+        ],
+        [
+            "system_fs:write",
+            "compressEntries",
+            "pluginSystemFsCompressEntries",
+            (paths, targetArchivePath, options = null) => [
+                pluginId,
+                paths,
+                targetArchivePath,
+                options,
+            ],
+        ],
+        [
+            "system_fs:write",
+            "setExecutable",
+            "pluginSystemFsSetExecutable",
+            (path, executable) => [pluginId, path, executable],
+        ],
+        [
+            "system_fs:trash",
+            "trashEntries",
+            "pluginSystemFsTrashEntries",
+            (paths) => [pluginId, paths],
+        ],
+        ["system_fs:trash", "listTrash", "pluginSystemFsListTrash", () => [pluginId]],
+        [
+            "system_fs:trash",
+            "restoreTrashEntries",
+            "pluginSystemFsRestoreTrashEntries",
+            (ids) => [pluginId, ids],
+        ],
+        ["system_fs:trash", "emptyTrash", "pluginSystemFsEmptyTrash", () => [pluginId]],
+        [
+            "os:launch",
+            "listOpenWithApps",
+            "pluginSystemFsListOpenWithApps",
+            (path) => [pluginId, path],
+        ],
+        [
+            "os:launch",
+            "openWithApp",
+            "pluginSystemFsOpenWithApp",
+            (path, appId = null) => [pluginId, path, appId],
+        ],
+        [
+            "os:launch",
+            "openTerminal",
+            "pluginSystemFsOpenTerminal",
+            (directoryPath) => [pluginId, directoryPath],
+        ],
+    ];
+
+    for (const [permission, publicName, transportMethod, buildArgs] of methodBindings) {
+        if (hasApprovedHost(permission) && typeof rawRecord?.[transportMethod] === "function") {
+            api[publicName] = (...args) => rawRecord[transportMethod](...buildArgs(...args));
+        }
+    }
+
+    return Object.freeze(/** @type {SystemFsHostApi} */ (api));
 }
 
 /**
@@ -157,6 +345,33 @@ export function createScopedPluginTransport(rawTransport, plugin) {
                 pluginId,
             });
         },
+        async pluginCopyVaultFile(_ignoredPluginId, sourceRelativePath, targetRelativePath) {
+            requirePermission("file:write");
+            return invokeOptionalRaw(
+                "pluginCopyVaultFile",
+                [pluginId, sourceRelativePath, targetRelativePath],
+                "plugin_copy_vault_file",
+                { pluginId, sourceRelativePath, targetRelativePath }
+            );
+        },
+        async pluginDeleteFolder(_ignoredPluginId, relativePath, recursive = false) {
+            requirePermission("file:write");
+            return invokeOptionalRaw(
+                "pluginDeleteFolder",
+                [pluginId, relativePath, Boolean(recursive)],
+                "plugin_delete_folder",
+                { pluginId, recursive: Boolean(recursive), relativePath }
+            );
+        },
+        async pluginDeleteVaultFile(_ignoredPluginId, relativePath) {
+            requirePermission("file:write");
+            return invokeOptionalRaw(
+                "pluginDeleteVaultFile",
+                [pluginId, relativePath],
+                "plugin_delete_vault_file",
+                { pluginId, relativePath }
+            );
+        },
         async pluginGetConfig(_ignoredPluginId, scope, key = null) {
             requirePermission("config:read");
             return invokeOptionalRaw(
@@ -190,6 +405,15 @@ export function createScopedPluginTransport(rawTransport, plugin) {
                 [pluginId, level, event, fields, message],
                 "plugin_log_event",
                 { event, fields, level, message, pluginId }
+            );
+        },
+        async pluginMoveFolder(_ignoredPluginId, oldRelativePath, newRelativePath) {
+            requirePermission("file:write");
+            return invokeOptionalRaw(
+                "pluginMoveFolder",
+                [pluginId, oldRelativePath, newRelativePath],
+                "plugin_move_folder",
+                { newRelativePath, oldRelativePath, pluginId }
             );
         },
         async pluginMoveVaultFile(_ignoredPluginId, oldRelativePath, newRelativePath) {
@@ -470,6 +694,20 @@ function dispatchScopedPluginCall(scoped, command, argumentsObject, transportKin
                 : rejectUnsupportedCommand(transportKind);
         case "plugin_clear_logs":
             return scoped.pluginClearLogs();
+        case "plugin_copy_vault_file":
+            return scoped.pluginCopyVaultFile(
+                null,
+                parameters.sourceRelativePath,
+                parameters.targetRelativePath
+            );
+        case "plugin_delete_folder":
+            return scoped.pluginDeleteFolder(
+                null,
+                parameters.relativePath,
+                Boolean(parameters.recursive)
+            );
+        case "plugin_delete_vault_file":
+            return scoped.pluginDeleteVaultFile(null, parameters.relativePath);
         case "plugin_get_config":
             return scoped.pluginGetConfig(null, parameters.scope, parameters.key ?? null);
         case "plugin_get_logs":
@@ -481,6 +719,12 @@ function dispatchScopedPluginCall(scoped, command, argumentsObject, transportKin
                 parameters.event,
                 parameters.fields ?? {},
                 parameters.message ?? null
+            );
+        case "plugin_move_folder":
+            return scoped.pluginMoveFolder(
+                null,
+                parameters.oldRelativePath,
+                parameters.newRelativePath
             );
         case "plugin_move_vault_file":
             return scoped.pluginMoveVaultFile(

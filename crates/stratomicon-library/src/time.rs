@@ -366,6 +366,18 @@ pub fn parse_utc_date_days(raw_date: &str) -> Option<i64> {
     Some(days_from_civil(year, month, day))
 }
 
+/// Converts a [`SystemTime`] into signed Unix epoch milliseconds, returning `None` on overflow.
+#[must_use]
+pub fn system_time_to_unix_ms(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_millis()).ok(),
+        Err(error) => {
+            let millis = i64::try_from(error.duration().as_millis()).ok()?;
+            millis.checked_neg()
+        }
+    }
+}
+
 /// Returns the exact number of calendar days in `(year, month)` under the Gregorian calendar.
 const fn days_in_month(year: i32, month: u8) -> u8 {
     match month {

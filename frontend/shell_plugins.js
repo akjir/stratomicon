@@ -20,6 +20,7 @@ import {
 import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
+    createScopedPluginSystemFsApi,
     createScopedPluginTransport,
     isReservedShellEventTopic,
 } from "./plugin_sandbox.js";
@@ -54,6 +55,7 @@ export function createShellPluginManager(context) {
         isPanelAvailable,
         on,
         openVaultPath,
+        overlayController,
         renderRibbonActions,
         renderStatusItems,
         renderTabsBar,
@@ -261,11 +263,35 @@ export function createShellPluginManager(context) {
                 }
                 return setViewportSplit(split, splitOptions);
             },
+            showConfirm(spec) {
+                if (!isOwnerOrCore() || !overlayController) {
+                    return Promise.resolve(false);
+                }
+                return overlayController.showConfirm(spec, pluginId);
+            },
             showContextMenu(clientX, clientY, items) {
                 if (!isOwnerOrCore()) {
                     return;
                 }
                 contextMenu.open(clientX, clientY, items);
+            },
+            showDialog(spec) {
+                if (!isOwnerOrCore() || !overlayController) {
+                    return { close() {} };
+                }
+                return overlayController.showDialog(spec, pluginId);
+            },
+            showPopover(spec) {
+                if (!isOwnerOrCore() || !overlayController) {
+                    return { close() {} };
+                }
+                return overlayController.showPopover(spec, pluginId);
+            },
+            showPrompt(spec) {
+                if (!isOwnerOrCore() || !overlayController) {
+                    return Promise.resolve(null);
+                }
+                return overlayController.showPrompt(spec, pluginId);
             },
             toggleTheme() {
                 requireCoreShellAction("toggleTheme");
@@ -289,6 +315,7 @@ export function createShellPluginManager(context) {
         state.loadedPlugins.delete(pluginId);
         state.activeLeftViewsByPlugin.delete(pluginId);
         state.activeRightViewsByPlugin.delete(pluginId);
+        overlayController?.closeForOwner(pluginId);
         try {
             runCleanup(handle.dispose);
         } catch {
@@ -337,9 +364,11 @@ export function createShellPluginManager(context) {
         syncPluginDescriptors(state, pluginList);
         const activeUiIds = new Set();
         const activeAnyIds = new Set();
+        const hostPermKeysById = new Map();
         for (const plugin of pluginList) {
             if (shouldActivateUiPlugin(plugin)) {
                 activeUiIds.add(plugin.id);
+                hostPermKeysById.set(plugin.id, serializeHostPermissionsKey(plugin));
             }
             if (isPluginActive(plugin)) {
                 activeAnyIds.add(plugin.id);
@@ -347,8 +376,13 @@ export function createShellPluginManager(context) {
         }
 
         let removedAny = false;
-        for (const pluginId of [...state.loadedPlugins.keys()]) {
-            if (!activeUiIds.has(pluginId)) {
+        for (const [pluginId, handle] of [...state.loadedPlugins.entries()]) {
+            const nextPermKey = hostPermKeysById.get(pluginId) ?? null;
+            const permissionsChanged =
+                nextPermKey !== null &&
+                typeof handle.hostPermissionsKey === "string" &&
+                handle.hostPermissionsKey !== nextPermKey;
+            if (!activeUiIds.has(pluginId) || permissionsChanged) {
                 removedAny = unloadPluginById(pluginId) || removedAny;
             }
         }
@@ -712,6 +746,8 @@ function createViewportRegistrar(context, plugin) {
             default: Boolean(spec.default),
             id: viewportId,
             mount: spec.mount,
+            onExternalFileDrop:
+                typeof spec.onExternalFileDrop === "function" ? spec.onExternalFileDrop : null,
             onFocusPane: typeof spec.onFocusPane === "function" ? spec.onFocusPane : null,
             order: Number.isFinite(spec.order) ? spec.order : 100,
             origin: plugin.origin ?? "external",
@@ -797,11 +833,13 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
             log: createPluginLogApi(scopedTransport, plugin.id),
             plugin,
             shell: createShellApiForPlugin(plugin, registrationDisposers),
+            systemFs: createScopedPluginSystemFsApi(state.transport, plugin),
             transport: scopedTransport,
         });
         const activated = await loadedModule.activate(pluginContext);
         state.loadedPlugins.set(plugin.id, {
             dispose: activated?.dispose ?? null,
+            hostPermissionsKey: serializeHostPermissionsKey(plugin),
             origin: plugin.origin ?? "external",
             registrationDisposers,
             styleLink,
@@ -853,6 +891,18 @@ function removeStylesheetLink(styleLink) {
     if (styleLink && styleLink.parentNode) {
         styleLink.parentNode.removeChild(styleLink);
     }
+}
+
+/**
+ * Computes a deterministic key representing a plugin's currently approved host permissions.
+ * @param {PluginDescriptor | null | undefined} plugin Plugin descriptor DTO.
+ * @returns {string}
+ */
+function serializeHostPermissionsKey(plugin) {
+    const list = Array.isArray(plugin?.approvedHostPermissions)
+        ? [...plugin.approvedHostPermissions].sort()
+        : [];
+    return list.join(",");
 }
 
 /**

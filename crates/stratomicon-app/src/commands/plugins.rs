@@ -73,6 +73,19 @@ pub(crate) fn set_plugin_enabled(
     Ok(response)
 }
 
+/// Handles the `set_plugin_host_permissions` IPC command.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn set_plugin_host_permissions(
+    plugin_id: &str,
+    permissions: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<PluginDescriptorDto, IpcError> {
+    let response = state.set_plugin_host_permissions(plugin_id, &permissions)?;
+    commands::log_debug("plugin", "Handled set_plugin_host_permissions IPC request.");
+    Ok(response)
+}
+
 /// Handles the `set_plugin_wasm_approval` IPC command.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]

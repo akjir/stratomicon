@@ -3,11 +3,11 @@
 
 //! Risk classification, trust policy, and WASM sandbox resource limits.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{PluginManifest, PluginOrigin, WasmMode};
+use crate::manifest::{PluginManifest, PluginOrigin, PluginPermission, WasmMode};
 
 /// Default maximum input payload passed into a WASM invocation (8 MiB).
 pub const DEFAULT_WASM_MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -71,11 +71,12 @@ impl PluginStatus {
 }
 
 /// Trust policy controlling external plugins, per-plugin enablement, global WASM execution,
-/// external WASM opt-in approvals, and sandbox caps.
+/// external WASM opt-in approvals, hash-pinned desktop host-permission approvals, and sandbox caps.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginTrustPolicy {
     allow_external_plugins: bool,
     approved_external_wasm: BTreeSet<String>,
+    approved_host_permissions: BTreeMap<String, BTreeSet<PluginPermission>>,
     disabled_plugins: BTreeSet<String>,
     global_wasm_enabled: bool,
     sandbox_limits: WasmSandboxLimits,
@@ -83,12 +84,13 @@ pub struct PluginTrustPolicy {
 
 impl PluginTrustPolicy {
     /// Creates a trust policy with default sandbox limits, external plugins disabled,
-    /// global WASM enabled, and zero disabled plugins or external approvals.
+    /// global WASM enabled, and zero disabled plugins or approvals.
     #[must_use]
     pub fn new() -> Self {
         Self {
             allow_external_plugins: false,
             approved_external_wasm: BTreeSet::new(),
+            approved_host_permissions: BTreeMap::new(),
             disabled_plugins: BTreeSet::new(),
             global_wasm_enabled: true,
             sandbox_limits: WasmSandboxLimits::default(),
@@ -110,6 +112,22 @@ impl PluginTrustPolicy {
     #[must_use]
     pub fn approved_external_wasm_ids(&self) -> Vec<String> {
         self.approved_external_wasm.iter().cloned().collect()
+    }
+
+    /// Returns the sorted list of explicitly approved desktop host permissions for `plugin_id`.
+    #[must_use]
+    pub fn approved_host_permissions_for(&self, plugin_id: &str) -> Vec<PluginPermission> {
+        self.approved_host_permissions
+            .get(plugin_id)
+            .map_or_else(Vec::new, |set| set.iter().copied().collect())
+    }
+
+    /// Returns the complete map of explicitly approved desktop host permissions per plugin ID.
+    #[must_use]
+    pub const fn approved_host_permissions_map(
+        &self,
+    ) -> &BTreeMap<String, BTreeSet<PluginPermission>> {
+        &self.approved_host_permissions
     }
 
     /// Returns a deterministically sorted list of explicitly disabled plugin IDs.
@@ -213,6 +231,21 @@ impl PluginTrustPolicy {
         self.approved_external_wasm.contains(plugin_id)
     }
 
+    /// Returns true when `plugin_id` has explicit approval for desktop host `permission`.
+    #[must_use]
+    pub fn is_host_permission_approved(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> bool {
+        if !permission.is_host_privileged() {
+            return true;
+        }
+        self.approved_host_permissions
+            .get(plugin_id)
+            .is_some_and(|set| set.contains(&permission))
+    }
+
     /// Returns true when `plugin_id` is enabled (required plugins are always enabled).
     #[must_use]
     pub fn is_plugin_enabled(&self, plugin_id: &str, required: bool) -> bool {
@@ -228,6 +261,20 @@ impl PluginTrustPolicy {
         self.approved_external_wasm.clear();
         for plugin_id in plugin_ids {
             self.approved_external_wasm.insert(plugin_id.into());
+        }
+    }
+
+    /// Replaces all per-plugin desktop host-permission approvals atomically.
+    pub fn replace_approved_host_permissions(
+        &mut self,
+        approvals: BTreeMap<String, BTreeSet<PluginPermission>>,
+    ) {
+        self.approved_host_permissions.clear();
+        for (plugin_id, permissions) in approvals {
+            let filtered = normalize_approved_host_permissions(permissions);
+            if !filtered.is_empty() {
+                self.approved_host_permissions.insert(plugin_id, filtered);
+            }
         }
     }
 
@@ -248,6 +295,11 @@ impl PluginTrustPolicy {
         self.approved_external_wasm.remove(plugin_id);
     }
 
+    /// Revokes all desktop host-permission approvals for `plugin_id`.
+    pub fn revoke_host_permissions(&mut self, plugin_id: &str) {
+        self.approved_host_permissions.remove(plugin_id);
+    }
+
     /// Returns the active sandbox resource limits applied to every WASM invocation.
     #[must_use]
     pub const fn sandbox_limits(&self) -> &WasmSandboxLimits {
@@ -262,6 +314,20 @@ impl PluginTrustPolicy {
     /// Enables or disables WASM execution globally (including for Core plugins).
     pub fn set_global_wasm_enabled(&mut self, enabled: bool) {
         self.global_wasm_enabled = enabled;
+    }
+
+    /// Replaces the explicitly approved desktop host permissions for `plugin_id`.
+    ///
+    /// Approving `system_fs:write` automatically confirms `system_fs:read`. Passing an empty
+    /// slice revokes all desktop host permissions for `plugin_id`.
+    pub fn set_host_permissions(&mut self, plugin_id: &str, permissions: &[PluginPermission]) {
+        let normalized = normalize_approved_host_permissions(permissions.iter().copied());
+        if normalized.is_empty() {
+            self.approved_host_permissions.remove(plugin_id);
+        } else {
+            self.approved_host_permissions
+                .insert(plugin_id.to_owned(), normalized);
+        }
     }
 
     /// Records whether `plugin_id` is enabled or disabled by user preference.
@@ -396,17 +462,55 @@ impl Default for WasmSandboxLimits {
 /// Automatically classifies a plugin manifest into [`RiskLevel`] based on its content.
 #[must_use]
 pub fn classify_risk(manifest: &PluginManifest) -> RiskLevel {
-    if manifest.wasm.is_some() {
-        RiskLevel::High
+    classify_risk_metadata(manifest).0
+}
+
+/// Classifies a plugin manifest into `(RiskLevel, risk_category, risk_label)`.
+#[must_use]
+pub fn classify_risk_metadata(
+    manifest: &PluginManifest,
+) -> (RiskLevel, &'static str, &'static str) {
+    let has_wasm = manifest.wasm.is_some();
+    let has_host_access = manifest
+        .permissions
+        .iter()
+        .any(|permission| permission.is_host_privileged());
+    if has_wasm && has_host_access {
+        (
+            RiskLevel::High,
+            "opaque_wasm_and_host_access",
+            "High (WASM + Host)",
+        )
+    } else if has_wasm {
+        (RiskLevel::High, "opaque_wasm", "High (WASM)")
+    } else if has_host_access {
+        (RiskLevel::High, "host_access", "High (Host access)")
     } else if manifest.ui.is_some()
         || !manifest.ui_slots.is_empty()
         || !manifest.entity_handlers.is_empty()
         || !manifest.block_handlers.is_empty()
     {
-        RiskLevel::Medium
+        (RiskLevel::Medium, "inspectable_script", "Medium")
     } else {
-        RiskLevel::Low
+        (RiskLevel::Low, "declarative_only", "Low")
     }
+}
+
+/// Filters candidate permissions to desktop host-privileged tokens and enforces `system_fs:write -> system_fs:read`.
+fn normalize_approved_host_permissions<I>(permissions: I) -> BTreeSet<PluginPermission>
+where
+    I: IntoIterator<Item = PluginPermission>,
+{
+    let mut normalized = BTreeSet::new();
+    for permission in permissions {
+        if permission.is_host_privileged() {
+            normalized.insert(permission);
+        }
+    }
+    if normalized.contains(&PluginPermission::SystemFsWrite) {
+        normalized.insert(PluginPermission::SystemFsRead);
+    }
+    normalized
 }
 
 #[cfg(test)]
@@ -530,5 +634,58 @@ plugin 3wAsMpL789 2026-12-06T00:00:00Z {
             policy.evaluate_wasm_access("tiertask", PluginOrigin::External, true, true, true),
             WasmAccessState::PendingApproval
         );
+    }
+
+    #[test]
+    fn desktop_host_permissions_classify_high_risk_and_require_explicit_approval() {
+        let host_manifest = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 4fIlEsEx01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id stratomicon-files
+    name "Stratomicon files"
+    version 0.1.0
+    origin external
+    permissions config:read config:write system_fs:read system_fs:write system_fs:trash os:launch
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/stratomicon-files.js"
+    }
+}
+"#,
+        )
+        .expect("host-access manifest must parse");
+        assert_eq!(
+            classify_risk_metadata(&host_manifest),
+            (RiskLevel::High, "host_access", "High (Host access)")
+        );
+
+        let mut policy = PluginTrustPolicy::new();
+        policy.set_allow_external_plugins(true);
+        assert!(
+            !policy
+                .is_host_permission_approved("stratomicon-files", PluginPermission::SystemFsRead),
+            "enabling external plugins must never auto-approve system_fs permissions"
+        );
+        assert!(
+            !policy.is_host_permission_approved("stratomicon-files", PluginPermission::OsLaunch),
+            "enabling external plugins must never auto-approve os:launch"
+        );
+
+        policy.set_host_permissions("stratomicon-files", &[PluginPermission::SystemFsWrite]);
+        assert!(policy
+            .is_host_permission_approved("stratomicon-files", PluginPermission::SystemFsWrite));
+        assert!(
+            policy.is_host_permission_approved("stratomicon-files", PluginPermission::SystemFsRead),
+            "approving system_fs:write must imply system_fs:read"
+        );
+        assert!(!policy
+            .is_host_permission_approved("stratomicon-files", PluginPermission::SystemFsTrash));
+
+        policy.revoke_host_permissions("stratomicon-files");
+        assert!(policy
+            .approved_host_permissions_for("stratomicon-files")
+            .is_empty());
     }
 }

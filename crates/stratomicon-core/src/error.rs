@@ -138,6 +138,10 @@ pub enum CoreError {
     FileNotFound,
     /// Target folder name already exists as a folder in the same parent directory.
     FolderAlreadyExists,
+    /// Attempted to move a vault folder into itself or one of its descendants.
+    FolderMoveIntoSelf,
+    /// Attempted to non-recursively delete a folder that still contains entries.
+    FolderNotEmpty,
     /// Requested vault folder does not exist on disk.
     FolderNotFound,
     /// `SQLite` index operation failed with a wrapped cause.
@@ -249,6 +253,8 @@ impl CoreError {
             Self::EventSubscriberLimitExceeded { .. } => "event_subscriber_limit_exceeded",
             Self::FileNotFound => "file_not_found",
             Self::FolderAlreadyExists => "folder_already_exists",
+            Self::FolderMoveIntoSelf => "folder_move_into_self",
+            Self::FolderNotEmpty => "folder_not_empty",
             Self::FolderNotFound => "folder_not_found",
             Self::IndexFailure(_) => "index_failure",
             Self::InvalidFileHandlerSelection => "invalid_file_handler_selection",
@@ -306,6 +312,8 @@ impl CoreError {
             Self::EventSubscriberLimitExceeded { .. } => MSG_EVENT_SUBSCRIBER_LIMIT,
             Self::FileNotFound => "Requested vault file was not found.",
             Self::FolderAlreadyExists => "A folder with that name already exists in this location.",
+            Self::FolderMoveIntoSelf => "Folder cannot be moved inside itself.",
+            Self::FolderNotEmpty => "Folder is not empty.",
             Self::FolderNotFound => "Requested vault folder was not found.",
             Self::IndexFailure(_) => "SQLite index operation failed.",
             Self::InvalidFileHandlerSelection => MSG_INVALID_FILE_HANDLER,
@@ -393,6 +401,8 @@ impl Display for CoreError {
             | Self::EntityNotFound
             | Self::FileNotFound
             | Self::FolderAlreadyExists
+            | Self::FolderMoveIntoSelf
+            | Self::FolderNotEmpty
             | Self::FolderNotFound
             | Self::IndexFailure(_)
             | Self::InvalidFileHandlerSelection
@@ -446,6 +456,8 @@ impl Error for CoreError {
             | Self::EventSubscriberLimitExceeded { .. }
             | Self::FileNotFound
             | Self::FolderAlreadyExists
+            | Self::FolderMoveIntoSelf
+            | Self::FolderNotEmpty
             | Self::FolderNotFound
             | Self::InvalidFileHandlerSelection
             | Self::InvalidFolderName

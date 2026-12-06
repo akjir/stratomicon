@@ -2652,3 +2652,239 @@ fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_emp
 
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn desktop_host_permissions_persist_hash_pinned_and_invalidate_on_package_change() {
+    use stratomicon_core::PluginPermission;
+
+    let workspace = unique_temp_vault("host-perm-pinning");
+    let config_file = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7fIlEsHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write os:launch\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/entry.js\"\n    }\n}\n",
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        plugin_dir.join("ui").join("entry.js"),
+        "export function activate() {}\n",
+    )
+    .expect("write plugin ui entry");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config.nom");
+    let vault_str = vault_dir.to_str().expect("utf8 vault path");
+    let _ = core.open_vault(vault_str, false).expect("open vault");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+
+    assert!(matches!(
+        core.require_plugin_host_permission("files-host", PluginPermission::SystemFsRead),
+        Err(CoreError::Plugin(
+            PluginError::HostPermissionApprovalRequired {
+                permission: "system_fs:read"
+            }
+        ))
+    ));
+    assert!(matches!(
+        core.set_plugin_host_permissions("files-host", &[PluginPermission::SystemFsTrash]),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "system_fs:trash"
+        }))
+    ));
+
+    let approved = core
+        .set_plugin_host_permissions(
+            "files-host",
+            &[PluginPermission::SystemFsWrite, PluginPermission::OsLaunch],
+        )
+        .expect("approving declared host permissions must succeed");
+    assert_eq!(approved.risk_label, "High (Host access)");
+    assert_eq!(
+        approved.approved_host_permissions,
+        vec![
+            PluginPermission::OsLaunch,
+            PluginPermission::SystemFsRead,
+            PluginPermission::SystemFsWrite,
+        ],
+        "approving system_fs:write must imply system_fs:read"
+    );
+    assert!(core
+        .require_plugin_host_permission("files-host", PluginPermission::SystemFsRead)
+        .is_ok());
+    assert!(core
+        .require_plugin_host_permission("files-host", PluginPermission::SystemFsWrite)
+        .is_ok());
+    assert!(core
+        .require_plugin_host_permission("files-host", PluginPermission::OsLaunch)
+        .is_ok());
+
+    let raw_config = fs::read_to_string(&config_file).expect("read config.nom");
+    assert!(raw_config.contains("approved_permissions"));
+    assert!(raw_config.contains("permissions_sha256"));
+
+    // Reloading with identical package hash preserves approval.
+    let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = reloaded
+        .configure_config_path(&config_file)
+        .expect("reload config");
+    let _ = reloaded.open_vault(vault_str, false).expect("reopen vault");
+    assert!(reloaded
+        .require_plugin_host_permission("files-host", PluginPermission::SystemFsWrite)
+        .is_ok());
+
+    // Mutating plugin code invalidates pinned SHA-256 approval automatically on reload.
+    fs::write(
+        plugin_dir.join("ui").join("entry.js"),
+        "export function activate() { /* modified */ }\n",
+    )
+    .expect("tamper plugin ui entry");
+    let mut tampered = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = tampered
+        .configure_config_path(&config_file)
+        .expect("reload config after tamper");
+    let _ = tampered
+        .open_vault(vault_str, false)
+        .expect("reopen vault after tamper");
+    assert!(matches!(
+        tampered.require_plugin_host_permission("files-host", PluginPermission::SystemFsRead),
+        Err(CoreError::Plugin(
+            PluginError::HostPermissionApprovalRequired {
+                permission: "system_fs:read"
+            }
+        ))
+    ));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+fn verify_vault_v1_folder_move_and_delete(
+    core: &mut CoreApi,
+    vault_dir: &std::path::Path,
+    copied_entity_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        core.plugin_move_folder("ext-writer", "notes", "notes/nested"),
+        Err(CoreError::FolderMoveIntoSelf)
+    ));
+    let moved_folder = core.plugin_move_folder("ext-writer", "notes", "archive/moved-notes")?;
+    assert_eq!(moved_folder.old_relative_path, "notes");
+    assert_eq!(moved_folder.new_relative_path, "archive/moved-notes");
+    assert_eq!(moved_folder.moved_entity_count, 1);
+    assert_eq!(
+        core.get_entity(copied_entity_id)?.relative_path,
+        "archive/moved-notes/copied-doc.nom"
+    );
+
+    assert!(matches!(
+        core.plugin_delete_folder("ext-writer", "archive/moved-notes", false),
+        Err(CoreError::FolderNotEmpty)
+    ));
+    let deleted_folder = core.plugin_delete_folder("ext-writer", "archive/moved-notes", true)?;
+    assert_eq!(deleted_folder.relative_path, "archive/moved-notes");
+    assert_eq!(deleted_folder.deleted_entity_count, 1);
+    assert!(!vault_dir.join("archive").join("moved-notes").exists());
+    assert!(matches!(
+        core.get_entity(copied_entity_id),
+        Err(CoreError::EntityNotFound)
+    ));
+
+    let deleted_empty = core.plugin_delete_folder("ext-writer", "archive", false)?;
+    assert_eq!(deleted_empty.deleted_entity_count, 0);
+    assert!(!vault_dir.join("archive").exists());
+    Ok(())
+}
+
+#[test]
+fn vault_v1_metadata_and_plugin_copy_delete_move_mutations_enforce_file_write_and_index_sync() {
+    let (workspace, vault_dir, mut core) =
+        seed_move_permission_workspace("vault-v1-mutations").expect("seed workspace");
+    let _ = core
+        .set_allow_external_plugins(true)
+        .expect("enable external plugins");
+
+    let files = core.list_vault_files().expect("list vault files");
+    let pdf_entry = files
+        .iter()
+        .find(|entry| entry.relative_path == "notes/report.pdf")
+        .expect("report.pdf must be listed");
+    assert_eq!(pdf_entry.mime_type, "application/pdf");
+    assert!(!pdf_entry.is_hidden);
+    assert!(pdf_entry.modified_at_ms.is_some());
+
+    let first_nom = files
+        .iter()
+        .find(|entry| entry.is_nom && entry.entity_id.is_some())
+        .expect("seeded .nom entity must be listed");
+    let original_nom_path = first_nom.relative_path.clone();
+    let original_entity_id = first_nom.entity_id.clone().expect("seeded .nom entity id");
+
+    assert!(matches!(
+        core.plugin_copy_vault_file("ext-reader", "notes/report.pdf", "archive/report-copy.pdf"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "file:write"
+        }))
+    ));
+    assert!(matches!(
+        core.plugin_delete_vault_file("ext-reader", "notes/scratch.txt"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "file:write"
+        }))
+    ));
+    assert!(matches!(
+        core.plugin_delete_folder("ext-reader", "archive", false),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "file:write"
+        }))
+    ));
+    assert!(matches!(
+        core.plugin_move_folder("ext-reader", "notes", "archive/notes"),
+        Err(CoreError::Plugin(PluginError::PermissionDenied {
+            permission: "file:write"
+        }))
+    ));
+
+    let copied_pdf = core
+        .plugin_copy_vault_file("ext-writer", "notes/report.pdf", "archive/report-copy.pdf")
+        .expect("file:write plugin must copy binary vault file");
+    assert_eq!(copied_pdf.relative_path, "archive/report-copy.pdf");
+    assert_eq!(copied_pdf.mime_type, "application/pdf");
+    assert!(vault_dir.join("notes").join("report.pdf").is_file());
+    assert!(vault_dir.join("archive").join("report-copy.pdf").is_file());
+
+    let copied_nom = core
+        .plugin_copy_vault_file("ext-writer", &original_nom_path, "notes/copied-doc.nom")
+        .expect("file:write plugin must copy .nom file with fresh entity id");
+    let copied_entity_id = copied_nom
+        .entity_id
+        .clone()
+        .expect("copied .nom file must have an entity id");
+    assert_ne!(copied_entity_id, original_entity_id);
+    assert_eq!(
+        core.get_entity(&copied_entity_id)
+            .expect("copied entity must be indexed")
+            .relative_path,
+        "notes/copied-doc.nom"
+    );
+    assert!(matches!(
+        core.plugin_copy_vault_file("ext-writer", "notes/report.pdf", "archive/report-copy.pdf"),
+        Err(CoreError::TargetPathExists)
+    ));
+
+    let _ = core
+        .plugin_delete_vault_file("ext-writer", "archive/report-copy.pdf")
+        .expect("delete non-.nom file");
+    assert!(!vault_dir.join("archive").join("report-copy.pdf").exists());
+
+    verify_vault_v1_folder_move_and_delete(&mut core, &vault_dir, &copied_entity_id)
+        .expect("folder move and delete verification must succeed");
+    let _ = fs::remove_dir_all(&workspace);
+}

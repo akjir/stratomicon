@@ -8,6 +8,13 @@
 
 import { createShellIcon } from "./shell_icons.js";
 
+const HOST_PERMISSION_LABELS = new Map([
+    ["os:launch", "Launch apps and terminal (os:launch)"],
+    ["system_fs:read", "Read host filesystem (system_fs:read)"],
+    ["system_fs:trash", "Move to and manage OS Trash (system_fs:trash)"],
+    ["system_fs:write", "Modify host filesystem (system_fs:write)"],
+]);
+
 const INTERACTIVE_CARD_TAGS = new Set(["A", "BUTTON", "INPUT", "LABEL", "SELECT", "TEXTAREA"]);
 
 const RISK_BADGE_CLASSES = new Map([
@@ -56,7 +63,7 @@ const WASM_MODE_LABELS = new Map([
  * Renders the unified Plugins settings pane with top policy switches, search bar, and expandable rows.
  * @param {HTMLElement} container Target panel container.
  * @param {Array<PluginDescriptor>} plugins Plugin descriptor DTOs returned by `listPlugins`.
- * @param {{ allowExternalPlugins?: boolean, expandedPluginIds?: Set<string>, externalPluginsPath?: string | null, globalWasmEnabled: boolean, onOpenPluginSettings?: (tabId: string) => void, onSearchChange?: (query: string) => void, onToggleAllowExternal?: (allowed: boolean) => void, onToggleExpanded?: (pluginId: string, expanded: boolean) => void, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onToggleGlobalWasm: (enabled: boolean) => void, onTogglePluginEnabled?: (pluginId: string, enabled: boolean) => void, pluginSettingsTabIds?: Map<string, string>, searchQuery?: string }} options Interaction callbacks and policy state.
+ * @param {{ allowExternalPlugins?: boolean, expandedPluginIds?: Set<string>, externalPluginsPath?: string | null, globalWasmEnabled: boolean, onOpenPluginSettings?: (tabId: string) => void, onSearchChange?: (query: string) => void, onSetHostPermissions?: (pluginId: string, permissions: Array<string>) => void, onToggleAllowExternal?: (allowed: boolean) => void, onToggleExpanded?: (pluginId: string, expanded: boolean) => void, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onToggleGlobalWasm: (enabled: boolean) => void, onTogglePluginEnabled?: (pluginId: string, enabled: boolean) => void, pluginSettingsTabIds?: Map<string, string>, searchQuery?: string }} options Interaction callbacks and policy state.
  */
 export function renderPluginsOverview(container, plugins, options) {
     const documentObject = container.ownerDocument;
@@ -133,6 +140,7 @@ export function renderPluginsOverview(container, plugins, options) {
         allowExternalPlugins,
         expandedPluginIds,
         onOpenPluginSettings,
+        onSetHostPermissions: options.onSetHostPermissions ?? null,
         onToggleExpanded: options.onToggleExpanded ?? null,
         onToggleExternalApproval: options.onToggleExternalApproval,
         onTogglePluginEnabled: options.onTogglePluginEnabled ?? null,
@@ -182,7 +190,7 @@ function appendDetailRow(documentObject, gridElement, label, value, monospace = 
  * Builds one compact, background-clickable expandable plugin card row.
  * @param {Document} documentObject DOM document factory.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
- * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, settingsTabId: string | null }} cardOptions Card state and callbacks.
+ * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onSetHostPermissions: ((pluginId: string, permissions: Array<string>) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, settingsTabId: string | null }} cardOptions Card state and callbacks.
  * @returns {HTMLElement}
  */
 function buildPluginRowCard(documentObject, plugin, cardOptions) {
@@ -226,6 +234,11 @@ function buildPluginRowCard(documentObject, plugin, cardOptions) {
             STATUS_BADGE_CLASSES.get(plugin.status) ?? "plugin-badge plugin-badge-muted";
         statusHint.textContent = SUMMARY_HINT_LABELS.get(plugin.status);
         titleLine.appendChild(statusHint);
+    } else if (hasPendingHostPermissions(plugin)) {
+        const hostHint = documentObject.createElement("span");
+        hostHint.className = "plugin-badge plugin-badge-pending";
+        hostHint.textContent = "Pending host approval";
+        titleLine.appendChild(hostHint);
     }
     mainColumn.appendChild(titleLine);
 
@@ -346,6 +359,18 @@ function buildPluginRowCard(documentObject, plugin, cardOptions) {
         appendDetailRow(documentObject, detailGrid, "Permissions", permissions.join(", "), true);
     }
 
+    const declaredHostPermissions = collectDeclaredHostPermissions(plugin);
+    const approvedHostPermissions = Array.isArray(plugin.approvedHostPermissions)
+        ? plugin.approvedHostPermissions.filter((perm) => declaredHostPermissions.includes(perm))
+        : [];
+    if (declaredHostPermissions.length > 0) {
+        const hostSummary =
+            approvedHostPermissions.length > 0
+                ? `Approved: ${approvedHostPermissions.join(", ")}`
+                : "Not approved (Vault mode only)";
+        appendDetailRow(documentObject, detailGrid, "Host access", hostSummary, true);
+    }
+
     const extensions = collectHandlerExtensions(plugin.fileHandlers);
     if (extensions.length > 0) {
         appendDetailRow(documentObject, detailGrid, "Handles", extensions.join(", "), true);
@@ -392,6 +417,24 @@ function buildPluginRowCard(documentObject, plugin, cardOptions) {
         });
         actionRow.appendChild(wasmButton);
         details.appendChild(actionRow);
+    }
+
+    const canManageHostPermissions =
+        declaredHostPermissions.length > 0 &&
+        typeof cardOptions.onSetHostPermissions === "function" &&
+        (plugin.origin === "core" ||
+            (cardOptions.allowExternalPlugins &&
+                plugin.status !== "disabled_by_external_policy"));
+    if (canManageHostPermissions) {
+        details.appendChild(
+            buildHostPermissionsSection(
+                documentObject,
+                plugin.id,
+                declaredHostPermissions,
+                approvedHostPermissions,
+                cardOptions.onSetHostPermissions
+            )
+        );
     }
 
     card.appendChild(details);
@@ -530,6 +573,114 @@ function buildToggleSwitch(documentObject, switchSpec) {
     });
 
     return button;
+}
+
+/**
+ * Builds the hash-pinned desktop host-permission approval controls (`Approve host access` / `Revoke`
+ * plus granular per-permission switches) for a plugin declaring `system_fs:*` or `os:launch`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} pluginId Plugin identifier.
+ * @param {Array<string>} declaredHostPermissions Declared host permissions from `plugin.nom`.
+ * @param {Array<string>} approvedHostPermissions Currently approved host permissions.
+ * @param {(pluginId: string, permissions: Array<string>) => void} onSetHostPermissions Update callback.
+ * @returns {HTMLDivElement}
+ */
+function buildHostPermissionsSection(
+    documentObject,
+    pluginId,
+    declaredHostPermissions,
+    approvedHostPermissions,
+    onSetHostPermissions
+) {
+    const approvedSet = new Set(approvedHostPermissions);
+    const allApproved = declaredHostPermissions.every((permission) => approvedSet.has(permission));
+
+    const wrapper = documentObject.createElement("div");
+    wrapper.className = "plugin-host-permissions-box";
+    wrapper.setAttribute("data-no-expand", "true");
+
+    const toggleList = documentObject.createElement("div");
+    toggleList.className = "plugin-host-permissions-list";
+    for (const permission of declaredHostPermissions) {
+        const label = documentObject.createElement("label");
+        label.className = "plugin-host-permission-toggle";
+
+        const checkbox = documentObject.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = approvedSet.has(permission);
+        checkbox.setAttribute("data-action", "toggle-host-permission");
+        checkbox.setAttribute("data-plugin-id", pluginId);
+        checkbox.setAttribute("data-permission", permission);
+        checkbox.addEventListener("change", (event) => {
+            event.stopPropagation();
+            const nextSet = new Set(approvedHostPermissions);
+            if (checkbox.checked) {
+                nextSet.add(permission);
+                if (permission === "system_fs:write" && declaredHostPermissions.includes("system_fs:read")) {
+                    nextSet.add("system_fs:read");
+                }
+            } else {
+                nextSet.delete(permission);
+                if (permission === "system_fs:read") {
+                    nextSet.delete("system_fs:write");
+                }
+            }
+            onSetHostPermissions(pluginId, [...nextSet].sort());
+        });
+
+        const caption = documentObject.createElement("span");
+        caption.textContent = HOST_PERMISSION_LABELS.get(permission) ?? permission;
+        label.append(checkbox, caption);
+        toggleList.appendChild(label);
+    }
+    wrapper.appendChild(toggleList);
+
+    const actionRow = documentObject.createElement("div");
+    actionRow.className = "plugin-detail-actions";
+    const actionButton = documentObject.createElement("button");
+    actionButton.type = "button";
+    actionButton.className = allApproved ? "btn btn-subtle btn-xs" : "btn btn-primary btn-xs";
+    actionButton.setAttribute(
+        "data-action",
+        allApproved ? "revoke-host-permissions" : "approve-host-permissions"
+    );
+    actionButton.setAttribute("data-plugin-id", pluginId);
+    actionButton.textContent = allApproved ? "Revoke host access" : "Approve host access";
+    actionButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onSetHostPermissions(pluginId, allApproved ? [] : [...declaredHostPermissions]);
+    });
+    actionRow.appendChild(actionButton);
+    wrapper.appendChild(actionRow);
+    return wrapper;
+}
+
+/**
+ * Collects declared desktop host permissions (`system_fs:*`, `os:launch`) in canonical order.
+ * @param {PluginDescriptor} plugin Plugin descriptor DTO.
+ * @returns {Array<string>}
+ */
+function collectDeclaredHostPermissions(plugin) {
+    const permissions = Array.isArray(plugin.permissions) ? plugin.permissions : [];
+    return permissions
+        .filter((permission) => HOST_PERMISSION_LABELS.has(permission))
+        .sort();
+}
+
+/**
+ * Returns true when an active plugin declares host-privileged permissions that are not all approved.
+ * @param {PluginDescriptor} plugin Plugin descriptor DTO.
+ * @returns {boolean}
+ */
+function hasPendingHostPermissions(plugin) {
+    const declared = collectDeclaredHostPermissions(plugin);
+    if (declared.length === 0 || !isPluginEffectiveActive(plugin)) {
+        return false;
+    }
+    const approved = new Set(
+        Array.isArray(plugin.approvedHostPermissions) ? plugin.approvedHostPermissions : []
+    );
+    return declared.some((permission) => !approved.has(permission));
 }
 
 /**
@@ -679,7 +830,7 @@ function matchesPluginSearch(plugin, normalizedQuery) {
  * @param {HTMLElement} rowList Target list container.
  * @param {Array<PluginDescriptor>} sortedPlugins Alphabetically sorted plugin descriptors.
  * @param {string} rawQuery Raw search input text.
- * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginSettingsTabIds: Map<string, string> | null }} rowOptions Shared card options and callbacks.
+ * @param {{ allowExternalPlugins: boolean, expandedPluginIds: Set<string>, onOpenPluginSettings: ((tabId: string) => void) | null, onSetHostPermissions: ((pluginId: string, permissions: Array<string>) => void) | null, onToggleExpanded: ((pluginId: string, expanded: boolean) => void) | null, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onTogglePluginEnabled: ((pluginId: string, enabled: boolean) => void) | null, pluginSettingsTabIds: Map<string, string> | null }} rowOptions Shared card options and callbacks.
  */
 function renderPluginRows(rowList, sortedPlugins, rawQuery, rowOptions) {
     const documentObject = rowList.ownerDocument;
@@ -711,6 +862,7 @@ function renderPluginRows(rowList, sortedPlugins, rawQuery, rowOptions) {
                 allowExternalPlugins: rowOptions.allowExternalPlugins,
                 expandedPluginIds: rowOptions.expandedPluginIds,
                 onOpenPluginSettings: rowOptions.onOpenPluginSettings,
+                onSetHostPermissions: rowOptions.onSetHostPermissions,
                 onToggleExpanded: rowOptions.onToggleExpanded,
                 onToggleExternalApproval: rowOptions.onToggleExternalApproval,
                 onTogglePluginEnabled: rowOptions.onTogglePluginEnabled,

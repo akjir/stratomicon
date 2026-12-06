@@ -47,6 +47,14 @@ struct SetPluginEnabledBody {
     plugin_id: String,
 }
 
+/// Request wrapper for `POST /api/plugins/host-permissions`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetPluginHostPermissionsBody {
+    permissions: Vec<String>,
+    plugin_id: String,
+}
+
 /// Request wrapper for `POST /api/plugins/wasm-approval`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +76,10 @@ pub(super) fn router() -> Router<ServerState> {
         .route(
             "/api/plugins/wasm-enabled",
             post(handle_set_global_wasm_enabled),
+        )
+        .route(
+            "/api/plugins/host-permissions",
+            post(handle_set_plugin_host_permissions),
         )
         .route(
             "/api/plugins/wasm-approval",
@@ -150,6 +162,17 @@ async fn handle_set_plugin_enabled(
     let payload: SetPluginEnabledBody = super::parse_json_body(&body)?;
     let descriptor = state.set_plugin_enabled(&payload.plugin_id, payload.enabled)?;
     super::log_debug("plugin", "Handled POST /api/plugins/enabled.");
+    Ok(Json(descriptor).into_response())
+}
+
+/// Handles `POST /api/plugins/host-permissions`.
+async fn handle_set_plugin_host_permissions(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Result<Response, ServerError> {
+    let payload: SetPluginHostPermissionsBody = super::parse_json_body(&body)?;
+    let descriptor = state.set_plugin_host_permissions(&payload.plugin_id, &payload.permissions)?;
+    super::log_debug("plugin", "Handled POST /api/plugins/host-permissions.");
     Ok(Json(descriptor).into_response())
 }
 

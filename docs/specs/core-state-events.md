@@ -71,9 +71,11 @@ Every committed mutation tags its event envelope with a `MutationSource`:
   - `entity_moved`: `{ entityId, oldRelativePath, newRelativePath }`
   - `entity_deleted`: `{ entityId, relativePath }`
   - `folder_created`: `{ relativePath }`
+  - `folder_deleted`: `{ relativePath }`
   - `folder_renamed`: `{ oldRelativePath, newRelativePath }`
   - `vault_file_changed`: `{ relativePath, changeKind }` (`created` | `modified` | `deleted`)
   - `vault_file_moved`: `{ oldRelativePath, newRelativePath }`
+  - `system_fs_changed`: `{ watchId, path, changeKind }` (`created` | `modified` | `deleted` | `renamed`, emitted by desktop `context.systemFs.watchDirectory` watchers)
   - `index_rebuilt`: `{ stats }`
   - `config_changed`: `{ scope, keys }`
   - `plugins_changed`: `{}`
@@ -111,7 +113,7 @@ Both transports deliver identical normalized `CoreEventEnvelope` payloads throug
   - On `vault_registry_changed`: refreshes the Vault switcher popover and Manage vaults modal.
   - On `config_changed`: applies live shell preference updates (`global.theme`, `global.language`, `app.left_panel_open`, `app.right_panel_open`, `app.window_frame`, `server.*`).
   - On `plugins_changed`: refreshes plugin descriptors, reconciles active UI plugins, and emits `plugins:changed` with `{ plugins }`.
-  - Forwards every envelope onto the shell bus under `core:event` and specific topics (`core:entity:created`, `core:entity:updated`, `core:entity:moved`, `core:entity:deleted`, `core:folder:created`, `core:folder:renamed`, `core:file:changed`, `core:file:moved`, `core:index:rebuilt`, `core:config:changed`, `core:plugins:changed`, `core:logs:updated`, `core:logs:cleared`, `core:vault:closed`, `core:vault:opened`, `core:resync`).
+  - Forwards every envelope onto the shell bus under `core:event` and specific topics (`core:entity:created`, `core:entity:updated`, `core:entity:moved`, `core:entity:deleted`, `core:folder:created`, `core:folder:deleted`, `core:folder:renamed`, `core:file:changed`, `core:file:moved`, `core:fs:changed`, `core:index:rebuilt`, `core:config:changed`, `core:plugins:changed`, `core:logs:updated`, `core:logs:cleared`, `core:vault:closed`, `core:vault:opened`, `core:resync`).
 - **Core Base Plugin (`plugins/core/app-base/`):**
   - Subscribes to `core:*` vault, entity, folder, file, index, plugins, and resync events.
   - Coalesces burst updates (short debounce) to refresh the file tree, search panel, backlinks, outgoing links, outline, active `ActiveSchema`, and status bar stats without DOM thrashing.

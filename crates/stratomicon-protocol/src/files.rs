@@ -5,12 +5,34 @@
 
 use serde::Serialize;
 use stratomicon_core::{
-    FileDispatchResult, FileHandlerPluginOption, FileHandlerPreferenceEntry, FileHandlerSpec,
-    MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder, ResolvedSyncRules,
-    VaultBinaryFile, VaultFileEntry,
+    DeletedFolder, FileDispatchResult, FileHandlerPluginOption, FileHandlerPreferenceEntry,
+    FileHandlerSpec, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
+    ResolvedSyncRules, VaultBinaryFile, VaultFileEntry,
 };
 
 use crate::entities::{EntityDetailDto, NomDiagnosticDto};
+
+/// Serializable outcome DTO returned after deleting a folder inside the open vault.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedFolderDto {
+    /// Number of indexed `.nom` entities removed from `SQLite` inside the deleted subtree.
+    pub deleted_entity_count: usize,
+    /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
+    pub folders: Vec<String>,
+    /// Normalized relative folder path removed from disk.
+    pub relative_path: String,
+}
+
+impl From<DeletedFolder> for DeletedFolderDto {
+    fn from(deleted: DeletedFolder) -> Self {
+        Self {
+            deleted_entity_count: deleted.deleted_entity_count,
+            folders: deleted.folders,
+            relative_path: deleted.relative_path,
+        }
+    }
+}
 
 /// Serializable active plugin handler choice for a known file extension.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -386,14 +408,22 @@ impl From<VaultBinaryFile> for VaultBinaryFileDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultFileEntryDto {
+    /// Optional file creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: Option<i64>,
     /// Root `<entity_directive>` when this entry is an indexed `.nom` file.
     pub entity_directive: Option<String>,
     /// Stable 10-character Base62 entity ID when this entry is an indexed `.nom` file.
     pub entity_id: Option<String>,
     /// Base file name without folder prefix.
     pub file_name: String,
+    /// True when any relative path segment starts with `.`.
+    pub is_hidden: bool,
     /// True when the file ends with `.nom`.
     pub is_nom: bool,
+    /// Inferred MIME content type.
+    pub mime_type: String,
+    /// Optional last modification timestamp in Unix epoch milliseconds.
+    pub modified_at_ms: Option<i64>,
     /// Normalized relative vault path.
     pub relative_path: String,
     /// File size in bytes on disk.
@@ -403,10 +433,14 @@ pub struct VaultFileEntryDto {
 impl From<VaultFileEntry> for VaultFileEntryDto {
     fn from(entry: VaultFileEntry) -> Self {
         Self {
+            created_at_ms: entry.created_at_ms,
             entity_directive: entry.entity_directive,
             entity_id: entry.entity_id,
             file_name: entry.file_name,
+            is_hidden: entry.is_hidden,
             is_nom: entry.is_nom,
+            mime_type: entry.mime_type,
+            modified_at_ms: entry.modified_at_ms,
             relative_path: entry.relative_path,
             size_bytes: entry.size_bytes,
         }

@@ -13,6 +13,7 @@ use stratomicon_library::{
     generate_entity_id, generate_unique_block_id, generate_unique_entity_id, is_valid_entity_id,
     is_valid_sha256_hex, NomUtcTimestamp,
 };
+use stratomicon_plugin::PluginPermission;
 
 use crate::config_types::{
     ConfigDocument, ConfigScope, ConfigValue, MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS,
@@ -87,8 +88,14 @@ impl ConfigTier {
 /// Persisted per-plugin policy record inside `plugins` -> `plugin <plugin_id> { ... }`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct StoredPluginPolicy {
+    /// Sorted list of explicitly approved desktop host permissions (`system_fs:*`, `os:launch`).
+    pub(crate) approved_permissions: Vec<String>,
     /// Explicit enablement flag (`Some(false)` disables; `None` or `Some(true)` enables).
     pub(crate) enabled: Option<bool>,
+    /// Optional UTC timestamp when desktop host permissions were approved.
+    pub(crate) permissions_approved_at: Option<NomUtcTimestamp>,
+    /// Optional 64-char lowercase SHA-256 hex digest pinned when desktop host permissions were approved.
+    pub(crate) permissions_sha256: Option<String>,
     /// True when external WASM execution was explicitly approved by the user.
     pub(crate) wasm_approved: bool,
     /// Optional UTC timestamp when `wasm_approved` was granted.
@@ -970,10 +977,48 @@ fn build_plugin_policy_sub_block(
     policy: &StoredPluginPolicy,
 ) -> Option<BlockNode> {
     let is_disabled = policy.enabled == Some(false);
-    if !is_disabled && !policy.wasm_approved {
+    let has_host_approvals = !policy.approved_permissions.is_empty();
+    if !is_disabled && !policy.wasm_approved && !has_host_approvals {
         return None;
     }
-    let mut children = Vec::with_capacity(4);
+    let mut children = Vec::with_capacity(7);
+    if has_host_approvals {
+        let mut unique_tokens = BTreeSet::new();
+        for token in &policy.approved_permissions {
+            if PluginPermission::from_str_name(token)
+                .is_some_and(PluginPermission::is_host_privileged)
+            {
+                unique_tokens.insert(token.clone());
+            }
+        }
+        if !unique_tokens.is_empty() {
+            children.push(BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: unique_tokens
+                    .into_iter()
+                    .map(ArgumentToken::BareWord)
+                    .collect(),
+                name: "approved_permissions".to_owned(),
+                span: None,
+            }));
+            if let Some(approved_at) = policy.permissions_approved_at {
+                children.push(BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
+                    name: "permissions_approved_at".to_owned(),
+                    span: None,
+                }));
+            }
+            if let Some(ref digest) = policy.permissions_sha256 {
+                children.push(BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::QuotedString(digest.clone())],
+                    name: "permissions_sha256".to_owned(),
+                    span: None,
+                }));
+            }
+        }
+    }
     if let Some(enabled) = policy.enabled {
         children.push(BlockMember::Field(FieldNode {
             argument_spans: Vec::new(),
@@ -1005,6 +1050,9 @@ fn build_plugin_policy_sub_block(
                 span: None,
             }));
         }
+    }
+    if children.is_empty() {
+        return None;
     }
     Some(BlockNode {
         children,
@@ -1042,10 +1090,35 @@ fn apply_plugin_sub_block_fields(sub: &BlockNode, entry: &mut StoredPluginPolicy
             continue;
         };
         match field.name.as_str() {
+            "approved_permissions" => {
+                let mut collected = BTreeSet::new();
+                for arg in &field.arguments {
+                    if let ArgumentToken::BareWord(raw) = arg {
+                        if PluginPermission::from_str_name(raw)
+                            .is_some_and(PluginPermission::is_host_privileged)
+                        {
+                            collected.insert(raw.clone());
+                        }
+                    }
+                }
+                entry.approved_permissions = collected.into_iter().collect();
+            }
             "enabled" => {
                 if let ArgumentToken::BareWord(raw) = first {
                     if let Ok(flag) = raw.parse::<bool>() {
                         entry.enabled = Some(flag);
+                    }
+                }
+            }
+            "permissions_approved_at" => {
+                if let ArgumentToken::BareWord(raw) = first {
+                    entry.permissions_approved_at = NomUtcTimestamp::parse_strict(raw);
+                }
+            }
+            "permissions_sha256" => {
+                if let ArgumentToken::QuotedString(hex) = first {
+                    if is_valid_sha256_hex(hex) {
+                        entry.permissions_sha256 = Some(hex.clone());
                     }
                 }
             }

@@ -50,7 +50,8 @@ pub use crate::sha256::{
     SHA256_DIGEST_BYTES, SHA256_HEX_LEN,
 };
 pub use crate::time::{
-    civil_from_days, days_from_civil, is_valid_nom_date, parse_utc_date_days, NomUtcTimestamp,
-    UtcTimestamp, NOM_DATE_LEN, NOM_UTC_TIMESTAMP_LEN, SECONDS_PER_DAY,
+    civil_from_days, days_from_civil, is_valid_nom_date, parse_utc_date_days,
+    system_time_to_unix_ms, NomUtcTimestamp, UtcTimestamp, NOM_DATE_LEN, NOM_UTC_TIMESTAMP_LEN,
+    SECONDS_PER_DAY,
 };
 pub use crate::uri::{is_truthy_env_flag, percent_decode_utf8, truncate_utf8, PercentDecodeError};

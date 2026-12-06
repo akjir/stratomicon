@@ -15,6 +15,8 @@ use stratomicon_core::{
 pub struct PluginDescriptorDto {
     /// True when the plugin is currently active under user preference and trust policy.
     pub active: bool,
+    /// Declared desktop host-privileged permissions currently approved under hash-pinned policy.
+    pub approved_host_permissions: Vec<&'static str>,
     /// Declared `.nom` Top-Level Block Web Component handlers (`STRAT-PLUGIN 0.3.0`).
     pub block_handlers: Vec<BlockHandlerSpec>,
     /// Declared `STRAT-CONFIG 0.8.0` configuration sections and tier policies.
@@ -27,6 +29,8 @@ pub struct PluginDescriptorDto {
     pub entity_handlers: Vec<EntityHandlerSpec>,
     /// Declared file handlers.
     pub file_handlers: Vec<FileHandlerSpec>,
+    /// Desktop host-privileged permissions declared by `plugin.nom` (`system_fs:*`, `os:launch`).
+    pub host_permissions_declared: Vec<&'static str>,
     /// Stable lowercase plugin identifier.
     pub id: String,
     /// Human-readable display name.
@@ -41,10 +45,10 @@ pub struct PluginDescriptorDto {
     pub permissions: Vec<&'static str>,
     /// True when this bundled Core plugin is mandatory and always active.
     pub required: bool,
-    /// Risk category identifier (`declarative_only`, `inspectable_script`, or `opaque_wasm`).
+    /// Risk category identifier (`declarative_only`, `inspectable_script`, `opaque_wasm`, `host_access`, or `opaque_wasm_and_host_access`).
     pub risk_category: String,
-    /// Sentence-case UI badge label (`Low`, `Medium`, or `High (WASM)`).
-    pub risk_label: &'static str,
+    /// Sentence-case UI badge label (`Low`, `Medium`, `High (WASM)`, `High (Host access)`, or `High (WASM + Host)`).
+    pub risk_label: String,
     /// Lowercase risk level identifier (`low`, `medium`, or `high`).
     pub risk_level: &'static str,
     /// Declared `STRAT-RULESET 0.5.0` `.nom` files bundled with this plugin.
@@ -79,12 +83,22 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
     fn from(descriptor: PluginDescriptor) -> Self {
         Self {
             active: descriptor.active,
+            approved_host_permissions: descriptor
+                .approved_host_permissions
+                .into_iter()
+                .map(PluginPermission::as_str)
+                .collect(),
             block_handlers: descriptor.block_handlers,
             config_sections: descriptor.config_sections,
             description: descriptor.description,
             enabled: descriptor.enabled,
             entity_handlers: descriptor.entity_handlers,
             file_handlers: descriptor.file_handlers,
+            host_permissions_declared: descriptor
+                .host_permissions_declared
+                .into_iter()
+                .map(PluginPermission::as_str)
+                .collect(),
             id: descriptor.id,
             name: descriptor.name,
             origin: descriptor.origin.as_str(),
@@ -97,7 +111,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
                 .collect(),
             required: descriptor.required,
             risk_category: descriptor.risk_category,
-            risk_label: descriptor.risk_level.display_label(),
+            risk_label: descriptor.risk_label,
             risk_level: descriptor.risk_level.as_str(),
             rulesets: descriptor.rulesets,
             status: descriptor.status.as_str(),

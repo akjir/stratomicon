@@ -283,6 +283,9 @@ export function createShellSettingsController(options) {
             onSearchChange: (query) => {
                 state.searchQuery = query;
             },
+            onSetHostPermissions: (pluginId, permissions) => {
+                void handleSetPluginHostPermissions(pluginId, permissions);
+            },
             onToggleAllowExternal: (allowed) => {
                 if (allowed) {
                     openExternalPluginsWarning();
@@ -345,6 +348,29 @@ export function createShellSettingsController(options) {
         } catch (error) {
             state.allowExternalPlugins = previous;
             renderPlugins();
+            onNotify(formatSettingsError(error), "error");
+        }
+    };
+
+    const handleSetPluginHostPermissions = async (pluginId, permissions) => {
+        if (!state.transport || typeof state.transport.setPluginHostPermissions !== "function") {
+            return;
+        }
+        try {
+            const updated = await state.transport.setPluginHostPermissions(pluginId, permissions);
+            await refreshPluginsList();
+            const grantedCount = Array.isArray(updated.approvedHostPermissions)
+                ? updated.approvedHostPermissions.length
+                : 0;
+            onNotify(
+                grantedCount > 0
+                    ? `Updated host permissions for ${updated.name || pluginId}.`
+                    : `Revoked host permissions for ${updated.name || pluginId}.`,
+                "info"
+            );
+            await onPluginsChanged(state.plugins);
+        } catch (error) {
+            await refreshPluginsList();
             onNotify(formatSettingsError(error), "error");
         }
     };

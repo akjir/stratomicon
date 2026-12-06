@@ -8,6 +8,7 @@ pub(crate) mod entities;
 pub(crate) mod files;
 pub(crate) mod platform_window;
 pub(crate) mod plugins;
+pub(crate) mod system_fs;
 pub(crate) mod vault;
 
 use std::env;

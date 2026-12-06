@@ -125,7 +125,7 @@ A conforming `plugin.nom` file MUST satisfy all `NOM Base 1.0.0` rules (`NOM-COM
 | `origin` | `1..=1` (Required) | 1 `BareWord` | Exact `core` or `external`. Missing field fails with `ManifestMissingField("origin")`; wrong arity, wrong token form, or other value fails with `ManifestInvalidValue`. Verified against loader provenance (`STRAT-PLUGIN-009`). |
 | `description` | `0..=1` (Optional) | 1 `QuotedString` | Concise factual English description (`1..=512` Unicode scalars when present; empty `""` or wrong form fails with `ManifestInvalidValue`; `> 512` scalars fails with `ManifestLimitExceeded`). Defaults to empty string in descriptors when omitted. |
 | `required` | `0..=1` (Optional) | 1 `BareWord` (`bool`) | Exact `true` or `false` (default `false`). Marks a bundled Core plugin as mandatory and always active. Declaring `required true` (or any other Core-only feature: `ui_slot.region == ribbon_bottom`, `vault_seed`, `log:read`, `log:manage`) with `origin external` MUST fail immediately with `OriginMismatch`; declaring `required true` with `wasm { mode required }` MUST fail with `ManifestInvalidValue`. |
-| `permissions` | `0..=1` (Optional) | `1..=16` unique `BareWord`s | Capability tokens drawn strictly from `config:read`, `config:write`, `file:read`, `file:write`, `log:manage`, `log:read`, `sync:rules`, `wasm:execute`. Omit field when requesting zero permissions (`NOM-GRAM-001`). Enforce `len <= MAX_MANIFEST_PERMISSIONS` (`16`, `ManifestLimitExceeded`) before validating tokens; duplicate or unknown tokens or quoted forms fail with `ManifestInvalidValue`. |
+| `permissions` | `0..=1` (Optional) | `1..=16` unique `BareWord`s | Capability tokens drawn strictly from `config:read`, `config:write`, `file:read`, `file:write`, `log:manage`, `log:read`, `os:launch`, `sync:rules`, `system_fs:read`, `system_fs:trash`, `system_fs:write`, `wasm:execute`. Omit field when requesting zero permissions (`NOM-GRAM-001`). Enforce `len <= MAX_MANIFEST_PERMISSIONS` (`16`, `ManifestLimitExceeded`) before validating tokens; duplicate or unknown tokens or quoted forms fail with `ManifestInvalidValue`. |
 
 ### 2.2 Top-Level Manifest Blocks (`STRAT-PLUGIN-005`)
 
@@ -350,11 +350,13 @@ Stratomicon computes one deterministic, format-independent SHA-256 digest in zer
 
 Every loaded plugin MUST classify automatically into one of three risk levels derived strictly from its manifest:
 
-| `RiskLevel` | Category (`risk_category`) | UI Label | Condition |
+| `RiskLevel` | Category (`risk_category`) | UI Label (`risk_label`) | Condition |
 | :--- | :--- | :--- | :--- |
-| `Low` | `declarative_only` | `Low` | No `wasm`, no `ui`, zero `ui_slot`, zero `entity_handler`, and zero `block_handler` blocks (covers pure `ruleset_file`, `config_section`, `file_handler`, `sync`, and Core `vault_seed` plugins). |
-| `Medium` | `inspectable_script` | `Medium` | Declares `ui` or at least one `ui_slot`, `entity_handler`, or `block_handler` block, without `wasm`. |
-| `High` | `opaque_wasm` | `High (WASM)` | Declares a `wasm` block. |
+| `Low` | `declarative_only` | `Low` | No `wasm`, no `ui`, zero `ui_slot`, zero `entity_handler`, zero `block_handler`, and zero host permissions (`system_fs:*`, `os:launch`). |
+| `Medium` | `inspectable_script` | `Medium` | Declares `ui` or at least one `ui_slot`, `entity_handler`, or `block_handler` block, without `wasm` or host permissions. |
+| `High` | `opaque_wasm` | `High (WASM)` | Declares a `wasm` block without host permissions (`system_fs:*`, `os:launch`). |
+| `High` | `host_access` | `High (Host access)` | Declares at least one desktop host permission (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`) without a `wasm` block. |
+| `High` | `opaque_wasm_and_host` | `High (WASM + Host)` | Declares both a `wasm` block and at least one desktop host permission (`system_fs:*`, `os:launch`). |
 
 Every plugin declaring `wasm` MUST declare `wasm.mode`:
 
@@ -375,14 +377,19 @@ Runtime plugin trust state persists strictly in `local_only` / `device_only` tie
    - Approving an external plugin records `wasm_approved true`, `wasm_sha256 "<64-char hex>"` pinning the exact canonical `stratomicon-plugin-sha256-v1` digest of the loaded external plugin package (`package_sha256`), and `wasm_approved_at <utc_timestamp>` (`STRAT-CONFIG-008`).
    - Pinning the full canonical package digest protects `plugin.nom`, UI scripts, `rulesets/*.nom`, AND the `.wasm` binary together: if ANY runtime file in an approved external plugin changes on disk or via sync, its computed `package_sha256` differs from `wasm_sha256`, and effective WASM approval MUST evaluate to `false` (`PendingWasmApproval`) using constant-time digest comparison until the user explicitly re-approves the new package digest.
    - Every `PluginDescriptor` exposes an explicit `wasm_approved: bool` (`wasmApproved` on the wire) so UI controls never infer approval state from `status` alone.
-5. **Deterministic Lifecycle Evaluation Order:** Given `(plugin_id, origin, required, wasm_mode, has_wasm_permission, wasm_artifact_available)`, `PluginTrustPolicy::evaluate_lifecycle` MUST evaluate in exact order:
+5. **Hash-Pinned Per-Plugin Desktop Host-Permission Approval (`approved_permissions`, `permissions_sha256`, `permissions_approved_at`, `local_only`):**
+   - Desktop host capabilities (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`) NEVER activate silently from `plugin.nom` alone (for either Core or External plugins). Each plugin remains `active` in Vault mode (`context.systemFs` omits unapproved methods while `getCapabilities()` returns all-false without throwing) until the user explicitly approves one or more declared host permissions in Settings -> Plugins (`set_plugin_host_permissions`).
+   - Approving `system_fs:write` implies `system_fs:read` when `system_fs:read` is declared; revoking `system_fs:read` also revokes `system_fs:write`.
+   - Approval records `approved_permissions`, `permissions_sha256 "<64-char hex>"` pinning the exact canonical `stratomicon-plugin-sha256-v1` digest of the loaded plugin package (`package_sha256`), and `permissions_approved_at <utc_timestamp>` (`STRAT-CONFIG-008`). If ANY file inside the plugin package changes on disk or via sync, `package_sha256` differs from `permissions_sha256` and effective host approvals evaluate to empty until the user re-approves the new package digest.
+   - `PluginDescriptor` exposes `approved_host_permissions`, `host_permissions_declared`, and `risk_label` (`approvedHostPermissions`, `hostPermissionsDeclared`, `riskLabel` on the wire). Changing a plugin's approved host permissions reloads that UI plugin live and cancels/cleans up any revoked desktop directory watchers.
+6. **Deterministic Lifecycle Evaluation Order:** Given `(plugin_id, origin, required, wasm_mode, has_wasm_permission, wasm_artifact_available)`, `PluginTrustPolicy::evaluate_lifecycle` MUST evaluate in exact order:
    1. If `!required` and explicitly disabled -> `active = false`, `status = Disabled`.
    2. Else if `origin == External` and `!allow_external` -> `active = false`, `status = DisabledByExternalPolicy`.
    3. Else evaluate `wasm_access`:
       - `WasmMode::None` -> `active = true`, `status = Active`.
       - `WasmMode::Optional` -> `active = true`, `status = Active` (if `Allowed`), `PendingWasmApproval` (if external approval missing or hash-mismatched), or `ActiveWithoutWasm` (if global WASM off, artifact missing, or `wasm:execute` omitted).
       - `WasmMode::Required` -> `active = true, status = Active` (if `Allowed`); `active = false, status = PendingWasmApproval` (if `PendingApproval`); `active = false, status = DisabledByWasm` otherwise.
-6. **Atomic Reload Rollback:** Re-scanning external plugins (`prepare_external_plugins_reload`) stages and validates all candidates before mutating the active registry. If staging or `config.nom` persistence fails, in-memory trust policy, registered plugins, and active rulesets MUST remain unchanged.
+7. **Atomic Reload Rollback:** Re-scanning external plugins (`prepare_external_plugins_reload`) stages and validates all candidates before mutating the active registry. If staging or `config.nom` persistence fails, in-memory trust policy, registered plugins, and active rulesets MUST remain unchanged.
 
 ### 4.3 Capability Permissions and Defense-in-Depth Enforcement (`STRAT-PLUGIN-013`)
 
@@ -393,14 +400,18 @@ Every manifest permission MUST be enforced both in the Rust backend (`stratomico
 | `config:read` | Core or External | `plugin_get_config_*`, WASM `"config"` injection | `context.config.get` / `pluginGetConfig` | Read allowed `config.nom` scopes (`STRAT-CONFIG-010`: External limited to own `<plugin_id>_*` + public `global`/`editor`). |
 | `config:write` | Core or External | `plugin_set_config_option`, `plugin_remove_config_option`, WASM `"configMutations"` | `context.config.setOption` / `removeOption` | Mutate own `<plugin_id>_*` scope within `MAX_PLUGIN_CONFIG_BYTES` (plus host-authorized Core module owners `app-base` -> `editor`, `app-log` -> `logging`). |
 | `file:read` | Core or External | `plugin_read_vault_file_base64`, WASM `"fileBytesBase64"` injection | `openVaultFile`, `listEntities`, `getEntity`, `listVaultFiles`, `readVaultFileBase64`, `resolveVaultFileUrl`, `openFileExternally` | Read vault `.nom` entities, file listings, and non-`.nom` files. |
-| `file:write` | Core or External | `plugin_move_vault_file`, `plugin_rename_folder`, `plugin_save_raw_text_file` | `context.files.*`, entity/folder create/save/delete | Mutate vault files and folders inside the active vault root. |
+| `file:write` | Core or External | `plugin_copy_vault_file`, `plugin_delete_vault_file`, `plugin_delete_folder`, `plugin_move_folder`, `plugin_move_vault_file`, `plugin_rename_folder`, `plugin_save_raw_text_file` | `context.files.*`, entity/folder create/save/delete | Mutate vault files and folders inside the active vault root. |
+| `system_fs:read` | Core or External *(desktop Tauri IPC only; requires hash-pinned user approval)* | `CoreApi::require_plugin_host_permission` + `plugin_system_fs_{list_places,list_directory,stat_path,search_directory,list_recents,watch_directory,unwatch_directory,cancel_job}` | `context.systemFs.{listPlaces,listDirectory,statPath,searchDirectory,listRecents,watchDirectory,unwatchDirectory,cancelJob}` | Read desktop OS directories, metadata, search, OS recents, and live directory watches (emitting `core:fs:changed`). |
+| `system_fs:write` | Core or External *(desktop Tauri IPC only; requires hash-pinned user approval; implies `system_fs:read`)* | `CoreApi::require_plugin_host_permission` + `plugin_system_fs_{create_directory,create_file,rename_entry,move_entries,copy_entries,delete_permanently,compress_entries,set_executable}` | `context.systemFs.{createDirectory,createFile,renameEntry,moveEntries,copyEntries,deletePermanently,compressEntries,setExecutable}` | Create, rename, copy, move, permanently delete, archive (`.zip`/`.tar.gz`), and toggle POSIX executable bits on desktop OS paths. |
+| `system_fs:trash` | Core or External *(desktop Tauri IPC only; requires hash-pinned user approval)* | `CoreApi::require_plugin_host_permission` + `plugin_system_fs_{trash_entries,list_trash,restore_trash_entries,empty_trash}` | `context.systemFs.{trashEntries,listTrash,restoreTrashEntries,emptyTrash}` | Move desktop files/folders to OS Trash / Recycle Bin, list Trash entries, restore, and empty Trash. |
+| `os:launch` | Core or External *(desktop Tauri IPC only; requires hash-pinned user approval)* | `CoreApi::require_plugin_host_permission` + `plugin_system_fs_{list_open_with_apps,open_with_app,open_terminal}` | `context.systemFs.{listOpenWithApps,openWithApp,openTerminal}` | Enumerate OS applications, launch files with a selected app, and open a native terminal in a desktop directory. |
 | `sync:rules` | Core or External | `sync_rules_for`, `plugin_get_sync_rules_for`, `invoke_sync_hook` | `pluginGetSyncRulesFor` | Contribute and query file-type synchronization rules and invoke sync hooks. |
 | `wasm:execute` | Core or External *(External requires hash-pinned approval)* | `invoke_command`, `invoke_sync_hook`, `inspect_wasm_plugin_info` | `invokePluginCommand` (own `pluginId` pinned) | Execute declared sandboxed WASM commands and hooks. |
 | `log:read` | **Core-only** (`OriginMismatch` for External) | `plugin_get_logs` | `pluginGetLogs` | Read the full unified diagnostic log buffer. |
 | `log:manage` | **Core-only** (`OriginMismatch` for External) | `plugin_clear_logs` | `pluginClearLogs` | Clear memory log buffer and delete local daily log files. |
-| *(none required)* | Core or External | `record_plugin_log` (active plugin required, rate-limited, redacted) | `context.log.*` / `pluginLogEvent` | Emit structured diagnostic logs stamped strictly `PLUGIN:<own_id>`. |
+| *(none required)* | Core or External | `record_plugin_log` (active plugin required, rate-limited, redacted); `plugin_system_fs_get_capabilities` | `context.log.*` / `pluginLogEvent`; `context.systemFs.getCapabilities` | Emit structured diagnostic logs stamped strictly `PLUGIN:<own_id>` and query read-only desktop capability flags without throwing. |
 
-MCP interfaces MUST remain excluded from plugin enablement, external plugin opt-in, WASM policy/approval mutations, and file-handling overrides ([Server and MCP Specification](server-mcp.md)).
+`stratomicon-server` HTTP endpoints MUST NOT expose arbitrary host OS filesystem (`system_fs:*`) or OS process launch (`os:launch`) operations; desktop `context.systemFs` executes strictly over Tauri desktop IPC on Windows and Linux (returning `system_fs_unavailable` on Android and all-false capabilities in HTTP browser mode). MCP interfaces MUST remain excluded from plugin enablement, external plugin opt-in, WASM policy/approval mutations, host-permission approvals, `system_fs:*`, `os:launch`, and file-handling overrides ([Server and MCP Specification](server-mcp.md)).
 
 ## 5. Ecosystem Integration: Rulesets, Configuration, UI, Routing, Sync, and WASM
 
@@ -489,6 +500,7 @@ Layer 1 `plugin.nom` decoding errors preserve underlying [NOM Base Appendix A.1 
 | `CorePluginHashMismatch` | `core_plugin_hash_mismatch` | Core plugin package SHA-256 digest does not match compile-time whitelist. | `STRAT-PLUGIN-010` |
 | `CorePluginNotWhitelisted` | `core_plugin_not_whitelisted` | Core plugin candidate ID is absent from the verified Core whitelist. | `STRAT-PLUGIN-010` |
 | `DuplicatePluginId` | `duplicate_plugin_id` | Ambiguous winning package tie or external plugin colliding with an existing plugin ID. | `STRAT-PLUGIN-009` |
+| `HostPermissionApprovalRequired` | `host_permission_approval_required` | Active plugin declared a desktop host permission (`system_fs:*` or `os:launch`) lacking hash-pinned user approval. | `STRAT-PLUGIN-012`, `STRAT-PLUGIN-013` |
 | `InvalidArchive` | `invalid_plugin_archive` | `.nomp` ZIP violates subset, codec, symlink, case-collision, root `plugin.nom`, or CRC-32 rules. | `STRAT-PLUGIN-008` |
 | `InvalidCommandName` | `invalid_plugin_command` | Requested or declared WASM command/hook name is invalid or undeclared. | `STRAT-PLUGIN-005`, `STRAT-PLUGIN-017`, `STRAT-PLUGIN-018` |
 | `InvalidDirectiveNamespace` | `invalid_plugin_directive_namespace` | External `entity_handler` or `block_handler` `directive` does not start with `<plugin_id>_`. | `STRAT-PLUGIN-005`, `STRAT-PLUGIN-019` |
@@ -805,7 +817,7 @@ ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
             cardinality 0 1
             arg rest {
                 type enum
-                values config:read config:write file:read file:write log:manage log:read sync:rules wasm:execute
+                values config:read config:write file:read file:write log:manage log:read os:launch sync:rules system_fs:read system_fs:trash system_fs:write wasm:execute
                 min_args 1
                 max_args 16
             }

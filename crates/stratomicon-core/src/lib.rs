@@ -82,8 +82,8 @@ pub use crate::events::{
     MAX_RETAINED_EVENTS,
 };
 pub use crate::files::{
-    FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,
-    RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
+    DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
+    OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
 };
 pub use crate::index::{
     EntityFilter, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,

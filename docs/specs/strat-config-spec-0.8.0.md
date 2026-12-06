@@ -264,6 +264,9 @@ Controls runtime plugin trust, external plugin opt-in, per-plugin enablement, an
   - `wasm_approved` (`bool`, Optional, default `false`): Explicit user approval for an **External** plugin to execute its sandboxed `.wasm` binary. Setting `wasm_approved` on a `Core` plugin MUST fail with `OriginMismatch`.
   - `wasm_sha256` (`string`, `length 64 64`, lowercase ASCII hex `[0-9a-f]{64}`): REQUIRED whenever `wasm_approved == true` and FORBIDDEN otherwise (`ConfigValidationFailed`). Pins the exact canonical `stratomicon-plugin-sha256-v1` digest of the approved external plugin package as specified by [`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md). If the external plugin on disk or after sync produces a different SHA-256 digest, effective WASM approval MUST evaluate to `false` (`PendingWasmApproval`) until the user explicitly approves the new digest.
   - `wasm_approved_at` (`utc_timestamp`, Optional): Records the UTC instant when the user granted `wasm_approved true`. Permitted ONLY when `wasm_approved == true` (`ConfigValidationFailed` otherwise).
+  - `approved_permissions` (Optional list of unique `BareWord` tokens drawn from `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`): Explicit user-approved desktop host permissions for the plugin (Core or External). Approving `system_fs:write` implies `system_fs:read`.
+  - `permissions_sha256` (`string`, `length 64 64`, lowercase ASCII hex `[0-9a-f]{64}`): REQUIRED whenever `approved_permissions` is non-empty and FORBIDDEN otherwise (`ConfigValidationFailed`). Pins the exact canonical `stratomicon-plugin-sha256-v1` digest of the approved plugin package. If the plugin package changes on disk or after sync, effective host permissions MUST evaluate to empty until the user explicitly re-approves the new package digest.
+  - `permissions_approved_at` (`utc_timestamp`, Optional): Records the UTC instant when the user approved `approved_permissions`. Permitted ONLY when `approved_permissions` is non-empty (`ConfigValidationFailed` otherwise).
 
 #### 8. `server` (`device_only`)
 
@@ -850,6 +853,31 @@ ruleset 2cFgHjKlMn 2026-12-05T12:00:00Z {
         }
         field wasm_approved_at {
             name wasm_approved_at
+            cardinality 0 1
+            arg 1 {
+                type utc_timestamp
+            }
+        }
+        field approved_permissions {
+            name approved_permissions
+            cardinality 0 1
+            arg rest {
+                type enum
+                values os:launch system_fs:read system_fs:trash system_fs:write
+                min_args 1
+                max_args 4
+            }
+        }
+        field permissions_sha256 {
+            name permissions_sha256
+            cardinality 0 1
+            arg 1 {
+                type string
+                length 64 64
+            }
+        }
+        field permissions_approved_at {
+            name permissions_approved_at
             cardinality 0 1
             arg 1 {
                 type utc_timestamp

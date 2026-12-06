@@ -21,9 +21,10 @@ use stratomicon_plugin::ActiveCoreVaultSeed;
 use crate::config_types::NomFormatOptions;
 use crate::error::CoreError;
 use crate::files::{
-    discover_vault_files, ensure_safe_move_target, extract_file_name,
-    prepare_contained_folder_rename, rename_directory_on_disk, resolve_contained_vault_file,
-    OpenedVaultFile, RenamedFolder, VaultFileEntry,
+    build_vault_file_entry, delete_contained_vault_folder, discover_vault_files,
+    ensure_safe_create_target, ensure_safe_move_target, extract_file_name,
+    prepare_contained_folder_move, prepare_contained_folder_rename, rename_directory_on_disk,
+    resolve_contained_vault_file, DeletedFolder, OpenedVaultFile, RenamedFolder, VaultFileEntry,
 };
 use crate::fs_util::write_utf8_atomically;
 use crate::index::{EntityFilter, VaultIndex, INDEX_FILE_NAME};
@@ -252,6 +253,15 @@ impl VaultService {
             .map(|path| path.as_str().to_owned()))
     }
 
+    /// Returns aggregate entity, block, and link counts from the disposable `SQLite` index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the index query fails.
+    pub(crate) fn get_index_stats(&self) -> Result<IndexStats, CoreError> {
+        self.index.get_stats()
+    }
+
     /// Loads one entity from disk together with live backlinks, outgoing links, Layer 2 validation,
     /// and isolated ruleset authoring diagnostics (when `entity.directive == "ruleset"`).
     ///
@@ -466,6 +476,129 @@ impl VaultService {
     ) -> Result<IndexStats, CoreError> {
         self.index
             .rebuild_from_vault_directory(&self.root_directory, registry)
+    }
+
+    /// Copies a `.nom` file inside the vault, assigning a fresh unique Base62 entity ID when Layer-1 valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when either path is invalid, target exists, source is missing, or persistence fails.
+    pub fn copy_nom_file(
+        &mut self,
+        source: &RelativeVaultPath,
+        target: &RelativeVaultPath,
+        registry: &CompiledRegistry,
+        indent_width: usize,
+    ) -> Result<(VaultFileEntry, Option<(String, String)>), CoreError> {
+        let source_nom = RelativeNomPath::parse(source.as_str())?;
+        let target_nom = RelativeNomPath::parse(target.as_str())?;
+        if source_nom == target_nom {
+            return Err(CoreError::TargetPathExists);
+        }
+        let source_absolute = resolve_contained_vault_file(&self.root_directory, source)?;
+        let target_absolute = ensure_safe_create_target(&self.root_directory, target.as_str())?;
+        let raw_source = read_bounded_nom_file(&source_absolute)?;
+
+        if let Ok(mut parsed) = parse_nom_base_str(&raw_source) {
+            let new_id = self.allocate_unique_entity_id()?;
+            parsed.entity.id.clone_from(&new_id);
+            parsed.entity.modified = NomUtcTimestamp::now();
+            let directive = parsed.entity.directive.clone();
+            let canonical = serialize_nom_base(&parsed)?;
+            let formatted = format_nom_base_source(&canonical, indent_width)?;
+            write_file_atomically(&target_absolute, &formatted)?;
+            self.index.upsert_entity(&target_nom, &parsed, registry)?;
+            let entry = build_vault_file_entry(
+                &target_absolute,
+                target.as_str(),
+                Some(new_id.clone()),
+                Some(directive.clone()),
+            )?;
+            return Ok((entry, Some((new_id, directive))));
+        }
+
+        write_file_atomically(&target_absolute, &raw_source)?;
+        let entry = build_vault_file_entry(&target_absolute, target.as_str(), None, None)?;
+        Ok((entry, None))
+    }
+
+    /// Deletes a contained vault folder (requiring empty when `!recursive`) and removes any indexed
+    /// descendant `.nom` entities from `SQLite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the folder is invalid, missing, non-empty (if `!recursive`), or fails I/O.
+    pub fn delete_folder(
+        &mut self,
+        relative_path: &str,
+        recursive: bool,
+    ) -> Result<DeletedFolder, CoreError> {
+        let folder = RelativeFolderPath::parse(relative_path)?;
+        delete_contained_vault_folder(&self.root_directory, &folder, recursive)?;
+        let deleted_entity_count = self.index.delete_entities_in_folder(folder.as_str())?;
+        Ok(DeletedFolder {
+            deleted_entity_count,
+            folders: self.list_folders()?,
+            relative_path: folder.as_str().to_owned(),
+        })
+    }
+
+    /// Moves a vault folder to a new relative vault path, updating all indexed descendant `.nom` paths
+    /// atomically while preserving stable entity identifiers and interlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when either path is invalid, moving into self, source is missing, target
+    /// collides, or disk/index updates fail.
+    pub fn move_folder(
+        &mut self,
+        old_relative_path: &str,
+        new_relative_path: &str,
+    ) -> Result<RenamedFolder, CoreError> {
+        let source_folder = RelativeFolderPath::parse(old_relative_path)?;
+        let target_folder = RelativeFolderPath::parse(new_relative_path)?;
+        let resolved =
+            prepare_contained_folder_move(&self.root_directory, &source_folder, &target_folder)?;
+
+        if source_folder == target_folder {
+            return Ok(RenamedFolder {
+                folders: self.list_folders()?,
+                moved_entity_count: 0,
+                new_relative_path: target_folder.as_str().to_owned(),
+                old_relative_path: source_folder.as_str().to_owned(),
+            });
+        }
+
+        let current_folders = self.list_folders()?;
+        validate_descendant_folder_paths(
+            &current_folders,
+            source_folder.as_str(),
+            target_folder.as_str(),
+        )?;
+        let planned_updates = self
+            .index
+            .plan_folder_prefix_rename(source_folder.as_str(), target_folder.as_str())?;
+
+        rename_directory_on_disk(
+            &resolved.source_absolute,
+            &resolved.target_absolute,
+            resolved.is_case_only_same_dir,
+        )?;
+        if let Err(index_error) = self.index.apply_folder_prefix_rename(&planned_updates) {
+            let _ = rename_directory_on_disk(
+                &resolved.target_absolute,
+                &resolved.source_absolute,
+                resolved.is_case_only_same_dir,
+            );
+            return Err(index_error);
+        }
+
+        Ok(RenamedFolder {
+            folders: self.list_folders()?,
+            moved_entity_count: planned_updates.len(),
+            new_relative_path: target_folder.as_str().to_owned(),
+            old_relative_path: source_folder.as_str().to_owned(),
+        })
     }
 
     /// Renames a folder in place inside the open vault, updating all indexed descendant `.nom` paths

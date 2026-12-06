@@ -52,10 +52,10 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `lib.rs`: Crate root exposing only `CoreApi`, `RuntimeStatus`, and entity-neutral domain contract types.
 - `api/mod.rs`: `CoreApi` struct, constructor, and shared internal helpers.
 - `api/vault.rs`: Vault open/close/create/rename/move/remove, Core-plugin `vault_seed` starter seeding, and runtime status.
-- `api/entities.rs`: Entity-blind `.nom` CRUD (`create_entity`, `get_entity`, `save_entity`, `list_entities`, `move_entity`, `delete_entity`), Layer 2 write-gate enforcement, raw `.nom` save/validation (`save_raw_nom`, `save_raw_nom_file`, `validate_raw_nom`), folder creation/rename (`rename_folder` and `file:write`-gated `plugin_rename_folder`), and `SQLite` index rebuild.
-- `api/files.rs`: Non-`.nom` file opening, unified `.nom`/non-`.nom` file move/rename (`move_vault_file` and `file:write`-gated `plugin_move_vault_file`), raw/base64 access, file handler preferences, and sync rules.
+- `api/entities.rs`: Entity-blind `.nom` CRUD (`create_entity`, `get_entity`, `save_entity`, `list_entities`, `move_entity`, `delete_entity`), Layer 2 write-gate enforcement, raw `.nom` save/validation (`save_raw_nom`, `save_raw_nom_file`, `validate_raw_nom`), folder lifecycle (`create_folder`, `rename_folder`, `move_folder`, `delete_folder` plus `file:write`-gated `plugin_*` variants), and `SQLite` index rebuild.
+- `api/files.rs`: Non-`.nom` file opening, unified `.nom`/non-`.nom` file copy/delete/move (`copy_vault_file`, `delete_vault_file`, `move_vault_file` plus `file:write`-gated `plugin_*` variants), raw/base64 access, file handler preferences, and sync rules.
 - `api/config.rs`: `config.nom` persistence and capability-gated plugin config mediation.
-- `api/plugins.rs`: Core/external plugin loading, active-plugin `STRAT-RULESET 0.5.0` recompilation, config tier-policy lookup, policy persistence, asset reads, and WASM execution mediation.
+- `api/plugins.rs`: Core/external plugin loading, active-plugin `STRAT-RULESET 0.5.0` recompilation, config tier-policy lookup, hash-pinned WASM and desktop host-permission policy persistence (`set_plugin_host_permissions`, `require_plugin_host_permission`), asset reads, and WASM execution mediation.
 - `api/ruleset.rs`: Pure `STRAT-RULESET 0.5.0` authoring checks (`check_ruleset_nom`), stateless registry compilation, read-only validation, and active `CompiledRegistry` Schema Introspection (`get_active_schema`).
 - `api/logging.rs`: Core/plugin diagnostic logging, secret redaction, and file retention triggers.
 - `api/events.rs`: `EventBus` subscriptions, replay, mutation source scoping, and `reconcile_external_file_change`.
@@ -71,9 +71,10 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `entities.rs`: `NomFileDto`, `NomEntityDto`, `NomBlockDto`, `NomBlockMemberDto`, `NomFieldDto`, `NomArgTokenDto`, `EntityDetailDto`, `EntitySummaryDto`, `EntityFilterDto`, `CreateEntityRequestDto`, `IndexStatsDto`, `NomDiagnosticDto`, `RawNomSaveResultDto`, `RawNomValidationDto`, and link DTOs.
 - `ruleset.rs`: `ActiveSchemaDto`, `EntityRuleDto`, `BlockRuleDto`, `SubBlockRuleDto`, `FieldRuleDto`, `AnyFieldRuleDto`, `ArgSlotRuleDto`, `ValidationReportDto`, `ValidationDiagnosticDto`, and `CompileErrorDto`.
 - `events.rs`: `CoreEventDto`, `CoreEventEnvelopeDto`.
-- `files.rs`: `MovedVaultFileDto`, `RenamedFolderDto`, `OpenedVaultFileDto`, `VaultFileEntryDto`, `VaultBinaryFileDto`, `RawTextFileDetailDto`, file handler DTOs.
+- `files.rs`: `DeletedFolderDto`, `MovedVaultFileDto`, `RenamedFolderDto`, `OpenedVaultFileDto`, `VaultFileEntryDto` (with timestamps, `is_hidden`, `mime_type`), `VaultBinaryFileDto`, `RawTextFileDetailDto`, file handler DTOs.
 - `logging.rs`: `LogSnapshotDto`, `LogLineEntryDto`, `LogMetadataDto`, `LogRecordResponseDto`.
-- `plugins.rs`: `PluginDescriptorDto` (including `wasm_approved`, `config_sections`, `rulesets`, `entity_handlers`, `block_handlers`, `vault_seeds`).
+- `plugins.rs`: `PluginDescriptorDto` (including `wasm_approved`, `approved_host_permissions`, `host_permissions_declared`, `risk_label`, `config_sections`, `rulesets`, `entity_handlers`, `block_handlers`, `vault_seeds`).
+- `system_fs.rs`: Desktop `context.systemFs` wire DTOs (`SystemPlaceEntryDto`, `SystemFsEntryDto`, `SystemDirListingDto`, `SystemTrashEntryDto`, `SystemAppInfoDto`, `SystemFsCapabilitiesDto`, `SystemFsBatchOutcomeDto`, and options DTOs).
 - `vault.rs`: `VaultSnapshotDto`, `VaultRegistrySnapshotDto`, `VaultMutationResultDto`, `VaultEntryDto`, `RuntimeStatusDto`, `ServerStatusDto`.
 
 ### `crates/stratomicon-server/src/` (`axum` HTTP/SSE + MCP server)
@@ -89,8 +90,9 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - Crate root `build.rs` plus `src/core_whitelist.rs`, `src/core_bundle.rs`: Compile-time SHA-256 Core plugin whitelist, embedded Core plugin bundle generator, and atomic app-local materialization for Android and standalone installs.
 - `lib.rs`, `main.rs`: Tauri runtime bootstrap, plugin registration, and URI protocol hook.
 - `dto.rs`, `error.rs`: Re-exports `stratomicon-protocol` DTOs plus app-only `WindowStateDto`, `PlatformCapabilitiesDto`, file picker DTOs, and `IpcError` backed by `ErrorEnvelopeDto`.
-- `ipc.rs`: `AppState` bridging `CoreApi` and embedded desktop server.
-- `commands/{mod,vault,entities,files,config_logs,plugins,platform_window}.rs`: All `#[tauri::command]` handlers grouped by domain.
+- `ipc.rs`: `AppState` bridging `CoreApi`, desktop `SystemFsRuntime`, and embedded desktop server.
+- `commands/{mod,vault,entities,files,config_logs,plugins,platform_window,system_fs}.rs`: All `#[tauri::command]` handlers grouped by domain (including desktop `plugin_system_fs_*` commands off-lock via `spawn_blocking`).
+- `system_fs/{mod,shared,read_ops,write_ops,archive_ops,trash_ops,launch_ops}.rs`: Desktop-only (`cfg(not(target_os = "android"))`) permission-gated OS filesystem, `.zip`/`.tar.gz` archiving (`flate2`), `notify` directory watcher -> `CoreEvent::SystemFsChanged`, `trash` OS Trash integration, and app/terminal launcher (Android stubs return `SystemFsUnavailable`).
 - `platform_os.rs`: Native file/folder choosers and external OS handoff (`tauri-plugin-dialog`, `tauri-plugin-opener`).
 - `protocol.rs`: Contained `stratomicon-plugin://` asset resolver.
 - `server_manager.rs`: Desktop-only embedded `stratomicon-server` lifecycle controller.
@@ -99,11 +101,11 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 
 - `index.html`, `styles.css`, `app.js`: Minimal App Shell markup, styles, and bootstrap entry point (Regions 1 to 6 wired; Region 7 `bottom_panel` specified in `docs/specs/ui-framework.md`).
 - `contracts.d.ts` + root `jsconfig.json`: Ambient static JSDoc/TS contracts checked via `tsc --noEmit -p jsconfig.json`.
-- `transport.js`, `transport_http.js`, `transport_tauri.js`, `transport_normalizers.js`: Transport factory, HTTP/SSE client, Tauri IPC client, and entity-blind payload normalizers.
-- `plugin_sandbox.js`: Capability-scoped `ScopedPluginTransport`, `PluginConfigApi`, `PluginFilesApi`, and reserved Shell event-topic guards enforcing per-plugin manifest permissions and identity pinning.
+- `transport.js`, `transport_http.js`, `transport_tauri.js`, `transport_normalizers.js`, `transport_system_fs.js`: Transport factory, HTTP/SSE client, Tauri IPC + desktop drag-and-drop client, entity-blind payload normalizers, and desktop System-FS DTO normalizers.
+- `plugin_sandbox.js`: Capability-scoped `ScopedPluginTransport`, `PluginConfigApi`, `PluginFilesApi`, permission-gated desktop `SystemFsHostApi` (`createScopedPluginSystemFsApi`), and reserved Shell event-topic guards enforcing per-plugin manifest permissions, hash-pinned host approvals, and identity pinning.
 - `nom_plugin_views.js`: Deterministic `STRAT-PLUGIN 0.3.0` (`STRAT-PLUGIN-019`) `.nom` `entity_handler` and `block_handler` Web Component resolver and host mounter exposed via `shell.nomViews`.
-- `shell_host.js`, `shell_viewport.js`, `shell_dom.js`, `shell_tabs.js`, `shell_tab_drag.js`, `viewport_split_resize.js`, `shell_plugins.js`, `shell_events.js`: App Shell host orchestrator, Region 5 viewport/vertical-split/focus controller, DOM helpers, dual-pane titlebar tabs (`onContextMenu`, `onMoveTab`), pointer tab drag-and-drop, session-only split divider resize controller, plugin loader/API factory with host-tracked teardown, and reactive `CoreEvent` bridge.
-- `vault_view.js`, `brand_logo.js`, `settings_view.js`, `plugins_view.js`, `file_handling_view.js`, `file_views.js`, `context_menu.js`, `panel_resize.js`, `shell_icons.js`: Shell modals, fallback file views, context menu, and layout resize controller.
+- `shell_host.js`, `shell_viewport.js`, `shell_dom.js`, `shell_tabs.js`, `shell_tab_drag.js`, `viewport_split_resize.js`, `shell_plugins.js`, `shell_events.js`, `shell_overlays.js`: App Shell host orchestrator (including desktop external drag-and-drop pane routing), Region 5 viewport/vertical-split/focus controller, DOM helpers, dual-pane titlebar tabs (`onContextMenu`, `onMoveTab`), pointer tab drag-and-drop, session-only split divider resize controller, plugin loader/API factory with host-tracked teardown and live reload on host-permission changes, reactive `CoreEvent` bridge, and shell-tracked modal/confirm/prompt/popover controller (`showConfirm`, `showPrompt`, `showDialog`, `showPopover`).
+- `vault_view.js`, `brand_logo.js`, `settings_view.js`, `plugins_view.js`, `file_handling_view.js`, `file_views.js`, `context_menu.js`, `panel_resize.js`, `shell_icons.js`: Shell modals, host-permission approval UI, fallback file views, cascading-submenu context menu, layout resize controller, and expanded monochrome SVG icon library.
 
 ## 4. Bundled Core Plugins (`plugins/core/`)
 

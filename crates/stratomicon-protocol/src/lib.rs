@@ -15,6 +15,7 @@ pub mod files;
 pub mod logging;
 pub mod plugins;
 pub mod ruleset;
+pub mod system_fs;
 pub mod vault;
 
 /// Sanitized JSON wire error envelope shared by Tauri IPC and HTTP REST boundaries.
@@ -38,8 +39,9 @@ pub use entities::{
 };
 pub use events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use files::{
-    FileHandlerPluginOptionDto, FileHandlerPreferenceDto, MovedVaultFileDto, OpenedVaultFileDto,
-    RawTextFileDetailDto, RenamedFolderDto, VaultBinaryFileDto, VaultFileEntryDto,
+    DeletedFolderDto, FileHandlerPluginOptionDto, FileHandlerPreferenceDto, MovedVaultFileDto,
+    OpenedVaultFileDto, RawTextFileDetailDto, RenamedFolderDto, VaultBinaryFileDto,
+    VaultFileEntryDto,
 };
 pub use logging::{LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto};
 pub use plugins::PluginDescriptorDto;
@@ -48,6 +50,12 @@ pub use ruleset::{
     DefaultValueDto, EntityRuleDto, EntityValidationStatusDto, FieldRuleDto, FloatRangeDto,
     IntRangeDto, LengthRangeDto, RulesetMetaDto, SubBlockRuleDto, TargetSelectorDto,
     ValidationDiagnosticDto, ValidationReportDto, WildcardFieldRuleDto,
+};
+pub use system_fs::{
+    SystemAppInfoDto, SystemDirListingDto, SystemFsBatchOutcomeDto, SystemFsCapabilitiesDto,
+    SystemFsCompressOptionsDto, SystemFsDeleteOptionsDto, SystemFsEntryDto, SystemFsListOptionsDto,
+    SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
+    SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 pub use vault::{
     RuntimeStatusDto, ServerStatusDto, VaultEntryDto, VaultMutationResultDto,

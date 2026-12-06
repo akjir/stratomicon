@@ -6,13 +6,14 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, FileType};
-use std::io::{Error as IoError, ErrorKind, Read};
+use std::io::{Error as IoError, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::{
     encode_base64 as library_encode_base64, extract_relative_file_name,
     extract_relative_parent_folder, mime_type_for_path as library_mime_type_for_path,
+    system_time_to_unix_ms,
 };
 use stratomicon_plugin::{
     has_nom_extension, FileDispatchResult, PluginOrigin, ResolvedSyncRules,
@@ -33,6 +34,17 @@ pub const MAX_VAULT_BINARY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum number of vault files returned in a single directory discovery scan.
 pub const MAX_VAULT_LISTED_FILES: usize = 20_000;
+
+/// Outcome returned after deleting a folder inside the open vault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeletedFolder {
+    /// Number of indexed `.nom` entities removed from `SQLite` inside the deleted subtree.
+    pub deleted_entity_count: usize,
+    /// Refreshed sorted list of all non-hidden relative folder paths in the vault.
+    pub folders: Vec<String>,
+    /// Normalized relative folder path removed from disk.
+    pub relative_path: String,
+}
 
 /// Active plugin option selectable as the handler for a known file extension.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -228,18 +240,138 @@ pub struct VaultBinaryFile {
 /// Lightweight entry describing any non-hidden regular file discovered inside a vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultFileEntry {
+    /// Optional file creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: Option<i64>,
     /// Root `<entity_directive>` when this entry is an indexed `.nom` file.
     pub entity_directive: Option<String>,
     /// Stable 10-character Base62 entity ID when this entry is an indexed `.nom` file.
     pub entity_id: Option<String>,
     /// Base file name without folder prefix.
     pub file_name: String,
+    /// True when any relative path segment starts with `.`.
+    pub is_hidden: bool,
     /// True when the file ends with `.nom`.
     pub is_nom: bool,
+    /// Inferred MIME content type from the file path.
+    pub mime_type: String,
+    /// Optional last modification timestamp in Unix epoch milliseconds.
+    pub modified_at_ms: Option<i64>,
     /// Normalized relative path using forward slashes.
     pub relative_path: String,
     /// File size in bytes on disk.
     pub size_bytes: u64,
+}
+
+/// Builds a populated [`VaultFileEntry`] from on-disk metadata and optional indexed `.nom` details.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] if file metadata cannot be read.
+pub(crate) fn build_vault_file_entry(
+    entry_path: &Path,
+    normalized_relative_path: &str,
+    entity_id: Option<String>,
+    entity_directive: Option<String>,
+) -> Result<VaultFileEntry, CoreError> {
+    let metadata = fs::metadata(entry_path)?;
+    let is_nom = has_nom_extension(normalized_relative_path);
+    let is_hidden = normalized_relative_path
+        .split('/')
+        .any(|segment| segment.starts_with('.'));
+    Ok(VaultFileEntry {
+        created_at_ms: metadata.created().ok().and_then(system_time_to_unix_ms),
+        entity_directive,
+        entity_id,
+        file_name: extract_file_name(normalized_relative_path),
+        is_hidden,
+        is_nom,
+        mime_type: mime_type_for_path(normalized_relative_path).to_owned(),
+        modified_at_ms: metadata.modified().ok().and_then(system_time_to_unix_ms),
+        relative_path: normalized_relative_path.to_owned(),
+        size_bytes: metadata.len(),
+    })
+}
+
+/// Copies a non-`.nom` regular file strictly inside `vault_root` without overwriting existing targets.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when either path targets `.nom`, source is missing or symlinked, target
+/// exists or escapes containment, size exceeds [`MAX_VAULT_BINARY_BYTES`], or disk I/O fails.
+pub(crate) fn copy_non_nom_vault_file(
+    vault_root: &Path,
+    source: &RelativeVaultPath,
+    target: &RelativeVaultPath,
+) -> Result<VaultFileEntry, CoreError> {
+    if has_nom_extension(source.as_str()) || has_nom_extension(target.as_str()) {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+    if source == target {
+        return Err(CoreError::TargetPathExists);
+    }
+    let source_absolute = resolve_contained_vault_file(vault_root, source)?;
+    let target_absolute = ensure_safe_create_target(vault_root, target.as_str())?;
+    let bytes = read_bounded_bytes(&source_absolute, MAX_VAULT_BINARY_BYTES)?;
+    write_bytes_atomically(&target_absolute, &bytes)?;
+    build_vault_file_entry(&target_absolute, target.as_str(), None, None)
+}
+
+/// Deletes a contained non-symlink vault folder (`recursive = false` rejects non-empty folders).
+///
+/// Never follows symlinks during recursive deletion (removes symlink entries themselves).
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when the folder is missing, symlinked, non-empty (when `!recursive`), or I/O fails.
+pub(crate) fn delete_contained_vault_folder(
+    vault_root: &Path,
+    folder_path: &RelativeFolderPath,
+    recursive: bool,
+) -> Result<(), CoreError> {
+    let canonical_root = fs::canonicalize(vault_root)?;
+    let (source_absolute, _) =
+        resolve_contained_vault_folder(&canonical_root, vault_root, folder_path)?;
+    if !recursive {
+        if fs::read_dir(&source_absolute)?.next().is_some() {
+            return Err(CoreError::FolderNotEmpty);
+        }
+        fs::remove_dir(&source_absolute)?;
+        return Ok(());
+    }
+    remove_directory_tree_no_follow(&source_absolute)
+}
+
+/// Deletes a non-`.nom` or unindexed regular file strictly contained inside `vault_root`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::FileNotFound`], [`CoreError::InvalidRelativeVaultPath`], or [`CoreError::Io`].
+pub(crate) fn delete_contained_vault_file(
+    vault_root: &Path,
+    target: &RelativeVaultPath,
+) -> Result<(), CoreError> {
+    let absolute_path = resolve_contained_vault_file(vault_root, target)?;
+    fs::remove_file(&absolute_path)?;
+    Ok(())
+}
+
+/// Validates and prepares a non-existent contained file creation destination inside `vault_root`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::TargetPathExists`] when the target already exists or
+/// [`CoreError::InvalidRelativeVaultPath`] on symlink escape.
+pub(crate) fn ensure_safe_create_target(
+    vault_root: &Path,
+    target_relative: &str,
+) -> Result<PathBuf, CoreError> {
+    let canonical_root = fs::canonicalize(vault_root)?;
+    let target_absolute = vault_root.join(target_relative);
+    if fs::symlink_metadata(&target_absolute).is_ok() {
+        return Err(CoreError::TargetPathExists);
+    }
+    ensure_contained_target_parent(&canonical_root, vault_root, target_relative)?;
+    Ok(target_absolute)
 }
 
 /// Discovers all non-hidden regular files in `vault_root`, associating indexed `.nom` IDs and directives.
@@ -429,6 +561,76 @@ pub(crate) fn move_unindexed_nom_vault_file(
         new_relative_path: target.as_str().to_owned(),
         old_relative_path: source.as_str().to_owned(),
         size_bytes,
+    })
+}
+
+/// Validates source containment, creates missing target parents safely, and rejects target collisions
+/// before moving a folder anywhere inside `vault_root`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::FolderMoveIntoSelf`], [`CoreError::FolderNotFound`],
+/// [`CoreError::FolderAlreadyExists`], [`CoreError::TargetPathIsFile`],
+/// [`CoreError::InvalidRelativeFolderPath`], or [`CoreError::Io`].
+pub(crate) fn prepare_contained_folder_move(
+    vault_root: &Path,
+    source_folder: &RelativeFolderPath,
+    target_folder: &RelativeFolderPath,
+) -> Result<ResolvedFolderRename, CoreError> {
+    if target_folder
+        .as_str()
+        .strip_prefix(source_folder.as_str())
+        .is_some_and(|remainder| remainder.starts_with('/'))
+    {
+        return Err(CoreError::FolderMoveIntoSelf);
+    }
+    let canonical_root = fs::canonicalize(vault_root)?;
+    let (source_absolute, canonical_source) =
+        resolve_contained_vault_folder(&canonical_root, vault_root, source_folder)?;
+    let target_absolute = vault_root.join(target_folder.as_str());
+    if source_folder == target_folder {
+        return Ok(ResolvedFolderRename {
+            is_case_only_same_dir: false,
+            source_absolute,
+            target_absolute,
+        });
+    }
+
+    ensure_contained_target_parent(&canonical_root, vault_root, target_folder.as_str())?;
+    let Some(target_parent) = target_absolute.parent() else {
+        return Err(CoreError::InvalidRelativeFolderPath);
+    };
+    let source_name = extract_relative_file_name(source_folder.as_str());
+    let target_name = extract_relative_file_name(target_folder.as_str());
+    let same_parent = source_absolute
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        == fs::canonicalize(target_parent).ok();
+    let is_case_only_same_dir = if same_parent {
+        inspect_direct_folder_rename_target(
+            &canonical_source,
+            source_name,
+            target_name,
+            &target_absolute,
+        )?
+    } else {
+        match fs::symlink_metadata(&target_absolute) {
+            Ok(metadata) => return Err(classify_file_type_conflict(metadata.file_type())),
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+    };
+    ensure_no_case_insensitive_sibling_conflict(
+        target_parent,
+        &canonical_source,
+        source_name,
+        target_name,
+    )?;
+
+    Ok(ResolvedFolderRename {
+        is_case_only_same_dir,
+        source_absolute,
+        target_absolute,
     })
 }
 
@@ -778,22 +980,70 @@ fn record_discovered_file(
     let Ok(validated) = RelativeVaultPath::parse(relative_str) else {
         return Ok(());
     };
-    let metadata = fs::metadata(entry_path)?;
     let normalized = validated.as_str();
-    let is_nom = has_nom_extension(normalized);
     let (entity_id, entity_directive) = match entity_meta_by_path.get(normalized) {
         Some((id, directive)) => (Some((*id).to_owned()), Some((*directive).to_owned())),
         None => (None, None),
     };
 
-    discovered.push(VaultFileEntry {
-        entity_directive,
+    discovered.push(build_vault_file_entry(
+        entry_path,
+        normalized,
         entity_id,
-        file_name: extract_file_name(normalized),
-        is_nom,
-        relative_path: normalized.to_owned(),
-        size_bytes: metadata.len(),
-    });
+        entity_directive,
+    )?);
+    Ok(())
+}
+
+/// Iteratively removes a directory tree without ever following symbolic links.
+fn remove_directory_tree_no_follow(root: &Path) -> Result<(), CoreError> {
+    let mut stack = vec![(root.to_path_buf(), false)];
+    while let Some((current, visited)) = stack.pop() {
+        if visited {
+            fs::remove_dir(&current)?;
+            continue;
+        }
+        stack.push((current.clone(), true));
+        for entry_result in fs::read_dir(&current)? {
+            let entry = entry_result?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() || !file_type.is_dir() {
+                fs::remove_file(&path)?;
+            } else {
+                stack.push((path, false));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes binary bytes to `target_path` via a sibling temporary file and atomic rename.
+fn write_bytes_atomically(target_path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let Some(parent) = target_path.parent() else {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let temp_path = parent.join(format!(
+        ".stratomicon-copy-{}-{stamp}.tmp",
+        std::process::id()
+    ));
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temp_path);
+        return Err(CoreError::Io(error));
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temp_path, target_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(CoreError::Io(error));
+    }
     Ok(())
 }
 

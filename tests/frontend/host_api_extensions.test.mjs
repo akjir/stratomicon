@@ -1,0 +1,1083 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Unit and integration tests for Stratomicon Host API Extensions:
+ * cascading context menu submenus, Shell overlays, expanded icons, desktop OS drag-and-drop,
+ * Vault v1 mutations, permission-gated `context.systemFs`, live approval reload, and transport parity.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { mountApp } from "../../frontend/app.js";
+import { createContextMenu } from "../../frontend/context_menu.js";
+import {
+    createScopedPluginFilesApi,
+    createScopedPluginSystemFsApi,
+    createScopedPluginTransport,
+} from "../../frontend/plugin_sandbox.js";
+import { renderPluginsOverview } from "../../frontend/plugins_view.js";
+import { createShellEventController } from "../../frontend/shell_events.js";
+import { createShellIcon } from "../../frontend/shell_icons.js";
+import { createShellOverlayController } from "../../frontend/shell_overlays.js";
+import { createHttpTransport } from "../../frontend/transport_http.js";
+import { TransportError } from "../../frontend/transport_normalizers.js";
+import { createTauriTransport } from "../../frontend/transport_tauri.js";
+import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import { createEmptyVaultStats, createSkeletonTransport } from "./helpers/shell_harness.mjs";
+
+const NEW_ICON_TOKENS = [
+    "archive",
+    "arrow-up",
+    "chevron-right",
+    "chevron-up",
+    "clock",
+    "code",
+    "columns",
+    "cut",
+    "documents",
+    "download",
+    "external-link",
+    "eye",
+    "eye-off",
+    "folder-open",
+    "grid",
+    "hard-drive",
+    "home",
+    "image",
+    "keyboard",
+    "list",
+    "music",
+    "paste",
+    "pin",
+    "redo",
+    "sort",
+    "terminal",
+    "trash",
+    "undo",
+    "video",
+];
+
+function createKeyEvent(key, target = null) {
+    return {
+        defaultPrevented: false,
+        key,
+        preventDefault() {
+            this.defaultPrevented = true;
+        },
+        stopPropagation() {},
+        target,
+        type: "keydown",
+    };
+}
+
+function serializeSvgMarkup(svgElement) {
+    return svgElement.childNodes
+        .map((child) => `${child.tagName}:${JSON.stringify(Object.fromEntries(child.attributes))}`)
+        .join("|");
+}
+
+test("context menu renders cascading submenus with hover, keyboard navigation, left-flip, and depth cap", () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = { innerHeight: 700, innerWidth: 320 };
+    const controller = createContextMenu({ documentObject, globalObject });
+    const selections = [];
+
+    const nestedLevel5 = [{ label: "Depth 5 leaf", onSelect: () => selections.push("d5") }];
+    const nestedLevel4 = [{ children: nestedLevel5, label: "Depth 4" }];
+    const nestedLevel3 = [{ children: nestedLevel4, label: "Depth 3" }];
+    const nestedLevel2 = [
+        { label: "Editor A", onSelect: () => selections.push("editor-a") },
+        { children: nestedLevel3, label: "Depth 2" },
+    ];
+
+    controller.open(220, 40, [
+        { label: "Open", onSelect: () => selections.push("open") },
+        {
+            children: nestedLevel2,
+            icon: "external-link",
+            label: "Open with",
+        },
+    ]);
+
+    assert.equal(controller.isOpen(), true);
+    const rootMenus = documentObject.body.querySelectorAll(".context-menu");
+    assert.equal(rootMenus.length, 1);
+
+    const openWithButton = rootMenus[0].querySelectorAll(".context-menu-item")[1];
+    assert.equal(openWithButton.getAttribute("aria-haspopup"), "menu");
+    assert.equal(openWithButton.getAttribute("aria-expanded"), "false");
+    assert.ok(openWithButton.querySelector(".context-menu-submenu-chevron"));
+
+    // Position stub near right edge to verify left-flip calculation.
+    openWithButton.getBoundingClientRect = () => ({
+        bottom: 80,
+        height: 30,
+        left: 190,
+        right: 310,
+        top: 50,
+        width: 120,
+    });
+
+    // Focus parent item and press ArrowRight to open submenu.
+    openWithButton.focus();
+    documentObject.dispatchEvent(createKeyEvent("ArrowRight", openWithButton));
+
+    const menusAfterExpand = documentObject.body.querySelectorAll(".context-menu");
+    assert.equal(menusAfterExpand.length, 2);
+    assert.equal(openWithButton.getAttribute("aria-expanded"), "true");
+    assert.equal(controller.containsNode(menusAfterExpand[1]), true);
+
+    // Submenu must flip left because right edge (310 + 210 > 320) does not fit.
+    const flippedLeft = Number.parseInt(menusAfterExpand[1].style.left, 10);
+    assert.ok(flippedLeft < 190, `expected left-flip < 190, got ${flippedLeft}`);
+
+    // ArrowLeft closes submenu and restores focus to parent button.
+    const firstChildButton = menusAfterExpand[1].querySelectorAll(".context-menu-item")[0];
+    firstChildButton.focus();
+    documentObject.dispatchEvent(createKeyEvent("ArrowLeft", firstChildButton));
+    assert.equal(documentObject.body.querySelectorAll(".context-menu").length, 1);
+    assert.equal(documentObject.activeElement, openWithButton);
+
+    // Re-open via mouseenter and invoke child action.
+    openWithButton.dispatchEvent({ type: "mouseenter" });
+    const reopenedSubmenu = documentObject.body.querySelectorAll(".context-menu")[1];
+    reopenedSubmenu.querySelectorAll(".context-menu-item")[0].click();
+    assert.deepEqual(selections, ["editor-a"]);
+    assert.equal(controller.isOpen(), false);
+
+    // Verify depth cap (MAX_SUBMENU_DEPTH = 4 -> depths 0, 1, 2, 3; depth 3 item drops children).
+    controller.open(20, 20, [{ children: nestedLevel2, label: "Depth 0" }]);
+    for (let level = 0; level < 3; level += 1) {
+        const menus = documentObject.body.querySelectorAll(".context-menu");
+        const buttons = menus[menus.length - 1].querySelectorAll(".context-menu-item");
+        const submenuTrigger = buttons[buttons.length - 1];
+        submenuTrigger.dispatchEvent({ type: "mouseenter" });
+    }
+    const maxMenus = documentObject.body.querySelectorAll(".context-menu");
+    assert.equal(maxMenus.length, 4);
+    const deepestButton = maxMenus[3].querySelectorAll(".context-menu-item")[0];
+    assert.equal(deepestButton.getAttribute("aria-haspopup"), null);
+
+    // Escape closes the entire submenu tree cleanly (removing all submenu panels and hiding root).
+    documentObject.dispatchEvent(createKeyEvent("Escape"));
+    assert.equal(controller.isOpen(), false);
+    const remainingMenus = documentObject.body.querySelectorAll(".context-menu");
+    assert.equal(remainingMenus.length, 1);
+    assert.equal(remainingMenus[0].hidden, true);
+
+    controller.dispose();
+});
+
+test("shell overlay controller manages confirm, prompt with selectStem and validation, dialog cleanup, and single-instance popover", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = { innerHeight: 800, innerWidth: 1200 };
+    const overlays = createShellOverlayController({ documentObject, globalObject });
+
+    assert.equal(overlays.isModalOpen(), false);
+    assert.equal(overlays.isPopoverOpen(), false);
+
+    // Confirm accept & Escape dismiss.
+    const confirmAccepted = overlays.showConfirm(
+        {
+            body: "Delete permanently?",
+            confirmDanger: true,
+            confirmLabel: "Delete",
+            title: "Confirm delete",
+        },
+        "plugin-a"
+    );
+    assert.equal(overlays.isModalOpen(), true);
+    const confirmBtn = documentObject.body.querySelector('[data-shell-dialog-confirm="true"]');
+    assert.ok(confirmBtn.className.includes("shell-dialog-btn-danger"));
+    confirmBtn.click();
+    assert.equal(await confirmAccepted, true);
+    assert.equal(overlays.isModalOpen(), false);
+
+    const confirmDismissed = overlays.showConfirm({ title: "Discard" }, "plugin-a");
+    documentObject.dispatchEvent(createKeyEvent("Escape"));
+    assert.equal(await confirmDismissed, false);
+
+    // Prompt selectStem + inline validation + Enter submit.
+    let selectedRange = null;
+    const promptPromise = overlays.showPrompt(
+        {
+            defaultValue: "report.nom",
+            selectStem: true,
+            title: "Rename file",
+            validate: (value) => (value.includes("/") ? "Slashes are not allowed." : null),
+        },
+        "plugin-a"
+    );
+    const input = documentObject.body.querySelector('[data-shell-prompt-input="true"]');
+    assert.equal(input.value, "report.nom");
+    input.setSelectionRange = (start, end) => {
+        selectedRange = [start, end];
+    };
+    // Trigger validation failure first.
+    input.value = "bad/name.nom";
+    input.dispatchEvent(createKeyEvent("Enter", input));
+    assert.equal(overlays.isModalOpen(), true);
+    const errorNode = documentObject.body.querySelector(".shell-dialog-error");
+    assert.equal(errorNode.hidden, false);
+    assert.equal(errorNode.textContent, "Slashes are not allowed.");
+
+    // Fix value and submit with Enter.
+    input.value = "summary.nom";
+    input.dispatchEvent(createKeyEvent("Enter", input));
+    assert.equal(await promptPromise, "summary.nom");
+    assert.equal(overlays.isModalOpen(), false);
+    assert.equal(selectedRange, null);
+
+    // Verify selectStem selects before the final dot when input supports setSelectionRange.
+    const originalCreate = documentObject.createElement.bind(documentObject);
+    let capturedStemSelection = null;
+    documentObject.createElement = (tagName) => {
+        const element = originalCreate(tagName);
+        if (tagName === "input") {
+            element.setSelectionRange = (start, end) => {
+                capturedStemSelection = [start, end];
+            };
+        }
+        return element;
+    };
+    const stemPrompt = overlays.showPrompt(
+        { defaultValue: "archive.tar.gz", selectStem: true, title: "Rename" },
+        "plugin-a"
+    );
+    assert.deepEqual(capturedStemSelection, [0, 11]);
+    documentObject.dispatchEvent(createKeyEvent("Escape"));
+    assert.equal(await stemPrompt, null);
+    documentObject.createElement = originalCreate;
+
+    // Dialog invokes body cleanup when closed via owner teardown.
+    let dialogCleanedUp = false;
+    overlays.showDialog(
+        {
+            body(container) {
+                const note = container.ownerDocument.createElement("p");
+                note.textContent = "Inspector body";
+                container.appendChild(note);
+                return () => {
+                    dialogCleanedUp = true;
+                };
+            },
+            title: "Properties",
+            width: "lg",
+        },
+        "plugin-a"
+    );
+    assert.ok(documentObject.body.querySelector(".shell-dialog-lg"));
+    overlays.closeForOwner("plugin-a");
+    assert.equal(dialogCleanedUp, true);
+    assert.equal(overlays.isModalOpen(), false);
+
+    // Popover enforces single-instance replacement and closes on outside click.
+    const anchorA = documentObject.createElement("button");
+    const anchorB = documentObject.createElement("button");
+    const outsideNode = documentObject.createElement("div");
+    documentObject.body.append(anchorA, anchorB, outsideNode);
+    let popoverACleanups = 0;
+    let popoverBCleanups = 0;
+
+    overlays.showPopover(
+        {
+            anchor: anchorA,
+            mount(container) {
+                container.textContent = "Popover A";
+                return () => {
+                    popoverACleanups += 1;
+                };
+            },
+        },
+        "plugin-a"
+    );
+    assert.equal(overlays.isPopoverOpen(), true);
+    assert.equal(documentObject.body.querySelectorAll(".shell-popover").length, 1);
+
+    overlays.showPopover(
+        {
+            align: "end",
+            anchor: anchorB,
+            mount(container) {
+                container.textContent = "Popover B";
+                return () => {
+                    popoverBCleanups += 1;
+                };
+            },
+            placement: "top",
+        },
+        "plugin-a"
+    );
+    assert.equal(popoverACleanups, 1);
+    assert.equal(documentObject.body.querySelectorAll(".shell-popover").length, 1);
+
+    documentObject.dispatchEvent({ target: outsideNode, type: "mousedown" });
+    assert.equal(popoverBCleanups, 1);
+    assert.equal(overlays.isPopoverOpen(), false);
+
+    overlays.dispose();
+});
+
+test("shell_icons renders distinct non-fallback monochrome SVGs for all 29 expanded icon tokens", () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const fallbackSignature = serializeSvgMarkup(
+        createShellIcon(documentObject, "__unknown_icon_token__")
+    );
+    assert.ok(fallbackSignature.length > 0);
+
+    for (const token of NEW_ICON_TOKENS) {
+        const icon = createShellIcon(documentObject, token, "ui-icon-sm");
+        assert.equal(icon.tagName.toLowerCase(), "svg");
+        assert.equal(icon.getAttribute("viewBox"), "0 0 24 24");
+        assert.equal(icon.getAttribute("aria-hidden"), "true");
+        const signature = serializeSvgMarkup(icon);
+        assert.notEqual(
+            signature,
+            fallbackSignature,
+            `icon token "${token}" must not fall back to generic unknown icon`
+        );
+    }
+});
+
+test("desktop external file drag-and-drop bridge dispatches pane-aware drops to active viewport and suppresses during modals", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    let emitDropEvent = null;
+    const receivedDrops = [];
+    let filesShellApi = null;
+
+    const pluginModules = new Map();
+    pluginModules.set("mock-plugin://files-ext/ui/entry.js", {
+        activate(context) {
+            filesShellApi = context.shell;
+            const disposers = [
+                context.shell.registerViewport({
+                    default: true,
+                    id: "files-vp",
+                    mount({ container, paneId }) {
+                        const marker = container.ownerDocument.createElement("div");
+                        marker.textContent = `Pane ${paneId}`;
+                        container.replaceChildren(marker);
+                    },
+                    onExternalFileDrop(event) {
+                        receivedDrops.push(event);
+                    },
+                    order: 10,
+                    splittable: true,
+                    title: "Files",
+                }),
+            ];
+            return { dispose: () => disposers.forEach((fn) => fn()) };
+        },
+    });
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "files-ext",
+                    name: "Files",
+                    origin: "external",
+                    permissions: ["file:read"],
+                    required: false,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/entry.js", styles: null, tagName: null },
+                    uiSlots: [],
+                    wasmMode: "none",
+                },
+            ];
+        },
+        subscribeExternalFileDrop(handler) {
+            emitDropEvent = handler;
+            return () => {
+                emitDropEvent = null;
+            };
+        },
+    });
+
+    const app = await mountApp({
+        documentObject,
+        globalObject: { innerHeight: 800, innerWidth: 1280 },
+        importPluginModule: async (url) => pluginModules.get(url),
+        transport,
+    });
+    await flushMicrotasks();
+
+    assert.equal(typeof emitDropEvent, "function");
+    filesShellApi.setViewportSplit(true);
+    await flushMicrotasks();
+
+    const rightPane = documentObject.getElementById("viewport-pane-right");
+    rightPane.getBoundingClientRect = () => ({
+        bottom: 700,
+        height: 600,
+        left: 640,
+        right: 1200,
+        top: 100,
+        width: 560,
+    });
+
+    // Drag enter highlights target pane; drop removes highlight and dispatches payload.
+    emitDropEvent({ clientX: 700, clientY: 200, paths: ["/tmp/a.txt"], type: "enter" });
+    assert.equal(rightPane.classList.contains("is-external-drag-over"), true);
+
+    emitDropEvent({ clientX: 700, clientY: 200, paths: ["/tmp/a.txt"], type: "drop" });
+    assert.equal(rightPane.classList.contains("is-external-drag-over"), false);
+    assert.deepEqual(receivedDrops, [
+        { clientX: 700, clientY: 200, paneId: "right", paths: ["/tmp/a.txt"] },
+    ]);
+
+    // While a shell modal dialog is open, external drops are suppressed.
+    const confirmPromise = filesShellApi.showConfirm({ title: "Busy" });
+    assert.equal(filesShellApi.isModalOpen(), true);
+    emitDropEvent({ clientX: 700, clientY: 200, paths: ["/tmp/blocked.txt"], type: "drop" });
+    assert.equal(receivedDrops.length, 1);
+
+    // Reserved shell:external-file-drop topic cannot be forged by external plugins via shell.emit.
+    assert.throws(
+        () => filesShellApi.emit("shell:external-file-drop", { paths: ["/etc/passwd"] }),
+        /reserved/i
+    );
+
+    documentObject.dispatchEvent(createKeyEvent("Escape"));
+    assert.equal(await confirmPromise, false);
+
+    app.dispose();
+});
+
+test("plugin sandbox gates Vault v1 mutations by file:write and gates context.systemFs strictly by declared + approved host permissions", async () => {
+    const rawCalls = [];
+    const rawTransport = {
+        kind: "tauri",
+        async pluginCopyVaultFile(pluginId, source, target) {
+            rawCalls.push({ op: "copy", pluginId, source, target });
+            return { fileName: "b.txt", isNom: false, relativePath: target, sizeBytes: 5 };
+        },
+        async pluginDeleteFolder(pluginId, relativePath, recursive) {
+            rawCalls.push({ op: "deleteFolder", pluginId, recursive, relativePath });
+            return { deletedEntityCount: 0, folders: [], relativePath };
+        },
+        async pluginDeleteVaultFile(pluginId, relativePath) {
+            rawCalls.push({ op: "deleteFile", pluginId, relativePath });
+            return createEmptyVaultStats();
+        },
+        async pluginMoveFolder(pluginId, oldPath, newPath) {
+            rawCalls.push({ newPath, oldPath, op: "moveFolder", pluginId });
+            return { folders: [newPath], movedEntityCount: 0, newRelativePath: newPath, oldRelativePath: oldPath };
+        },
+        async pluginMoveVaultFile(pluginId, oldPath, newPath) {
+            rawCalls.push({ newPath, oldPath, op: "moveFile", pluginId });
+            return { fileName: "b.txt", isNom: false, newRelativePath: newPath, oldRelativePath: oldPath, sizeBytes: 5 };
+        },
+        async pluginRenameFolder(pluginId, oldPath, newName) {
+            rawCalls.push({ newName, oldPath, op: "renameFolder", pluginId });
+            return { folders: [newName], movedEntityCount: 0, newRelativePath: newName, oldRelativePath: oldPath };
+        },
+        async pluginSystemFsGetCapabilities(pluginId) {
+            rawCalls.push({ op: "sysfs:caps", pluginId });
+            return {
+                canChmod: false,
+                canCompress: false,
+                canOpenTerminal: false,
+                canOpenWith: false,
+                canRead: true,
+                canRecents: true,
+                canTrash: false,
+                canWatch: true,
+                canWrite: false,
+                pathSeparator: "/",
+                platform: "linux",
+            };
+        },
+        async pluginSystemFsListDirectory(pluginId, path, options) {
+            rawCalls.push({ op: "sysfs:list", options, path, pluginId });
+            return { entries: [], parentPath: "/", path, truncated: false };
+        },
+        async pluginSystemFsCreateDirectory(pluginId, parentPath, name) {
+            rawCalls.push({ name, op: "sysfs:mkdir", parentPath, pluginId });
+            return { name, path: `${parentPath}/${name}` };
+        },
+        async pluginSystemFsTrashEntries(pluginId, paths) {
+            rawCalls.push({ op: "sysfs:trash", paths, pluginId });
+            return null;
+        },
+        async pluginSystemFsOpenTerminal(pluginId, directoryPath) {
+            rawCalls.push({ directoryPath, op: "sysfs:term", pluginId });
+            return null;
+        },
+        resolvePluginAssetUrl: () => null,
+    };
+
+    // Plugin without file:write is rejected for all 4 new Vault v1 file mutations.
+    const readOnlyPlugin = {
+        approvedHostPermissions: [],
+        id: "reader-only",
+        origin: "external",
+        permissions: ["file:read", "system_fs:read", "system_fs:write"],
+    };
+    const readOnlyScoped = createScopedPluginTransport(rawTransport, readOnlyPlugin);
+    const readOnlyFiles = createScopedPluginFilesApi(readOnlyScoped, readOnlyPlugin);
+
+    await assert.rejects(
+        () => readOnlyFiles.copyVaultFile("a.txt", "b.txt"),
+        (err) => err instanceof TransportError && err.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => readOnlyFiles.deleteVaultFile("a.txt"),
+        (err) => err instanceof TransportError && err.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => readOnlyFiles.deleteFolder("sub", { recursive: true }),
+        (err) => err instanceof TransportError && err.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => readOnlyFiles.moveFolder("sub", "archive/sub"),
+        (err) => err instanceof TransportError && err.code === "permission_denied"
+    );
+
+    // Unapproved system_fs permissions omit methods while keeping getCapabilities().
+    const unapprovedSystemFs = createScopedPluginSystemFsApi(rawTransport, readOnlyPlugin);
+    assert.equal(typeof unapprovedSystemFs.getCapabilities, "function");
+    assert.equal(unapprovedSystemFs.listDirectory, undefined);
+    assert.equal(unapprovedSystemFs.createDirectory, undefined);
+    assert.equal(unapprovedSystemFs.trashEntries, undefined);
+    assert.equal(unapprovedSystemFs.openTerminal, undefined);
+
+    // Plugin with file:write + approved system_fs:read gets Vault v1 mutations AND read-only systemFs.
+    const approvedReadPlugin = {
+        approvedHostPermissions: ["system_fs:read", "system_fs:trash"],
+        id: "files-plugin",
+        origin: "external",
+        permissions: ["file:read", "file:write", "system_fs:read", "system_fs:write"],
+    };
+    const writeScoped = createScopedPluginTransport(rawTransport, approvedReadPlugin);
+    const writeFiles = createScopedPluginFilesApi(writeScoped, approvedReadPlugin);
+    await writeFiles.copyVaultFile("notes/a.txt", "notes/b.txt");
+    await writeFiles.deleteVaultFile("notes/b.txt");
+    await writeFiles.deleteFolder("notes/old", { recursive: true });
+    await writeFiles.deleteFolder("notes/empty", false);
+    await writeFiles.moveFolder("notes/src", "archive/src");
+
+    const systemFs = createScopedPluginSystemFsApi(rawTransport, approvedReadPlugin);
+    assert.equal(typeof systemFs.listDirectory, "function");
+    // Declared system_fs:write is NOT approved -> omitted.
+    assert.equal(systemFs.createDirectory, undefined);
+    // Approved system_fs:trash is NOT declared in manifest -> omitted!
+    assert.equal(systemFs.trashEntries, undefined);
+
+    await systemFs.listDirectory("/home/demo", { includeHidden: true });
+    assert.deepEqual(rawCalls, [
+        { op: "copy", pluginId: "files-plugin", source: "notes/a.txt", target: "notes/b.txt" },
+        { op: "deleteFile", pluginId: "files-plugin", relativePath: "notes/b.txt" },
+        { op: "deleteFolder", pluginId: "files-plugin", recursive: true, relativePath: "notes/old" },
+        { op: "deleteFolder", pluginId: "files-plugin", recursive: false, relativePath: "notes/empty" },
+        { newPath: "archive/src", oldPath: "notes/src", op: "moveFolder", pluginId: "files-plugin" },
+        {
+            op: "sysfs:list",
+            options: { includeHidden: true },
+            path: "/home/demo",
+            pluginId: "files-plugin",
+        },
+    ]);
+
+    // HTTP-like transport without pluginSystemFs* methods degrades safely with all-false capabilities.
+    const httpSystemFs = createScopedPluginSystemFsApi({ kind: "http" }, approvedReadPlugin);
+    assert.equal(httpSystemFs.listDirectory, undefined);
+    const httpCaps = await httpSystemFs.getCapabilities();
+    assert.equal(httpCaps.canRead, false);
+    assert.equal(httpCaps.platform, "browser");
+});
+
+test("plugins view renders host-permission approvals with write->read coupling and shell reloads plugin on approval change", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+    const hostUpdates = [];
+
+    const externalFilesDescriptor = {
+        active: true,
+        approvedHostPermissions: [],
+        description: "Dual-pane explorer",
+        enabled: true,
+        hostPermissionsDeclared: true,
+        id: "stratomicon-files",
+        name: "Files",
+        origin: "external",
+        permissions: ["file:read", "file:write", "system_fs:read", "system_fs:write", "os:launch"],
+        required: false,
+        riskLabel: "High (Host access)",
+        riskLevel: "high",
+        status: "active",
+        ui: { entry: "ui/entry.js", styles: null, tagName: null },
+        uiSlots: [],
+        version: "0.2.0",
+        wasmMode: "none",
+    };
+
+    renderPluginsOverview(container, [externalFilesDescriptor], {
+        allowExternalPlugins: true,
+        expandedPluginIds: new Set(["stratomicon-files"]),
+        globalWasmEnabled: false,
+        onSetHostPermissions(pluginId, permissions) {
+            hostUpdates.push({ permissions, pluginId });
+        },
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+    });
+
+    assert.ok(container.textContent.includes("Pending host approval"));
+    assert.ok(container.textContent.includes("High (Host access)"));
+
+    // Checking system_fs:write automatically includes system_fs:read.
+    const writeCheckbox = container
+        .querySelectorAll('input[data-action="toggle-host-permission"]')
+        .find((node) => node.getAttribute("data-permission") === "system_fs:write");
+    assert.ok(writeCheckbox);
+    writeCheckbox.checked = true;
+    writeCheckbox.dispatchEvent({ stopPropagation() {}, type: "change" });
+    assert.deepEqual(hostUpdates[0], {
+        permissions: ["system_fs:read", "system_fs:write"],
+        pluginId: "stratomicon-files",
+    });
+
+    // Clicking "Approve host access" approves all declared host permissions.
+    const approveAllButton = container.querySelector('button[data-action="approve-host-permissions"]');
+    assert.ok(approveAllButton);
+    approveAllButton.click();
+    assert.deepEqual(hostUpdates[1], {
+        permissions: ["os:launch", "system_fs:read", "system_fs:write"],
+        pluginId: "stratomicon-files",
+    });
+
+    // When both read and write are approved, unchecking system_fs:read also clears system_fs:write.
+    renderPluginsOverview(
+        container,
+        [{ ...externalFilesDescriptor, approvedHostPermissions: ["system_fs:read", "system_fs:write"] }],
+        {
+            allowExternalPlugins: true,
+            expandedPluginIds: new Set(["stratomicon-files"]),
+            globalWasmEnabled: false,
+            onSetHostPermissions(pluginId, permissions) {
+                hostUpdates.push({ permissions, pluginId });
+            },
+            onToggleExternalApproval() {},
+            onToggleGlobalWasm() {},
+        }
+    );
+    const readCheckbox = container
+        .querySelectorAll('input[data-action="toggle-host-permission"]')
+        .find((node) => node.getAttribute("data-permission") === "system_fs:read");
+    readCheckbox.checked = false;
+    readCheckbox.dispatchEvent({ stopPropagation() {}, type: "change" });
+    assert.deepEqual(hostUpdates[2], {
+        permissions: [],
+        pluginId: "stratomicon-files",
+    });
+
+    // Verify live reload inside mountApp when Settings approves host permissions!
+    const appDoc = createMockDocumentFromIndexHtml();
+    const activationSnapshots = [];
+    let currentPlugins = [{ ...externalFilesDescriptor }];
+    const pluginModules = new Map();
+    pluginModules.set("mock-plugin://stratomicon-files/ui/entry.js", {
+        activate(context) {
+            activationSnapshots.push({
+                hasListDirectory: typeof context.systemFs?.listDirectory === "function",
+                hasOpenTerminal: typeof context.systemFs?.openTerminal === "function",
+            });
+            return { dispose() {} };
+        },
+    });
+
+    const baseTransport = createSkeletonTransport();
+    const appTransport = createSkeletonTransport({
+        async getConfig() {
+            const config = await baseTransport.getConfig();
+            return {
+                ...config,
+                modules: {
+                    ...config.modules,
+                    plugins: { allow_external: true, wasm_enabled: false },
+                },
+            };
+        },
+        async listPlugins() {
+            return currentPlugins;
+        },
+        async pluginSystemFsListDirectory() {
+            return { entries: [], parentPath: null, path: "/", truncated: false };
+        },
+        async pluginSystemFsOpenTerminal() {
+            return null;
+        },
+        async setPluginHostPermissions(pluginId, permissions) {
+            currentPlugins = currentPlugins.map((descriptor) =>
+                descriptor.id === pluginId
+                    ? { ...descriptor, approvedHostPermissions: [...permissions] }
+                    : descriptor
+            );
+            return currentPlugins[0];
+        },
+    });
+
+    const app = await mountApp({
+        documentObject: appDoc,
+        globalObject: { innerHeight: 800, innerWidth: 1200 },
+        importPluginModule: async (url) => pluginModules.get(url),
+        transport: appTransport,
+    });
+    await flushMicrotasks();
+    assert.deepEqual(activationSnapshots, [{ hasListDirectory: false, hasOpenTerminal: false }]);
+
+    // Open Settings -> Plugins and trigger Approve host access via the Settings controller.
+    const settingsBtn = appDoc.getElementById("ribbon-settings-button");
+    settingsBtn.click();
+    await flushMicrotasks();
+    const pluginsNav = appDoc.getElementById("settings-tab-plugins");
+    pluginsNav.click();
+    await flushMicrotasks();
+    const card = appDoc.querySelector('[data-plugin-id="stratomicon-files"]');
+    assert.ok(card);
+    card.click();
+    const settingsApproveBtn = appDoc.querySelector('button[data-action="approve-host-permissions"]');
+    assert.ok(settingsApproveBtn);
+    settingsApproveBtn.click();
+    await flushMicrotasks();
+
+    // Plugin must have reloaded with both listDirectory and openTerminal live on context.systemFs.
+    assert.equal(activationSnapshots.length, 2);
+    assert.deepEqual(activationSnapshots[1], { hasListDirectory: true, hasOpenTerminal: true });
+
+    app.dispose();
+});
+
+test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host permissions, System-FS desktop boundary, and core:fs:changed events", async () => {
+    const tauriCalls = [];
+    const tauriTransport = createTauriTransport({
+        core: {
+            async invoke(command, payload) {
+                    tauriCalls.push({ command, payload });
+                    switch (command) {
+                        case "copy_vault_file":
+                        case "plugin_copy_vault_file":
+                            return {
+                                createdAtMs: 1_700_000_000_000,
+                                entityDirective: null,
+                                entityId: null,
+                                fileName: "copy.txt",
+                                isHidden: false,
+                                isNom: false,
+                                mimeType: "text/plain; charset=utf-8",
+                                modifiedAtMs: 1_700_000_000_500,
+                                relativePath: "notes/copy.txt",
+                                sizeBytes: 12,
+                            };
+                        case "delete_vault_file":
+                        case "plugin_delete_vault_file":
+                            return createEmptyVaultStats();
+                        case "delete_folder":
+                        case "plugin_delete_folder":
+                            return { deletedEntityCount: 1, folders: [], relativePath: "old" };
+                        case "move_folder":
+                        case "plugin_move_folder":
+                            return {
+                                folders: ["archive/old"],
+                                movedEntityCount: 1,
+                                newRelativePath: "archive/old",
+                                oldRelativePath: "old",
+                            };
+                        case "set_plugin_host_permissions":
+                            return {
+                                active: true,
+                                approvedHostPermissions: payload.permissions,
+                                enabled: true,
+                                hostPermissionsDeclared: true,
+                                id: payload.pluginId,
+                                name: "Files",
+                                origin: "external",
+                                permissions: ["system_fs:read", "system_fs:write"],
+                                required: false,
+                                riskLabel: "High (Host access)",
+                                riskLevel: "high",
+                                status: "active",
+                                uiSlots: [],
+                                wasmMode: "none",
+                            };
+                        case "plugin_system_fs_get_capabilities":
+                            return {
+                                canChmod: true,
+                                canCompress: true,
+                                canOpenTerminal: true,
+                                canOpenWith: true,
+                                canRead: true,
+                                canRecents: true,
+                                canTrash: true,
+                                canWatch: true,
+                                canWrite: true,
+                                pathSeparator: "/",
+                                platform: "linux",
+                            };
+                        case "plugin_system_fs_list_places":
+                            return [{ icon: "home", id: "home", kind: "home", label: "Home", path: "/home/demo" }];
+                        case "plugin_system_fs_list_directory":
+                            return {
+                                entries: [
+                                    {
+                                        childCount: null,
+                                        createdAtMs: 100,
+                                        extension: "txt",
+                                        isDir: false,
+                                        isExecutable: false,
+                                        isHidden: false,
+                                        isReadonly: false,
+                                        isSymlink: false,
+                                        mimeType: "text/plain",
+                                        modifiedAtMs: 200,
+                                        name: "hello.txt",
+                                        path: "/home/demo/hello.txt",
+                                        permissionsText: "rw-r--r--",
+                                        sizeBytes: 42,
+                                        symlinkTarget: null,
+                                    },
+                                ],
+                                parentPath: "/home",
+                                path: "/home/demo",
+                                truncated: false,
+                            };
+                        case "plugin_system_fs_list_trash":
+                            return [
+                                {
+                                    deletedAtMs: 300,
+                                    id: "trash-1",
+                                    isDir: false,
+                                    name: "old.txt",
+                                    originalPath: "/home/demo/old.txt",
+                                    sizeBytes: 10,
+                                    trashPath: "/home/demo/.local/share/Trash/files/old.txt",
+                                },
+                            ];
+                        case "plugin_system_fs_list_open_with_apps":
+                            return [{ id: "org.gnome.TextEditor.desktop", isDefault: true, name: "Text Editor" }];
+                        case "plugin_system_fs_copy_entries":
+                            return [
+                                {
+                                    destinationPath: "/tmp/dst/hello.txt",
+                                    errorCode: null,
+                                    sourcePath: "/home/demo/hello.txt",
+                                    status: "ok",
+                                },
+                            ];
+                        case "plugin_system_fs_watch_directory":
+                            return "watch-1";
+                        case "plugin_system_fs_unwatch_directory":
+                        case "plugin_system_fs_cancel_job":
+                            return true;
+                        default:
+                            throw new Error(`Unexpected Tauri command: ${command}`);
+                    }
+                },
+        },
+    });
+
+    const httpRequests = [];
+    const httpTransport = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (url, init = {}) => {
+            const parsed = new URL(String(url));
+            const body = init.body ? JSON.parse(String(init.body)) : null;
+            httpRequests.push({ body, method: init.method ?? "GET", path: parsed.pathname });
+            let responseBody = null;
+            if (parsed.pathname === "/api/files/copy" || parsed.pathname === "/api/plugins/files/copy") {
+                responseBody = {
+                    createdAtMs: 1_700_000_000_000,
+                    entityDirective: null,
+                    entityId: null,
+                    fileName: "copy.txt",
+                    isHidden: false,
+                    isNom: false,
+                    mimeType: "text/plain; charset=utf-8",
+                    modifiedAtMs: 1_700_000_000_500,
+                    relativePath: "notes/copy.txt",
+                    sizeBytes: 12,
+                };
+            } else if (
+                parsed.pathname === "/api/files/delete" ||
+                parsed.pathname === "/api/plugins/files/delete"
+            ) {
+                responseBody = createEmptyVaultStats();
+            } else if (
+                parsed.pathname === "/api/folders/delete" ||
+                parsed.pathname === "/api/plugins/folders/delete"
+            ) {
+                responseBody = { deletedEntityCount: 1, folders: [], relativePath: "old" };
+            } else if (
+                parsed.pathname === "/api/folders/move" ||
+                parsed.pathname === "/api/plugins/folders/move"
+            ) {
+                responseBody = {
+                    folders: ["archive/old"],
+                    movedEntityCount: 1,
+                    newRelativePath: "archive/old",
+                    oldRelativePath: "old",
+                };
+            } else if (parsed.pathname === "/api/plugins/host-permissions") {
+                responseBody = {
+                    active: true,
+                    approvedHostPermissions: body.permissions,
+                    enabled: true,
+                    hostPermissionsDeclared: true,
+                    id: body.pluginId,
+                    name: "Files",
+                    origin: "external",
+                    permissions: ["system_fs:read", "system_fs:write"],
+                    required: false,
+                    riskLabel: "High (Host access)",
+                    riskLevel: "high",
+                    status: "active",
+                    uiSlots: [],
+                    wasmMode: "none",
+                };
+            }
+            return {
+                async json() {
+                    return responseBody;
+                },
+                ok: true,
+                status: 200,
+            };
+        },
+    });
+
+    // Vault v1 mutations + metadata normalization parity between Tauri and HTTP.
+    const tauriCopied = await tauriTransport.copyVaultFile("notes/a.txt", "notes/copy.txt");
+    const httpCopied = await httpTransport.copyVaultFile("notes/a.txt", "notes/copy.txt");
+    assert.deepEqual(tauriCopied, httpCopied);
+    assert.equal(tauriCopied.createdAtMs, 1_700_000_000_000);
+    assert.equal(tauriCopied.modifiedAtMs, 1_700_000_000_500);
+    assert.equal(tauriCopied.mimeType, "text/plain; charset=utf-8");
+
+    assert.deepEqual(
+        await tauriTransport.pluginCopyVaultFile("files", "notes/a.txt", "notes/copy.txt"),
+        await httpTransport.pluginCopyVaultFile("files", "notes/a.txt", "notes/copy.txt")
+    );
+    assert.deepEqual(
+        await tauriTransport.deleteVaultFile("notes/copy.txt"),
+        await httpTransport.deleteVaultFile("notes/copy.txt")
+    );
+    assert.deepEqual(
+        await tauriTransport.pluginDeleteVaultFile("files", "notes/copy.txt"),
+        await httpTransport.pluginDeleteVaultFile("files", "notes/copy.txt")
+    );
+    assert.deepEqual(
+        await tauriTransport.deleteFolder("old", true),
+        await httpTransport.deleteFolder("old", true)
+    );
+    assert.deepEqual(
+        await tauriTransport.pluginDeleteFolder("files", "old", true),
+        await httpTransport.pluginDeleteFolder("files", "old", true)
+    );
+    assert.deepEqual(
+        await tauriTransport.moveFolder("old", "archive/old"),
+        await httpTransport.moveFolder("old", "archive/old")
+    );
+    assert.deepEqual(
+        await tauriTransport.pluginMoveFolder("files", "old", "archive/old"),
+        await httpTransport.pluginMoveFolder("files", "old", "archive/old")
+    );
+    assert.deepEqual(
+        await tauriTransport.setPluginHostPermissions("files", ["system_fs:read"]),
+        await httpTransport.setPluginHostPermissions("files", ["system_fs:read"])
+    );
+
+    // Desktop System-FS methods work over Tauri IPC and are omitted from HTTP transport.
+    const desktopCaps = await tauriTransport.pluginSystemFsGetCapabilities("files");
+    assert.equal(desktopCaps.canRead, true);
+    assert.equal(desktopCaps.canWrite, true);
+    assert.equal((await tauriTransport.pluginSystemFsListPlaces("files"))[0].path, "/home/demo");
+    assert.equal((await tauriTransport.pluginSystemFsListDirectory("files", "/home/demo")).entries.length, 1);
+    assert.equal((await tauriTransport.pluginSystemFsListTrash("files"))[0].id, "trash-1");
+    assert.equal((await tauriTransport.pluginSystemFsListOpenWithApps("files", "/home/demo/hello.txt"))[0].isDefault, true);
+    assert.equal(
+        (await tauriTransport.pluginSystemFsCopyEntries("files", ["/home/demo/hello.txt"], "/tmp/dst"))[0].status,
+        "ok"
+    );
+    assert.equal(await tauriTransport.pluginSystemFsWatchDirectory("files", "/home/demo"), "watch-1");
+    assert.equal(await tauriTransport.pluginSystemFsUnwatchDirectory("files", "watch-1"), true);
+    assert.equal(await tauriTransport.pluginSystemFsCancelJob("files", "job-1"), true);
+
+    const browserCaps = await httpTransport.pluginSystemFsGetCapabilities("files");
+    assert.equal(browserCaps.canRead, false);
+    assert.equal(browserCaps.platform, "browser");
+    assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsListDirectory, undefined);
+    assert.ok(httpRequests.some((req) => req.path === "/api/plugins/host-permissions"));
+    assert.ok(tauriCalls.some((call) => call.command === "plugin_system_fs_list_directory"));
+
+    // Verify shell_events maps folder_deleted and system_fs_changed to exact Shell event topics.
+    const emitted = [];
+    const router = createShellEventController({
+        emit(topic, payload) {
+            emitted.push({ payload, topic });
+        },
+        emitAsync: async () => {},
+        pluginManager: { reconcileUiPlugins: async () => {}, unloadExternalUiPlugins: () => {} },
+        refreshWindowState: async () => ({ available: false, decorated: true, frameMode: "native", maximized: false, platform: "linux" }),
+        setPanelOpen: () => {},
+        setStatus: () => {},
+        setTheme: () => {},
+        settingsController: {
+            closeSettings() {},
+            openSettings() {},
+            refreshFileHandlers: async () => [],
+            refreshPluginsList: async () => [],
+            refreshServerStatus: async () => {},
+            registerPluginSection: () => () => {},
+            setExternalPluginsPath() {},
+            setFileHandlers() {},
+            setPluginPolicy() {},
+            setPlugins() {},
+            setTheme() {},
+            setTransport() {},
+            setWindowState() {},
+        },
+        state: {
+            activeVaultEpoch: 1,
+            lastCoreEventSeq: 0,
+            theme: "dark",
+            transport: null,
+            vaultSnapshot: null,
+        },
+        vaultController: {
+            closeQuickSwitcher() {},
+            closeVaultManager() {},
+            openQuickSwitcher() {},
+            openVaultManager() {},
+            refreshVaults: async () => null,
+            setCoreVersion() {},
+            setFolderPickerAvailable() {},
+            setLanguage() {},
+            setTransport() {},
+            setVaultPath() {},
+        },
+    });
+    router.handleCoreEvent({
+        event: { relativePath: "old", type: "folder_deleted" },
+        seq: 1,
+        source: "ui",
+        vaultEpoch: 1,
+    });
+    router.handleCoreEvent({
+        event: { changeKind: "modified", path: "/home/demo", type: "system_fs_changed", watchId: "watch-1" },
+        seq: 2,
+        source: "watcher",
+        vaultEpoch: 1,
+    });
+    assert.equal(emitted.some((entry) => entry.topic === "core:folder:deleted"), true);
+    assert.equal(emitted.some((entry) => entry.topic === "core:fs:changed"), true);
+    const fsChanged = emitted.find((entry) => entry.topic === "core:fs:changed");
+    assert.equal(fsChanged.payload.event.watchId, "watch-1");
+    assert.equal(fsChanged.payload.event.path, "/home/demo");
+});

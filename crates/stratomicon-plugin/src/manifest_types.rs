@@ -251,6 +251,20 @@ impl PluginManifest {
         self.permissions.contains(&permission)
     }
 
+    /// Returns all desktop host-privileged permissions declared by this manifest in sorted order.
+    #[must_use]
+    pub fn host_privileged_permissions(&self) -> Vec<PluginPermission> {
+        let mut permissions: Vec<PluginPermission> = self
+            .permissions
+            .iter()
+            .copied()
+            .filter(|permission| permission.is_host_privileged())
+            .collect();
+        permissions.sort_unstable();
+        permissions.dedup();
+        permissions
+    }
+
     /// Returns true when the manifest requests any feature restricted strictly to verified Core plugins.
     #[must_use]
     pub fn uses_core_only_features(&self) -> bool {
@@ -369,7 +383,7 @@ impl PluginOrigin {
 }
 
 /// Explicit capability permission declared in a plugin manifest.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum PluginPermission {
     /// Read allowed module and plugin configuration options through `CoreApi`.
     #[serde(rename = "config:read")]
@@ -389,9 +403,21 @@ pub enum PluginPermission {
     /// Read diagnostic log snapshots and metadata through `CoreApi` (Core plugins only).
     #[serde(rename = "log:read")]
     LogRead,
+    /// Query registered desktop OS applications, launch files with a chosen app, and open a terminal.
+    #[serde(rename = "os:launch")]
+    OsLaunch,
     /// Provide declarative sync rules and programmatic sync hook decisions.
     #[serde(rename = "sync:rules")]
     SyncRules,
+    /// Read desktop OS directory listings, file metadata, places, recents, and directory watches outside the vault.
+    #[serde(rename = "system_fs:read")]
+    SystemFsRead,
+    /// Move desktop OS entries to Trash/Recycle Bin, list Trash, restore entries, and empty Trash.
+    #[serde(rename = "system_fs:trash")]
+    SystemFsTrash,
+    /// Mutate desktop OS files and folders (create, rename, move, copy, compress, delete, chmod).
+    #[serde(rename = "system_fs:write")]
+    SystemFsWrite,
     /// Execute a sandboxed WebAssembly module bundled with the plugin.
     #[serde(rename = "wasm:execute")]
     WasmExecute,
@@ -408,7 +434,11 @@ impl PluginPermission {
             Self::FileWrite => "file:write",
             Self::LogManage => "log:manage",
             Self::LogRead => "log:read",
+            Self::OsLaunch => "os:launch",
             Self::SyncRules => "sync:rules",
+            Self::SystemFsRead => "system_fs:read",
+            Self::SystemFsTrash => "system_fs:trash",
+            Self::SystemFsWrite => "system_fs:write",
             Self::WasmExecute => "wasm:execute",
         }
     }
@@ -423,10 +453,24 @@ impl PluginPermission {
             "file:write" => Some(Self::FileWrite),
             "log:manage" => Some(Self::LogManage),
             "log:read" => Some(Self::LogRead),
+            "os:launch" => Some(Self::OsLaunch),
             "sync:rules" => Some(Self::SyncRules),
+            "system_fs:read" => Some(Self::SystemFsRead),
+            "system_fs:trash" => Some(Self::SystemFsTrash),
+            "system_fs:write" => Some(Self::SystemFsWrite),
             "wasm:execute" => Some(Self::WasmExecute),
             _ => None,
         }
+    }
+
+    /// Returns true when this permission grants desktop OS host access outside the active vault
+    /// and requires explicit hash-pinned user approval in `PluginTrustPolicy`.
+    #[must_use]
+    pub const fn is_host_privileged(self) -> bool {
+        matches!(
+            self,
+            Self::OsLaunch | Self::SystemFsRead | Self::SystemFsTrash | Self::SystemFsWrite
+        )
     }
 }
 

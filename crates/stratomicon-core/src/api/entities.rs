@@ -10,7 +10,7 @@ use stratomicon_plugin::PluginPermission;
 use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
-use crate::files::RenamedFolder;
+use crate::files::{DeletedFolder, RenamedFolder};
 use crate::index::EntityFilter;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::model::{
@@ -175,6 +175,109 @@ impl CoreApi {
             });
         }
         Ok(detail)
+    }
+
+    /// Deletes a folder inside the open vault (`recursive = false` requires empty), cleans up indexed
+    /// descendant `.nom` entities, and emits [`CoreEvent::FolderDeleted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the folder is invalid, missing, non-empty (when `!recursive`), or fails.
+    pub fn delete_folder(
+        &mut self,
+        relative_path: &str,
+        recursive: bool,
+    ) -> Result<DeletedFolder, CoreError> {
+        let deleted = self.vault_mut()?.delete_folder(relative_path, recursive)?;
+        let mut fields = BTreeMap::new();
+        fields.insert("path".to_owned(), deleted.relative_path.clone());
+        fields.insert("recursive".to_owned(), recursive.to_string());
+        fields.insert(
+            "deleted_entities".to_owned(),
+            deleted.deleted_entity_count.to_string(),
+        );
+        let recorded = self.logger.record(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "folder.delete",
+            &fields,
+            None,
+        );
+        self.emit_log_update_if_recorded(recorded);
+        self.emit_event(CoreEvent::FolderDeleted {
+            relative_path: deleted.relative_path.clone(),
+        });
+        Ok(deleted)
+    }
+
+    /// Moves a folder inside the open vault to `new_relative_path`, updating nested `.nom` index
+    /// entries while preserving stable entity identifiers and emitting [`CoreEvent::FolderRenamed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, paths are invalid, moving into self, target collides, or I/O fails.
+    pub fn move_folder(
+        &mut self,
+        old_relative_path: &str,
+        new_relative_path: &str,
+    ) -> Result<RenamedFolder, CoreError> {
+        let moved = self
+            .vault_mut()?
+            .move_folder(old_relative_path, new_relative_path)?;
+        if moved.old_relative_path != moved.new_relative_path {
+            let mut fields = BTreeMap::new();
+            fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
+            fields.insert("new_path".to_owned(), moved.new_relative_path.clone());
+            fields.insert(
+                "moved_entities".to_owned(),
+                moved.moved_entity_count.to_string(),
+            );
+            let recorded = self.logger.record(
+                LogLevel::Info,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "folder.move",
+                &fields,
+                None,
+            );
+            self.emit_log_update_if_recorded(recorded);
+            self.emit_event(CoreEvent::FolderRenamed {
+                new_relative_path: moved.new_relative_path.clone(),
+                old_relative_path: moved.old_relative_path.clone(),
+            });
+        }
+        Ok(moved)
+    }
+
+    /// Deletes a vault folder on behalf of `plugin_id` after enforcing `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or deletion fails.
+    pub fn plugin_delete_folder(
+        &mut self,
+        plugin_id: &str,
+        relative_path: &str,
+        recursive: bool,
+    ) -> Result<DeletedFolder, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        self.delete_folder(relative_path, recursive)
+    }
+
+    /// Moves a vault folder on behalf of `plugin_id` after enforcing `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:write`, or moving fails.
+    pub fn plugin_move_folder(
+        &mut self,
+        plugin_id: &str,
+        old_relative_path: &str,
+        new_relative_path: &str,
+    ) -> Result<RenamedFolder, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        self.move_folder(old_relative_path, new_relative_path)
     }
 
     /// Renames a folder inside the open vault on behalf of `plugin_id` after enforcing `file:write`.

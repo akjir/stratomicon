@@ -94,6 +94,8 @@ pub struct ActivePluginRuleset {
 pub struct PluginDescriptor {
     /// True when the plugin is currently active under user preference and trust policy.
     pub active: bool,
+    /// Declared desktop host-privileged permissions currently approved under hash-pinned policy.
+    pub approved_host_permissions: Vec<PluginPermission>,
     /// Declared `.nom` Top-Level Block Web Component handlers.
     pub block_handlers: Vec<BlockHandlerSpec>,
     /// Declared `STRAT-CONFIG 0.8.0` configuration section and tier policy overrides.
@@ -106,6 +108,8 @@ pub struct PluginDescriptor {
     pub entity_handlers: Vec<EntityHandlerSpec>,
     /// Declared file handlers.
     pub file_handlers: Vec<FileHandlerSpec>,
+    /// Desktop host-privileged permissions declared by `plugin.nom` (`system_fs:*`, `os:launch`).
+    pub host_permissions_declared: Vec<PluginPermission>,
     /// Stable lowercase plugin identifier.
     pub id: String,
     /// Display name from `plugin.nom`.
@@ -120,8 +124,10 @@ pub struct PluginDescriptor {
     pub permissions: Vec<PluginPermission>,
     /// True when this bundled Core plugin is mandatory and always active.
     pub required: bool,
-    /// Risk category string (`declarative_only`, `inspectable_script`, or `opaque_wasm`).
+    /// Risk category string (`declarative_only`, `inspectable_script`, `opaque_wasm`, `host_access`, or `opaque_wasm_and_host_access`).
     pub risk_category: String,
+    /// Sentence-case UI badge label (`Low`, `Medium`, `High (WASM)`, `High (Host access)`, or `High (WASM + Host)`).
+    pub risk_label: String,
     /// Automatic risk level (`low`, `medium`, or `high`).
     pub risk_level: RiskLevel,
     /// Declared `STRAT-RULESET 0.5.0` schema files bundled with this plugin.
@@ -246,6 +252,33 @@ impl PluginRegistry {
         self.plugins.get(plugin_id).is_some_and(|entry| {
             self.is_entry_active(entry) && entry.manifest.has_permission(permission)
         })
+    }
+
+    /// Returns true when `plugin_id` is active, declares `permission`, and has explicit host approval
+    /// when `permission` is desktop host-privileged (`system_fs:*` or `os:launch`).
+    #[must_use]
+    pub fn has_approved_host_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> bool {
+        self.has_permission(plugin_id, permission)
+            && self
+                .policy
+                .is_host_permission_approved(plugin_id, permission)
+    }
+
+    /// Returns all declared and currently approved desktop host permissions for `plugin_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`] or [`PluginError::PluginDisabled`] when inactive.
+    pub fn approved_host_permissions_for_active(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<PluginPermission>, PluginError> {
+        let entry = self.require_active_plugin(plugin_id)?;
+        Ok(self.effective_approved_host_permissions(entry))
     }
 
     /// Queries `stratomicon_plugin_info` from an active registered plugin's sandboxed WASM module.
@@ -771,6 +804,31 @@ impl PluginRegistry {
         }
     }
 
+    /// Verifies that `plugin_id` is active, declares desktop host `permission`, and holds explicit
+    /// hash-pinned user approval for that permission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`], [`PluginError::PluginDisabled`],
+    /// [`PluginError::PermissionDenied`], or [`PluginError::HostPermissionApprovalRequired`].
+    pub fn require_host_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<(), PluginError> {
+        self.require_permission(plugin_id, permission)?;
+        if permission.is_host_privileged()
+            && !self
+                .policy
+                .is_host_permission_approved(plugin_id, permission)
+        {
+            return Err(PluginError::HostPermissionApprovalRequired {
+                permission: permission.as_str(),
+            });
+        }
+        Ok(())
+    }
+
     /// Resolves the highest-precedence active `block_handler` for `(<entity_directive>, <block_directive>)` (`STRAT-PLUGIN-019`).
     #[must_use]
     pub fn resolve_block_handler(
@@ -922,6 +980,47 @@ impl PluginRegistry {
         self.policy.set_global_wasm_enabled(enabled);
     }
 
+    /// Sets the explicitly approved desktop host permissions for `plugin_id` and returns its descriptor.
+    ///
+    /// Every requested permission must be host-privileged (`system_fs:*` or `os:launch`) and declared
+    /// in the plugin's manifest. Approving `system_fs:write` also confirms `system_fs:read` when declared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`] when missing or [`PluginError::PermissionDenied`]
+    /// when a requested permission is non-privileged or not declared by the plugin.
+    pub fn set_host_permissions_approval(
+        &mut self,
+        plugin_id: &str,
+        approved_permissions: &[PluginPermission],
+    ) -> Result<PluginDescriptor, PluginError> {
+        let Some(existing) = self.plugins.get(plugin_id) else {
+            return Err(PluginError::PluginNotFound);
+        };
+        let mut validated = Vec::with_capacity(approved_permissions.len());
+        for &permission in approved_permissions {
+            if !permission.is_host_privileged() || !existing.manifest.has_permission(permission) {
+                return Err(PluginError::PermissionDenied {
+                    permission: permission.as_str(),
+                });
+            }
+            validated.push(permission);
+        }
+        if validated.contains(&PluginPermission::SystemFsWrite)
+            && existing
+                .manifest
+                .has_permission(PluginPermission::SystemFsRead)
+        {
+            validated.push(PluginPermission::SystemFsRead);
+        }
+        self.policy.set_host_permissions(plugin_id, &validated);
+        let entry = self
+            .plugins
+            .get(plugin_id)
+            .ok_or(PluginError::PluginNotFound)?;
+        Ok(self.describe_plugin(entry))
+    }
+
     /// Enables or disables a registered plugin and returns its updated descriptor.
     ///
     /// # Errors
@@ -993,7 +1092,8 @@ impl PluginRegistry {
 
     /// Builds a [`PluginDescriptor`] for one registered plugin.
     fn describe_plugin(&self, entry: &RegisteredPlugin) -> PluginDescriptor {
-        let risk_level = security::classify_risk(&entry.manifest);
+        let (risk_level, risk_category, risk_label) =
+            security::classify_risk_metadata(&entry.manifest);
         let wasm_artifact_available = Self::has_wasm_artifact(entry);
         let lifecycle = self.evaluate_plugin_lifecycle(entry);
         let wasm_commands = entry
@@ -1001,15 +1101,19 @@ impl PluginRegistry {
             .wasm
             .as_ref()
             .map_or_else(Vec::new, |wasm| wasm.commands.clone());
+        let host_permissions_declared = entry.manifest.host_privileged_permissions();
+        let approved_host_permissions = self.effective_approved_host_permissions(entry);
 
         PluginDescriptor {
             active: lifecycle.active,
+            approved_host_permissions,
             block_handlers: entry.manifest.block_handlers.clone(),
             config_sections: entry.manifest.config_sections.clone(),
             description: entry.manifest.description.clone(),
             enabled: lifecycle.enabled,
             entity_handlers: entry.manifest.entity_handlers.clone(),
             file_handlers: entry.manifest.file_handlers.clone(),
+            host_permissions_declared,
             id: entry.manifest.id.clone(),
             name: entry.manifest.name.clone(),
             origin: entry.origin,
@@ -1017,7 +1121,8 @@ impl PluginRegistry {
             package_sha256: entry.package_sha256.clone(),
             permissions: entry.manifest.permissions.clone(),
             required: entry.manifest.required,
-            risk_category: risk_level.category().to_owned(),
+            risk_category: risk_category.to_owned(),
+            risk_label: risk_label.to_owned(),
             risk_level,
             rulesets: entry.manifest.rulesets.clone(),
             status: lifecycle.status,
@@ -1035,6 +1140,22 @@ impl PluginRegistry {
             wasm_enabled: lifecycle.active && lifecycle.wasm_access.is_executable(),
             wasm_mode: entry.manifest.wasm_mode(),
         }
+    }
+
+    /// Returns the sorted intersection of declared and policy-approved desktop host permissions.
+    fn effective_approved_host_permissions(
+        &self,
+        entry: &RegisteredPlugin,
+    ) -> Vec<PluginPermission> {
+        entry
+            .manifest
+            .host_privileged_permissions()
+            .into_iter()
+            .filter(|permission| {
+                self.policy
+                    .is_host_permission_approved(&entry.manifest.id, *permission)
+            })
+            .collect()
     }
 
     /// Scans `directory`, resolves winning candidates per plugin ID, and rejects existing duplicates

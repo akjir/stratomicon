@@ -13,6 +13,7 @@ import {
     normalizeActiveSchema,
     normalizeConfigSnapshot,
     normalizeCoreEventEnvelope,
+    normalizeDeletedFolder,
     normalizeEntityDetail,
     normalizeEntityList,
     normalizeFileHandlerList,
@@ -37,6 +38,7 @@ import {
     normalizeSyncRules,
     normalizeTransportError,
     normalizeVaultBinaryFile,
+    normalizeVaultFileEntry,
     normalizeVaultFileList,
     normalizeVaultMutationResult,
     normalizeVaultRegistrySnapshot,
@@ -44,8 +46,24 @@ import {
     normalizeWindowState,
     sanitizeFilePickerOptions,
 } from "./transport_normalizers.js";
+import {
+    normalizeSystemAppList,
+    normalizeSystemDirListing,
+    normalizeSystemFsBatchOutcomes,
+    normalizeSystemFsCapabilities,
+    normalizeSystemFsEntry,
+    normalizeSystemFsEntryList,
+    normalizeSystemPlaceList,
+    normalizeSystemTrashList,
+} from "./transport_system_fs.js";
 
 const CORE_EVENT_CHANNEL = "stratomicon://core-event";
+const TAURI_DRAG_CHANNELS = [
+    ["tauri://drag-enter", "enter"],
+    ["tauri://drag-over", "over"],
+    ["tauri://drag-drop", "drop"],
+    ["tauri://drag-leave", "leave"],
+];
 
 /**
  * Creates a Tauri IPC transport adapter bound to the provided Tauri runtime object.
@@ -91,6 +109,13 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             await invokeCommand("window_close");
             return null;
         },
+        async copyVaultFile(sourceRelativePath, targetRelativePath) {
+            const payload = await invokeCommand("copy_vault_file", {
+                sourceRelativePath,
+                targetRelativePath,
+            });
+            return normalizeVaultFileEntry(payload, "tauri");
+        },
         async createEntity(request) {
             const payload = await invokeCommand("create_entity", { request });
             return normalizeEntityDetail(payload, "tauri");
@@ -109,6 +134,17 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         },
         async deleteEntity(entityId) {
             const payload = await invokeCommand("delete_entity", { entityId });
+            return normalizeIndexStats(payload, "tauri");
+        },
+        async deleteFolder(relativePath, recursive = false) {
+            const payload = await invokeCommand("delete_folder", {
+                recursive: Boolean(recursive),
+                relativePath,
+            });
+            return normalizeDeletedFolder(payload, "tauri");
+        },
+        async deleteVaultFile(relativePath) {
+            const payload = await invokeCommand("delete_vault_file", { relativePath });
             return normalizeIndexStats(payload, "tauri");
         },
         async getActiveSchema() {
@@ -199,6 +235,13 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizeEntityDetail(payload, "tauri");
         },
+        async moveFolder(oldRelativePath, newRelativePath) {
+            const payload = await invokeCommand("move_folder", {
+                newRelativePath,
+                oldRelativePath,
+            });
+            return normalizeRenamedFolder(payload, "tauri");
+        },
         async moveVault(vaultId, newParentPath) {
             const payload = await invokeCommand("move_vault", {
                 newParentPath,
@@ -255,6 +298,29 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             const payload = await invokeCommand("plugin_clear_logs", { pluginId });
             return normalizeLogSnapshot(payload, "tauri");
         },
+        async pluginCopyVaultFile(pluginId, sourceRelativePath, targetRelativePath) {
+            const payload = await invokeCommand("plugin_copy_vault_file", {
+                pluginId,
+                sourceRelativePath,
+                targetRelativePath,
+            });
+            return normalizeVaultFileEntry(payload, "tauri");
+        },
+        async pluginDeleteFolder(pluginId, relativePath, recursive = false) {
+            const payload = await invokeCommand("plugin_delete_folder", {
+                pluginId,
+                recursive: Boolean(recursive),
+                relativePath,
+            });
+            return normalizeDeletedFolder(payload, "tauri");
+        },
+        async pluginDeleteVaultFile(pluginId, relativePath) {
+            const payload = await invokeCommand("plugin_delete_vault_file", {
+                pluginId,
+                relativePath,
+            });
+            return normalizeIndexStats(payload, "tauri");
+        },
         async pluginGetConfig(pluginId, scope, key = null) {
             return invokeCommand("plugin_get_config", {
                 key,
@@ -282,6 +348,14 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 pluginId,
             });
             return normalizeLogRecordResponse(payload, "tauri");
+        },
+        async pluginMoveFolder(pluginId, oldRelativePath, newRelativePath) {
+            const payload = await invokeCommand("plugin_move_folder", {
+                newRelativePath,
+                oldRelativePath,
+                pluginId,
+            });
+            return normalizeRenamedFolder(payload, "tauri");
         },
         async pluginMoveVaultFile(pluginId, oldRelativePath, newRelativePath) {
             const payload = await invokeCommand("plugin_move_vault_file", {
@@ -328,6 +402,157 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 scope,
                 value,
             });
+        },
+        async pluginSystemFsCancelJob(pluginId, jobId) {
+            const payload = await invokeCommand("plugin_system_fs_cancel_job", { jobId, pluginId });
+            return Boolean(payload);
+        },
+        async pluginSystemFsCompressEntries(pluginId, paths, targetArchivePath, options = null) {
+            const payload = await invokeCommand("plugin_system_fs_compress_entries", {
+                options,
+                paths,
+                pluginId,
+                targetArchivePath,
+            });
+            return normalizeSystemFsEntry(payload, "tauri");
+        },
+        async pluginSystemFsCopyEntries(pluginId, sourcePaths, targetDir, options = null) {
+            const payload = await invokeCommand("plugin_system_fs_copy_entries", {
+                options,
+                pluginId,
+                sourcePaths,
+                targetDir,
+            });
+            return normalizeSystemFsBatchOutcomes(payload, "tauri");
+        },
+        async pluginSystemFsCreateDirectory(pluginId, parentPath, name) {
+            const payload = await invokeCommand("plugin_system_fs_create_directory", {
+                name,
+                parentPath,
+                pluginId,
+            });
+            return normalizeSystemFsEntry(payload, "tauri");
+        },
+        async pluginSystemFsCreateFile(pluginId, parentPath, name) {
+            const payload = await invokeCommand("plugin_system_fs_create_file", {
+                name,
+                parentPath,
+                pluginId,
+            });
+            return normalizeSystemFsEntry(payload, "tauri");
+        },
+        async pluginSystemFsDeletePermanently(pluginId, paths, options = null) {
+            await invokeCommand("plugin_system_fs_delete_permanently", {
+                options,
+                paths,
+                pluginId,
+            });
+            return null;
+        },
+        async pluginSystemFsEmptyTrash(pluginId) {
+            await invokeCommand("plugin_system_fs_empty_trash", { pluginId });
+            return null;
+        },
+        async pluginSystemFsGetCapabilities(pluginId) {
+            const payload = await invokeCommand("plugin_system_fs_get_capabilities", { pluginId });
+            return normalizeSystemFsCapabilities(payload, "tauri");
+        },
+        async pluginSystemFsListDirectory(pluginId, path, options = null) {
+            const payload = await invokeCommand("plugin_system_fs_list_directory", {
+                options,
+                path,
+                pluginId,
+            });
+            return normalizeSystemDirListing(payload, "tauri");
+        },
+        async pluginSystemFsListOpenWithApps(pluginId, path) {
+            const payload = await invokeCommand("plugin_system_fs_list_open_with_apps", {
+                path,
+                pluginId,
+            });
+            return normalizeSystemAppList(payload, "tauri");
+        },
+        async pluginSystemFsListPlaces(pluginId) {
+            const payload = await invokeCommand("plugin_system_fs_list_places", { pluginId });
+            return normalizeSystemPlaceList(payload, "tauri");
+        },
+        async pluginSystemFsListRecents(pluginId, options = null) {
+            const payload = await invokeCommand("plugin_system_fs_list_recents", {
+                options,
+                pluginId,
+            });
+            return normalizeSystemFsEntryList(payload, "tauri");
+        },
+        async pluginSystemFsListTrash(pluginId) {
+            const payload = await invokeCommand("plugin_system_fs_list_trash", { pluginId });
+            return normalizeSystemTrashList(payload, "tauri");
+        },
+        async pluginSystemFsMoveEntries(pluginId, sourcePaths, targetDir, options = null) {
+            const payload = await invokeCommand("plugin_system_fs_move_entries", {
+                options,
+                pluginId,
+                sourcePaths,
+                targetDir,
+            });
+            return normalizeSystemFsBatchOutcomes(payload, "tauri");
+        },
+        async pluginSystemFsOpenTerminal(pluginId, directoryPath) {
+            await invokeCommand("plugin_system_fs_open_terminal", { directoryPath, pluginId });
+            return null;
+        },
+        async pluginSystemFsOpenWithApp(pluginId, path, appId = null) {
+            await invokeCommand("plugin_system_fs_open_with_app", { appId, path, pluginId });
+            return null;
+        },
+        async pluginSystemFsRenameEntry(pluginId, path, newName) {
+            const payload = await invokeCommand("plugin_system_fs_rename_entry", {
+                newName,
+                path,
+                pluginId,
+            });
+            return normalizeSystemFsEntry(payload, "tauri");
+        },
+        async pluginSystemFsRestoreTrashEntries(pluginId, ids) {
+            await invokeCommand("plugin_system_fs_restore_trash_entries", { ids, pluginId });
+            return null;
+        },
+        async pluginSystemFsSearchDirectory(pluginId, rootPath, options = null) {
+            const payload = await invokeCommand("plugin_system_fs_search_directory", {
+                options,
+                pluginId,
+                rootPath,
+            });
+            return normalizeSystemFsEntryList(payload, "tauri");
+        },
+        async pluginSystemFsSetExecutable(pluginId, path, executable) {
+            const payload = await invokeCommand("plugin_system_fs_set_executable", {
+                executable: Boolean(executable),
+                path,
+                pluginId,
+            });
+            return normalizeSystemFsEntry(payload, "tauri");
+        },
+        async pluginSystemFsStatPath(pluginId, path) {
+            const payload = await invokeCommand("plugin_system_fs_stat_path", { path, pluginId });
+            return normalizeSystemFsEntry(payload, "tauri");
+        },
+        async pluginSystemFsTrashEntries(pluginId, paths) {
+            await invokeCommand("plugin_system_fs_trash_entries", { paths, pluginId });
+            return null;
+        },
+        async pluginSystemFsUnwatchDirectory(pluginId, watchId) {
+            const payload = await invokeCommand("plugin_system_fs_unwatch_directory", {
+                pluginId,
+                watchId,
+            });
+            return Boolean(payload);
+        },
+        async pluginSystemFsWatchDirectory(pluginId, path) {
+            const payload = await invokeCommand("plugin_system_fs_watch_directory", {
+                path,
+                pluginId,
+            });
+            return typeof payload === "string" && payload.length > 0 ? payload : null;
         },
         async readVaultFileBase64(relativePath) {
             const payload = await invokeCommand("read_vault_file_base64", { relativePath });
@@ -454,6 +679,13 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizePluginDescriptor(payload, "tauri");
         },
+        async setPluginHostPermissions(pluginId, permissions) {
+            const payload = await invokeCommand("set_plugin_host_permissions", {
+                permissions: Array.isArray(permissions) ? permissions : [],
+                pluginId,
+            });
+            return normalizePluginDescriptor(payload, "tauri");
+        },
         async setPluginWasmApproval(pluginId, approved) {
             const payload = await invokeCommand("set_plugin_wasm_approval", {
                 approved: Boolean(approved),
@@ -479,6 +711,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         },
         subscribeEvents(handler) {
             return subscribeTauriCoreEvents(tauriGlobal, handler);
+        },
+        subscribeExternalFileDrop(handler) {
+            return subscribeTauriExternalFileDrop(tauriGlobal, handler);
         },
         async toggleMaximizeWindow() {
             const payload = await invokeCommand("window_toggle_maximize");
@@ -580,5 +815,69 @@ function subscribeTauriCoreEvents(tauriGlobal, handler) {
             unlistenFunction = null;
             disposeHandle();
         }
+    };
+}
+
+/**
+ * Subscribes to Tauri v2 desktop drag-and-drop channels (`tauri://drag-*`) and forwards normalized events.
+ * @param {unknown} tauriGlobal Global Tauri bridge object.
+ * @param {(event: { clientX: number, clientY: number, paths: Array<string>, type: "enter" | "over" | "drop" | "leave" }) => void} handler Drop event callback.
+ * @returns {() => void}
+ */
+function subscribeTauriExternalFileDrop(tauriGlobal, handler) {
+    const listenFunction = resolveTauriEventListener(tauriGlobal);
+    if (listenFunction === null || typeof handler !== "function") {
+        return () => {};
+    }
+
+    let disposed = false;
+    /** @type {Array<() => void>} */
+    const unlisteners = [];
+
+    for (const [channel, eventKind] of TAURI_DRAG_CHANNELS) {
+        Promise.resolve(
+            listenFunction(channel, (tauriEvent) => {
+                if (disposed) {
+                    return;
+                }
+                const rawPayload =
+                    typeof tauriEvent === "object" && tauriEvent !== null && "payload" in tauriEvent
+                        ? /** @type {Record<string, unknown>} */ (tauriEvent).payload
+                        : tauriEvent;
+                const record =
+                    typeof rawPayload === "object" && rawPayload !== null
+                        ? /** @type {Record<string, unknown>} */ (rawPayload)
+                        : {};
+                const position =
+                    typeof record.position === "object" && record.position !== null
+                        ? /** @type {Record<string, unknown>} */ (record.position)
+                        : {};
+                const rawPaths = Array.isArray(record.paths) ? record.paths : [];
+                handler({
+                    clientX: Number.isFinite(position.x) ? /** @type {number} */ (position.x) : 0,
+                    clientY: Number.isFinite(position.y) ? /** @type {number} */ (position.y) : 0,
+                    paths: rawPaths.filter((entry) => typeof entry === "string" && entry.length > 0),
+                    type: /** @type {"enter" | "over" | "drop" | "leave"} */ (eventKind),
+                });
+            })
+        )
+            .then((unlisten) => {
+                if (disposed) {
+                    if (typeof unlisten === "function") {
+                        unlisten();
+                    }
+                } else if (typeof unlisten === "function") {
+                    unlisteners.push(unlisten);
+                }
+            })
+            .catch(() => {});
+    }
+
+    return () => {
+        disposed = true;
+        for (const unlisten of unlisteners) {
+            unlisten();
+        }
+        unlisteners.length = 0;
     };
 }

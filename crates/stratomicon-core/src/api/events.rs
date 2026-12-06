@@ -19,6 +19,17 @@ impl CoreApi {
         self.events.current_seq()
     }
 
+    /// Emits a desktop filesystem watch change notification onto the core event bus.
+    pub fn emit_system_fs_changed(&mut self, watch_id: String, path: String, change_kind: String) {
+        self.with_mutation_source(MutationSource::FileWatcher, |api| {
+            api.emit_event(CoreEvent::SystemFsChanged {
+                change_kind,
+                path,
+                watch_id,
+            });
+        });
+    }
+
     /// Replays retained domain events strictly newer than `last_seq` or signals resynchronization.
     #[must_use]
     pub fn events_since(&self, last_seq: u64) -> EventReplay {

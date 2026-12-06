@@ -97,6 +97,7 @@ export function createInitialShellState(documentObject) {
         activeViewportId: null,
         coreEventUnsubscribe: null,
         eventListeners: new Map(),
+        externalFileDropUnsubscribe: null,
         focusedViewportPane: "left",
         lastCoreEventSeq: 0,
         leftFooterItems: [],

@@ -27,8 +27,11 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+notify = "8"
 stratomicon-server = { path = "../stratomicon-server" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+trash = "5"
 
 [dev-dependencies]
 stratomicon-plugin = { path = "../stratomicon-plugin" }

@@ -3,7 +3,7 @@
 
 //! Plugin registry loading, trust policy persistence, asset reads, and WASM mediation on [`CoreApi`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -268,6 +268,78 @@ impl CoreApi {
         Ok(descriptor)
     }
 
+    /// Returns all declared and hash-pinned approved desktop host permissions for active `plugin_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing or inactive.
+    pub fn approved_host_permissions_for_active(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<PluginPermission>, CoreError> {
+        Ok(self
+            .plugins
+            .approved_host_permissions_for_active(plugin_id)?)
+    }
+
+    /// Verifies that `plugin_id` is active, declares `permission`, and has explicit hash-pinned
+    /// user approval when `permission` is a desktop host-privileged capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks the manifest permission,
+    /// or has not received explicit approval for the active package hash.
+    pub fn require_plugin_host_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<(), CoreError> {
+        Ok(self
+            .plugins
+            .require_host_permission(plugin_id, permission)?)
+    }
+
+    /// Grants or revokes hash-pinned desktop host permissions (`system_fs:*`, `os:launch`) for a
+    /// plugin, persists to `config.nom`, and returns its updated descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if the plugin is missing, any requested permission is undeclared or
+    /// non-privileged, or config persistence fails (rolling back policy on error).
+    pub fn set_plugin_host_permissions(
+        &mut self,
+        plugin_id: &str,
+        approved_permissions: &[PluginPermission],
+    ) -> Result<PluginDescriptor, CoreError> {
+        let previous_policy = self.plugins.policy().clone();
+        let descriptor = self
+            .plugins
+            .set_host_permissions_approval(plugin_id, approved_permissions)?;
+        if let Err(error) = self.persist_plugins_policy_to_config() {
+            *self.plugins.policy_mut() = previous_policy;
+            return Err(error);
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+        let permission_names: Vec<&str> = descriptor
+            .approved_host_permissions
+            .iter()
+            .copied()
+            .map(PluginPermission::as_str)
+            .collect();
+        fields.insert("permissions".to_owned(), permission_names.join(","));
+        let recorded = self.logger.record(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugin.host_permissions.approval",
+            &fields,
+            None,
+        );
+        self.emit_log_update_if_recorded(recorded);
+        self.emit_event(CoreEvent::PluginsChanged);
+        Ok(descriptor)
+    }
+
     /// Grants or revokes explicit WASM approval for an external plugin and persists to `config.nom`.
     ///
     /// # Errors
@@ -376,12 +448,25 @@ impl CoreApi {
 
         let mut disabled = Vec::new();
         let mut approved_external_wasm = Vec::new();
+        let mut approved_host_permissions: BTreeMap<String, BTreeSet<PluginPermission>> =
+            BTreeMap::new();
         for (plugin_id, policy) in &stored_policies {
             if policy.enabled == Some(false) {
                 disabled.push(plugin_id.clone());
             }
             if is_stored_wasm_approval_valid(policy, loaded_digests.get(plugin_id)) {
                 approved_external_wasm.push(plugin_id.clone());
+            }
+            if is_stored_host_permissions_approval_valid(policy, loaded_digests.get(plugin_id)) {
+                let parsed: BTreeSet<PluginPermission> = policy
+                    .approved_permissions
+                    .iter()
+                    .filter_map(|token| PluginPermission::from_str_name(token))
+                    .filter(|permission| permission.is_host_privileged())
+                    .collect();
+                if !parsed.is_empty() {
+                    approved_host_permissions.insert(plugin_id.clone(), parsed);
+                }
             }
         }
 
@@ -391,6 +476,7 @@ impl CoreApi {
         policy.set_global_wasm_enabled(wasm_enabled);
         policy.replace_disabled_plugins(disabled);
         policy.replace_approved_external_wasm(approved_external_wasm);
+        policy.replace_approved_host_permissions(approved_host_permissions);
         *self.plugins.policy() != previous
     }
 
@@ -455,6 +541,7 @@ impl CoreApi {
         let wasm_enabled = policy.global_wasm_enabled();
         let disabled_ids = policy.disabled_plugin_ids();
         let approved_ids = policy.approved_external_wasm_ids();
+        let approved_host_map = policy.approved_host_permissions_map().clone();
 
         let existing_policies = self.config.stored().read_plugin_policies();
         let loaded_digests: BTreeMap<String, String> = self
@@ -487,6 +574,26 @@ impl CoreApi {
             entry.wasm_sha256 = digest;
             entry.wasm_approved_at = approved_at;
         }
+        for (plugin_id, permissions) in approved_host_map {
+            if permissions.is_empty() {
+                continue;
+            }
+            let previous = existing_policies.get(&plugin_id);
+            let digest = loaded_digests
+                .get(&plugin_id)
+                .cloned()
+                .or_else(|| previous.and_then(|entry| entry.permissions_sha256.clone()));
+            let approved_at = previous
+                .and_then(|entry| entry.permissions_approved_at)
+                .or(Some(now));
+            let entry = next_policies.entry(plugin_id).or_default();
+            entry.approved_permissions = permissions
+                .into_iter()
+                .map(|permission| permission.as_str().to_owned())
+                .collect();
+            entry.permissions_sha256 = digest;
+            entry.permissions_approved_at = approved_at;
+        }
 
         let _ = self
             .config
@@ -495,6 +602,7 @@ impl CoreApi {
             keys: vec![
                 "allow_external".to_owned(),
                 "approved_external_wasm".to_owned(),
+                "approved_host_permissions".to_owned(),
                 "disabled".to_owned(),
                 "wasm_enabled".to_owned(),
             ],
@@ -647,6 +755,23 @@ fn build_plugin_config_payload(
     root.insert("modules".to_owned(), JsonValue::Object(modules));
     root.insert("plugin".to_owned(), JsonValue::Object(own_plugin));
     JsonValue::Object(root)
+}
+
+/// Returns true when stored desktop host permissions match any loaded plugin SHA-256 digest.
+fn is_stored_host_permissions_approval_valid(
+    policy: &StoredPluginPolicy,
+    loaded_package_sha256: Option<&String>,
+) -> bool {
+    if policy.approved_permissions.is_empty() {
+        return false;
+    }
+    match (policy.permissions_sha256.as_deref(), loaded_package_sha256) {
+        (Some(pinned), Some(actual)) => {
+            constant_time_eq_bytes(pinned.as_bytes(), actual.as_bytes())
+        }
+        (None, Some(_)) => false,
+        (_, None) => true,
+    }
 }
 
 /// Returns true when a stored `wasm_approved` policy matches any loaded plugin SHA-256 digest.

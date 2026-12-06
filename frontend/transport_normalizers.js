@@ -86,6 +86,20 @@ export function dispatchTransportCall(adapter, command, argumentsObject, transpo
             return adapter.openVaultFile(parameters.relativePath, parameters.mimeType ?? null);
         case "plugin_clear_logs":
             return adapter.pluginClearLogs(parameters.pluginId);
+        case "plugin_copy_vault_file":
+            return adapter.pluginCopyVaultFile(
+                parameters.pluginId,
+                parameters.sourceRelativePath,
+                parameters.targetRelativePath
+            );
+        case "plugin_delete_folder":
+            return adapter.pluginDeleteFolder(
+                parameters.pluginId,
+                parameters.relativePath,
+                Boolean(parameters.recursive)
+            );
+        case "plugin_delete_vault_file":
+            return adapter.pluginDeleteVaultFile(parameters.pluginId, parameters.relativePath);
         case "plugin_get_config":
             return adapter.pluginGetConfig(
                 parameters.pluginId,
@@ -103,6 +117,12 @@ export function dispatchTransportCall(adapter, command, argumentsObject, transpo
                 parameters.event,
                 parameters.fields ?? {},
                 parameters.message ?? null
+            );
+        case "plugin_move_folder":
+            return adapter.pluginMoveFolder(
+                parameters.pluginId,
+                parameters.oldRelativePath,
+                parameters.newRelativePath
             );
         case "plugin_move_vault_file":
             return adapter.pluginMoveVaultFile(
@@ -337,6 +357,39 @@ export function normalizeCoreEventEnvelope(payload, transportKind) {
         seq: /** @type {number} */ (record.seq),
         source: /** @type {string} */ (record.source),
         vaultEpoch: /** @type {number} */ (record.vaultEpoch),
+    };
+}
+
+/**
+ * Validates a deleted folder payload returned by `deleteFolder` or `pluginDeleteFolder`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {DeletedFolder}
+ */
+export function normalizeDeletedFolder(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid deleted folder payload.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    const hasValidCoreFields =
+        typeof record.relativePath === "string" &&
+        Number.isFinite(record.deletedEntityCount) &&
+        /** @type {number} */ (record.deletedEntityCount) >= 0;
+    if (!hasValidCoreFields) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid deleted folder payload.",
+            transportKind
+        );
+    }
+    return {
+        deletedEntityCount: /** @type {number} */ (record.deletedEntityCount),
+        folders: normalizeFolderList(record.folders, transportKind),
+        relativePath: /** @type {string} */ (record.relativePath),
     };
 }
 
@@ -1033,9 +1086,13 @@ export function normalizePluginDescriptor(payload, transportKind) {
     return /** @type {PluginDescriptor} */ ({
         ...record,
         active,
+        approvedHostPermissions: Array.isArray(record.approvedHostPermissions)
+            ? record.approvedHostPermissions.filter((entry) => typeof entry === "string")
+            : [],
         blockHandlers: Array.isArray(record.blockHandlers) ? record.blockHandlers : [],
         enabled,
         entityHandlers: Array.isArray(record.entityHandlers) ? record.entityHandlers : [],
+        hostPermissionsDeclared: Boolean(record.hostPermissionsDeclared),
         required: Boolean(record.required),
         uiSlots: Array.isArray(record.uiSlots) ? record.uiSlots : [],
         vaultSeeds: Array.isArray(record.vaultSeeds) ? record.vaultSeeds : [],
@@ -1471,6 +1528,51 @@ export function normalizeVaultBinaryFile(payload, transportKind) {
 }
 
 /**
+ * Validates a single vault file entry (`.nom` or non-`.nom`) including Vault v1 metadata fields.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {VaultFileEntry}
+ */
+export function normalizeVaultFileEntry(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid vault file entry.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    if (
+        typeof record.fileName !== "string" ||
+        typeof record.isNom !== "boolean" ||
+        typeof record.relativePath !== "string" ||
+        !Number.isFinite(record.sizeBytes)
+    ) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid vault file entry.",
+            transportKind
+        );
+    }
+    return {
+        createdAtMs: Number.isFinite(record.createdAtMs)
+            ? /** @type {number} */ (record.createdAtMs)
+            : null,
+        entityDirective: typeof record.entityDirective === "string" ? record.entityDirective : null,
+        entityId: typeof record.entityId === "string" ? record.entityId : null,
+        fileName: record.fileName,
+        isHidden: Boolean(record.isHidden),
+        isNom: record.isNom,
+        mimeType: typeof record.mimeType === "string" ? record.mimeType : "",
+        modifiedAtMs: Number.isFinite(record.modifiedAtMs)
+            ? /** @type {number} */ (record.modifiedAtMs)
+            : null,
+        relativePath: record.relativePath,
+        sizeBytes: /** @type {number} */ (record.sizeBytes),
+    };
+}
+
+/**
  * Validates an array of vault file entries (`.nom` and non-`.nom`).
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
@@ -1484,7 +1586,7 @@ export function normalizeVaultFileList(payload, transportKind) {
             transportKind
         );
     }
-    return /** @type {Array<VaultFileEntry>} */ (payload);
+    return payload.map((entry) => normalizeVaultFileEntry(entry, transportKind));
 }
 
 /**

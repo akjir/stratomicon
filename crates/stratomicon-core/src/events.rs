@@ -63,7 +63,12 @@ pub enum CoreEvent {
         /// Normalized relative folder path inside the active vault.
         relative_path: String,
     },
-    /// A non-hidden folder was renamed inside the active vault.
+    /// A non-hidden folder was deleted from the active vault.
+    FolderDeleted {
+        /// Normalized relative folder path removed from the active vault.
+        relative_path: String,
+    },
+    /// A non-hidden folder was renamed or moved inside the active vault.
     FolderRenamed {
         /// Normalized relative folder path after renaming.
         new_relative_path: String,
@@ -94,6 +99,15 @@ pub enum CoreEvent {
     ResyncRequired {
         /// Machine-readable reason code explaining why full resynchronization is needed.
         reason: String,
+    },
+    /// A watched desktop OS directory outside the active vault reported a filesystem change.
+    SystemFsChanged {
+        /// Lowercase filesystem change kind (`created`, `modified`, `deleted`, or `renamed`).
+        change_kind: String,
+        /// Absolute path reported by the OS directory watcher.
+        path: String,
+        /// Active watch handle identifier returned by `watchDirectory`.
+        watch_id: String,
     },
     /// The previously active vault finished unloading all vault-scoped resources.
     VaultClosed {
@@ -143,12 +157,14 @@ impl CoreEvent {
             Self::EntityMoved { .. } => "entity_moved",
             Self::EntityUpdated { .. } => "entity_updated",
             Self::FolderCreated { .. } => "folder_created",
+            Self::FolderDeleted { .. } => "folder_deleted",
             Self::FolderRenamed { .. } => "folder_renamed",
             Self::IndexRebuilt { .. } => "index_rebuilt",
             Self::LogsCleared => "logs_cleared",
             Self::LogsUpdated { .. } => "logs_updated",
             Self::PluginsChanged => "plugins_changed",
             Self::ResyncRequired { .. } => "resync_required",
+            Self::SystemFsChanged { .. } => "system_fs_changed",
             Self::VaultClosed { .. } => "vault_closed",
             Self::VaultClosing { .. } => "vault_closing",
             Self::VaultFileChanged { .. } => "vault_file_changed",
@@ -491,6 +507,12 @@ mod tests {
                 "folder_created",
             ),
             (
+                CoreEvent::FolderDeleted {
+                    relative_path: "inbox".to_owned(),
+                },
+                "folder_deleted",
+            ),
+            (
                 CoreEvent::FolderRenamed {
                     new_relative_path: "work".to_owned(),
                     old_relative_path: "inbox".to_owned(),
@@ -519,6 +541,14 @@ mod tests {
                     reason: "event_buffer_lagged".to_owned(),
                 },
                 "resync_required",
+            ),
+            (
+                CoreEvent::SystemFsChanged {
+                    change_kind: "modified".to_owned(),
+                    path: "/tmp/demo".to_owned(),
+                    watch_id: "watch-1".to_owned(),
+                },
+                "system_fs_changed",
             ),
             (
                 CoreEvent::VaultClosed {

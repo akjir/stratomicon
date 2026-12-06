@@ -21,11 +21,11 @@ use tokio::sync::broadcast;
 
 use crate::dto::{
     config_section_to_json, config_value_to_json, json_to_config_value, ActiveSchemaDto,
-    ConfigScopeDto, ConfigSnapshotDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto,
-    EntitySummaryDto, FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto,
-    LogSnapshotDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
-    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
-    RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultFileEntryDto,
+    ConfigScopeDto, ConfigSnapshotDto, CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto,
+    EntityFilterDto, EntitySummaryDto, FileHandlerPreferenceDto, IndexStatsDto,
+    LogRecordResponseDto, LogSnapshotDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto,
+    PluginDescriptorDto, RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto,
+    RenamedFolderDto, RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultFileEntryDto,
     VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 use crate::error::ServerError;
@@ -219,6 +219,23 @@ impl ServerState {
         Ok(core.configure_core_plugins_dir_excluding(directory, excluded_ids)?)
     }
 
+    /// Copies a `.nom` or non-`.nom` vault file to a new relative path inside the open vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when no vault is open, paths are unsafe, targets collide, or I/O fails.
+    pub fn copy_vault_file(
+        &self,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<VaultFileEntryDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let copied = core.with_mutation_source(self.source, |api| {
+            api.copy_vault_file(source_relative_path, target_relative_path)
+        })?;
+        Ok(VaultFileEntryDto::from(copied))
+    }
+
     /// Creates a new `.nom` entity in the open vault and returns its resolved detail view.
     ///
     /// # Errors
@@ -303,6 +320,35 @@ impl ServerState {
     pub fn delete_entity(&self, entity_id: &str) -> Result<IndexStatsDto, ServerError> {
         let mut core = self.lock_core()?;
         let stats = core.with_mutation_source(self.source, |api| api.delete_entity(entity_id))?;
+        Ok(IndexStatsDto::from(stats))
+    }
+
+    /// Deletes a folder inside the open vault (`recursive = false` requires empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when no vault is open, the folder is invalid/non-empty, or deletion fails.
+    pub fn delete_folder(
+        &self,
+        relative_path: &str,
+        recursive: bool,
+    ) -> Result<DeletedFolderDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let deleted = core.with_mutation_source(self.source, |api| {
+            api.delete_folder(relative_path, recursive)
+        })?;
+        Ok(DeletedFolderDto::from(deleted))
+    }
+
+    /// Permanently deletes a `.nom` or non-`.nom` vault file inside the open vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when no vault is open, the file is missing or unsafe, or deletion fails.
+    pub fn delete_vault_file(&self, relative_path: &str) -> Result<IndexStatsDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let stats =
+            core.with_mutation_source(self.source, |api| api.delete_vault_file(relative_path))?;
         Ok(IndexStatsDto::from(stats))
     }
 
@@ -614,6 +660,23 @@ impl ServerState {
         Ok(EntityDetailDto::from(detail))
     }
 
+    /// Moves a folder inside the open vault to `new_relative_path`, updating nested `.nom` index paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when no vault is open, paths are unsafe, moving into self, or moving fails.
+    pub fn move_folder(
+        &self,
+        old_relative_path: &str,
+        new_relative_path: &str,
+    ) -> Result<RenamedFolderDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let moved = core.with_mutation_source(self.source, |api| {
+            api.move_folder(old_relative_path, new_relative_path)
+        })?;
+        Ok(RenamedFolderDto::from(moved))
+    }
+
     /// Moves a registered vault directory into `new_parent_path` preserving its stable vault ID.
     ///
     /// # Errors
@@ -711,6 +774,59 @@ impl ServerState {
         Ok(LogSnapshotDto::from(snapshot))
     }
 
+    /// Copies any vault file on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when the plugin lacks `file:write` or copying fails.
+    pub fn plugin_copy_vault_file(
+        &self,
+        plugin_id: &str,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<VaultFileEntryDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let copied = core.with_mutation_source(self.source, |api| {
+            api.plugin_copy_vault_file(plugin_id, source_relative_path, target_relative_path)
+        })?;
+        Ok(VaultFileEntryDto::from(copied))
+    }
+
+    /// Deletes a vault folder on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when the plugin lacks `file:write` or deletion fails.
+    pub fn plugin_delete_folder(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+        recursive: bool,
+    ) -> Result<DeletedFolderDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let deleted = core.with_mutation_source(self.source, |api| {
+            api.plugin_delete_folder(plugin_id, relative_path, recursive)
+        })?;
+        Ok(DeletedFolderDto::from(deleted))
+    }
+
+    /// Permanently deletes any vault file on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when the plugin lacks `file:write` or deletion fails.
+    pub fn plugin_delete_vault_file(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<IndexStatsDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let stats = core.with_mutation_source(self.source, |api| {
+            api.plugin_delete_vault_file(plugin_id, relative_path)
+        })?;
+        Ok(IndexStatsDto::from(stats))
+    }
+
     /// Reads a config option or complete section on behalf of `plugin_id` (`config:read`).
     ///
     /// # Errors
@@ -774,6 +890,24 @@ impl ServerState {
         let mut core = self.lock_core()?;
         let recorded = core.plugin_log_event(plugin_id, level, event, fields, message)?;
         Ok(LogRecordResponseDto { recorded })
+    }
+
+    /// Moves a folder inside the open vault on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when the plugin lacks `file:write` or moving fails.
+    pub fn plugin_move_folder(
+        &self,
+        plugin_id: &str,
+        old_relative_path: &str,
+        new_relative_path: &str,
+    ) -> Result<RenamedFolderDto, ServerError> {
+        let mut core = self.lock_core()?;
+        let moved = core.with_mutation_source(self.source, |api| {
+            api.plugin_move_folder(plugin_id, old_relative_path, new_relative_path)
+        })?;
+        Ok(RenamedFolderDto::from(moved))
     }
 
     /// Moves or renames any vault file on behalf of an active plugin holding `file:write`.
@@ -1242,6 +1376,36 @@ impl ServerState {
         let mut core = self.lock_core()?;
         let descriptor = core.with_mutation_source(self.source, |api| {
             api.set_plugin_enabled(plugin_id, enabled)
+        })?;
+        Ok(PluginDescriptorDto::from(descriptor))
+    }
+
+    /// Grants or revokes hash-pinned desktop host permissions (`system_fs:*`, `os:launch`) for a plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when the plugin is missing, a permission token is invalid or undeclared,
+    /// or state locking/persistence fails.
+    pub fn set_plugin_host_permissions(
+        &self,
+        plugin_id: &str,
+        permission_names: &[String],
+    ) -> Result<PluginDescriptorDto, ServerError> {
+        let mut parsed = Vec::with_capacity(permission_names.len());
+        for raw in permission_names {
+            let Some(permission) = stratomicon_core::PluginPermission::from_str_name(raw.trim())
+            else {
+                return Err(ServerError::Core(CoreError::Plugin(
+                    stratomicon_core::PluginError::PermissionDenied {
+                        permission: "unknown",
+                    },
+                )));
+            };
+            parsed.push(permission);
+        }
+        let mut core = self.lock_core()?;
+        let descriptor = core.with_mutation_source(self.source, |api| {
+            api.set_plugin_host_permissions(plugin_id, &parsed)
         })?;
         Ok(PluginDescriptorDto::from(descriptor))
     }

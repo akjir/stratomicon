@@ -11,19 +11,20 @@ use serde_json::Value as JsonValue;
 use stratomicon_core::{
     ConfigScope, ConfigValue, CoreApi, CoreError, CorePluginLoadReport, CorePluginWhitelist,
     EntityFilter, EventCallback, EventSubscriptionId, LogLevel, LogSubsystem, MutationSource,
-    ResolvedSyncRules, RuntimeMode, DEFAULT_SERVER_BIND_ADDRESS,
+    PluginError, PluginPermission, ResolvedSyncRules, RuntimeMode, DEFAULT_SERVER_BIND_ADDRESS,
 };
 
 use crate::dto::{
     config_section_to_json, config_value_to_json, json_to_config_value, ActiveSchemaDto,
-    ConfigScopeDto, ConfigSnapshotDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto,
-    EntitySummaryDto, FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto,
-    LogSnapshotDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
-    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
-    RuntimeStatusDto, VaultBinaryFileDto, VaultFileEntryDto, VaultMutationResultDto,
-    VaultRegistrySnapshotDto, VaultSnapshotDto,
+    ConfigScopeDto, ConfigSnapshotDto, CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto,
+    EntityFilterDto, EntitySummaryDto, FileHandlerPreferenceDto, IndexStatsDto,
+    LogRecordResponseDto, LogSnapshotDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto,
+    PluginDescriptorDto, RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto,
+    RenamedFolderDto, RuntimeStatusDto, SystemFsCapabilitiesDto, VaultBinaryFileDto,
+    VaultFileEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 use crate::server_manager::{build_server_status, EmbeddedServerManager, EmbeddedServerStatusDto};
+use crate::system_fs::{self, SystemFsRuntime};
 
 pub use crate::error::IpcError;
 
@@ -31,6 +32,7 @@ pub use crate::error::IpcError;
 pub struct AppState {
     core: Arc<Mutex<CoreApi>>,
     server: Mutex<EmbeddedServerManager>,
+    system_fs: Arc<SystemFsRuntime>,
 }
 
 impl AppState {
@@ -40,6 +42,7 @@ impl AppState {
         Self {
             core: Arc::new(Mutex::new(CoreApi::new(mode))),
             server: Mutex::new(EmbeddedServerManager::new()),
+            system_fs: Arc::new(SystemFsRuntime::new()),
         }
     }
 
@@ -61,10 +64,19 @@ impl AppState {
     /// Returns [`IpcError::StateUnavailable`] when the internal state lock is poisoned.
     pub fn close_vault(&self) -> Result<RuntimeStatusResponse, IpcError> {
         let mut core = self.lock_core()?;
+        let inactive_candidates: Vec<String> = core
+            .list_plugins()
+            .into_iter()
+            .map(|descriptor| descriptor.id)
+            .collect();
         let status = core.with_mutation_source(MutationSource::Ui, |api| {
             let _ = api.close_vault();
             api.get_runtime_status()
         });
+        drop(core);
+        for plugin_id in inactive_candidates {
+            self.system_fs.unwatch_all_for_plugin(&plugin_id);
+        }
         Ok(RuntimeStatusResponse::from(status))
     }
 
@@ -115,6 +127,23 @@ impl AppState {
     ) -> Result<CorePluginLoadReport, IpcError> {
         let mut core = self.lock_core()?;
         Ok(core.configure_core_plugins_dir_verified(directory, whitelist, excluded_ids)?)
+    }
+
+    /// Copies a `.nom` or non-`.nom` vault file to a new relative path inside the active vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when no vault is open, paths are unsafe, targets collide, or I/O fails.
+    pub fn copy_vault_file(
+        &self,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<VaultFileEntryDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let copied = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.copy_vault_file(source_relative_path, target_relative_path)
+        })?;
+        Ok(VaultFileEntryDto::from(copied))
     }
 
     /// Creates a new `.nom` entity in the open vault and returns its resolved detail view.
@@ -171,6 +200,36 @@ impl AppState {
         let mut core = self.lock_core()?;
         let stats =
             core.with_mutation_source(MutationSource::Ui, |api| api.delete_entity(entity_id))?;
+        Ok(IndexStatsDto::from(stats))
+    }
+
+    /// Deletes a folder inside the active vault (`recursive = false` requires empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when no vault is open, the folder is invalid/non-empty, or deletion fails.
+    pub fn delete_folder(
+        &self,
+        relative_path: &str,
+        recursive: bool,
+    ) -> Result<DeletedFolderDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let deleted = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.delete_folder(relative_path, recursive)
+        })?;
+        Ok(DeletedFolderDto::from(deleted))
+    }
+
+    /// Permanently deletes a `.nom` or non-`.nom` vault file inside the active vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when no vault is open, the file is missing or unsafe, or deletion fails.
+    pub fn delete_vault_file(&self, relative_path: &str) -> Result<IndexStatsDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let stats = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.delete_vault_file(relative_path)
+        })?;
         Ok(IndexStatsDto::from(stats))
     }
 
@@ -422,6 +481,23 @@ impl AppState {
         Ok(EntityDetailDto::from(detail))
     }
 
+    /// Moves a folder inside the active vault to `new_relative_path`, updating nested `.nom` index paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when no vault is open, paths are unsafe, moving into self, or moving fails.
+    pub fn move_folder(
+        &self,
+        old_relative_path: &str,
+        new_relative_path: &str,
+    ) -> Result<RenamedFolderDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let moved = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.move_folder(old_relative_path, new_relative_path)
+        })?;
+        Ok(RenamedFolderDto::from(moved))
+    }
+
     /// Moves a registered vault directory into `new_parent_path` preserving its stable vault ID.
     ///
     /// # Errors
@@ -512,6 +588,59 @@ impl AppState {
         Ok(LogSnapshotDto::from(snapshot))
     }
 
+    /// Copies any vault file on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin lacks `file:write` or copying fails.
+    pub fn plugin_copy_vault_file(
+        &self,
+        plugin_id: &str,
+        source_relative_path: &str,
+        target_relative_path: &str,
+    ) -> Result<VaultFileEntryDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let copied = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.plugin_copy_vault_file(plugin_id, source_relative_path, target_relative_path)
+        })?;
+        Ok(VaultFileEntryDto::from(copied))
+    }
+
+    /// Deletes a vault folder on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin lacks `file:write` or deletion fails.
+    pub fn plugin_delete_folder(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+        recursive: bool,
+    ) -> Result<DeletedFolderDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let deleted = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.plugin_delete_folder(plugin_id, relative_path, recursive)
+        })?;
+        Ok(DeletedFolderDto::from(deleted))
+    }
+
+    /// Permanently deletes any vault file on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin lacks `file:write` or deletion fails.
+    pub fn plugin_delete_vault_file(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<IndexStatsDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let stats = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.plugin_delete_vault_file(plugin_id, relative_path)
+        })?;
+        Ok(IndexStatsDto::from(stats))
+    }
+
     /// Reads a config option or section on behalf of `plugin_id` (`config:read`).
     ///
     /// # Errors
@@ -575,6 +704,24 @@ impl AppState {
         let mut core = self.lock_core()?;
         let recorded = core.plugin_log_event(plugin_id, level, event, fields, message)?;
         Ok(LogRecordResponseDto { recorded })
+    }
+
+    /// Moves a folder inside the active vault on behalf of an active plugin holding `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin lacks `file:write` or moving fails.
+    pub fn plugin_move_folder(
+        &self,
+        plugin_id: &str,
+        old_relative_path: &str,
+        new_relative_path: &str,
+    ) -> Result<RenamedFolderDto, IpcError> {
+        let mut core = self.lock_core()?;
+        let moved = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.plugin_move_folder(plugin_id, old_relative_path, new_relative_path)
+        })?;
+        Ok(RenamedFolderDto::from(moved))
     }
 
     /// Moves or renames any vault file on behalf of an active plugin holding `file:write`.
@@ -691,6 +838,88 @@ impl AppState {
             api.plugin_set_config_option(plugin_id, &scope, key, typed_value)
         })?;
         Ok(config_section_to_json(&section))
+    }
+
+    /// Cancels an active desktop System-FS job on behalf of an active plugin holding `system_fs:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when host permission approval is missing or the job ID is invalid.
+    pub fn plugin_system_fs_cancel_job(
+        &self,
+        plugin_id: &str,
+        job_id: &str,
+    ) -> Result<bool, IpcError> {
+        self.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+        self.system_fs.cancel_job(job_id)
+    }
+
+    /// Returns desktop System-FS capability flags for `plugin_id` without throwing on unapproved permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::StateUnavailable`] if the internal core state lock is poisoned.
+    pub fn plugin_system_fs_capabilities(
+        &self,
+        plugin_id: &str,
+    ) -> Result<SystemFsCapabilitiesDto, IpcError> {
+        let core = self.lock_core()?;
+        let approved: std::collections::BTreeSet<PluginPermission> = core
+            .approved_host_permissions_for_active(plugin_id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        Ok(system_fs::get_capabilities(&approved))
+    }
+
+    /// Stops a desktop OS directory watcher owned by `plugin_id` (`system_fs:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when host permission approval is missing or `watch_id` is invalid.
+    pub fn plugin_system_fs_unwatch_directory(
+        &self,
+        plugin_id: &str,
+        watch_id: &str,
+    ) -> Result<bool, IpcError> {
+        self.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+        self.system_fs.unwatch_directory(plugin_id, watch_id)
+    }
+
+    /// Starts a non-recursive desktop OS directory watcher owned by `plugin_id` (`system_fs:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when host permission approval is missing or watching fails.
+    pub fn plugin_system_fs_watch_directory(
+        &self,
+        plugin_id: &str,
+        raw_path: &str,
+    ) -> Result<String, IpcError> {
+        self.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+        self.system_fs
+            .watch_directory(plugin_id, raw_path, Arc::clone(&self.core))
+    }
+
+    /// Verifies that `plugin_id` is active and holds an explicit hash-pinned approval for `permission`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin is inactive, undeclared, or unapproved.
+    pub fn require_plugin_host_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<(), IpcError> {
+        let core = self.lock_core()?;
+        core.require_plugin_host_permission(plugin_id, permission)?;
+        Ok(())
+    }
+
+    /// Returns a cloned handle to the off-lock desktop System-FS job and watcher runtime.
+    #[must_use]
+    pub fn system_fs_runtime(&self) -> Arc<SystemFsRuntime> {
+        Arc::clone(&self.system_fs)
     }
 
     /// Returns the persisted active vault path when registered and still present on disk.
@@ -933,6 +1162,16 @@ impl AppState {
         let descriptors = core.with_mutation_source(MutationSource::Ui, |api| {
             api.set_allow_external_plugins(allowed)
         })?;
+        drop(core);
+        for descriptor in &descriptors {
+            if !descriptor.active
+                || !descriptor
+                    .approved_host_permissions
+                    .contains(&PluginPermission::SystemFsRead)
+            {
+                self.system_fs.unwatch_all_for_plugin(&descriptor.id);
+            }
+        }
         Ok(descriptors
             .into_iter()
             .map(PluginDescriptorDto::from)
@@ -1012,6 +1251,46 @@ impl AppState {
         let descriptor = core.with_mutation_source(MutationSource::Ui, |api| {
             api.set_plugin_enabled(plugin_id, enabled)
         })?;
+        drop(core);
+        if !descriptor.active {
+            self.system_fs.unwatch_all_for_plugin(&descriptor.id);
+        }
+        Ok(PluginDescriptorDto::from(descriptor))
+    }
+
+    /// Grants or revokes hash-pinned desktop host permissions (`system_fs:*`, `os:launch`) for a plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the plugin is missing, a permission token is invalid or undeclared,
+    /// or state locking/persistence fails.
+    pub fn set_plugin_host_permissions(
+        &self,
+        plugin_id: &str,
+        permission_names: &[String],
+    ) -> Result<PluginDescriptorDto, IpcError> {
+        let mut parsed = Vec::with_capacity(permission_names.len());
+        for raw in permission_names {
+            let Some(permission) = PluginPermission::from_str_name(raw.trim()) else {
+                return Err(IpcError::Core(CoreError::Plugin(
+                    PluginError::PermissionDenied {
+                        permission: "unknown",
+                    },
+                )));
+            };
+            parsed.push(permission);
+        }
+        let mut core = self.lock_core()?;
+        let descriptor = core.with_mutation_source(MutationSource::Ui, |api| {
+            api.set_plugin_host_permissions(plugin_id, &parsed)
+        })?;
+        drop(core);
+        if !descriptor
+            .approved_host_permissions
+            .contains(&PluginPermission::SystemFsRead)
+        {
+            self.system_fs.unwatch_all_for_plugin(&descriptor.id);
+        }
         Ok(PluginDescriptorDto::from(descriptor))
     }
 
@@ -2259,5 +2538,112 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn app_state_enforces_host_permission_approval_capabilities_and_watch_cleanup() {
+        use stratomicon_core::CoreEvent;
+
+        let root = unique_temp_vault("appstate-perm");
+        let vault_dir = root.join("vault");
+        let watched_dir = root.join("watched");
+        fs::create_dir_all(&watched_dir).expect("create watched dir");
+        let plugin_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("files-host");
+        fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
+        fs::write(
+            plugin_dir.join("plugin.nom"),
+            "NOM 1.0.0\n\nplugin 7fIlEsHo02 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
+        )
+        .expect("write plugin.nom");
+
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let _ = state
+            .configure_config_path(&root.join("config.nom"))
+            .expect("configure config.nom");
+        let _ = state
+            .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+        let _ = state
+            .set_allow_external_plugins(true)
+            .expect("allow external");
+
+        let unapproved_caps = state
+            .plugin_system_fs_capabilities("files-host")
+            .expect("capabilities must not throw");
+        assert!(!unapproved_caps.can_read);
+        assert!(!unapproved_caps.can_write);
+        assert!(state
+            .require_plugin_host_permission("files-host", PluginPermission::SystemFsRead)
+            .is_err());
+
+        let approved = state
+            .set_plugin_host_permissions("files-host", &["system_fs:write".to_owned()])
+            .expect("approve system_fs:write");
+        assert!(approved
+            .approved_host_permissions
+            .contains(&"system_fs:read"));
+        assert!(approved
+            .approved_host_permissions
+            .contains(&"system_fs:write"));
+
+        let approved_caps = state
+            .plugin_system_fs_capabilities("files-host")
+            .expect("approved capabilities");
+        assert!(approved_caps.can_read);
+        assert!(approved_caps.can_write);
+        assert!(!approved_caps.can_trash);
+        assert!(!approved_caps.can_open_terminal);
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let _sub_id = state
+            .subscribe_core_events(Arc::new(move |envelope| {
+                if let CoreEvent::SystemFsChanged { watch_id, .. } = &envelope.event {
+                    if let Ok(mut list) = captured_clone.lock() {
+                        list.push(watch_id.clone());
+                    }
+                }
+            }))
+            .expect("subscribe core events");
+
+        let watch_id = state
+            .plugin_system_fs_watch_directory(
+                "files-host",
+                watched_dir.to_str().expect("utf8 watched"),
+            )
+            .expect("start watch");
+        fs::write(watched_dir.join("ping.txt"), "hi").expect("write watched file");
+
+        let mut received = false;
+        for _ in 0..40 {
+            if captured
+                .lock()
+                .expect("lock captured")
+                .iter()
+                .any(|id| id == &watch_id)
+            {
+                received = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            received,
+            "directory watcher must emit SystemFsChanged event"
+        );
+
+        let _ = state
+            .set_plugin_host_permissions("files-host", &[])
+            .expect("revoke host permissions");
+        let after_revoke_caps = state
+            .plugin_system_fs_capabilities("files-host")
+            .expect("post-revoke capabilities");
+        assert!(!after_revoke_caps.can_read);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

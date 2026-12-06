@@ -210,6 +210,7 @@ const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
         | CoreError::VaultNotFound => StatusCode::NOT_FOUND,
         CoreError::DuplicateEntityId
         | CoreError::FolderAlreadyExists
+        | CoreError::FolderNotEmpty
         | CoreError::TargetPathExists
         | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
         CoreError::ConfigFileTooLarge { .. }
@@ -234,6 +235,7 @@ const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
         | CoreError::EmptyVaultPath
         | CoreError::EntityDirectiveMismatch
         | CoreError::EntityIdMismatch
+        | CoreError::FolderMoveIntoSelf
         | CoreError::InvalidFileHandlerSelection
         | CoreError::InvalidFolderName
         | CoreError::InvalidIdentifier
@@ -265,6 +267,7 @@ const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> 
         stratomicon_core::PluginError::DuplicatePluginId => StatusCode::CONFLICT,
         stratomicon_core::PluginError::CorePluginHashMismatch
         | stratomicon_core::PluginError::CorePluginNotWhitelisted
+        | stratomicon_core::PluginError::HostPermissionApprovalRequired { .. }
         | stratomicon_core::PluginError::PermissionDenied { .. }
         | stratomicon_core::PluginError::PluginDisabled
         | stratomicon_core::PluginError::RequiredPluginCannotBeDisabled
@@ -441,6 +444,16 @@ mod tests {
                 ServerError::Core(CoreError::FolderAlreadyExists),
                 StatusCode::CONFLICT,
                 "folder_already_exists",
+            ),
+            (
+                ServerError::Core(CoreError::FolderMoveIntoSelf),
+                StatusCode::BAD_REQUEST,
+                "folder_move_into_self",
+            ),
+            (
+                ServerError::Core(CoreError::FolderNotEmpty),
+                StatusCode::CONFLICT,
+                "folder_not_empty",
             ),
             (
                 ServerError::Core(CoreError::TargetPathIsFile),
