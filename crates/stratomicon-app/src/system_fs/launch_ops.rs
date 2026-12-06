@@ -10,7 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use stratomicon_library::{is_forbidden_control_or_bidi, mime_type_for_path};
+use stratomicon_library::{
+    is_forbidden_control_or_bidi, mime_type_for_path, split_file_name_stem_extension,
+};
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 
@@ -18,6 +20,60 @@ use crate::dto::SystemAppInfoDto;
 use crate::error::IpcError;
 
 use super::shared::{path_exists_no_follow, validate_system_path};
+
+/// Common desktop file extensions mapped to bare XDG MIME types beyond web asset types.
+const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
+    (".7z", "application/x-7z-compressed"),
+    (".avi", "video/x-msvideo"),
+    (".avif", "image/avif"),
+    (".bmp", "image/bmp"),
+    (".bz2", "application/x-bzip2"),
+    (".c", "text/plain"),
+    (".cc", "text/plain"),
+    (".cpp", "text/plain"),
+    (".csv", "text/csv"),
+    (
+        ".docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    (".flac", "audio/flac"),
+    (".gif", "image/gif"),
+    (".go", "text/plain"),
+    (".gz", "application/gzip"),
+    (".h", "text/plain"),
+    (".hpp", "text/plain"),
+    (".java", "text/plain"),
+    (".jsx", "text/javascript"),
+    (".kt", "text/plain"),
+    (".m4a", "audio/mp4"),
+    (".mkv", "video/x-matroska"),
+    (".mov", "video/quicktime"),
+    (".mp3", "audio/mpeg"),
+    (".mp4", "video/mp4"),
+    (".odt", "application/vnd.oasis.opendocument.text"),
+    (".ogg", "audio/ogg"),
+    (".opus", "audio/opus"),
+    (".py", "text/plain"),
+    (".qml", "text/plain"),
+    (".rar", "application/vnd.rar"),
+    (".rs", "text/plain"),
+    (".rtf", "application/rtf"),
+    (".sh", "text/plain"),
+    (".sql", "text/plain"),
+    (".tar", "application/x-tar"),
+    (".tgz", "application/gzip"),
+    (".toml", "text/plain"),
+    (".ts", "text/plain"),
+    (".tsx", "text/plain"),
+    (".wav", "audio/wav"),
+    (".webm", "video/webm"),
+    (".webp", "image/webp"),
+    (".xml", "application/xml"),
+    (".xz", "application/x-xz"),
+    (".yaml", "text/plain"),
+    (".yml", "text/plain"),
+    (".zip", "application/zip"),
+];
 
 /// Maximum bytes read from a `.desktop` or MIME cache file (2 MiB).
 #[cfg(target_os = "linux")]
@@ -49,7 +105,7 @@ pub(super) fn list_open_with_apps(raw_path: &str) -> Result<Vec<SystemAppInfoDto
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mime_type = mime_type_for_path(&file_name);
+    let mime_type = resolve_desktop_mime_essence(&file_name);
     Ok(discover_apps_for_mime(mime_type))
 }
 
@@ -91,10 +147,46 @@ pub(super) fn open_with_app(
     launch_explicit_app(&path, target_app_id)
 }
 
+/// Resolves the bare `type/subtype` MIME essence for OS application lookup without `; charset=...` parameters.
+pub(super) fn resolve_desktop_mime_essence(file_name: &str) -> &'static str {
+    let raw_mime = mime_type_for_path(file_name);
+    let essence = raw_mime.split(';').next().map_or(raw_mime, str::trim);
+    if essence != "application/octet-stream" {
+        return essence;
+    }
+    let (_, extension) = split_file_name_stem_extension(file_name);
+    if extension.is_empty() {
+        return essence;
+    }
+    for &(known_ext, mime) in DESKTOP_MIME_TABLE {
+        if extension.eq_ignore_ascii_case(known_ext) {
+            return mime;
+        }
+    }
+    essence
+}
+
 /// Discovers Linux `.desktop` applications associated with `mime_type` via XDG `mimeapps.list` and `mimeinfo.cache`.
 #[cfg(target_os = "linux")]
 fn discover_apps_for_mime(mime_type: &str) -> Vec<SystemAppInfoDto> {
     let app_dirs = collect_linux_application_dirs();
+    let direct = discover_apps_for_single_mime(mime_type, &app_dirs);
+    if !direct.is_empty() {
+        return direct;
+    }
+    let is_text_fallback_eligible = mime_type != "text/plain"
+        && (mime_type.starts_with("text/")
+            || mime_type == "application/json"
+            || mime_type == "application/xml");
+    if is_text_fallback_eligible {
+        return discover_apps_for_single_mime("text/plain", &app_dirs);
+    }
+    direct
+}
+
+/// Resolves ordered `.desktop` applications associated with one exact `mime_type` key.
+#[cfg(target_os = "linux")]
+fn discover_apps_for_single_mime(mime_type: &str, app_dirs: &[PathBuf]) -> Vec<SystemAppInfoDto> {
     let mut default_ids = Vec::new();
     let mut candidate_ids = Vec::new();
     let mut removed_ids = BTreeSet::new();
@@ -108,7 +200,7 @@ fn discover_apps_for_mime(mime_type: &str) -> Vec<SystemAppInfoDto> {
             &mut removed_ids,
         );
     }
-    for dir in &app_dirs {
+    for dir in app_dirs {
         parse_mimeinfo_cache(&dir.join("mimeinfo.cache"), mime_type, &mut candidate_ids);
     }
 
@@ -130,7 +222,7 @@ fn discover_apps_for_mime(mime_type: &str) -> Vec<SystemAppInfoDto> {
 
     let mut apps = Vec::with_capacity(ordered_ids.len());
     for desktop_id in ordered_ids {
-        let Some(spec) = load_desktop_entry(&app_dirs, &desktop_id) else {
+        let Some(spec) = load_desktop_entry(app_dirs, &desktop_id) else {
             continue;
         };
         let is_default = primary_default.as_deref() == Some(spec.id.as_str());

@@ -771,4 +771,31 @@ mod tests {
             launch_ops::expand_desktop_exec_args(&tokens[1..], Path::new("/tmp/a b.txt"));
         assert_eq!(expanded, vec!["--wait", "/tmp/a b.txt"]);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_mime_essence_strips_parameters_and_maps_common_types() {
+        let cases = [
+            ("notes.txt", "text/plain"),
+            ("doc.nom", "text/plain"),
+            ("readme.md", "text/plain"),
+            ("config.json", "application/json"),
+            ("index.html", "text/html"),
+            ("app.js", "text/javascript"),
+            ("style.css", "text/css"),
+            ("photo.png", "image/png"),
+            ("photo.webp", "image/webp"),
+            ("song.mp3", "audio/mpeg"),
+            ("clip.mp4", "video/mp4"),
+            ("bundle.zip", "application/zip"),
+            ("main.rs", "text/plain"),
+            ("archive.bin", "application/octet-stream"),
+        ];
+        for (file_name, expected) in cases {
+            assert_eq!(
+                launch_ops::resolve_desktop_mime_essence(file_name),
+                expected
+            );
+        }
+    }
 }
