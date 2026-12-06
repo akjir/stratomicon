@@ -9,6 +9,7 @@ mod events;
 mod files;
 mod logging;
 mod plugins;
+mod ruleset;
 mod vault;
 
 use stratomicon_plugin::{PluginRegistry, PluginTrustPolicy};
@@ -17,6 +18,7 @@ use crate::config::ConfigStore;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::logging_store::LogStore;
+use crate::ruleset::CompiledRegistry;
 use crate::runtime::{
     CoreSession, CoreVaultPhase, RuntimeHealth, RuntimeMode, EXTERNAL_PLUGINS_SUBDIRECTORY,
     INTERNAL_METADATA_DIRECTORY,
@@ -38,6 +40,7 @@ pub struct CoreApi {
     has_explicit_log_directory: bool,
     logger: LogStore,
     plugins: PluginRegistry,
+    rulesets: CompiledRegistry,
     session: CoreSession,
     vault: Option<VaultService>,
 }
@@ -53,6 +56,7 @@ impl CoreApi {
             has_explicit_log_directory: false,
             logger: LogStore::new(),
             plugins: PluginRegistry::new(PluginTrustPolicy::new()),
+            rulesets: CompiledRegistry::empty(),
             session: CoreSession::new(mode),
             vault: None,
         }

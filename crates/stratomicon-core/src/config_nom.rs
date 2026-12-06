@@ -121,12 +121,16 @@ impl StoredConfigFile {
     pub(crate) fn new_minimal(tier: ConfigTier, now: NomUtcTimestamp) -> Self {
         let fields = vec![
             FieldNode {
+                argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::BareWord(CONFIG_SPEC_VERSION.to_owned())],
                 name: "config_spec".to_owned(),
+                span: None,
             },
             FieldNode {
+                argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::BareWord(tier.as_str().to_owned())],
                 name: "tier".to_owned(),
+                span: None,
             },
         ];
         let file_node = FileNode {
@@ -137,6 +141,7 @@ impl StoredConfigFile {
                 fields,
                 id: generate_entity_id(),
                 modified: now,
+                span: None,
             },
             nom_version: NOM_BASE_VERSION.to_owned(),
         };
@@ -449,13 +454,17 @@ impl StoredConfigFile {
 
         let mut children = Vec::with_capacity(2 + policies.len());
         children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::BareWord(allow_external.to_string())],
             name: "allow_external".to_owned(),
+            span: None,
         }));
         if self.tier == ConfigTier::Device {
             children.push(BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::BareWord(wasm_enabled.to_string())],
                 name: "wasm_enabled".to_owned(),
+                span: None,
             }));
         }
         for (plugin_id, policy) in policies {
@@ -494,20 +503,25 @@ impl StoredConfigFile {
         if let Some(active) = active_id {
             if vaults.iter().any(|entry| entry.id == active) {
                 children.push(BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
                     arguments: vec![ArgumentToken::BareWord(active.to_owned())],
                     name: "active_id".to_owned(),
+                    span: None,
                 }));
             }
         }
         for entry in vaults {
             children.push(BlockMember::SubBlock(BlockNode {
                 children: vec![BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
                     arguments: vec![ArgumentToken::QuotedString(entry.path.clone())],
                     name: "path".to_owned(),
+                    span: None,
                 })],
                 directive: "vault".to_owned(),
                 id: entry.id.clone(),
                 modified: None,
+                span: None,
             }));
         }
 
@@ -650,6 +664,7 @@ impl StoredConfigFile {
             directive: directive.to_owned(),
             id: block_id,
             modified: Some(now),
+            span: None,
         })
     }
 
@@ -927,13 +942,17 @@ fn apply_folded_blocks_to_document(
 /// Builds a canonical `handler <ext> { action ...; [plugin_id ...] }` Nested Sub-Block.
 fn build_handler_sub_block(ext_key: &str, action: &str, plugin_id: Option<&str>) -> BlockNode {
     let mut children = vec![BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
         arguments: vec![ArgumentToken::BareWord(action.to_owned())],
         name: "action".to_owned(),
+        span: None,
     })];
     if let Some(id) = plugin_id {
         children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::BareWord(id.to_owned())],
             name: "plugin_id".to_owned(),
+            span: None,
         }));
     }
     BlockNode {
@@ -941,6 +960,7 @@ fn build_handler_sub_block(ext_key: &str, action: &str, plugin_id: Option<&str>)
         directive: "handler".to_owned(),
         id: ext_key.to_owned(),
         modified: None,
+        span: None,
     }
 }
 
@@ -956,25 +976,33 @@ fn build_plugin_policy_sub_block(
     let mut children = Vec::with_capacity(4);
     if let Some(enabled) = policy.enabled {
         children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::BareWord(enabled.to_string())],
             name: "enabled".to_owned(),
+            span: None,
         }));
     }
     if policy.wasm_approved {
         children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
             arguments: vec![ArgumentToken::BareWord("true".to_owned())],
             name: "wasm_approved".to_owned(),
+            span: None,
         }));
         if let Some(approved_at) = policy.wasm_approved_at {
             children.push(BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
                 name: "wasm_approved_at".to_owned(),
+                span: None,
             }));
         }
         if let Some(ref digest) = policy.wasm_sha256 {
             children.push(BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::QuotedString(digest.clone())],
                 name: "wasm_sha256".to_owned(),
+                span: None,
             }));
         }
     }
@@ -983,6 +1011,7 @@ fn build_plugin_policy_sub_block(
         directive: "plugin".to_owned(),
         id: plugin_id.to_owned(),
         modified: None,
+        span: None,
     })
 }
 
@@ -1132,6 +1161,7 @@ fn enforce_plugin_byte_quota(file_node: &FileNode, plugin_id: &str) -> Result<()
             fields: Vec::new(),
             id: file_node.entity.id.clone(),
             modified: file_node.entity.modified,
+            span: None,
         },
         nom_version: NOM_BASE_VERSION.to_owned(),
     };
@@ -1332,8 +1362,10 @@ fn option_into_field(scope: &ConfigScope, key: &str, value: ConfigValue) -> Opti
         }
     };
     Some(FieldNode {
+        argument_spans: Vec::new(),
         arguments,
         name: key.to_owned(),
+        span: None,
     })
 }
 

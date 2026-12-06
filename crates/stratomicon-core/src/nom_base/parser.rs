@@ -11,9 +11,9 @@ use stratomicon_library::{
 
 use crate::nom_base::model::{
     is_forbidden_nom_scalar, ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode,
-    FieldNode, FileNode, NomBaseError, NomBaseErrorCode, MAX_ARGS_PER_STMT, MAX_BLOCKS_PER_FILE,
-    MAX_DELETED_RECORDS, MAX_FILE_BYTES, MAX_IDENTIFIER_LENGTH, MAX_NESTING_DEPTH,
-    MAX_STMTS_PER_BLOCK, MAX_TOKEN_BYTES, NOM_BASE_VERSION,
+    FieldNode, FileNode, NomBaseError, NomBaseErrorCode, SourceSpan, MAX_ARGS_PER_STMT,
+    MAX_BLOCKS_PER_FILE, MAX_DELETED_RECORDS, MAX_FILE_BYTES, MAX_IDENTIFIER_LENGTH,
+    MAX_NESTING_DEPTH, MAX_STMTS_PER_BLOCK, MAX_TOKEN_BYTES, NOM_BASE_VERSION,
 };
 
 /// Decoded single physical statement line with 1-based coordinates.
@@ -55,6 +55,7 @@ enum OpenFrame {
         fields: Vec<FieldNode>,
         id: String,
         modified: NomUtcTimestamp,
+        span: SourceSpan,
         top_block_ids: BTreeSet<String>,
     },
     /// Top-Level Block (`depth == 2`) or Nested Sub-Block (`depth` `3..=8`).
@@ -64,6 +65,7 @@ enum OpenFrame {
         directive: String,
         id: String,
         modified: Option<NomUtcTimestamp>,
+        span: SourceSpan,
     },
     /// Optional trailing `deleted` block (`depth == 1`).
     Deleted {
@@ -218,6 +220,7 @@ impl NomBaseParser {
                 fields,
                 id,
                 modified,
+                span,
                 top_block_ids,
             } => {
                 self.entity_top_block_ids = top_block_ids;
@@ -227,6 +230,7 @@ impl NomBaseParser {
                     fields,
                     id,
                     modified,
+                    span: Some(span),
                 });
             }
             OpenFrame::Deleted { records, .. } => {
@@ -237,6 +241,7 @@ impl NomBaseParser {
                 directive,
                 id,
                 modified,
+                span,
                 ..
             } => {
                 let block = BlockNode {
@@ -244,6 +249,7 @@ impl NomBaseParser {
                     directive,
                     id,
                     modified,
+                    span: Some(span),
                 };
                 self.attach_closed_block(block, line, column)?;
             }
@@ -355,6 +361,10 @@ impl NomBaseParser {
             fields: Vec::new(),
             id,
             modified,
+            span: SourceSpan {
+                column: directive_column,
+                line,
+            },
             top_block_ids: BTreeSet::new(),
         });
         Ok(())
@@ -414,6 +424,10 @@ impl NomBaseParser {
             directive,
             id,
             modified: Some(modified),
+            span: SourceSpan {
+                column: directive_column,
+                line,
+            },
         });
         Ok(())
     }
@@ -468,6 +482,10 @@ impl NomBaseParser {
             directive,
             id,
             modified: None,
+            span: SourceSpan {
+                column: directive_column,
+                line,
+            },
         });
         Ok(())
     }
@@ -520,9 +538,15 @@ impl NomBaseParser {
                         directive_column,
                     ));
                 }
+                let (arguments, argument_spans) = split_spanned_args(args, line);
                 fields.push(FieldNode {
-                    arguments: args.into_iter().map(|item| item.token).collect(),
+                    argument_spans,
+                    arguments,
                     name: directive,
+                    span: Some(SourceSpan {
+                        column: directive_column,
+                        line,
+                    }),
                 });
                 Ok(())
             }
@@ -541,9 +565,15 @@ impl NomBaseParser {
                         directive_column,
                     ));
                 }
+                let (arguments, argument_spans) = split_spanned_args(args, line);
                 children.push(BlockMember::Field(FieldNode {
-                    arguments: args.into_iter().map(|item| item.token).collect(),
+                    argument_spans,
+                    arguments,
                     name: directive,
+                    span: Some(SourceSpan {
+                        column: directive_column,
+                        line,
+                    }),
                 }));
                 Ok(())
             }
@@ -1151,6 +1181,20 @@ fn parse_timestamp_arg(arg: &SpannedArg, line: usize) -> Result<NomUtcTimestamp,
         .ok_or_else(|| NomBaseError::new(NomBaseErrorCode::InvalidTimestamp, line, arg.column))
 }
 
+/// Splits parsed [`SpannedArg`] items into parallel argument tokens and 1-based source spans.
+fn split_spanned_args(args: Vec<SpannedArg>, line: usize) -> (Vec<ArgumentToken>, Vec<SourceSpan>) {
+    let mut tokens = Vec::with_capacity(args.len());
+    let mut spans = Vec::with_capacity(args.len());
+    for item in args {
+        tokens.push(item.token);
+        spans.push(SourceSpan {
+            column: item.column,
+            line,
+        });
+    }
+    (tokens, spans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1349,5 +1393,81 @@ mod tests {
         );
         let err = parse_nom_base_str(&invalid_depth_9).expect_err("depth 9 must exceed limit");
         assert_eq!(err.code, NomBaseErrorCode::LimitExceeded);
+    }
+
+    #[test]
+    fn records_one_based_source_spans_without_affecting_structural_equality() {
+        let source = concat!(
+            "NOM 1.0.0\n",
+            "\n",
+            "entity_type 8jKaCdOkD2 2026-12-05T12:10:00Z {\n",
+            "    labels \"alpha\" beta\n",
+            "    block_type intro 2026-12-05T11:30:00Z {\n",
+            "        sub_block item {\n",
+            "            flag true\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+
+        let parsed = parse_nom_base_str(source).expect("valid spanned NOM 1.0.0");
+        assert_eq!(parsed.entity.location(), SourceSpan { column: 1, line: 3 });
+
+        let labels = &parsed.entity.fields[0];
+        assert_eq!(labels.location(), SourceSpan { column: 5, line: 4 });
+        assert_eq!(
+            labels.argument_location(0),
+            SourceSpan {
+                column: 12,
+                line: 4
+            }
+        );
+        assert_eq!(
+            labels.argument_location(1),
+            SourceSpan {
+                column: 20,
+                line: 4
+            }
+        );
+
+        let block = &parsed.entity.blocks[0];
+        assert_eq!(block.location(), SourceSpan { column: 5, line: 5 });
+
+        let sub_block = match &block.children[0] {
+            BlockMember::SubBlock(sub) => Some(sub),
+            BlockMember::Field(_) => None,
+        }
+        .expect("expected sub-block");
+        assert_eq!(sub_block.location(), SourceSpan { column: 9, line: 6 });
+
+        let flag_field = match &sub_block.children[0] {
+            BlockMember::Field(field) => Some(field),
+            BlockMember::SubBlock(_) => None,
+        }
+        .expect("expected field");
+        assert_eq!(
+            flag_field.location(),
+            SourceSpan {
+                column: 13,
+                line: 7
+            }
+        );
+        assert_eq!(
+            flag_field.argument_location(0),
+            SourceSpan {
+                column: 18,
+                line: 7
+            }
+        );
+
+        let spanless = FieldNode {
+            argument_spans: Vec::new(),
+            arguments: labels.arguments.clone(),
+            name: labels.name.clone(),
+            span: None,
+        };
+        assert_eq!(spanless, *labels, "NOM-MODEL-003 ignores source spans");
+        assert_eq!(spanless.location(), SourceSpan::ORIGIN);
+        assert_eq!(spanless.argument_location(0), SourceSpan::ORIGIN);
     }
 }

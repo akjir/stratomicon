@@ -8,7 +8,10 @@ All project documentation, specifications, architecture records, guides, and fut
 
 - `docs/architecture.md`: Vision, core principles, platform scope, crate boundaries, transport/storage model, baselines, and open design boundaries.
 - `docs/codebase-map.md`: This file.
-- `docs/specs/nom.md`: `.nom` format grammar, IDs, filename titles, inline syntax, blocks, templates, bounds, and `SQLite` parity.
+- `docs/specs/nom-base-spec-1.0.0.md`: Universal rule-blind `NOM Base 1.0.0` Layer 1 grammar, four-level AST, Base62 Entity IDs, sibling Block IDs, UTC revision timestamps, `deleted` tombstones, canonical addressing, resource bounds, and byte-exact serialization.
+- `docs/specs/nom-sync-spec-1.0.0.md`: `NOM Sync 1.0.0` revision advancement, tombstone retention/expiry, and six-step deterministic reconciliation.
+- `docs/specs/strat-ruleset-spec-0.5.0.md`: `STRAT-RULESET 0.5.0` declarative Layer 2 meta-schema, 13 regex-free primitives, namespace isolation, deterministic compilation, `check_ruleset`, pure validation, and Schema Introspection.
+- `docs/specs/strat-config-spec-0.8.0.md`: `STRAT-CONFIG 0.8.0` three-tier `config.nom` entity schema, plugin config ownership, quotas, secret hygiene, and sync merge extension.
 - `docs/specs/plugin-package.md`: Plugin runtime, `plugin.nom`, directory/`.nomp` packaging, SemVer precedence, SHA-256 whitelist, risk/trust policy, file routing, sync contracts, and WASM ABI v1.
 - `docs/specs/config.md`: `config.nom` schema, precedence, plugin `config:read`/`config:write` mediation, file-handling overrides, and server options.
 - `docs/specs/core-state-events.md`: Single-vault state machine, deterministic teardown, `EventBus`, embedded vault-switch lock, and IPC/SSE reactive delivery.
@@ -28,7 +31,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `nom_id.rs`: `NOM Base 1.0.0` Base62 Entity/Vault ID and Block ID generators/validators, directive validation, and canonical node address parsing.
 - `path.rs`: Pure vault-relative path segment, control/BiDi, unsafe-pattern, MIME type, and folder name validation, stem/extension splitting, and file/folder move/rename path composition.
 - `sha256.rs`: FIPS 180-4 SHA-256, `CanonicalDigestHasher`, and constant-time comparison.
-- `time.rs`: UTC ISO-8601, strict `NOM-TYPE-001` `NomUtcTimestamp`, and calendar date arithmetic.
+- `time.rs`: UTC ISO-8601, strict `NOM-TYPE-001` `NomUtcTimestamp`, `is_valid_nom_date`, and calendar date arithmetic.
 - `uri.rs`: Strict UTF-8 percent-decoding, truthy environment flag parsing, and UTF-8 boundary truncation.
 
 ### `crates/stratomicon-plugin/src/` (Transport-agnostic plugin runtime)
@@ -52,9 +55,11 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `api/files.rs`: Non-`.nom` file opening, unified `.nom`/non-`.nom` file move/rename (`move_vault_file` and `file:write`-gated `plugin_move_vault_file`), raw/base64 access, file handler preferences, and sync rules.
 - `api/config.rs`: `config.nom` persistence and capability-gated plugin config mediation.
 - `api/plugins.rs`: Core/external plugin loading, policy persistence, asset reads, and WASM execution mediation.
+- `api/ruleset.rs`: Pure `STRAT-RULESET 0.5.0` authoring checks (`check_ruleset_nom`), stateless registry compilation, read-only validation, and active `CompiledRegistry` Schema Introspection.
 - `api/logging.rs`: Core/plugin diagnostic logging, secret redaction, and file retention triggers.
 - `api/events.rs`: `EventBus` subscriptions, replay, mutation source scoping, and `reconcile_external_file_change`.
-- `nom_base/{mod,model,parser,serializer}.rs`: Rule-blind `NOM Base 1.0.0` Layer 1 AST, single-pass `O(N)` parser, and canonical byte serializer.
+- `nom_base/{mod,model,parser,serializer}.rs`: Rule-blind `NOM Base 1.0.0` Layer 1 AST (with span-insensitive `NOM-MODEL-003` equality and 1-based `SourceSpan`s), single-pass `O(N)` parser, and canonical byte serializer.
+- `ruleset/{mod,diagnostics,model,registry,primitives,arg_parser,meta_parser,compiler,validator}.rs`: Pure, I/O-free `STRAT-RULESET 0.5.0` compiler (`compile`, `check_ruleset`), 13 `O(L)` regex-free primitives, immutable `CompiledRegistry` introspector, and read-only Layer 2 validator (`validate`).
 - `nom_diagnostic.rs`, `nom_lexer.rs`, `nom_parser.rs`, `nom_serializer.rs`, `inline.rs`, `model.rs`: Deprecated legacy pre-1.0 `.nom` document processing modules kept temporarily until full `NOM Base 1.0.0` document migration.
 - `index.rs`, `vault.rs`, `vault_registry.rs`, `starter_vault.rs`: `rayon`-parallel `SQLite` index, vault filesystem service, and Base62 vault registry.
 - `config.rs`, `config_nom.rs`, `config_types.rs`, `config_parser.rs`: `STRAT-CONFIG 0.8.0` codec on `nom_base` (`config_nom.rs`), pure config model (`config_types.rs`), `config.nom` store with one-time legacy pre-1.0 migration (`config.rs`, deprecated `config_parser.rs`).

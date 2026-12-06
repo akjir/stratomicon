@@ -30,6 +30,9 @@ const MILLIS_PER_SECOND: u64 = 1_000;
 /// Minimum `NOM Base 1.0.0` UTC timestamp (`0001-01-01T00:00:00Z`) in seconds relative to `1970-01-01T00:00:00Z`.
 const MIN_NOM_UTC_SECONDS: i64 = -62_135_596_800;
 
+/// Exact ASCII byte length of a `STRAT-RULESET` proleptic Gregorian date (`YYYY-MM-DD`).
+pub const NOM_DATE_LEN: usize = 10;
+
 /// Exact ASCII byte length of a `NOM Base 1.0.0` UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 pub const NOM_UTC_TIMESTAMP_LEN: usize = 20;
 
@@ -313,6 +316,35 @@ pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     era * DAYS_PER_ERA + day_of_era - EPOCH_TO_CIVIL_OFFSET_DAYS
 }
 
+/// Returns true when `raw_date` is a strict 10-byte proleptic Gregorian date (`0001-01-01..=9999-12-31`).
+#[must_use]
+pub fn is_valid_nom_date(raw_date: &str) -> bool {
+    let bytes = raw_date.as_bytes();
+    if bytes.len() != NOM_DATE_LEN || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Some(year) = parse_exact_digits(&raw_date[0..4]) else {
+        return false;
+    };
+    if !(1..=9_999).contains(&year) {
+        return false;
+    }
+    let Some(month_i32) = parse_exact_digits(&raw_date[5..7]) else {
+        return false;
+    };
+    let Some(day_i32) = parse_exact_digits(&raw_date[8..10]) else {
+        return false;
+    };
+    let (Ok(month), Ok(day)) = (u8::try_from(month_i32), u8::try_from(day_i32)) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let max_day = days_in_month(year, month);
+    day >= 1 && day <= max_day
+}
+
 /// Parses a strict `YYYY-MM-DD` UTC calendar date and returns whole days since `1970-01-01`.
 #[must_use]
 pub fn parse_utc_date_days(raw_date: &str) -> Option<i64> {
@@ -474,6 +506,39 @@ mod tests {
                 NomUtcTimestamp::parse_strict(invalid),
                 None,
                 "expected invalid NOM UTC timestamp `{invalid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn nom_date_enforces_proleptic_gregorian_bounds_and_leap_years() {
+        for valid in [
+            "0001-01-01",
+            "1970-01-01",
+            "2000-02-29",
+            "2024-02-29",
+            "2026-12-05",
+            "9999-12-31",
+        ] {
+            assert!(is_valid_nom_date(valid), "expected valid date `{valid}`");
+        }
+        for invalid in [
+            "",
+            "0000-01-01",
+            "0000-12-31",
+            "1900-02-29",
+            "2026-02-29",
+            "2026-04-31",
+            "2026-00-10",
+            "2026-13-01",
+            "2026-01-00",
+            "2026-1-01",
+            "2026/01/01",
+            "2026-01-01T00:00:00Z",
+        ] {
+            assert!(
+                !is_valid_nom_date(invalid),
+                "expected invalid date `{invalid}`"
             );
         }
     }

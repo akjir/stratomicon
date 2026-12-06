@@ -350,11 +350,14 @@ mod tests {
                 blocks: Vec::new(),
                 directive: "config".to_owned(),
                 fields: vec![FieldNode {
+                    argument_spans: Vec::new(),
                     arguments: vec![ArgumentToken::BareWord("0.8.0".to_owned())],
                     name: "config_spec".to_owned(),
+                    span: None,
                 }],
                 id: "4kM9pQr2Tx".to_owned(),
                 modified: timestamp,
+                span: None,
             },
             nom_version: NOM_BASE_VERSION.to_owned(),
         };
@@ -373,10 +376,12 @@ mod tests {
                 directive: "sub".to_owned(),
                 id: "s1".to_owned(),
                 modified: Some(timestamp),
+                span: None,
             })],
             directive: "app".to_owned(),
             id: "3xN9rT".to_owned(),
             modified: Some(timestamp),
+            span: None,
         });
         assert_eq!(
             serialize_nom_base(&bad_nested_ts)

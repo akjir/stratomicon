@@ -8,8 +8,8 @@ pub(crate) mod parser;
 pub(crate) mod serializer;
 
 pub(crate) use crate::nom_base::model::{
-    ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, FileNode, NomBaseError,
-    NomBaseErrorCode, NOM_BASE_VERSION,
+    ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, FileNode, NOM_BASE_VERSION,
 };
+pub use crate::nom_base::model::{NomBaseError, NomBaseErrorCode};
 pub(crate) use crate::nom_base::parser::{parse_nom_base, parse_nom_base_str};
 pub(crate) use crate::nom_base::serializer::serialize_nom_base;

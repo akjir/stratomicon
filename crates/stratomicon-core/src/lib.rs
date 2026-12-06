@@ -67,6 +67,7 @@ mod nom_parser;
     note = "Legacy pre-1.0 NOM serializer; kept temporarily until full NOM Base 1.0.0 document migration"
 )]
 mod nom_serializer;
+mod ruleset;
 mod runtime;
 mod starter_vault;
 mod vault;
@@ -109,7 +110,19 @@ pub use crate::model::{
     DocumentSummary, IndexStats, NomBlock, NomDocument, OutgoingLinkEntry, PropertyEntry,
     QueryBlock, QueryBlockResult, DEFAULT_QUERY_LIMIT, MAX_HEADING_LEVEL, MIN_HEADING_LEVEL,
 };
+pub use crate::nom_base::{NomBaseError, NomBaseErrorCode};
 pub use crate::nom_diagnostic::NomDiagnostic;
+pub use crate::ruleset::{
+    ArgSlotKind, ArgSlotRule, BlockRefBound, BlockRule, BlocksMode, CompileError, CompileErrorCode,
+    CompiledRegistry, CompiledRulesetMeta, DefaultValue, DiagnosticCode, DiagnosticSeverity,
+    EntityRule, EntityValidationStatus, FieldRule, FloatRange, IntRange, LengthRange,
+    PrimitiveType, RulesetOrigin, SubBlockRule, TargetSelector, UnknownMemberPolicy,
+    ValidationDiagnostic, ValidationReport, WildcardFieldRule, MAX_ACTIVE_RULESETS,
+    MAX_DESCRIPTION_SCALARS, MAX_DIAGNOSTICS_PER_FILE, MAX_ENUM_VALUES, MAX_FIELDS_PER_RULE,
+    MAX_IDENT_LENGTH_BYTES, MAX_NAMESPACE_BYTES, MAX_RULES_PER_RULESET, MAX_RULE_FILE_DEPTH,
+    MAX_SEMVER_BYTES, MAX_STRING_LENGTH_SCALARS, MAX_SUB_BLOCK_REFS_PER_RULE, MAX_URL_BYTES,
+    RULESET_SPEC_VERSION,
+};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
 pub use crate::vault::{CreateDocumentRequest, DocumentDetail, RawNomSaveResult, VaultSnapshot};
 pub use crate::vault_registry::{
