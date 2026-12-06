@@ -168,7 +168,7 @@ test("createFileTreeDragController enforces threshold, updates highlights/ghost,
         treeContainer,
     });
 
-    // 1. Movement below threshold (< 6px) must not activate drag or fire drop.
+    // 1. Movement below threshold (< 6px) must not activate drag, capture pointer, or fire drop.
     controller.beginDrag(
         { button: 0, clientX: 40, clientY: 20, currentTarget: fileItem, pointerId: 1 },
         {
@@ -178,13 +178,19 @@ test("createFileTreeDragController enforces threshold, updates highlights/ghost,
             relativePath: "Welcome.nom",
         }
     );
+    assert.deepEqual(
+        fileItem.capturedPointers,
+        [],
+        "pointerdown below drag threshold must not capture pointer"
+    );
     documentObject.dispatchEvent({ clientX: 42, clientY: 22, pointerId: 1, type: "pointermove" });
     assert.equal(controller.isDragging(), false);
+    assert.deepEqual(fileItem.capturedPointers, []);
     documentObject.dispatchEvent({ clientX: 42, clientY: 22, pointerId: 1, type: "pointerup" });
     assert.deepEqual(drops, []);
     assert.equal(controller.shouldSuppressClick(), false);
 
-    // 2. Movement >= 6px activates drag ghost, highlights target folder, commits drop, and suppresses click.
+    // 2. Movement >= 6px activates drag ghost, captures pointer, highlights target folder, commits drop, and suppresses click.
     controller.beginDrag(
         { button: 0, clientX: 40, clientY: 20, currentTarget: fileItem, pointerId: 2 },
         {
@@ -194,8 +200,10 @@ test("createFileTreeDragController enforces threshold, updates highlights/ghost,
             relativePath: "Welcome.nom",
         }
     );
+    assert.deepEqual(fileItem.capturedPointers, []);
     documentObject.dispatchEvent({ clientX: 50, clientY: 100, pointerId: 2, type: "pointermove" });
     assert.equal(controller.isDragging(), true);
+    assert.deepEqual(fileItem.capturedPointers, [2]);
     assert.equal(fileItem.classList.contains("tree-file-dragging"), true);
     assert.equal(documentObject.body.classList.contains("is-dragging-file"), true);
     assert.equal(folderRow.classList.contains("tree-folder-drop-target"), true);
@@ -204,6 +212,7 @@ test("createFileTreeDragController enforces threshold, updates highlights/ghost,
     assert.equal(ghost.textContent, "Welcome");
 
     documentObject.dispatchEvent({ clientX: 50, clientY: 100, pointerId: 2, type: "pointerup" });
+    assert.deepEqual(fileItem.releasedPointers, [2]);
     assert.equal(controller.isDragging(), false);
     assert.equal(folderRow.classList.contains("tree-folder-drop-target"), false);
     assert.equal(documentObject.body.querySelector(".tree-drag-ghost"), null);

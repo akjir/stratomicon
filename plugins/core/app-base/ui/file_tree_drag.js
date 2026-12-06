@@ -31,6 +31,7 @@ const GHOST_OFFSET_Y_PX = 12;
  *   captureTarget: HTMLElement | null,
  *   displayName: string,
  *   ghostElement: HTMLDivElement | null,
+ *   hasPointerCapture: boolean,
  *   highlightedFolderRow: Element | null,
  *   highlightedRoot: boolean,
  *   itemElement: HTMLElement,
@@ -122,7 +123,9 @@ export function createFileTreeDragController(options) {
         if (activeSession === null) {
             return;
         }
-        releasePointerCaptureSafely(activeSession.captureTarget, activeSession.pointerId);
+        if (activeSession.hasPointerCapture) {
+            releasePointerCaptureSafely(activeSession.captureTarget, activeSession.pointerId);
+        }
         clearDropHighlights(activeSession);
         activeSession.itemElement.classList.remove("tree-file-dragging");
         if (activeSession.ghostElement?.parentNode) {
@@ -194,6 +197,10 @@ export function createFileTreeDragController(options) {
                 return;
             }
             activeSession.active = true;
+            activeSession.hasPointerCapture = capturePointerSafely(
+                activeSession.captureTarget,
+                activeSession.pointerId
+            );
             activeSession.itemElement.classList.add("tree-file-dragging");
             documentObject.body?.classList?.add("is-dragging-file");
             activeSession.ghostElement = mountDragGhost(
@@ -268,13 +275,13 @@ export function createFileTreeDragController(options) {
             const captureTarget = /** @type {HTMLElement | null} */ (
                 event?.currentTarget ?? event?.target ?? null
             );
-            capturePointerSafely(captureTarget, pointerId);
 
             activeSession = {
                 active: false,
                 captureTarget,
                 displayName: dragOptions.displayName || dragOptions.relativePath,
                 ghostElement: null,
+                hasPointerCapture: false,
                 highlightedFolderRow: null,
                 highlightedRoot: false,
                 itemElement: dragOptions.itemElement,
@@ -409,6 +416,7 @@ function applyEdgeAutoScroll(scrollContainer, pointerY) {
  * Captures the active pointer on `targetElement` when supported by the runtime.
  * @param {HTMLElement | null} targetElement Element receiving `pointerdown`.
  * @param {number | null} pointerId Active pointer identifier.
+ * @returns {boolean}
  */
 function capturePointerSafely(targetElement, pointerId) {
     if (
@@ -416,12 +424,14 @@ function capturePointerSafely(targetElement, pointerId) {
         pointerId === null ||
         typeof targetElement.setPointerCapture !== "function"
     ) {
-        return;
+        return false;
     }
     try {
         targetElement.setPointerCapture(pointerId);
+        return true;
     } catch {
         // Synthetic or detached elements may reject pointer capture; document listeners remain active.
+        return false;
     }
 }
 

@@ -497,7 +497,46 @@ test("App Shell manages plugin-controlled vertical viewport split, pane focus, d
         assert.equal(splitShellApi.getFocusedViewportPane(), "left");
         assert.deepEqual(tabActions.at(-1), { kind: "activate", paneId: "left", tabId: "t-left-2" });
 
-        // Pointer drag a tab from left tab strip onto right tab strip invokes onMoveTab.
+        // Clicking a tab via full pointerdown -> pointerup -> click must NOT capture pointer below drag threshold and must switch tabs.
+        const inactiveLeftTab = documentObject
+            .getElementById("tab-strip")
+            .querySelectorAll(".workspace-tab")[0];
+        const inactiveLeftTitle = inactiveLeftTab.querySelector(".workspace-tab-title");
+        assert.ok(inactiveLeftTitle, "workspace tab must render .workspace-tab-title inside button");
+
+        inactiveLeftTitle.dispatchEvent({
+            bubbles: true,
+            button: 0,
+            clientX: 350,
+            clientY: 20,
+            pointerId: 21,
+            type: "pointerdown",
+        });
+        assert.deepEqual(
+            inactiveLeftTab.capturedPointers,
+            [],
+            "pointerdown below drag threshold must not call setPointerCapture on parent .workspace-tab"
+        );
+        documentObject.dispatchEvent({ clientX: 352, clientY: 21, pointerId: 21, type: "pointermove" });
+        assert.deepEqual(
+            inactiveLeftTab.capturedPointers,
+            [],
+            "sub-threshold pointermove (< 6px) must not call setPointerCapture"
+        );
+        documentObject.dispatchEvent({ clientX: 352, clientY: 21, pointerId: 21, type: "pointerup" });
+        const resolvedClickTarget =
+            inactiveLeftTab.capturedPointers.length > 0 ? inactiveLeftTab : inactiveLeftTitle;
+        resolvedClickTarget.dispatchEvent({ bubbles: true, type: "click" });
+        assert.deepEqual(tabActions.at(-1), { kind: "activate", paneId: "left", tabId: "t-left-1" });
+
+        // Clicking directly on .workspace-tab outside .workspace-tab-close also activates the tab.
+        const secondLeftTab = documentObject
+            .getElementById("tab-strip")
+            .querySelectorAll(".workspace-tab")[1];
+        secondLeftTab.dispatchEvent({ bubbles: true, type: "click" });
+        assert.deepEqual(tabActions.at(-1), { kind: "activate", paneId: "left", tabId: "t-left-2" });
+
+        // Pointer drag a tab from left tab strip onto right tab strip invokes onMoveTab, acquires capture only after >= 6px, and suppresses trailing click.
         leftTitlebar._rect = { bottom: 38, left: 300, right: 800, top: 0, width: 500, height: 38 };
         rightTitlebar._rect = { bottom: 38, left: 800, right: 1300, top: 0, width: 500, height: 38 };
         leftPane._rect = { bottom: 800, left: 300, right: 800, top: 38, width: 500, height: 762 };
@@ -511,8 +550,11 @@ test("App Shell manages plugin-controlled vertical viewport split, pane focus, d
         rightTabElements[0]._rect = { bottom: 38, left: 810, right: 930, top: 4, width: 120, height: 34 };
 
         leftTabElements[0].dispatchEvent({ button: 0, clientX: 350, clientY: 20, pointerId: 3, type: "pointerdown" });
+        assert.deepEqual(leftTabElements[0].capturedPointers, []);
         documentObject.dispatchEvent({ clientX: 900, clientY: 20, pointerId: 3, type: "pointermove" });
+        assert.deepEqual(leftTabElements[0].capturedPointers, [3]);
         documentObject.dispatchEvent({ clientX: 900, clientY: 20, pointerId: 3, type: "pointerup" });
+        assert.deepEqual(leftTabElements[0].releasedPointers, [3]);
         assert.deepEqual(tabActions.at(-1), {
             kind: "move",
             sourcePaneId: "left",
@@ -520,6 +562,18 @@ test("App Shell manages plugin-controlled vertical viewport split, pane focus, d
             targetIndex: 1,
             targetPaneId: "right",
         });
+
+        // No-op drag (>= 6px returning to same slot) suppresses trailing click on dragged tab, while sibling tab still clicks cleanly.
+        const actionCountBeforeNoopDrag = tabActions.length;
+        leftTabElements[0].dispatchEvent({ button: 0, clientX: 350, clientY: 20, pointerId: 4, type: "pointerdown" });
+        documentObject.dispatchEvent({ clientX: 370, clientY: 20, pointerId: 4, type: "pointermove" });
+        documentObject.dispatchEvent({ clientX: 355, clientY: 20, pointerId: 4, type: "pointerup" });
+        leftTabElements[0].querySelector(".workspace-tab-button").dispatchEvent({ bubbles: true, type: "click" });
+        assert.equal(
+            tabActions.length,
+            actionCountBeforeNoopDrag,
+            "trailing click after a no-op drag must be suppressed"
+        );
 
         // Closing split unmounts only right pane and keeps left pane mounted.
         assert.equal(splitShellApi.setViewportSplit(false), true);

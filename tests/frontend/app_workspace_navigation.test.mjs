@@ -116,6 +116,44 @@ test("Obsidian-style tabs, file tree, history navigation, and quick switcher man
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
         assert.equal(documentObject.getElementById("display-pane").hidden, false);
 
+        const firstTabElement = documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab")[0];
+        const firstTabTitle = firstTabElement.querySelector(".workspace-tab-title");
+        firstTabTitle.dispatchEvent({
+            bubbles: true,
+            button: 0,
+            clientX: 340,
+            clientY: 20,
+            pointerId: 5,
+            type: "pointerdown",
+        });
+        documentObject.dispatchEvent({ clientX: 340, clientY: 20, pointerId: 5, type: "pointerup" });
+        const clickTarget =
+            firstTabElement.capturedPointers.length > 0 ? firstTabElement : firstTabTitle;
+        clickTarget.dispatchEvent({ bubbles: true, type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
+        assert.equal(documentObject.getElementById("raw-pane").hidden, false);
+
+        // Switching back to Tab 2 via full pointer sequence also succeeds.
+        const secondTabElement = documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab")[1];
+        const secondTabTitle = secondTabElement.querySelector(".workspace-tab-title");
+        secondTabTitle.dispatchEvent({
+            bubbles: true,
+            button: 0,
+            clientX: 460,
+            clientY: 20,
+            pointerId: 6,
+            type: "pointerdown",
+        });
+        documentObject.dispatchEvent({ clientX: 460, clientY: 20, pointerId: 6, type: "pointerup" });
+        const secondClickTarget =
+            secondTabElement.capturedPointers.length > 0 ? secondTabElement : secondTabTitle;
+        secondClickTarget.dispatchEvent({ bubbles: true, type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
+        assert.equal(documentObject.getElementById("display-pane").hidden, false);
+
+        // Return to Tab 1 to keep subsequent assertions aligned.
         documentObject.getElementById("tab-strip").querySelectorAll(".workspace-tab-button")[0].dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, WELCOME_ENTITY_ID);
@@ -780,9 +818,25 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
         // 4. Switching tabs and returning preserves the cleared highlight state.
         doc.getElementById("new-tab-button").dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        assert.equal(doc.getElementById("empty-state").hidden, false);
         const firstTab = doc.getElementById("tab-strip").querySelectorAll(".workspace-tab")[0];
         firstTab.dispatchEvent({ type: "click" });
         await flushMicrotasks();
+        assert.equal(
+            doc.getElementById("empty-state").hidden,
+            true,
+            "clicking first .workspace-tab must hide empty-state and restore the initial document tab"
+        );
+        assert.equal(
+            doc.getElementById("workspace-body").hidden,
+            false,
+            "clicking first .workspace-tab must show workspace-body for the initial document tab"
+        );
+        assert.equal(
+            doc.getElementById("doc-id-badge").textContent,
+            WELCOME_ENTITY_ID,
+            "clicking first .workspace-tab must switch back to the initial document tab"
+        );
         assert.equal(
             displayBlocks.querySelector(".block-card-highlighted"),
             null,

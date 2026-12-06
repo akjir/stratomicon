@@ -258,21 +258,6 @@ function buildTabElement(options) {
     titleSpan.textContent = tab.title || "New tab";
     selectButton.appendChild(titleSpan);
 
-    selectButton.addEventListener("click", () => {
-        if (tabDragController.shouldSuppressClick(tabElement)) {
-            return;
-        }
-        focusViewportPane(paneId);
-        if (typeof tabsState.onActivate === "function") {
-            tabsState.onActivate(paneId, tab.id);
-        }
-    });
-    selectButton.addEventListener("auxclick", (event) => {
-        if (event.button === 1 && typeof tabsState.onClose === "function") {
-            event.preventDefault();
-            tabsState.onClose(paneId, tab.id);
-        }
-    });
     tabElement.appendChild(selectButton);
 
     const closeButton = documentObject.createElement("button");
@@ -284,6 +269,24 @@ function buildTabElement(options) {
     closeButton.addEventListener("click", (event) => {
         event.stopPropagation();
         if (typeof tabsState.onClose === "function") {
+            tabsState.onClose(paneId, tab.id);
+        }
+    });
+    tabElement.addEventListener("click", (event) => {
+        if (isInsideCloseButton(event.target, closeButton)) {
+            return;
+        }
+        if (tabDragController.shouldSuppressClick(tabElement)) {
+            return;
+        }
+        focusViewportPane(paneId);
+        if (typeof tabsState.onActivate === "function") {
+            tabsState.onActivate(paneId, tab.id);
+        }
+    });
+    tabElement.addEventListener("auxclick", (event) => {
+        if (event.button === 1 && typeof tabsState.onClose === "function") {
+            event.preventDefault();
             tabsState.onClose(paneId, tab.id);
         }
     });

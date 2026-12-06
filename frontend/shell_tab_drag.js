@@ -159,7 +159,9 @@ export function createShellTabDragController(options) {
         if (activeSession === null) {
             return;
         }
-        releasePointerCaptureSafely(activeSession.captureTarget, activeSession.pointerId);
+        if (activeSession.hasPointerCapture) {
+            releasePointerCaptureSafely(activeSession.captureTarget, activeSession.pointerId);
+        }
         clearDropIndicators(activeSession);
         activeSession.tabElement?.classList?.remove("workspace-tab-dragging");
         if (activeSession.ghostElement?.parentNode) {
@@ -219,6 +221,10 @@ export function createShellTabDragController(options) {
                 return;
             }
             activeSession.active = true;
+            activeSession.hasPointerCapture = capturePointerSafely(
+                activeSession.captureTarget,
+                activeSession.pointerId
+            );
             activeSession.tabElement?.classList?.add("workspace-tab-dragging");
             documentObject.body?.classList?.add("is-dragging-tab");
             activeSession.ghostElement = mountDragGhost(
@@ -296,12 +302,12 @@ export function createShellTabDragController(options) {
             const captureTarget = /** @type {HTMLElement | null} */ (
                 event?.currentTarget ?? event?.target ?? null
             );
-            capturePointerSafely(captureTarget, pointerId);
 
             activeSession = {
                 active: false,
                 captureTarget,
                 ghostElement: null,
+                hasPointerCapture: false,
                 highlightedTabElement: null,
                 highlightedTitlebarPane: null,
                 onMoveTab: dragOptions.onMoveTab,
@@ -428,6 +434,7 @@ function applyDropIndicator(elements, session, resolution) {
  * Captures the active pointer on `targetElement` when supported by the runtime.
  * @param {HTMLElement | null} targetElement Element receiving `pointerdown`.
  * @param {number | null} pointerId Active pointer identifier.
+ * @returns {boolean}
  */
 function capturePointerSafely(targetElement, pointerId) {
     if (
@@ -435,12 +442,14 @@ function capturePointerSafely(targetElement, pointerId) {
         pointerId === null ||
         typeof targetElement.setPointerCapture !== "function"
     ) {
-        return;
+        return false;
     }
     try {
         targetElement.setPointerCapture(pointerId);
+        return true;
     } catch {
         // Synthetic or detached elements may reject pointer capture; document listeners remain active.
+        return false;
     }
 }
 
