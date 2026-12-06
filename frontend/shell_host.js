@@ -706,7 +706,24 @@ export function createShellHost(options) {
             }
             const plugins = await settingsController.refreshPluginsList();
             await pluginManager.loadUiPlugins(plugins);
-            await openVaultPath(runtime.vaultPath);
+            const startupTarget = await resolveStartupVaultTarget(runtime, vaultController);
+            let openedVault = null;
+            if (startupTarget !== null) {
+                openedVault = await openVaultPath(startupTarget.path, {
+                    mustExist: startupTarget.mustExist,
+                    seedIfEmpty: startupTarget.seedIfEmpty,
+                });
+            }
+            if (openedVault === null) {
+                vaultController.setVaultPath(null);
+                vaultController.openVaultManager();
+                if (startupTarget === null) {
+                    setStatus(
+                        "No vault selected. Create a new vault or open an existing folder.",
+                        "info"
+                    );
+                }
+            }
             await settingsController.refreshServerStatus();
             if (typeof transport.subscribeEvents === "function") {
                 if (typeof state.coreEventUnsubscribe === "function") {
@@ -730,7 +747,7 @@ export function createShellHost(options) {
             }
             tabsController.closeTabListPopover();
             vaultController.closeQuickSwitcher();
-            vaultController.closeVaultManager();
+            vaultController.closeVaultManager({ force: true });
             panelResizeController.dispose();
             pluginManager.unloadAllPlugins();
             contextMenu.dispose();
@@ -868,4 +885,46 @@ function isCompactMobileViewport(globalObject, windowState) {
         innerWidth > 0 &&
         innerWidth <= COMPACT_MOBILE_BREAKPOINT_PX
     );
+}
+
+/**
+ * Resolves the startup vault path from runtime status or saved vault registry without creating a default vault.
+ * @param {RuntimeStatus} runtime Core runtime status snapshot.
+ * @param {ShellVaultController} vaultController Vault switcher controller.
+ * @returns {Promise<{ mustExist: boolean, path: string, seedIfEmpty: boolean } | null>}
+ */
+async function resolveStartupVaultTarget(runtime, vaultController) {
+    if (typeof runtime.vaultPath === "string" && runtime.vaultPath.trim().length > 0) {
+        return {
+            mustExist: false,
+            path: runtime.vaultPath.trim(),
+            seedIfEmpty: true,
+        };
+    }
+
+    const registry = await vaultController.refreshVaults();
+    if (!registry || !Array.isArray(registry.vaults)) {
+        return null;
+    }
+
+    if (typeof registry.activeVaultId === "string" && registry.activeVaultId.length > 0) {
+        const matched = registry.vaults.find((entry) => entry.id === registry.activeVaultId);
+        if (matched && typeof matched.path === "string" && matched.path.trim().length > 0) {
+            return {
+                mustExist: true,
+                path: matched.path.trim(),
+                seedIfEmpty: false,
+            };
+        }
+    }
+
+    if (typeof registry.activeVaultPath === "string" && registry.activeVaultPath.trim().length > 0) {
+        return {
+            mustExist: true,
+            path: registry.activeVaultPath.trim(),
+            seedIfEmpty: false,
+        };
+    }
+
+    return null;
 }

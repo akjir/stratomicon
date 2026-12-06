@@ -35,7 +35,7 @@ Each Stratomicon process owns one `CoreApi` instance and permits **at most one a
    - Transition state to `Closed` and increment `vault_epoch`.
    - Emit `VaultClosed { previous_vault_path }` and, if external plugins were removed, `PluginsChanged`.
 3. **Vault activation (`open_vault` / `open_existing_vault`):**
-   - After clean teardown, open the new `VaultService` and rebuild/verify its `SQLite` index, attach/register `config.nom`, set logger vault context, load `<vault>/.stratomicon/plugins/`, transition to `Open`, and increment `vault_epoch`.
+   - After clean teardown, open the new `VaultService` (initializing `.stratomicon/` and `.stratomicon/plugins/`), rebuild/verify its `SQLite` index, attach/register `config.nom`, set logger vault context, load `<vault>/.stratomicon/plugins/`, transition to `Open`, and increment `vault_epoch`.
    - Emit `VaultOpened { vault_id, vault_path, stats }`, `VaultRegistryChanged`, and `PluginsChanged`.
 4. **`set_vault_path(raw_path)`:** If `raw_path` matches the currently open normalized vault path, state remains unchanged. Otherwise, any active vault runs the full `close_vault` teardown before transitioning to `PathConfigured`.
 

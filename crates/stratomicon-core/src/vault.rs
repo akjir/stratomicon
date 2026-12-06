@@ -4,6 +4,7 @@
 //! Local vault filesystem coordinator unifying canonical `.nom` files and the `SQLite` index.
 
 use std::fs;
+use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,8 +33,8 @@ use crate::nom_lexer::MAX_NOM_FILE_BYTES;
 use crate::nom_parser::{find_document_id_span, parse_nom_document, parse_nom_document_detailed};
 use crate::nom_serializer::{format_nom_source, serialize_nom_document_with_indent};
 use crate::runtime::{
-    RelativeFolderPath, RelativeNomPath, RelativeVaultPath, VaultPath, INTERNAL_METADATA_DIRECTORY,
-    NOM_EXTENSION,
+    RelativeFolderPath, RelativeNomPath, RelativeVaultPath, VaultPath,
+    EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY, NOM_EXTENSION,
 };
 use crate::starter_vault::seed_starter_vault;
 
@@ -159,6 +160,7 @@ impl VaultService {
         let vault_path = VaultPath::parse(raw_vault_path)?;
         let root_directory = PathBuf::from(vault_path.as_str());
         fs::create_dir_all(&root_directory)?;
+        ensure_vault_internal_directories(&root_directory)?;
 
         if seed_if_empty && !directory_has_nom_files(&root_directory)? {
             seed_starter_vault(&root_directory)?;
@@ -899,6 +901,34 @@ fn discover_vault_folders(vault_root: &Path) -> Result<Vec<String>, CoreError> {
     }
     discovered.sort();
     Ok(discovered)
+}
+
+/// Creates `directory` when absent and rejects existing files or symlinks at that path.
+fn ensure_real_directory(directory: &Path) -> Result<(), CoreError> {
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(CoreError::Io(IoError::new(
+                    ErrorKind::InvalidInput,
+                    "Vault metadata path must be a regular directory.",
+                )));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(directory)?;
+            Ok(())
+        }
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
+/// Ensures the hidden `.stratomicon/` metadata and `.stratomicon/plugins/` directories exist safely.
+fn ensure_vault_internal_directories(root_directory: &Path) -> Result<(), CoreError> {
+    let internal_dir = root_directory.join(INTERNAL_METADATA_DIRECTORY);
+    ensure_real_directory(&internal_dir)?;
+    let plugins_dir = internal_dir.join(EXTERNAL_PLUGINS_SUBDIRECTORY);
+    ensure_real_directory(&plugins_dir)
 }
 
 /// Reads a single `.nom` file enforcing [`MAX_NOM_FILE_BYTES`] before allocating file contents.
@@ -1872,6 +1902,91 @@ mod tests {
             Err(CoreError::InvalidRelativeFolderPath)
         ));
         assert!(vault_dir.join("real-folder").is_dir());
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn open_creates_internal_metadata_and_plugins_directories_and_rejects_non_directory_collisions()
+    {
+        let workspace = unique_temp_vault("internal-dirs");
+        let fresh_vault = workspace.join("fresh");
+
+        let service = VaultService::open(fresh_vault.to_str().expect("utf8 path"), false)
+            .expect("open fresh empty vault");
+        let internal_dir = fresh_vault.join(INTERNAL_METADATA_DIRECTORY);
+        let plugins_dir = internal_dir.join(EXTERNAL_PLUGINS_SUBDIRECTORY);
+        assert!(
+            internal_dir.is_dir(),
+            "vault open must create .stratomicon metadata directory"
+        );
+        assert!(
+            plugins_dir.is_dir(),
+            "vault open must create .stratomicon/plugins directory"
+        );
+        assert!(
+            service.list_folders().expect("list folders").is_empty(),
+            ".stratomicon and .stratomicon/plugins must remain hidden from user folders"
+        );
+        assert!(
+            service.list_vault_files().expect("list files").is_empty(),
+            ".stratomicon contents must remain hidden from user files"
+        );
+        drop(service);
+
+        // Reopening preserves existing content inside .stratomicon/plugins/.
+        let marker = plugins_dir.join("README.txt");
+        fs::write(&marker, "keep").expect("write plugin marker");
+        let _reopened = VaultService::open(fresh_vault.to_str().expect("utf8 path"), false)
+            .expect("reopen vault with existing plugins directory");
+        assert_eq!(
+            fs::read_to_string(&marker).expect("marker must persist"),
+            "keep"
+        );
+
+        // Regular file colliding with .stratomicon/plugins must be rejected cleanly.
+        let file_collision_vault = workspace.join("file-collision");
+        fs::create_dir_all(file_collision_vault.join(INTERNAL_METADATA_DIRECTORY))
+            .expect("create metadata dir");
+        fs::write(
+            file_collision_vault
+                .join(INTERNAL_METADATA_DIRECTORY)
+                .join(EXTERNAL_PLUGINS_SUBDIRECTORY),
+            "not-a-directory",
+        )
+        .expect("write colliding plugins file");
+        assert!(
+            matches!(
+                VaultService::open(file_collision_vault.to_str().expect("utf8 path"), false),
+                Err(CoreError::Io(_))
+            ),
+            "regular file at .stratomicon/plugins must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlink_vault = workspace.join("symlink-collision");
+            let outside_dir = workspace.join("outside-plugins");
+            fs::create_dir_all(symlink_vault.join(INTERNAL_METADATA_DIRECTORY))
+                .expect("create metadata dir");
+            fs::create_dir_all(&outside_dir).expect("create outside dir");
+            symlink(
+                &outside_dir,
+                symlink_vault
+                    .join(INTERNAL_METADATA_DIRECTORY)
+                    .join(EXTERNAL_PLUGINS_SUBDIRECTORY),
+            )
+            .expect("create plugins symlink");
+            assert!(
+                matches!(
+                    VaultService::open(symlink_vault.to_str().expect("utf8 path"), false),
+                    Err(CoreError::Io(_))
+                ),
+                "symlink at .stratomicon/plugins must be rejected"
+            );
+        }
 
         let _ = fs::remove_dir_all(&workspace);
     }

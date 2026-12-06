@@ -120,7 +120,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` -> `str
 - `tests/frontend/*.test.mjs`: Feature-scoped frontend test suites run via `node --test tests/frontend/*.test.mjs`.
 - `scripts/verify.sh`: Unified verification runner (`--fast` for rules/fmt/node/tsc; default for full workspace gates).
 - `scripts/check-rules.py`: Automated hygiene, Rust internal module DAG and ES-module DAG cycle detection, forbidden sink, `AGENTS.md` size, and Tauri command parity checks.
-- `scripts/build-android-apk.sh`, `scripts/build-plugin-wasm.sh`, `scripts/pack-plugin.sh`: Android APK build/signing (`dist/android/`), Core WASM build (`build/wasm/`), and deterministic `.nomp` packaging (`dist/plugins/`).
+- `scripts/install-linux.sh`, `scripts/build-android-apk.sh`, `scripts/build-plugin-wasm.sh`, `scripts/pack-plugin.sh`: Linux desktop install/update/uninstall (`~/.local` or `--system` `/usr/local`), Android APK build/signing (`dist/android/`), Core WASM build (`build/wasm/`), and deterministic `.nomp` packaging (`dist/plugins/`).
 
 ## 6. Vertical-Slice Change Checklists
 

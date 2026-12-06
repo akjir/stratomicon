@@ -753,3 +753,395 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
         app.dispose();
     }
 });
+
+test("startup with no selected vault opens Manage vaults dialog in Obsidian-style required mode and supports create or open folder", async () => {
+    const createEmptySnapshot = (vaultPath) => ({
+        documents: [],
+        files: [],
+        folders: [],
+        stats: {
+            blockCount: 0,
+            brokenLinkCount: 0,
+            documentCount: 0,
+            linkCount: 0,
+            templateCount: 0,
+        },
+        vaultPath,
+    });
+
+    // Sub-case 1: Fresh install -> modal opens automatically, blocks dismissal, and creating a vault activates workspace.
+    const docCreate = createMockDocumentFromIndexHtml();
+    const createOpenCalls = [];
+    const createdVaults = [];
+    const createTransport = createSkeletonTransport({
+        async createVault(parentPath, vaultName, seedIfEmpty) {
+            const created = {
+                id: "vlt-created-1",
+                name: vaultName,
+                parentPath,
+                path: `${parentPath}/${vaultName}`,
+            };
+            createdVaults.push({ ...created, seedIfEmpty });
+            return {
+                activeVaultChanged: true,
+                registry: {
+                    activeVaultId: created.id,
+                    activeVaultPath: created.path,
+                    vaults: [created],
+                },
+                snapshot: createEmptySnapshot(created.path),
+                vault: created,
+            };
+        },
+        async getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.1.0",
+                health: "ready",
+                mode: "local_vault",
+                vaultPath: null,
+                vaultState: "closed",
+            };
+        },
+        async listVaults() {
+            const latest = createdVaults[createdVaults.length - 1] ?? null;
+            return {
+                activeVaultId: latest ? latest.id : null,
+                activeVaultPath: latest ? latest.path : null,
+                vaults: createdVaults.map(({ id, name, parentPath, path }) => ({
+                    id,
+                    name,
+                    parentPath,
+                    path,
+                })),
+            };
+        },
+        async openVault(rawPath, seedIfEmpty, mustExist) {
+            createOpenCalls.push({ mustExist, rawPath, seedIfEmpty });
+            return createEmptySnapshot(rawPath ?? "/unexpected");
+        },
+    });
+    const appCreate = mountApp({
+        documentObject: docCreate,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport: createTransport,
+    });
+    try {
+        await appCreate.ready;
+        await flushMicrotasks();
+
+        assert.equal(
+            createOpenCalls.length,
+            0,
+            "fresh startup with no selected vault must not auto-create or open a hidden default vault"
+        );
+        const vaultModal = docCreate.getElementById("vault-modal");
+        assert.equal(vaultModal.hidden, false, "Manage vaults modal must open automatically");
+        assert.equal(vaultModal.classList.contains("vault-modal-required"), true);
+        assert.equal(vaultModal.getAttribute("data-vault-required"), "true");
+        assert.equal(docCreate.getElementById("ribbon-vault-button").title, "Switch vault");
+
+        // Backdrop click and Escape on overview must not dismiss required vault selection.
+        vaultModal.dispatchEvent({ type: "click" });
+        docCreate.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(vaultModal.hidden, false, "required Manage vaults modal must stay open");
+
+        // Escape inside Create sub-view returns to overview instead of closing the modal.
+        docCreate.getElementById("vault-create-open-button").dispatchEvent({ type: "click" });
+        assert.equal(docCreate.getElementById("vault-manager-subview").hidden, false);
+        docCreate.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(docCreate.getElementById("vault-manager-subview").hidden, true);
+        assert.equal(docCreate.getElementById("vault-manager-overview").hidden, false);
+        assert.equal(vaultModal.hidden, false);
+
+        // Creating a vault activates it and closes the modal.
+        docCreate.getElementById("vault-create-open-button").dispatchEvent({ type: "click" });
+        docCreate.getElementById("vault-create-name-input").value = "Personal";
+        docCreate.getElementById("vault-create-location-input").value = "/home/stefan/Vaults";
+        docCreate
+            .getElementById("vault-create-submit-button")
+            .parentNode.parentNode.dispatchEvent({ type: "submit" });
+        await flushMicrotasks();
+
+        assert.equal(vaultModal.hidden, true);
+        assert.equal(vaultModal.classList.contains("vault-modal-required"), false);
+        assert.equal(vaultModal.getAttribute("data-vault-required"), null);
+        assert.equal(
+            docCreate.getElementById("ribbon-vault-button").title,
+            "Switch vault (Current: Personal)"
+        );
+    } finally {
+        appCreate.dispose();
+    }
+
+    // Sub-case 2: Fresh install -> user opens an existing folder as vault.
+    const docOpen = createMockDocumentFromIndexHtml();
+    const openedCalls = [];
+    let openedPath = null;
+    const openTransport = createSkeletonTransport({
+        async getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.1.0",
+                health: "ready",
+                mode: "local_vault",
+                vaultPath: null,
+                vaultState: "closed",
+            };
+        },
+        async listVaults() {
+            return {
+                activeVaultId: openedPath ? "vlt-existing" : null,
+                activeVaultPath: openedPath,
+                vaults: openedPath
+                    ? [
+                          {
+                              id: "vlt-existing",
+                              name: "ExistingNotes",
+                              parentPath: "/home/stefan",
+                              path: openedPath,
+                          },
+                      ]
+                    : [],
+            };
+        },
+        async openVault(rawPath, seedIfEmpty, mustExist) {
+            openedCalls.push({ mustExist, rawPath, seedIfEmpty });
+            openedPath = rawPath;
+            return createEmptySnapshot(rawPath);
+        },
+    });
+    const appOpen = mountApp({
+        documentObject: docOpen,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport: openTransport,
+    });
+    try {
+        await appOpen.ready;
+        await flushMicrotasks();
+
+        const vaultModal = docOpen.getElementById("vault-modal");
+        assert.equal(vaultModal.hidden, false);
+        assert.equal(openedCalls.length, 0);
+
+        docOpen.getElementById("vault-open-folder-button").dispatchEvent({ type: "click" });
+        docOpen.getElementById("vault-open-folder-input").value = "/home/stefan/ExistingNotes";
+        docOpen
+            .getElementById("vault-open-folder-submit-button")
+            .parentNode.parentNode.dispatchEvent({ type: "submit" });
+        await flushMicrotasks();
+
+        assert.deepEqual(openedCalls, [
+            { mustExist: true, rawPath: "/home/stefan/ExistingNotes", seedIfEmpty: false },
+        ]);
+        assert.equal(vaultModal.hidden, true);
+        assert.equal(vaultModal.classList.contains("vault-modal-required"), false);
+        assert.equal(
+            docOpen.getElementById("ribbon-vault-button").title,
+            "Switch vault (Current: ExistingNotes)"
+        );
+    } finally {
+        appOpen.dispose();
+    }
+});
+
+test("startup opens saved active vault when present and opens required Manage vaults dialog when missing or closed", async () => {
+    const createEmptySnapshot = (vaultPath) => ({
+        documents: [],
+        files: [],
+        folders: [],
+        stats: {
+            blockCount: 0,
+            brokenLinkCount: 0,
+            documentCount: 0,
+            linkCount: 0,
+            templateCount: 0,
+        },
+        vaultPath,
+    });
+
+    // Sub-case 1: Saved active vault exists on disk -> opens directly without modal.
+    const docSaved = createMockDocumentFromIndexHtml();
+    const savedOpenCalls = [];
+    let savedActivePath = null;
+    const savedTransport = createSkeletonTransport({
+        async getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.1.0",
+                health: "ready",
+                mode: "local_vault",
+                vaultPath: null,
+                vaultState: "closed",
+            };
+        },
+        async listVaults() {
+            return {
+                activeVaultId: "vlt-notes",
+                activeVaultPath: savedActivePath,
+                vaults: [
+                    {
+                        id: "vlt-notes",
+                        name: "Notes",
+                        parentPath: "/home/stefan",
+                        path: "/home/stefan/Notes",
+                    },
+                ],
+            };
+        },
+        async openVault(rawPath, seedIfEmpty, mustExist) {
+            savedOpenCalls.push({ mustExist, rawPath, seedIfEmpty });
+            savedActivePath = rawPath;
+            return createEmptySnapshot(rawPath);
+        },
+    });
+    const appSaved = mountApp({
+        documentObject: docSaved,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport: savedTransport,
+    });
+    try {
+        await appSaved.ready;
+        await flushMicrotasks();
+
+        assert.deepEqual(savedOpenCalls, [
+            { mustExist: true, rawPath: "/home/stefan/Notes", seedIfEmpty: false },
+        ]);
+        assert.equal(docSaved.getElementById("vault-modal").hidden, true);
+        assert.equal(
+            docSaved.getElementById("ribbon-vault-button").title,
+            "Switch vault (Current: Notes)"
+        );
+    } finally {
+        appSaved.dispose();
+    }
+
+    // Sub-case 2: Saved active vault is missing -> opens Manage vaults without marking missing vault active,
+    // allows picking another vault, and re-opens required dialog on external vault_closed.
+    const docMissing = createMockDocumentFromIndexHtml();
+    const subscribers = new Set();
+    let currentOpenPath = null;
+    const missingTransport = createSkeletonTransport({
+        async getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.1.0",
+                eventSeq: 0,
+                health: "ready",
+                mode: "local_vault",
+                vaultEpoch: 0,
+                vaultPath: null,
+                vaultState: "closed",
+            };
+        },
+        async listDocuments() {
+            return [];
+        },
+        async listFolders() {
+            return [];
+        },
+        async listVaultFiles() {
+            return [];
+        },
+        async listVaults() {
+            return {
+                activeVaultId: currentOpenPath === "/home/stefan/Archive" ? "vlt-archive" : "vlt-missing",
+                activeVaultPath: currentOpenPath,
+                vaults: [
+                    {
+                        id: "vlt-missing",
+                        name: "DeletedVault",
+                        parentPath: "/home/stefan",
+                        path: "/home/stefan/DeletedVault",
+                    },
+                    {
+                        id: "vlt-archive",
+                        name: "Archive",
+                        parentPath: "/home/stefan",
+                        path: "/home/stefan/Archive",
+                    },
+                ],
+            };
+        },
+        async openVault(rawPath) {
+            if (rawPath === "/home/stefan/DeletedVault") {
+                throw new Error("Vault directory was not found.");
+            }
+            currentOpenPath = rawPath;
+            return createEmptySnapshot(rawPath);
+        },
+        subscribeEvents(handler) {
+            subscribers.add(handler);
+            return () => subscribers.delete(handler);
+        },
+    });
+    const appMissing = mountApp({
+        documentObject: docMissing,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport: missingTransport,
+    });
+    try {
+        await appMissing.ready;
+        await flushMicrotasks();
+
+        const vaultModal = docMissing.getElementById("vault-modal");
+        assert.equal(vaultModal.hidden, false);
+        assert.equal(vaultModal.getAttribute("data-vault-required"), "true");
+        assert.equal(
+            docMissing.getElementById("ribbon-vault-button").title,
+            "Switch vault",
+            "missing vault must not be displayed as active"
+        );
+        const rows = docMissing.getElementById("vault-manager-list").querySelectorAll(".vault-list-row");
+        assert.equal(rows.length, 2);
+        assert.equal(
+            rows[0].classList.contains("vault-list-row-active"),
+            false,
+            "stale saved active vault must not highlight active when no vault is open"
+        );
+
+        // Selecting a valid vault from the sidebar opens it and dismisses the required modal.
+        rows[1].querySelector(".vault-list-item-btn").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(vaultModal.hidden, true);
+        assert.equal(vaultModal.getAttribute("data-vault-required"), null);
+        assert.equal(
+            docMissing.getElementById("ribbon-vault-button").title,
+            "Switch vault (Current: Archive)"
+        );
+
+        // External vault_closed opens Manage vaults in required mode; subsequent vault_opened closes it.
+        currentOpenPath = null;
+        for (const handler of subscribers) {
+            handler({
+                event: { previousVaultPath: "/home/stefan/Archive", type: "vault_closed" },
+                seq: 1,
+                source: "api",
+                vaultEpoch: 2,
+            });
+        }
+        await flushMicrotasks();
+        assert.equal(vaultModal.hidden, false);
+        assert.equal(vaultModal.getAttribute("data-vault-required"), "true");
+
+        currentOpenPath = "/home/stefan/Archive";
+        for (const handler of subscribers) {
+            handler({
+                event: {
+                    stats: createEmptySnapshot("/home/stefan/Archive").stats,
+                    vaultId: "vlt-archive",
+                    vaultPath: "/home/stefan/Archive",
+                    type: "vault_opened",
+                },
+                seq: 2,
+                source: "api",
+                vaultEpoch: 3,
+            });
+        }
+        await flushMicrotasks();
+        assert.equal(vaultModal.hidden, true);
+        assert.equal(vaultModal.getAttribute("data-vault-required"), null);
+    } finally {
+        appMissing.dispose();
+    }
+});

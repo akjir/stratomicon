@@ -64,9 +64,10 @@ cargo run -p stratomicon-server -- \
   --vault /tmp/stratomicon-dev-vault
 ```
 
-Build an Android APK, rebuild the optional Core PDF plugin WASM module, or pack a `.nomp` archive:
+Build an Android APK, install or update Stratomicon on Linux (isolated from local dev settings), rebuild the optional Core PDF plugin WASM module, or pack a `.nomp` archive:
 
 ```bash
+./scripts/install-linux.sh              # Install/update for current user (~/.local; --system for /usr/local)
 ./scripts/build-android-apk.sh --debug
 ./scripts/build-plugin-wasm.sh
 ./scripts/pack-plugin.sh plugins/core/pdf

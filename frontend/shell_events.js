@@ -133,7 +133,13 @@ export function createShellEventController(options) {
             return;
         }
         try {
-            await hydrateOpenVaultSnapshot(openedPath, envelope.event?.stats ?? null);
+            const hydrated = await hydrateOpenVaultSnapshot(
+                openedPath,
+                envelope.event?.stats ?? null
+            );
+            if (hydrated !== null) {
+                vaultController.closeVaultManager();
+            }
         } catch (error) {
             setStatus(formatShellError(error), "error");
         }
@@ -207,9 +213,16 @@ export function createShellEventController(options) {
                 settingsController.setExternalPluginsPath(
                     runtime.externalPluginsPath ?? deriveExternalPluginsPath(runtime.vaultPath)
                 );
-                await hydrateOpenVaultSnapshot(runtime.vaultPath, state.vaultSnapshot?.stats ?? null);
+                const hydrated = await hydrateOpenVaultSnapshot(
+                    runtime.vaultPath,
+                    state.vaultSnapshot?.stats ?? null
+                );
+                if (hydrated !== null) {
+                    vaultController.closeVaultManager();
+                }
             } else {
                 clearOpenVaultState();
+                vaultController.openVaultManager();
             }
         } catch {
             // Best-effort resync; plugins also receive `core:resync` below.
@@ -222,6 +235,10 @@ export function createShellEventController(options) {
         void vaultController.refreshVaults();
         void settingsController.refreshPluginsList();
         void settingsController.refreshFileHandlers();
+        if (state.openingVaultPath === null) {
+            vaultController.openVaultManager();
+            setStatus("Vault closed. Create a new vault or open an existing folder.", "info");
+        }
         if (topic) {
             emit(topic, envelope);
         }

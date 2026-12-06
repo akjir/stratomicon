@@ -532,6 +532,8 @@ test("Obsidian-style vault switcher popover, enlarged hero logo, and unified Plu
     for (const requiredSelector of [
         ".vault-switcher-popover",
         ".vault-modal-overlay",
+        ".vault-modal-overlay.vault-modal-required",
+        ".app-shell.window-custom-frame ~ .vault-modal-overlay.vault-modal-required",
         ".vault-modal-dialog",
         ".vault-manager-sidebar",
         ".vault-manager-logo",

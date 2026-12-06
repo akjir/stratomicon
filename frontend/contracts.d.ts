@@ -1319,7 +1319,7 @@ interface ShellSettingsController {
 /** Vault switcher and manager controller interface returned by `createVaultViewController`. */
 interface ShellVaultController {
     closeQuickSwitcher: () => void;
-    closeVaultManager: () => void;
+    closeVaultManager: (closeOptions?: { force?: boolean }) => void;
     openQuickSwitcher: () => void;
     openVaultManager: () => void;
     refreshVaults: () => Promise<VaultRegistrySnapshot | null>;

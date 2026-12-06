@@ -100,7 +100,25 @@ export function createVaultViewController(options) {
         }
     };
 
-    const closeVaultManager = () => {
+    const isVaultRequired = () => state.activeVaultPath === null;
+
+    const syncVaultModalMode = () => {
+        if (!elements.vaultModal) {
+            return;
+        }
+        const required = isVaultRequired();
+        elements.vaultModal.classList.toggle("vault-modal-required", required);
+        if (required) {
+            elements.vaultModal.setAttribute("data-vault-required", "true");
+        } else {
+            elements.vaultModal.removeAttribute("data-vault-required");
+        }
+    };
+
+    const closeVaultManager = (closeOptions = {}) => {
+        if (!closeOptions.force && isVaultRequired()) {
+            return;
+        }
         contextMenu.close();
         showOverviewView();
         if (elements.vaultModal) {
@@ -140,6 +158,7 @@ export function createVaultViewController(options) {
             state.activeVaultPath = registry.activeVaultPath;
         }
         state.vaults = registry.vaults;
+        syncVaultModalMode();
         syncVaultLists();
     };
 
@@ -250,6 +269,7 @@ export function createVaultViewController(options) {
         showOverviewView();
         syncVersionLabel();
         syncLanguageControl();
+        syncVaultModalMode();
         renderSidebar();
         if (elements.vaultModal) {
             elements.vaultModal.hidden = false;
@@ -550,7 +570,11 @@ export function createVaultViewController(options) {
         }
         if (elements.vaultModal && !elements.vaultModal.hidden) {
             event.preventDefault();
-            closeVaultManager();
+            if (state.modalView !== "overview") {
+                showOverviewView();
+            } else {
+                closeVaultManager();
+            }
         }
     });
 
@@ -590,6 +614,7 @@ export function createVaultViewController(options) {
             if (state.activeVaultPath === null) {
                 state.activeVaultId = null;
             }
+            syncVaultModalMode();
             syncVaultLists();
         },
     };
@@ -904,9 +929,12 @@ function formatVaultShortName(vaultPath) {
  * @returns {boolean}
  */
 function isVaultEntryActive(vaultEntry, activeVaultId, activeVaultPath) {
+    if (activeVaultPath === null) {
+        return false;
+    }
     return (
         (activeVaultId !== null && vaultEntry.id === activeVaultId) ||
-        (activeVaultPath !== null && vaultEntry.path === activeVaultPath)
+        vaultEntry.path === activeVaultPath
     );
 }
 

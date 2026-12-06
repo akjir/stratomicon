@@ -1138,6 +1138,14 @@ code {
     padding: 24px 16px;
 }
 
+.vault-modal-overlay.vault-modal-required {
+    background: var(--bg);
+}
+
+.app-shell.window-custom-frame ~ .vault-modal-overlay.vault-modal-required {
+    top: var(--header-height);
+}
+
 .vault-modal-dialog {
     width: 100%;
     max-width: 780px;

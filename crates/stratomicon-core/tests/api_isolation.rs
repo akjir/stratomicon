@@ -2569,3 +2569,64 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
         );
     }
 }
+
+#[test]
+fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_empty_vault_config() {
+    let workspace = unique_temp_vault("vault-scaffold-dirs");
+    let config_file = workspace.join("device-config.nom");
+    let parent_dir = workspace.join("vaults");
+    fs::create_dir_all(&parent_dir).expect("create vaults parent directory");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure device config.nom");
+
+    let created = core
+        .create_vault(
+            parent_dir.to_str().expect("utf8 parent path"),
+            "FreshVault",
+            false,
+        )
+        .expect("create new empty vault");
+    let created_root = PathBuf::from(&created.vault.path);
+    assert!(
+        created_root.join(".stratomicon").is_dir(),
+        "create_vault must initialize .stratomicon"
+    );
+    assert!(
+        created_root.join(".stratomicon").join("plugins").is_dir(),
+        "create_vault must initialize .stratomicon/plugins"
+    );
+    assert!(
+        created_root
+            .join(".stratomicon")
+            .join("index.sqlite3")
+            .is_file(),
+        "create_vault must initialize disposable SQLite index"
+    );
+    assert!(
+        !created_root
+            .join(".stratomicon")
+            .join("config.nom")
+            .exists(),
+        "create_vault must not fabricate an empty optional vault_shared config.nom"
+    );
+
+    let existing_folder = parent_dir.join("ExistingFolder");
+    fs::create_dir_all(&existing_folder).expect("create existing folder");
+    let opened = core
+        .open_existing_vault(existing_folder.to_str().expect("utf8 existing folder"))
+        .expect("open existing folder as vault");
+    let opened_root = PathBuf::from(&opened.vault_path);
+    assert!(
+        opened_root.join(".stratomicon").join("plugins").is_dir(),
+        "open_existing_vault must initialize .stratomicon/plugins"
+    );
+    assert!(
+        !opened_root.join(".stratomicon").join("config.nom").exists(),
+        "open_existing_vault must not fabricate an empty optional vault_shared config.nom"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}

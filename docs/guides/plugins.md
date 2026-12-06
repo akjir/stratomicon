@@ -477,11 +477,10 @@ This plugin stays outside `plugins/core/` and is never included in Stratomicon's
 
 ### Manual Testing Steps
 
-1. Locate the active vault's external plugins folder in **Settings -> Plugins** under **Allow external plugins** (`<vault>/.stratomicon/plugins`).
+1. Locate the active vault's external plugins folder in **Settings -> Plugins** under **Allow external plugins** (`<vault>/.stratomicon/plugins`, created automatically when creating or opening a vault).
 2. Copy this directory into the vault's external plugins folder (unpacked directory format):
 
    ```bash
-   mkdir -p "<vault>/.stratomicon/plugins"
    cp -r plugins/examples/mock-external "<vault>/.stratomicon/plugins/mock-external"
    ```
 

@@ -18,15 +18,16 @@ mod commands;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 
 use stratomicon_core::{
     CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, RuntimeMode, CONFIG_FILE_NAME,
 };
-use stratomicon_library::is_truthy_env_flag;
+use stratomicon_library::{is_forbidden_control_or_bidi, is_truthy_env_flag};
 use tauri::http::Response as HttpResponse;
+use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core_bundle::materialize_embedded_core_plugins;
@@ -48,8 +49,17 @@ const CONFIG_PATH_ENV_VAR: &str = "STRATOMICON_CONFIG_PATH";
 /// Environment variable overriding the bundled core plugins directory path.
 const CORE_PLUGINS_DIR_ENV_VAR: &str = "STRATOMICON_CORE_PLUGINS_DIR";
 
+/// Environment variable overriding the application data, config, log, and `WebView` storage root.
+const DATA_DIR_ENV_VAR: &str = "STRATOMICON_DATA_DIR";
+
+/// Suffix appended to desktop debug window titles to distinguish development runs from installed builds.
+const DEV_WINDOW_TITLE_SUFFIX: &str = " (Dev)";
+
 /// Environment variable disabling all bundled `app-*` Core plugins to inspect bare App Shell skeleton mode.
 const DISABLE_APP_PLUGINS_ENV_VAR: &str = "STRATOMICON_DISABLE_APP_PLUGINS";
+
+/// Canonical XDG and local application directory name used by installed desktop release builds.
+const RELEASE_STORAGE_DIRECTORY_NAME: &str = "stratomicon";
 
 /// Origin of the on-disk directory used to load and verify bundled Core plugins.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,6 +99,7 @@ pub fn run() {
 /// Returns [`tauri::Error`] if Tauri fails to initialize the runtime or main webview window.
 pub fn try_run() -> Result<(), tauri::Error> {
     commands::log_debug("transport", "Starting Stratomicon Tauri v2 shell.");
+    let context = build_runtime_context();
     let app_state = AppState::new(RuntimeMode::LocalVault);
 
     tauri::Builder::default()
@@ -182,7 +193,38 @@ pub fn try_run() -> Result<(), tauri::Error> {
             commands::vault::start_server,
             commands::vault::stop_server,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
+}
+
+/// Generates the Tauri runtime context with profile-isolated storage directories and window branding.
+fn build_runtime_context() -> tauri::Context {
+    let mut context = tauri::generate_context!();
+    let data_dir_override = env::var(DATA_DIR_ENV_VAR).ok();
+    configure_runtime_context(
+        context.config_mut(),
+        data_dir_override.as_deref(),
+        cfg!(debug_assertions),
+        cfg!(target_os = "android"),
+    );
+    context
+}
+
+/// Applies isolated storage directories and desktop development window branding before Tauri starts.
+fn configure_runtime_context(
+    config: &mut tauri::Config,
+    data_dir_override: Option<&str>,
+    is_debug_build: bool,
+    is_android: bool,
+) {
+    config.app.app_directories_override =
+        resolve_runtime_directories_override(data_dir_override, is_debug_build, is_android);
+    if is_debug_build && !is_android {
+        for window in &mut config.app.windows {
+            if !window.title.ends_with(DEV_WINDOW_TITLE_SUFFIX) {
+                window.title.push_str(DEV_WINDOW_TITLE_SUFFIX);
+            }
+        }
+    }
 }
 
 /// Loads `config.nom` during startup and applies the configured desktop window frame.
@@ -347,8 +389,7 @@ fn resolve_core_plugins_source(app_handle: &AppHandle) -> Option<CorePluginsSour
         }
     }
 
-    #[cfg(not(target_os = "android"))]
-    {
+    if should_use_workspace_core_plugins(cfg!(debug_assertions), cfg!(target_os = "android")) {
         let workspace_dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -412,6 +453,67 @@ fn resolve_excluded_core_plugins(
     } else {
         &[]
     }
+}
+
+/// Resolves Tauri storage directory overrides isolating desktop release builds from development builds.
+///
+/// Desktop release builds write to `<local_data>/stratomicon`, `<config>/stratomicon`, and
+/// `<cache>/stratomicon`, while desktop debug builds retain Tauri's default `dev.stratomicon.app`
+/// directories so local development never collides with an installed system instance.
+fn resolve_runtime_directories_override(
+    data_dir_override: Option<&str>,
+    is_debug_build: bool,
+    is_android: bool,
+) -> Option<AppDirectoriesOverride> {
+    if let Some(custom_root) = sanitize_data_dir_override(data_dir_override) {
+        return Some(AppDirectoriesOverride::Root(custom_root));
+    }
+    if is_android || is_debug_build {
+        return None;
+    }
+    Some(AppDirectoriesOverride::Directories(AppDirectoryOverrides {
+        cache: Some(PathBuf::from(format!(
+            "$CACHE/{RELEASE_STORAGE_DIRECTORY_NAME}"
+        ))),
+        config: Some(PathBuf::from(format!(
+            "$CONFIG/{RELEASE_STORAGE_DIRECTORY_NAME}"
+        ))),
+        data: Some(PathBuf::from(format!(
+            "$DATA/{RELEASE_STORAGE_DIRECTORY_NAME}"
+        ))),
+        local_data: Some(PathBuf::from(format!(
+            "$LOCALDATA/{RELEASE_STORAGE_DIRECTORY_NAME}"
+        ))),
+        log: Some(PathBuf::from(format!(
+            "$LOCALDATA/{RELEASE_STORAGE_DIRECTORY_NAME}/logs"
+        ))),
+    }))
+}
+
+/// Validates an optional `STRATOMICON_DATA_DIR` override, requiring a clean absolute path without traversal.
+fn sanitize_data_dir_override(raw: Option<&str>) -> Option<PathBuf> {
+    let value = raw?;
+    if value.chars().any(is_forbidden_control_or_bidi) {
+        return None;
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    Some(candidate.to_path_buf())
+}
+
+/// Returns true only for desktop debug builds permitted to load Core plugins directly from the workspace tree.
+const fn should_use_workspace_core_plugins(is_debug_build: bool, is_android: bool) -> bool {
+    is_debug_build && !is_android
 }
 
 #[cfg(test)]
@@ -662,5 +764,107 @@ mod tests {
         assert!(report.rejected.is_empty());
 
         let _ = std::fs::remove_dir_all(&storage_root);
+    }
+
+    #[test]
+    fn runtime_directories_override_isolates_release_from_dev_and_validates_env_override() {
+        let release_override = resolve_runtime_directories_override(None, false, false);
+        assert_eq!(
+            release_override,
+            Some(AppDirectoriesOverride::Directories(AppDirectoryOverrides {
+                cache: Some(PathBuf::from("$CACHE/stratomicon")),
+                config: Some(PathBuf::from("$CONFIG/stratomicon")),
+                data: Some(PathBuf::from("$DATA/stratomicon")),
+                local_data: Some(PathBuf::from("$LOCALDATA/stratomicon")),
+                log: Some(PathBuf::from("$LOCALDATA/stratomicon/logs")),
+            })),
+            "desktop release builds must isolate production XDG directories from dev.stratomicon.app"
+        );
+
+        assert_eq!(
+            resolve_runtime_directories_override(None, true, false),
+            None,
+            "desktop debug builds must keep dev.stratomicon.app storage separate from installed release"
+        );
+        assert_eq!(
+            resolve_runtime_directories_override(None, false, true),
+            None,
+            "Android release builds must keep native app sandbox storage"
+        );
+        assert_eq!(
+            resolve_runtime_directories_override(None, true, true),
+            None,
+            "Android debug builds must keep native app sandbox storage"
+        );
+
+        let custom_dir = std::env::temp_dir().join("stratomicon-custom-profile");
+        let custom_str = custom_dir.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_runtime_directories_override(Some(&format!("  {custom_str}  ")), true, false),
+            Some(AppDirectoriesOverride::Root(custom_dir.clone())),
+            "explicit absolute STRATOMICON_DATA_DIR must override debug storage root"
+        );
+        assert_eq!(
+            resolve_runtime_directories_override(Some(&custom_str), false, false),
+            Some(AppDirectoriesOverride::Root(custom_dir)),
+            "explicit absolute STRATOMICON_DATA_DIR must override release storage root"
+        );
+
+        let traversal = std::env::temp_dir()
+            .join("..")
+            .join("escape")
+            .to_string_lossy()
+            .into_owned();
+        let control_injected = format!("{custom_str}\0evil");
+        let newline_injected = format!("{custom_str}\nevil");
+        let bidi_injected = format!("{custom_str}\u{202E}evil");
+        for invalid in [
+            "",
+            "   ",
+            "relative/profile",
+            traversal.as_str(),
+            control_injected.as_str(),
+            newline_injected.as_str(),
+            bidi_injected.as_str(),
+        ] {
+            assert_eq!(
+                resolve_runtime_directories_override(Some(invalid), true, false),
+                None,
+                "invalid STRATOMICON_DATA_DIR `{invalid:?}` must fall back cleanly in debug mode"
+            );
+            assert_eq!(
+                resolve_runtime_directories_override(Some(invalid), false, false),
+                release_override,
+                "invalid STRATOMICON_DATA_DIR `{invalid:?}` must fall back to release isolation"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_core_plugins_lookup_is_restricted_to_desktop_debug_builds() {
+        assert!(should_use_workspace_core_plugins(true, false));
+        assert!(!should_use_workspace_core_plugins(false, false));
+        assert!(!should_use_workspace_core_plugins(true, true));
+        assert!(!should_use_workspace_core_plugins(false, true));
+    }
+
+    #[test]
+    fn configure_runtime_context_applies_dev_title_and_release_directory_isolation() {
+        let mut debug_config: tauri::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json"))
+                .expect("tauri.conf.json must deserialize into tauri::Config");
+        configure_runtime_context(&mut debug_config, None, true, false);
+        assert_eq!(debug_config.app.app_directories_override, None);
+        assert_eq!(debug_config.app.windows[0].title, "Stratomicon (Dev)");
+
+        let mut release_config: tauri::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json"))
+                .expect("tauri.conf.json must deserialize into tauri::Config");
+        configure_runtime_context(&mut release_config, None, false, false);
+        assert!(
+            release_config.app.app_directories_override.is_some(),
+            "release desktop build must apply isolated storage directories"
+        );
+        assert_eq!(release_config.app.windows[0].title, "Stratomicon");
     }
 }
