@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Tab management, document and vault-file opening, external handoff, history navigation, and view mode switching.
+ * Dual-pane tab management, split/move orchestration, document and vault-file opening,
+ * external handoff, history navigation, and view mode switching for `app-base`.
  */
 
 import { buildTabMenuItems } from "./context_menu_items.js";
@@ -18,9 +19,13 @@ import {
     canNavigateBack,
     canNavigateForward,
     closeOtherTabs,
+    closeSplitPane,
     closeTab,
     collectAncestorFolders,
+    findTabLocation,
     getActiveTab,
+    getPaneTabs,
+    moveTabBetweenPanes,
     navigateTabHistory,
     openDocumentInWorkspace,
     openNewEmptyTab,
@@ -28,16 +33,23 @@ import {
     removeDocumentFromWorkspace,
     setActiveTabEditMode,
     setActiveTabRawMode,
+    splitPaneWithTab,
 } from "./workspace_model.js";
+import {
+    resetPaneRuntimeState,
+    syncPaneHeaderSplitButtons,
+    transferPaneRuntimeState,
+} from "./workspace_pane_state.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
  * @typedef {import("./workspace_model.js").AppBaseNavigationController} AppBaseNavigationController
  * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
+ * @typedef {import("./workspace_model.js").WorkspaceTab} WorkspaceTab
  */
 
 /**
- * Creates the navigation, tab lifecycle, and vault-file routing controller for `app-base`.
+ * Creates the navigation, tab lifecycle, vertical split, and vault-file routing controller for `app-base`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime state and host handles.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {AppBaseNavigationController}
@@ -45,24 +57,32 @@ import {
 export function createNavigationController(runtime, controllers) {
     return {
         deleteDocumentById: (targetId) => deleteDocumentById(runtime, controllers, targetId),
-        handleCloseOtherTabs: (keepTabId) => handleCloseOtherTabs(runtime, controllers, keepTabId),
-        handleCloseTab: (tabId) => handleCloseTab(runtime, controllers, tabId),
-        handleNavigateHistory: (delta) => handleNavigateHistory(runtime, controllers, delta),
-        handleNavigateLink: (targetId, blockId) =>
-            handleNavigateLink(runtime, controllers, targetId, blockId),
-        handleNewEmptyTab: () => handleNewEmptyTab(runtime, controllers),
-        handleToggleAlwaysOpenExternally: (extension, enabled, checkboxElement) =>
+        handleActivateTab: (paneId, tabId) => handleActivateTab(runtime, controllers, paneId, tabId),
+        handleCloseOtherTabs: (paneId, keepTabId) =>
+            handleCloseOtherTabs(runtime, controllers, paneId, keepTabId),
+        handleCloseSplitPane: (paneId) => handleCloseSplitPane(runtime, controllers, paneId),
+        handleCloseTab: (paneId, tabId) => handleCloseTab(runtime, controllers, paneId, tabId),
+        handleMoveTab: (moveRequest) => handleMoveTab(runtime, controllers, moveRequest),
+        handleNavigateHistory: (delta, paneId) =>
+            handleNavigateHistory(runtime, controllers, delta, paneId),
+        handleNavigateLink: (targetId, blockId, paneId) =>
+            handleNavigateLink(runtime, controllers, targetId, blockId, paneId),
+        handleNewEmptyTab: (paneId) => handleNewEmptyTab(runtime, controllers, paneId),
+        handleSplitPane: (sourcePaneId, sourceTabId = null) =>
+            handleSplitPane(runtime, controllers, sourcePaneId, sourceTabId),
+        handleToggleAlwaysOpenExternally: (extension, enabled, checkboxElement, paneId) =>
             handleToggleAlwaysOpenExternally(
                 runtime,
                 controllers,
                 extension,
                 enabled,
-                checkboxElement
+                checkboxElement,
+                paneId
             ),
-        loadActiveTabFromBackend: (announceBlock = false) =>
-            loadActiveTabFromBackend(runtime, controllers, announceBlock),
-        loadVaultFileIntoActiveTab: (relativePath) =>
-            loadVaultFileIntoActiveTab(runtime, controllers, relativePath),
+        loadActiveTabFromBackend: (paneId, announceBlock = false) =>
+            loadActiveTabFromBackend(runtime, controllers, paneId, announceBlock),
+        loadVaultFileIntoActiveTab: (relativePath, paneId) =>
+            loadVaultFileIntoActiveTab(runtime, controllers, relativePath, paneId),
         openDocumentById: (documentId, blockId, openOptions = {}) =>
             openDocumentById(runtime, controllers, documentId, blockId, openOptions),
         openExternalVaultFile: (relativePath) =>
@@ -70,11 +90,18 @@ export function createNavigationController(runtime, controllers) {
         openVaultFileByPath: (relativePath, openOptions = {}) =>
             openVaultFileByPath(runtime, controllers, relativePath, openOptions),
         pushTabsToShell: () => pushTabsToShell(runtime, controllers),
-        refreshHistoryButtons: () => refreshHistoryButtons(runtime),
-        setEditMode: (nextEditMode) => setEditMode(runtime, controllers, nextEditMode),
-        setRawMode: (nextRawMode) => setRawMode(runtime, controllers, nextRawMode),
-        toggleEditMode: () => setEditMode(runtime, controllers, !runtime.state.editMode),
-        toggleRawMode: () => setRawMode(runtime, controllers, !runtime.state.rawMode),
+        refreshHistoryButtons: (paneId) => refreshHistoryButtons(runtime, paneId),
+        setEditMode: (nextEditMode, paneId) =>
+            setEditMode(runtime, controllers, nextEditMode, paneId),
+        setRawMode: (nextRawMode, paneId) => setRawMode(runtime, controllers, nextRawMode, paneId),
+        toggleEditMode: (paneId) => {
+            const pane = runtime.getPane(paneId);
+            return setEditMode(runtime, controllers, !pane.editMode, pane.paneId);
+        },
+        toggleRawMode: (paneId) => {
+            const pane = runtime.getPane(paneId);
+            return setRawMode(runtime, controllers, !pane.rawMode, pane.paneId);
+        },
     };
 }
 
@@ -99,67 +126,129 @@ function buildExternalFallbackFile(opened) {
 }
 
 /**
- * Resets document-specific editor state when switching onto an empty workspace tab.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
+ * Maps one pane's internal workspace tab records into Shell Titlebar tab descriptors.
+ * @param {Array<WorkspaceTab>} tabs Ordered pane tabs.
+ * @param {Map<string, DocumentSummary>} documentLookup Indexed document lookup map.
+ * @returns {Array<ShellTabDescriptor>}
  */
-function clearEmptyTabWorkspaceState(runtime, controllers) {
-    const { autocomplete, elements, state } = runtime;
-    controllers.save.clearAutoSaveTimer();
-    controllers.save.clearRawValidationTimer();
-    autocomplete.close();
-    state.activeDetail = null;
-    state.activeInvalidNom = null;
-    state.activeNomDiagnostic = null;
-    state.draftDocument = null;
-    state.draftTitle = null;
-    state.highlightedBlockId = null;
-    state.inlineTarget = null;
-    state.inlineOriginDocument = null;
-    state.inlineAutoSaved = false;
-    state.lastSavedRawSource = "";
-    state.editMode = false;
-    state.rawMode = false;
-    controllers.reactive.hideExternalChangeBanner();
-    if (elements.viewport) {
-        elements.viewport.deleteConfirmGroup.hidden = true;
-        elements.viewport.deleteDocButton.hidden = false;
-        elements.viewport.moveFileForm.hidden = true;
-    }
-    controllers.renderer.renderActiveWorkspace();
+function buildShellTabDescriptors(tabs, documentLookup) {
+    return tabs.map((tab) => {
+        const summary = tab.documentId ? documentLookup.get(tab.documentId) ?? null : null;
+        const vaultFileLabel = tab.vaultFilePath
+            ? splitFileNameStemExtension(extractVaultFileName(tab.vaultFilePath)).displayName ||
+              tab.vaultFilePath
+            : null;
+        const title = summary
+            ? summary.titlePlain || summary.id
+            : vaultFileLabel ?? tab.documentId ?? "New tab";
+        return {
+            id: tab.id,
+            title,
+            tooltip: summary ? summary.relativePath : tab.vaultFilePath ?? title,
+        };
+    });
 }
 
 /**
- * Deletes a `.nom` document by stable ID and updates open tabs and explorer state.
+ * Resets document-specific editor state when switching onto an empty workspace tab in `paneId`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ */
+function clearEmptyTabWorkspaceState(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    controllers.save.clearRawValidationTimer(pane.paneId);
+    runtime.autocomplete.close();
+    pane.activeDetail = null;
+    pane.activeInvalidNom = null;
+    pane.activeNomDiagnostic = null;
+    pane.draftDocument = null;
+    pane.draftTitle = null;
+    pane.highlightedBlockId = null;
+    pane.inlineTarget = null;
+    pane.inlineOriginDocument = null;
+    pane.inlineAutoSaved = false;
+    pane.lastSavedRawSource = "";
+    pane.editMode = false;
+    pane.rawMode = false;
+    controllers.reactive.hideExternalChangeBanner(pane.paneId);
+    if (pane.viewport) {
+        pane.viewport.deleteConfirmGroup.hidden = true;
+        pane.viewport.deleteDocButton.hidden = false;
+        pane.viewport.moveFileForm.hidden = true;
+    }
+    controllers.renderer.renderActiveWorkspace(pane.paneId);
+}
+
+/**
+ * Collapses the App Shell split after the tab model unsplit, optionally promoting right pane state into left.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {boolean} promotedRightToLeft Whether right pane tabs promoted into left pane.
+ */
+function collapseSplitInShell(runtime, controllers, promotedRightToLeft) {
+    if (promotedRightToLeft) {
+        const transferred = transferPaneRuntimeState(runtime.panes.right, runtime.panes.left);
+        runtime.shell.setViewportSplit(false);
+        renderPromotedLeftPane(runtime, controllers, transferred);
+        return;
+    }
+    resetPaneRuntimeState(runtime.panes.right);
+    runtime.shell.setViewportSplit(false);
+    syncPaneHeaderSplitButtons(runtime);
+    controllers.explorer.syncRightPanelViews();
+    controllers.explorer.renderFileTree();
+    pushTabsToShell(runtime, controllers);
+}
+
+/**
+ * Deletes a `.nom` document by stable ID and updates open tabs across both panes and explorer state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} targetId Stable document ID to delete.
  * @returns {Promise<void>}
  */
 async function deleteDocumentById(runtime, controllers, targetId) {
-    const { elements, state, transport } = runtime;
+    const { state, transport } = runtime;
     if (!targetId) {
         return;
     }
-    controllers.save.clearAutoSaveTimer();
+    controllers.save.clearAutoSaveTimer("all");
     await controllers.save.waitForInFlightSave();
     try {
         state.stats = await transport.deleteDocument(targetId);
         controllers.save.refreshStatsBar();
-        if (state.activeDetail?.document?.id === targetId) {
-            state.activeDetail = null;
-            state.draftDocument = null;
-            state.inlineTarget = null;
-            state.inlineOriginDocument = null;
-            state.inlineAutoSaved = false;
+        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+            if (pane.activeDetail?.document?.id === targetId) {
+                pane.activeDetail = null;
+                pane.draftDocument = null;
+                pane.inlineTarget = null;
+                pane.inlineOriginDocument = null;
+                pane.inlineAutoSaved = false;
+            }
+            if (pane.viewport) {
+                pane.viewport.deleteConfirmGroup.hidden = true;
+                pane.viewport.deleteDocButton.hidden = false;
+            }
         }
-        if (elements.viewport) {
-            elements.viewport.deleteConfirmGroup.hidden = true;
-            elements.viewport.deleteDocButton.hidden = false;
-        }
-        removeDocumentFromWorkspace(state.workspace, targetId);
+        const removed = removeDocumentFromWorkspace(state.workspace, targetId);
         await controllers.save.refreshCatalogAndStats();
-        await loadActiveTabFromBackend(runtime, controllers, false);
+        if (removed.collapsedSplit) {
+            collapseSplitInShell(runtime, controllers, removed.promotedRightToLeft);
+            if (
+                !removed.promotedRightToLeft &&
+                (removed.touchedPanes.includes("left") || runtime.panes.left.activeDetail === null)
+            ) {
+                await loadActiveTabFromBackend(runtime, controllers, "left", false);
+            }
+        } else {
+            for (const pane of runtime.getVisiblePanes()) {
+                if (removed.touchedPanes.includes(pane.paneId) || pane.activeDetail === null) {
+                    await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
+                }
+            }
+        }
         controllers.save.setNotice(`Deleted ${targetId}.`, "info");
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
@@ -167,41 +256,43 @@ async function deleteDocumentById(runtime, controllers, targetId) {
 }
 
 /**
- * Opens an invalid `.nom` file directly inside forced Raw mode with its error highlighted and Raw locked.
+ * Opens an invalid `.nom` file directly inside forced Raw mode in `paneId` with its error highlighted.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} paneId Target pane ID.
  * @param {OpenedInvalidNomFile} opened Invalid `.nom` payload returned by `openVaultFile`.
  */
-function displayOpenedInvalidNom(runtime, controllers, opened) {
-    const { autocomplete, elements, state } = runtime;
-    controllers.save.clearAutoSaveTimer();
-    controllers.save.clearRawValidationTimer();
-    controllers.renderer.disposeActivePluginHost();
+function displayOpenedInvalidNom(runtime, controllers, paneId, opened) {
+    const pane = runtime.getPane(paneId);
+    const { autocomplete, state } = runtime;
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    controllers.save.clearRawValidationTimer(pane.paneId);
+    controllers.renderer.disposeActivePluginHost(pane.paneId);
     autocomplete.close();
-    state.activeDetail = null;
-    state.activeVaultFile = null;
-    state.rawTextEditor = null;
-    state.draftDocument = null;
-    state.draftTitle = null;
-    state.inlineTarget = null;
-    state.inlineOriginDocument = null;
-    state.inlineAutoSaved = false;
-    state.highlightedBlockId = null;
-    state.activeInvalidNom = opened;
-    state.activeNomDiagnostic = opened.diagnostic;
-    const activeTab = getActiveTab(state.workspace);
-    state.editMode = Boolean(activeTab?.editMode);
-    state.rawMode = true;
-    controllers.reactive.hideExternalChangeBanner();
-    if (elements.viewport) {
-        elements.viewport.deleteConfirmGroup.hidden = true;
-        elements.viewport.deleteDocButton.hidden = false;
-        elements.viewport.moveFileForm.hidden = true;
+    pane.activeDetail = null;
+    pane.activeVaultFile = null;
+    pane.rawTextEditor = null;
+    pane.draftDocument = null;
+    pane.draftTitle = null;
+    pane.inlineTarget = null;
+    pane.inlineOriginDocument = null;
+    pane.inlineAutoSaved = false;
+    pane.highlightedBlockId = null;
+    pane.activeInvalidNom = opened;
+    pane.activeNomDiagnostic = opened.diagnostic;
+    const activeTab = getActiveTab(state.workspace, pane.paneId);
+    pane.editMode = Boolean(activeTab?.editMode);
+    pane.rawMode = true;
+    controllers.reactive.hideExternalChangeBanner(pane.paneId);
+    if (pane.viewport) {
+        pane.viewport.deleteConfirmGroup.hidden = true;
+        pane.viewport.deleteDocButton.hidden = false;
+        pane.viewport.moveFileForm.hidden = true;
     }
     for (const folderPath of collectAncestorFolders(opened.relativePath)) {
         state.collapsedFolders.delete(folderPath);
     }
-    controllers.renderer.renderActiveWorkspace({
+    controllers.renderer.renderActiveWorkspace(pane.paneId, {
         scrollToError: true,
         syncRawText: true,
     });
@@ -212,144 +303,330 @@ function displayOpenedInvalidNom(runtime, controllers, opened) {
 }
 
 /**
- * Activates a non-`.nom` vault file view in the viewport and clears any `.nom` document draft state.
+ * Activates a non-`.nom` vault file view in `paneId` and clears any `.nom` document draft state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} paneId Target pane ID.
  * @param {OpenedVaultFile} opened Vault file descriptor.
  */
-function displayOpenedVaultFile(runtime, controllers, opened) {
+function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
+    const pane = runtime.getPane(paneId);
     const { autocomplete, state } = runtime;
-    controllers.save.clearAutoSaveTimer();
-    controllers.save.clearRawValidationTimer();
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    controllers.save.clearRawValidationTimer(pane.paneId);
     autocomplete.close();
-    state.activeDetail = null;
-    state.activeInvalidNom = null;
-    state.activeNomDiagnostic = null;
-    state.draftDocument = null;
-    state.draftTitle = null;
-    state.inlineTarget = null;
-    state.inlineOriginDocument = null;
-    state.inlineAutoSaved = false;
-    state.highlightedBlockId = null;
-    state.activeVaultFile = opened;
+    pane.activeDetail = null;
+    pane.activeInvalidNom = null;
+    pane.activeNomDiagnostic = null;
+    pane.draftDocument = null;
+    pane.draftTitle = null;
+    pane.inlineTarget = null;
+    pane.inlineOriginDocument = null;
+    pane.inlineAutoSaved = false;
+    pane.highlightedBlockId = null;
+    pane.activeVaultFile = opened;
     for (const folderPath of collectAncestorFolders(opened.relativePath)) {
         state.collapsedFolders.delete(folderPath);
     }
-    controllers.renderer.renderActiveVaultFilePane();
+    controllers.renderer.renderActiveVaultFilePane(pane.paneId);
 }
 
 /**
- * Switches the active workspace tab after flushing unsaved changes.
+ * Switches the active workspace tab in `paneId` after flushing unsaved changes and focuses that pane.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} paneId Target pane ID.
  * @param {string} tabId Target tab identifier.
  * @returns {Promise<void>}
  */
-async function handleActivateTab(runtime, controllers, tabId) {
-    const { state } = runtime;
-    if (tabId === state.workspace.activeTabId) {
+async function handleActivateTab(runtime, controllers, paneId, tabId) {
+    const { shell, state } = runtime;
+    const resolvedPaneId = paneId === "right" ? "right" : "left";
+    const workspacePane = state.workspace.panes[resolvedPaneId];
+    if (tabId === workspacePane.activeTabId) {
+        if (state.workspace.split) {
+            shell.setFocusedViewportPane(resolvedPaneId);
+        }
         return;
     }
-    if (!(await controllers.save.ensureActiveChangesSaved())) {
+    if (!(await controllers.save.ensureActiveChangesSaved(resolvedPaneId))) {
         return;
     }
-    if (activateTab(state.workspace, tabId)) {
-        await loadActiveTabFromBackend(runtime, controllers, false);
+    if (activateTab(state.workspace, tabId, resolvedPaneId)) {
+        if (state.workspace.split) {
+            shell.setFocusedViewportPane(resolvedPaneId);
+        }
+        await loadActiveTabFromBackend(runtime, controllers, resolvedPaneId, false);
     }
 }
 
 /**
- * Closes every tab except `keepTabId`, saving first when the active tab will change.
+ * Closes every tab in `paneId` except `keepTabId`, saving first when that pane's active tab changes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} paneId Target pane ID.
  * @param {string} keepTabId Tab identifier to preserve.
  * @returns {Promise<void>}
  */
-async function handleCloseOtherTabs(runtime, controllers, keepTabId) {
+async function handleCloseOtherTabs(runtime, controllers, paneId, keepTabId) {
     const { state } = runtime;
-    const switchedActive = keepTabId !== state.workspace.activeTabId;
-    if (switchedActive && !(await controllers.save.ensureActiveChangesSaved())) {
+    const resolvedPaneId = paneId === "right" ? "right" : "left";
+    const switchedActive = keepTabId !== state.workspace.panes[resolvedPaneId].activeTabId;
+    if (switchedActive && !(await controllers.save.ensureActiveChangesSaved(resolvedPaneId))) {
         return;
     }
-    if (!closeOtherTabs(state.workspace, keepTabId)) {
+    if (!closeOtherTabs(state.workspace, keepTabId, resolvedPaneId)) {
         return;
     }
     if (switchedActive) {
-        await loadActiveTabFromBackend(runtime, controllers, false);
+        await loadActiveTabFromBackend(runtime, controllers, resolvedPaneId, false);
     } else {
         pushTabsToShell(runtime, controllers);
     }
 }
 
 /**
- * Closes a tab, flushing edits first when closing the active tab.
+ * Closes an entire split pane (`"left"` or `"right"`) after checking dirty state, promoting right -> left if needed.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} paneId Pane slot to close.
+ * @returns {Promise<void>}
+ */
+async function handleCloseSplitPane(runtime, controllers, paneId) {
+    const { state } = runtime;
+    if (!state.workspace.split) {
+        return;
+    }
+    const resolvedPaneId = paneId === "right" ? "right" : "left";
+    if (!(await controllers.save.ensureActiveChangesSaved(resolvedPaneId))) {
+        return;
+    }
+    const closed = closeSplitPane(state.workspace, resolvedPaneId);
+    if (!closed.closed) {
+        return;
+    }
+    collapseSplitInShell(runtime, controllers, closed.promotedRightToLeft);
+}
+
+/**
+ * Closes a tab in `paneId`, flushing edits first when closing the active tab and collapsing empty split panes.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} paneId Owning pane ID.
  * @param {string} tabId Tab identifier to close.
  * @returns {Promise<void>}
  */
-async function handleCloseTab(runtime, controllers, tabId) {
+async function handleCloseTab(runtime, controllers, paneId, tabId) {
     const { state } = runtime;
-    const isClosingActive = tabId === state.workspace.activeTabId;
-    if (isClosingActive && !(await controllers.save.ensureActiveChangesSaved())) {
+    const location = findTabLocation(state.workspace, tabId);
+    if (location === null) {
         return;
     }
-    const closed = closeTab(state.workspace, tabId);
+    const resolvedPaneId = paneId === "left" || paneId === "right" ? paneId : location.paneId;
+    const isClosingActive = state.workspace.panes[resolvedPaneId].activeTabId === tabId;
+    if (isClosingActive && !(await controllers.save.ensureActiveChangesSaved(resolvedPaneId))) {
+        return;
+    }
+    const closed = closeTab(state.workspace, tabId, resolvedPaneId);
+    if (closed.collapsedSplit) {
+        collapseSplitInShell(runtime, controllers, closed.promotedRightToLeft);
+        return;
+    }
     if (closed.closedActive) {
-        await loadActiveTabFromBackend(runtime, controllers, false);
+        await loadActiveTabFromBackend(runtime, controllers, resolvedPaneId, false);
     } else {
         pushTabsToShell(runtime, controllers);
     }
 }
 
 /**
- * Navigates back (`-1`) or forward (`1`) within the active tab's document history stack.
+ * Handles within-pane tab reordering and cross-pane tab moves (including opening or collapsing vertical splits).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ShellTabMoveRequest} moveRequest Tab move descriptor from the Shell or context menu.
+ * @returns {Promise<void>}
+ */
+async function handleMoveTab(runtime, controllers, moveRequest) {
+    const { shell, state } = runtime;
+    const { tabId, targetIndex, targetPaneId } = moveRequest ?? {};
+    if (typeof tabId !== "string" || (targetPaneId !== "left" && targetPaneId !== "right")) {
+        return;
+    }
+    const location = findTabLocation(state.workspace, tabId);
+    if (location === null) {
+        return;
+    }
+    const actualSourcePaneId = location.paneId;
+
+    if (actualSourcePaneId === targetPaneId) {
+        const reordered = moveTabBetweenPanes(state.workspace, tabId, targetPaneId, targetIndex);
+        if (reordered.moved) {
+            pushTabsToShell(runtime, controllers);
+        }
+        return;
+    }
+
+    if (!state.workspace.split && targetPaneId === "right") {
+        if (state.workspace.panes.left.tabs.length <= 1) {
+            controllers.save.setNotice("Open at least two tabs to move one to the right pane.", "info");
+            return;
+        }
+        if (
+            state.workspace.panes.left.activeTabId === tabId &&
+            !(await controllers.save.ensureActiveChangesSaved("left"))
+        ) {
+            return;
+        }
+        const moved = moveTabBetweenPanes(state.workspace, tabId, "right", targetIndex);
+        if (!moved.moved) {
+            return;
+        }
+        shell.setViewportSplit(true, { focusPane: "right" });
+        syncPaneHeaderSplitButtons(runtime);
+        if (moved.sourceActiveChanged) {
+            await loadActiveTabFromBackend(runtime, controllers, "left", false);
+        }
+        await loadActiveTabFromBackend(runtime, controllers, "right", false);
+        return;
+    }
+
+    if (
+        state.workspace.panes[actualSourcePaneId].activeTabId === tabId &&
+        !(await controllers.save.ensureActiveChangesSaved(actualSourcePaneId))
+    ) {
+        return;
+    }
+    if (!(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
+        return;
+    }
+
+    const moved = moveTabBetweenPanes(state.workspace, tabId, targetPaneId, targetIndex);
+    if (!moved.moved) {
+        return;
+    }
+
+    if (moved.collapsed) {
+        resetPaneRuntimeState(runtime.panes.right);
+        shell.setViewportSplit(false);
+        syncPaneHeaderSplitButtons(runtime);
+        if (moved.promotedRightToLeft) {
+            controllers.explorer.syncRightPanelViews();
+            controllers.explorer.renderFileTree();
+            refreshHistoryButtons(runtime, "left");
+            pushTabsToShell(runtime, controllers);
+        } else {
+            await loadActiveTabFromBackend(runtime, controllers, "left", false);
+        }
+        return;
+    }
+
+    shell.setFocusedViewportPane(targetPaneId);
+    if (moved.sourceActiveChanged) {
+        await loadActiveTabFromBackend(runtime, controllers, actualSourcePaneId, false);
+    }
+    await loadActiveTabFromBackend(runtime, controllers, targetPaneId, false);
+}
+
+/**
+ * Navigates back (`-1`) or forward (`1`) within `paneId`'s active tab document history stack.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} delta History offset (`-1` or `1`).
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<void>}
  */
-async function handleNavigateHistory(runtime, controllers, delta) {
-    if (!(await controllers.save.ensureActiveChangesSaved())) {
+async function handleNavigateHistory(runtime, controllers, delta, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
         return;
     }
-    const targetDocumentId = navigateTabHistory(runtime.state.workspace, delta);
+    const targetDocumentId = navigateTabHistory(runtime.state.workspace, delta, pane.paneId);
     if (targetDocumentId !== null) {
-        await loadActiveTabFromBackend(runtime, controllers, false);
+        await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
     }
 }
 
 /**
- * Follows an interlink to `targetId` (and optional `blockId`) or reports an unresolved link notice.
+ * Follows an interlink to `targetId` (and optional `blockId`) inside `paneId` or reports an unresolved notice.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} targetId Target document ID.
  * @param {string | null} blockId Optional target block ID.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  */
-function handleNavigateLink(runtime, controllers, targetId, blockId) {
+function handleNavigateLink(runtime, controllers, targetId, blockId, paneId) {
     if (!runtime.state.documentLookup.has(targetId)) {
         controllers.save.setNotice(`Unresolved interlink target: ${targetId}.`, "error");
         return;
     }
-    void openDocumentById(runtime, controllers, targetId, blockId);
+    void openDocumentById(runtime, controllers, targetId, blockId, { paneId });
 }
 
 /**
- * Opens a new empty tab after saving any active edits.
+ * Opens a new empty tab in `paneId` (defaulting to focused pane) after saving any active edits in that pane.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<void>}
  */
-async function handleNewEmptyTab(runtime, controllers) {
-    if (!(await controllers.save.ensureActiveChangesSaved())) {
+async function handleNewEmptyTab(runtime, controllers, paneId) {
+    const { shell, state } = runtime;
+    const targetPaneId =
+        paneId === "left" || paneId === "right" ? paneId : state.workspace.focusedPaneId;
+    if (
+        (targetPaneId === "left" || state.workspace.split) &&
+        !(await controllers.save.ensureActiveChangesSaved(targetPaneId))
+    ) {
         return;
     }
-    const createdTab = openNewEmptyTab(runtime.state.workspace);
+    const wasSplit = state.workspace.split;
+    const createdTab = openNewEmptyTab(state.workspace, targetPaneId);
     if (createdTab === null) {
         controllers.save.setNotice("Maximum number of open tabs reached.", "error");
         return;
     }
-    await loadActiveTabFromBackend(runtime, controllers, false);
+    if (!wasSplit && state.workspace.split) {
+        shell.setViewportSplit(true, { focusPane: targetPaneId });
+    } else if (state.workspace.split) {
+        shell.setFocusedViewportPane(targetPaneId);
+    }
+    syncPaneHeaderSplitButtons(runtime);
+    await loadActiveTabFromBackend(runtime, controllers, targetPaneId, false);
+}
+
+/**
+ * Splits the workspace vertically by duplicating `sourceTabId` (or the active tab of `sourcePaneId`) into the opposite pane.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [sourcePaneId] Pane owning the tab to duplicate.
+ * @param {string | null} [sourceTabId] Optional explicit tab ID to duplicate.
+ * @returns {Promise<void>}
+ */
+async function handleSplitPane(runtime, controllers, sourcePaneId, sourceTabId = null) {
+    const { shell, state } = runtime;
+    const resolvedSourcePaneId =
+        sourcePaneId === "left" || sourcePaneId === "right"
+            ? sourcePaneId
+            : state.workspace.focusedPaneId;
+    if (state.workspace.split) {
+        const targetPaneId = resolvedSourcePaneId === "left" ? "right" : "left";
+        if (!(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
+            return;
+        }
+    }
+    const splitResult = splitPaneWithTab(state.workspace, resolvedSourcePaneId, sourceTabId);
+    if (!splitResult.opened) {
+        controllers.save.setNotice("Maximum number of open tabs reached.", "error");
+        return;
+    }
+    shell.activateViewport("nom-workspace");
+    if (splitResult.splitChanged) {
+        shell.setViewportSplit(true, { focusPane: splitResult.paneId });
+    } else {
+        shell.setFocusedViewportPane(splitResult.paneId);
+    }
+    syncPaneHeaderSplitButtons(runtime);
+    await loadActiveTabFromBackend(runtime, controllers, splitResult.paneId, false);
 }
 
 /**
@@ -359,6 +636,7 @@ async function handleNewEmptyTab(runtime, controllers) {
  * @param {string} extension File extension identifier.
  * @param {boolean} enabled Desired preference flag.
  * @param {HTMLInputElement | null | undefined} checkboxElement Optional checkbox to revert on failure.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<void>}
  */
 async function handleToggleAlwaysOpenExternally(
@@ -366,23 +644,26 @@ async function handleToggleAlwaysOpenExternally(
     controllers,
     extension,
     enabled,
-    checkboxElement
+    checkboxElement,
+    paneId
 ) {
-    const { shell, state } = runtime;
+    const { shell } = runtime;
     if (typeof shell.fileViews.setAlwaysOpenExternally !== "function") {
         return;
     }
     try {
         await shell.fileViews.setAlwaysOpenExternally(extension, Boolean(enabled));
-        if (
-            state.activeVaultFile &&
-            "extension" in state.activeVaultFile &&
-            state.activeVaultFile.extension === extension
-        ) {
-            state.activeVaultFile = {
-                ...state.activeVaultFile,
-                alwaysOpenExternally: Boolean(enabled),
-            };
+        for (const pane of runtime.getVisiblePanes()) {
+            if (
+                pane.activeVaultFile &&
+                "extension" in pane.activeVaultFile &&
+                pane.activeVaultFile.extension === extension
+            ) {
+                pane.activeVaultFile = {
+                    ...pane.activeVaultFile,
+                    alwaysOpenExternally: Boolean(enabled),
+                };
+            }
         }
         controllers.save.setNotice(
             enabled
@@ -396,6 +677,7 @@ async function handleToggleAlwaysOpenExternally(
         }
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
+    void paneId;
 }
 
 /**
@@ -420,58 +702,60 @@ async function launchExternalVaultFile(runtime, opened) {
 }
 
 /**
- * Loads the active tab's `.nom` document or vault file from the backend and updates workspace views.
+ * Loads the active tab's `.nom` document or vault file for `paneId` from the backend and updates workspace views.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {boolean} announceBlock Whether to post a status notice when scrolling to a deep-linked block.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {boolean} [announceBlock] Whether to post a status notice when scrolling to a deep-linked block.
  * @returns {Promise<void>}
  */
-async function loadActiveTabFromBackend(runtime, controllers, announceBlock = false) {
-    const { autocomplete, elements, shell, state, transport } = runtime;
-    const activeTab = getActiveTab(state.workspace);
+async function loadActiveTabFromBackend(runtime, controllers, paneId, announceBlock = false) {
+    const pane = runtime.getPane(paneId);
+    const { autocomplete, shell, state, transport } = runtime;
+    const activeTab = getActiveTab(state.workspace, pane.paneId);
     if (activeTab !== null && activeTab.vaultFilePath) {
-        await loadVaultFileIntoActiveTab(runtime, controllers, activeTab.vaultFilePath);
+        await loadVaultFileIntoActiveTab(runtime, controllers, activeTab.vaultFilePath, pane.paneId);
         return;
     }
-    controllers.renderer.disposeActivePluginHost();
-    state.activeVaultFile = null;
-    state.rawTextEditor = null;
+    controllers.renderer.disposeActivePluginHost(pane.paneId);
+    pane.activeVaultFile = null;
+    pane.rawTextEditor = null;
 
     if (activeTab === null || activeTab.documentId === null) {
-        clearEmptyTabWorkspaceState(runtime, controllers);
+        clearEmptyTabWorkspaceState(runtime, controllers, pane.paneId);
         return;
     }
 
     try {
         const detail = await transport.getDocument(activeTab.documentId);
-        controllers.save.clearAutoSaveTimer();
-        controllers.save.clearRawValidationTimer();
+        controllers.save.clearAutoSaveTimer(pane.paneId);
+        controllers.save.clearRawValidationTimer(pane.paneId);
         autocomplete.close();
-        state.activeDetail = detail;
-        state.activeInvalidNom = null;
-        state.activeNomDiagnostic = null;
-        state.draftDocument = cloneDocument(detail.document);
-        state.highlightedBlockId = activeTab.highlightedBlockId;
-        state.editMode = Boolean(activeTab.editMode);
-        state.rawMode = Boolean(activeTab.rawMode);
-        state.inlineTarget = null;
-        state.inlineOriginDocument = null;
-        state.inlineAutoSaved = false;
-        controllers.reactive.hideExternalChangeBanner();
-        if (elements.viewport) {
-            elements.viewport.deleteConfirmGroup.hidden = true;
-            elements.viewport.deleteDocButton.hidden = false;
-            elements.viewport.moveFileForm.hidden = true;
+        pane.activeDetail = detail;
+        pane.activeInvalidNom = null;
+        pane.activeNomDiagnostic = null;
+        pane.draftDocument = cloneDocument(detail.document);
+        pane.highlightedBlockId = activeTab.highlightedBlockId;
+        pane.editMode = Boolean(activeTab.editMode);
+        pane.rawMode = Boolean(activeTab.rawMode);
+        pane.inlineTarget = null;
+        pane.inlineOriginDocument = null;
+        pane.inlineAutoSaved = false;
+        controllers.reactive.hideExternalChangeBanner(pane.paneId);
+        if (pane.viewport) {
+            pane.viewport.deleteConfirmGroup.hidden = true;
+            pane.viewport.deleteDocButton.hidden = false;
+            pane.viewport.moveFileForm.hidden = true;
         }
         for (const folderPath of collectAncestorFolders(detail.relativePath)) {
             state.collapsedFolders.delete(folderPath);
         }
-        controllers.renderer.renderActiveWorkspace({ syncRawText: true });
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
         if (shell.getActivePanelViewId("left") === "search") {
             await controllers.explorer.applySearchAndFilter();
         }
         if (activeTab.highlightedBlockId !== null) {
-            controllers.explorer.scrollToBlock(activeTab.highlightedBlockId);
+            controllers.explorer.scrollToBlock(activeTab.highlightedBlockId, pane.paneId);
             if (announceBlock) {
                 controllers.save.setNotice(
                     `Opened ${detail.document.id}#${activeTab.highlightedBlockId}.`,
@@ -482,8 +766,8 @@ async function loadActiveTabFromBackend(runtime, controllers, announceBlock = fa
     } catch (error) {
         const fallbackPath =
             state.documentLookup.get(activeTab.documentId)?.relativePath ??
-            (state.activeDetail?.document?.id === activeTab.documentId
-                ? state.activeDetail.relativePath
+            (pane.activeDetail?.document?.id === activeTab.documentId
+                ? pane.activeDetail.relativePath
                 : null);
         if (fallbackPath !== null && typeof transport.openVaultFile === "function") {
             try {
@@ -492,7 +776,7 @@ async function loadActiveTabFromBackend(runtime, controllers, announceBlock = fa
                     activeTab.documentId = null;
                     activeTab.vaultFilePath = opened.relativePath;
                     activeTab.rawMode = true;
-                    displayOpenedInvalidNom(runtime, controllers, opened);
+                    displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened);
                     return;
                 }
             } catch {
@@ -504,29 +788,38 @@ async function loadActiveTabFromBackend(runtime, controllers, announceBlock = fa
 }
 
 /**
- * Resolves and renders a non-`.nom` vault file inside the currently active tab.
+ * Resolves and renders a non-`.nom` vault file inside `paneId`'s active tab.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<void>}
  */
-async function loadVaultFileIntoActiveTab(runtime, controllers, relativePath) {
+async function loadVaultFileIntoActiveTab(runtime, controllers, relativePath, paneId) {
+    const pane = runtime.getPane(paneId);
     if (typeof runtime.transport.openVaultFile !== "function") {
         return;
     }
     try {
         const opened = await runtime.transport.openVaultFile(relativePath);
         if (opened.kind === "native_nom") {
-            await openDocumentById(runtime, controllers, opened.detail.document.id, null);
+            await openDocumentById(runtime, controllers, opened.detail.document.id, null, {
+                paneId: pane.paneId,
+            });
             return;
         }
         if (opened.kind === "invalid_nom") {
-            displayOpenedInvalidNom(runtime, controllers, opened);
+            displayOpenedInvalidNom(runtime, controllers, pane.paneId, opened);
             return;
         }
         if (opened.kind === "external_open") {
             const outcome = await launchExternalVaultFile(runtime, opened);
-            displayOpenedVaultFile(runtime, controllers, buildExternalFallbackFile(opened));
+            displayOpenedVaultFile(
+                runtime,
+                controllers,
+                pane.paneId,
+                buildExternalFallbackFile(opened)
+            );
             if (outcome.ok) {
                 controllers.save.setNotice(
                     `Opened ${opened.fileName || opened.relativePath} externally.`,
@@ -537,43 +830,64 @@ async function loadVaultFileIntoActiveTab(runtime, controllers, relativePath) {
             }
             return;
         }
-        displayOpenedVaultFile(runtime, controllers, opened);
+        displayOpenedVaultFile(runtime, controllers, pane.paneId, opened);
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
 }
 
 /**
- * Opens a `.nom` document by ID in the current or a new workspace tab.
+ * Opens a `.nom` document by ID in the target pane's current or new tab, opening a split when targeting `"right"`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} documentId Stable document ID.
  * @param {string | null} blockId Optional block ID to highlight and scroll into view.
- * @param {{ inNewTab?: boolean }} openOptions Tab opening options.
+ * @param {{ announceBlock?: boolean, inNewTab?: boolean, paneId?: ViewportPaneId }} [openOptions] Tab opening options.
  * @returns {Promise<void>}
  */
 async function openDocumentById(runtime, controllers, documentId, blockId, openOptions = {}) {
     const { shell, state } = runtime;
     const inNewTab = Boolean(openOptions.inNewTab);
-    const isSwitchingDocument =
-        inNewTab ||
-        state.activeInvalidNom !== null ||
-        state.activeVaultFile !== null ||
-        (state.activeDetail !== null && state.activeDetail.document.id !== documentId);
-    if (isSwitchingDocument && !(await controllers.save.ensureActiveChangesSaved())) {
-        return;
+    const targetPaneId =
+        openOptions.paneId === "left" || openOptions.paneId === "right"
+            ? openOptions.paneId
+            : state.workspace.focusedPaneId;
+    const willOpenRightSplit = targetPaneId === "right" && !state.workspace.split;
+
+    if (!willOpenRightSplit) {
+        const targetPane = runtime.getPane(targetPaneId);
+        const isSwitchingDocument =
+            inNewTab ||
+            targetPane.activeInvalidNom !== null ||
+            targetPane.activeVaultFile !== null ||
+            (targetPane.activeDetail !== null && targetPane.activeDetail.document.id !== documentId);
+        if (isSwitchingDocument && !(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
+            return;
+        }
     }
 
     shell.activateViewport("nom-workspace");
     const result = openDocumentInWorkspace(state.workspace, documentId, {
         blockId,
         inNewTab,
+        paneId: targetPaneId,
     });
     if (!result.opened) {
         controllers.save.setNotice("Maximum number of open tabs reached.", "error");
         return;
     }
-    await loadActiveTabFromBackend(runtime, controllers, blockId !== null);
+    if (result.splitChanged) {
+        shell.setViewportSplit(true, { focusPane: result.paneId });
+    } else if (state.workspace.split) {
+        shell.setFocusedViewportPane(result.paneId);
+    }
+    syncPaneHeaderSplitButtons(runtime);
+    await loadActiveTabFromBackend(
+        runtime,
+        controllers,
+        result.paneId,
+        openOptions.announceBlock ?? blockId !== null
+    );
 }
 
 /**
@@ -583,7 +897,7 @@ async function openDocumentById(runtime, controllers, documentId, blockId, openO
  * @param {string} relativePath Vault-relative file path.
  * @param {OpenedExternalOpenFile} opened Original `openVaultFile` response.
  * @param {unknown} error External launch failure.
- * @param {{ inNewTab?: boolean }} openOptions Tab opening options.
+ * @param {{ inNewTab?: boolean, paneId?: ViewportPaneId }} openOptions Tab opening options.
  * @returns {Promise<void>}
  */
 async function openExternalFallbackTab(
@@ -594,18 +908,36 @@ async function openExternalFallbackTab(
     error,
     openOptions
 ) {
-    if (!(await controllers.save.ensureActiveChangesSaved())) {
+    const { shell, state } = runtime;
+    const targetPaneId =
+        openOptions.paneId === "left" || openOptions.paneId === "right"
+            ? openOptions.paneId
+            : state.workspace.focusedPaneId;
+    const willOpenRightSplit = targetPaneId === "right" && !state.workspace.split;
+    if (!willOpenRightSplit && !(await controllers.save.ensureActiveChangesSaved(targetPaneId))) {
         return;
     }
-    runtime.shell.activateViewport("nom-workspace");
-    const fallbackTab = openVaultFileInWorkspace(runtime.state.workspace, relativePath, {
+    shell.activateViewport("nom-workspace");
+    const fallbackTab = openVaultFileInWorkspace(state.workspace, relativePath, {
         inNewTab: Boolean(openOptions.inNewTab),
+        paneId: targetPaneId,
     });
     if (!fallbackTab.opened) {
         controllers.save.setNotice("Maximum number of open tabs reached.", "error");
         return;
     }
-    displayOpenedVaultFile(runtime, controllers, buildExternalFallbackFile(opened));
+    if (fallbackTab.splitChanged) {
+        shell.setViewportSplit(true, { focusPane: fallbackTab.paneId });
+    } else if (state.workspace.split) {
+        shell.setFocusedViewportPane(fallbackTab.paneId);
+    }
+    syncPaneHeaderSplitButtons(runtime);
+    displayOpenedVaultFile(
+        runtime,
+        controllers,
+        fallbackTab.paneId,
+        buildExternalFallbackFile(opened)
+    );
     controllers.save.setNotice(formatErrorMessage(error), "error");
 }
 
@@ -637,7 +969,7 @@ async function openExternalVaultFile(runtime, controllers, relativePath) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
- * @param {{ inNewTab?: boolean }} openOptions Tab opening options.
+ * @param {{ inNewTab?: boolean, paneId?: ViewportPaneId }} [openOptions] Tab opening options.
  * @returns {Promise<void>}
  */
 async function openVaultFileByPath(runtime, controllers, relativePath, openOptions = {}) {
@@ -645,6 +977,12 @@ async function openVaultFileByPath(runtime, controllers, relativePath, openOptio
     if (typeof transport.openVaultFile !== "function") {
         return;
     }
+    const targetPaneId =
+        openOptions.paneId === "left" || openOptions.paneId === "right"
+            ? openOptions.paneId
+            : state.workspace.focusedPaneId;
+    const willOpenRightSplit = targetPaneId === "right" && !state.workspace.split;
+
     try {
         const opened = await transport.openVaultFile(relativePath);
         if (opened.kind === "native_nom") {
@@ -658,18 +996,28 @@ async function openVaultFileByPath(runtime, controllers, relativePath, openOptio
             return;
         }
         if (opened.kind === "invalid_nom") {
-            if (!(await controllers.save.ensureActiveChangesSaved())) {
+            if (
+                !willOpenRightSplit &&
+                !(await controllers.save.ensureActiveChangesSaved(targetPaneId))
+            ) {
                 return;
             }
             shell.activateViewport("nom-workspace");
             const result = openVaultFileInWorkspace(state.workspace, relativePath, {
                 inNewTab: Boolean(openOptions.inNewTab),
+                paneId: targetPaneId,
             });
             if (!result.opened) {
                 controllers.save.setNotice("Maximum number of open tabs reached.", "error");
                 return;
             }
-            displayOpenedInvalidNom(runtime, controllers, opened);
+            if (result.splitChanged) {
+                shell.setViewportSplit(true, { focusPane: result.paneId });
+            } else if (state.workspace.split) {
+                shell.setFocusedViewportPane(result.paneId);
+            }
+            syncPaneHeaderSplitButtons(runtime);
+            displayOpenedInvalidNom(runtime, controllers, result.paneId, opened);
             return;
         }
         if (opened.kind === "external_open") {
@@ -691,25 +1039,35 @@ async function openVaultFileByPath(runtime, controllers, relativePath, openOptio
             );
             return;
         }
-        if (!(await controllers.save.ensureActiveChangesSaved())) {
+        if (
+            !willOpenRightSplit &&
+            !(await controllers.save.ensureActiveChangesSaved(targetPaneId))
+        ) {
             return;
         }
         shell.activateViewport("nom-workspace");
         const result = openVaultFileInWorkspace(state.workspace, relativePath, {
             inNewTab: Boolean(openOptions.inNewTab),
+            paneId: targetPaneId,
         });
         if (!result.opened) {
             controllers.save.setNotice("Maximum number of open tabs reached.", "error");
             return;
         }
-        displayOpenedVaultFile(runtime, controllers, opened);
+        if (result.splitChanged) {
+            shell.setViewportSplit(true, { focusPane: result.paneId });
+        } else if (state.workspace.split) {
+            shell.setFocusedViewportPane(result.paneId);
+        }
+        syncPaneHeaderSplitButtons(runtime);
+        displayOpenedVaultFile(runtime, controllers, result.paneId, opened);
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
 }
 
 /**
- * Pushes the active workspace tab list and callbacks to the App Shell titlebar tab strip.
+ * Pushes the pane-aware workspace tab lists and callbacks to the App Shell titlebar tab strips.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  */
@@ -718,30 +1076,21 @@ function pushTabsToShell(runtime, controllers) {
     if (shell.getActiveViewportId() !== "nom-workspace") {
         return;
     }
-    const tabDescriptors = state.workspace.tabs.map((tab) => {
-        const summary = tab.documentId ? state.documentLookup.get(tab.documentId) ?? null : null;
-        const vaultFileLabel = tab.vaultFilePath
-            ? splitFileNameStemExtension(extractVaultFileName(tab.vaultFilePath)).displayName ||
-              tab.vaultFilePath
-            : null;
-        const title = summary
-            ? summary.titlePlain || summary.id
-            : vaultFileLabel ?? tab.documentId ?? "New tab";
-        return {
-            id: tab.id,
-            title,
-            tooltip: summary ? summary.relativePath : tab.vaultFilePath ?? title,
-        };
-    });
+    const leftTabs = buildShellTabDescriptors(
+        getPaneTabs(state.workspace, "left"),
+        state.documentLookup
+    );
+    const rightTabs = state.workspace.split
+        ? buildShellTabDescriptors(getPaneTabs(state.workspace, "right"), state.documentLookup)
+        : [];
     shell.setTabsState({
-        activeTabId: state.workspace.activeTabId,
-        onActivate: (tabId) => {
-            void handleActivateTab(runtime, controllers, tabId);
+        onActivate: (paneId, tabId) => {
+            void handleActivateTab(runtime, controllers, paneId, tabId);
         },
-        onClose: (tabId) => {
-            void handleCloseTab(runtime, controllers, tabId);
+        onClose: (paneId, tabId) => {
+            void handleCloseTab(runtime, controllers, paneId, tabId);
         },
-        onContextMenu: (tabId, event) => {
+        onContextMenu: (paneId, tabId, event) => {
             if (
                 shell.getActiveViewportId() !== "nom-workspace" ||
                 shell.isModalOpen?.() ||
@@ -750,7 +1099,7 @@ function pushTabsToShell(runtime, controllers) {
                 return;
             }
             runtime.autocomplete.close();
-            const items = buildTabMenuItems(tabId, {
+            const items = buildTabMenuItems(paneId, tabId, {
                 actions: runtime.contextMenuActions,
                 canRevealInExplorer: Boolean(
                     shell.getPlatformCapabilities?.()?.revealInExplorerSupported
@@ -759,103 +1108,159 @@ function pushTabsToShell(runtime, controllers) {
             });
             shell.showContextMenu(event.clientX, event.clientY, items);
         },
-        onNewTab: () => {
-            void handleNewEmptyTab(runtime, controllers);
+        onMoveTab: (moveRequest) => {
+            void handleMoveTab(runtime, controllers, moveRequest);
         },
-        tabs: tabDescriptors,
+        onNewTab: (paneId) => {
+            void handleNewEmptyTab(runtime, controllers, paneId);
+        },
+        panes: {
+            left: {
+                activeTabId: state.workspace.panes.left.activeTabId,
+                tabs: leftTabs,
+            },
+            right: state.workspace.split
+                ? {
+                      activeTabId: state.workspace.panes.right.activeTabId,
+                      tabs: rightTabs,
+                  }
+                : null,
+        },
     });
 }
 
 /**
- * Updates disabled states on the viewport back and forward history navigation buttons.
+ * Updates disabled states on `paneId`'s viewport back and forward history navigation buttons.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  */
-function refreshHistoryButtons(runtime) {
-    const viewport = runtime.elements.viewport;
+function refreshHistoryButtons(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
+    const viewport = pane.viewport;
     if (!viewport) {
         return;
     }
-    const activeTab = getActiveTab(runtime.state.workspace);
+    const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
     viewport.historyBackButton.disabled = !canNavigateBack(activeTab);
     viewport.historyForwardButton.disabled = !canNavigateForward(activeTab);
 }
 
 /**
- * Switches the active `.nom` document between read-only Display (`false`) and Edit (`true`) modes.
+ * Renders the primary left pane immediately after right-to-left split promotion, preserving transferred raw buffers.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {{ preservedRawText: string | null, preservedRawTextFileContent: string | null }} transferred Transferred unsaved buffer text.
+ */
+function renderPromotedLeftPane(runtime, controllers, transferred) {
+    const leftPane = runtime.panes.left;
+    if (leftPane.activeVaultFile !== null) {
+        controllers.renderer.renderActiveVaultFilePane("left");
+        if (
+            transferred.preservedRawTextFileContent !== null &&
+            leftPane.rawTextEditor?.textarea
+        ) {
+            leftPane.rawTextEditor.textarea.value = transferred.preservedRawTextFileContent;
+        }
+    } else if (leftPane.activeDetail !== null || leftPane.activeInvalidNom !== null) {
+        if (transferred.preservedRawText !== null && leftPane.viewport?.rawNomEditor) {
+            leftPane.viewport.rawNomEditor.value = transferred.preservedRawText;
+        }
+        controllers.renderer.renderActiveWorkspace("left", {
+            syncRawText: transferred.preservedRawText === null,
+        });
+        if (leftPane.externalChangeConflict !== null && leftPane.viewport?.externalChangeBanner) {
+            leftPane.viewport.externalChangeBanner.hidden = false;
+        }
+    } else {
+        clearEmptyTabWorkspaceState(runtime, controllers, "left");
+    }
+    syncPaneHeaderSplitButtons(runtime);
+    controllers.explorer.syncRightPanelViews();
+    controllers.explorer.renderFileTree();
+    pushTabsToShell(runtime, controllers);
+}
+
+/**
+ * Switches the active `.nom` document in `paneId` between read-only Display (`false`) and Edit (`true`) modes.
  * Persists pending changes before leaving Edit mode while preserving the active Raw toggle state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {boolean} nextEditMode Target editing flag (`false` for Display, `true` for Edit).
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<void>}
  */
-async function setEditMode(runtime, controllers, nextEditMode) {
-    const { autocomplete, elements, state } = runtime;
+async function setEditMode(runtime, controllers, nextEditMode, paneId) {
+    const pane = runtime.getPane(paneId);
+    const { autocomplete, state } = runtime;
     if (
         typeof nextEditMode !== "boolean" ||
-        nextEditMode === state.editMode ||
-        (state.activeDetail === null && state.activeInvalidNom === null)
+        nextEditMode === pane.editMode ||
+        (pane.activeDetail === null && pane.activeInvalidNom === null)
     ) {
         return;
     }
     if (!nextEditMode) {
-        controllers.save.clearAutoSaveTimer();
-        controllers.save.clearRawValidationTimer();
-        controllers.inline.clearPendingInlineBlur();
+        controllers.save.clearAutoSaveTimer(pane.paneId);
+        controllers.save.clearRawValidationTimer(pane.paneId);
+        controllers.inline.clearPendingInlineBlur(pane.paneId);
         autocomplete.close();
-        if (!(await controllers.save.ensureActiveChangesSaved())) {
+        if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
             return;
         }
-        state.inlineTarget = null;
-        state.draftTitle = null;
-        state.inlineOriginDocument = null;
-        state.inlineAutoSaved = false;
-        state.highlightedBlockId = null;
-        const activeTab = getActiveTab(state.workspace);
+        pane.inlineTarget = null;
+        pane.draftTitle = null;
+        pane.inlineOriginDocument = null;
+        pane.inlineAutoSaved = false;
+        pane.highlightedBlockId = null;
+        const activeTab = getActiveTab(state.workspace, pane.paneId);
         if (activeTab !== null) {
             activeTab.highlightedBlockId = null;
         }
-        if (elements.viewport) {
-            elements.viewport.moveFileForm.hidden = true;
+        if (pane.viewport) {
+            pane.viewport.moveFileForm.hidden = true;
         }
     }
-    state.editMode = nextEditMode;
-    setActiveTabEditMode(state.workspace, nextEditMode);
-    controllers.renderer.renderActiveWorkspace({
-        syncRawText: state.rawMode && !nextEditMode,
+    pane.editMode = nextEditMode;
+    setActiveTabEditMode(state.workspace, nextEditMode, pane.paneId);
+    controllers.renderer.renderActiveWorkspace(pane.paneId, {
+        syncRawText: pane.rawMode && !nextEditMode,
     });
 }
 
 /**
- * Toggles the active `.nom` document between rendered view (`false`) and Raw `.nom` source (`true`).
+ * Toggles the active `.nom` document in `paneId` between rendered view (`false`) and Raw `.nom` source (`true`).
  * Refuses to deactivate Raw mode while a `.nom` syntax or validation error exists.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {boolean} nextRawMode Target raw source flag.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<void>}
  */
-async function setRawMode(runtime, controllers, nextRawMode) {
+async function setRawMode(runtime, controllers, nextRawMode, paneId) {
+    const pane = runtime.getPane(paneId);
     const { autocomplete, state } = runtime;
     if (
         typeof nextRawMode !== "boolean" ||
-        nextRawMode === state.rawMode ||
-        (state.activeDetail === null && state.activeInvalidNom === null)
+        nextRawMode === pane.rawMode ||
+        (pane.activeDetail === null && pane.activeInvalidNom === null)
     ) {
         return;
     }
-    controllers.save.clearAutoSaveTimer();
-    controllers.save.clearRawValidationTimer();
-    controllers.inline.clearPendingInlineBlur();
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    controllers.save.clearRawValidationTimer(pane.paneId);
+    controllers.inline.clearPendingInlineBlur(pane.paneId);
     autocomplete.close();
 
-    if (state.editMode && !(await controllers.save.ensureActiveChangesSaved())) {
+    if (pane.editMode && !(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
         return;
     }
     if (
         !nextRawMode &&
-        (isRawModeLocked(state, controllers.save.isRawDirty()) || state.activeDetail === null)
+        (isRawModeLocked(pane, controllers.save.isRawDirty(pane.paneId)) ||
+            pane.activeDetail === null)
     ) {
-        state.rawMode = true;
-        controllers.renderer.renderActiveWorkspace({
+        pane.rawMode = true;
+        controllers.renderer.renderActiveWorkspace(pane.paneId, {
             scrollToError: true,
             syncRawText: false,
         });
@@ -863,11 +1268,11 @@ async function setRawMode(runtime, controllers, nextRawMode) {
         return;
     }
 
-    state.inlineTarget = null;
-    state.draftTitle = null;
-    state.inlineOriginDocument = null;
-    state.inlineAutoSaved = false;
-    state.rawMode = nextRawMode;
-    setActiveTabRawMode(state.workspace, nextRawMode);
-    controllers.renderer.renderActiveWorkspace({ syncRawText: nextRawMode });
+    pane.inlineTarget = null;
+    pane.draftTitle = null;
+    pane.inlineOriginDocument = null;
+    pane.inlineAutoSaved = false;
+    pane.rawMode = nextRawMode;
+    setActiveTabRawMode(state.workspace, nextRawMode, pane.paneId);
+    controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: nextRawMode });
 }

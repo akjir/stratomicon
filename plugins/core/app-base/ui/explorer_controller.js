@@ -82,7 +82,8 @@ export function createExplorerController(runtime, controllers) {
         createFolderPath: (rawFolderPath) => createFolderPath(runtime, controllers, rawFolderPath),
         handleCreateDocumentSubmit: (event) =>
             handleCreateDocumentSubmit(runtime, controllers, event),
-        handleMoveDocumentSubmit: (event) => handleMoveDocumentSubmit(runtime, controllers, event),
+        handleMoveDocumentSubmit: (event, paneId) =>
+            handleMoveDocumentSubmit(runtime, controllers, event, paneId),
         moveFileToFolder: (sourceRelativePath, targetFolderPath) =>
             moveFileToFolder(runtime, controllers, sourceRelativePath, targetFolderPath),
         moveVaultFileToPath: (oldRelativePath, newRelativePath, options = {}) =>
@@ -97,7 +98,7 @@ export function createExplorerController(runtime, controllers) {
         renderFileTree: () => renderFileTree(runtime, controllers),
         revealFileInExplorer: (relativePath) =>
             revealFileInExplorer(runtime, controllers, relativePath),
-        scrollToBlock: (blockId) => scrollToBlock(runtime, blockId),
+        scrollToBlock: (blockId, paneId) => scrollToBlock(runtime, blockId, paneId),
         startInlineFileRename: (relativePath) =>
             startInlineFileRename(runtime, controllers, relativePath),
         startInlineFolderRename: (folderPath) =>
@@ -128,10 +129,11 @@ async function applySearchAndFilter(runtime, controllers) {
             searchQuery: searchQuery.length > 0 ? searchQuery : null,
         };
         const filtered = await runtime.transport.listDocuments(filter);
+        const focusedPane = runtime.getFocusedPane();
         renderDocumentList(
             searchElements.searchResultsList,
             filtered,
-            runtime.state.activeDetail?.document?.id ?? null,
+            focusedPane.activeDetail?.document?.id ?? null,
             (documentId, openInNewTab) => {
                 void controllers.navigation.openDocumentById(documentId, null, {
                     inNewTab: openInNewTab,
@@ -199,7 +201,7 @@ async function copyPlainText(runtime, controllers, text, label = "text") {
 }
 
 /**
- * Creates an untitled empty `.nom` file inside `folderPath` and focuses its inline title editor.
+ * Creates an untitled empty `.nom` file inside `folderPath` and focuses its inline title editor in the focused pane.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} folderPath Relative folder prefix or empty string for vault root.
@@ -207,7 +209,8 @@ async function copyPlainText(runtime, controllers, text, label = "text") {
  */
 async function createEmptyFileInFolder(runtime, controllers, folderPath = "") {
     const { elements, shell, state, transport } = runtime;
-    if (!(await controllers.save.ensureActiveChangesSaved())) {
+    const targetPane = runtime.getFocusedPane();
+    if (!(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
         return;
     }
     const relativePath = allocateUntitledDocumentPath(state.allDocuments, folderPath);
@@ -225,26 +228,35 @@ async function createEmptyFileInFolder(runtime, controllers, folderPath = "") {
             elements.files.explorerNewFolderButton.setAttribute("aria-expanded", "false");
         }
         shell.activateViewport("nom-workspace");
-        openDocumentInWorkspace(state.workspace, created.document.id, { blockId: null });
-        setActiveTabEditMode(state.workspace, true);
-        setActiveTabRawMode(state.workspace, false);
+        openDocumentInWorkspace(state.workspace, created.document.id, {
+            blockId: null,
+            paneId: targetPane.paneId,
+        });
+        setActiveTabEditMode(state.workspace, true, targetPane.paneId);
+        setActiveTabRawMode(state.workspace, false, targetPane.paneId);
 
-        state.activeDetail = created;
-        state.activeInvalidNom = null;
-        state.activeNomDiagnostic = null;
-        controllers.save.clearRawValidationTimer();
-        state.draftDocument = cloneDocument(created.document);
-        state.draftTitle = created.title || extractTitleFromRelativePath(created.relativePath);
-        state.inlineOriginDocument = cloneDocument(created.document);
-        state.inlineAutoSaved = false;
+        targetPane.activeDetail = created;
+        targetPane.activeInvalidNom = null;
+        targetPane.activeNomDiagnostic = null;
+        targetPane.activeVaultFile = null;
+        targetPane.rawTextEditor = null;
+        controllers.renderer.disposeActivePluginHost(targetPane.paneId);
+        controllers.save.clearRawValidationTimer(targetPane.paneId);
+        targetPane.draftDocument = cloneDocument(created.document);
+        targetPane.draftTitle = created.title || extractTitleFromRelativePath(created.relativePath);
+        targetPane.inlineOriginDocument = cloneDocument(created.document);
+        targetPane.inlineAutoSaved = false;
         state.stats = created.stats;
-        state.editMode = true;
-        state.rawMode = false;
-        state.inlineTarget = { kind: "title" };
+        targetPane.editMode = true;
+        targetPane.rawMode = false;
+        targetPane.inlineTarget = { kind: "title" };
         uncollapseAncestorFolders(state, created.relativePath);
         await controllers.save.refreshCatalogAndStats();
         controllers.save.refreshStatsBar();
-        controllers.renderer.renderActiveWorkspace({ focusInlineTarget: true, syncRawText: true });
+        controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
+            focusInlineTarget: true,
+            syncRawText: true,
+        });
         controllers.save.setNotice(`Created empty file ${created.relativePath}.`, "success");
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
@@ -281,7 +293,7 @@ async function createFolderPath(runtime, controllers, rawFolderPath) {
 }
 
 /**
- * Handles submission of the left-panel Create Document / Template drawer form.
+ * Handles submission of the left-panel Create Document / Template drawer form in the focused pane.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {SubmitEvent} event Form submit event.
@@ -290,7 +302,8 @@ async function createFolderPath(runtime, controllers, rawFolderPath) {
 async function handleCreateDocumentSubmit(runtime, controllers, event) {
     const { elements, shell, state, transport } = runtime;
     event.preventDefault();
-    if (!elements.files || !(await controllers.save.ensureActiveChangesSaved())) {
+    const targetPane = runtime.getFocusedPane();
+    if (!elements.files || !(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
         return;
     }
     const resolved = resolveCreateDocumentInputs(runtime, controllers);
@@ -304,28 +317,37 @@ async function handleCreateDocumentSubmit(runtime, controllers, event) {
         elements.files.createDocDrawer.hidden = true;
         elements.files.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
         shell.activateViewport("nom-workspace");
-        openDocumentInWorkspace(state.workspace, created.document.id, { blockId: null });
-        setActiveTabEditMode(state.workspace, true);
-        setActiveTabRawMode(state.workspace, false);
-        state.activeDetail = created;
-        state.activeInvalidNom = null;
-        state.activeNomDiagnostic = null;
-        controllers.save.clearRawValidationTimer();
-        state.draftDocument = cloneDocument(created.document);
-        state.draftTitle = null;
-        state.inlineOriginDocument = cloneDocument(created.document);
-        state.inlineAutoSaved = false;
+        openDocumentInWorkspace(state.workspace, created.document.id, {
+            blockId: null,
+            paneId: targetPane.paneId,
+        });
+        setActiveTabEditMode(state.workspace, true, targetPane.paneId);
+        setActiveTabRawMode(state.workspace, false, targetPane.paneId);
+        targetPane.activeDetail = created;
+        targetPane.activeInvalidNom = null;
+        targetPane.activeNomDiagnostic = null;
+        targetPane.activeVaultFile = null;
+        targetPane.rawTextEditor = null;
+        controllers.renderer.disposeActivePluginHost(targetPane.paneId);
+        controllers.save.clearRawValidationTimer(targetPane.paneId);
+        targetPane.draftDocument = cloneDocument(created.document);
+        targetPane.draftTitle = null;
+        targetPane.inlineOriginDocument = cloneDocument(created.document);
+        targetPane.inlineAutoSaved = false;
         state.stats = created.stats;
-        state.editMode = true;
-        state.rawMode = false;
+        targetPane.editMode = true;
+        targetPane.rawMode = false;
         const firstBlock = created.document.blocks[0] ?? null;
-        state.inlineTarget = firstBlock
+        targetPane.inlineTarget = firstBlock
             ? { blockId: firstBlock.id, focusHint: null, kind: "block" }
             : null;
         uncollapseAncestorFolders(state, created.relativePath);
         await controllers.save.refreshCatalogAndStats();
         controllers.save.refreshStatsBar();
-        controllers.renderer.renderActiveWorkspace({ focusInlineTarget: true, syncRawText: true });
+        controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
+            focusInlineTarget: true,
+            syncRawText: true,
+        });
         controllers.save.setNotice(`Created ${created.relativePath}.`, "success");
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
@@ -333,39 +355,42 @@ async function handleCreateDocumentSubmit(runtime, controllers, event) {
 }
 
 /**
- * Handles submission of the viewport Move / Rename path form while preserving the stable document ID.
+ * Handles submission of `paneId`'s viewport Move / Rename path form while preserving the stable document ID.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {SubmitEvent} event Form submit event.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<void>}
  */
-async function handleMoveDocumentSubmit(runtime, controllers, event) {
-    const { elements, state, transport } = runtime;
+async function handleMoveDocumentSubmit(runtime, controllers, event, paneId) {
+    const pane = runtime.getPane(paneId);
+    const { state, transport } = runtime;
     event.preventDefault();
     if (
-        state.activeDetail === null ||
-        !elements.viewport ||
-        !(await controllers.save.ensureActiveChangesSaved())
+        pane.activeDetail === null ||
+        !pane.viewport ||
+        !(await controllers.save.ensureActiveChangesSaved(pane.paneId))
     ) {
         return;
     }
     try {
         const moved = await transport.moveDocument(
-            state.activeDetail.document.id,
-            elements.viewport.movePathInput.value.trim()
+            pane.activeDetail.document.id,
+            pane.viewport.movePathInput.value.trim()
         );
-        state.activeDetail = moved;
-        state.draftDocument = cloneDocument(moved.document);
-        state.draftTitle = null;
-        state.inlineTarget = null;
-        state.inlineOriginDocument = null;
-        state.inlineAutoSaved = false;
+        pane.activeDetail = moved;
+        pane.draftDocument = cloneDocument(moved.document);
+        pane.draftTitle = null;
+        pane.inlineTarget = null;
+        pane.inlineOriginDocument = null;
+        pane.inlineAutoSaved = false;
         state.stats = moved.stats;
-        elements.viewport.moveFileForm.hidden = true;
+        pane.viewport.moveFileForm.hidden = true;
         uncollapseAncestorFolders(state, moved.relativePath);
         await controllers.save.refreshCatalogAndStats();
         controllers.save.refreshStatsBar();
-        controllers.renderer.renderActiveWorkspace({ syncRawText: true });
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+        controllers.save.syncSiblingPaneAfterDocumentSave(pane, moved);
         controllers.save.setNotice(
             `Moved file to ${moved.relativePath}. Stable ID ${moved.document.id} and all interlinks preserved.`,
             "success"
@@ -459,7 +484,7 @@ function rebuildLookupAndSelectors(runtime, controllers) {
 }
 
 /**
- * Renders the left-panel hierarchical vault file tree and syncs the collapse-all toggle button.
+ * Renders the left-panel hierarchical vault file tree reflecting the focused pane's active file.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  */
@@ -469,13 +494,14 @@ function renderFileTree(runtime, controllers) {
         return;
     }
     const { state } = runtime;
+    const focusedPane = runtime.getFocusedPane();
     renderVaultFileTree(
         filesElements.documentList,
         state.fileTree,
         {
-            activeDocumentId: state.activeDetail?.document?.id ?? null,
-            activeInvalidNomPath: state.activeInvalidNom?.relativePath ?? null,
-            activeVaultFilePath: state.activeVaultFile?.relativePath ?? null,
+            activeDocumentId: focusedPane.activeDetail?.document?.id ?? null,
+            activeInvalidNomPath: focusedPane.activeInvalidNom?.relativePath ?? null,
+            activeVaultFilePath: focusedPane.activeVaultFile?.relativePath ?? null,
             collapsedFolders: state.collapsedFolders,
             renamingFilePath: state.renamingFilePath,
             renamingFolderPath: state.renamingFolderPath,
@@ -590,12 +616,13 @@ function resolveCreateDocumentInputs(runtime, controllers) {
 }
 
 /**
- * Smoothly scrolls a rendered building block card into view inside the display workspace.
+ * Smoothly scrolls a rendered building block card into view inside `paneId`'s display workspace.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {string} blockId Target block ID.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  */
-function scrollToBlock(runtime, blockId) {
-    const viewport = runtime.elements.viewport;
+function scrollToBlock(runtime, blockId, paneId) {
+    const viewport = runtime.getPane(paneId).viewport;
     if (!blockId || !viewport) {
         return;
     }
@@ -607,10 +634,10 @@ function scrollToBlock(runtime, blockId) {
 }
 
 /**
- * Updates the right-panel incoming Backlinks list and count badge.
+ * Updates the right-panel incoming Backlinks list and count badge from the focused pane's document.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {DocumentDetail | null} detail Active document detail record.
+ * @param {DocumentDetail | null} detail Focused pane document detail record.
  */
 function syncBacklinksView(runtime, controllers, detail) {
     const backlinksElements = runtime.elements.backlinks;
@@ -640,10 +667,10 @@ function syncBacklinksView(runtime, controllers, detail) {
 }
 
 /**
- * Updates the right-panel Outgoing Interlinks list and count badge.
+ * Updates the right-panel Outgoing Interlinks list and count badge from the focused pane's document.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {DocumentDetail | null} detail Active document detail record.
+ * @param {DocumentDetail | null} detail Focused pane document detail record.
  */
 function syncOutgoingLinksView(runtime, controllers, detail) {
     const outgoingElements = runtime.elements.outgoing;
@@ -673,21 +700,21 @@ function syncOutgoingLinksView(runtime, controllers, detail) {
 }
 
 /**
- * Updates the right-panel Blocks Outline list and count badge.
+ * Updates the right-panel Blocks Outline list and count badge from the focused pane's document.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {DocumentDetail | null} detail Active document detail record.
+ * @param {import("./workspace_model.js").AppBasePaneRuntime} focusedPane Currently focused viewport pane.
  */
-function syncOutlineView(runtime, controllers, detail) {
+function syncOutlineView(runtime, controllers, focusedPane) {
     const outlineElements = runtime.elements.outline;
     if (!outlineElements) {
         return;
     }
-    const { state } = runtime;
+    const detail = focusedPane.activeDetail;
     const allBlocks =
-        detail === null ? [] : state.draftDocument?.blocks ?? detail.document.blocks;
+        detail === null ? [] : focusedPane.draftDocument?.blocks ?? detail.document.blocks;
     const headingNumbers = computeHeadingNumbers(allBlocks);
-    const needle = state.outlineFilter.trim().toLowerCase();
+    const needle = runtime.state.outlineFilter.trim().toLowerCase();
     const filtered =
         needle.length === 0
             ? allBlocks
@@ -713,7 +740,7 @@ function syncOutlineView(runtime, controllers, detail) {
     renderBlockOutline(
         outlineElements.listNode,
         filtered,
-        state.highlightedBlockId,
+        focusedPane.highlightedBlockId,
         (blockId) => {
             toggleOutlineBlockHighlight(runtime, controllers, blockId);
         },
@@ -722,15 +749,15 @@ function syncOutlineView(runtime, controllers, detail) {
 }
 
 /**
- * Synchronizes all mounted right-panel views (Backlinks, Outgoing links, Blocks outline).
+ * Synchronizes all mounted right-panel views (Backlinks, Outgoing links, Blocks outline) to the focused pane.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  */
 function syncRightPanelViews(runtime, controllers) {
-    const detail = runtime.state.activeDetail;
-    syncBacklinksView(runtime, controllers, detail);
-    syncOutgoingLinksView(runtime, controllers, detail);
-    syncOutlineView(runtime, controllers, detail);
+    const focusedPane = runtime.getFocusedPane();
+    syncBacklinksView(runtime, controllers, focusedPane.activeDetail);
+    syncOutgoingLinksView(runtime, controllers, focusedPane.activeDetail);
+    syncOutlineView(runtime, controllers, focusedPane);
 }
 
 /**
@@ -770,22 +797,22 @@ function toggleFolderCollapsed(runtime, controllers, folderPath) {
 }
 
 /**
- * Toggles the viewport and outline highlight for `blockId`, scrolling into view only when selecting a block.
+ * Toggles the focused pane viewport and outline highlight for `blockId`, scrolling into view on select.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} blockId Target building block ID.
  */
 function toggleOutlineBlockHighlight(runtime, controllers, blockId) {
-    const { state } = runtime;
-    const nextBlockId = state.highlightedBlockId === blockId ? null : blockId;
-    state.highlightedBlockId = nextBlockId;
-    const activeTab = getActiveTab(state.workspace);
+    const focusedPane = runtime.getFocusedPane();
+    const nextBlockId = focusedPane.highlightedBlockId === blockId ? null : blockId;
+    focusedPane.highlightedBlockId = nextBlockId;
+    const activeTab = getActiveTab(runtime.state.workspace, focusedPane.paneId);
     if (activeTab !== null) {
         activeTab.highlightedBlockId = nextBlockId;
     }
-    controllers.renderer.renderActiveWorkspace();
+    controllers.renderer.renderActiveWorkspace(focusedPane.paneId);
     if (nextBlockId !== null) {
-        scrollToBlock(runtime, nextBlockId);
+        scrollToBlock(runtime, nextBlockId, focusedPane.paneId);
     }
 }
 

@@ -36,7 +36,7 @@ const WORKSPACE_SCROLL_FILL_BODY_RULE_PATTERN =
 const WORKSPACE_SCROLL_FILL_CANVAS_RULE_PATTERN =
     /(?:^|\n)\.workspace-scroll-fill\s+\.workspace-canvas\s*\{([^}]*)\}/;
 const WORKSPACE_SCROLL_FILL_PANES_RULE_PATTERN =
-    /(?:^|\n)\.workspace-scroll-fill\s+#raw-pane\s*,\s*\n\.workspace-scroll-fill\s+#raw-text-file-pane\s*,\s*\n\.workspace-scroll-fill\s+\.raw-text-view\s*\{([^}]*)\}/;
+    /(?:^|\n)\.workspace-scroll-fill\s+\.raw-pane\s*,\s*\n\.workspace-scroll-fill\s+\.raw-text-file-pane\s*,\s*\n\.workspace-scroll-fill\s+\.raw-text-view\s*\{([^}]*)\}/;
 const WORKSPACE_SCROLL_FILL_RULE_PATTERN = /(?:^|\n)\.workspace-scroll-fill\s*\{([^}]*)\}/;
 const WORKSPACE_SCROLL_RULE_PATTERN = /(?:^|\n)\.workspace-scroll\s*\{([^}]*)\}/;
 
@@ -1024,4 +1024,43 @@ test("App Shell and Core plugin stylesheets enforce clean CSS ownership boundari
         appLogStyles.includes(".log-settings-file-path"),
         "app-log.css must own .log-settings-file-path"
     );
+});
+
+test("App Shell and app-base stylesheets define vertical viewport split, focus, and tab-drag selectors", () => {
+    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    for (const requiredShellSelector of [
+        "--viewport-split-ratio",
+        ".app-shell.viewport-split",
+        ".titlebar-pane-left",
+        ".titlebar-pane-right",
+        ".viewport-pane-left",
+        ".viewport-pane-right",
+        ".viewport-split-resize-handle",
+        ".viewport-pane-focused",
+        ".titlebar-pane-focused",
+        ".tab-drag-ghost",
+        ".workspace-tab-drop-before",
+        ".workspace-tab-drop-after",
+        ".viewport-split-drop-overlay",
+        "body.is-dragging-tab",
+    ]) {
+        assert.ok(
+            shellStyles.includes(requiredShellSelector),
+            `frontend/styles.css must define ${requiredShellSelector}`
+        );
+    }
+
+    for (const requiredAppBaseSelector of [
+        ".view-header-end",
+        ".view-header-pane-actions",
+        ".workspace-scroll-fill .raw-pane",
+        ".workspace-scroll-fill .raw-text-file-pane",
+    ]) {
+        assert.ok(
+            appBaseStyles.includes(requiredAppBaseSelector),
+            `app-base.css must define ${requiredAppBaseSelector}`
+        );
+    }
 });

@@ -515,12 +515,13 @@ test("app-base places exactly one app icon in the ribbon while keeping system ri
         activate(context) {
             const disposeViewport = context.shell.registerViewport({
                 id: "tasks-app",
-                mount(container) {
+                mount({ container }) {
                     const node = container.ownerDocument.createElement("div");
                     node.textContent = "External tasks app viewport";
                     container.replaceChildren(node);
                 },
                 order: 20,
+                splittable: false,
                 tabs: false,
                 title: "Tasks",
             });

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Serialized persistence, autosave scheduling, dirty checks, and status reporting for `app-base`.
+ * Serialized persistence, per-pane autosave scheduling, dirty checks, cross-pane sync, and status reporting for `app-base`.
  */
 
 import {
@@ -44,6 +44,7 @@ const TEXT_ENCODER = new TextEncoder();
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
  * @typedef {import("./workspace_model.js").AppBaseInlineTarget} AppBaseInlineTarget
+ * @typedef {import("./workspace_model.js").AppBasePaneRuntime} AppBasePaneRuntime
  * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
  * @typedef {import("./workspace_model.js").AppBaseSaveController} AppBaseSaveController
  */
@@ -57,87 +58,95 @@ const TEXT_ENCODER = new TextEncoder();
 export function createSaveController(runtime, controllers) {
     return {
         applyEditorConfig: (rawSection) => applyEditorConfig(runtime, rawSection),
-        clearAutoSaveTimer: () => clearAutoSaveTimer(runtime),
-        clearRawError: () => clearRawError(runtime),
-        clearRawValidationTimer: () => clearRawValidationTimer(runtime),
-        commitTitleRename: () => commitTitleRename(runtime, controllers),
-        ensureActiveChangesSaved: () => ensureActiveChangesSaved(runtime, controllers),
-        flushPendingAutoSave: () => flushPendingAutoSave(runtime, controllers),
-        formatRawBuffer: () => formatRawBuffer(runtime, controllers),
-        getActiveDocumentTitle: () => getActiveDocumentTitle(runtime),
-        isRawDirty: () => isRawDirty(runtime),
-        isStructuredDirty: () => isStructuredDirty(runtime),
-        isTitleDirty: () => isTitleDirty(runtime),
-        jumpToRawError: () => jumpToRawError(runtime),
+        clearAutoSaveTimer: (paneId) => clearAutoSaveTimer(runtime, paneId),
+        clearRawError: (paneId) => clearRawError(runtime, paneId),
+        clearRawValidationTimer: (paneId) => clearRawValidationTimer(runtime, paneId),
+        commitTitleRename: (paneId) => commitTitleRename(runtime, controllers, paneId),
+        ensureActiveChangesSaved: (paneId) => ensureActiveChangesSaved(runtime, controllers, paneId),
+        flushPendingAutoSave: (paneId) => flushPendingAutoSave(runtime, controllers, paneId),
+        formatRawBuffer: (paneId) => formatRawBuffer(runtime, controllers, paneId),
+        getActiveDocumentTitle: (paneId) => getActiveDocumentTitle(runtime, paneId),
+        isRawDirty: (paneId) => isRawDirty(runtime, paneId),
+        isStructuredDirty: (paneId) => isStructuredDirty(runtime, paneId),
+        isTitleDirty: (paneId) => isTitleDirty(runtime, paneId),
+        jumpToRawError: (paneId) => jumpToRawError(runtime, paneId),
         refreshCatalogAndStats: () => refreshCatalogAndStats(runtime, controllers),
         refreshEditorConfig: () => refreshEditorConfig(runtime),
-        refreshRawMetrics: () => refreshRawMetrics(runtime),
+        refreshRawMetrics: (paneId) => refreshRawMetrics(runtime, paneId),
         refreshStatsBar: () => refreshStatsBar(runtime),
-        revertRawDocument: () => revertRawDocument(runtime, controllers),
-        saveActiveRawTextFile: (saveOptions) =>
-            saveActiveRawTextFile(runtime, controllers, saveOptions),
-        saveRawDocument: (saveOptions) => saveRawDocument(runtime, controllers, saveOptions),
-        saveStructuredDocument: (documentPayload, successMessage, undoDocument = null) =>
+        revertRawDocument: (paneId) => revertRawDocument(runtime, controllers, paneId),
+        saveActiveRawTextFile: (saveOptions, paneId) =>
+            saveActiveRawTextFile(runtime, controllers, saveOptions, paneId),
+        saveRawDocument: (saveOptions, paneId) =>
+            saveRawDocument(runtime, controllers, saveOptions, paneId),
+        saveStructuredDocument: (documentPayload, successMessage, undoDocument = null, paneId) =>
             saveStructuredDocument(
                 runtime,
                 controllers,
                 documentPayload,
                 successMessage,
-                undoDocument
+                undoDocument,
+                paneId
             ),
-        scheduleAutoSave: () => scheduleAutoSave(runtime, controllers),
-        scheduleRawValidation: () => scheduleRawValidation(runtime, controllers),
-        setNotice: (message, tone = "info", undoDocument = null) =>
-            setNotice(runtime, controllers, message, tone, undoDocument),
-        syncRawEditorVisuals: (options = {}) => syncRawEditorVisuals(runtime, options),
+        scheduleAutoSave: (paneId) => scheduleAutoSave(runtime, controllers, paneId),
+        scheduleRawValidation: (paneId) => scheduleRawValidation(runtime, controllers, paneId),
+        setNotice: (message, tone = "info", undoDocument = null, paneId) =>
+            setNotice(runtime, controllers, message, tone, undoDocument, paneId),
+        syncRawEditorVisuals: (options = {}, paneId) =>
+            syncRawEditorVisuals(runtime, options, paneId),
+        syncSiblingPaneAfterDocumentSave: (sourcePane, savedDetail) =>
+            syncSiblingPaneAfterDocumentSave(runtime, controllers, sourcePane, savedDetail),
         waitForInFlightSave: () => waitForInFlightSave(runtime),
     };
 }
 
 /**
- * Applies normalized `section "editor"` options from `config.nom` and refreshes Raw editor visuals.
+ * Applies normalized `section "editor"` options from `config.nom` and refreshes Raw editor visuals on all mounted panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {Record<string, unknown> | null | undefined} rawSection Raw `editor` config section.
  */
 function applyEditorConfig(runtime, rawSection) {
     runtime.state.editorConfig = normalizeEditorConfig(rawSection);
     runtime.editorSettings?.sync();
-    syncRawEditorVisuals(runtime);
+    for (const pane of runtime.getMountedPanes()) {
+        syncRawEditorVisuals(runtime, {}, pane.paneId);
+    }
 }
 
 /**
- * Persists the current inline display-mode draft without leaving active inline editing.
+ * Persists the current inline display-mode draft in `pane` without leaving active inline editing.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @returns {Promise<boolean>}
  */
-async function autoSaveInlineDraft(runtime, controllers) {
-    const { state } = runtime;
+async function autoSaveInlineDraft(runtime, controllers, pane) {
     if (
-        state.activeDetail === null ||
-        state.draftDocument === null ||
-        !state.editMode ||
-        state.rawMode ||
-        state.inlineTarget === null ||
-        state.inlineTarget.kind === "title"
+        pane.activeDetail === null ||
+        pane.draftDocument === null ||
+        !pane.editMode ||
+        pane.rawMode ||
+        pane.inlineTarget === null ||
+        pane.inlineTarget.kind === "title"
     ) {
         return false;
     }
-    if (!isStructuredDirty(runtime)) {
+    if (!isStructuredDirty(runtime, pane.paneId)) {
         return true;
     }
-    const validation = validateDraftDocument(state.draftDocument);
+    const validation = validateDraftDocument(pane.draftDocument);
     if (!validation.valid) {
         return false;
     }
-    const targetDocumentId = state.activeDetail.document.id;
-    const originInlineTarget = state.inlineTarget;
-    const payloadSnapshot = cloneDocument(state.draftDocument);
+    const targetDocumentId = pane.activeDetail.document.id;
+    const originInlineTarget = pane.inlineTarget;
+    const payloadSnapshot = cloneDocument(pane.draftDocument);
 
     return runSerializedSave(runtime, () =>
         persistInlineAutoSave(
             runtime,
             controllers,
+            pane,
             targetDocumentId,
             originInlineTarget,
             payloadSnapshot
@@ -146,128 +155,160 @@ async function autoSaveInlineDraft(runtime, controllers) {
 }
 
 /**
- * Clears any pending debounced autosave timer.
+ * Clears any pending debounced autosave timer on `paneId` (or `"all"` panes).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
  */
-function clearAutoSaveTimer(runtime) {
-    if (runtime.state.autoSaveTimerId !== null) {
-        clearTimeout(runtime.state.autoSaveTimerId);
-        runtime.state.autoSaveTimerId = null;
+function clearAutoSaveTimer(runtime, paneId) {
+    if (paneId === "all") {
+        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+            if (pane.autoSaveTimerId !== null) {
+                clearTimeout(pane.autoSaveTimerId);
+                pane.autoSaveTimerId = null;
+            }
+        }
+        return;
+    }
+    const pane = runtime.getPane(paneId);
+    if (pane.autoSaveTimerId !== null) {
+        clearTimeout(pane.autoSaveTimerId);
+        pane.autoSaveTimerId = null;
     }
 }
 
 /**
- * Hides and clears the Raw `.nom` syntax error banner and error highlight.
+ * Hides and clears the Raw `.nom` syntax error banner and error highlight on `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  */
-function clearRawError(runtime) {
-    runtime.state.activeNomDiagnostic = null;
-    const viewport = runtime.elements.viewport;
+function clearRawError(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
+    pane.activeNomDiagnostic = null;
+    const viewport = pane.viewport;
     if (!viewport) {
         return;
     }
     syncRawErrorOverlay(viewport, null);
-    syncRawEditorVisuals(runtime);
+    syncRawEditorVisuals(runtime, {}, pane.paneId);
 }
 
 /**
- * Cancels any pending debounced Raw `.nom` live-validation timer and invalidates in-flight checks.
+ * Cancels any pending debounced Raw `.nom` live-validation timer on `paneId` (or `"all"` panes).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
  */
-function clearRawValidationTimer(runtime) {
-    if (runtime.state.rawValidationTimerId !== null) {
-        clearTimeout(runtime.state.rawValidationTimerId);
-        runtime.state.rawValidationTimerId = null;
+function clearRawValidationTimer(runtime, paneId) {
+    if (paneId === "all") {
+        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+            if (pane.rawValidationTimerId !== null) {
+                clearTimeout(pane.rawValidationTimerId);
+                pane.rawValidationTimerId = null;
+            }
+            pane.rawValidationSeq += 1;
+        }
+        return;
     }
-    runtime.state.rawValidationSeq += 1;
+    const pane = runtime.getPane(paneId);
+    if (pane.rawValidationTimerId !== null) {
+        clearTimeout(pane.rawValidationTimerId);
+        pane.rawValidationTimerId = null;
+    }
+    pane.rawValidationSeq += 1;
 }
 
 /**
- * Renames the active `.nom` document file from the inline title editor while preserving its stable ID.
+ * Renames the active `.nom` document file in `paneId` from the inline title editor while preserving its stable ID.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<boolean>}
  */
-async function commitTitleRename(runtime, controllers) {
-    const { state } = runtime;
-    if (state.activeDetail === null) {
+async function commitTitleRename(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null) {
         return false;
     }
     const rawTitle =
-        typeof state.draftTitle === "string"
-            ? state.draftTitle
-            : getActiveDocumentTitle(runtime);
+        typeof pane.draftTitle === "string"
+            ? pane.draftTitle
+            : getActiveDocumentTitle(runtime, pane.paneId);
     const validation = validateDocumentFilenameTitle(rawTitle);
     if (!validation.valid) {
         setNotice(runtime, controllers, validation.message, "error");
         return false;
     }
     const nextRelativePath = buildRenamedRelativePath(
-        state.activeDetail.relativePath,
+        pane.activeDetail.relativePath,
         validation.trimmed
     );
-    if (nextRelativePath === state.activeDetail.relativePath) {
-        state.inlineTarget = null;
-        state.draftTitle = null;
-        state.inlineOriginDocument = null;
-        state.inlineAutoSaved = false;
-        controllers.renderer.renderActiveWorkspace();
+    if (nextRelativePath === pane.activeDetail.relativePath) {
+        pane.inlineTarget = null;
+        pane.draftTitle = null;
+        pane.inlineOriginDocument = null;
+        pane.inlineAutoSaved = false;
+        controllers.renderer.renderActiveWorkspace(pane.paneId);
         return true;
     }
-    const targetDocumentId = state.activeDetail.document.id;
+    const targetDocumentId = pane.activeDetail.document.id;
     return runSerializedSave(runtime, () =>
-        persistTitleRename(runtime, controllers, targetDocumentId, nextRelativePath)
+        persistTitleRename(runtime, controllers, pane, targetDocumentId, nextRelativePath)
     );
 }
 
 /**
- * Flushes any active unsaved edits before switching documents, tabs, or view modes.
+ * Flushes any active unsaved edits in `paneId` before switching documents, tabs, or view modes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<boolean>}
  */
-async function ensureActiveChangesSaved(runtime, controllers) {
-    const { elements, state } = runtime;
-    clearAutoSaveTimer(runtime);
-    if (state.inFlightSavePromise !== null) {
+async function ensureActiveChangesSaved(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    clearAutoSaveTimer(runtime, pane.paneId);
+    if (runtime.state.inFlightSavePromise !== null) {
         await waitForInFlightSave(runtime);
     }
-    if (state.activeVaultFile !== null) {
-        if (state.activeVaultFile.kind === "raw_text" && state.rawTextEditor?.isDirty()) {
-            return saveActiveRawTextFile(runtime, controllers, { fromAutoSave: false });
+    if (pane.activeVaultFile !== null) {
+        if (pane.activeVaultFile.kind === "raw_text" && pane.rawTextEditor?.isDirty()) {
+            return saveActiveRawTextFile(
+                runtime,
+                controllers,
+                { fromAutoSave: false },
+                pane.paneId
+            );
         }
         return true;
     }
     if (
-        (state.activeDetail === null && state.activeInvalidNom === null) ||
-        !state.editMode
+        (pane.activeDetail === null && pane.activeInvalidNom === null) ||
+        !pane.editMode
     ) {
         return true;
     }
-    if (state.rawMode) {
-        return ensureRawChangesSaved(runtime, controllers);
+    if (pane.rawMode) {
+        return ensureRawChangesSaved(runtime, controllers, pane);
     }
-    if (state.activeDetail === null) {
+    if (pane.activeDetail === null) {
         return true;
     }
-    if (state.inlineTarget?.kind === "title") {
-        if (!isTitleDirty(runtime)) {
-            state.inlineTarget = null;
-            state.draftTitle = null;
+    if (pane.inlineTarget?.kind === "title") {
+        if (!isTitleDirty(runtime, pane.paneId)) {
+            pane.inlineTarget = null;
+            pane.draftTitle = null;
             return true;
         }
-        return controllers.inline.commitInlineEdit();
+        return controllers.inline.commitInlineEdit(pane.paneId);
     }
-    if (state.inlineTarget?.kind === "tags") {
+    if (pane.inlineTarget?.kind === "tags") {
         const rawTags =
-            elements.viewport?.displayTagsSlot?.querySelector?.(".inline-tag-input")?.value ?? "";
-        await controllers.inline.commitInlineTags(rawTags, true);
+            pane.viewport?.displayTagsSlot?.querySelector?.(".inline-tag-input")?.value ?? "";
+        await controllers.inline.commitInlineTags(rawTags, true, pane.paneId);
         return true;
     }
-    if (!isStructuredDirty(runtime)) {
+    if (!isStructuredDirty(runtime, pane.paneId)) {
         return true;
     }
-    const saved = await controllers.inline.commitInlineEdit();
+    const saved = await controllers.inline.commitInlineEdit(pane.paneId);
     if (!saved) {
         setNotice(runtime, controllers, "Fix validation errors before switching documents.", "error");
     }
@@ -275,13 +316,14 @@ async function ensureActiveChangesSaved(runtime, controllers) {
 }
 
 /**
- * Guards leaving a dirty Raw Edit buffer without auto-saving so changes only persist via Save.
+ * Guards leaving a dirty Raw Edit buffer in `pane` without auto-saving so changes only persist via Save.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @returns {Promise<boolean>}
  */
-async function ensureRawChangesSaved(runtime, controllers) {
-    if (!isRawDirty(runtime)) {
+async function ensureRawChangesSaved(runtime, controllers, pane) {
+    if (!isRawDirty(runtime, pane.paneId)) {
         return true;
     }
     setNotice(
@@ -294,25 +336,26 @@ async function ensureRawChangesSaved(runtime, controllers) {
 }
 
 /**
- * Formats and indents the active Raw `.nom` editor buffer in place using the configured tab width.
+ * Formats and indents the Raw `.nom` editor buffer in `paneId` using the configured tab width.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {boolean}
  */
-function formatRawBuffer(runtime, controllers) {
-    const { elements, state } = runtime;
-    const viewport = elements.viewport;
+function formatRawBuffer(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    const viewport = pane.viewport;
     if (
         !viewport ||
-        !state.editMode ||
-        !state.rawMode ||
-        (state.activeDetail === null && state.activeInvalidNom === null)
+        !pane.editMode ||
+        !pane.rawMode ||
+        (pane.activeDetail === null && pane.activeInvalidNom === null)
     ) {
         return false;
     }
     const textarea = viewport.rawNomEditor;
     const currentText = textarea.value ?? "";
-    const tabWidth = state.editorConfig.tabWidth;
+    const tabWidth = runtime.state.editorConfig.tabWidth;
     const formatted = formatRawNomText(currentText, tabWidth);
     if (formatted === currentText) {
         setNotice(runtime, controllers, "Raw .nom source is already formatted.", "info");
@@ -328,9 +371,9 @@ function formatRawBuffer(runtime, controllers) {
     }
     textarea.scrollTop = previousScrollTop;
     textarea.scrollLeft = previousScrollLeft;
-    refreshRawMetrics(runtime);
-    syncRawEditorVisuals(runtime);
-    scheduleRawValidation(runtime, controllers);
+    refreshRawMetrics(runtime, pane.paneId);
+    syncRawEditorVisuals(runtime, {}, pane.paneId);
+    scheduleRawValidation(runtime, controllers, pane.paneId);
     setNotice(
         runtime,
         controllers,
@@ -341,55 +384,72 @@ function formatRawBuffer(runtime, controllers) {
 }
 
 /**
- * Immediately runs any scheduled autosave appropriate for the currently active pane.
+ * Immediately runs any scheduled autosave appropriate for `paneId` (or `"all"` visible panes).
  * Skips Raw `.nom` Edit mode, which persists strictly through explicit Save actions.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
  * @returns {Promise<void>}
  */
-async function flushPendingAutoSave(runtime, controllers) {
-    const { elements, state } = runtime;
-    clearAutoSaveTimer(runtime);
-    if (state.activeVaultFile?.kind === "raw_text") {
-        if (state.rawTextEditor?.isDirty()) {
-            await saveActiveRawTextFile(runtime, controllers, { fromAutoSave: true });
+async function flushPendingAutoSave(runtime, controllers, paneId) {
+    if (paneId === "all") {
+        for (const pane of runtime.getVisiblePanes()) {
+            await flushPaneAutoSave(runtime, controllers, pane);
+        }
+        return;
+    }
+    await flushPaneAutoSave(runtime, controllers, runtime.getPane(paneId));
+}
+
+/**
+ * Flushes scheduled autosave work for one viewport pane.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @returns {Promise<void>}
+ */
+async function flushPaneAutoSave(runtime, controllers, pane) {
+    clearAutoSaveTimer(runtime, pane.paneId);
+    if (pane.activeVaultFile?.kind === "raw_text") {
+        if (pane.rawTextEditor?.isDirty()) {
+            await saveActiveRawTextFile(
+                runtime,
+                controllers,
+                { fromAutoSave: true },
+                pane.paneId
+            );
         }
         return;
     }
     if (
-        (state.activeDetail === null && state.activeInvalidNom === null) ||
-        !state.editMode ||
-        state.rawMode
+        (pane.activeDetail === null && pane.activeInvalidNom === null) ||
+        !pane.editMode ||
+        pane.rawMode ||
+        pane.activeDetail === null ||
+        pane.inlineTarget === null ||
+        pane.inlineTarget.kind === "title"
     ) {
         return;
     }
-    if (state.activeDetail === null) {
-        return;
-    }
-    if (state.inlineTarget === null) {
-        return;
-    }
-    if (state.inlineTarget.kind === "title") {
-        return;
-    }
-    if (state.inlineTarget.kind === "tags") {
+    if (pane.inlineTarget.kind === "tags") {
         const rawTags =
-            elements.viewport?.displayTagsSlot?.querySelector?.(".inline-tag-input")?.value ?? "";
+            pane.viewport?.displayTagsSlot?.querySelector?.(".inline-tag-input")?.value ?? "";
         if (parseTagsInput(rawTags).length > 0) {
-            await controllers.inline.commitInlineTags(rawTags, true);
+            await controllers.inline.commitInlineTags(rawTags, true, pane.paneId);
         }
         return;
     }
-    await autoSaveInlineDraft(runtime, controllers);
+    await autoSaveInlineDraft(runtime, controllers, pane);
 }
 
 /**
- * Returns the resolved filename-stem title for the currently active `.nom` document.
+ * Returns the resolved filename-stem title for the active `.nom` document in `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {string}
  */
-function getActiveDocumentTitle(runtime) {
-    const detail = runtime.state.activeDetail;
+function getActiveDocumentTitle(runtime, paneId) {
+    const detail = runtime.getPane(paneId).activeDetail;
     if (detail === null) {
         return "";
     }
@@ -400,58 +460,81 @@ function getActiveDocumentTitle(runtime) {
 }
 
 /**
- * Returns the relative vault path of the currently active valid or invalid `.nom` file.
- * @param {import("./workspace_model.js").AppBaseState} state Shared workspace state.
+ * Returns the relative vault path of the active valid or invalid `.nom` file in `pane`.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @returns {string | null}
  */
-function getActiveNomRelativePath(state) {
-    return state.activeDetail?.relativePath ?? state.activeInvalidNom?.relativePath ?? null;
+function getActiveNomRelativePath(pane) {
+    return pane.activeDetail?.relativePath ?? pane.activeInvalidNom?.relativePath ?? null;
 }
 
 /**
- * Returns true when the Raw `.nom` editor contains text differing from the last saved source.
+ * Returns true when `pane` holds any unsaved `.nom` edits (Raw, structured draft, or title).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @returns {boolean}
  */
-function isRawDirty(runtime) {
+function isPaneNomDirty(runtime, pane) {
+    if (!pane.editMode) {
+        return false;
+    }
+    if (pane.rawMode) {
+        return isRawDirty(runtime, pane.paneId);
+    }
+    return isStructuredDirty(runtime, pane.paneId) || isTitleDirty(runtime, pane.paneId);
+}
+
+/**
+ * Returns true when the Raw `.nom` editor in `paneId` contains text differing from the last saved source.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {boolean}
+ */
+function isRawDirty(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
     return (
-        (runtime.state.activeDetail !== null || runtime.state.activeInvalidNom !== null) &&
-        runtime.elements.viewport !== null &&
-        runtime.elements.viewport.rawNomEditor.value !== runtime.state.lastSavedRawSource
+        (pane.activeDetail !== null || pane.activeInvalidNom !== null) &&
+        pane.viewport !== null &&
+        pane.viewport.rawNomEditor.value !== pane.lastSavedRawSource
     );
 }
 
 /**
- * Returns true when the active structured draft differs from the persisted document snapshot.
+ * Returns true when the structured draft in `paneId` differs from its persisted document snapshot.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {boolean}
  */
-function isStructuredDirty(runtime) {
+function isStructuredDirty(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
     return (
-        runtime.state.activeDetail !== null &&
-        runtime.state.draftDocument !== null &&
-        !documentsEqual(runtime.state.draftDocument, runtime.state.activeDetail.document)
+        pane.activeDetail !== null &&
+        pane.draftDocument !== null &&
+        !documentsEqual(pane.draftDocument, pane.activeDetail.document)
     );
 }
 
 /**
- * Returns true when the inline document title input differs from the active document title.
+ * Returns true when the inline document title input in `paneId` differs from the active document title.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {boolean}
  */
-function isTitleDirty(runtime) {
+function isTitleDirty(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
     return (
-        runtime.state.activeDetail !== null &&
-        runtime.state.inlineTarget?.kind === "title" &&
-        typeof runtime.state.draftTitle === "string" &&
-        runtime.state.draftTitle.trim() !== getActiveDocumentTitle(runtime)
+        pane.activeDetail !== null &&
+        pane.inlineTarget?.kind === "title" &&
+        typeof pane.draftTitle === "string" &&
+        pane.draftTitle.trim() !== getActiveDocumentTitle(runtime, pane.paneId)
     );
 }
 
 /**
- * Runs the serialized backend save for an inline display-mode autosave snapshot.
+ * Runs the serialized backend save for an inline display-mode autosave snapshot in `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {string} targetDocumentId Document ID captured before queuing.
  * @param {AppBaseInlineTarget} originInlineTarget Inline edit target captured before queuing.
  * @param {NomDocument} payloadSnapshot Cloned document payload to persist.
@@ -460,38 +543,40 @@ function isTitleDirty(runtime) {
 async function persistInlineAutoSave(
     runtime,
     controllers,
+    pane,
     targetDocumentId,
     originInlineTarget,
     payloadSnapshot
 ) {
-    const { elements, state, transport } = runtime;
+    const { state, transport } = runtime;
     if (
-        state.activeDetail?.document?.id !== targetDocumentId ||
-        !state.editMode ||
-        state.rawMode ||
-        state.inlineTarget !== originInlineTarget
+        pane.activeDetail?.document?.id !== targetDocumentId ||
+        !pane.editMode ||
+        pane.rawMode ||
+        pane.inlineTarget !== originInlineTarget
     ) {
         return false;
     }
     try {
         const saved = await transport.saveDocument(payloadSnapshot);
-        if (state.activeDetail?.document?.id !== targetDocumentId) {
+        if (pane.activeDetail?.document?.id !== targetDocumentId) {
             return false;
         }
-        state.activeDetail = saved;
+        pane.activeDetail = saved;
         state.stats = saved.stats;
-        state.lastSavedRawSource = saved.rawNom;
-        if (elements.viewport) {
-            elements.viewport.rawNomEditor.value = saved.rawNom;
+        pane.lastSavedRawSource = saved.rawNom;
+        if (pane.viewport) {
+            pane.viewport.rawNomEditor.value = saved.rawNom;
         }
-        if (state.inlineTarget === originInlineTarget) {
-            state.inlineAutoSaved = true;
+        if (pane.inlineTarget === originInlineTarget) {
+            pane.inlineAutoSaved = true;
         }
         await refreshCatalogAndStats(runtime, controllers);
         refreshStatsBar(runtime);
+        syncSiblingPaneAfterDocumentSave(runtime, controllers, pane, saved);
         controllers.explorer.syncRightPanelViews();
-        if (state.inlineTarget === originInlineTarget && isStructuredDirty(runtime)) {
-            scheduleAutoSave(runtime, controllers);
+        if (pane.inlineTarget === originInlineTarget && isStructuredDirty(runtime, pane.paneId)) {
+            scheduleAutoSave(runtime, controllers, pane.paneId);
         }
         return true;
     } catch (error) {
@@ -501,24 +586,27 @@ async function persistInlineAutoSave(
 }
 
 /**
- * Applies a persisted faulty `.nom` save outcome, keeping Raw mode locked with the error highlighted.
+ * Applies a persisted faulty `.nom` save outcome to `pane`, keeping Raw mode locked with the error highlighted.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {RawNomSaveInvalidResult} outcome Backend invalid-save outcome payload.
  * @param {string} submittedSource Raw `.nom` text submitted to the backend.
  * @param {boolean} fromAutoSave Whether invoked from debounced autosave or blur.
  * @returns {Promise<boolean>}
  */
-async function applyInvalidRawSave(runtime, controllers, outcome, submittedSource, fromAutoSave) {
-    const { elements, state } = runtime;
+async function applyInvalidRawSave(
+    runtime,
+    controllers,
+    pane,
+    outcome,
+    submittedSource,
+    fromAutoSave
+) {
+    const { state } = runtime;
     const expectedGeneration = state.vaultGeneration;
-    state.activeDetail = null;
-    state.draftDocument = null;
-    state.draftTitle = null;
-    state.inlineTarget = null;
-    state.inlineOriginDocument = null;
-    state.inlineAutoSaved = false;
-    state.activeInvalidNom = {
+    /** @type {OpenedInvalidNomFile} */
+    const invalidPayload = {
         diagnostic: outcome.diagnostic,
         fileName: extractVaultFileName(outcome.relativePath),
         kind: "invalid_nom",
@@ -527,30 +615,38 @@ async function applyInvalidRawSave(runtime, controllers, outcome, submittedSourc
         sizeBytes: TEXT_ENCODER.encode(outcome.rawNom).length,
         title: outcome.title,
     };
-    state.activeNomDiagnostic = outcome.diagnostic;
+    pane.activeDetail = null;
+    pane.draftDocument = null;
+    pane.draftTitle = null;
+    pane.inlineTarget = null;
+    pane.inlineOriginDocument = null;
+    pane.inlineAutoSaved = false;
+    pane.activeInvalidNom = invalidPayload;
+    pane.activeNomDiagnostic = outcome.diagnostic;
     state.stats = outcome.stats;
-    state.lastSavedRawSource = submittedSource;
-    state.rawMode = true;
-    const activeTab = getActiveTab(state.workspace);
+    pane.lastSavedRawSource = submittedSource;
+    pane.rawMode = true;
+    const activeTab = getActiveTab(state.workspace, pane.paneId);
     if (activeTab !== null) {
         activeTab.documentId = null;
         activeTab.vaultFilePath = outcome.relativePath;
         activeTab.highlightedBlockId = null;
     }
-    controllers.reactive.hideExternalChangeBanner();
+    controllers.reactive.hideExternalChangeBanner(pane.paneId);
     await refreshCatalogAndStats(runtime, controllers);
     if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
         return false;
     }
     refreshStatsBar(runtime);
-    controllers.renderer.renderActiveWorkspace({
+    controllers.renderer.renderActiveWorkspace(pane.paneId, {
         scrollToError: !fromAutoSave,
         syncRawText: false,
     });
-    if (elements.viewport && elements.viewport.rawNomEditor.value !== submittedSource) {
-        scheduleRawValidation(runtime, controllers);
+    if (pane.viewport && pane.viewport.rawNomEditor.value !== submittedSource) {
+        scheduleRawValidation(runtime, controllers, pane.paneId);
     }
-    refreshRawMetrics(runtime);
+    refreshRawMetrics(runtime, pane.paneId);
+    syncSiblingPaneAfterInvalidNomSave(runtime, controllers, pane, invalidPayload);
     setNotice(
         runtime,
         controllers,
@@ -561,32 +657,40 @@ async function applyInvalidRawSave(runtime, controllers, outcome, submittedSourc
 }
 
 /**
- * Applies a persisted valid `.nom` save outcome, updating formatted source while preserving cursor position.
+ * Applies a persisted valid `.nom` save outcome to `pane`, updating formatted source while preserving cursor position.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {DocumentDetail} saved Saved canonical document detail.
  * @param {string} submittedSource Raw `.nom` text submitted to the backend.
  * @param {boolean} fromAutoSave Whether invoked from legacy auto-save path.
  * @returns {Promise<boolean>}
  */
-async function applyValidRawSave(runtime, controllers, saved, submittedSource, fromAutoSave) {
-    const { elements, state } = runtime;
+async function applyValidRawSave(
+    runtime,
+    controllers,
+    pane,
+    saved,
+    submittedSource,
+    fromAutoSave
+) {
+    const { state } = runtime;
     const expectedGeneration = state.vaultGeneration;
-    const textarea = elements.viewport?.rawNomEditor ?? null;
+    const textarea = pane.viewport?.rawNomEditor ?? null;
     const previousCaret = Number.isFinite(textarea?.selectionStart) ? textarea.selectionStart : 0;
     const previousScrollTop = Number.isFinite(textarea?.scrollTop) ? textarea.scrollTop : 0;
     const previousScrollLeft = Number.isFinite(textarea?.scrollLeft) ? textarea.scrollLeft : 0;
 
-    state.activeDetail = saved;
-    state.activeInvalidNom = null;
-    state.activeNomDiagnostic = null;
-    state.draftDocument = cloneDocument(saved.document);
+    pane.activeDetail = saved;
+    pane.activeInvalidNom = null;
+    pane.activeNomDiagnostic = null;
+    pane.draftDocument = cloneDocument(saved.document);
     state.stats = saved.stats;
-    state.inlineTarget = null;
-    state.inlineOriginDocument = null;
-    state.inlineAutoSaved = false;
-    state.lastSavedRawSource = saved.rawNom;
-    const activeTab = getActiveTab(state.workspace);
+    pane.inlineTarget = null;
+    pane.inlineOriginDocument = null;
+    pane.inlineAutoSaved = false;
+    pane.lastSavedRawSource = saved.rawNom;
+    const activeTab = getActiveTab(state.workspace, pane.paneId);
     if (activeTab !== null && activeTab.vaultFilePath === saved.relativePath) {
         activeTab.documentId = saved.document.id;
         activeTab.vaultFilePath = null;
@@ -600,8 +704,8 @@ async function applyValidRawSave(runtime, controllers, saved, submittedSource, f
             activeTab.historyIndex = truncated.length - 1;
         }
     }
-    clearRawError(runtime);
-    controllers.reactive.hideExternalChangeBanner();
+    clearRawError(runtime, pane.paneId);
+    controllers.reactive.hideExternalChangeBanner(pane.paneId);
     await refreshCatalogAndStats(runtime, controllers);
     if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
         return false;
@@ -611,11 +715,11 @@ async function applyValidRawSave(runtime, controllers, saved, submittedSource, f
     const userTypedDuringSave =
         textarea !== null && textarea.value !== submittedSource && textarea.value !== saved.rawNom;
     if (userTypedDuringSave) {
-        controllers.renderer.renderActiveWorkspace({ syncRawText: false });
-        scheduleRawValidation(runtime, controllers);
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: false });
+        scheduleRawValidation(runtime, controllers, pane.paneId);
     } else {
-        controllers.renderer.renderActiveWorkspace({ syncRawText: true });
-        if (textarea !== null && state.rawMode) {
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+        if (textarea !== null && pane.rawMode) {
             const preservedOffset = resolvePreservedCursorOffset(
                 submittedSource,
                 previousCaret,
@@ -626,10 +730,11 @@ async function applyValidRawSave(runtime, controllers, saved, submittedSource, f
             }
             textarea.scrollTop = previousScrollTop;
             textarea.scrollLeft = previousScrollLeft;
-            refreshRawMetrics(runtime);
+            refreshRawMetrics(runtime, pane.paneId);
         }
     }
 
+    syncSiblingPaneAfterDocumentSave(runtime, controllers, pane, saved);
     const wasFormatted = saved.rawNom !== submittedSource;
     setNotice(
         runtime,
@@ -642,22 +747,29 @@ async function applyValidRawSave(runtime, controllers, saved, submittedSource, f
 }
 
 /**
- * Runs the serialized backend save for a Raw `.nom` source buffer (allowing faulty `.nom` saves).
+ * Runs the serialized backend save for a Raw `.nom` source buffer in `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {string} targetRelativePath Vault-relative `.nom` file path.
  * @param {boolean} fromAutoSave Whether invoked from autosave rather than explicit switch/save.
  * @returns {Promise<boolean>}
  */
-async function persistRawDocumentSnapshot(runtime, controllers, targetRelativePath, fromAutoSave) {
-    const { elements, state, transport } = runtime;
-    if (getActiveNomRelativePath(state) !== targetRelativePath || !elements.viewport) {
+async function persistRawDocumentSnapshot(
+    runtime,
+    controllers,
+    pane,
+    targetRelativePath,
+    fromAutoSave
+) {
+    const { transport } = runtime;
+    if (getActiveNomRelativePath(pane) !== targetRelativePath || !pane.viewport) {
         return false;
     }
-    const submittedSource = elements.viewport.rawNomEditor.value;
-    if (!isRawDirty(runtime)) {
-        if (state.activeInvalidNom === null && state.activeNomDiagnostic === null) {
-            clearRawError(runtime);
+    const submittedSource = pane.viewport.rawNomEditor.value;
+    if (!isRawDirty(runtime, pane.paneId)) {
+        if (pane.activeInvalidNom === null && pane.activeNomDiagnostic === null) {
+            clearRawError(runtime, pane.paneId);
         }
         return true;
     }
@@ -665,13 +777,14 @@ async function persistRawDocumentSnapshot(runtime, controllers, targetRelativePa
     if (typeof transport.saveRawNomFile === "function") {
         try {
             const outcome = await transport.saveRawNomFile(targetRelativePath, submittedSource);
-            if (runtime.disposed || getActiveNomRelativePath(state) !== targetRelativePath) {
+            if (runtime.disposed || getActiveNomRelativePath(pane) !== targetRelativePath) {
                 return false;
             }
             if (outcome.status === "invalid") {
                 return applyInvalidRawSave(
                     runtime,
                     controllers,
+                    pane,
                     outcome,
                     submittedSource,
                     fromAutoSave
@@ -680,73 +793,82 @@ async function persistRawDocumentSnapshot(runtime, controllers, targetRelativePa
             return applyValidRawSave(
                 runtime,
                 controllers,
+                pane,
                 outcome.detail,
                 submittedSource,
                 fromAutoSave
             );
         } catch (error) {
             const message = formatErrorMessage(error);
-            showRawError(runtime, message);
+            showRawError(runtime, pane, message);
             setNotice(runtime, controllers, message, "error");
             return false;
         }
     }
 
-    const targetDocumentId = state.activeDetail?.document?.id ?? null;
+    const targetDocumentId = pane.activeDetail?.document?.id ?? null;
     if (targetDocumentId === null) {
         return false;
     }
     try {
         const saved = await transport.saveRawNom(targetDocumentId, submittedSource);
-        if (runtime.disposed || state.activeDetail?.document?.id !== targetDocumentId) {
+        if (runtime.disposed || pane.activeDetail?.document?.id !== targetDocumentId) {
             return false;
         }
-        return applyValidRawSave(runtime, controllers, saved, submittedSource, fromAutoSave);
+        return applyValidRawSave(runtime, controllers, pane, saved, submittedSource, fromAutoSave);
     } catch (error) {
         const fallbackDiagnostic = parseFallbackDiagnosticFromError(error, submittedSource);
-        state.activeNomDiagnostic = fallbackDiagnostic;
-        state.rawMode = true;
-        syncRawEditorVisuals(runtime, { scrollToError: true });
+        pane.activeNomDiagnostic = fallbackDiagnostic;
+        pane.rawMode = true;
+        syncRawEditorVisuals(runtime, { scrollToError: true }, pane.paneId);
         setNotice(runtime, controllers, fallbackDiagnostic.message, "error");
         return false;
     }
 }
 
 /**
- * Runs the serialized backend save for a raw text non-`.nom` vault file.
+ * Runs the serialized backend save for a raw text non-`.nom` vault file in `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {string} targetPath Vault-relative path of the active raw text file.
  * @param {boolean} fromAutoSave Whether invoked from debounced autosave.
  * @returns {Promise<boolean>}
  */
-async function persistRawTextFileSnapshot(runtime, controllers, targetPath, fromAutoSave) {
-    const { state, transport } = runtime;
+async function persistRawTextFileSnapshot(
+    runtime,
+    controllers,
+    pane,
+    targetPath,
+    fromAutoSave
+) {
+    const { transport } = runtime;
     if (
-        state.activeVaultFile === null ||
-        state.activeVaultFile.kind !== "raw_text" ||
-        state.activeVaultFile.relativePath !== targetPath ||
-        state.rawTextEditor === null
+        pane.activeVaultFile === null ||
+        pane.activeVaultFile.kind !== "raw_text" ||
+        pane.activeVaultFile.relativePath !== targetPath ||
+        pane.rawTextEditor === null
     ) {
         return false;
     }
-    if (!state.rawTextEditor.isDirty()) {
+    if (!pane.rawTextEditor.isDirty()) {
         return true;
     }
-    const submittedContent = state.rawTextEditor.getContent();
+    const submittedContent = pane.rawTextEditor.getContent();
     try {
         const saved = await transport.saveRawTextFile(targetPath, submittedContent);
-        if (state.activeVaultFile?.relativePath !== targetPath) {
+        if (pane.activeVaultFile?.relativePath !== targetPath) {
             return false;
         }
-        state.activeVaultFile = {
-            ...state.activeVaultFile,
+        pane.activeVaultFile = {
+            ...pane.activeVaultFile,
             content: saved.content,
             sizeBytes: saved.sizeBytes,
         };
-        state.rawTextEditor.markSaved(submittedContent, saved.sizeBytes);
-        if (fromAutoSave && state.rawTextEditor.getContent() !== submittedContent) {
-            scheduleAutoSave(runtime, controllers);
+        pane.rawTextEditor.markSaved(submittedContent, saved.sizeBytes);
+        syncSiblingPaneAfterRawTextSave(runtime, controllers, pane, saved);
+        if (fromAutoSave && pane.rawTextEditor.getContent() !== submittedContent) {
+            scheduleAutoSave(runtime, controllers, pane.paneId);
         }
         setNotice(runtime, controllers, `Saved raw text file ${saved.relativePath}.`, "success");
         return true;
@@ -757,9 +879,10 @@ async function persistRawTextFileSnapshot(runtime, controllers, targetPath, from
 }
 
 /**
- * Runs the serialized backend save for a structured `.nom` document mutation.
+ * Runs the serialized backend save for a structured `.nom` document mutation in `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {NomDocument} payloadSnapshot Cloned document payload.
  * @param {string} successMessage Notice shown on success.
  * @param {NomDocument | null} undoDocument Optional pre-mutation document snapshot for undo.
@@ -768,6 +891,7 @@ async function persistRawTextFileSnapshot(runtime, controllers, targetPath, from
 async function persistStructuredSnapshot(
     runtime,
     controllers,
+    pane,
     payloadSnapshot,
     successMessage,
     undoDocument
@@ -775,18 +899,19 @@ async function persistStructuredSnapshot(
     const { state, transport } = runtime;
     try {
         const saved = await transport.saveDocument(payloadSnapshot);
-        state.activeDetail = saved;
-        state.draftDocument = cloneDocument(saved.document);
-        state.draftTitle = null;
+        pane.activeDetail = saved;
+        pane.draftDocument = cloneDocument(saved.document);
+        pane.draftTitle = null;
         state.stats = saved.stats;
-        state.inlineTarget = null;
-        state.inlineOriginDocument = null;
-        state.inlineAutoSaved = false;
-        controllers.reactive.hideExternalChangeBanner();
+        pane.inlineTarget = null;
+        pane.inlineOriginDocument = null;
+        pane.inlineAutoSaved = false;
+        controllers.reactive.hideExternalChangeBanner(pane.paneId);
         await refreshCatalogAndStats(runtime, controllers);
         refreshStatsBar(runtime);
-        controllers.renderer.renderActiveWorkspace({ syncRawText: true });
-        setNotice(runtime, controllers, successMessage, "success", undoDocument);
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+        syncSiblingPaneAfterDocumentSave(runtime, controllers, pane, saved);
+        setNotice(runtime, controllers, successMessage, "success", undoDocument, pane.paneId);
         return true;
     } catch (error) {
         setNotice(runtime, controllers, formatErrorMessage(error), "error");
@@ -795,37 +920,39 @@ async function persistStructuredSnapshot(
 }
 
 /**
- * Runs the serialized backend move for an inline filename-stem title rename.
+ * Runs the serialized backend move for an inline filename-stem title rename in `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {string} targetDocumentId Active document ID.
  * @param {string} nextRelativePath Target vault-relative `.nom` path.
  * @returns {Promise<boolean>}
  */
-async function persistTitleRename(runtime, controllers, targetDocumentId, nextRelativePath) {
+async function persistTitleRename(runtime, controllers, pane, targetDocumentId, nextRelativePath) {
     const { state, transport } = runtime;
-    if (state.activeDetail?.document?.id !== targetDocumentId) {
+    if (pane.activeDetail?.document?.id !== targetDocumentId) {
         return false;
     }
     try {
         const moved = await transport.moveDocument(targetDocumentId, nextRelativePath);
-        if (state.activeDetail?.document?.id !== targetDocumentId) {
+        if (pane.activeDetail?.document?.id !== targetDocumentId) {
             return false;
         }
-        state.activeDetail = moved;
-        state.draftDocument = cloneDocument(moved.document);
-        state.draftTitle = null;
+        pane.activeDetail = moved;
+        pane.draftDocument = cloneDocument(moved.document);
+        pane.draftTitle = null;
         state.stats = moved.stats;
-        state.inlineTarget = null;
-        state.inlineOriginDocument = null;
-        state.inlineAutoSaved = false;
-        controllers.reactive.hideExternalChangeBanner();
+        pane.inlineTarget = null;
+        pane.inlineOriginDocument = null;
+        pane.inlineAutoSaved = false;
+        controllers.reactive.hideExternalChangeBanner(pane.paneId);
         for (const folderPath of collectAncestorFolders(moved.relativePath)) {
             state.collapsedFolders.delete(folderPath);
         }
         await refreshCatalogAndStats(runtime, controllers);
         refreshStatsBar(runtime);
-        controllers.renderer.renderActiveWorkspace({ syncRawText: true });
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+        syncSiblingPaneAfterDocumentSave(runtime, controllers, pane, moved);
         setNotice(
             runtime,
             controllers,
@@ -887,25 +1014,28 @@ async function refreshEditorConfig(runtime) {
 }
 
 /**
- * Focuses the Raw `.nom` textarea and selects the current diagnostic range, if any.
+ * Focuses the Raw `.nom` textarea in `paneId` and selects the current diagnostic range, if any.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {boolean}
  */
-function jumpToRawError(runtime) {
-    const jumped = jumpToRawDiagnostic(runtime.elements.viewport, runtime.state.activeNomDiagnostic);
+function jumpToRawError(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
+    const jumped = jumpToRawDiagnostic(pane.viewport, pane.activeNomDiagnostic);
     if (jumped) {
-        refreshRawMetrics(runtime);
+        refreshRawMetrics(runtime, pane.paneId);
     }
     return jumped;
 }
 
 /**
- * Updates the cursor line/column, selection count, byte count, and active line gutter highlight.
+ * Updates cursor line/column, selection count, byte count, and active line gutter highlight for `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  */
-function refreshRawMetrics(runtime) {
-    const { documentObject, elements, state } = runtime;
-    const viewport = elements.viewport;
+function refreshRawMetrics(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
+    const viewport = pane.viewport;
     if (!viewport) {
         return;
     }
@@ -921,46 +1051,51 @@ function refreshRawMetrics(runtime) {
             : `Line ${position.line}, Col ${position.column}`;
     viewport.rawByteCount.textContent = formatByteCount(text);
     syncRawLineNumbers(
-        documentObject,
+        runtime.documentObject,
         viewport,
         text,
-        state.activeNomDiagnostic,
-        state.rawLineNumbersCache,
+        pane.activeNomDiagnostic,
+        pane.rawLineNumbersCache,
         position.line
     );
 }
 
 /**
- * Discards unsaved Raw `.nom` edits, restoring `lastSavedRawSource` and its saved diagnostic state.
+ * Discards unsaved Raw `.nom` edits in `paneId`, restoring `lastSavedRawSource` and its saved diagnostic state.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {boolean}
  */
-function revertRawDocument(runtime, controllers) {
-    const { elements, state } = runtime;
-    const viewport = elements.viewport;
+function revertRawDocument(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    const viewport = pane.viewport;
     if (
         !viewport ||
-        !state.editMode ||
-        !state.rawMode ||
-        (state.activeDetail === null && state.activeInvalidNom === null) ||
-        !isRawDirty(runtime)
+        !pane.editMode ||
+        !pane.rawMode ||
+        (pane.activeDetail === null && pane.activeInvalidNom === null) ||
+        !isRawDirty(runtime, pane.paneId)
     ) {
         return false;
     }
-    clearRawValidationTimer(runtime);
+    clearRawValidationTimer(runtime, pane.paneId);
     const textarea = viewport.rawNomEditor;
     const previousText = textarea.value ?? "";
     const previousCaret = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : 0;
-    const restoredText = state.lastSavedRawSource;
+    const restoredText = pane.lastSavedRawSource;
     const preservedOffset = resolvePreservedCursorOffset(previousText, previousCaret, restoredText);
     textarea.value = restoredText;
     if (typeof textarea.setSelectionRange === "function") {
         textarea.setSelectionRange(preservedOffset, preservedOffset);
     }
-    state.activeNomDiagnostic = state.activeInvalidNom?.diagnostic ?? null;
-    refreshRawMetrics(runtime);
-    syncRawEditorVisuals(runtime, { scrollToError: state.activeNomDiagnostic !== null });
+    pane.activeNomDiagnostic = pane.activeInvalidNom?.diagnostic ?? null;
+    refreshRawMetrics(runtime, pane.paneId);
+    syncRawEditorVisuals(
+        runtime,
+        { scrollToError: pane.activeNomDiagnostic !== null },
+        pane.paneId
+    );
     setNotice(runtime, controllers, "Reverted unsaved raw .nom changes.", "info");
     return true;
 }
@@ -986,7 +1121,7 @@ function refreshStatsBar(runtime) {
 }
 
 /**
- * Serializes persistence tasks so only one backend write executes at a time.
+ * Serializes persistence tasks so only one backend write executes at a time across both panes.
  * @template T
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {() => Promise<T>} saveTask Asynchronous save work function.
@@ -1006,49 +1141,52 @@ async function runSerializedSave(runtime, saveTask) {
 }
 
 /**
- * Persists the currently open raw text vault file when dirty.
+ * Persists the open raw text vault file in `paneId` when dirty.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ fromAutoSave?: boolean }} saveOptions Save invocation metadata.
+ * @param {{ fromAutoSave?: boolean }} [saveOptions] Save invocation metadata.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<boolean>}
  */
-async function saveActiveRawTextFile(runtime, controllers, saveOptions = {}) {
-    const { state, transport } = runtime;
+async function saveActiveRawTextFile(runtime, controllers, saveOptions = {}, paneId) {
+    const pane = runtime.getPane(paneId);
+    const { transport } = runtime;
     const fromAutoSave = Boolean(saveOptions.fromAutoSave);
-    clearAutoSaveTimer(runtime);
+    clearAutoSaveTimer(runtime, pane.paneId);
     if (
-        state.activeVaultFile === null ||
-        state.activeVaultFile.kind !== "raw_text" ||
-        state.rawTextEditor === null ||
+        pane.activeVaultFile === null ||
+        pane.activeVaultFile.kind !== "raw_text" ||
+        pane.rawTextEditor === null ||
         typeof transport.saveRawTextFile !== "function"
     ) {
         return false;
     }
-    const targetPath = state.activeVaultFile.relativePath;
+    const targetPath = pane.activeVaultFile.relativePath;
     return runSerializedSave(runtime, () =>
-        persistRawTextFileSnapshot(runtime, controllers, targetPath, fromAutoSave)
+        persistRawTextFileSnapshot(runtime, controllers, pane, targetPath, fromAutoSave)
     );
 }
 
 /**
- * Runs one debounced live validation call against `stratomicon-core` without touching disk.
+ * Runs one debounced live validation call against `stratomicon-core` for `pane` without touching disk.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {number} requestSeq Monotonic sequence token guarding against stale responses.
  * @returns {Promise<void>}
  */
-async function runLiveRawValidation(runtime, requestSeq) {
-    const { elements, state, transport } = runtime;
-    const viewport = elements.viewport;
+async function runLiveRawValidation(runtime, pane, requestSeq) {
+    const { state, transport } = runtime;
+    const viewport = pane.viewport;
     if (
         runtime.disposed ||
-        state.rawValidationSeq !== requestSeq ||
-        !state.rawMode ||
+        pane.rawValidationSeq !== requestSeq ||
+        !pane.rawMode ||
         !viewport ||
         typeof transport.validateRawNom !== "function"
     ) {
         return;
     }
-    const targetPath = getActiveNomRelativePath(state);
+    const targetPath = getActiveNomRelativePath(pane);
     if (targetPath === null) {
         return;
     }
@@ -1059,50 +1197,53 @@ async function runLiveRawValidation(runtime, requestSeq) {
         if (
             runtime.disposed ||
             state.vaultGeneration !== expectedGeneration ||
-            state.rawValidationSeq !== requestSeq ||
-            getActiveNomRelativePath(state) !== targetPath ||
-            !elements.viewport ||
-            elements.viewport.rawNomEditor.value !== submittedText
+            pane.rawValidationSeq !== requestSeq ||
+            getActiveNomRelativePath(pane) !== targetPath ||
+            !pane.viewport ||
+            pane.viewport.rawNomEditor.value !== submittedText
         ) {
             return;
         }
-        state.activeNomDiagnostic = validation.valid ? null : validation.diagnostic;
-        if (state.activeNomDiagnostic !== null) {
-            state.rawMode = true;
+        pane.activeNomDiagnostic = validation.valid ? null : validation.diagnostic;
+        if (pane.activeNomDiagnostic !== null) {
+            pane.rawMode = true;
         }
-        syncRawEditorVisuals(runtime, { scrollToError: false });
+        syncRawEditorVisuals(runtime, { scrollToError: false }, pane.paneId);
     } catch {
         // Ignore transient validation errors; saving performs authoritative persistence and diagnostics.
     }
 }
 
 /**
- * Persists the active Raw `.nom` editor buffer through the backend (allowing faulty `.nom` saves).
+ * Persists the Raw `.nom` editor buffer in `paneId` through the backend (allowing faulty `.nom` saves).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {{ fromAutoSave?: boolean }} saveOptions Save invocation metadata.
+ * @param {{ fromAutoSave?: boolean }} [saveOptions] Save invocation metadata.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<boolean>}
  */
-async function saveRawDocument(runtime, controllers, saveOptions = {}) {
+async function saveRawDocument(runtime, controllers, saveOptions = {}, paneId) {
+    const pane = runtime.getPane(paneId);
     const fromAutoSave = Boolean(saveOptions.fromAutoSave);
-    clearAutoSaveTimer(runtime);
-    clearRawValidationTimer(runtime);
-    const targetRelativePath = getActiveNomRelativePath(runtime.state);
-    if (targetRelativePath === null || !runtime.elements.viewport) {
+    clearAutoSaveTimer(runtime, pane.paneId);
+    clearRawValidationTimer(runtime, pane.paneId);
+    const targetRelativePath = getActiveNomRelativePath(pane);
+    if (targetRelativePath === null || !pane.viewport) {
         return false;
     }
     return runSerializedSave(runtime, () =>
-        persistRawDocumentSnapshot(runtime, controllers, targetRelativePath, fromAutoSave)
+        persistRawDocumentSnapshot(runtime, controllers, pane, targetRelativePath, fromAutoSave)
     );
 }
 
 /**
- * Validates and persists a structured `.nom` document update with optional undo support.
+ * Validates and persists a structured `.nom` document update in `paneId` with optional undo support.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {NomDocument} documentPayload Structured `.nom` document object.
  * @param {string} successMessage Notice displayed upon successful save.
- * @param {NomDocument | null} undoDocument Optional snapshot used for an Undo action.
+ * @param {NomDocument | null} [undoDocument] Optional snapshot used for an Undo action.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @returns {Promise<boolean>}
  */
 async function saveStructuredDocument(
@@ -1110,9 +1251,11 @@ async function saveStructuredDocument(
     controllers,
     documentPayload,
     successMessage,
-    undoDocument = null
+    undoDocument = null,
+    paneId
 ) {
-    clearAutoSaveTimer(runtime);
+    const pane = runtime.getPane(paneId);
+    clearAutoSaveTimer(runtime, pane.paneId);
     const validation = validateDraftDocument(documentPayload);
     if (!validation.valid) {
         setNotice(runtime, controllers, validation.errors[0].message, "error");
@@ -1123,6 +1266,7 @@ async function saveStructuredDocument(
         persistStructuredSnapshot(
             runtime,
             controllers,
+            pane,
             payloadSnapshot,
             successMessage,
             undoDocument
@@ -1131,36 +1275,40 @@ async function saveStructuredDocument(
 }
 
 /**
- * Schedules a debounced autosave flush after editing activity.
+ * Schedules a debounced autosave flush after editing activity in `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  */
-function scheduleAutoSave(runtime, controllers) {
-    clearAutoSaveTimer(runtime);
-    runtime.state.autoSaveTimerId = setTimeout(() => {
-        runtime.state.autoSaveTimerId = null;
-        void flushPendingAutoSave(runtime, controllers);
+function scheduleAutoSave(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    clearAutoSaveTimer(runtime, pane.paneId);
+    pane.autoSaveTimerId = setTimeout(() => {
+        pane.autoSaveTimerId = null;
+        void flushPaneAutoSave(runtime, controllers, pane);
     }, runtime.autoSaveDebounceMs);
 }
 
 /**
- * Schedules a fast debounced live validation check for the active Raw `.nom` editor buffer.
+ * Schedules a fast debounced live validation check for the Raw `.nom` editor buffer in `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  */
-function scheduleRawValidation(runtime, controllers) {
-    clearRawValidationTimer(runtime);
+function scheduleRawValidation(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    clearRawValidationTimer(runtime, pane.paneId);
     if (
         typeof runtime.transport.validateRawNom !== "function" ||
-        !runtime.elements.viewport ||
-        getActiveNomRelativePath(runtime.state) === null
+        !pane.viewport ||
+        getActiveNomRelativePath(pane) === null
     ) {
         return;
     }
-    const requestSeq = runtime.state.rawValidationSeq;
-    runtime.state.rawValidationTimerId = setTimeout(() => {
-        runtime.state.rawValidationTimerId = null;
-        void runLiveRawValidation(runtime, requestSeq);
+    const requestSeq = pane.rawValidationSeq;
+    pane.rawValidationTimerId = setTimeout(() => {
+        pane.rawValidationTimerId = null;
+        void runLiveRawValidation(runtime, pane, requestSeq);
     }, RAW_VALIDATION_DEBOUNCE_MS);
     void controllers;
 }
@@ -1170,10 +1318,11 @@ function scheduleRawValidation(runtime, controllers) {
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} message User-facing status message.
- * @param {string} tone Notice tone (`info`, `success`, `error`).
- * @param {NomDocument | null} undoDocument Optional pre-mutation document snapshot.
+ * @param {string} [tone] Notice tone (`info`, `success`, `error`).
+ * @param {NomDocument | null} [undoDocument] Optional pre-mutation document snapshot.
+ * @param {ViewportPaneId} [paneId] Optional pane ID for undo restoration.
  */
-function setNotice(runtime, controllers, message, tone = "info", undoDocument = null) {
+function setNotice(runtime, controllers, message, tone = "info", undoDocument = null, paneId) {
     const undoCallback =
         undoDocument !== null
             ? () => {
@@ -1182,7 +1331,9 @@ function setNotice(runtime, controllers, message, tone = "info", undoDocument = 
                       runtime,
                       controllers,
                       restored,
-                      "Restored removed block."
+                      "Restored removed block.",
+                      null,
+                      paneId
                   );
               }
             : null;
@@ -1190,12 +1341,14 @@ function setNotice(runtime, controllers, message, tone = "info", undoDocument = 
 }
 
 /**
- * Displays a syntax or validation error banner in the Raw `.nom` view.
+ * Displays a syntax or validation error banner in `pane`'s Raw `.nom` view.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
  * @param {string} message Error text to show.
  */
-function showRawError(runtime, message) {
-    const viewport = runtime.elements.viewport;
+function showRawError(runtime, pane, message) {
+    void runtime;
+    const viewport = pane.viewport;
     if (!viewport) {
         return;
     }
@@ -1203,19 +1356,21 @@ function showRawError(runtime, message) {
 }
 
 /**
- * Synchronizes line numbers, error highlights, zero-shift error overlay, toolbar state, and Raw lock state.
+ * Synchronizes line numbers, error highlights, zero-shift error overlay, toolbar state, and Raw lock state for `paneId`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {{ scrollToError?: boolean }} [options] Optional scroll behavior.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  */
-function syncRawEditorVisuals(runtime, options = {}) {
-    const { documentObject, elements, state } = runtime;
-    const viewport = elements.viewport;
+function syncRawEditorVisuals(runtime, options = {}, paneId) {
+    const pane = runtime.getPane(paneId);
+    const { documentObject, state } = runtime;
+    const viewport = pane.viewport;
     if (!viewport) {
         return;
     }
     const text = viewport.rawNomEditor.value ?? "";
-    const diagnostic = state.activeNomDiagnostic;
-    const dirty = isRawDirty(runtime);
+    const diagnostic = pane.activeNomDiagnostic;
+    const dirty = isRawDirty(runtime, pane.paneId);
     const cursorOffset = Number.isFinite(viewport.rawNomEditor.selectionStart)
         ? viewport.rawNomEditor.selectionStart
         : 0;
@@ -1228,14 +1383,14 @@ function syncRawEditorVisuals(runtime, options = {}) {
         viewport,
         text,
         diagnostic,
-        state.rawLineNumbersCache,
+        pane.rawLineNumbersCache,
         activeLine
     );
     syncRawErrorHighlight(documentObject, viewport, text, diagnostic);
 
-    const rawLocked = isRawModeLocked(state, dirty);
-    updateModeButtons(viewport, state.editMode, state.rawMode, rawLocked);
-    syncRawToolbarControls(viewport, state, dirty, rawLocked);
+    const rawLocked = isRawModeLocked(pane, dirty);
+    updateModeButtons(viewport, pane.editMode, pane.rawMode, rawLocked);
+    syncRawToolbarControls(viewport, pane, state.editorConfig, dirty, rawLocked);
 
     if (options.scrollToError && diagnostic !== null) {
         scrollRawErrorIntoView(viewport, diagnostic);
@@ -1245,13 +1400,14 @@ function syncRawEditorVisuals(runtime, options = {}) {
 /**
  * Updates Raw Edit Save/Format/Revert buttons, dirty pill, indent chip, and in-frame status hint.
  * @param {Record<string, any>} viewport Viewport DOM references.
- * @param {import("./workspace_model.js").AppBaseState} state Shared workspace state.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {import("./raw_editor_editing.js").EditorConfig} editorConfig Normalized editor settings.
  * @param {boolean} dirty Whether the raw buffer differs from `lastSavedRawSource`.
  * @param {boolean} rawLocked Whether Raw mode is locked by an active error.
  */
-function syncRawToolbarControls(viewport, state, dirty, rawLocked) {
-    const readOnly = !state.editMode;
-    const { autoFormat, tabWidth } = state.editorConfig;
+function syncRawToolbarControls(viewport, pane, editorConfig, dirty, rawLocked) {
+    const readOnly = !pane.editMode;
+    const { autoFormat, tabWidth } = editorConfig;
 
     if (viewport.rawEditActions) {
         viewport.rawEditActions.hidden = readOnly;
@@ -1307,6 +1463,147 @@ function syncRawToolbarControls(viewport, state, dirty, rawLocked) {
                 : "Valid .nom source. Press Save (Ctrl+S) to write changes.";
         }
     }
+}
+
+/**
+ * Updates the sibling split pane when both panes show the same `.nom` document saved in `sourcePane`.
+ * Clean sibling panes refresh immediately; dirty sibling panes surface an external-change banner.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} sourcePane Pane that persisted the save.
+ * @param {DocumentDetail} savedDetail Saved canonical document detail.
+ */
+function syncSiblingPaneAfterDocumentSave(runtime, controllers, sourcePane, savedDetail) {
+    if (!runtime.state.workspace.split) {
+        return;
+    }
+    const siblingPaneId = sourcePane.paneId === "left" ? "right" : "left";
+    const siblingPane = runtime.getPane(siblingPaneId);
+    const sameDocument =
+        siblingPane.activeDetail?.document?.id === savedDetail.document.id ||
+        siblingPane.activeDetail?.relativePath === savedDetail.relativePath ||
+        siblingPane.activeInvalidNom?.relativePath === savedDetail.relativePath;
+    if (!sameDocument) {
+        return;
+    }
+    if (isPaneNomDirty(runtime, siblingPane)) {
+        controllers.reactive.showExternalChangeBanner(
+            siblingPaneId,
+            "This document was updated in the other pane. Unsaved local edits are preserved.",
+            {
+                deleted: false,
+                documentId: savedDetail.document.id,
+                relativePath: savedDetail.relativePath,
+            }
+        );
+        return;
+    }
+    siblingPane.activeDetail = savedDetail;
+    siblingPane.activeInvalidNom = null;
+    siblingPane.activeNomDiagnostic = null;
+    siblingPane.draftDocument = cloneDocument(savedDetail.document);
+    siblingPane.draftTitle = null;
+    siblingPane.lastSavedRawSource = savedDetail.rawNom;
+    siblingPane.inlineTarget = null;
+    siblingPane.inlineOriginDocument = null;
+    siblingPane.inlineAutoSaved = false;
+    const siblingTab = getActiveTab(runtime.state.workspace, siblingPaneId);
+    if (siblingTab !== null && siblingTab.vaultFilePath === savedDetail.relativePath) {
+        siblingTab.documentId = savedDetail.document.id;
+        siblingTab.vaultFilePath = null;
+    }
+    controllers.reactive.hideExternalChangeBanner(siblingPaneId);
+    controllers.renderer.renderActiveWorkspace(siblingPaneId, { syncRawText: true });
+}
+
+/**
+ * Updates the sibling split pane when `sourcePane` saved an invalid `.nom` file also open in the sibling.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} sourcePane Pane that persisted the invalid `.nom` save.
+ * @param {OpenedInvalidNomFile} invalidPayload Saved invalid `.nom` descriptor.
+ */
+function syncSiblingPaneAfterInvalidNomSave(runtime, controllers, sourcePane, invalidPayload) {
+    if (!runtime.state.workspace.split) {
+        return;
+    }
+    const siblingPaneId = sourcePane.paneId === "left" ? "right" : "left";
+    const siblingPane = runtime.getPane(siblingPaneId);
+    const sameFile =
+        siblingPane.activeDetail?.relativePath === invalidPayload.relativePath ||
+        siblingPane.activeInvalidNom?.relativePath === invalidPayload.relativePath;
+    if (!sameFile) {
+        return;
+    }
+    if (isPaneNomDirty(runtime, siblingPane)) {
+        controllers.reactive.showExternalChangeBanner(
+            siblingPaneId,
+            "This document was updated in the other pane. Unsaved local edits are preserved.",
+            {
+                deleted: false,
+                documentId: null,
+                relativePath: invalidPayload.relativePath,
+            }
+        );
+        return;
+    }
+    siblingPane.activeDetail = null;
+    siblingPane.draftDocument = null;
+    siblingPane.draftTitle = null;
+    siblingPane.inlineTarget = null;
+    siblingPane.inlineOriginDocument = null;
+    siblingPane.inlineAutoSaved = false;
+    siblingPane.activeInvalidNom = invalidPayload;
+    siblingPane.activeNomDiagnostic = invalidPayload.diagnostic;
+    siblingPane.rawMode = true;
+    const siblingTab = getActiveTab(runtime.state.workspace, siblingPaneId);
+    if (siblingTab !== null) {
+        siblingTab.documentId = null;
+        siblingTab.vaultFilePath = invalidPayload.relativePath;
+        siblingTab.highlightedBlockId = null;
+    }
+    controllers.reactive.hideExternalChangeBanner(siblingPaneId);
+    controllers.renderer.renderActiveWorkspace(siblingPaneId, { syncRawText: true });
+}
+
+/**
+ * Updates the sibling split pane when both panes show the same raw text vault file saved in `sourcePane`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} sourcePane Pane that persisted the save.
+ * @param {{ content: string, relativePath: string, sizeBytes: number }} saved Saved raw text file DTO.
+ */
+function syncSiblingPaneAfterRawTextSave(runtime, controllers, sourcePane, saved) {
+    if (!runtime.state.workspace.split) {
+        return;
+    }
+    const siblingPaneId = sourcePane.paneId === "left" ? "right" : "left";
+    const siblingPane = runtime.getPane(siblingPaneId);
+    if (
+        siblingPane.activeVaultFile?.kind !== "raw_text" ||
+        siblingPane.activeVaultFile.relativePath !== saved.relativePath
+    ) {
+        return;
+    }
+    if (siblingPane.rawTextEditor?.isDirty()) {
+        controllers.reactive.showExternalChangeBanner(
+            siblingPaneId,
+            "This file was updated in the other pane. Unsaved local edits are preserved.",
+            {
+                deleted: false,
+                documentId: null,
+                relativePath: saved.relativePath,
+            }
+        );
+        return;
+    }
+    siblingPane.activeVaultFile = {
+        ...siblingPane.activeVaultFile,
+        content: saved.content,
+        sizeBytes: saved.sizeBytes,
+    };
+    controllers.reactive.hideExternalChangeBanner(siblingPaneId);
+    controllers.renderer.renderActiveVaultFilePane(siblingPaneId);
 }
 
 /**

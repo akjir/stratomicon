@@ -33,41 +33,102 @@
             </div>
 
             <div class="titlebar-center" id="titlebar-center" data-tauri-drag-region>
-                <div class="titlebar-tabs-group" id="titlebar-tabs-group" hidden>
-                    <div class="tab-strip-container">
-                        <div class="tab-strip" id="tab-strip" role="tablist" aria-label="Open tabs"></div>
+                <div
+                    class="titlebar-pane titlebar-pane-left titlebar-pane-focused"
+                    id="titlebar-pane-left"
+                    data-viewport-pane="left"
+                    data-focused="true"
+                    data-tauri-drag-region
+                >
+                    <div class="titlebar-tabs-group" id="titlebar-tabs-group" hidden>
+                        <div class="tab-strip-container">
+                            <div class="tab-strip" id="tab-strip" data-tab-strip-pane="left" role="tablist" aria-label="Open tabs"></div>
+                            <button
+                                class="tab-add-button"
+                                id="new-tab-button"
+                                data-new-tab-pane="left"
+                                type="button"
+                                aria-label="New tab"
+                                title="New tab (Ctrl+T)"
+                            >+</button>
+                        </div>
+                    </div>
+
+                    <div class="titlebar-surface-header" id="titlebar-surface-header">
+                        <span class="titlebar-surface-title" id="titlebar-surface-title">Stratomicon</span>
+                        <div class="titlebar-plugin-slot" id="titlebar-plugin-slot"></div>
+                    </div>
+
+                    <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
+
+                    <div class="titlebar-pane-controls">
                         <button
-                            class="tab-add-button"
-                            id="new-tab-button"
+                            class="icon-btn icon-btn-sm"
+                            id="tab-list-button"
+                            data-tab-list-pane="left"
                             type="button"
-                            aria-label="New tab"
-                            title="New tab (Ctrl+T)"
-                        >+</button>
+                            aria-expanded="false"
+                            aria-haspopup="menu"
+                            aria-label="Open tabs list"
+                            title="Open tabs list"
+                            hidden
+                        >
+                            <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                                <polyline points="6 9 12 15 18 9" />
+                            </svg>
+                        </button>
                     </div>
                 </div>
 
-                <div class="titlebar-surface-header" id="titlebar-surface-header">
-                    <span class="titlebar-surface-title" id="titlebar-surface-title">Stratomicon</span>
-                    <div class="titlebar-plugin-slot" id="titlebar-plugin-slot"></div>
+                <div
+                    class="titlebar-pane titlebar-pane-right"
+                    id="titlebar-pane-right"
+                    data-viewport-pane="right"
+                    data-focused="false"
+                    data-tauri-drag-region
+                    hidden
+                >
+                    <div class="titlebar-tabs-group" id="titlebar-tabs-group-right" hidden>
+                        <div class="tab-strip-container">
+                            <div class="tab-strip" id="tab-strip-right" data-tab-strip-pane="right" role="tablist" aria-label="Right pane tabs"></div>
+                            <button
+                                class="tab-add-button"
+                                id="new-tab-button-right"
+                                data-new-tab-pane="right"
+                                type="button"
+                                aria-label="New tab in right pane"
+                                title="New tab in right pane"
+                            >+</button>
+                        </div>
+                    </div>
+
+                    <div class="titlebar-surface-header" id="titlebar-surface-header-right">
+                        <span class="titlebar-surface-title" id="titlebar-surface-title-right">Stratomicon</span>
+                        <div class="titlebar-plugin-slot" id="titlebar-plugin-slot-right"></div>
+                    </div>
+
+                    <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
+
+                    <div class="titlebar-pane-controls">
+                        <button
+                            class="icon-btn icon-btn-sm"
+                            id="tab-list-button-right"
+                            data-tab-list-pane="right"
+                            type="button"
+                            aria-expanded="false"
+                            aria-haspopup="menu"
+                            aria-label="Right pane open tabs list"
+                            title="Open tabs list"
+                            hidden
+                        >
+                            <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
+                                <polyline points="6 9 12 15 18 9" />
+                            </svg>
+                        </button>
+                    </div>
                 </div>
 
-                <div class="titlebar-drag-spacer" data-tauri-drag-region></div>
-
                 <div class="titlebar-controls" id="titlebar-controls">
-                    <button
-                        class="icon-btn icon-btn-sm"
-                        id="tab-list-button"
-                        type="button"
-                        aria-expanded="false"
-                        aria-haspopup="menu"
-                        aria-label="Open tabs list"
-                        title="Open tabs list"
-                        hidden
-                    >
-                        <svg class="ui-icon ui-icon-xs" viewBox="0 0 24 24" aria-hidden="true">
-                            <polyline points="6 9 12 15 18 9" />
-                        </svg>
-                    </button>
                     <button
                         class="icon-btn"
                         id="right-panel-toggle-button"
@@ -186,9 +247,48 @@
                 tabindex="0"
             ></div>
 
-            <!-- Region 5: Plugin-replaceable Central Viewport -->
+            <!-- Region 5: Plugin-replaceable Central Viewport (single or vertical left/right split) -->
             <main class="viewport" id="viewport" aria-label="Main viewport">
-                <div class="viewport-host" id="viewport-host"></div>
+                <div class="viewport-host" id="viewport-host">
+                    <section
+                        class="viewport-pane viewport-pane-left viewport-pane-focused"
+                        id="viewport-pane-left"
+                        data-viewport-pane="left"
+                        data-focused="true"
+                        aria-label="Primary viewport pane"
+                    >
+                        <div class="viewport-pane-host" id="viewport-pane-left-host"></div>
+                    </section>
+                    <div
+                        class="panel-resize-handle viewport-split-resize-handle"
+                        id="viewport-split-resize-handle"
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="Resize split viewports"
+                        aria-controls="viewport-pane-left viewport-pane-right"
+                        aria-valuemin="20"
+                        aria-valuemax="80"
+                        aria-valuenow="50"
+                        tabindex="0"
+                        hidden
+                    ></div>
+                    <section
+                        class="viewport-pane viewport-pane-right"
+                        id="viewport-pane-right"
+                        data-viewport-pane="right"
+                        data-focused="false"
+                        aria-label="Secondary viewport pane"
+                        hidden
+                    >
+                        <div class="viewport-pane-host" id="viewport-pane-right-host"></div>
+                    </section>
+                </div>
+                <div
+                    class="viewport-split-drop-overlay"
+                    id="viewport-split-drop-overlay"
+                    aria-hidden="true"
+                    hidden
+                ></div>
             </main>
 
             <!-- Region 3: Symmetric Right Panel -->

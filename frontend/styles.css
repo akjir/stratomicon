@@ -26,6 +26,7 @@
     --ribbon-width: 42px;
     --left-panel-width: 260px;
     --right-panel-width: 264px;
+    --viewport-split-ratio: 0.5;
     --window-controls-width: 114px;
     --radius: 8px;
     --radius-sm: 6px;
@@ -111,6 +112,17 @@ body.is-resizing-panel object {
     pointer-events: none;
 }
 
+body.is-dragging-tab {
+    cursor: grabbing !important;
+    user-select: none !important;
+}
+
+body.is-dragging-tab iframe,
+body.is-dragging-tab embed,
+body.is-dragging-tab object {
+    pointer-events: none;
+}
+
 /* Region 6: Unified Obsidian-aligned Titlebar band */
 .titlebar {
     height: var(--header-height);
@@ -147,8 +159,46 @@ body.is-resizing-panel object {
     min-width: 0;
     display: flex;
     align-items: stretch;
+    padding: 0;
+    gap: 0;
+}
+
+.titlebar-pane {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: stretch;
     padding: 0 6px;
     gap: 6px;
+    position: relative;
+}
+
+.app-shell.viewport-split .titlebar-pane-left {
+    flex: 0 0 calc(var(--viewport-split-ratio, 0.5) * 100%);
+    border-right: 1px solid var(--border);
+}
+
+.app-shell.viewport-split.window-custom-frame.right-panel-collapsed .titlebar-pane-left {
+    flex: 0 0 min(
+        calc(var(--viewport-split-ratio, 0.5) * (100% + var(--window-controls-width))),
+        calc(100% - 140px)
+    );
+}
+
+.app-shell.viewport-split .titlebar-pane-right {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.titlebar-pane-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.titlebar-pane-drop-target {
+    background: var(--accent-soft);
 }
 
 .titlebar-tabs-group {
@@ -192,6 +242,7 @@ body.is-resizing-panel object {
     display: flex;
     align-items: center;
     gap: 4px;
+    padding-right: 6px;
     flex-shrink: 0;
 }
 
@@ -306,6 +357,57 @@ body.is-resizing-panel object {
     color: var(--text);
     border-color: var(--border);
     border-bottom-color: var(--workspace-bg);
+}
+
+.app-shell.viewport-split .titlebar-pane-focused .workspace-tab-active {
+    box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.app-shell.viewport-split .titlebar-pane:not(.titlebar-pane-focused) .workspace-tab-active {
+    color: var(--text-muted);
+}
+
+.workspace-tab-dragging {
+    opacity: 0.45;
+}
+
+.workspace-tab-drop-before::before,
+.workspace-tab-drop-after::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--accent);
+    pointer-events: none;
+    z-index: 4;
+}
+
+.workspace-tab-drop-before::before {
+    left: -2px;
+}
+
+.workspace-tab-drop-after::after {
+    right: -2px;
+}
+
+.tab-drag-ghost {
+    position: fixed;
+    z-index: 1300;
+    pointer-events: none;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: var(--shadow-popover);
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .workspace-tab-button {
@@ -591,6 +693,7 @@ body.is-resizing-panel object {
 
 /* Region 5: Central Plugin-Replaceable Viewport */
 .viewport {
+    position: relative;
     flex: 1;
     min-width: 0;
     min-height: 0;
@@ -605,8 +708,83 @@ body.is-resizing-panel object {
     min-width: 0;
     min-height: 0;
     display: flex;
+    flex-direction: row;
+    overflow: hidden;
+}
+
+.viewport-pane {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
     flex-direction: column;
     overflow: hidden;
+    position: relative;
+}
+
+.viewport-pane-host {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.app-shell.viewport-split .viewport-pane-left {
+    flex: 0 0 calc(var(--viewport-split-ratio, 0.5) * 100%);
+    border-right: 1px solid var(--border);
+}
+
+.app-shell.viewport-split .viewport-pane-right {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.viewport-split-resize-handle {
+    align-self: stretch;
+}
+
+.viewport-split-resize-handle[hidden] {
+    display: none;
+}
+
+.app-shell.viewport-split .viewport-pane-focused::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: var(--accent);
+    pointer-events: none;
+    z-index: 10;
+}
+
+.viewport-split-drop-overlay {
+    position: absolute;
+    top: 6px;
+    bottom: 6px;
+    z-index: 40;
+    pointer-events: none;
+    border-radius: var(--radius);
+    border: 2px dashed var(--accent);
+    background: var(--accent-soft);
+}
+
+.viewport-split-drop-overlay[data-drop-side="left"] {
+    left: 6px;
+    right: calc(100% - (var(--viewport-split-ratio, 0.5) * 100%) + 6px);
+}
+
+.viewport-split-drop-overlay[data-drop-side="right"] {
+    left: calc((var(--viewport-split-ratio, 0.5) * 100%) + 6px);
+    right: 6px;
+}
+
+.app-shell:not(.viewport-split) .viewport-split-drop-overlay[data-drop-side="right"] {
+    left: calc(50% + 6px);
+    right: 6px;
 }
 
 .shell-empty-viewport {

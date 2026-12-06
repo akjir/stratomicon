@@ -8,10 +8,11 @@
 import { computeHeadingNumbers } from "./editor_model.js";
 import { inlineToDisplayText } from "./inline.js";
 import { isRawModeLocked } from "./raw_editor.js";
-import { collectFolderPaths, parentFolderPath } from "./workspace_model.js";
+import { collectFolderPaths, getPaneTabs, parentFolderPath } from "./workspace_model.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseContextMenuActions} AppBaseContextMenuActions
+ * @typedef {import("./workspace_model.js").AppBasePaneRuntime} AppBasePaneRuntime
  * @typedef {import("./workspace_model.js").AppBaseState} AppBaseState
  */
 
@@ -25,24 +26,67 @@ const NON_TEXT_INPUT_TYPES = new Set([
 ]);
 
 /**
- * Builds context menu items for a workspace tab.
+ * Builds context menu items for a workspace tab inside `paneId`.
+ * @param {ViewportPaneId} paneId Pane owning the right-clicked tab.
  * @param {string} tabId Target tab ID.
  * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
-export function buildTabMenuItems(tabId, context) {
+export function buildTabMenuItems(paneId, tabId, context) {
     const { actions, canRevealInExplorer, state } = context;
-    const tab = state.workspace.tabs.find((entry) => entry.id === tabId) ?? null;
+    const resolvedPaneId = paneId === "right" ? "right" : "left";
+    const paneTabs = getPaneTabs(state.workspace, resolvedPaneId);
+    const tab = paneTabs.find((entry) => entry.id === tabId) ?? null;
     /** @type {Array<ContextMenuItem>} */
     const items = [
-        { label: "Close tab", onSelect: () => actions.closeTab(tabId), shortcut: "Ctrl+W" },
         {
-            disabled: state.workspace.tabs.length <= 1,
-            label: "Close other tabs",
-            onSelect: () => actions.closeOtherTabs(tabId),
+            label: "Close tab",
+            onSelect: () => actions.closeTab(resolvedPaneId, tabId),
+            shortcut: "Ctrl+W",
         },
-        { label: "New tab", onSelect: () => actions.newTab(), shortcut: "Ctrl+T" },
+        {
+            disabled: paneTabs.length <= 1,
+            label: "Close other tabs",
+            onSelect: () => actions.closeOtherTabs(resolvedPaneId, tabId),
+        },
+        {
+            label: "New tab",
+            onSelect: () => actions.newTab(resolvedPaneId),
+            shortcut: "Ctrl+T",
+        },
+        { type: "separator" },
     ];
+
+    if (!state.workspace.split) {
+        items.push({
+            label: "Split right",
+            onSelect: () => actions.splitPane("left", tabId),
+            shortcut: "Ctrl+\\",
+        });
+        if (paneTabs.length > 1) {
+            items.push({
+                label: "Move to right pane",
+                onSelect: () => actions.moveTabToPane("left", tabId, "right"),
+            });
+        }
+    } else {
+        items.push(
+            resolvedPaneId === "left"
+                ? {
+                      label: "Move to right pane",
+                      onSelect: () => actions.moveTabToPane("left", tabId, "right"),
+                  }
+                : {
+                      label: "Move to left pane",
+                      onSelect: () => actions.moveTabToPane("right", tabId, "left"),
+                  },
+            {
+                label: "Close pane",
+                onSelect: () => actions.closeSplitPane(resolvedPaneId),
+            }
+        );
+    }
+
     if (tab?.documentId) {
         const summary = state.documentLookup.get(tab.documentId) ?? null;
         const relativePath = summary?.relativePath ?? null;
@@ -90,7 +134,7 @@ export function buildTabMenuItems(tabId, context) {
 /**
  * Resolves context-sensitive menu items for a right-clicked DOM node inside `app-base`.
  * @param {EventTarget | Node | null} targetNode Event target node.
- * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, isRawDirty?: boolean, selectedText?: string, state: AppBaseState }} context Active workspace state and action callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, canRevealInExplorer?: boolean, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state: AppBaseState }} context Active workspace state and action callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 export function resolveContextMenuItems(targetNode, context) {
@@ -137,7 +181,7 @@ export function resolveContextMenuItems(targetNode, context) {
             (node) =>
                 node.classList?.contains("nom-link") && Boolean(node.dataset?.linkTargetId)
         );
-        if (!context.state.editMode) {
+        if (!context.pane.editMode) {
             return buildReadOnlyBlockMenuItems(
                 blockElement.dataset.blockId,
                 linkElement,
@@ -161,13 +205,13 @@ export function resolveContextMenuItems(targetNode, context) {
 /**
  * Builds context menu items for one building block card in Edit mode.
  * @param {string} blockId Target block ID.
- * @param {{ actions: AppBaseContextMenuActions, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 function buildBlockMenuItems(blockId, context) {
-    const { actions, state } = context;
+    const { actions, pane, paneId } = context;
     const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
-    const activeDocument = state.draftDocument ?? state.activeDetail?.document ?? null;
+    const activeDocument = pane.draftDocument ?? pane.activeDetail?.document ?? null;
     if (activeDocument === null) {
         return buildWorkspaceMenuItems(context);
     }
@@ -192,7 +236,7 @@ function buildBlockMenuItems(blockId, context) {
     items.push(
         {
             label: "Edit block",
-            onSelect: () => actions.startInlineBlock(blockId),
+            onSelect: () => actions.startInlineBlock(blockId, paneId),
         },
         {
             label: "Copy block link",
@@ -202,26 +246,26 @@ function buildBlockMenuItems(blockId, context) {
         {
             disabled: blockIndex === 0,
             label: "Move up",
-            onSelect: () => actions.moveBlock(blockIndex, -1),
+            onSelect: () => actions.moveBlock(blockIndex, -1, paneId),
         },
         {
             disabled: blockIndex === totalBlocks - 1,
             label: "Move down",
-            onSelect: () => actions.moveBlock(blockIndex, 1),
+            onSelect: () => actions.moveBlock(blockIndex, 1, paneId),
         },
         {
             label: "Duplicate block",
-            onSelect: () => actions.duplicateBlock(blockIndex),
+            onSelect: () => actions.duplicateBlock(blockIndex, paneId),
         },
         {
             label: "Add heading below",
-            onSelect: () => actions.addBlock("heading", blockIndex),
+            onSelect: () => actions.addBlock("heading", blockIndex, paneId),
         },
         { type: "separator" },
         {
             danger: true,
             label: "Remove block",
-            onSelect: () => actions.removeBlock(blockIndex),
+            onSelect: () => actions.removeBlock(blockIndex, paneId),
         }
     );
     return items;
@@ -242,6 +286,10 @@ function buildFileMenuItems(documentId, context) {
     const items = [
         { label: "Open", onSelect: () => actions.openDocument(documentId, false) },
         { label: "Open in new tab", onSelect: () => actions.openDocument(documentId, true) },
+        {
+            label: "Open to the right",
+            onSelect: () => actions.openDocument(documentId, true, "right"),
+        },
         { type: "separator" },
         {
             disabled: relativePath === null,
@@ -297,7 +345,7 @@ function buildFolderMenuItems(folderPath, context) {
  * Builds inline formatting and selection context menu items for text inputs and textareas.
  * Read-only fields omit formatting controls and expose only copy and select-all actions.
  * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Target text field.
- * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, selectedText?: string, state?: AppBaseState }} context Action callbacks and selection text.
+ * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state?: AppBaseState }} context Action callbacks and selection text.
  * @returns {Array<ContextMenuItem>}
  */
 function buildInputMenuItems(inputElement, context) {
@@ -317,7 +365,10 @@ function buildInputMenuItems(inputElement, context) {
             }
         },
     };
-    if (inputElement.id === "raw-nom-editor") {
+    if (
+        inputElement.classList?.contains("raw-nom-editor") ||
+        inputElement.id === "raw-nom-editor"
+    ) {
         return buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, context);
     }
     if (isReadOnlyInput(inputElement)) {
@@ -383,12 +434,12 @@ function buildInputMenuItems(inputElement, context) {
  * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Raw `.nom` textarea element.
  * @param {ContextMenuItem} selectAllItem Reusable select-all menu item.
  * @param {string} selectedText Currently selected text inside the editor.
- * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, state?: AppBaseState }} context Workspace context.
+ * @param {{ actions: AppBaseContextMenuActions, isRawDirty?: boolean, pane: AppBasePaneRuntime, paneId: ViewportPaneId }} context Workspace context.
  * @returns {Array<ContextMenuItem>}
  */
 function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, context) {
-    const { actions, state } = context;
-    const hasDiagnostic = Boolean(state?.activeNomDiagnostic);
+    const { actions, pane, paneId } = context;
+    const hasDiagnostic = Boolean(pane?.activeNomDiagnostic);
     if (isReadOnlyInput(inputElement)) {
         /** @type {Array<ContextMenuItem>} */
         const readOnlyItems = [
@@ -405,7 +456,7 @@ function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, cont
                 { type: "separator" },
                 {
                     label: "Go to error",
-                    onSelect: () => actions.jumpToRawError(),
+                    onSelect: () => actions.jumpToRawError(paneId),
                 }
             );
         }
@@ -418,24 +469,24 @@ function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, cont
         {
             disabled: !isDirty,
             label: "Save",
-            onSelect: () => actions.saveRawDocument(),
+            onSelect: () => actions.saveRawDocument(paneId),
             shortcut: "Ctrl+S",
         },
         {
             label: "Format .nom",
-            onSelect: () => actions.formatRawSource(),
+            onSelect: () => actions.formatRawSource(paneId),
             shortcut: "Shift+Alt+F",
         },
         {
             disabled: !isDirty,
             label: "Revert changes",
-            onSelect: () => actions.revertRawDocument(),
+            onSelect: () => actions.revertRawDocument(paneId),
         },
     ];
     if (hasDiagnostic) {
         editItems.push({
             label: "Go to error",
-            onSelect: () => actions.jumpToRawError(),
+            onSelect: () => actions.jumpToRawError(paneId),
         });
     }
     editItems.push({ type: "separator" });
@@ -461,13 +512,13 @@ function buildRawEditorMenuItems(inputElement, selectAllItem, selectedText, cont
  * Builds read-only copy and navigation context menu items for a building block in Display mode.
  * @param {string} blockId Target block ID.
  * @param {HTMLElement | null} linkElement Clicked `.nom-link` ancestor, if any.
- * @param {{ actions: AppBaseContextMenuActions, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
-    const { actions, state } = context;
+    const { actions, pane, paneId, state } = context;
     const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
-    const activeDocument = state.activeDetail?.document ?? state.draftDocument ?? null;
+    const activeDocument = pane.activeDetail?.document ?? pane.draftDocument ?? null;
     if (activeDocument === null) {
         return buildWorkspaceMenuItems(context);
     }
@@ -504,7 +555,7 @@ function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
         if (targetId.length > 0) {
             items.push({
                 label: "Open link",
-                onSelect: () => actions.navigateLink(targetId, targetBlockId),
+                onSelect: () => actions.navigateLink(targetId, targetBlockId, paneId),
             });
         }
     }
@@ -518,13 +569,13 @@ function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
         { type: "separator" },
         {
             label: "Switch to Edit mode",
-            onSelect: () => actions.setEditMode(true),
+            onSelect: () => actions.setEditMode(true, paneId),
         },
         {
-            checked: state.rawMode,
-            disabled: isRawModeLocked(state),
+            checked: pane.rawMode,
+            disabled: isRawModeLocked(pane),
             label: "Raw .nom view",
-            onSelect: () => actions.setRawMode(!state.rawMode),
+            onSelect: () => actions.setRawMode(!pane.rawMode, paneId),
         }
     );
     return items;
@@ -568,6 +619,10 @@ function buildVaultFileMenuItems(relativePath, context) {
     const items = [
         { label: "Open", onSelect: () => actions.openVaultFile(relativePath, false) },
         { label: "Open in new tab", onSelect: () => actions.openVaultFile(relativePath, true) },
+        {
+            label: "Open to the right",
+            onSelect: () => actions.openVaultFile(relativePath, true, "right"),
+        },
         { type: "separator" },
         {
             label: "Rename",
@@ -590,11 +645,11 @@ function buildVaultFileMenuItems(relativePath, context) {
 
 /**
  * Builds general workspace context menu items for clicks outside specific items.
- * @param {{ actions: AppBaseContextMenuActions, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
+ * @param {{ actions: AppBaseContextMenuActions, pane: AppBasePaneRuntime, paneId: ViewportPaneId, selectedText?: string, state: AppBaseState }} context Workspace state and callbacks.
  * @returns {Array<ContextMenuItem>}
  */
 function buildWorkspaceMenuItems(context) {
-    const { actions, state } = context;
+    const { actions, pane, paneId } = context;
     const selectedText = typeof context.selectedText === "string" ? context.selectedText : "";
     /** @type {Array<ContextMenuItem>} */
     const items = [];
@@ -611,37 +666,37 @@ function buildWorkspaceMenuItems(context) {
     items.push(
         { label: "New empty file", onSelect: () => actions.createEmptyFile("") },
         { label: "New folder", onSelect: () => actions.openFolderDrawer("") },
-        { label: "New tab", onSelect: () => actions.newTab(), shortcut: "Ctrl+T" },
+        { label: "New tab", onSelect: () => actions.newTab(paneId), shortcut: "Ctrl+T" },
         { label: "Go to file", onSelect: () => actions.openQuickSwitcher(), shortcut: "Ctrl+O" }
     );
-    const hasNomFile = state.activeDetail !== null || state.activeInvalidNom !== null;
+    const hasNomFile = pane.activeDetail !== null || pane.activeInvalidNom !== null;
     if (hasNomFile) {
-        const rawLocked = isRawModeLocked(state);
+        const rawLocked = isRawModeLocked(pane);
         items.push({ type: "separator" });
-        if (state.activeDetail !== null && state.editMode && !state.rawMode) {
+        if (pane.activeDetail !== null && pane.editMode && !pane.rawMode) {
             items.push({
                 label: "Add heading",
-                onSelect: () => actions.addBlock("heading", null),
+                onSelect: () => actions.addBlock("heading", null, paneId),
             });
         }
         items.push(
             {
-                checked: !state.editMode,
-                disabled: !state.editMode,
+                checked: !pane.editMode,
+                disabled: !pane.editMode,
                 label: "Display mode",
-                onSelect: () => actions.setEditMode(false),
+                onSelect: () => actions.setEditMode(false, paneId),
             },
             {
-                checked: state.editMode,
-                disabled: state.editMode,
+                checked: pane.editMode,
+                disabled: pane.editMode,
                 label: "Edit mode",
-                onSelect: () => actions.setEditMode(true),
+                onSelect: () => actions.setEditMode(true, paneId),
             },
             {
-                checked: state.rawMode || rawLocked,
+                checked: pane.rawMode || rawLocked,
                 disabled: rawLocked,
                 label: "Raw .nom view",
-                onSelect: () => actions.setRawMode(!state.rawMode),
+                onSelect: () => actions.setRawMode(!pane.rawMode, paneId),
             }
         );
     }
@@ -731,7 +786,8 @@ function formatBlockDisplayText(block, documentLookup, headingNumber) {
 function isPlainFilenameOrPathInput(inputElement) {
     if (
         inputElement.classList?.contains("inline-title-input") ||
-        inputElement.classList?.contains("tree-rename-input")
+        inputElement.classList?.contains("tree-rename-input") ||
+        inputElement.classList?.contains("move-path-input")
     ) {
         return true;
     }

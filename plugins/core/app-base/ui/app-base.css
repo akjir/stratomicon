@@ -384,7 +384,9 @@ body.is-dragging-file {
 }
 
 .view-header-left,
+.view-header-end,
 .view-header-right,
+.view-header-pane-actions,
 .history-nav-group,
 .add-block-bar,
 .move-form,
@@ -394,6 +396,16 @@ body.is-dragging-file {
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
+}
+
+.view-header-pane-actions {
+    gap: 2px;
+    flex-shrink: 0;
+}
+
+.view-header-right:not([hidden]) + .view-header-pane-actions {
+    padding-left: 6px;
+    border-left: 1px solid var(--border-subtle);
 }
 
 .view-header-left {
@@ -592,8 +604,8 @@ body.is-dragging-file {
     min-height: 0;
 }
 
-.workspace-scroll-fill #raw-pane,
-.workspace-scroll-fill #raw-text-file-pane,
+.workspace-scroll-fill .raw-pane,
+.workspace-scroll-fill .raw-text-file-pane,
 .workspace-scroll-fill .raw-text-view {
     flex: 1 0 auto;
     min-height: 0;

@@ -311,8 +311,9 @@ export async function activate(context) {
         shell.registerViewport({
             default: false,
             id: VIEWPORT_ID,
-            mount: viewerController.mount,
+            mount: ({ container }) => viewerController.mount(container),
             order: 90,
+            splittable: false,
             tabs: false,
             title: "Diagnostic logs",
         })

@@ -23,6 +23,8 @@ const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "theme:changed",
     "vault:opened",
     "viewport:changed",
+    "viewport:focus-changed",
+    "viewport:split-changed",
 ]);
 
 /**

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure DOM-free Obsidian-style tab, navigation history, and hierarchical vault file tree model.
+ * Pure DOM-free dual-pane tab, navigation history, and hierarchical vault file tree model.
  */
 
 import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_helpers.js";
@@ -23,8 +23,19 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
 /**
  * @typedef {{
  *   activeTabId: string,
- *   nextTabNumber: number,
  *   tabs: Array<WorkspaceTab>,
+ * }} WorkspaceTabPane
+ */
+
+/**
+ * @typedef {{
+ *   focusedPaneId: ViewportPaneId,
+ *   nextTabNumber: number,
+ *   panes: {
+ *     left: WorkspaceTabPane,
+ *     right: WorkspaceTabPane,
+ *   },
+ *   split: boolean,
  * }} WorkspaceTabState
  */
 
@@ -71,34 +82,82 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
 
 /**
  * @typedef {{
- *   addBlock: (blockType: string, insertAfterIndex: number | null) => void,
+ *   activeDetail: DocumentDetail | null,
+ *   activeInvalidNom: OpenedInvalidNomFile | null,
+ *   activeNomDiagnostic: NomDiagnostic | null,
+ *   activePluginHost: { dispose: () => void } | null,
+ *   activeVaultFile: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null,
+ *   autoSaveTimerId: ReturnType<typeof setTimeout> | null,
+ *   blockDragController: {
+ *     beginDrag: (event: PointerEvent, dragOptions: { blockIndex: number, cardElement: HTMLElement, containerElement: HTMLElement, onReorder: (sourceIndex: number, destinationIndex: number) => void }) => void,
+ *     cancel: () => void,
+ *     dispose: () => void,
+ *     isDragging: () => boolean,
+ *   } | null,
+ *   container: HTMLElement | null,
+ *   disposers: Array<() => void>,
+ *   draftDocument: NomDocument | null,
+ *   draftTitle: string | null,
+ *   editMode: boolean,
+ *   externalChangeConflict: { deleted?: boolean, documentId?: string | null, message?: string, relativePath?: string } | null,
+ *   highlightedBlockId: string | null,
+ *   inlineAutoSaved: boolean,
+ *   inlineBlurState: {
+ *     pendingTask: {
+ *       commitAction: () => void,
+ *       editorRoot: HTMLElement,
+ *       sourceTarget: EventTarget | null,
+ *       targetReference: AppBaseInlineTarget | null,
+ *     } | null,
+ *     pendingTimerId: ReturnType<typeof setTimeout> | null,
+ *   },
+ *   inlineOriginDocument: NomDocument | null,
+ *   inlineTarget: AppBaseInlineTarget | null,
+ *   isCommittingInline: boolean,
+ *   lastSavedRawSource: string,
+ *   paneId: ViewportPaneId,
+ *   rawLineNumbersCache: { activeLine: number, errorEndLine: number, errorStartLine: number, lineCount: number },
+ *   rawMode: boolean,
+ *   rawTextEditor: { getContent: () => string, isDirty: () => boolean, markSaved: (savedContent: string, savedSizeBytes?: number) => void, textarea: HTMLTextAreaElement } | null,
+ *   rawValidationSeq: number,
+ *   rawValidationTimerId: ReturnType<typeof setTimeout> | null,
+ *   viewport: Record<string, any> | null,
+ * }} AppBasePaneRuntime
+ */
+
+/**
+ * @typedef {{
+ *   addBlock: (blockType: string, insertAfterIndex: number | null, paneId?: ViewportPaneId) => void,
  *   applyInlineFormat: (inputElement: HTMLInputElement | HTMLTextAreaElement, formatKind: "bold" | "code" | "italic" | "link") => boolean,
- *   closeOtherTabs: (keepTabId: string) => void,
- *   closeTab: (tabId: string) => void,
+ *   closeOtherTabs: (paneId: ViewportPaneId, keepTabId: string) => void,
+ *   closeSplitPane: (paneId: ViewportPaneId) => void,
+ *   closeTab: (paneId: ViewportPaneId, tabId: string) => void,
  *   copyInterlink: (token: string) => void,
  *   copyText: (text: string, label?: string) => void,
  *   createEmptyFile: (folderPath: string) => void,
  *   deleteDocument: (documentId: string) => void,
- *   duplicateBlock: (blockIndex: number) => void,
- *   formatRawSource: () => void,
- *   jumpToRawError: () => void,
- *   moveBlock: (blockIndex: number, delta: number) => void,
- *   navigateLink: (targetId: string, blockId: string | null) => void,
- *   newTab: () => void,
+ *   duplicateBlock: (blockIndex: number, paneId?: ViewportPaneId) => void,
+ *   formatRawSource: (paneId?: ViewportPaneId) => void,
+ *   jumpToRawError: (paneId?: ViewportPaneId) => void,
+ *   moveBlock: (blockIndex: number, delta: number, paneId?: ViewportPaneId) => void,
+ *   moveTabToPane: (sourcePaneId: ViewportPaneId, tabId: string, targetPaneId: ViewportPaneId) => void,
+ *   navigateLink: (targetId: string, blockId: string | null, paneId?: ViewportPaneId) => void,
+ *   newTab: (paneId?: ViewportPaneId) => void,
  *   openCreateDrawer: (preset: string, folderPath?: string) => void,
- *   openDocument: (documentId: string, inNewTab: boolean) => void,
+ *   openDocument: (documentId: string, inNewTab: boolean, paneId?: ViewportPaneId) => void,
  *   openEditorSettings: () => void,
  *   openFolderDrawer: (folderPath: string) => void,
  *   openQuickSwitcher: () => void,
- *   openVaultFile: (relativePath: string, inNewTab: boolean) => void,
+ *   openVaultFile: (relativePath: string, inNewTab: boolean, paneId?: ViewportPaneId) => void,
  *   rebuildIndex: () => void,
- *   removeBlock: (blockIndex: number) => void,
+ *   removeBlock: (blockIndex: number, paneId?: ViewportPaneId) => void,
  *   revealInExplorer: (relativePath: string) => void,
- *   revertRawDocument: () => void,
- *   saveRawDocument: () => void,
- *   setEditMode: (editMode: boolean) => void,
- *   setRawMode: (rawMode: boolean) => void,
- *   startInlineBlock: (blockId: string) => void,
+ *   revertRawDocument: (paneId?: ViewportPaneId) => void,
+ *   saveRawDocument: (paneId?: ViewportPaneId) => void,
+ *   setEditMode: (editMode: boolean, paneId?: ViewportPaneId) => void,
+ *   setRawMode: (rawMode: boolean, paneId?: ViewportPaneId) => void,
+ *   splitPane: (sourcePaneId: ViewportPaneId, tabId?: string | null) => void,
+ *   startInlineBlock: (blockId: string, paneId?: ViewportPaneId) => void,
  *   startInlineFileRename: (relativePath: string) => void,
  *   startInlineFolderRename: (folderPath: string) => void,
  *   toggleCollapseAllFolders: () => void,
@@ -134,31 +193,15 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
 
 /**
  * @typedef {{
- *   activeDetail: DocumentDetail | null,
- *   activeInvalidNom: OpenedInvalidNomFile | null,
- *   activeNomDiagnostic: NomDiagnostic | null,
- *   activePluginHost: { dispose: () => void } | null,
- *   activeVaultFile: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null,
  *   allDocuments: Array<DocumentSummary>,
- *   autoSaveTimerId: ReturnType<typeof setTimeout> | null,
  *   backlinksFilter: string,
  *   collapsedFolders: Set<string>,
  *   documentLookup: Map<string, DocumentSummary>,
- *   draftDocument: NomDocument | null,
- *   draftTitle: string | null,
- *   editMode: boolean,
  *   editorConfig: import("./raw_editor_editing.js").EditorConfig,
- *   externalChangeConflict: { deleted?: boolean, documentId?: string, message?: string, relativePath?: string } | null,
  *   fileTree: VaultTreeRoot,
  *   filterKind: string,
- *   highlightedBlockId: string | null,
  *   inFlightSavePromise: Promise<unknown> | null,
- *   inlineAutoSaved: boolean,
- *   inlineOriginDocument: NomDocument | null,
- *   inlineTarget: AppBaseInlineTarget | null,
- *   isCommittingInline: boolean,
  *   isCommittingRename: boolean,
- *   lastSavedRawSource: string,
  *   outgoingFilter: string,
  *   outlineFilter: string,
  *   pendingActiveDocRefresh: boolean,
@@ -167,11 +210,6 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   quickSwitcherCandidates: Array<DocumentSummary>,
  *   quickSwitcherIndex: number,
  *   quickSwitcherOpen: boolean,
- *   rawLineNumbersCache: { activeLine: number, errorEndLine: number, errorStartLine: number, lineCount: number },
- *   rawMode: boolean,
- *   rawTextEditor: { getContent: () => string, isDirty: () => boolean, markSaved: (savedContent: string, savedSizeBytes?: number) => void, textarea: HTMLTextAreaElement } | null,
- *   rawValidationSeq: number,
- *   rawValidationTimerId: ReturnType<typeof setTimeout> | null,
  *   reactiveRefreshTimerId: ReturnType<typeof setTimeout> | null,
  *   renamingFilePath: string | null,
  *   renamingFolderPath: string | null,
@@ -195,12 +233,6 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *     isOpen: () => boolean,
  *     registerField: (inputElement: HTMLInputElement | HTMLTextAreaElement, onValueChange: (nextValue: string) => void) => void,
  *   },
- *   blockDragController: {
- *     beginDrag: (event: PointerEvent, dragOptions: { blockIndex: number, cardElement: HTMLElement, containerElement: HTMLElement, onReorder: (sourceIndex: number, destinationIndex: number) => void }) => void,
- *     cancel: () => void,
- *     dispose: () => void,
- *     isDragging: () => boolean,
- *   } | null,
  *   configApi: Readonly<PluginConfigApi> | null,
  *   contextMenuActions: AppBaseContextMenuActions | null,
  *   disposed: boolean,
@@ -215,21 +247,23 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *     shouldSuppressClick: () => boolean,
  *   } | null,
  *   filesApi: Readonly<PluginFilesApi> | null,
+ *   getFocusedPane: () => AppBasePaneRuntime,
+ *   getMountedPanes: () => Array<AppBasePaneRuntime>,
+ *   getPane: (paneId?: ViewportPaneId | null) => AppBasePaneRuntime,
+ *   getVisiblePanes: () => Array<AppBasePaneRuntime>,
  *   globalObject: StratomiconGlobalObject,
  *   importPluginModule: (url: string) => Promise<unknown>,
- *   inlineBlurState: {
- *     pendingTask: {
- *       commitAction: () => void,
- *       editorRoot: HTMLElement,
- *       sourceTarget: EventTarget | null,
- *       targetReference: AppBaseInlineTarget | null,
- *     } | null,
- *     pendingTimerId: ReturnType<typeof setTimeout> | null,
+ *   ownedContainers: Set<HTMLElement>,
+ *   panes: {
+ *     left: AppBasePaneRuntime,
+ *     right: AppBasePaneRuntime,
+ *   },
+ *   pluginId: string,
+ *   pointerState: {
  *     pointerDown: boolean,
  *     pointerDownTarget: EventTarget | null,
  *   },
- *   ownedContainers: Set<HTMLElement>,
- *   pluginId: string,
+ *   resolvePaneForNode: (node: EventTarget | Node | null | undefined) => AppBasePaneRuntime,
  *   shell: ShellPluginApi,
  *   state: AppBaseState,
  *   transport: Readonly<ScopedPluginTransport>,
@@ -249,7 +283,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   createEmptyFileInFolder: (folderPath?: string) => Promise<void>,
  *   createFolderPath: (rawFolderPath: string) => Promise<void>,
  *   handleCreateDocumentSubmit: (event: SubmitEvent) => Promise<void>,
- *   handleMoveDocumentSubmit: (event: SubmitEvent) => Promise<void>,
+ *   handleMoveDocumentSubmit: (event: SubmitEvent, paneId?: ViewportPaneId) => Promise<void>,
  *   moveFileToFolder: (sourceRelativePath: string, targetFolderPath: string) => Promise<boolean>,
  *   moveVaultFileToPath: (oldRelativePath: string, newRelativePath: string, options?: { actionVerb?: string }) => Promise<boolean>,
  *   openCreateDrawer: (templatePreset?: string, folderPrefix?: string) => void,
@@ -259,7 +293,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   renameVaultFolder: (oldFolderPath: string, newFolderName: string, options?: { keepRenameOnError?: boolean }) => Promise<boolean>,
  *   renderFileTree: () => void,
  *   revealFileInExplorer: (relativePath: string) => Promise<void>,
- *   scrollToBlock: (blockId: string) => void,
+ *   scrollToBlock: (blockId: string, paneId?: ViewportPaneId) => void,
  *   startInlineFileRename: (relativePath: string) => void,
  *   startInlineFolderRename: (folderPath: string) => void,
  *   syncRightPanelViews: () => void,
@@ -271,43 +305,47 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
 
 /**
  * @typedef {{
- *   cancelInlineEdit: () => void,
- *   clearPendingInlineBlur: () => void,
- *   commitInlineEdit: () => Promise<boolean>,
- *   commitInlineTags: (rawTags: string, fromBlur?: boolean) => Promise<void>,
+ *   cancelInlineEdit: (paneId?: ViewportPaneId) => void,
+ *   clearPendingInlineBlur: (paneId?: ViewportPaneId | "all") => void,
+ *   commitInlineEdit: (paneId?: ViewportPaneId) => Promise<boolean>,
+ *   commitInlineTags: (rawTags: string, fromBlur?: boolean, paneId?: ViewportPaneId) => Promise<void>,
  *   handleCapturePointerDown: (event: MouseEvent) => void,
  *   handleCapturePointerUp: () => void,
- *   handleDisplayAddBlock: (blockType: string, insertAfterIndex?: number | null) => Promise<void>,
- *   handleInlineFocusOut: (editorRoot: HTMLElement, event: FocusEvent, commitAction: () => void) => void,
- *   handleQuickDuplicateBlock: (blockIndex: number) => Promise<void>,
- *   handleQuickMoveBlock: (blockIndex: number, delta: number) => Promise<void>,
- *   handleQuickRemoveBlock: (blockIndex: number) => Promise<void>,
- *   handleQuickRemoveTag: (tagToRemove: string) => Promise<void>,
- *   handleToggleChecklist: (blockIndex: number, itemIndex: number) => Promise<void>,
- *   startInlineEdit: (nextTarget: AppBaseInlineTarget) => Promise<void>,
+ *   handleDisplayAddBlock: (blockType: string, insertAfterIndex?: number | null, paneId?: ViewportPaneId) => Promise<void>,
+ *   handleInlineFocusOut: (editorRoot: HTMLElement, event: FocusEvent, commitAction: () => void, paneId?: ViewportPaneId) => void,
+ *   handleQuickDuplicateBlock: (blockIndex: number, paneId?: ViewportPaneId) => Promise<void>,
+ *   handleQuickMoveBlock: (blockIndex: number, delta: number, paneId?: ViewportPaneId) => Promise<void>,
+ *   handleQuickRemoveBlock: (blockIndex: number, paneId?: ViewportPaneId) => Promise<void>,
+ *   handleQuickRemoveTag: (tagToRemove: string, paneId?: ViewportPaneId) => Promise<void>,
+ *   handleToggleChecklist: (blockIndex: number, itemIndex: number, paneId?: ViewportPaneId) => Promise<void>,
+ *   startInlineEdit: (nextTarget: AppBaseInlineTarget, paneId?: ViewportPaneId) => Promise<void>,
  * }} AppBaseInlineController
  */
 
 /**
  * @typedef {{
  *   deleteDocumentById: (targetId: string) => Promise<void>,
- *   handleCloseOtherTabs: (keepTabId: string) => Promise<void>,
- *   handleCloseTab: (tabId: string) => Promise<void>,
- *   handleNavigateHistory: (delta: number) => Promise<void>,
- *   handleNavigateLink: (targetId: string, blockId: string | null) => void,
- *   handleNewEmptyTab: () => Promise<void>,
- *   handleToggleAlwaysOpenExternally: (extension: string, enabled: boolean, checkboxElement: HTMLInputElement) => Promise<void>,
- *   loadActiveTabFromBackend: (announceBlock?: boolean) => Promise<void>,
- *   loadVaultFileIntoActiveTab: (relativePath: string) => Promise<void>,
- *   openDocumentById: (documentId: string, blockId?: string | null, openOptions?: { announceBlock?: boolean, inNewTab?: boolean }) => Promise<void>,
+ *   handleActivateTab: (paneId: ViewportPaneId, tabId: string) => Promise<void>,
+ *   handleCloseOtherTabs: (paneId: ViewportPaneId, keepTabId: string) => Promise<void>,
+ *   handleCloseSplitPane: (paneId: ViewportPaneId) => Promise<void>,
+ *   handleCloseTab: (paneId: ViewportPaneId, tabId: string) => Promise<void>,
+ *   handleMoveTab: (moveRequest: ShellTabMoveRequest) => Promise<void>,
+ *   handleNavigateHistory: (delta: number, paneId?: ViewportPaneId) => Promise<void>,
+ *   handleNavigateLink: (targetId: string, blockId: string | null, paneId?: ViewportPaneId) => void,
+ *   handleNewEmptyTab: (paneId?: ViewportPaneId) => Promise<void>,
+ *   handleSplitPane: (sourcePaneId?: ViewportPaneId, sourceTabId?: string | null) => Promise<void>,
+ *   handleToggleAlwaysOpenExternally: (extension: string, enabled: boolean, checkboxElement: HTMLInputElement, paneId?: ViewportPaneId) => Promise<void>,
+ *   loadActiveTabFromBackend: (paneId?: ViewportPaneId, announceBlock?: boolean) => Promise<void>,
+ *   loadVaultFileIntoActiveTab: (relativePath: string, paneId?: ViewportPaneId) => Promise<void>,
+ *   openDocumentById: (documentId: string, blockId?: string | null, openOptions?: { announceBlock?: boolean, inNewTab?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
  *   openExternalVaultFile: (relativePath: string) => Promise<void>,
- *   openVaultFileByPath: (relativePath: string, openOptions?: { inNewTab?: boolean }) => Promise<void>,
+ *   openVaultFileByPath: (relativePath: string, openOptions?: { inNewTab?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
  *   pushTabsToShell: () => void,
- *   refreshHistoryButtons: () => void,
- *   setEditMode: (nextEditMode: boolean) => Promise<void>,
- *   setRawMode: (nextRawMode: boolean) => Promise<void>,
- *   toggleEditMode: () => Promise<void>,
- *   toggleRawMode: () => Promise<void>,
+ *   refreshHistoryButtons: (paneId?: ViewportPaneId) => void,
+ *   setEditMode: (nextEditMode: boolean, paneId?: ViewportPaneId) => Promise<void>,
+ *   setRawMode: (nextRawMode: boolean, paneId?: ViewportPaneId) => Promise<void>,
+ *   toggleEditMode: (paneId?: ViewportPaneId) => Promise<void>,
+ *   toggleRawMode: (paneId?: ViewportPaneId) => Promise<void>,
  * }} AppBaseNavigationController
  */
 
@@ -315,49 +353,51 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  * @typedef {{
  *   applyVaultSnapshot: (snapshot: VaultSnapshot | null | undefined) => Promise<void>,
  *   clearReactiveRefreshTimer: () => void,
- *   hideExternalChangeBanner: () => void,
+ *   hideExternalChangeBanner: (paneId?: ViewportPaneId | "all") => void,
  *   registerCoreEventHandlers: (disposers: Array<() => void>) => void,
- *   reloadActiveDocumentFromDisk: (reloadOptions?: { force?: boolean }) => Promise<void>,
- *   reloadActiveVaultFileFromDisk: (reloadOptions?: { force?: boolean }) => Promise<void>,
+ *   reloadActiveDocumentFromDisk: (reloadOptions?: { force?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
+ *   reloadActiveVaultFileFromDisk: (reloadOptions?: { force?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
+ *   showExternalChangeBanner: (paneId: ViewportPaneId, message: string, conflictInfo: { deleted?: boolean, documentId?: string | null, message?: string, relativePath?: string }) => void,
  * }} AppBaseReactiveController
  */
 
 /**
  * @typedef {{
- *   disposeActivePluginHost: () => void,
- *   renderActiveVaultFilePane: () => void,
- *   renderActiveWorkspace: (optionsObject?: { focusInlineTarget?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
- *   syncDocumentChrome: (syncRawText?: boolean) => void,
+ *   disposeActivePluginHost: (paneId?: ViewportPaneId | "all") => void,
+ *   renderActiveVaultFilePane: (paneId?: ViewportPaneId) => void,
+ *   renderActiveWorkspace: (paneId?: ViewportPaneId, optionsObject?: { focusInlineTarget?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
+ *   syncDocumentChrome: (paneId?: ViewportPaneId, syncRawText?: boolean) => void,
  * }} AppBaseRendererController
  */
 
 /**
  * @typedef {{
  *   applyEditorConfig: (rawSection: Record<string, unknown> | null | undefined) => void,
- *   clearAutoSaveTimer: () => void,
- *   clearRawError: () => void,
- *   clearRawValidationTimer: () => void,
- *   commitTitleRename: () => Promise<boolean>,
- *   ensureActiveChangesSaved: () => Promise<boolean>,
- *   flushPendingAutoSave: () => Promise<void>,
- *   formatRawBuffer: () => boolean,
- *   getActiveDocumentTitle: () => string,
- *   isRawDirty: () => boolean,
- *   isStructuredDirty: () => boolean,
- *   isTitleDirty: () => boolean,
- *   jumpToRawError: () => boolean,
+ *   clearAutoSaveTimer: (paneId?: ViewportPaneId | "all") => void,
+ *   clearRawError: (paneId?: ViewportPaneId) => void,
+ *   clearRawValidationTimer: (paneId?: ViewportPaneId | "all") => void,
+ *   commitTitleRename: (paneId?: ViewportPaneId) => Promise<boolean>,
+ *   ensureActiveChangesSaved: (paneId?: ViewportPaneId) => Promise<boolean>,
+ *   flushPendingAutoSave: (paneId?: ViewportPaneId | "all") => Promise<void>,
+ *   formatRawBuffer: (paneId?: ViewportPaneId) => boolean,
+ *   getActiveDocumentTitle: (paneId?: ViewportPaneId) => string,
+ *   isRawDirty: (paneId?: ViewportPaneId) => boolean,
+ *   isStructuredDirty: (paneId?: ViewportPaneId) => boolean,
+ *   isTitleDirty: (paneId?: ViewportPaneId) => boolean,
+ *   jumpToRawError: (paneId?: ViewportPaneId) => boolean,
  *   refreshCatalogAndStats: () => Promise<void>,
  *   refreshEditorConfig: () => Promise<void>,
- *   refreshRawMetrics: () => void,
+ *   refreshRawMetrics: (paneId?: ViewportPaneId) => void,
  *   refreshStatsBar: () => void,
- *   revertRawDocument: () => boolean,
- *   saveActiveRawTextFile: (saveOptions?: { fromAutoSave?: boolean }) => Promise<boolean>,
- *   saveRawDocument: (saveOptions?: { fromAutoSave?: boolean }) => Promise<boolean>,
- *   saveStructuredDocument: (documentPayload: NomDocument, successMessage: string, undoDocument?: NomDocument | null) => Promise<boolean>,
- *   scheduleAutoSave: () => void,
- *   scheduleRawValidation: () => void,
- *   setNotice: (message: string, tone?: string, undoDocument?: NomDocument | null) => void,
- *   syncRawEditorVisuals: (options?: { scrollToError?: boolean }) => void,
+ *   revertRawDocument: (paneId?: ViewportPaneId) => boolean,
+ *   saveActiveRawTextFile: (saveOptions?: { fromAutoSave?: boolean }, paneId?: ViewportPaneId) => Promise<boolean>,
+ *   saveRawDocument: (saveOptions?: { fromAutoSave?: boolean }, paneId?: ViewportPaneId) => Promise<boolean>,
+ *   saveStructuredDocument: (documentPayload: NomDocument, successMessage: string, undoDocument?: NomDocument | null, paneId?: ViewportPaneId) => Promise<boolean>,
+ *   scheduleAutoSave: (paneId?: ViewportPaneId) => void,
+ *   scheduleRawValidation: (paneId?: ViewportPaneId) => void,
+ *   setNotice: (message: string, tone?: string, undoDocument?: NomDocument | null, paneId?: ViewportPaneId) => void,
+ *   syncRawEditorVisuals: (options?: { scrollToError?: boolean }, paneId?: ViewportPaneId) => void,
+ *   syncSiblingPaneAfterDocumentSave: (sourcePane: AppBasePaneRuntime, savedDetail: DocumentDetail) => void,
  *   waitForInFlightSave: () => Promise<void>,
  * }} AppBaseSaveController
  */
@@ -379,17 +419,22 @@ const PATH_SEPARATOR_PATTERN = /\\+/g;
 const TRIM_SLASH_PATTERN = /^\/+|\/+$/g;
 
 /**
- * Activates an existing workspace tab by ID.
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Activates an existing workspace tab by ID within `paneId` (or whichever pane holds `tabId`) and focuses that pane.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {string} tabId Target tab ID.
+ * @param {ViewportPaneId | null} [paneId] Optional constraining pane ID.
  * @returns {boolean}
  */
-export function activateTab(workspace, tabId) {
-    const exists = workspace.tabs.some((tab) => tab.id === tabId);
-    if (!exists) {
+export function activateTab(workspace, tabId, paneId = null) {
+    const location = findTabLocation(workspace, tabId);
+    if (location === null) {
         return false;
     }
-    workspace.activeTabId = tabId;
+    if (paneId !== null && location.paneId !== paneId) {
+        return false;
+    }
+    location.pane.activeTabId = tabId;
+    workspace.focusedPaneId = location.paneId;
     return true;
 }
 
@@ -510,57 +555,110 @@ export function canNavigateForward(tab) {
 }
 
 /**
- * Closes every tab except `keepTabId` and activates the preserved tab.
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Closes every tab in the target pane except `keepTabId` without touching the sibling split pane.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {string} keepTabId Tab ID to retain.
+ * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
  * @returns {boolean}
  */
-export function closeOtherTabs(workspace, keepTabId) {
-    const targetTab = workspace.tabs.find((tab) => tab.id === keepTabId) ?? null;
-    if (targetTab === null) {
+export function closeOtherTabs(workspace, keepTabId, paneId = null) {
+    const location = findTabLocation(workspace, keepTabId);
+    if (location === null) {
         return false;
     }
-    workspace.tabs = [targetTab];
-    workspace.activeTabId = targetTab.id;
+    if (paneId !== null && location.paneId !== paneId) {
+        return false;
+    }
+    location.pane.tabs = [location.tab];
+    location.pane.activeTabId = location.tab.id;
     return true;
 }
 
 /**
- * Closes a tab by ID, preserving at least one empty tab when the last remaining tab closes.
- * @param {WorkspaceTabState} workspace Tab workspace state.
- * @param {string} tabId Target tab ID.
- * @returns {{ closedActive: boolean, nextActiveTab: WorkspaceTab | null }}
+ * Closes an entire split pane (`"left"` or `"right"`), promoting `"right"` into `"left"` when `"left"` closes.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {ViewportPaneId} paneId Pane slot to close.
+ * @returns {{ closed: boolean, promotedRightToLeft: boolean }}
  */
-export function closeTab(workspace, tabId) {
-    const tabIndex = workspace.tabs.findIndex((tab) => tab.id === tabId);
-    if (tabIndex === -1) {
+export function closeSplitPane(workspace, paneId) {
+    if (!workspace.split || (paneId !== "left" && paneId !== "right")) {
+        return { closed: false, promotedRightToLeft: false };
+    }
+    if (paneId === "left") {
+        workspace.panes.left.tabs = workspace.panes.right.tabs;
+        workspace.panes.left.activeTabId = workspace.panes.right.activeTabId;
+        workspace.panes.right.tabs = [];
+        workspace.panes.right.activeTabId = "";
+        workspace.split = false;
+        workspace.focusedPaneId = "left";
+        ensurePrimaryPaneNonEmpty(workspace);
+        return { closed: true, promotedRightToLeft: true };
+    }
+    workspace.panes.right.tabs = [];
+    workspace.panes.right.activeTabId = "";
+    workspace.split = false;
+    workspace.focusedPaneId = "left";
+    ensurePrimaryPaneNonEmpty(workspace);
+    return { closed: true, promotedRightToLeft: false };
+}
+
+/**
+ * Closes a tab by ID, collapsing the split when a split pane empties or preserving one empty tab when unsplit.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {string} tabId Target tab ID.
+ * @param {ViewportPaneId | null} [paneId] Optional constraining pane ID.
+ * @returns {{ closedActive: boolean, collapsedSplit: boolean, nextActiveTab: WorkspaceTab | null, paneId: ViewportPaneId | null, promotedRightToLeft: boolean }}
+ */
+export function closeTab(workspace, tabId, paneId = null) {
+    const location = findTabLocation(workspace, tabId);
+    if (location === null || (paneId !== null && location.paneId !== paneId)) {
         return {
             closedActive: false,
+            collapsedSplit: false,
             nextActiveTab: getActiveTab(workspace),
+            paneId: null,
+            promotedRightToLeft: false,
         };
     }
 
-    const closedActive = workspace.activeTabId === tabId;
-    workspace.tabs.splice(tabIndex, 1);
+    const { index: tabIndex, pane, paneId: owningPaneId } = location;
+    const closedActive = pane.activeTabId === tabId;
+    pane.tabs.splice(tabIndex, 1);
 
-    if (workspace.tabs.length === 0) {
+    if (pane.tabs.length === 0) {
+        if (workspace.split) {
+            const collapse = closeSplitPane(workspace, owningPaneId);
+            return {
+                closedActive: true,
+                collapsedSplit: true,
+                nextActiveTab: getActiveTab(workspace, "left"),
+                paneId: owningPaneId,
+                promotedRightToLeft: collapse.promotedRightToLeft,
+            };
+        }
         const replacement = createEmptyTab(workspace);
-        workspace.tabs.push(replacement);
-        workspace.activeTabId = replacement.id;
+        pane.tabs.push(replacement);
+        pane.activeTabId = replacement.id;
         return {
             closedActive: true,
+            collapsedSplit: false,
             nextActiveTab: replacement,
+            paneId: "left",
+            promotedRightToLeft: false,
         };
     }
 
     if (closedActive) {
         const nextIndex = Math.max(0, tabIndex - 1);
-        workspace.activeTabId = workspace.tabs[nextIndex].id;
+        pane.activeTabId = pane.tabs[nextIndex].id;
     }
 
     return {
         closedActive,
-        nextActiveTab: getActiveTab(workspace),
+        collapsedSplit: false,
+        nextActiveTab: getActiveTab(workspace, owningPaneId),
+        paneId: owningPaneId,
+        promotedRightToLeft: false,
     };
 }
 
@@ -604,39 +702,226 @@ export function collectFolderPaths(tree) {
 }
 
 /**
- * Initializes a workspace containing one fresh empty `New tab`.
+ * Returns the total count of open tabs across both `"left"` and `"right"` panes.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @returns {number}
+ */
+export function countTotalOpenTabs(workspace) {
+    return workspace.panes.left.tabs.length + workspace.panes.right.tabs.length;
+}
+
+/**
+ * Initializes an unsplit workspace containing one fresh empty `New tab` in the left pane.
  * @returns {WorkspaceTabState}
  */
 export function createTabWorkspace() {
     /** @type {WorkspaceTabState} */
     const workspace = {
-        activeTabId: "",
+        focusedPaneId: "left",
         nextTabNumber: 1,
-        tabs: [],
+        panes: {
+            left: { activeTabId: "", tabs: [] },
+            right: { activeTabId: "", tabs: [] },
+        },
+        split: false,
     };
     const initialTab = createEmptyTab(workspace);
-    workspace.tabs.push(initialTab);
-    workspace.activeTabId = initialTab.id;
+    workspace.panes.left.tabs.push(initialTab);
+    workspace.panes.left.activeTabId = initialTab.id;
     return workspace;
 }
 
 /**
- * Returns the currently active tab object, or `null` when unavailable.
- * @param {WorkspaceTabState} workspace Tab workspace state.
- * @returns {WorkspaceTab | null}
+ * Locates `tabId` across visible workspace panes, returning its pane ID, pane record, index, and tab object.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {string} tabId Target tab ID.
+ * @returns {{ index: number, pane: WorkspaceTabPane, paneId: ViewportPaneId, tab: WorkspaceTab } | null}
  */
-export function getActiveTab(workspace) {
-    return workspace.tabs.find((tab) => tab.id === workspace.activeTabId) ?? null;
+export function findTabLocation(workspace, tabId) {
+    const paneIds = workspace.split ? /** @type {const} */ (["left", "right"]) : /** @type {const} */ (["left"]);
+    for (const paneId of paneIds) {
+        const pane = workspace.panes[paneId];
+        const index = pane.tabs.findIndex((tab) => tab.id === tabId);
+        if (index !== -1) {
+            return { index, pane, paneId, tab: pane.tabs[index] };
+        }
+    }
+    return null;
 }
 
 /**
- * Steps backward (`-1`) or forward (`1`) through the active tab's navigation history.
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Returns the active tab in `paneId` (defaulting to `workspace.focusedPaneId`), or `null` when unavailable.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
+ * @returns {WorkspaceTab | null}
+ */
+export function getActiveTab(workspace, paneId = null) {
+    const resolvedPaneId = resolveReadablePaneId(workspace, paneId);
+    const pane = workspace.panes[resolvedPaneId];
+    return pane.tabs.find((tab) => tab.id === pane.activeTabId) ?? null;
+}
+
+/**
+ * Returns the ordered tab array belonging to `paneId`.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {ViewportPaneId} paneId Target pane ID.
+ * @returns {Array<WorkspaceTab>}
+ */
+export function getPaneTabs(workspace, paneId) {
+    if (paneId !== "left" && paneId !== "right") {
+        return [];
+    }
+    return workspace.panes[paneId].tabs;
+}
+
+/**
+ * Moves or reorders `tabId` into `targetPaneId` at `targetIndex`, opening or collapsing a vertical split as needed.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {string} tabId Tab ID being moved.
+ * @param {ViewportPaneId} targetPaneId Destination pane ID (`"left"` or `"right"`).
+ * @param {number} targetIndex Target insertion index before removal adjustment.
+ * @returns {{ collapsed: boolean, moved: boolean, openedSplit: boolean, promotedRightToLeft: boolean, sourceActiveChanged: boolean, sourcePaneId: ViewportPaneId | null, targetPaneId: ViewportPaneId }}
+ */
+export function moveTabBetweenPanes(workspace, tabId, targetPaneId, targetIndex) {
+    const location = findTabLocation(workspace, tabId);
+    if (location === null || (targetPaneId !== "left" && targetPaneId !== "right")) {
+        return {
+            collapsed: false,
+            moved: false,
+            openedSplit: false,
+            promotedRightToLeft: false,
+            sourceActiveChanged: false,
+            sourcePaneId: null,
+            targetPaneId: targetPaneId === "right" ? "right" : "left",
+        };
+    }
+
+    const { index: sourceIndex, pane: sourcePane, paneId: sourcePaneId, tab: movingTab } = location;
+    const rawTargetIndex = Number.isInteger(targetIndex) ? targetIndex : 0;
+
+    if (sourcePaneId === targetPaneId) {
+        const clampedTarget = Math.max(0, Math.min(sourcePane.tabs.length, rawTargetIndex));
+        const adjustedIndex = sourceIndex < clampedTarget ? clampedTarget - 1 : clampedTarget;
+        if (adjustedIndex === sourceIndex) {
+            return {
+                collapsed: false,
+                moved: false,
+                openedSplit: false,
+                promotedRightToLeft: false,
+                sourceActiveChanged: false,
+                sourcePaneId,
+                targetPaneId,
+            };
+        }
+        sourcePane.tabs.splice(sourceIndex, 1);
+        sourcePane.tabs.splice(adjustedIndex, 0, movingTab);
+        return {
+            collapsed: false,
+            moved: true,
+            openedSplit: false,
+            promotedRightToLeft: false,
+            sourceActiveChanged: false,
+            sourcePaneId,
+            targetPaneId,
+        };
+    }
+
+    if (!workspace.split && targetPaneId === "right") {
+        if (sourcePane.tabs.length <= 1) {
+            return {
+                collapsed: false,
+                moved: false,
+                openedSplit: false,
+                promotedRightToLeft: false,
+                sourceActiveChanged: false,
+                sourcePaneId,
+                targetPaneId,
+            };
+        }
+        const sourceWasActive = sourcePane.activeTabId === tabId;
+        sourcePane.tabs.splice(sourceIndex, 1);
+        if (sourceWasActive) {
+            sourcePane.activeTabId = sourcePane.tabs[Math.max(0, sourceIndex - 1)].id;
+        }
+        workspace.split = true;
+        workspace.panes.right.tabs = [movingTab];
+        workspace.panes.right.activeTabId = movingTab.id;
+        workspace.focusedPaneId = "right";
+        return {
+            collapsed: false,
+            moved: true,
+            openedSplit: true,
+            promotedRightToLeft: false,
+            sourceActiveChanged: sourceWasActive,
+            sourcePaneId,
+            targetPaneId: "right",
+        };
+    }
+
+    const targetPane = workspace.panes[targetPaneId];
+    const sourceWasActive = sourcePane.activeTabId === tabId;
+    sourcePane.tabs.splice(sourceIndex, 1);
+    const clampedInsert = Math.max(0, Math.min(targetPane.tabs.length, rawTargetIndex));
+    targetPane.tabs.splice(clampedInsert, 0, movingTab);
+    targetPane.activeTabId = movingTab.id;
+
+    if (sourcePane.tabs.length === 0) {
+        if (sourcePaneId === "left") {
+            workspace.panes.left.tabs = targetPane.tabs;
+            workspace.panes.left.activeTabId = movingTab.id;
+            workspace.panes.right.tabs = [];
+            workspace.panes.right.activeTabId = "";
+            workspace.split = false;
+            workspace.focusedPaneId = "left";
+            return {
+                collapsed: true,
+                moved: true,
+                openedSplit: false,
+                promotedRightToLeft: true,
+                sourceActiveChanged: true,
+                sourcePaneId,
+                targetPaneId: "left",
+            };
+        }
+        workspace.panes.right.tabs = [];
+        workspace.panes.right.activeTabId = "";
+        workspace.split = false;
+        workspace.focusedPaneId = "left";
+        return {
+            collapsed: true,
+            moved: true,
+            openedSplit: false,
+            promotedRightToLeft: false,
+            sourceActiveChanged: true,
+            sourcePaneId,
+            targetPaneId: "left",
+        };
+    }
+
+    if (sourceWasActive) {
+        sourcePane.activeTabId = sourcePane.tabs[Math.max(0, sourceIndex - 1)].id;
+    }
+    workspace.focusedPaneId = targetPaneId;
+    return {
+        collapsed: false,
+        moved: true,
+        openedSplit: false,
+        promotedRightToLeft: false,
+        sourceActiveChanged: sourceWasActive,
+        sourcePaneId,
+        targetPaneId,
+    };
+}
+
+/**
+ * Steps backward (`-1`) or forward (`1`) through the active tab's navigation history in `paneId`.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {number} delta History offset (`-1` or `1`).
+ * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
  * @returns {string | null}
  */
-export function navigateTabHistory(workspace, delta) {
-    const activeTab = getActiveTab(workspace);
+export function navigateTabHistory(workspace, delta, paneId = null) {
+    const activeTab = getActiveTab(workspace, paneId);
     if (activeTab === null || !Number.isInteger(delta) || delta === 0) {
         return null;
     }
@@ -652,19 +937,20 @@ export function navigateTabHistory(workspace, delta) {
 }
 
 /**
- * Opens a document in the active tab or in a newly appended tab when `options.inNewTab` is true.
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Opens a document in the target pane's active tab or in a newly appended tab, opening a split when targeting `"right"`.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {string} documentId Stable document identifier.
- * @param {{ blockId?: string | null, inNewTab?: boolean }} [options] Open behavior options.
- * @returns {{ opened: boolean, tab: WorkspaceTab | null }}
+ * @param {{ blockId?: string | null, inNewTab?: boolean, paneId?: ViewportPaneId | null }} [options] Open behavior options.
+ * @returns {{ opened: boolean, paneId: ViewportPaneId, splitChanged: boolean, tab: WorkspaceTab | null }}
  */
 export function openDocumentInWorkspace(workspace, documentId, options = {}) {
     const blockId = options.blockId ?? null;
     const inNewTab = Boolean(options.inNewTab);
+    const targetPaneId = resolveWritablePaneId(workspace, options.paneId ?? null);
 
-    if (inNewTab) {
-        if (workspace.tabs.length >= MAX_OPEN_TABS) {
-            return { opened: false, tab: null };
+    if (targetPaneId === "right" && !workspace.split) {
+        if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
+            return { opened: false, paneId: "right", splitChanged: false, tab: null };
         }
         const nextTab = createEmptyTab(workspace);
         nextTab.documentId = documentId;
@@ -672,19 +958,39 @@ export function openDocumentInWorkspace(workspace, documentId, options = {}) {
         nextTab.highlightedBlockId = blockId;
         nextTab.history = [documentId];
         nextTab.historyIndex = 0;
-        workspace.tabs.push(nextTab);
-        workspace.activeTabId = nextTab.id;
-        return { opened: true, tab: nextTab };
+        workspace.split = true;
+        workspace.panes.right.tabs = [nextTab];
+        workspace.panes.right.activeTabId = nextTab.id;
+        workspace.focusedPaneId = "right";
+        return { opened: true, paneId: "right", splitChanged: true, tab: nextTab };
     }
 
-    const activeTab = getActiveTab(workspace) ?? openNewEmptyTab(workspace);
-    if (activeTab === null) {
-        return { opened: false, tab: null };
+    const targetPane = workspace.panes[targetPaneId];
+    if (inNewTab) {
+        if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
+            return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+        }
+        const nextTab = createEmptyTab(workspace);
+        nextTab.documentId = documentId;
+        nextTab.vaultFilePath = null;
+        nextTab.highlightedBlockId = blockId;
+        nextTab.history = [documentId];
+        nextTab.historyIndex = 0;
+        targetPane.tabs.push(nextTab);
+        targetPane.activeTabId = nextTab.id;
+        workspace.focusedPaneId = targetPaneId;
+        return { opened: true, paneId: targetPaneId, splitChanged: false, tab: nextTab };
     }
+
+    const activeTab = getActiveTab(workspace, targetPaneId) ?? openNewEmptyTab(workspace, targetPaneId);
+    if (activeTab === null) {
+        return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+    }
+    workspace.focusedPaneId = targetPaneId;
 
     if (activeTab.documentId === documentId && activeTab.vaultFilePath === null) {
         activeTab.highlightedBlockId = blockId;
-        return { opened: true, tab: activeTab };
+        return { opened: true, paneId: targetPaneId, splitChanged: false, tab: activeTab };
     }
 
     const truncatedHistory =
@@ -698,55 +1004,79 @@ export function openDocumentInWorkspace(workspace, documentId, options = {}) {
     activeTab.highlightedBlockId = blockId;
     activeTab.history = truncatedHistory;
     activeTab.historyIndex = truncatedHistory.length - 1;
-    return { opened: true, tab: activeTab };
+    return { opened: true, paneId: targetPaneId, splitChanged: false, tab: activeTab };
 }
 
 /**
- * Opens a non-`.nom` vault file in the active tab or in a new tab when `options.inNewTab` is true.
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Opens a non-`.nom` vault file in the target pane's active tab or a new tab, opening a split when targeting `"right"`.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {string} relativePath Normalized relative vault file path.
- * @param {{ inNewTab?: boolean }} [options] Open behavior options.
- * @returns {{ opened: boolean, tab: WorkspaceTab | null }}
+ * @param {{ inNewTab?: boolean, paneId?: ViewportPaneId | null }} [options] Open behavior options.
+ * @returns {{ opened: boolean, paneId: ViewportPaneId, splitChanged: boolean, tab: WorkspaceTab | null }}
  */
 export function openVaultFileInWorkspace(workspace, relativePath, options = {}) {
     const normalizedPath = normalizeRelativePath(relativePath);
+    const targetPaneId = resolveWritablePaneId(workspace, options.paneId ?? null);
     if (normalizedPath.length === 0) {
-        return { opened: false, tab: null };
+        return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
     }
-    const inNewTab = Boolean(options.inNewTab);
-    if (inNewTab) {
-        if (workspace.tabs.length >= MAX_OPEN_TABS) {
-            return { opened: false, tab: null };
+
+    if (targetPaneId === "right" && !workspace.split) {
+        if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
+            return { opened: false, paneId: "right", splitChanged: false, tab: null };
         }
         const nextTab = createEmptyTab(workspace);
         nextTab.vaultFilePath = normalizedPath;
-        workspace.tabs.push(nextTab);
-        workspace.activeTabId = nextTab.id;
-        return { opened: true, tab: nextTab };
+        workspace.split = true;
+        workspace.panes.right.tabs = [nextTab];
+        workspace.panes.right.activeTabId = nextTab.id;
+        workspace.focusedPaneId = "right";
+        return { opened: true, paneId: "right", splitChanged: true, tab: nextTab };
     }
 
-    const activeTab = getActiveTab(workspace) ?? openNewEmptyTab(workspace);
-    if (activeTab === null) {
-        return { opened: false, tab: null };
+    const targetPane = workspace.panes[targetPaneId];
+    if (Boolean(options.inNewTab)) {
+        if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
+            return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+        }
+        const nextTab = createEmptyTab(workspace);
+        nextTab.vaultFilePath = normalizedPath;
+        targetPane.tabs.push(nextTab);
+        targetPane.activeTabId = nextTab.id;
+        workspace.focusedPaneId = targetPaneId;
+        return { opened: true, paneId: targetPaneId, splitChanged: false, tab: nextTab };
     }
+
+    const activeTab = getActiveTab(workspace, targetPaneId) ?? openNewEmptyTab(workspace, targetPaneId);
+    if (activeTab === null) {
+        return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+    }
+    workspace.focusedPaneId = targetPaneId;
     activeTab.documentId = null;
     activeTab.highlightedBlockId = null;
     activeTab.vaultFilePath = normalizedPath;
-    return { opened: true, tab: activeTab };
+    return { opened: true, paneId: targetPaneId, splitChanged: false, tab: activeTab };
 }
 
 /**
- * Appends and activates a new empty `New tab` when below [`MAX_OPEN_TABS`].
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Appends and activates a new empty `New tab` in `paneId` (defaulting to focused pane) when below [`MAX_OPEN_TABS`].
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
  * @returns {WorkspaceTab | null}
  */
-export function openNewEmptyTab(workspace) {
-    if (workspace.tabs.length >= MAX_OPEN_TABS) {
+export function openNewEmptyTab(workspace, paneId = null) {
+    if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
         return null;
     }
+    const targetPaneId = resolveWritablePaneId(workspace, paneId);
+    if (targetPaneId === "right" && !workspace.split) {
+        workspace.split = true;
+    }
+    const targetPane = workspace.panes[targetPaneId];
     const nextTab = createEmptyTab(workspace);
-    workspace.tabs.push(nextTab);
-    workspace.activeTabId = nextTab.id;
+    targetPane.tabs.push(nextTab);
+    targetPane.activeTabId = nextTab.id;
+    workspace.focusedPaneId = targetPaneId;
     return nextTab;
 }
 
@@ -795,66 +1125,142 @@ export function remapCollapsedFoldersForRename(collapsedFolders, oldFolderPath, 
 }
 
 /**
- * Purges a deleted document ID from all open tabs and history stacks cleanly.
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Purges a deleted document ID from all open tabs and history stacks across both panes cleanly.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {string} documentId Deleted document ID.
- * @returns {{ activeDocumentChanged: boolean, activeTab: WorkspaceTab | null }}
+ * @returns {{ activeDocumentChanged: boolean, activeTab: WorkspaceTab | null, collapsedSplit: boolean, promotedRightToLeft: boolean, touchedPanes: Array<ViewportPaneId> }}
  */
 export function removeDocumentFromWorkspace(workspace, documentId) {
     const previousActiveDocumentId = getActiveTab(workspace)?.documentId ?? null;
     const tabsToClose = [];
+    /** @type {Set<ViewportPaneId>} */
+    const touchedSet = new Set();
 
-    for (const tab of workspace.tabs) {
-        scrubHistoryForDeletedDocument(tab, documentId);
-        if (tab.documentId === documentId) {
-            tabsToClose.push(tab.id);
+    for (const paneId of /** @type {const} */ (["right", "left"])) {
+        const pane = workspace.panes[paneId];
+        for (const tab of pane.tabs) {
+            scrubHistoryForDeletedDocument(tab, documentId);
+            if (tab.documentId === documentId) {
+                tabsToClose.push(tab.id);
+                touchedSet.add(paneId);
+            }
         }
     }
 
+    let collapsedSplit = false;
+    let promotedRightToLeft = false;
     for (const tabId of tabsToClose) {
-        closeTab(workspace, tabId);
+        const closed = closeTab(workspace, tabId);
+        if (closed.collapsedSplit) {
+            collapsedSplit = true;
+            promotedRightToLeft = promotedRightToLeft || closed.promotedRightToLeft;
+        }
     }
 
     const activeTab = getActiveTab(workspace);
     return {
         activeDocumentChanged: (activeTab?.documentId ?? null) !== previousActiveDocumentId,
         activeTab,
+        collapsedSplit,
+        promotedRightToLeft,
+        touchedPanes: Array.from(touchedSet),
     };
 }
 
 /**
- * Updates the active tab's persisted editing mode (`false` for Display, `true` for Edit).
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Updates the active tab's persisted editing mode (`false` for Display, `true` for Edit) in `paneId`.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {boolean} editMode Target editing flag.
+ * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
  */
-export function setActiveTabEditMode(workspace, editMode) {
+export function setActiveTabEditMode(workspace, editMode, paneId = null) {
     if (typeof editMode !== "boolean") {
         return;
     }
-    const activeTab = getActiveTab(workspace);
+    const activeTab = getActiveTab(workspace, paneId);
     if (activeTab !== null) {
         activeTab.editMode = editMode;
     }
 }
 
 /**
- * Updates the active tab's persisted raw source mode (`false` for rendered view, `true` for Raw `.nom`).
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Updates the active tab's persisted raw source mode (`false` for rendered view, `true` for Raw `.nom`) in `paneId`.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {boolean} rawMode Target raw source flag.
+ * @param {ViewportPaneId | null} [paneId] Optional target pane ID.
  */
-export function setActiveTabRawMode(workspace, rawMode) {
+export function setActiveTabRawMode(workspace, rawMode, paneId = null) {
     if (typeof rawMode !== "boolean") {
         return;
     }
-    const activeTab = getActiveTab(workspace);
+    const activeTab = getActiveTab(workspace, paneId);
     if (activeTab !== null) {
         activeTab.rawMode = rawMode;
     }
 }
 
 /**
- * Updates `vaultFilePath` across all open tabs nested under `oldFolderPath`.
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Sets the focused pane ID when valid (`"right"` requires an active split).
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {ViewportPaneId} paneId Target pane ID.
+ * @returns {boolean}
+ */
+export function setFocusedPane(workspace, paneId) {
+    if (paneId !== "left" && paneId !== "right") {
+        return false;
+    }
+    if (paneId === "right" && !workspace.split) {
+        return false;
+    }
+    workspace.focusedPaneId = paneId;
+    return true;
+}
+
+/**
+ * Splits the workspace by duplicating `sourceTabId` (or the active tab of `sourcePaneId`) into the opposite pane.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {ViewportPaneId | null} [sourcePaneId] Pane owning the tab to duplicate.
+ * @param {string | null} [sourceTabId] Optional explicit tab ID to duplicate.
+ * @returns {{ opened: boolean, paneId: ViewportPaneId, splitChanged: boolean, tab: WorkspaceTab | null }}
+ */
+export function splitPaneWithTab(workspace, sourcePaneId = null, sourceTabId = null) {
+    const resolvedSourcePaneId = resolveReadablePaneId(workspace, sourcePaneId);
+    const targetPaneId = !workspace.split
+        ? "right"
+        : resolvedSourcePaneId === "left"
+          ? "right"
+          : "left";
+    if (countTotalOpenTabs(workspace) >= MAX_OPEN_TABS) {
+        return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
+    }
+    const sourcePane = workspace.panes[resolvedSourcePaneId];
+    const sourceTab =
+        (sourceTabId ? sourcePane.tabs.find((tab) => tab.id === sourceTabId) : null) ??
+        getActiveTab(workspace, resolvedSourcePaneId);
+    const clonedTab = createEmptyTab(workspace);
+    if (sourceTab !== null) {
+        clonedTab.documentId = sourceTab.documentId;
+        clonedTab.vaultFilePath = sourceTab.vaultFilePath;
+        clonedTab.highlightedBlockId = sourceTab.highlightedBlockId;
+        clonedTab.history = sourceTab.documentId ? [sourceTab.documentId] : [];
+        clonedTab.historyIndex = sourceTab.documentId ? 0 : -1;
+    }
+    const splitChanged = !workspace.split;
+    workspace.split = true;
+    workspace.panes[targetPaneId].tabs.push(clonedTab);
+    workspace.panes[targetPaneId].activeTabId = clonedTab.id;
+    workspace.focusedPaneId = targetPaneId;
+    return {
+        opened: true,
+        paneId: targetPaneId,
+        splitChanged,
+        tab: clonedTab,
+    };
+}
+
+/**
+ * Updates `vaultFilePath` across all open tabs in both panes nested under `oldFolderPath`.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {string} oldFolderPath Previous normalized relative folder path.
  * @param {string} newFolderPath Updated normalized relative folder path.
  * @returns {boolean}
@@ -866,22 +1272,24 @@ export function updateFolderPrefixInWorkspace(workspace, oldFolderPath, newFolde
         return false;
     }
     let updated = false;
-    for (const tab of workspace.tabs) {
-        if (typeof tab.vaultFilePath !== "string" || tab.vaultFilePath.length === 0) {
-            continue;
-        }
-        const rewritten = rewriteFolderPrefix(tab.vaultFilePath, normalizedOld, normalizedNew);
-        if (rewritten !== null) {
-            tab.vaultFilePath = rewritten;
-            updated = true;
+    for (const paneId of /** @type {const} */ (["left", "right"])) {
+        for (const tab of workspace.panes[paneId].tabs) {
+            if (typeof tab.vaultFilePath !== "string" || tab.vaultFilePath.length === 0) {
+                continue;
+            }
+            const rewritten = rewriteFolderPrefix(tab.vaultFilePath, normalizedOld, normalizedNew);
+            if (rewritten !== null) {
+                tab.vaultFilePath = rewritten;
+                updated = true;
+            }
         }
     }
     return updated;
 }
 
 /**
- * Updates `vaultFilePath` across all open tabs matching `oldRelativePath`.
- * @param {WorkspaceTabState} workspace Tab workspace state.
+ * Updates `vaultFilePath` across all open tabs in both panes matching `oldRelativePath`.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
  * @param {string} oldRelativePath Previous normalized relative path.
  * @param {string} newRelativePath Updated normalized relative path.
  * @returns {boolean}
@@ -893,10 +1301,12 @@ export function updateVaultFilePathInWorkspace(workspace, oldRelativePath, newRe
         return false;
     }
     let updated = false;
-    for (const tab of workspace.tabs) {
-        if (tab.vaultFilePath === normalizedOld) {
-            tab.vaultFilePath = normalizedNew;
-            updated = true;
+    for (const paneId of /** @type {const} */ (["left", "right"])) {
+        for (const tab of workspace.panes[paneId].tabs) {
+            if (tab.vaultFilePath === normalizedOld) {
+                tab.vaultFilePath = normalizedNew;
+                updated = true;
+            }
         }
     }
     return updated;
@@ -920,6 +1330,23 @@ function createEmptyTab(workspace) {
         rawMode: false,
         vaultFilePath: null,
     };
+}
+
+/**
+ * Ensures the primary left pane always contains at least one tab and a valid `activeTabId`.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ */
+function ensurePrimaryPaneNonEmpty(workspace) {
+    const leftPane = workspace.panes.left;
+    if (leftPane.tabs.length === 0) {
+        const replacement = createEmptyTab(workspace);
+        leftPane.tabs.push(replacement);
+        leftPane.activeTabId = replacement.id;
+        return;
+    }
+    if (!leftPane.tabs.some((tab) => tab.id === leftPane.activeTabId)) {
+        leftPane.activeTabId = leftPane.tabs[0].id;
+    }
 }
 
 /**
@@ -975,6 +1402,33 @@ function normalizeRelativePath(rawPath) {
         return "";
     }
     return rawPath.trim().replace(PATH_SEPARATOR_PATTERN, "/").replace(TRIM_SLASH_PATTERN, "");
+}
+
+/**
+ * Resolves a readable pane ID constrained to active panes (`"right"` falls back to `"left"` when unsplit).
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {ViewportPaneId | null} paneId Candidate pane ID.
+ * @returns {ViewportPaneId}
+ */
+function resolveReadablePaneId(workspace, paneId) {
+    const candidate = paneId === "left" || paneId === "right" ? paneId : workspace.focusedPaneId;
+    if (candidate === "right" && !workspace.split) {
+        return "left";
+    }
+    return candidate === "right" ? "right" : "left";
+}
+
+/**
+ * Resolves a destination pane ID where explicit `"right"` is allowed even before split opens.
+ * @param {WorkspaceTabState} workspace Dual-pane tab workspace state.
+ * @param {ViewportPaneId | null} paneId Candidate pane ID.
+ * @returns {ViewportPaneId}
+ */
+function resolveWritablePaneId(workspace, paneId) {
+    if (paneId === "left" || paneId === "right") {
+        return paneId;
+    }
+    return workspace.split && workspace.focusedPaneId === "right" ? "right" : "left";
 }
 
 /**

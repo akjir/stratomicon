@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * DOM event listener wiring for the Files explorer, Search panel, and central Workspace viewport.
+ * DOM event listener wiring for the Files explorer, Search panel, and each mounted Workspace viewport pane.
  */
 
 import { RAW_EDITOR_LINE_HEIGHT_PX, syncRawEditorScroll } from "./raw_editor.js";
@@ -16,6 +16,7 @@ import { computeCursorLineColumn, focusAndPlaceCaret } from "./workspace_helpers
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_model.js").AppBasePaneRuntime} AppBasePaneRuntime
  * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
  */
 
@@ -169,30 +170,30 @@ export function bindSearchPaneListeners(runtime, controllers, disposers) {
 }
 
 /**
- * Wires viewport header controls, external-change banner actions, block adders, and raw editor events.
+ * Wires viewport header controls, external-change banner actions, block adders, and raw editor events for `pane`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Array<() => void>} viewportDisposers Disposer bucket cleared on viewport unmount.
+ * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
  */
-export function bindViewportListeners(runtime, controllers, viewportDisposers) {
-    bindViewportHeaderListeners(runtime, controllers, viewportDisposers);
-    bindViewportBodyListeners(runtime, controllers, viewportDisposers);
+export function bindViewportListeners(runtime, controllers, pane) {
+    bindViewportHeaderListeners(runtime, controllers, pane);
+    bindViewportBodyListeners(runtime, controllers, pane);
 }
 
 /**
- * Observes `#display-blocks` width changes so open auto-sizing block textareas re-measure
- * cleanly when window resizing or side-panel adjustments alter line wrapping.
+ * Observes `pane.viewport.displayBlocks` width changes so open auto-sizing block textareas re-measure
+ * cleanly when window resizing, split resizing, or side-panel adjustments alter line wrapping.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {Array<() => void>} viewportDisposers Disposer bucket cleared on viewport unmount.
+ * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
  */
-function bindAutoSizeResizeSync(runtime, viewportDisposers) {
-    const { elements, globalObject } = runtime;
-    const blocksContainer = elements.viewport?.displayBlocks ?? null;
+function bindAutoSizeResizeSync(runtime, pane) {
+    const { globalObject } = runtime;
+    const blocksContainer = pane.viewport?.displayBlocks ?? null;
     if (blocksContainer === null) {
         return;
     }
     const syncTextareas = () => {
-        if (runtime.disposed || elements.viewport === null) {
+        if (runtime.disposed || pane.viewport === null) {
             return;
         }
         syncAutoSizeTextareas(blocksContainer);
@@ -215,78 +216,78 @@ function bindAutoSizeResizeSync(runtime, viewportDisposers) {
             syncTextareas();
         });
         observer.observe(blocksContainer);
-        viewportDisposers.push(() => observer.disconnect());
+        pane.disposers.push(() => observer.disconnect());
         return;
     }
 
-    addListener(globalObject, "resize", syncTextareas, viewportDisposers);
+    addListener(globalObject, "resize", syncTextareas, pane.disposers);
 }
 
 /**
- * Wires block-addition buttons and Raw `.nom` editor listeners inside the viewport body.
+ * Wires block-addition buttons and Raw `.nom` editor listeners inside one viewport pane body.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Array<() => void>} viewportDisposers Disposer bucket cleared on viewport unmount.
+ * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
  */
-function bindViewportBodyListeners(runtime, controllers, viewportDisposers) {
-    const { elements } = runtime;
-    const viewport = elements.viewport;
-    bindAutoSizeResizeSync(runtime, viewportDisposers);
+function bindViewportBodyListeners(runtime, controllers, pane) {
+    const viewport = pane.viewport;
+    bindAutoSizeResizeSync(runtime, pane);
     for (const addButton of viewport.displayAddBlockButtons) {
         addListener(
             addButton,
             "click",
             () => {
                 const blockType = addButton.dataset.displayAddBlock ?? "text";
-                void controllers.inline.handleDisplayAddBlock(blockType);
+                void controllers.inline.handleDisplayAddBlock(blockType, null, pane.paneId);
             },
-            viewportDisposers
+            pane.disposers
         );
     }
-    bindRawEditorListeners(runtime, controllers, viewportDisposers);
+    bindRawEditorListeners(runtime, controllers, pane);
 }
 
 /**
- * Wires manual Raw `.nom` toolbar actions, live validation input, keyboard editing, and scroll sync.
+ * Wires manual Raw `.nom` toolbar actions, live validation input, keyboard editing, and scroll sync for `pane`.
  * Raw `.nom` Edit mode never auto-saves on debounce or blur; persistence runs only on Save.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Array<() => void>} viewportDisposers Disposer bucket cleared on viewport unmount.
+ * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
  */
-function bindRawEditorListeners(runtime, controllers, viewportDisposers) {
-    const { elements, shell, state } = runtime;
-    const viewport = elements.viewport;
-    const refreshMetrics = () => controllers.save.refreshRawMetrics();
+function bindRawEditorListeners(runtime, controllers, pane) {
+    const { shell } = runtime;
+    const viewport = pane.viewport;
+    const paneId = pane.paneId;
+    const refreshMetrics = () => controllers.save.refreshRawMetrics(paneId);
 
     addListener(
         viewport.rawSaveButton,
         "click",
-        () => void controllers.save.saveRawDocument({ fromAutoSave: false }),
-        viewportDisposers
+        () => void controllers.save.saveRawDocument({ fromAutoSave: false }, paneId),
+        pane.disposers
     );
     addListener(
         viewport.rawFormatButton,
         "click",
         () => {
-            controllers.save.formatRawBuffer();
+            controllers.save.formatRawBuffer(paneId);
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.rawRevertButton,
         "click",
         () => {
-            controllers.save.revertRawDocument();
+            controllers.save.revertRawDocument(paneId);
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.rawErrorJumpButton,
         "click",
         () => {
-            controllers.save.jumpToRawError();
+            controllers.save.jumpToRawError(paneId);
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.rawIndentButton,
@@ -296,50 +297,50 @@ function bindRawEditorListeners(runtime, controllers, viewportDisposers) {
                 shell.openSettings("editor");
             }
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.rawNomEditor,
         "input",
         () => {
-            if (!state.editMode) {
-                if (state.activeDetail !== null || state.activeInvalidNom !== null) {
-                    viewport.rawNomEditor.value = state.lastSavedRawSource;
+            if (!pane.editMode) {
+                if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
+                    viewport.rawNomEditor.value = pane.lastSavedRawSource;
                 }
                 return;
             }
-            controllers.save.refreshRawMetrics();
-            controllers.save.syncRawEditorVisuals();
-            controllers.save.scheduleRawValidation();
+            controllers.save.refreshRawMetrics(paneId);
+            controllers.save.syncRawEditorVisuals({}, paneId);
+            controllers.save.scheduleRawValidation(paneId);
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.rawNomEditor,
         "keydown",
-        (event) => handleRawEditorKeydown(runtime, controllers, event),
-        viewportDisposers
+        (event) => handleRawEditorKeydown(runtime, controllers, pane, event),
+        pane.disposers
     );
     addListener(
         viewport.rawNomEditor,
         "scroll",
         () => syncRawEditorScroll(viewport),
-        viewportDisposers
+        pane.disposers
     );
-    addListener(viewport.rawNomEditor, "keyup", refreshMetrics, viewportDisposers);
-    addListener(viewport.rawNomEditor, "click", refreshMetrics, viewportDisposers);
-    addListener(viewport.rawNomEditor, "select", refreshMetrics, viewportDisposers);
+    addListener(viewport.rawNomEditor, "keyup", refreshMetrics, pane.disposers);
+    addListener(viewport.rawNomEditor, "click", refreshMetrics, pane.disposers);
+    addListener(viewport.rawNomEditor, "select", refreshMetrics, pane.disposers);
 }
 
 /**
  * Applies a programmatic Raw `.nom` keyboard edit while preserving scroll stability and refreshing diagnostics.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
  * @param {import("./raw_editor_editing.js").RawTextEditResult} edit Computed text and selection update.
  * @param {boolean} keepCaretVisible Whether to scroll the caret line into view when outside viewport bounds.
  */
-function applyRawKeyboardEdit(runtime, controllers, edit, keepCaretVisible) {
-    const viewport = runtime.elements.viewport;
+function applyRawKeyboardEdit(controllers, pane, edit, keepCaretVisible) {
+    const viewport = pane.viewport;
     if (!viewport || !edit) {
         return;
     }
@@ -357,9 +358,9 @@ function applyRawKeyboardEdit(runtime, controllers, edit, keepCaretVisible) {
     if (keepCaretVisible) {
         ensureRawCaretVisible(viewport, edit.nextText, edit.selectionStart);
     }
-    controllers.save.refreshRawMetrics();
-    controllers.save.syncRawEditorVisuals();
-    controllers.save.scheduleRawValidation();
+    controllers.save.refreshRawMetrics(pane.paneId);
+    controllers.save.syncRawEditorVisuals({}, pane.paneId);
+    controllers.save.scheduleRawValidation(pane.paneId);
 }
 
 /**
@@ -390,18 +391,19 @@ function ensureRawCaretVisible(viewport, text, caretOffset) {
 }
 
 /**
- * Handles `Tab`, `Shift+Tab`, smart `Enter`, closing-brace outdent, and `Shift+Alt+F` inside `#raw-nom-editor`.
+ * Handles `Tab`, `Shift+Tab`, smart `Enter`, closing-brace outdent, and `Shift+Alt+F` inside a pane's Raw editor.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {KeyboardEvent} event Keydown event fired on `#raw-nom-editor`.
+ * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ * @param {KeyboardEvent} event Keydown event fired on `.raw-nom-editor`.
  */
-function handleRawEditorKeydown(runtime, controllers, event) {
-    const { elements, state } = runtime;
-    const viewport = elements.viewport;
+function handleRawEditorKeydown(runtime, controllers, pane, event) {
+    const { state } = runtime;
+    const viewport = pane.viewport;
     if (
         !viewport ||
-        !state.editMode ||
-        !state.rawMode ||
+        !pane.editMode ||
+        !pane.rawMode ||
         viewport.rawNomEditor.readOnly ||
         event.isComposing
     ) {
@@ -423,7 +425,7 @@ function handleRawEditorKeydown(runtime, controllers, event) {
         !event.metaKey
     ) {
         event.preventDefault();
-        controllers.save.formatRawBuffer();
+        controllers.save.formatRawBuffer(pane.paneId);
         return;
     }
     if (key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -436,7 +438,7 @@ function handleRawEditorKeydown(runtime, controllers, event) {
             Boolean(event.shiftKey)
         );
         if (edit.changed) {
-            applyRawKeyboardEdit(runtime, controllers, edit, false);
+            applyRawKeyboardEdit(controllers, pane, edit, false);
         }
         return;
     }
@@ -450,7 +452,7 @@ function handleRawEditorKeydown(runtime, controllers, event) {
         );
         if (edit !== null) {
             event.preventDefault();
-            applyRawKeyboardEdit(runtime, controllers, edit, true);
+            applyRawKeyboardEdit(controllers, pane, edit, true);
         }
         return;
     }
@@ -464,155 +466,168 @@ function handleRawEditorKeydown(runtime, controllers, event) {
         );
         if (edit !== null) {
             event.preventDefault();
-            applyRawKeyboardEdit(runtime, controllers, edit, false);
+            applyRawKeyboardEdit(controllers, pane, edit, false);
         }
     }
 }
 
 /**
- * Wires empty-tab actions, navigation history, move/delete controls, mode buttons, and conflict actions.
+ * Wires empty-tab actions, navigation history, move/delete controls, mode buttons, split buttons, and conflict actions.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Array<() => void>} viewportDisposers Disposer bucket cleared on viewport unmount.
+ * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
  */
-function bindViewportHeaderListeners(runtime, controllers, viewportDisposers) {
-    const { elements, state } = runtime;
-    const viewport = elements.viewport;
+function bindViewportHeaderListeners(runtime, controllers, pane) {
+    const viewport = pane.viewport;
+    const paneId = pane.paneId;
+
     addListener(
         viewport.newTabNoteButton,
         "click",
         () => controllers.explorer.openCreateDrawer(""),
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.newTabTemplateButton,
         "click",
         () => controllers.explorer.openCreateDrawer("__new_template__"),
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.newTabSwitcherButton,
         "click",
         () => controllers.explorer.openQuickSwitcher(),
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.historyBackButton,
         "click",
-        () => void controllers.navigation.handleNavigateHistory(-1),
-        viewportDisposers
+        () => void controllers.navigation.handleNavigateHistory(-1, paneId),
+        pane.disposers
     );
     addListener(
         viewport.historyForwardButton,
         "click",
-        () => void controllers.navigation.handleNavigateHistory(1),
-        viewportDisposers
+        () => void controllers.navigation.handleNavigateHistory(1, paneId),
+        pane.disposers
     );
     addListener(
         viewport.docIdBadge,
         "click",
         () => {
-            if (state.activeDetail !== null) {
-                void controllers.explorer.copyInterlinkToken(`[[${state.activeDetail.document.id}]]`);
+            if (pane.activeDetail !== null) {
+                void controllers.explorer.copyInterlinkToken(`[[${pane.activeDetail.document.id}]]`);
             }
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.docPathButton,
         "click",
         () => {
-            if (state.activeDetail === null || !state.editMode || !elements.viewport) {
+            if (pane.activeDetail === null || !pane.editMode || !pane.viewport) {
                 return;
             }
-            const nextHidden = !elements.viewport.moveFileForm.hidden;
-            elements.viewport.moveFileForm.hidden = nextHidden;
+            const nextHidden = !pane.viewport.moveFileForm.hidden;
+            pane.viewport.moveFileForm.hidden = nextHidden;
             if (!nextHidden) {
-                elements.viewport.movePathInput.value = state.activeDetail.relativePath;
-                focusAndPlaceCaret(elements.viewport.movePathInput);
+                pane.viewport.movePathInput.value = pane.activeDetail.relativePath;
+                focusAndPlaceCaret(pane.viewport.movePathInput);
             }
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.cancelMoveButton,
         "click",
         () => {
-            if (elements.viewport) {
-                elements.viewport.moveFileForm.hidden = true;
+            if (pane.viewport) {
+                pane.viewport.moveFileForm.hidden = true;
             }
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.externalChangeReloadButton,
         "click",
         () => {
-            if (state.activeDetail !== null || state.activeInvalidNom !== null) {
-                void controllers.reactive.reloadActiveDocumentFromDisk({ force: true });
-            } else if (state.activeVaultFile !== null) {
-                void controllers.reactive.reloadActiveVaultFileFromDisk({ force: true });
+            if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
+                void controllers.reactive.reloadActiveDocumentFromDisk({ force: true, paneId });
+            } else if (pane.activeVaultFile !== null) {
+                void controllers.reactive.reloadActiveVaultFileFromDisk({ force: true, paneId });
             }
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.externalChangeKeepButton,
         "click",
-        () => controllers.reactive.hideExternalChangeBanner(),
-        viewportDisposers
+        () => controllers.reactive.hideExternalChangeBanner(paneId),
+        pane.disposers
     );
     addListener(
         viewport.moveFileForm,
         "submit",
-        (event) => void controllers.explorer.handleMoveDocumentSubmit(event),
-        viewportDisposers
+        (event) => void controllers.explorer.handleMoveDocumentSubmit(event, paneId),
+        pane.disposers
     );
     addListener(
         viewport.modeToggleButton,
         "click",
-        () => void controllers.navigation.toggleEditMode(),
-        viewportDisposers
+        () => void controllers.navigation.toggleEditMode(paneId),
+        pane.disposers
     );
     addListener(
         viewport.modeRawButton,
         "click",
-        () => void controllers.navigation.toggleRawMode(),
-        viewportDisposers
+        () => void controllers.navigation.toggleRawMode(paneId),
+        pane.disposers
+    );
+    addListener(
+        viewport.splitViewportButton,
+        "click",
+        () => void controllers.navigation.handleSplitPane(paneId),
+        pane.disposers
+    );
+    addListener(
+        viewport.closeSplitPaneButton,
+        "click",
+        () => void controllers.navigation.handleCloseSplitPane(paneId),
+        pane.disposers
     );
     addListener(
         viewport.deleteDocButton,
         "click",
         () => {
-            if (state.activeDetail === null || !elements.viewport) {
+            if (pane.activeDetail === null || !pane.viewport) {
                 return;
             }
-            elements.viewport.deleteDocButton.hidden = true;
-            elements.viewport.deleteConfirmGroup.hidden = false;
+            pane.viewport.deleteDocButton.hidden = true;
+            pane.viewport.deleteConfirmGroup.hidden = false;
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.cancelDeleteButton,
         "click",
         () => {
-            if (!elements.viewport) {
+            if (!pane.viewport) {
                 return;
             }
-            elements.viewport.deleteConfirmGroup.hidden = true;
-            elements.viewport.deleteDocButton.hidden = false;
+            pane.viewport.deleteConfirmGroup.hidden = true;
+            pane.viewport.deleteDocButton.hidden = false;
         },
-        viewportDisposers
+        pane.disposers
     );
     addListener(
         viewport.confirmDeleteButton,
         "click",
         () => {
-            if (state.activeDetail !== null) {
-                void controllers.navigation.deleteDocumentById(state.activeDetail.document.id);
+            if (pane.activeDetail !== null) {
+                void controllers.navigation.deleteDocumentById(pane.activeDetail.document.id);
             }
         },
-        viewportDisposers
+        pane.disposers
     );
 }
 

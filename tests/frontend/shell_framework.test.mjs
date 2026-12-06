@@ -204,12 +204,13 @@ test("skeleton resizes left and right panels session-only while persisting and r
             const disposeViewport = context.shell.registerViewport({
                 default: true,
                 id: "stage",
-                mount(container) {
+                mount({ container }) {
                     const node = container.ownerDocument.createElement("div");
                     node.textContent = "Stage body";
                     container.replaceChildren(node);
                 },
                 order: 10,
+                splittable: false,
                 tabs: false,
                 title: "Stage",
             });
@@ -389,19 +390,24 @@ test("GUI framework supports symmetric side panel headers/footers, full viewport
             const disposeViewport = context.shell.registerViewport({
                 default: true,
                 id: "tabbed-stage",
-                mount(container) {
+                mount({ container }) {
                     const node = container.ownerDocument.createElement("div");
                     node.textContent = "Tabbed viewport body";
                     container.replaceChildren(node);
                     context.shell.setTabsState({
-                        activeTabId: "tab-1",
                         onActivate() {},
                         onClose() {},
                         onNewTab() {},
-                        tabs: [{ id: "tab-1", title: "Alpha" }],
+                        panes: {
+                            left: {
+                                activeTabId: "tab-1",
+                                tabs: [{ id: "tab-1", title: "Alpha" }],
+                            },
+                        },
                     });
                 },
                 order: 10,
+                splittable: false,
                 tabs: true,
                 title: "Tabbed stage",
             });
@@ -422,13 +428,14 @@ test("GUI framework supports symmetric side panel headers/footers, full viewport
         activate(context) {
             const disposeViewport = context.shell.registerViewport({
                 id: "kanban-board",
-                mount(container) {
+                mount({ container }) {
                     const node = container.ownerDocument.createElement("div");
                     node.textContent = "Custom Kanban board replaces viewport";
                     container.replaceChildren(node);
                     context.shell.setTitlebarTitle("Kanban board");
                 },
                 order: 20,
+                splittable: false,
                 tabs: false,
                 title: "Kanban board",
             });
@@ -700,12 +707,13 @@ test("Android mobile shell starts with collapsed drawers, enforces mutually excl
             const disposeViewport = context.shell.registerViewport({
                 default: true,
                 id: "mobile-viewport",
-                mount(container) {
+                mount({ container }) {
                     const node = container.ownerDocument.createElement("div");
                     node.textContent = "Mobile workspace";
                     container.replaceChildren(node);
                 },
                 order: 10,
+                splittable: false,
                 tabs: true,
                 title: "Mobile workspace",
             });

@@ -308,15 +308,22 @@ export function buildSearchPaneDom(documentObject, container) {
 }
 
 /**
- * Builds the central `.nom` and vault-file Viewport DOM inside `container`.
+ * Builds the central `.nom` and vault-file Viewport DOM inside `container` for `paneId`.
+ * Primary `"left"` pane keeps canonical IDs; `"right"` split pane prefixes all element IDs with `"right-"`.
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLElement} container Viewport host container.
  * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
+ * @param {ViewportPaneId} [paneId] Viewport pane slot (`"left"` or `"right"`).
  * @returns {Record<string, any>}
  */
-export function buildViewportDom(documentObject, container, createIcon) {
+export function buildViewportDom(documentObject, container, createIcon, paneId = "left") {
+    const resolvedPaneId = paneId === "right" ? "right" : "left";
+    const idPrefix = resolvedPaneId === "right" ? "right-" : "";
+    const elementId = (baseId) => `${idPrefix}${baseId}`;
+
     const root = documentObject.createElement("div");
     root.className = "app-base-viewport";
+    root.dataset.paneId = resolvedPaneId;
 
     const viewHeader = documentObject.createElement("div");
     viewHeader.className = "view-header";
@@ -329,14 +336,14 @@ export function buildViewportDom(documentObject, container, createIcon) {
     const historyBackButton = buildIconButton(documentObject, createIcon, {
         className: "icon-btn icon-btn-sm",
         icon: "arrow-left",
-        id: "history-back-button",
+        id: elementId("history-back-button"),
         label: "Navigate back",
     });
     historyBackButton.disabled = true;
     const historyForwardButton = buildIconButton(documentObject, createIcon, {
         className: "icon-btn icon-btn-sm",
         icon: "arrow-right",
-        id: "history-forward-button",
+        id: elementId("history-forward-button"),
         label: "Navigate forward",
     });
     historyForwardButton.disabled = true;
@@ -346,22 +353,34 @@ export function buildViewportDom(documentObject, container, createIcon) {
 
     const viewHeaderEmptyTitle = documentObject.createElement("span");
     viewHeaderEmptyTitle.className = "view-header-empty-title";
-    viewHeaderEmptyTitle.id = "view-header-empty-title";
+    viewHeaderEmptyTitle.id = elementId("view-header-empty-title");
     viewHeaderEmptyTitle.textContent = "New tab";
     headerLeft.appendChild(viewHeaderEmptyTitle);
 
     const viewHeaderDocMeta = documentObject.createElement("div");
     viewHeaderDocMeta.className = "workspace-identity";
-    viewHeaderDocMeta.id = "view-header-doc-meta";
+    viewHeaderDocMeta.id = elementId("view-header-doc-meta");
     viewHeaderDocMeta.hidden = true;
 
-    const docPathButton = buildTextButton(documentObject, "path.nom", "path-chip-button", "button", "doc-path-button");
+    const docPathButton = buildTextButton(
+        documentObject,
+        "path.nom",
+        "path-chip-button",
+        "button",
+        elementId("doc-path-button")
+    );
     docPathButton.title = "Move or rename .nom file";
     const docKindBadge = documentObject.createElement("span");
     docKindBadge.className = "pill";
-    docKindBadge.id = "doc-kind-badge";
+    docKindBadge.id = elementId("doc-kind-badge");
     docKindBadge.textContent = "Note";
-    const docIdBadge = buildTextButton(documentObject, "doc-id", "block-id-chip block-id-button", "button", "doc-id-badge");
+    const docIdBadge = buildTextButton(
+        documentObject,
+        "doc-id",
+        "block-id-chip block-id-button",
+        "button",
+        elementId("doc-id-badge")
+    );
     docIdBadge.title = "Copy document interlink";
     viewHeaderDocMeta.appendChild(docPathButton);
     viewHeaderDocMeta.appendChild(docKindBadge);
@@ -369,9 +388,12 @@ export function buildViewportDom(documentObject, container, createIcon) {
     headerLeft.appendChild(viewHeaderDocMeta);
     viewHeader.appendChild(headerLeft);
 
+    const headerEnd = documentObject.createElement("div");
+    headerEnd.className = "view-header-end";
+
     const viewHeaderActions = documentObject.createElement("div");
     viewHeaderActions.className = "view-header-right";
-    viewHeaderActions.id = "view-header-actions";
+    viewHeaderActions.id = elementId("view-header-actions");
     viewHeaderActions.hidden = true;
 
     const modeSwitcher = documentObject.createElement("div");
@@ -384,7 +406,7 @@ export function buildViewportDom(documentObject, container, createIcon) {
         "Edit",
         "btn btn-subtle btn-xs mode-toggle-btn",
         "button",
-        "mode-toggle-button"
+        elementId("mode-toggle-button")
     );
     modeToggleButton.dataset.mode = "display";
     modeToggleButton.setAttribute("aria-label", "Switch to Edit mode");
@@ -395,7 +417,7 @@ export function buildViewportDom(documentObject, container, createIcon) {
         "Raw",
         "btn btn-subtle btn-xs mode-raw-toggle",
         "button",
-        "mode-raw-button"
+        elementId("mode-raw-button")
     );
     modeRawButton.setAttribute("aria-pressed", "false");
     modeRawButton.title = "Toggle raw .nom source";
@@ -405,37 +427,85 @@ export function buildViewportDom(documentObject, container, createIcon) {
 
     const workspaceActions = documentObject.createElement("div");
     workspaceActions.className = "workspace-actions";
-    workspaceActions.id = "workspace-actions";
-    const deleteDocButton = buildTextButton(documentObject, "Delete", "btn btn-danger btn-xs", "button", "delete-doc-button");
+    workspaceActions.id = elementId("workspace-actions");
+    const deleteDocButton = buildTextButton(
+        documentObject,
+        "Delete",
+        "btn btn-danger btn-xs",
+        "button",
+        elementId("delete-doc-button")
+    );
     const deleteConfirmGroup = documentObject.createElement("div");
     deleteConfirmGroup.className = "inline-group";
-    deleteConfirmGroup.id = "delete-confirm-group";
+    deleteConfirmGroup.id = elementId("delete-confirm-group");
     deleteConfirmGroup.hidden = true;
-    const confirmDeleteButton = buildTextButton(documentObject, "Confirm delete", "btn btn-danger btn-xs", "button", "confirm-delete-button");
-    const cancelDeleteButton = buildTextButton(documentObject, "Cancel", "btn btn-subtle btn-xs", "button", "cancel-delete-button");
+    const confirmDeleteButton = buildTextButton(
+        documentObject,
+        "Confirm delete",
+        "btn btn-danger btn-xs",
+        "button",
+        elementId("confirm-delete-button")
+    );
+    const cancelDeleteButton = buildTextButton(
+        documentObject,
+        "Cancel",
+        "btn btn-subtle btn-xs",
+        "button",
+        elementId("cancel-delete-button")
+    );
     deleteConfirmGroup.appendChild(confirmDeleteButton);
     deleteConfirmGroup.appendChild(cancelDeleteButton);
     workspaceActions.appendChild(deleteDocButton);
     workspaceActions.appendChild(deleteConfirmGroup);
     viewHeaderActions.appendChild(workspaceActions);
-    viewHeader.appendChild(viewHeaderActions);
+
+    const viewHeaderPaneActions = documentObject.createElement("div");
+    viewHeaderPaneActions.className = "view-header-pane-actions";
+    const splitViewportButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "split-vertical",
+        id: elementId("split-viewport-button"),
+        label: "Split right",
+        title: "Split right (Ctrl+\\)",
+    });
+    const closeSplitPaneButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "close",
+        id: elementId("close-split-pane-button"),
+        label: "Close pane",
+        title: "Close pane",
+    });
+    closeSplitPaneButton.hidden = true;
+    viewHeaderPaneActions.appendChild(splitViewportButton);
+    viewHeaderPaneActions.appendChild(closeSplitPaneButton);
+
+    headerEnd.appendChild(viewHeaderActions);
+    headerEnd.appendChild(viewHeaderPaneActions);
+    viewHeader.appendChild(headerEnd);
     root.appendChild(viewHeader);
 
+    const movePathInputId = elementId("move-path-input");
     const moveFileForm = documentObject.createElement("form");
     moveFileForm.className = "move-form";
-    moveFileForm.id = "move-file-form";
+    moveFileForm.id = elementId("move-file-form");
     moveFileForm.hidden = true;
     const moveLabel = documentObject.createElement("label");
     moveLabel.className = "move-label";
-    moveLabel.setAttribute("for", "move-path-input");
+    moveLabel.setAttribute("for", movePathInputId);
     moveLabel.textContent = "Move .nom file";
     const movePathInput = documentObject.createElement("input");
-    movePathInput.id = "move-path-input";
-    movePathInput.className = "text-input mono-input";
+    movePathInput.id = movePathInputId;
+    movePathInput.className = "text-input mono-input move-path-input";
     movePathInput.type = "text";
     movePathInput.setAttribute("aria-label", "Relative .nom file path");
     const submitMoveButton = buildTextButton(documentObject, "Move", "btn btn-primary btn-xs", "submit");
-    const cancelMoveButton = buildTextButton(documentObject, "Cancel", "btn btn-subtle btn-xs", "button", "cancel-move-button");
+    const cancelMoveButton = buildTextButton(
+        documentObject,
+        "Cancel",
+        "btn btn-subtle btn-xs",
+        "button",
+        elementId("cancel-move-button")
+    );
     moveFileForm.appendChild(moveLabel);
     moveFileForm.appendChild(movePathInput);
     moveFileForm.appendChild(submitMoveButton);
@@ -444,12 +514,12 @@ export function buildViewportDom(documentObject, container, createIcon) {
 
     const externalChangeBanner = documentObject.createElement("div");
     externalChangeBanner.className = "external-change-banner";
-    externalChangeBanner.id = "external-change-banner";
+    externalChangeBanner.id = elementId("external-change-banner");
     externalChangeBanner.setAttribute("role", "status");
     externalChangeBanner.hidden = true;
     const externalChangeMessage = documentObject.createElement("span");
     externalChangeMessage.className = "external-change-message";
-    externalChangeMessage.id = "external-change-message";
+    externalChangeMessage.id = elementId("external-change-message");
     externalChangeMessage.textContent =
         "This file changed outside the editor. Unsaved local edits are preserved.";
     const externalChangeActions = documentObject.createElement("div");
@@ -459,14 +529,14 @@ export function buildViewportDom(documentObject, container, createIcon) {
         "Reload from disk",
         "btn btn-primary btn-xs",
         "button",
-        "external-change-reload-button"
+        elementId("external-change-reload-button")
     );
     const externalChangeKeepButton = buildTextButton(
         documentObject,
         "Keep local edits",
         "btn btn-subtle btn-xs",
         "button",
-        "external-change-keep-button"
+        elementId("external-change-keep-button")
     );
     externalChangeActions.appendChild(externalChangeReloadButton);
     externalChangeActions.appendChild(externalChangeKeepButton);
@@ -476,28 +546,28 @@ export function buildViewportDom(documentObject, container, createIcon) {
 
     const workspaceScroll = documentObject.createElement("div");
     workspaceScroll.className = "workspace-scroll";
-    workspaceScroll.id = "workspace-scroll";
+    workspaceScroll.id = elementId("workspace-scroll");
 
     const emptyState = documentObject.createElement("div");
     emptyState.className = "new-tab-view";
-    emptyState.id = "empty-state";
+    emptyState.id = elementId("empty-state");
     const newTabActions = documentObject.createElement("div");
     newTabActions.className = "new-tab-actions";
     const newTabNoteButton = buildNewTabAction(documentObject, createIcon, {
         icon: "edit",
-        id: "new-tab-note-button",
+        id: elementId("new-tab-note-button"),
         label: "New note",
         shortcut: "Ctrl + N",
     });
     const newTabTemplateButton = buildNewTabAction(documentObject, createIcon, {
         icon: "template",
-        id: "new-tab-template-button",
+        id: elementId("new-tab-template-button"),
         label: "New template",
         shortcut: null,
     });
     const newTabSwitcherButton = buildNewTabAction(documentObject, createIcon, {
         icon: "search",
-        id: "new-tab-switcher-button",
+        id: elementId("new-tab-switcher-button"),
         label: "Go to file",
         shortcut: "Ctrl + O",
     });
@@ -509,35 +579,35 @@ export function buildViewportDom(documentObject, container, createIcon) {
 
     const workspaceBody = documentObject.createElement("div");
     workspaceBody.className = "workspace-body";
-    workspaceBody.id = "workspace-body";
+    workspaceBody.id = elementId("workspace-body");
     workspaceBody.hidden = true;
 
     const canvas = documentObject.createElement("div");
     canvas.className = "workspace-canvas";
 
     const displayPane = documentObject.createElement("div");
-    displayPane.id = "display-pane";
+    displayPane.id = elementId("display-pane");
     displayPane.className = "pane-stack";
 
     const displayHeader = documentObject.createElement("header");
     displayHeader.className = "doc-display-header";
     const displayTitleSlot = documentObject.createElement("div");
-    displayTitleSlot.id = "display-title-slot";
+    displayTitleSlot.id = elementId("display-title-slot");
     const displayTagsSlot = documentObject.createElement("div");
     displayTagsSlot.className = "doc-tags-line";
-    displayTagsSlot.id = "display-tags-slot";
+    displayTagsSlot.id = elementId("display-tags-slot");
     displayHeader.appendChild(displayTitleSlot);
     displayHeader.appendChild(displayTagsSlot);
     displayPane.appendChild(displayHeader);
 
     const displayBlocks = documentObject.createElement("div");
     displayBlocks.className = "blocks-stack";
-    displayBlocks.id = "display-blocks";
+    displayBlocks.id = elementId("display-blocks");
     displayPane.appendChild(displayBlocks);
 
     const addBlockBar = documentObject.createElement("div");
     addBlockBar.className = "add-block-bar add-block-bar-quiet";
-    addBlockBar.id = "display-add-block-bar";
+    addBlockBar.id = elementId("display-add-block-bar");
     addBlockBar.hidden = true;
     const addHint = documentObject.createElement("span");
     addHint.className = "muted-note";
@@ -554,8 +624,8 @@ export function buildViewportDom(documentObject, container, createIcon) {
     canvas.appendChild(displayPane);
 
     const rawPane = documentObject.createElement("div");
-    rawPane.id = "raw-pane";
-    rawPane.className = "pane-stack";
+    rawPane.id = elementId("raw-pane");
+    rawPane.className = "pane-stack raw-pane";
     rawPane.hidden = true;
 
     const rawToolbar = documentObject.createElement("div");
@@ -566,12 +636,12 @@ export function buildViewportDom(documentObject, container, createIcon) {
 
     const rawReadOnlyBadge = documentObject.createElement("span");
     rawReadOnlyBadge.className = "pill";
-    rawReadOnlyBadge.id = "raw-readonly-badge";
+    rawReadOnlyBadge.id = elementId("raw-readonly-badge");
     rawReadOnlyBadge.textContent = "Read-only";
 
     const rawEditActions = documentObject.createElement("div");
     rawEditActions.className = "inline-group raw-edit-actions";
-    rawEditActions.id = "raw-edit-actions";
+    rawEditActions.id = elementId("raw-edit-actions");
     rawEditActions.hidden = true;
 
     const rawSaveButton = buildTextButton(
@@ -579,7 +649,7 @@ export function buildViewportDom(documentObject, container, createIcon) {
         "Save",
         "btn btn-subtle btn-xs raw-save-btn",
         "button",
-        "raw-save-button"
+        elementId("raw-save-button")
     );
     rawSaveButton.title = "Save raw .nom source (Ctrl+S)";
     rawSaveButton.disabled = true;
@@ -589,7 +659,7 @@ export function buildViewportDom(documentObject, container, createIcon) {
         "Format",
         "btn btn-subtle btn-xs",
         "button",
-        "raw-format-button"
+        elementId("raw-format-button")
     );
     rawFormatButton.title = "Format and indent .nom source (Shift+Alt+F)";
 
@@ -598,14 +668,14 @@ export function buildViewportDom(documentObject, container, createIcon) {
         "Revert",
         "btn btn-subtle btn-xs",
         "button",
-        "raw-revert-button"
+        elementId("raw-revert-button")
     );
     rawRevertButton.title = "Discard unsaved raw changes";
     rawRevertButton.disabled = true;
 
     const rawDirtyBadge = documentObject.createElement("span");
     rawDirtyBadge.className = "pill raw-dirty-pill";
-    rawDirtyBadge.id = "raw-dirty-badge";
+    rawDirtyBadge.id = elementId("raw-dirty-badge");
     rawDirtyBadge.textContent = "Saved";
 
     rawEditActions.append(rawSaveButton, rawFormatButton, rawRevertButton, rawDirtyBadge);
@@ -618,22 +688,22 @@ export function buildViewportDom(documentObject, container, createIcon) {
         "Spaces: 4",
         "pill raw-metric-button",
         "button",
-        "raw-indent-button"
+        elementId("raw-indent-button")
     );
     rawIndentButton.title = "Open Editor settings for tab width and auto-formatting";
     const rawCursorPosition = documentObject.createElement("span");
     rawCursorPosition.className = "pill raw-metric-tabular";
-    rawCursorPosition.id = "raw-cursor-position";
+    rawCursorPosition.id = elementId("raw-cursor-position");
     rawCursorPosition.textContent = "Line 1, Col 1";
     const rawByteCount = documentObject.createElement("span");
     rawByteCount.className = "pill raw-metric-tabular";
-    rawByteCount.id = "raw-byte-count";
+    rawByteCount.id = elementId("raw-byte-count");
     rawByteCount.textContent = "0 B";
     rawMetrics.append(rawIndentButton, rawCursorPosition, rawByteCount);
     rawToolbar.append(rawToolbarLeft, rawMetrics);
     rawPane.appendChild(rawToolbar);
 
-    const rawEditorElements = buildRawEditorDom(documentObject);
+    const rawEditorElements = buildRawEditorDom(documentObject, idPrefix);
     rawPane.appendChild(rawEditorElements.rawEditorFrame);
     canvas.appendChild(rawPane);
     workspaceBody.appendChild(canvas);
@@ -641,20 +711,20 @@ export function buildViewportDom(documentObject, container, createIcon) {
 
     const vaultFilePane = documentObject.createElement("div");
     vaultFilePane.className = "workspace-body vault-file-workspace";
-    vaultFilePane.id = "vault-file-pane";
+    vaultFilePane.id = elementId("vault-file-pane");
     vaultFilePane.hidden = true;
     const fileCanvas = documentObject.createElement("div");
     fileCanvas.className = "workspace-canvas";
     const rawTextFilePane = documentObject.createElement("div");
-    rawTextFilePane.id = "raw-text-file-pane";
-    rawTextFilePane.className = "pane-stack";
+    rawTextFilePane.id = elementId("raw-text-file-pane");
+    rawTextFilePane.className = "pane-stack raw-text-file-pane";
     rawTextFilePane.hidden = true;
     const binaryFallbackPane = documentObject.createElement("div");
-    binaryFallbackPane.id = "binary-fallback-pane";
+    binaryFallbackPane.id = elementId("binary-fallback-pane");
     binaryFallbackPane.className = "pane-stack";
     binaryFallbackPane.hidden = true;
     const pluginHostPane = documentObject.createElement("div");
-    pluginHostPane.id = "plugin-host-pane";
+    pluginHostPane.id = elementId("plugin-host-pane");
     pluginHostPane.className = "pane-stack";
     pluginHostPane.hidden = true;
     fileCanvas.appendChild(rawTextFilePane);
@@ -671,6 +741,7 @@ export function buildViewportDom(documentObject, container, createIcon) {
         binaryFallbackPane,
         cancelDeleteButton,
         cancelMoveButton,
+        closeSplitPaneButton,
         confirmDeleteButton,
         deleteConfirmGroup,
         deleteDocButton,
@@ -725,10 +796,13 @@ export function buildViewportDom(documentObject, container, createIcon) {
         rawStatusDot: rawEditorElements.rawStatusDot,
         rawStatusStrip: rawEditorElements.rawStatusStrip,
         rawTextFilePane,
+        root,
+        splitViewportButton,
         vaultFilePane,
         viewHeaderActions,
         viewHeaderDocMeta,
         viewHeaderEmptyTitle,
+        viewHeaderPaneActions,
         workspaceActions,
         workspaceBody,
         workspaceScroll,

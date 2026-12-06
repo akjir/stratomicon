@@ -17,13 +17,13 @@ import { createContextMenu } from "./context_menu.js";
 import { createPanelResizeController } from "./panel_resize.js";
 import { createShellSettingsController } from "./settings_view.js";
 import {
-    buildEmptySkeletonViewport,
     createDefaultWindowState,
     createInitialShellState,
     defaultDynamicImport,
     deriveExternalPluginsPath,
     formatShellError,
     isInteractiveTitlebarTarget,
+    isTabCloseTarget,
     queryShellElements,
     renderRibbonActionGroup,
     renderSidePanelElements,
@@ -36,6 +36,7 @@ import {
 import { createShellEventController } from "./shell_events.js";
 import { createShellPluginManager } from "./shell_plugins.js";
 import { createShellTabsController } from "./shell_tabs.js";
+import { createShellViewportController } from "./shell_viewport.js";
 import { createVaultViewController } from "./vault_view.js";
 
 const COMPACT_MOBILE_BREAKPOINT_PX = 900;
@@ -179,6 +180,7 @@ export function createShellHost(options) {
             rightVisible,
         });
         panelResizeController.clampToContainer();
+        viewportController?.clampSplitToContainer();
     };
 
     const setPanelOpen = (side, isOpen, panelOptions = {}) => {
@@ -292,11 +294,15 @@ export function createShellHost(options) {
         }
     };
 
+    let viewportController = null;
+
     const tabsController = createShellTabsController({
         addListener,
         documentObject,
         elements,
         findViewport,
+        focusViewportPane: (paneId) => viewportController?.setFocusedViewportPane(paneId) ?? false,
+        globalObject,
         state,
     });
 
@@ -376,14 +382,21 @@ export function createShellHost(options) {
     };
 
     const renderTitlebarSlot = () => {
-        if (!elements.titlebarPluginSlot) {
-            return;
+        const activeItems = getActivePluginEntries(state.titlebarItems);
+        if (elements.titlebarPluginSlot) {
+            renderSlotContainers(
+                documentObject,
+                elements.titlebarPluginSlot,
+                activeItems.filter((item) => item.pane !== "right")
+            );
         }
-        renderSlotContainers(
-            documentObject,
-            elements.titlebarPluginSlot,
-            getActivePluginEntries(state.titlebarItems)
-        );
+        if (elements.titlebarPluginSlotRight) {
+            renderSlotContainers(
+                documentObject,
+                elements.titlebarPluginSlotRight,
+                state.viewportSplit ? activeItems.filter((item) => item.pane === "right") : []
+            );
+        }
     };
 
     const syncActivePluginSurfaces = () => {
@@ -395,81 +408,18 @@ export function createShellHost(options) {
         syncPanelLayout();
     };
 
-    const mountEmptySkeletonViewport = () => {
-        if (!elements.viewportHost) {
-            return;
-        }
-        elements.viewportHost.replaceChildren(buildEmptySkeletonViewport(documentObject));
-        if (elements.titlebarSurfaceTitle) {
-            elements.titlebarSurfaceTitle.textContent = "Stratomicon";
-        }
-        tabsController.renderTabsBar();
-    };
-
-    const activateViewport = (viewportId) => {
-        const target = findViewport(viewportId);
-        if (!target || !elements.viewportHost) {
-            return false;
-        }
-        if (state.activeViewportId === target.id && state.activeViewportCleanup !== null) {
-            return true;
-        }
-        if (typeof state.activeViewportCleanup === "function") {
-            state.activeViewportCleanup();
-            state.activeViewportCleanup = null;
-        }
-        state.activeViewportId = target.id;
-        state.tabsState = null;
-        elements.viewportHost.replaceChildren();
-        if (elements.titlebarSurfaceTitle) {
-            elements.titlebarSurfaceTitle.textContent = target.title || "Stratomicon";
-        }
-        tabsController.renderTabsBar();
-        syncActivePluginSurfaces();
-
-        const handle = target.mount(elements.viewportHost);
-        if (typeof handle === "function") {
-            state.activeViewportCleanup = handle;
-        } else if (handle && typeof handle.dispose === "function") {
-            state.activeViewportCleanup = () => handle.dispose();
-        }
-        tabsController.renderTabsBar();
-        syncActivePluginSurfaces();
-        renderRibbonActions();
-        emit("viewport:changed", {
-            pluginId: target.pluginId,
-            tabs: Boolean(target.tabs),
-            viewportId: target.id,
-        });
-        return true;
-    };
-
-    const activateDefaultViewport = (excludedViewportId = null) => {
-        const sorted = sortByOrderThenId(state.viewports).filter(
-            (entry) => entry.id !== excludedViewportId
-        );
-        const preferred = sorted.find((entry) => entry.default) ?? sorted[0] ?? null;
-        if (preferred !== null) {
-            return activateViewport(preferred.id);
-        }
-        if (typeof state.activeViewportCleanup === "function") {
-            state.activeViewportCleanup();
-            state.activeViewportCleanup = null;
-        }
-        state.activeViewportId = null;
-        state.tabsState = null;
-        mountEmptySkeletonViewport();
-        syncActivePluginSurfaces();
-        renderRibbonActions();
-        return false;
-    };
-
-    const ensureActiveViewport = () => {
-        if (state.activeViewportId !== null && findViewport(state.activeViewportId) !== null) {
-            return;
-        }
-        activateDefaultViewport();
-    };
+    viewportController = createShellViewportController({
+        documentObject,
+        elements,
+        emit,
+        findViewport,
+        globalObject,
+        renderRibbonActions,
+        renderTabsBar: tabsController.renderTabsBar,
+        renderTitlebarSlot,
+        state,
+        syncActivePluginSurfaces,
+    });
 
     const activatePanelView = (side, viewId) => {
         const activePluginId = getActivePluginId();
@@ -605,15 +555,16 @@ export function createShellHost(options) {
         );
 
     const pluginManager = createShellPluginManager({
-        activateDefaultViewport,
+        activateDefaultViewport: viewportController.activateDefaultViewport,
         activatePanelView,
-        activateViewport,
+        activateViewport: viewportController.activateViewport,
         autoSaveDebounceMs: options.autoSaveDebounceMs,
         contextMenu,
+        disposeViewportPanes: viewportController.disposeViewportPanes,
         documentObject,
         elements,
         emit,
-        ensureActiveViewport,
+        ensureActiveViewport: viewportController.ensureActiveViewport,
         getActivePluginId,
         globalObject,
         importPluginModule,
@@ -627,9 +578,11 @@ export function createShellHost(options) {
         renderStatusItems,
         renderTabsBar: tabsController.renderTabsBar,
         renderTitlebarSlot,
+        setFocusedViewportPane: viewportController.setFocusedViewportPane,
         setPanelOpen,
         setStatus,
         setTheme,
+        setViewportSplit: viewportController.setViewportSplit,
         settingsController,
         state,
         syncActivePluginSurfaces,
@@ -657,13 +610,14 @@ export function createShellHost(options) {
         elements,
         globalObject,
         isPanelAvailable,
+        setFocusedViewportPane: viewportController.setFocusedViewportPane,
         setPanelOpen,
         state,
         syncWindowChrome,
     });
 
     syncWindowChrome();
-    mountEmptySkeletonViewport();
+    viewportController.mountEmptySkeletonViewport();
     syncActivePluginSurfaces();
 
     return {
@@ -745,10 +699,11 @@ export function createShellHost(options) {
                 state.coreEventUnsubscribe();
                 state.coreEventUnsubscribe = null;
             }
-            tabsController.closeTabListPopover();
+            tabsController.dispose();
             vaultController.closeQuickSwitcher();
             vaultController.closeVaultManager({ force: true });
             panelResizeController.dispose();
+            viewportController.dispose();
             pluginManager.unloadAllPlugins();
             contextMenu.dispose();
             state.eventListeners.clear();
@@ -768,8 +723,8 @@ export function createShellHost(options) {
 }
 
 /**
- * Registers static App Shell panel toggle, undo notice, and desktop window chrome listeners.
- * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, globalObject: StratomiconGlobalObject, isPanelAvailable: (side: "left" | "right") => boolean, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, state: ShellHostState, syncWindowChrome: () => void }} context Shell chrome binding context.
+ * Registers static App Shell panel toggle, viewport pane focus, undo notice, and desktop window chrome listeners.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, globalObject: StratomiconGlobalObject, isPanelAvailable: (side: "left" | "right") => boolean, setFocusedViewportPane: (paneId: ViewportPaneId) => boolean, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, state: ShellHostState, syncWindowChrome: () => void }} context Shell chrome binding context.
  */
 function bindShellChromeListeners(context) {
     const {
@@ -777,10 +732,40 @@ function bindShellChromeListeners(context) {
         elements,
         globalObject,
         isPanelAvailable,
+        setFocusedViewportPane,
         setPanelOpen,
         state,
         syncWindowChrome,
     } = context;
+
+    const bindPaneFocusListeners = (targetElement, paneId) => {
+        addListener(
+            targetElement,
+            "mousedown",
+            (event) => {
+                if (!state.viewportSplit || isTabCloseTarget(event.target)) {
+                    return;
+                }
+                setFocusedViewportPane(paneId);
+            },
+            true
+        );
+        addListener(
+            targetElement,
+            "focusin",
+            () => {
+                if (state.viewportSplit) {
+                    setFocusedViewportPane(paneId);
+                }
+            },
+            false
+        );
+    };
+
+    bindPaneFocusListeners(elements.viewportPaneLeft, "left");
+    bindPaneFocusListeners(elements.viewportPaneRight, "right");
+    bindPaneFocusListeners(elements.titlebarPaneLeft, "left");
+    bindPaneFocusListeners(elements.titlebarPaneRight, "right");
 
     const toggleWindowMaximize = () => {
         if (typeof state.transport?.toggleMaximizeWindow !== "function") {

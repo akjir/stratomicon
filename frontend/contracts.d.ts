@@ -920,6 +920,9 @@ interface ContextMenuController {
     open: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
 }
 
+/** Canonical viewport split pane slot identifier. */
+type ViewportPaneId = "left" | "right";
+
 /** Single shell-managed titlebar tab entry. */
 interface ShellTabEntry {
     closable?: boolean;
@@ -931,19 +934,47 @@ interface ShellTabEntry {
     tooltip?: string;
 }
 
-/** Tab bar state provided by an opt-in Viewport plugin. */
-interface ShellTabsState {
+/** Alias for a titlebar tab descriptor used by workspace plugins. */
+type ShellTabDescriptor = ShellTabEntry;
+
+/** Single pane tab list and active tab ID provided inside `ShellTabsState.panes`. */
+interface ShellTabPaneState {
     activeTabId: string | null;
-    canGoBack?: boolean;
-    canGoForward?: boolean;
-    onActivate?: (tabId: string) => void;
-    onClose?: (tabId: string) => void;
-    onContextMenu?: (tabId: string, event: MouseEvent) => void;
-    onGoBack?: () => void;
-    onGoForward?: () => void;
-    onNewTab?: () => void;
-    onSelect?: (tabId: string) => void;
     tabs: ShellTabEntry[];
+}
+
+/** Tab move or reorder request emitted by Shell pointer drag-and-drop. */
+interface ShellTabMoveRequest {
+    sourcePaneId: ViewportPaneId;
+    tabId: string;
+    targetIndex: number;
+    targetPaneId: ViewportPaneId;
+}
+
+/** Frozen mount context passed into `registerViewport({ mount })` for each mounted pane. */
+interface ShellViewportPaneMountContext {
+    container: HTMLElement;
+    paneId: ViewportPaneId;
+}
+
+/** Snapshot of the active viewport's split and focus layout returned by `shell.getViewportLayout()`. */
+interface ShellViewportLayout {
+    focusedPaneId: ViewportPaneId;
+    split: boolean;
+    viewportId: string | null;
+}
+
+/** Pane-aware tab bar state provided by an opt-in Viewport plugin. */
+interface ShellTabsState {
+    onActivate?: (paneId: ViewportPaneId, tabId: string) => void;
+    onClose?: (paneId: ViewportPaneId, tabId: string) => void;
+    onContextMenu?: (paneId: ViewportPaneId, tabId: string, event: MouseEvent) => void;
+    onMoveTab?: (moveRequest: ShellTabMoveRequest) => void;
+    onNewTab?: (paneId: ViewportPaneId) => void;
+    panes: {
+        left: ShellTabPaneState;
+        right?: ShellTabPaneState | null;
+    };
 }
 
 /** Mounted plugin custom element contract supporting context injection and teardown. */
@@ -1084,14 +1115,17 @@ interface ShellPluginApi {
     fileViews: Readonly<ShellFileViewsApi>;
     getActivePanelViewId: (side: "left" | "right") => string | null;
     getActiveViewportId: () => string | null;
+    getFocusedViewportPane: () => ViewportPaneId;
     getPlatformCapabilities?: () => PlatformCapabilities | null;
     getTheme: () => string;
     getVaultSnapshot: () => VaultSnapshot | null;
+    getViewportLayout: () => ShellViewportLayout;
     isContextMenuOpen: () => boolean;
     isModalOpen?: () => boolean;
     isNodeInContextMenu: (node: Node | null | undefined) => boolean;
     isPanelAvailable: (side: "left" | "right") => boolean;
     isPanelOpen: (side: "left" | "right") => boolean;
+    isViewportSplit: () => boolean;
     on: (eventName: string, handler: (payload?: any) => void) => () => void;
     openSettings: (tabId?: string) => void;
     openVault: (
@@ -1155,20 +1189,30 @@ interface ShellPluginApi {
         id: string;
         mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
         order?: number;
+        pane?: ViewportPaneId;
     }) => () => void;
     registerViewport: (spec: {
         default?: boolean;
         id: string;
-        mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
+        mount: (
+            context: Readonly<ShellViewportPaneMountContext>
+        ) => (() => void) | { dispose: () => void } | void;
+        onFocusPane?: (paneId: ViewportPaneId) => void;
         order?: number;
+        splittable?: boolean;
         tabs?: boolean;
         title?: string;
     }) => () => void;
+    setFocusedViewportPane: (paneId: ViewportPaneId) => boolean;
     setPanelOpen: (side: "left" | "right", isOpen: boolean) => void;
     setStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
     setTabsState: (nextTabsState: ShellTabsState | null) => void;
     setTheme: (nextTheme: string) => void;
-    setTitlebarTitle: (title: string) => void;
+    setTitlebarTitle: (title: string, paneId?: ViewportPaneId) => void;
+    setViewportSplit: (
+        split: boolean,
+        splitOptions?: { focusPane?: ViewportPaneId; ratio?: number }
+    ) => boolean;
     showContextMenu: (clientX: number, clientY: number, items: ContextMenuItem[]) => void;
     toggleTheme: () => void;
 }
@@ -1219,6 +1263,7 @@ interface ShellSlotItemEntry {
     container: HTMLElement;
     id: string;
     order: number;
+    pane?: ViewportPaneId;
     pluginId: string;
 }
 
@@ -1231,10 +1276,14 @@ interface ShellStatusItemEntry extends ShellSlotItemEntry {
 interface ShellViewportEntry {
     default: boolean;
     id: string;
-    mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
+    mount: (
+        context: Readonly<ShellViewportPaneMountContext>
+    ) => (() => void) | { dispose: () => void } | void;
+    onFocusPane?: ((paneId: ViewportPaneId) => void) | null;
     order: number;
     origin?: string;
     pluginId: string;
+    splittable: boolean;
     tabs: boolean;
     title: string;
 }
@@ -1252,10 +1301,10 @@ interface ShellHostState {
     activeLeftViewsByPlugin: Map<string, string>;
     activeRightViewsByPlugin: Map<string, string>;
     activeVaultEpoch: number;
-    activeViewportCleanup: (() => void) | null;
     activeViewportId: string | null;
     coreEventUnsubscribe: (() => void) | null;
     eventListeners: Map<string, Set<(payload?: unknown) => void>>;
+    focusedViewportPane: ViewportPaneId;
     lastCoreEventSeq: number;
     leftFooterItems: ShellSlotItemEntry[];
     leftPanelOpen: boolean;
@@ -1271,13 +1320,18 @@ interface ShellHostState {
     rightPanelOpen: boolean;
     rightViews: ShellPanelViewEntry[];
     statusItems: ShellStatusItemEntry[];
-    tabListOpen: boolean;
+    tabListPane: ViewportPaneId | null;
     tabsState: ShellTabsState | null;
     theme: string;
     titlebarItems: ShellSlotItemEntry[];
     transport: StratomiconTransport | null;
     undoHandler: (() => void) | null;
     vaultSnapshot: VaultSnapshot | null;
+    viewportPaneCleanups: {
+        left: (() => void) | null;
+        right: (() => void) | null;
+    };
+    viewportSplit: boolean;
     viewports: ShellViewportEntry[];
     windowState: WindowState;
 }
@@ -1370,6 +1424,7 @@ interface ShellPluginManagerContext {
     renderStatusItems: () => void;
     renderTabsBar: () => void;
     renderTitlebarSlot: () => void;
+    setFocusedViewportPane: (paneId: ViewportPaneId) => boolean;
     setPanelOpen: (
         side: "left" | "right",
         isOpen: boolean,
@@ -1377,6 +1432,10 @@ interface ShellPluginManagerContext {
     ) => void;
     setStatus: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
     setTheme: (nextTheme: string) => void;
+    setViewportSplit: (
+        split: boolean,
+        splitOptions?: { focusPane?: ViewportPaneId; ratio?: number }
+    ) => boolean;
     settingsController: ShellSettingsController;
     state: ShellHostState;
     syncActivePluginSurfaces: () => void;

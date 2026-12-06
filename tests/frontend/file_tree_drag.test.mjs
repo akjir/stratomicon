@@ -616,17 +616,29 @@ test("pure folder rename helpers validate names, rewrite prefixes strictly, and 
     ]);
 
     const tabWorkspace = {
-        activeTabId: "tab-1",
-        tabs: [
-            { documentId: "doc-1", id: "tab-1", vaultFilePath: null },
-            { documentId: null, id: "tab-2", vaultFilePath: "projects/sub/notes.txt" },
-            { documentId: null, id: "tab-3", vaultFilePath: "projects-extra/notes.txt" },
-        ],
+        focusedPaneId: "left",
+        nextTabNumber: 5,
+        panes: {
+            left: {
+                activeTabId: "tab-1",
+                tabs: [
+                    { documentId: "doc-1", id: "tab-1", vaultFilePath: null },
+                    { documentId: null, id: "tab-2", vaultFilePath: "projects/sub/notes.txt" },
+                    { documentId: null, id: "tab-3", vaultFilePath: "projects-extra/notes.txt" },
+                ],
+            },
+            right: {
+                activeTabId: "tab-4",
+                tabs: [{ documentId: null, id: "tab-4", vaultFilePath: "projects/brief.pdf" }],
+            },
+        },
+        split: true,
     };
     assert.equal(updateFolderPrefixInWorkspace(tabWorkspace, "projects", "initiatives"), true);
-    assert.equal(tabWorkspace.tabs[0].vaultFilePath, null);
-    assert.equal(tabWorkspace.tabs[1].vaultFilePath, "initiatives/sub/notes.txt");
-    assert.equal(tabWorkspace.tabs[2].vaultFilePath, "projects-extra/notes.txt");
+    assert.equal(tabWorkspace.panes.left.tabs[0].vaultFilePath, null);
+    assert.equal(tabWorkspace.panes.left.tabs[1].vaultFilePath, "initiatives/sub/notes.txt");
+    assert.equal(tabWorkspace.panes.left.tabs[2].vaultFilePath, "projects-extra/notes.txt");
+    assert.equal(tabWorkspace.panes.right.tabs[0].vaultFilePath, "initiatives/brief.pdf");
     assert.equal(updateFolderPrefixInWorkspace(tabWorkspace, "projects", "projects"), false);
 });
 

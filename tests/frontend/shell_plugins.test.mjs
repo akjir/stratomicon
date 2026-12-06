@@ -76,19 +76,24 @@ test("side panels and titlebar items are scoped per active viewport plugin while
                 context.shell.registerViewport({
                     default: true,
                     id: "vp-a",
-                    mount(container) {
+                    mount({ container }) {
                         const node = container.ownerDocument.createElement("div");
                         node.textContent = "Viewport A";
                         container.replaceChildren(node);
                         context.shell.setTabsState({
-                            activeTabId: "a-tab",
                             onActivate() {},
                             onClose() {},
                             onNewTab() {},
-                            tabs: [{ id: "a-tab", title: "Alpha doc" }],
+                            panes: {
+                                left: {
+                                    activeTabId: "a-tab",
+                                    tabs: [{ id: "a-tab", title: "Alpha doc" }],
+                                },
+                            },
                         });
                     },
                     order: 10,
+                    splittable: false,
                     tabs: true,
                     title: "Plugin A",
                 }),
@@ -143,12 +148,13 @@ test("side panels and titlebar items are scoped per active viewport plugin while
                 }),
                 context.shell.registerViewport({
                     id: "vp-b",
-                    mount(container) {
+                    mount({ container }) {
                         const node = container.ownerDocument.createElement("div");
                         node.textContent = "Viewport B";
                         container.replaceChildren(node);
                     },
                     order: 20,
+                    splittable: false,
                     tabs: false,
                     title: "Plugin B",
                 }),
@@ -170,12 +176,13 @@ test("side panels and titlebar items are scoped per active viewport plugin while
                 }),
                 context.shell.registerViewport({
                     id: "vp-c",
-                    mount(container) {
+                    mount({ container }) {
                         const node = container.ownerDocument.createElement("div");
                         node.textContent = "Viewport C";
                         container.replaceChildren(node);
                     },
                     order: 30,
+                    splittable: false,
                     tabs: false,
                     title: "Plugin C",
                 }),
@@ -209,12 +216,13 @@ test("side panels and titlebar items are scoped per active viewport plugin while
                 }),
                 context.shell.registerViewport({
                     id: "vp-d",
-                    mount(container) {
+                    mount({ container }) {
                         const node = container.ownerDocument.createElement("div");
                         node.textContent = "Viewport D";
                         container.replaceChildren(node);
                     },
                     order: 40,
+                    splittable: false,
                     tabs: false,
                     title: "Plugin D",
                 }),
@@ -315,7 +323,11 @@ test("side panels and titlebar items are scoped per active viewport plugin while
 
         // Inactive plugin A calling setTitlebarTitle / setTabsState must not clobber active plugin B.
         pluginAShellApi.setTitlebarTitle("Hijacked by A");
-        pluginAShellApi.setTabsState({ activeTabId: "rogue", tabs: [{ id: "rogue", title: "Rogue" }] });
+        pluginAShellApi.setTabsState({
+            panes: {
+                left: { activeTabId: "rogue", tabs: [{ id: "rogue", title: "Rogue" }] },
+            },
+        });
         assert.equal(doc.getElementById("titlebar-surface-title").textContent, "Plugin B");
         assert.equal(doc.getElementById("titlebar-tabs-group").hidden, true);
 
@@ -591,11 +603,12 @@ test("plugins use side panels, titlebar tabs, and settings implicitly without ex
                     pluginShell = context.shell;
                     const disposeViewport = context.shell.registerViewport({
                         id: "implicit-stage",
-                        mount(container) {
+                        mount({ container }) {
                             const node = container.ownerDocument.createElement("div");
                             node.textContent = "Implicit plugin stage";
                             container.replaceChildren(node);
                         },
+                        splittable: false,
                         title: "Implicit tool",
                     });
                     return {
@@ -666,11 +679,15 @@ test("plugins use side panels, titlebar tabs, and settings implicitly without ex
 
         // Supplying tabs via setTabsState enables Titlebar tabs without declaring tabs: true.
         pluginShell.setTabsState({
-            activeTabId: "t1",
             onActivate() {},
             onClose() {},
             onNewTab() {},
-            tabs: [{ id: "t1", title: "Implicit tab" }],
+            panes: {
+                left: {
+                    activeTabId: "t1",
+                    tabs: [{ id: "t1", title: "Implicit tab" }],
+                },
+            },
         });
         assert.equal(doc.getElementById("titlebar-tabs-group").hidden, false);
         assert.equal(doc.getElementById("tab-list-button").hidden, false);

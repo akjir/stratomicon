@@ -308,12 +308,13 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
                     const disposeViewport = context.shell.registerViewport({
                         default: true,
                         id: "default-workspace",
-                        mount(container) {
+                        mount({ container }) {
                             const div = container.ownerDocument.createElement("div");
                             div.textContent = "Primary workspace stage";
                             container.replaceChildren(div);
                         },
                         order: 10,
+                        splittable: false,
                         tabs: false,
                         title: "Workspace",
                     });

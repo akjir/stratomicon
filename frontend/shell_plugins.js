@@ -30,6 +30,7 @@ import {
     sortPluginsForLoad,
 } from "./shell_dom.js";
 import { createShellIcon } from "./shell_icons.js";
+import { assertValidShellTabsState } from "./shell_tabs.js";
 
 /**
  * Creates the UI plugin loader, reconciler, unloader, and per-plugin shell API factory.
@@ -51,9 +52,11 @@ export function createShellPluginManager(context) {
         renderRibbonActions,
         renderStatusItems,
         renderTabsBar,
+        setFocusedViewportPane,
         setPanelOpen,
         setStatus,
         setTheme,
+        setViewportSplit,
         settingsController,
         state,
         syncActivePluginSurfaces,
@@ -143,15 +146,22 @@ export function createShellPluginManager(context) {
                 return activeMap.get(activePluginId) ?? null;
             },
             getActiveViewportId: () => state.activeViewportId,
+            getFocusedViewportPane: () => state.focusedViewportPane,
             getPlatformCapabilities: () =>
                 state.platformCapabilities ? { ...state.platformCapabilities } : null,
             getTheme: () => state.theme,
             getVaultSnapshot: () => state.vaultSnapshot,
+            getViewportLayout: () => ({
+                focusedPaneId: state.focusedViewportPane,
+                split: state.viewportSplit,
+                viewportId: state.activeViewportId,
+            }),
             isContextMenuOpen: () => contextMenu.isOpen(),
             isModalOpen: () => (typeof isModalOpen === "function" ? Boolean(isModalOpen()) : false),
             isNodeInContextMenu: (node) => contextMenu.containsNode(node),
             isPanelAvailable: (side) => isPanelAvailable(side),
             isPanelOpen: (side) => (side === "left" ? state.leftPanelOpen : state.rightPanelOpen),
+            isViewportSplit: () => state.viewportSplit,
             on(eventName, handler) {
                 return trackDisposer(on(eventName, handler));
             },
@@ -195,6 +205,12 @@ export function createShellPluginManager(context) {
             registerStatusItem: (spec) => trackDisposer(registerStatusItem(spec)),
             registerTitlebarItem: (spec) => trackDisposer(registerTitlebarItem(spec)),
             registerViewport: (spec) => trackDisposer(registerViewport(spec)),
+            setFocusedViewportPane(paneId) {
+                if (!isOwnerOrCore()) {
+                    return false;
+                }
+                return setFocusedViewportPane(paneId);
+            },
             setPanelOpen(side, isOpen) {
                 if (!isOwnerOrCore()) {
                     return;
@@ -211,6 +227,7 @@ export function createShellPluginManager(context) {
                 if (getActivePluginId() !== pluginId) {
                     return;
                 }
+                assertValidShellTabsState(nextTabsState);
                 state.tabsState = nextTabsState;
                 renderTabsBar();
             },
@@ -218,13 +235,25 @@ export function createShellPluginManager(context) {
                 requireCoreShellAction("setTheme");
                 setTheme(nextTheme);
             },
-            setTitlebarTitle(title) {
+            setTitlebarTitle(title, paneId = null) {
                 if (getActivePluginId() !== pluginId) {
                     return;
                 }
-                if (elements.titlebarSurfaceTitle) {
-                    elements.titlebarSurfaceTitle.textContent = String(title ?? "Stratomicon");
+                const useRightPane =
+                    paneId === "right" ||
+                    (paneId === null && state.viewportSplit && state.focusedViewportPane === "right");
+                const targetNode = useRightPane
+                    ? elements.titlebarSurfaceTitleRight
+                    : elements.titlebarSurfaceTitle;
+                if (targetNode) {
+                    targetNode.textContent = String(title ?? "Stratomicon");
                 }
+            },
+            setViewportSplit(split, splitOptions = {}) {
+                if (!isOwnerOrCore()) {
+                    return false;
+                }
+                return setViewportSplit(split, splitOptions);
             },
             showContextMenu(clientX, clientY, items) {
                 if (!isOwnerOrCore()) {
@@ -416,6 +445,7 @@ function createPanelFooterRegistrar(context, pluginId) {
             container,
             id: spec.id,
             order: Number.isFinite(spec.order) ? spec.order : 100,
+            pane: spec?.pane === "right" ? "right" : "left",
             pluginId,
         };
         targetList.push(entry);
@@ -563,6 +593,7 @@ function createTitlebarItemRegistrar(context, pluginId) {
             container,
             id: spec.id,
             order: Number.isFinite(spec.order) ? spec.order : 100,
+            pane: spec?.pane === "right" ? "right" : "left",
             pluginId,
         };
         state.titlebarItems.push(entry);
@@ -582,7 +613,7 @@ function createTitlebarItemRegistrar(context, pluginId) {
  * @returns {ShellPluginApi["registerViewport"]}
  */
 function createViewportRegistrar(context, plugin) {
-    const { activateViewport, ensureActiveViewport, state } = context;
+    const { activateViewport, disposeViewportPanes, ensureActiveViewport, state } = context;
     const isCore = plugin.origin === "core";
     const pluginId = plugin.id;
     return (spec) => {
@@ -597,9 +628,11 @@ function createViewportRegistrar(context, plugin) {
             default: Boolean(spec.default),
             id: viewportId,
             mount: spec.mount,
+            onFocusPane: typeof spec.onFocusPane === "function" ? spec.onFocusPane : null,
             order: Number.isFinite(spec.order) ? spec.order : 100,
             origin: plugin.origin ?? "external",
             pluginId,
+            splittable: Boolean(spec.splittable),
             tabs: Boolean(spec.tabs),
             title: spec.title || viewportId,
         };
@@ -618,10 +651,7 @@ function createViewportRegistrar(context, plugin) {
         return () => {
             removeArrayEntry(state.viewports, entry);
             if (state.activeViewportId === entry.id) {
-                if (typeof state.activeViewportCleanup === "function") {
-                    state.activeViewportCleanup();
-                    state.activeViewportCleanup = null;
-                }
+                disposeViewportPanes();
                 state.activeViewportId = null;
                 ensureActiveViewport();
             }

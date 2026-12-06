@@ -2,120 +2,247 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Titlebar opt-in workspace tabs strip and tab-list popover controller for the App Shell.
+ * Dual-pane Titlebar workspace tabs strips, per-pane tab-list popover, and tab drag-and-drop controller
+ * for the App Shell.
  */
+
+import { createShellTabDragController } from "./shell_tab_drag.js";
 
 /**
- * Creates the titlebar tabs strip and popover controller bound to App Shell skeleton elements.
- * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, documentObject: Document, elements: Record<string, any>, findViewport: (viewportId: string | null) => ShellViewportEntry | null, state: ShellHostState }} options Tabs controller dependencies.
- * @returns {{ closeTabListPopover: () => void, openTabListPopover: () => void, renderTabsBar: () => void }}
+ * Validates that a plugin-supplied `ShellTabsState` conforms to the pane-aware `{ panes: { left, right? } }` contract.
+ * @param {unknown} candidate Candidate tabs state payload.
+ */
+export function assertValidShellTabsState(candidate) {
+    if (candidate === null) {
+        return;
+    }
+    if (
+        typeof candidate !== "object" ||
+        candidate === null ||
+        !("panes" in candidate) ||
+        typeof candidate.panes !== "object" ||
+        candidate.panes === null ||
+        typeof candidate.panes.left !== "object" ||
+        candidate.panes.left === null ||
+        !Array.isArray(candidate.panes.left.tabs)
+    ) {
+        throw new TypeError(
+            "shell.setTabsState expects null or { panes: { left: { activeTabId, tabs }, right? }, ... }."
+        );
+    }
+    if (
+        candidate.panes.right !== undefined &&
+        candidate.panes.right !== null &&
+        (typeof candidate.panes.right !== "object" || !Array.isArray(candidate.panes.right.tabs))
+    ) {
+        throw new TypeError(
+            "shell.setTabsState panes.right must be null, undefined, or { activeTabId, tabs }."
+        );
+    }
+}
+
+/**
+ * Creates the dual-pane titlebar tabs strip, popover, and drag controller bound to App Shell skeleton elements.
+ * @param {{
+ *   addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void,
+ *   documentObject: Document,
+ *   elements: Record<string, any>,
+ *   findViewport: (viewportId: string | null) => ShellViewportEntry | null,
+ *   focusViewportPane: (paneId: ViewportPaneId) => boolean,
+ *   globalObject?: StratomiconGlobalObject,
+ *   state: ShellHostState,
+ * }} options Tabs controller dependencies.
+ * @returns {{ closeTabListPopover: () => void, dispose: () => void, openTabListPopover: (paneId?: ViewportPaneId) => void, renderTabsBar: () => void }}
  */
 export function createShellTabsController(options) {
-    const { addListener, documentObject, elements, findViewport, state } = options;
+    const {
+        addListener,
+        documentObject,
+        elements,
+        findViewport,
+        focusViewportPane,
+        globalObject,
+        state,
+    } = options;
+
+    const tabDragController = createShellTabDragController({
+        documentObject,
+        elements,
+        globalObject,
+        isSplit: () => state.viewportSplit,
+        isSplittable: () => Boolean(findViewport(state.activeViewportId)?.splittable),
+    });
 
     const closeTabListPopover = () => {
-        state.tabListOpen = false;
+        state.tabListPane = null;
         if (elements.tabListPopover) {
             elements.tabListPopover.hidden = true;
             elements.tabListPopover.replaceChildren();
         }
-        if (elements.tabListButton) {
-            elements.tabListButton.setAttribute("aria-expanded", "false");
+        elements.tabListButton?.setAttribute("aria-expanded", "false");
+        elements.tabListButtonRight?.setAttribute("aria-expanded", "false");
+    };
+
+    const renderPaneStrip = (paneId, paneTabsState, tabsEnabled) => {
+        const stripElements = resolvePaneChromeElements(elements, paneId);
+        togglePaneTabsChromeVisibility(stripElements, tabsEnabled);
+
+        if (!tabsEnabled || !stripElements.tabStrip) {
+            stripElements.tabStrip?.replaceChildren();
+            return;
         }
+        if (!paneTabsState || !Array.isArray(paneTabsState.tabs)) {
+            stripElements.tabStrip.replaceChildren();
+            return;
+        }
+        const fragment = documentObject.createDocumentFragment();
+        const tabs = paneTabsState.tabs;
+        for (let i = 0; i < tabs.length; i += 1) {
+            fragment.appendChild(
+                buildTabElement({
+                    documentObject,
+                    focusViewportPane,
+                    index: i,
+                    paneId,
+                    paneTabsState,
+                    tab: tabs[i],
+                    tabDragController,
+                    tabsState: state.tabsState,
+                })
+            );
+        }
+        stripElements.tabStrip.replaceChildren(fragment);
     };
 
     const renderTabsBar = () => {
+        tabDragController.cancel();
         const activeViewport = findViewport(state.activeViewportId);
         const tabsEnabled = Boolean(activeViewport?.tabs) || state.tabsState !== null;
-        toggleTabsChromeVisibility(elements, tabsEnabled);
+        const leftPaneState = state.tabsState?.panes?.left ?? null;
+        const rightPaneState = state.viewportSplit ? (state.tabsState?.panes?.right ?? null) : null;
 
-        if (!tabsEnabled) {
+        renderPaneStrip("left", leftPaneState, tabsEnabled);
+        renderPaneStrip("right", rightPaneState, state.viewportSplit && tabsEnabled);
+
+        if (!tabsEnabled || (state.tabListPane === "right" && !state.viewportSplit)) {
             closeTabListPopover();
-            if (elements.tabStrip) {
-                elements.tabStrip.replaceChildren();
-            }
-            return;
         }
-
-        const tabsState = state.tabsState;
-        if (!elements.tabStrip) {
-            return;
-        }
-        if (!tabsState) {
-            elements.tabStrip.replaceChildren();
-            return;
-        }
-        const fragment = documentObject.createDocumentFragment();
-        for (const tab of tabsState.tabs ?? []) {
-            fragment.appendChild(buildTabElement(documentObject, tab, tabsState));
-        }
-        elements.tabStrip.replaceChildren(fragment);
     };
 
-    const openTabListPopover = () => {
-        if (!elements.tabListPopover || !state.tabsState) {
+    const openTabListPopover = (paneId = "left") => {
+        const resolvedPaneId = paneId === "right" && state.viewportSplit ? "right" : "left";
+        const paneTabsState = state.tabsState?.panes?.[resolvedPaneId] ?? null;
+        if (!elements.tabListPopover || !paneTabsState) {
             return;
         }
-        const tabs = state.tabsState.tabs ?? [];
+        const tabs = paneTabsState.tabs ?? [];
         const fragment = documentObject.createDocumentFragment();
         for (const tab of tabs) {
             fragment.appendChild(
-                buildTabListItem(documentObject, tab, state, closeTabListPopover)
+                buildTabListItem({
+                    documentObject,
+                    focusViewportPane,
+                    onClosePopover: closeTabListPopover,
+                    paneId: resolvedPaneId,
+                    paneTabsState,
+                    state,
+                    tab,
+                })
             );
         }
         elements.tabListPopover.replaceChildren(fragment);
+        elements.tabListPopover.setAttribute("data-tab-list-pane", resolvedPaneId);
+        positionTabListPopover(elements, resolvedPaneId);
         elements.tabListPopover.hidden = false;
-        state.tabListOpen = true;
-        if (elements.tabListButton) {
-            elements.tabListButton.setAttribute("aria-expanded", "true");
-        }
+        state.tabListPane = resolvedPaneId;
+        elements.tabListButton?.setAttribute("aria-expanded", String(resolvedPaneId === "left"));
+        elements.tabListButtonRight?.setAttribute(
+            "aria-expanded",
+            String(resolvedPaneId === "right")
+        );
     };
 
-    addListener(elements.newTabButton, "click", () => {
-        if (typeof state.tabsState?.onNewTab === "function") {
-            state.tabsState.onNewTab();
-        }
-    });
+    const bindPaneChromeButtons = (paneId) => {
+        const stripElements = resolvePaneChromeElements(elements, paneId);
+        addListener(stripElements.newTabButton, "click", () => {
+            if (paneId === "right" && !state.viewportSplit) {
+                return;
+            }
+            focusViewportPane(paneId);
+            if (typeof state.tabsState?.onNewTab === "function") {
+                state.tabsState.onNewTab(paneId);
+            }
+        });
+        addListener(stripElements.tabListButton, "click", (event) => {
+            event.stopPropagation();
+            if (paneId === "right" && !state.viewportSplit) {
+                return;
+            }
+            if (state.tabListPane === paneId) {
+                closeTabListPopover();
+            } else {
+                openTabListPopover(paneId);
+            }
+        });
+    };
 
-    addListener(elements.tabListButton, "click", (event) => {
-        event.stopPropagation();
-        if (state.tabListOpen) {
-            closeTabListPopover();
-        } else {
-            openTabListPopover();
-        }
-    });
+    bindPaneChromeButtons("left");
+    bindPaneChromeButtons("right");
 
     addListener(documentObject, "mousedown", (event) => {
-        if (!state.tabListOpen) {
+        if (state.tabListPane === null) {
             return;
         }
         const insidePopover = elements.tabListPopover?.contains?.(event.target);
-        const onTrigger = elements.tabListButton?.contains?.(event.target);
-        if (!insidePopover && !onTrigger) {
+        const onLeftTrigger = elements.tabListButton?.contains?.(event.target);
+        const onRightTrigger = elements.tabListButtonRight?.contains?.(event.target);
+        if (!insidePopover && !onLeftTrigger && !onRightTrigger) {
             closeTabListPopover();
         }
     });
 
     return {
         closeTabListPopover,
+        dispose() {
+            closeTabListPopover();
+            tabDragController.dispose();
+        },
         openTabListPopover,
         renderTabsBar,
     };
 }
 
 /**
- * Creates a single workspace tab element with select, middle-click close, and close button actions.
- * @param {Document} documentObject DOM document factory.
- * @param {ShellTabEntry} tab Tab descriptor from active viewport tabs state.
- * @param {ShellTabsState} tabsState Active viewport tabs state contract.
+ * Creates a single workspace tab element with select, pointer drag, middle-click close,
+ * close button, and context menu actions scoped to `paneId`.
+ * @param {{
+ *   documentObject: Document,
+ *   focusViewportPane: (paneId: ViewportPaneId) => boolean,
+ *   index: number,
+ *   paneId: ViewportPaneId,
+ *   paneTabsState: ShellTabPaneState,
+ *   tab: ShellTabEntry,
+ *   tabDragController: ReturnType<typeof createShellTabDragController>,
+ *   tabsState: ShellTabsState,
+ * }} options Tab rendering options.
  * @returns {HTMLDivElement}
  */
-function buildTabElement(documentObject, tab, tabsState) {
-    const isActive = tab.id === tabsState.activeTabId;
+function buildTabElement(options) {
+    const {
+        documentObject,
+        focusViewportPane,
+        index,
+        paneId,
+        paneTabsState,
+        tab,
+        tabDragController,
+        tabsState,
+    } = options;
+    const isActive = tab.id === paneTabsState.activeTabId;
     const tabElement = documentObject.createElement("div");
     tabElement.className = isActive ? "workspace-tab workspace-tab-active" : "workspace-tab";
     tabElement.setAttribute("data-tab-id", tab.id);
+    tabElement.setAttribute("data-pane-id", paneId);
 
     const selectButton = documentObject.createElement("button");
     selectButton.type = "button";
@@ -130,14 +257,18 @@ function buildTabElement(documentObject, tab, tabsState) {
     selectButton.appendChild(titleSpan);
 
     selectButton.addEventListener("click", () => {
+        if (tabDragController.shouldSuppressClick(tabElement)) {
+            return;
+        }
+        focusViewportPane(paneId);
         if (typeof tabsState.onActivate === "function") {
-            tabsState.onActivate(tab.id);
+            tabsState.onActivate(paneId, tab.id);
         }
     });
     selectButton.addEventListener("auxclick", (event) => {
         if (event.button === 1 && typeof tabsState.onClose === "function") {
             event.preventDefault();
-            tabsState.onClose(tab.id);
+            tabsState.onClose(paneId, tab.id);
         }
     });
     tabElement.appendChild(selectButton);
@@ -151,60 +282,147 @@ function buildTabElement(documentObject, tab, tabsState) {
     closeButton.addEventListener("click", (event) => {
         event.stopPropagation();
         if (typeof tabsState.onClose === "function") {
-            tabsState.onClose(tab.id);
+            tabsState.onClose(paneId, tab.id);
         }
     });
     tabElement.addEventListener("contextmenu", (event) => {
         if (typeof tabsState.onContextMenu === "function") {
             event.preventDefault();
             event.stopPropagation();
-            tabsState.onContextMenu(tab.id, event);
+            tabsState.onContextMenu(paneId, tab.id, event);
         }
     });
+    if (typeof tabsState.onMoveTab === "function") {
+        tabElement.addEventListener("pointerdown", (event) => {
+            if (isInsideCloseButton(event.target, closeButton)) {
+                return;
+            }
+            tabDragController.beginDrag(event, {
+                onMoveTab: tabsState.onMoveTab,
+                sourceIndex: index,
+                sourcePaneId: paneId,
+                sourceTabCount: paneTabsState.tabs.length,
+                tabElement,
+                tabId: tab.id,
+                title: tab.title || "New tab",
+            });
+        });
+    }
     tabElement.appendChild(closeButton);
     return tabElement;
 }
 
 /**
- * Creates a single menuitem button inside the tab-list dropdown popover.
- * @param {Document} documentObject DOM document factory.
- * @param {ShellTabEntry} tab Tab descriptor.
- * @param {ShellHostState} state Shared shell host state.
- * @param {() => void} onClosePopover Callback closing the popover before tab activation.
+ * Creates a single menuitem button inside the per-pane tab-list dropdown popover.
+ * @param {{
+ *   documentObject: Document,
+ *   focusViewportPane: (paneId: ViewportPaneId) => boolean,
+ *   onClosePopover: () => void,
+ *   paneId: ViewportPaneId,
+ *   paneTabsState: ShellTabPaneState,
+ *   state: ShellHostState,
+ *   tab: ShellTabEntry,
+ * }} options Menu item options.
  * @returns {HTMLButtonElement}
  */
-function buildTabListItem(documentObject, tab, state, onClosePopover) {
-    const isActive = tab.id === state.tabsState.activeTabId;
+function buildTabListItem(options) {
+    const { documentObject, focusViewportPane, onClosePopover, paneId, paneTabsState, state, tab } =
+        options;
+    const isActive = tab.id === paneTabsState.activeTabId;
     const button = documentObject.createElement("button");
     button.type = "button";
     button.className = isActive ? "tab-list-item tab-list-item-active" : "tab-list-item";
     button.setAttribute("role", "menuitem");
+    button.setAttribute("data-pane-id", paneId);
     button.textContent = tab.title || "New tab";
     button.addEventListener("click", () => {
         onClosePopover();
+        focusViewportPane(paneId);
         if (typeof state.tabsState?.onActivate === "function") {
-            state.tabsState.onActivate(tab.id);
+            state.tabsState.onActivate(paneId, tab.id);
         }
     });
     return button;
 }
 
 /**
- * Shows or hides the titlebar tabs strip versus the plain surface header title.
- * @param {Record<string, any>} elements Queried App Shell DOM elements.
- * @param {boolean} tabsEnabled True when the active viewport exposes tabs.
+ * Returns true when `target` is the close button or a descendant inside it.
+ * @param {EventTarget | Node | null | undefined} target Event target node.
+ * @param {HTMLElement} closeButton Tab close button element.
+ * @returns {boolean}
  */
-function toggleTabsChromeVisibility(elements, tabsEnabled) {
-    if (elements.titlebarTabsGroup) {
-        elements.titlebarTabsGroup.hidden = !tabsEnabled;
+function isInsideCloseButton(target, closeButton) {
+    if (!target) {
+        return false;
     }
-    if (elements.tabListButton) {
-        elements.tabListButton.hidden = !tabsEnabled;
+    return target === closeButton || Boolean(closeButton.contains?.(/** @type {Node} */ (target)));
+}
+
+/**
+ * Positions the tab-list popover horizontally aligned beneath the triggering pane's tab-list button.
+ * @param {Record<string, any>} elements Queried App Shell DOM elements.
+ * @param {ViewportPaneId} paneId Owning pane identifier.
+ */
+function positionTabListPopover(elements, paneId) {
+    const popover = elements.tabListPopover;
+    const trigger = paneId === "right" ? elements.tabListButtonRight : elements.tabListButton;
+    if (!popover?.style || !trigger || typeof trigger.getBoundingClientRect !== "function") {
+        return;
     }
-    if (elements.titlebarSurfaceHeader) {
-        elements.titlebarSurfaceHeader.hidden = tabsEnabled;
+    const rect = trigger.getBoundingClientRect();
+    if (!Number.isFinite(rect?.right) || rect.right <= 0) {
+        popover.style.left = "";
+        popover.style.right = "";
+        return;
     }
-    if (elements.titlebarSurfaceTitle) {
-        elements.titlebarSurfaceTitle.hidden = tabsEnabled;
+    const leftPx = Math.max(8, Math.round(rect.right - 220));
+    popover.style.left = `${leftPx}px`;
+    popover.style.right = "auto";
+}
+
+/**
+ * Resolves the titlebar DOM elements belonging to either the `"left"` or `"right"` pane.
+ * @param {Record<string, any>} elements Queried App Shell DOM elements.
+ * @param {ViewportPaneId} paneId Target pane identifier.
+ * @returns {{ newTabButton: any, surfaceHeader: any, surfaceTitle: any, tabListButton: any, tabStrip: any, tabsGroup: any }}
+ */
+function resolvePaneChromeElements(elements, paneId) {
+    if (paneId === "right") {
+        return {
+            newTabButton: elements.newTabButtonRight,
+            surfaceHeader: elements.titlebarSurfaceHeaderRight,
+            surfaceTitle: elements.titlebarSurfaceTitleRight,
+            tabListButton: elements.tabListButtonRight,
+            tabStrip: elements.tabStripRight,
+            tabsGroup: elements.titlebarTabsGroupRight,
+        };
+    }
+    return {
+        newTabButton: elements.newTabButton,
+        surfaceHeader: elements.titlebarSurfaceHeader,
+        surfaceTitle: elements.titlebarSurfaceTitle,
+        tabListButton: elements.tabListButton,
+        tabStrip: elements.tabStrip,
+        tabsGroup: elements.titlebarTabsGroup,
+    };
+}
+
+/**
+ * Shows or hides one pane's titlebar tabs strip versus its plain surface header title.
+ * @param {{ surfaceHeader: any, surfaceTitle: any, tabListButton: any, tabsGroup: any }} stripElements Pane titlebar elements.
+ * @param {boolean} tabsEnabled True when the active viewport exposes tabs in this pane.
+ */
+function togglePaneTabsChromeVisibility(stripElements, tabsEnabled) {
+    if (stripElements.tabsGroup) {
+        stripElements.tabsGroup.hidden = !tabsEnabled;
+    }
+    if (stripElements.tabListButton) {
+        stripElements.tabListButton.hidden = !tabsEnabled;
+    }
+    if (stripElements.surfaceHeader) {
+        stripElements.surfaceHeader.hidden = tabsEnabled;
+    }
+    if (stripElements.surfaceTitle) {
+        stripElements.surfaceTitle.hidden = tabsEnabled;
     }
 }

@@ -3,7 +3,7 @@
 
 /**
  * Vault file and folder move, sidepanel inline rename (with hidden file extensions),
- * and desktop explorer reveal actions for `app-base`.
+ * and desktop explorer reveal actions for `app-base` across single and split panes.
  */
 
 import { cloneDocument, extractTitleFromRelativePath } from "./editor_model.js";
@@ -29,6 +29,7 @@ import {
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_model.js").AppBasePaneRuntime} AppBasePaneRuntime
  * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
  * @typedef {import("./workspace_model.js").AppBaseState} AppBaseState
  */
@@ -202,12 +203,17 @@ export async function moveVaultFileToPath(
         return false;
     }
 
-    const isMovingActiveResource =
-        state.activeDetail?.relativePath === oldRelativePath ||
-        state.activeInvalidNom?.relativePath === oldRelativePath ||
-        state.activeVaultFile?.relativePath === oldRelativePath;
-    if (isMovingActiveResource && !(await controllers.save.ensureActiveChangesSaved())) {
-        return false;
+    for (const pane of runtime.getVisiblePanes()) {
+        const isMovingPaneResource =
+            pane.activeDetail?.relativePath === oldRelativePath ||
+            pane.activeInvalidNom?.relativePath === oldRelativePath ||
+            pane.activeVaultFile?.relativePath === oldRelativePath;
+        if (
+            isMovingPaneResource &&
+            !(await controllers.save.ensureActiveChangesSaved(pane.paneId))
+        ) {
+            return false;
+        }
     }
 
     const expectedGeneration = state.vaultGeneration;
@@ -226,13 +232,7 @@ export async function moveVaultFileToPath(
             return false;
         }
         controllers.save.refreshStatsBar();
-        if (state.activeVaultFile !== null) {
-            controllers.renderer.renderActiveVaultFilePane();
-        } else if (state.activeDetail !== null || state.activeInvalidNom !== null) {
-            controllers.renderer.renderActiveWorkspace({ syncRawText: true });
-        } else {
-            controllers.navigation.pushTabsToShell();
-        }
+        rerenderVisiblePanesAfterMove(runtime, controllers);
         const verb = options.actionVerb || "Moved";
         controllers.save.setNotice(`${verb} file to ${moved.newRelativePath}.`, "success");
         return true;
@@ -271,12 +271,17 @@ export async function renameVaultFolder(
         return false;
     }
 
-    const isRenamingActiveResource =
-        isPathInsideFolder(state.activeDetail?.relativePath, oldFolderPath) ||
-        isPathInsideFolder(state.activeInvalidNom?.relativePath, oldFolderPath) ||
-        isPathInsideFolder(state.activeVaultFile?.relativePath, oldFolderPath);
-    if (isRenamingActiveResource && !(await controllers.save.ensureActiveChangesSaved())) {
-        return false;
+    for (const pane of runtime.getVisiblePanes()) {
+        const isRenamingPaneResource =
+            isPathInsideFolder(pane.activeDetail?.relativePath, oldFolderPath) ||
+            isPathInsideFolder(pane.activeInvalidNom?.relativePath, oldFolderPath) ||
+            isPathInsideFolder(pane.activeVaultFile?.relativePath, oldFolderPath);
+        if (
+            isRenamingPaneResource &&
+            !(await controllers.save.ensureActiveChangesSaved(pane.paneId))
+        ) {
+            return false;
+        }
     }
 
     const expectedGeneration = state.vaultGeneration;
@@ -300,18 +305,12 @@ export async function renameVaultFolder(
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
-        await refreshActiveDocumentAfterFolderRename(runtime, controllers, expectedGeneration);
+        await refreshActiveDocumentsAfterFolderRename(runtime, controllers, expectedGeneration);
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return false;
         }
         controllers.save.refreshStatsBar();
-        if (state.activeVaultFile !== null) {
-            controllers.renderer.renderActiveVaultFilePane();
-        } else if (state.activeDetail !== null || state.activeInvalidNom !== null) {
-            controllers.renderer.renderActiveWorkspace({ syncRawText: true });
-        } else {
-            controllers.navigation.pushTabsToShell();
-        }
+        rerenderVisiblePanesAfterMove(runtime, controllers);
         controllers.save.setNotice(`Renamed folder to ${renamed.newRelativePath}.`, "success");
         return true;
     } catch (error) {
@@ -437,147 +436,184 @@ function invokePluginRenameFolder(runtime, oldFolderPath, newFolderName) {
 }
 
 /**
- * Reloads the active `.nom` document metadata (paths, backlinks, outgoing links) after a folder rename.
+ * Reloads clean active `.nom` document metadata across visible panes after a folder rename.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {number} expectedGeneration Vault lifecycle generation captured before the rename.
  * @returns {Promise<void>}
  */
-async function refreshActiveDocumentAfterFolderRename(runtime, controllers, expectedGeneration) {
+async function refreshActiveDocumentsAfterFolderRename(runtime, controllers, expectedGeneration) {
     const { state, transport } = runtime;
-    if (
-        state.activeDetail === null ||
-        controllers.save.isStructuredDirty() ||
-        controllers.save.isRawDirty() ||
-        controllers.save.isTitleDirty()
-    ) {
-        return;
-    }
-    const activeId = state.activeDetail.document.id;
-    try {
-        const refreshed = await transport.getDocument(activeId);
+    for (const pane of runtime.getVisiblePanes()) {
         if (
-            runtime.disposed ||
-            state.vaultGeneration !== expectedGeneration ||
-            state.activeDetail?.document?.id !== activeId
+            pane.activeDetail === null ||
+            controllers.save.isStructuredDirty(pane.paneId) ||
+            controllers.save.isRawDirty(pane.paneId) ||
+            controllers.save.isTitleDirty(pane.paneId)
         ) {
-            return;
+            continue;
         }
-        state.activeDetail = refreshed;
-        state.draftDocument = cloneDocument(refreshed.document);
-        state.stats = refreshed.stats;
-    } catch {
-        // Preserve already-rewritten in-memory activeDetail when background detail reload fails.
+        const activeId = pane.activeDetail.document.id;
+        try {
+            const refreshed = await transport.getDocument(activeId);
+            if (
+                runtime.disposed ||
+                state.vaultGeneration !== expectedGeneration ||
+                pane.activeDetail?.document?.id !== activeId
+            ) {
+                continue;
+            }
+            pane.activeDetail = refreshed;
+            pane.draftDocument = cloneDocument(refreshed.document);
+            state.stats = refreshed.stats;
+        } catch {
+            // Preserve already-rewritten in-memory activeDetail when background detail reload fails.
+        }
     }
 }
 
 /**
- * Rewrites open non-`.nom` tabs, active vault file path, and active document path inside a renamed folder.
+ * Re-renders all visible viewport panes after a vault file move or folder rename.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+function rerenderVisiblePanesAfterMove(runtime, controllers) {
+    let renderedAny = false;
+    for (const pane of runtime.getVisiblePanes()) {
+        if (pane.activeVaultFile !== null) {
+            controllers.renderer.renderActiveVaultFilePane(pane.paneId);
+            renderedAny = true;
+        } else if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
+            controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+            renderedAny = true;
+        }
+    }
+    if (!renderedAny) {
+        controllers.navigation.pushTabsToShell();
+    }
+}
+
+/**
+ * Rewrites open non-`.nom` tabs and active pane resources inside a renamed folder across all visible panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {string} oldFolderPath Previous normalized relative folder path.
  * @param {string} newFolderPath Updated normalized relative folder path.
  */
 function syncWorkspaceAfterFolderRename(runtime, oldFolderPath, newFolderPath) {
-    const { elements, state } = runtime;
-    updateFolderPrefixInWorkspace(state.workspace, oldFolderPath, newFolderPath);
+    updateFolderPrefixInWorkspace(runtime.state.workspace, oldFolderPath, newFolderPath);
+    for (const pane of runtime.getVisiblePanes()) {
+        syncPaneAfterFolderRename(pane, oldFolderPath, newFolderPath);
+    }
+}
 
-    if (state.activeVaultFile !== null) {
+/**
+ * Rewrites one pane's in-memory active resource paths when inside a renamed folder.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {string} oldFolderPath Previous normalized relative folder path.
+ * @param {string} newFolderPath Updated normalized relative folder path.
+ */
+function syncPaneAfterFolderRename(pane, oldFolderPath, newFolderPath) {
+    if (pane.activeVaultFile !== null) {
         const rewrittenFilePath = rewriteFolderPrefix(
-            state.activeVaultFile.relativePath,
+            pane.activeVaultFile.relativePath,
             oldFolderPath,
             newFolderPath
         );
         if (rewrittenFilePath !== null) {
             const nextActiveFile = {
-                ...state.activeVaultFile,
+                ...pane.activeVaultFile,
                 relativePath: rewrittenFilePath,
             };
             if ("folderPath" in nextActiveFile) {
                 nextActiveFile.folderPath = parentFolderPath(rewrittenFilePath);
             }
-            state.activeVaultFile = nextActiveFile;
+            pane.activeVaultFile = nextActiveFile;
         }
     }
 
-    if (state.activeInvalidNom !== null) {
+    if (pane.activeInvalidNom !== null) {
         const rewrittenInvalidPath = rewriteFolderPrefix(
-            state.activeInvalidNom.relativePath,
+            pane.activeInvalidNom.relativePath,
             oldFolderPath,
             newFolderPath
         );
         if (rewrittenInvalidPath !== null) {
-            state.activeInvalidNom = {
-                ...state.activeInvalidNom,
+            pane.activeInvalidNom = {
+                ...pane.activeInvalidNom,
                 relativePath: rewrittenInvalidPath,
             };
-            if (elements.viewport) {
-                elements.viewport.docPathButton.textContent = rewrittenInvalidPath;
+            if (pane.viewport) {
+                pane.viewport.docPathButton.textContent = rewrittenInvalidPath;
             }
         }
     }
 
-    if (state.activeDetail !== null) {
+    if (pane.activeDetail !== null) {
         const rewrittenDocPath = rewriteFolderPrefix(
-            state.activeDetail.relativePath,
+            pane.activeDetail.relativePath,
             oldFolderPath,
             newFolderPath
         );
         if (rewrittenDocPath !== null) {
-            state.activeDetail = {
-                ...state.activeDetail,
+            pane.activeDetail = {
+                ...pane.activeDetail,
                 relativePath: rewrittenDocPath,
             };
-            if (elements.viewport) {
-                elements.viewport.docPathButton.textContent = rewrittenDocPath;
-                elements.viewport.movePathInput.value = rewrittenDocPath;
-                elements.viewport.moveFileForm.hidden = true;
+            if (pane.viewport) {
+                pane.viewport.docPathButton.textContent = rewrittenDocPath;
+                pane.viewport.movePathInput.value = rewrittenDocPath;
+                pane.viewport.moveFileForm.hidden = true;
             }
         }
     }
 }
 
 /**
- * Updates active document, active non-`.nom` file, and open tabs in memory after a file move or rename.
+ * Updates active document, active non-`.nom` file, and open tabs in memory across panes after a file move or rename.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {MovedVaultFile} moved Backend move outcome DTO.
  */
 function syncWorkspaceAfterVaultFileMove(runtime, moved) {
-    const { elements, state } = runtime;
+    const { state } = runtime;
     if (moved.isNom && moved.document) {
-        if (state.activeDetail?.document?.id === moved.documentId) {
-            state.activeDetail = moved.document;
-            state.draftDocument = cloneDocument(moved.document.document);
-            state.draftTitle = null;
-            state.inlineTarget = null;
-            state.inlineOriginDocument = null;
-            state.inlineAutoSaved = false;
-            state.stats = moved.document.stats;
-            if (elements.viewport) {
-                elements.viewport.moveFileForm.hidden = true;
+        for (const pane of runtime.getVisiblePanes()) {
+            if (pane.activeDetail?.document?.id === moved.documentId) {
+                pane.activeDetail = moved.document;
+                pane.draftDocument = cloneDocument(moved.document.document);
+                pane.draftTitle = null;
+                pane.inlineTarget = null;
+                pane.inlineOriginDocument = null;
+                pane.inlineAutoSaved = false;
+                state.stats = moved.document.stats;
+                if (pane.viewport) {
+                    pane.viewport.moveFileForm.hidden = true;
+                }
             }
         }
         return;
     }
 
     updateVaultFilePathInWorkspace(state.workspace, moved.oldRelativePath, moved.newRelativePath);
-    if (state.activeInvalidNom?.relativePath === moved.oldRelativePath) {
-        state.activeInvalidNom = {
-            ...state.activeInvalidNom,
-            fileName: moved.fileName,
-            relativePath: moved.newRelativePath,
-            title: extractTitleFromRelativePath(moved.newRelativePath),
-        };
-    }
-    if (state.activeVaultFile?.relativePath === moved.oldRelativePath) {
-        const nextActiveFile = {
-            ...state.activeVaultFile,
-            fileName: moved.fileName,
-            relativePath: moved.newRelativePath,
-        };
-        if ("folderPath" in nextActiveFile) {
-            nextActiveFile.folderPath = parentFolderPath(moved.newRelativePath);
+    for (const pane of runtime.getVisiblePanes()) {
+        if (pane.activeInvalidNom?.relativePath === moved.oldRelativePath) {
+            pane.activeInvalidNom = {
+                ...pane.activeInvalidNom,
+                fileName: moved.fileName,
+                relativePath: moved.newRelativePath,
+                title: extractTitleFromRelativePath(moved.newRelativePath),
+            };
         }
-        state.activeVaultFile = nextActiveFile;
+        if (pane.activeVaultFile?.relativePath === moved.oldRelativePath) {
+            const nextActiveFile = {
+                ...pane.activeVaultFile,
+                fileName: moved.fileName,
+                relativePath: moved.newRelativePath,
+            };
+            if ("folderPath" in nextActiveFile) {
+                nextActiveFile.folderPath = parentFolderPath(moved.newRelativePath);
+            }
+            pane.activeVaultFile = nextActiveFile;
+        }
     }
 }
 

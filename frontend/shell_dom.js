@@ -94,10 +94,10 @@ export function createInitialShellState(documentObject) {
         activeLeftViewsByPlugin: new Map(),
         activeRightViewsByPlugin: new Map(),
         activeVaultEpoch: 0,
-        activeViewportCleanup: null,
         activeViewportId: null,
         coreEventUnsubscribe: null,
         eventListeners: new Map(),
+        focusedViewportPane: "left",
         lastCoreEventSeq: 0,
         leftFooterItems: [],
         leftPanelOpen: true,
@@ -113,13 +113,15 @@ export function createInitialShellState(documentObject) {
         rightPanelOpen: true,
         rightViews: [],
         statusItems: [],
-        tabListOpen: false,
+        tabListPane: null,
         tabsState: null,
         theme: documentObject.documentElement?.dataset?.theme ?? "dark",
         titlebarItems: [],
         transport: null,
         undoHandler: null,
         vaultSnapshot: null,
+        viewportPaneCleanups: { left: null, right: null },
+        viewportSplit: false,
         viewports: [],
         windowState: createDefaultWindowState(),
     };
@@ -235,6 +237,34 @@ export function isPluginActive(plugin) {
 }
 
 /**
+ * Returns true when `target` lies inside a workspace tab close button (`.workspace-tab-close`).
+ * @param {EventTarget | Node | null | undefined} target Event target node.
+ * @returns {boolean}
+ */
+export function isTabCloseTarget(target) {
+    let current = /** @type {Node | null} */ (target ?? null);
+    while (current !== null && current !== undefined) {
+        if (current.nodeType === 1) {
+            const element = /** @type {Element} */ (current);
+            if (element.classList?.contains("workspace-tab-close")) {
+                return true;
+            }
+        }
+        current = current.parentNode ?? null;
+    }
+    return false;
+}
+
+/**
+ * Normalizes a candidate viewport pane identifier strictly into `"left"` or `"right"`.
+ * @param {unknown} paneId Candidate pane identifier.
+ * @returns {ViewportPaneId}
+ */
+export function normalizeViewportPaneId(paneId) {
+    return paneId === "right" ? "right" : "left";
+}
+
+/**
  * Resolves all static skeleton DOM nodes declared in `frontend/index.html`.
  * @param {Document} documentObject DOM document root.
  * @returns {Record<string, any>}
@@ -260,6 +290,7 @@ export function queryShellElements(documentObject) {
         leftPanelTabs: documentObject.getElementById("left-panel-tabs"),
         leftPanelToggleButton: documentObject.getElementById("left-panel-toggle-button"),
         newTabButton: documentObject.getElementById("new-tab-button"),
+        newTabButtonRight: documentObject.getElementById("new-tab-button-right"),
         pluginsListContainer: documentObject.getElementById("plugins-list-container"),
         ribbon: documentObject.getElementById("ribbon"),
         ribbonActions: documentObject.getElementById("ribbon-actions"),
@@ -312,15 +343,23 @@ export function queryShellElements(documentObject) {
         statusMessage: documentObject.getElementById("status-message"),
         statusPluginSeparator: documentObject.getElementById("status-plugin-separator"),
         tabListButton: documentObject.getElementById("tab-list-button"),
+        tabListButtonRight: documentObject.getElementById("tab-list-button-right"),
         tabListPopover: documentObject.getElementById("tab-list-popover"),
         tabStrip: documentObject.getElementById("tab-strip"),
+        tabStripRight: documentObject.getElementById("tab-strip-right"),
         titlebar: documentObject.getElementById("titlebar"),
         titlebarCenter: documentObject.getElementById("titlebar-center"),
         titlebarControls: documentObject.getElementById("titlebar-controls"),
+        titlebarPaneLeft: documentObject.getElementById("titlebar-pane-left"),
+        titlebarPaneRight: documentObject.getElementById("titlebar-pane-right"),
         titlebarPluginSlot: documentObject.getElementById("titlebar-plugin-slot"),
+        titlebarPluginSlotRight: documentObject.getElementById("titlebar-plugin-slot-right"),
         titlebarSurfaceHeader: documentObject.getElementById("titlebar-surface-header"),
+        titlebarSurfaceHeaderRight: documentObject.getElementById("titlebar-surface-header-right"),
         titlebarSurfaceTitle: documentObject.getElementById("titlebar-surface-title"),
+        titlebarSurfaceTitleRight: documentObject.getElementById("titlebar-surface-title-right"),
         titlebarTabsGroup: documentObject.getElementById("titlebar-tabs-group"),
+        titlebarTabsGroupRight: documentObject.getElementById("titlebar-tabs-group-right"),
         transportBadge: documentObject.getElementById("transport-badge"),
         undoActionButton: documentObject.getElementById("undo-action-button"),
         vaultCreateOpenButton: documentObject.getElementById("vault-create-open-button"),
@@ -335,6 +374,12 @@ export function queryShellElements(documentObject) {
         vaultSwitcherPopover: documentObject.getElementById("vault-switcher-popover"),
         viewport: documentObject.getElementById("viewport"),
         viewportHost: documentObject.getElementById("viewport-host"),
+        viewportPaneLeft: documentObject.getElementById("viewport-pane-left"),
+        viewportPaneLeftHost: documentObject.getElementById("viewport-pane-left-host"),
+        viewportPaneRight: documentObject.getElementById("viewport-pane-right"),
+        viewportPaneRightHost: documentObject.getElementById("viewport-pane-right-host"),
+        viewportSplitDropOverlay: documentObject.getElementById("viewport-split-drop-overlay"),
+        viewportSplitResizeHandle: documentObject.getElementById("viewport-split-resize-handle"),
         windowCloseButton: documentObject.getElementById("window-close-button"),
         windowControls: documentObject.getElementById("window-controls"),
         windowMaximizeButton: documentObject.getElementById("window-maximize-button"),
@@ -616,6 +661,57 @@ export function syncPanelToggleButton(button, side, available, visible) {
         button.title = label;
         button.setAttribute("aria-label", label);
     }
+}
+
+/**
+ * Synchronizes focused CSS classes and `data-focused` attributes across left and right viewport and titlebar panes.
+ * @param {Record<string, any>} elements Queried App Shell DOM elements.
+ * @param {ViewportPaneId} focusedPaneId Currently focused pane identifier (`"left"` or `"right"`).
+ */
+export function syncViewportFocusElements(elements, focusedPaneId) {
+    const isRightFocused = focusedPaneId === "right";
+    if (elements.viewportPaneLeft) {
+        elements.viewportPaneLeft.classList.toggle("viewport-pane-focused", !isRightFocused);
+        elements.viewportPaneLeft.setAttribute("data-focused", String(!isRightFocused));
+    }
+    if (elements.viewportPaneRight) {
+        elements.viewportPaneRight.classList.toggle("viewport-pane-focused", isRightFocused);
+        elements.viewportPaneRight.setAttribute("data-focused", String(isRightFocused));
+    }
+    if (elements.titlebarPaneLeft) {
+        elements.titlebarPaneLeft.classList.toggle("titlebar-pane-focused", !isRightFocused);
+        elements.titlebarPaneLeft.setAttribute("data-focused", String(!isRightFocused));
+    }
+    if (elements.titlebarPaneRight) {
+        elements.titlebarPaneRight.classList.toggle("titlebar-pane-focused", isRightFocused);
+        elements.titlebarPaneRight.setAttribute("data-focused", String(isRightFocused));
+    }
+}
+
+/**
+ * Synchronizes vertical split classes, right pane visibility, split divider visibility, and focus markers.
+ * @param {Record<string, any>} elements Queried App Shell DOM elements.
+ * @param {boolean} split True when vertical viewport split is active.
+ * @param {ViewportPaneId} focusedPaneId Currently focused pane identifier.
+ */
+export function syncViewportSplitElements(elements, split, focusedPaneId) {
+    const isSplit = Boolean(split);
+    if (elements.appShell) {
+        elements.appShell.classList.toggle("viewport-split", isSplit);
+    }
+    if (elements.viewportPaneRight) {
+        elements.viewportPaneRight.hidden = !isSplit;
+    }
+    if (elements.viewportSplitResizeHandle) {
+        elements.viewportSplitResizeHandle.hidden = !isSplit;
+    }
+    if (elements.titlebarPaneRight) {
+        elements.titlebarPaneRight.hidden = !isSplit;
+    }
+    if (!isSplit && elements.viewportSplitDropOverlay) {
+        elements.viewportSplitDropOverlay.hidden = true;
+    }
+    syncViewportFocusElements(elements, isSplit ? normalizeViewportPaneId(focusedPaneId) : "left");
 }
 
 /**

@@ -4,8 +4,8 @@
 /**
  * Mandatory core `app-base` visual workspace plugin for Stratomicon.
  * Registers Explorer & Search (Left panel), Obsidian-style Backlinks / Outgoing links / Outline (Right panel),
- * tabbed `.nom` & vault-file Viewport, a single Ribbon app entry, and Status bar vault stats purely via
- * `context.shell` and `context.transport`.
+ * a splittable tabbed `.nom` & vault-file Viewport (left/right panes), a single Ribbon app entry, and Status bar
+ * vault stats purely via `context.shell` and `context.transport`.
  */
 
 import { createLinkAutocomplete } from "./autocomplete.js";
@@ -33,7 +33,11 @@ import {
     buildViewportDom,
 } from "./workspace_dom.js";
 import { focusAndPlaceCaret, formatErrorMessage, readSelectedText } from "./workspace_helpers.js";
-import { createTabWorkspace } from "./workspace_model.js";
+import { createTabWorkspace, getActiveTab, getPaneTabs } from "./workspace_model.js";
+import {
+    createWorkspacePaneRuntime,
+    syncPaneHeaderSplitButtons,
+} from "./workspace_pane_state.js";
 import { createWorkspaceRenderer } from "./workspace_renderer.js";
 
 const DEFAULT_AUTO_SAVE_DEBOUNCE_MS = 450;
@@ -41,6 +45,7 @@ const DEFAULT_AUTO_SAVE_DEBOUNCE_MS = 450;
 /**
  * @typedef {import("./workspace_model.js").AppBaseContextMenuActions} AppBaseContextMenuActions
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_model.js").AppBasePaneRuntime} AppBasePaneRuntime
  * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
  * @typedef {import("./workspace_model.js").AppBaseState} AppBaseState
  */
@@ -53,7 +58,6 @@ const DEFAULT_AUTO_SAVE_DEBOUNCE_MS = 450;
 export function activate(context) {
     const runtime = createWorkspaceRuntime(context);
     const disposers = [];
-    const viewportDisposers = [];
 
     /** @type {AppBaseControllers} */
     const controllers = {
@@ -78,7 +82,7 @@ export function activate(context) {
     registerLeftPanelViews(runtime, controllers, disposers);
     registerRightPanelViews(runtime, controllers, disposers);
     registerRibbonActions(runtime, disposers);
-    registerViewport(runtime, controllers, disposers, viewportDisposers);
+    registerViewport(runtime, controllers, disposers);
 
     bindQuickSwitcherListeners(runtime, controllers, disposers);
     bindGlobalWorkspaceListeners(runtime, controllers, contextMenuActions, disposers);
@@ -93,11 +97,21 @@ export function activate(context) {
     return {
         dispose() {
             runtime.disposed = true;
-            controllers.save.clearAutoSaveTimer();
-            controllers.save.clearRawValidationTimer();
-            controllers.inline.clearPendingInlineBlur();
+            controllers.save.clearAutoSaveTimer("all");
+            controllers.save.clearRawValidationTimer("all");
+            controllers.inline.clearPendingInlineBlur("all");
             controllers.reactive.clearReactiveRefreshTimer();
-            controllers.renderer.disposeActivePluginHost();
+            controllers.renderer.disposeActivePluginHost("all");
+            for (const pane of [runtime.panes.left, runtime.panes.right]) {
+                pane.blockDragController?.dispose();
+                pane.blockDragController = null;
+                for (const disposeListener of pane.disposers) {
+                    disposeListener();
+                }
+                pane.disposers.length = 0;
+                pane.viewport = null;
+                pane.container = null;
+            }
             runtime.fileDragController?.dispose();
             runtime.fileDragController = null;
             runtime.autocomplete.dispose();
@@ -131,7 +145,7 @@ function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuActions, 
         "visibilitychange",
         () => {
             if (documentObject.visibilityState === "hidden") {
-                void controllers.save.flushPendingAutoSave();
+                void controllers.save.flushPendingAutoSave("all");
             }
         },
         disposers
@@ -162,13 +176,16 @@ function bindGlobalWorkspaceListeners(runtime, controllers, contextMenuActions, 
             }
             event.preventDefault();
             autocomplete.close();
+            const targetPane = runtime.resolvePaneForNode(targetNode);
             const selectedText = readSelectedText(documentObject, globalObject, targetNode);
             const items = resolveContextMenuItems(targetNode, {
                 actions: contextMenuActions,
                 canRevealInExplorer: Boolean(
                     shell.getPlatformCapabilities?.()?.revealInExplorerSupported
                 ),
-                isRawDirty: controllers.save.isRawDirty(),
+                isRawDirty: controllers.save.isRawDirty(targetPane.paneId),
+                pane: targetPane,
+                paneId: targetPane.paneId,
                 selectedText,
                 state,
             });
@@ -226,43 +243,52 @@ function bindQuickSwitcherListeners(runtime, controllers, disposers) {
 }
 
 /**
- * Builds the context-menu action callback map consumed by `resolveContextMenuItems`.
+ * Builds the context-menu action callback map consumed by `resolveContextMenuItems` and `buildTabMenuItems`.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {AppBaseContextMenuActions}
  */
 function buildContextMenuActions(runtime, controllers) {
     return {
-        addBlock: (blockType, insertAfterIndex) =>
-            void controllers.inline.handleDisplayAddBlock(blockType, insertAfterIndex),
+        addBlock: (blockType, insertAfterIndex, paneId) =>
+            void controllers.inline.handleDisplayAddBlock(blockType, insertAfterIndex, paneId),
         applyInlineFormat: (inputElement, formatKind) =>
             runtime.autocomplete.applyFormatToField(inputElement, formatKind),
-        closeOtherTabs: (keepTabId) =>
-            void controllers.navigation.handleCloseOtherTabs(keepTabId),
-        closeTab: (tabId) => void controllers.navigation.handleCloseTab(tabId),
+        closeOtherTabs: (paneId, keepTabId) =>
+            void controllers.navigation.handleCloseOtherTabs(paneId, keepTabId),
+        closeSplitPane: (paneId) =>
+            void controllers.navigation.handleCloseSplitPane(paneId),
+        closeTab: (paneId, tabId) => void controllers.navigation.handleCloseTab(paneId, tabId),
         copyInterlink: (token) => void controllers.explorer.copyInterlinkToken(token),
         copyText: (text, label) => void controllers.explorer.copyPlainText(text, label),
         createEmptyFile: (folderPath) =>
             void controllers.explorer.createEmptyFileInFolder(folderPath),
         deleteDocument: (documentId) =>
             void controllers.navigation.deleteDocumentById(documentId),
-        duplicateBlock: (blockIndex) =>
-            void controllers.inline.handleQuickDuplicateBlock(blockIndex),
-        formatRawSource: () => {
-            controllers.save.formatRawBuffer();
+        duplicateBlock: (blockIndex, paneId) =>
+            void controllers.inline.handleQuickDuplicateBlock(blockIndex, paneId),
+        formatRawSource: (paneId) => {
+            controllers.save.formatRawBuffer(paneId);
         },
-        jumpToRawError: () => {
-            controllers.save.jumpToRawError();
+        jumpToRawError: (paneId) => {
+            controllers.save.jumpToRawError(paneId);
         },
-        moveBlock: (blockIndex, delta) =>
-            void controllers.inline.handleQuickMoveBlock(blockIndex, delta),
-        navigateLink: (targetId, blockId) =>
-            controllers.navigation.handleNavigateLink(targetId, blockId),
-        newTab: () => void controllers.navigation.handleNewEmptyTab(),
+        moveBlock: (blockIndex, delta, paneId) =>
+            void controllers.inline.handleQuickMoveBlock(blockIndex, delta, paneId),
+        moveTabToPane: (sourcePaneId, tabId, targetPaneId) =>
+            void controllers.navigation.handleMoveTab({
+                sourcePaneId,
+                tabId,
+                targetIndex: getPaneTabs(runtime.state.workspace, targetPaneId).length,
+                targetPaneId,
+            }),
+        navigateLink: (targetId, blockId, paneId) =>
+            controllers.navigation.handleNavigateLink(targetId, blockId, paneId),
+        newTab: (paneId) => void controllers.navigation.handleNewEmptyTab(paneId),
         openCreateDrawer: (preset, folderPath) =>
             controllers.explorer.openCreateDrawer(preset, folderPath),
-        openDocument: (documentId, inNewTab) =>
-            void controllers.navigation.openDocumentById(documentId, null, { inNewTab }),
+        openDocument: (documentId, inNewTab, paneId) =>
+            void controllers.navigation.openDocumentById(documentId, null, { inNewTab, paneId }),
         openEditorSettings: () => {
             if (typeof runtime.shell.openSettings === "function") {
                 runtime.shell.openSettings("editor");
@@ -270,26 +296,38 @@ function buildContextMenuActions(runtime, controllers) {
         },
         openFolderDrawer: (folderPath) => controllers.explorer.openFolderDrawer(folderPath),
         openQuickSwitcher: () => controllers.explorer.openQuickSwitcher(),
-        openVaultFile: (relativePath, inNewTab) =>
-            void controllers.navigation.openVaultFileByPath(relativePath, { inNewTab }),
+        openVaultFile: (relativePath, inNewTab, paneId) =>
+            void controllers.navigation.openVaultFileByPath(relativePath, { inNewTab, paneId }),
         rebuildIndex: () => {
             void (async () => {
-                if (await controllers.save.ensureActiveChangesSaved()) {
-                    await runtime.shell.rebuildIndex();
+                for (const pane of runtime.getVisiblePanes()) {
+                    if (!(await controllers.save.ensureActiveChangesSaved(pane.paneId))) {
+                        return;
+                    }
                 }
+                await runtime.shell.rebuildIndex();
             })();
         },
-        removeBlock: (blockIndex) => void controllers.inline.handleQuickRemoveBlock(blockIndex),
+        removeBlock: (blockIndex, paneId) =>
+            void controllers.inline.handleQuickRemoveBlock(blockIndex, paneId),
         revealInExplorer: (relativePath) =>
             void controllers.explorer.revealFileInExplorer(relativePath),
-        revertRawDocument: () => {
-            controllers.save.revertRawDocument();
+        revertRawDocument: (paneId) => {
+            controllers.save.revertRawDocument(paneId);
         },
-        saveRawDocument: () => void controllers.save.saveRawDocument({ fromAutoSave: false }),
-        setEditMode: (nextEditMode) => void controllers.navigation.setEditMode(nextEditMode),
-        setRawMode: (nextRawMode) => void controllers.navigation.setRawMode(nextRawMode),
-        startInlineBlock: (blockId) =>
-            void controllers.inline.startInlineEdit({ blockId, focusHint: null, kind: "block" }),
+        saveRawDocument: (paneId) =>
+            void controllers.save.saveRawDocument({ fromAutoSave: false }, paneId),
+        setEditMode: (nextEditMode, paneId) =>
+            void controllers.navigation.setEditMode(nextEditMode, paneId),
+        setRawMode: (nextRawMode, paneId) =>
+            void controllers.navigation.setRawMode(nextRawMode, paneId),
+        splitPane: (sourcePaneId, tabId = null) =>
+            void controllers.navigation.handleSplitPane(sourcePaneId, tabId),
+        startInlineBlock: (blockId, paneId) =>
+            void controllers.inline.startInlineEdit(
+                { blockId, focusHint: null, kind: "block" },
+                paneId
+            ),
         startInlineFileRename: (relativePath) =>
             controllers.explorer.startInlineFileRename(relativePath),
         startInlineFolderRename: (folderPath) =>
@@ -315,31 +353,15 @@ function createWorkspaceRuntime(context) {
 
     /** @type {AppBaseState} */
     const state = {
-        activeDetail: null,
-        activeInvalidNom: null,
-        activeNomDiagnostic: null,
-        activePluginHost: null,
-        activeVaultFile: null,
         allDocuments: [],
-        autoSaveTimerId: null,
         backlinksFilter: "",
         collapsedFolders: new Set(),
         documentLookup: new Map(),
-        draftDocument: null,
-        draftTitle: null,
-        editMode: false,
         editorConfig: { ...DEFAULT_EDITOR_CONFIG },
-        externalChangeConflict: null,
         fileTree: { files: [], folders: [] },
         filterKind: "all",
-        highlightedBlockId: null,
         inFlightSavePromise: null,
-        inlineAutoSaved: false,
-        inlineOriginDocument: null,
-        inlineTarget: null,
-        isCommittingInline: false,
         isCommittingRename: false,
-        lastSavedRawSource: "",
         outgoingFilter: "",
         outlineFilter: "",
         pendingActiveDocRefresh: false,
@@ -348,11 +370,6 @@ function createWorkspaceRuntime(context) {
         quickSwitcherCandidates: [],
         quickSwitcherIndex: 0,
         quickSwitcherOpen: false,
-        rawLineNumbersCache: { activeLine: 0, errorEndLine: 0, errorStartLine: 0, lineCount: 0 },
-        rawMode: false,
-        rawTextEditor: null,
-        rawValidationSeq: 0,
-        rawValidationTimerId: null,
         reactiveRefreshTimerId: null,
         renamingFilePath: null,
         renamingFolderPath: null,
@@ -364,6 +381,11 @@ function createWorkspaceRuntime(context) {
         workspace: createTabWorkspace(),
     };
 
+    const panes = {
+        left: createWorkspacePaneRuntime("left"),
+        right: createWorkspacePaneRuntime("right"),
+    };
+
     const elements = {
         backlinks: null,
         files: null,
@@ -372,23 +394,78 @@ function createWorkspaceRuntime(context) {
         quickSwitcher: buildQuickSwitcherDom(documentObject),
         search: null,
         statsNode: null,
-        viewport: null,
+    };
+
+    /**
+     * Resolves a pane runtime by explicit ID or falls back to the currently focused pane.
+     * @param {ViewportPaneId | null} [paneId] Optional pane ID.
+     * @returns {AppBasePaneRuntime}
+     */
+    const getPane = (paneId = null) => {
+        if (paneId === "right") {
+            return panes.right;
+        }
+        if (paneId === "left") {
+            return panes.left;
+        }
+        return state.workspace.split && state.workspace.focusedPaneId === "right"
+            ? panes.right
+            : panes.left;
+    };
+
+    const getFocusedPane = () => getPane(null);
+    const getVisiblePanes = () => (state.workspace.split ? [panes.left, panes.right] : [panes.left]);
+    const getMountedPanes = () => {
+        const mounted = [];
+        if (panes.left.viewport !== null) {
+            mounted.push(panes.left);
+        }
+        if (panes.right.viewport !== null) {
+            mounted.push(panes.right);
+        }
+        return mounted;
+    };
+    const resolvePaneForNode = (targetNode) => {
+        if (
+            targetNode &&
+            panes.right.container &&
+            (panes.right.container === targetNode ||
+                (typeof panes.right.container.contains === "function" &&
+                    panes.right.container.contains(/** @type {Node} */ (targetNode))))
+        ) {
+            return panes.right;
+        }
+        if (
+            targetNode &&
+            panes.left.container &&
+            (panes.left.container === targetNode ||
+                (typeof panes.left.container.contains === "function" &&
+                    panes.left.container.contains(/** @type {Node} */ (targetNode))))
+        ) {
+            return panes.left;
+        }
+        return getFocusedPane();
     };
 
     const autocomplete = createLinkAutocomplete({
         documentObject,
-        getContext: () => ({
-            activeBlocks: state.draftDocument?.blocks ?? state.activeDetail?.document?.blocks ?? [],
-            activeDocumentId: state.activeDetail?.document?.id ?? null,
-            documents: state.allDocuments,
-        }),
+        getContext: () => {
+            const focusedPane = getFocusedPane();
+            return {
+                activeBlocks:
+                    focusedPane.draftDocument?.blocks ??
+                    focusedPane.activeDetail?.document?.blocks ??
+                    [],
+                activeDocumentId: focusedPane.activeDetail?.document?.id ?? null,
+                documents: state.allDocuments,
+            };
+        },
         globalObject,
     });
 
     return {
         autoSaveDebounceMs,
         autocomplete,
-        blockDragController: null,
         configApi: context.config ?? null,
         contextMenuActions: null,
         disposed: false,
@@ -397,16 +474,20 @@ function createWorkspaceRuntime(context) {
         elements,
         fileDragController: null,
         filesApi: context.files ?? null,
+        getFocusedPane,
+        getMountedPanes,
+        getPane,
+        getVisiblePanes,
         globalObject,
         importPluginModule: context.importPluginModule,
-        inlineBlurState: {
-            pendingTask: null,
-            pendingTimerId: null,
+        ownedContainers: new Set([elements.quickSwitcher.quickSwitcherOverlay]),
+        panes,
+        pluginId: context.plugin?.id ?? "app-base",
+        pointerState: {
             pointerDown: false,
             pointerDownTarget: null,
         },
-        ownedContainers: new Set([elements.quickSwitcher.quickSwitcherOverlay]),
-        pluginId: context.plugin?.id ?? "app-base",
+        resolvePaneForNode,
         shell: context.shell,
         state,
         transport: context.transport,
@@ -414,7 +495,7 @@ function createWorkspaceRuntime(context) {
 }
 
 /**
- * Handles global workspace keyboard shortcuts (`Escape`, `Ctrl/Cmd + O/T/W/N`).
+ * Handles global workspace keyboard shortcuts (`Escape`, `Ctrl/Cmd + O/T/W/N/S/\`) scoped to the focused pane.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {KeyboardEvent} event Keydown event.
@@ -433,29 +514,39 @@ function handleGlobalKeydown(runtime, controllers, event) {
     if (!(event.ctrlKey || event.metaKey) || event.altKey) {
         return;
     }
+    const focusedPane = runtime.getFocusedPane();
     if (key === "o") {
         event.preventDefault();
         controllers.explorer.openQuickSwitcher();
     } else if (key === "t") {
         event.preventDefault();
-        void controllers.navigation.handleNewEmptyTab();
+        void controllers.navigation.handleNewEmptyTab(focusedPane.paneId);
     } else if (key === "w") {
         event.preventDefault();
-        void controllers.navigation.handleCloseTab(state.workspace.activeTabId);
+        const activeTab = getActiveTab(state.workspace, focusedPane.paneId);
+        if (activeTab !== null) {
+            void controllers.navigation.handleCloseTab(focusedPane.paneId, activeTab.id);
+        }
+    } else if (key === "\\") {
+        event.preventDefault();
+        void controllers.navigation.handleSplitPane(focusedPane.paneId);
     } else if (key === "n") {
         event.preventDefault();
         controllers.explorer.openCreateDrawer("");
     } else if (key === "s") {
         if (
-            state.editMode &&
-            state.rawMode &&
-            (state.activeDetail !== null || state.activeInvalidNom !== null)
+            focusedPane.editMode &&
+            focusedPane.rawMode &&
+            (focusedPane.activeDetail !== null || focusedPane.activeInvalidNom !== null)
         ) {
             event.preventDefault();
-            void controllers.save.saveRawDocument({ fromAutoSave: false });
-        } else if (state.activeVaultFile?.kind === "raw_text") {
+            void controllers.save.saveRawDocument({ fromAutoSave: false }, focusedPane.paneId);
+        } else if (focusedPane.activeVaultFile?.kind === "raw_text") {
             event.preventDefault();
-            void controllers.save.saveActiveRawTextFile({ fromAutoSave: false });
+            void controllers.save.saveActiveRawTextFile(
+                { fromAutoSave: false },
+                focusedPane.paneId
+            );
         }
     }
 }
@@ -513,7 +604,8 @@ function isTargetInsideContainers(containers, targetNode) {
     for (const container of containers) {
         if (
             container === targetNode ||
-            (typeof container?.contains === "function" && container.contains(/** @type {Node} */ (targetNode)))
+            (typeof container?.contains === "function" &&
+                container.contains(/** @type {Node} */ (targetNode)))
         ) {
             return true;
         }
@@ -802,48 +894,75 @@ function registerStatusItems(runtime, controllers, disposers) {
 }
 
 /**
- * Registers the central tabbed `nom-workspace` Viewport (Region 5, tabs opt-in in Region 6).
+ * Registers the splittable central tabbed `nom-workspace` Viewport (Region 5, tabs opt-in in Region 6).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {Array<() => void>} disposers Plugin-level disposer bucket.
- * @param {Array<() => void>} viewportDisposers Viewport-scoped disposer bucket.
  */
-function registerViewport(runtime, controllers, disposers, viewportDisposers) {
-    const { documentObject, elements, globalObject, shell, state } = runtime;
+function registerViewport(runtime, controllers, disposers) {
+    const { autocomplete, documentObject, globalObject, shell, state } = runtime;
     disposers.push(
         shell.registerViewport({
             default: true,
             id: "nom-workspace",
-            mount(container) {
+            mount({ container, paneId }) {
+                const resolvedPaneId = paneId === "right" ? "right" : "left";
+                const pane = runtime.getPane(resolvedPaneId);
                 runtime.ownedContainers.add(container);
-                elements.viewport = buildViewportDom(documentObject, container, shell.createIcon);
-                runtime.blockDragController = createBlockDragController({
+                pane.container = container;
+                pane.viewport = buildViewportDom(
+                    documentObject,
+                    container,
+                    shell.createIcon,
+                    resolvedPaneId
+                );
+                pane.blockDragController = createBlockDragController({
                     documentObject,
                     globalObject,
-                    scrollContainer: elements.viewport.workspaceScroll,
+                    scrollContainer: pane.viewport.workspaceScroll,
                 });
-                bindViewportListeners(runtime, controllers, viewportDisposers);
+                bindViewportListeners(runtime, controllers, pane);
+                syncPaneHeaderSplitButtons(runtime);
 
-                if (state.activeVaultFile !== null) {
+                if (pane.activeVaultFile !== null) {
                     controllers.navigation.pushTabsToShell();
-                    controllers.renderer.renderActiveVaultFilePane();
+                    controllers.renderer.renderActiveVaultFilePane(resolvedPaneId);
                 } else {
-                    controllers.renderer.renderActiveWorkspace({ syncRawText: true });
+                    controllers.renderer.renderActiveWorkspace(resolvedPaneId, {
+                        syncRawText: true,
+                    });
+                }
+
+                if (
+                    resolvedPaneId === "left" &&
+                    state.workspace.split &&
+                    !shell.isViewportSplit?.()
+                ) {
+                    shell.setViewportSplit(true, { focusPane: state.workspace.focusedPaneId });
                 }
 
                 return () => {
                     runtime.ownedContainers.delete(container);
-                    controllers.renderer.disposeActivePluginHost();
-                    runtime.blockDragController?.dispose();
-                    runtime.blockDragController = null;
-                    for (const disposeListener of viewportDisposers) {
+                    controllers.renderer.disposeActivePluginHost(resolvedPaneId);
+                    pane.blockDragController?.dispose();
+                    pane.blockDragController = null;
+                    for (const disposeListener of pane.disposers) {
                         disposeListener();
                     }
-                    viewportDisposers.length = 0;
-                    elements.viewport = null;
+                    pane.disposers.length = 0;
+                    pane.viewport = null;
+                    pane.container = null;
                 };
             },
+            onFocusPane(paneId) {
+                const resolvedPaneId = paneId === "right" ? "right" : "left";
+                state.workspace.focusedPaneId = resolvedPaneId;
+                autocomplete.close();
+                controllers.explorer.syncRightPanelViews();
+                controllers.explorer.renderFileTree();
+            },
             order: 10,
+            splittable: true,
             tabs: true,
             title: "Workspace",
         })

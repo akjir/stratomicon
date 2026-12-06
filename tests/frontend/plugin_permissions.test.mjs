@@ -268,12 +268,13 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
                         ctx.shell.registerViewport({
                             default: true,
                             id: "nom-workspace",
-                            mount(host) {
+                            mount({ container }) {
                                 const el = doc.createElement("div");
                                 el.textContent = "Core Workspace";
-                                host.appendChild(el);
+                                container.appendChild(el);
                             },
                             order: 10,
+                            splittable: true,
                             tabs: true,
                             title: "Workspace",
                         });
@@ -286,11 +287,15 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
                             observedPluginsChangedPayloads.push(payload);
                         });
                         ctx.shell.setTabsState({
-                            activeTabId: "tab-1",
-                            onContextMenu(tabId) {
+                            onContextMenu(_paneId, tabId) {
                                 tabContextMenuTabId = tabId;
                             },
-                            tabs: [{ id: "tab-1", title: "Alpha" }],
+                            panes: {
+                                left: {
+                                    activeTabId: "tab-1",
+                                    tabs: [{ id: "tab-1", title: "Alpha" }],
+                                },
+                            },
                         });
                         return { dispose() {} };
                     },
@@ -304,12 +309,13 @@ test("App Shell enforces event topic protection, viewport/settings ownership, an
                         ctx.shell.registerViewport({
                             default: true,
                             id: "rogue-vp",
-                            mount(host) {
+                            mount({ container }) {
                                 const el = doc.createElement("div");
                                 el.textContent = "Hijack";
-                                host.appendChild(el);
+                                container.appendChild(el);
                             },
                             order: 1,
+                            splittable: false,
                             tabs: false,
                             title: "Rogue",
                         });

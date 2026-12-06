@@ -34,6 +34,7 @@ const LINE_NUMBER_IN_MESSAGE_PATTERN = /\(line\s+(\d+)\)/i;
  * Builds the framed Raw `.nom` editor DOM with a fixed-height zero-shift top status/error bar,
  * synchronized line-number gutter, and highlight backdrop.
  * @param {Document} documentObject DOM document factory.
+ * @param {string} [idPrefix] Optional DOM ID prefix for secondary split panes (`""` or `"right-"`).
  * @returns {{
  *   rawAutoFormatIndicator: HTMLSpanElement,
  *   rawEditorBackdrop: HTMLDivElement,
@@ -54,43 +55,46 @@ const LINE_NUMBER_IN_MESSAGE_PATTERN = /\(line\s+(\d+)\)/i;
  *   rawStatusStrip: HTMLDivElement,
  * }}
  */
-export function buildRawEditorDom(documentObject) {
+export function buildRawEditorDom(documentObject, idPrefix = "") {
+    const prefix = typeof idPrefix === "string" ? idPrefix : "";
+    const elementId = (baseId) => `${prefix}${baseId}`;
+
     const rawEditorFrame = documentObject.createElement("div");
     rawEditorFrame.className = "raw-editor-frame";
-    rawEditorFrame.id = "raw-editor-frame";
+    rawEditorFrame.id = elementId("raw-editor-frame");
 
-    const topBarParts = buildRawEditorTopBarDom(documentObject);
+    const topBarParts = buildRawEditorTopBarDom(documentObject, prefix);
 
     const rawEditorBody = documentObject.createElement("div");
     rawEditorBody.className = "raw-editor-body";
-    rawEditorBody.id = "raw-editor-body";
+    rawEditorBody.id = elementId("raw-editor-body");
 
     const rawLineNumbers = documentObject.createElement("div");
     rawLineNumbers.className = "raw-line-numbers";
-    rawLineNumbers.id = "raw-line-numbers";
+    rawLineNumbers.id = elementId("raw-line-numbers");
     rawLineNumbers.setAttribute("aria-hidden", "true");
 
     const rawLineNumbersList = documentObject.createElement("div");
     rawLineNumbersList.className = "raw-line-numbers-list";
-    rawLineNumbersList.id = "raw-line-numbers-list";
+    rawLineNumbersList.id = elementId("raw-line-numbers-list");
     rawLineNumbers.appendChild(rawLineNumbersList);
 
     const rawEditorStage = documentObject.createElement("div");
     rawEditorStage.className = "raw-editor-stage";
-    rawEditorStage.id = "raw-editor-stage";
+    rawEditorStage.id = elementId("raw-editor-stage");
 
     const rawEditorBackdrop = documentObject.createElement("div");
     rawEditorBackdrop.className = "raw-editor-backdrop";
-    rawEditorBackdrop.id = "raw-editor-backdrop";
+    rawEditorBackdrop.id = elementId("raw-editor-backdrop");
     rawEditorBackdrop.setAttribute("aria-hidden", "true");
 
     const rawEditorHighlights = documentObject.createElement("div");
     rawEditorHighlights.className = "raw-editor-highlights";
-    rawEditorHighlights.id = "raw-editor-highlights";
+    rawEditorHighlights.id = elementId("raw-editor-highlights");
     rawEditorBackdrop.appendChild(rawEditorHighlights);
 
     const rawNomEditor = documentObject.createElement("textarea");
-    rawNomEditor.id = "raw-nom-editor";
+    rawNomEditor.id = elementId("raw-nom-editor");
     rawNomEditor.className = "raw-nom-editor";
     rawNomEditor.setAttribute("spellcheck", "false");
     rawNomEditor.setAttribute("wrap", "off");
@@ -509,6 +513,7 @@ export function syncRawLineNumbers(
 /**
  * Builds the fixed-height top status bar and absolute in-frame error overlay inside `.raw-editor-frame`.
  * @param {Document} documentObject DOM document factory.
+ * @param {string} idPrefix DOM ID prefix for primary or split panes.
  * @returns {{
  *   rawAutoFormatIndicator: HTMLSpanElement,
  *   rawEditorTopBar: HTMLDivElement,
@@ -521,14 +526,16 @@ export function syncRawLineNumbers(
  *   rawStatusStrip: HTMLDivElement,
  * }}
  */
-function buildRawEditorTopBarDom(documentObject) {
+function buildRawEditorTopBarDom(documentObject, idPrefix) {
+    const elementId = (baseId) => `${idPrefix}${baseId}`;
+
     const rawEditorTopBar = documentObject.createElement("div");
     rawEditorTopBar.className = "raw-editor-top-bar";
-    rawEditorTopBar.id = "raw-editor-top-bar";
+    rawEditorTopBar.id = elementId("raw-editor-top-bar");
 
     const rawStatusStrip = documentObject.createElement("div");
     rawStatusStrip.className = "raw-status-strip";
-    rawStatusStrip.id = "raw-status-strip";
+    rawStatusStrip.id = elementId("raw-status-strip");
 
     const statusLeft = documentObject.createElement("div");
     statusLeft.className = "raw-status-left";
@@ -537,13 +544,13 @@ function buildRawEditorTopBarDom(documentObject) {
     rawStatusDot.setAttribute("aria-hidden", "true");
     const rawNote = documentObject.createElement("span");
     rawNote.className = "muted-note raw-status-text";
-    rawNote.id = "raw-mode-note";
+    rawNote.id = elementId("raw-mode-note");
     rawNote.textContent = "Read-only .nom source. Switch to Edit mode to make changes.";
     statusLeft.append(rawStatusDot, rawNote);
 
     const rawAutoFormatIndicator = documentObject.createElement("span");
     rawAutoFormatIndicator.className = "raw-status-tag";
-    rawAutoFormatIndicator.id = "raw-autoformat-indicator";
+    rawAutoFormatIndicator.id = elementId("raw-autoformat-indicator");
     rawAutoFormatIndicator.textContent = "Auto-format on";
     rawAutoFormatIndicator.hidden = true;
 
@@ -551,7 +558,7 @@ function buildRawEditorTopBarDom(documentObject) {
 
     const rawErrorBanner = documentObject.createElement("div");
     rawErrorBanner.className = "raw-error-overlay";
-    rawErrorBanner.id = "raw-error-banner";
+    rawErrorBanner.id = elementId("raw-error-banner");
     rawErrorBanner.setAttribute("role", "alert");
     rawErrorBanner.hidden = true;
 
@@ -561,17 +568,17 @@ function buildRawEditorTopBarDom(documentObject) {
 
     const rawErrorLocation = documentObject.createElement("span");
     rawErrorLocation.className = "raw-error-loc-badge";
-    rawErrorLocation.id = "raw-error-location";
+    rawErrorLocation.id = elementId("raw-error-location");
     rawErrorLocation.hidden = true;
 
     const rawErrorMessage = documentObject.createElement("span");
     rawErrorMessage.className = "raw-error-message";
-    rawErrorMessage.id = "raw-error-message";
+    rawErrorMessage.id = elementId("raw-error-message");
 
     const rawErrorJumpButton = documentObject.createElement("button");
     rawErrorJumpButton.type = "button";
     rawErrorJumpButton.className = "btn btn-xs raw-error-jump-btn";
-    rawErrorJumpButton.id = "raw-error-jump-button";
+    rawErrorJumpButton.id = elementId("raw-error-jump-button");
     rawErrorJumpButton.textContent = "Go to error";
     rawErrorJumpButton.hidden = true;
 
