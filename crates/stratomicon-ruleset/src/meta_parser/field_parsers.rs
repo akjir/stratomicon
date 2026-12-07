@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use stratomicon_library::nom_base::model::{
-    BlockNode, FieldNode, MAX_ARGS_PER_STMT, MAX_STMTS_PER_BLOCK,
+    ArgumentToken, BlockNode, FieldNode, MAX_ARGS_PER_STMT, MAX_STMTS_PER_BLOCK,
 };
 
 use crate::arg_parser::{
@@ -18,6 +18,8 @@ use crate::arg_parser::{
 use crate::diagnostics::{CompileError, CompileErrorCode};
 use crate::meta_parser::types::{
     RuleCommonFields, RuleFieldContainer, RulesetContext, SubBlockContainerFields,
+    SEEN_RULE_DESCRIPTION, SEEN_RULE_DIRECTIVE, SEEN_RULE_MAX_STMTS, SEEN_RULE_SUB_BLOCKS,
+    SEEN_RULE_UNKNOWN_FIELDS, SEEN_RULE_UNKNOWN_SUB_BLOCKS,
 };
 use crate::model::{
     BlockRefBound, BlocksMode, RulesetOrigin, TargetSelector, UnknownMemberPolicy,
@@ -27,13 +29,21 @@ use crate::primitives::{
     is_reserved_directive, is_valid_lowercase_directive, is_validly_prefixed_directive, parse_int,
 };
 
+/// Outcome of validating one token inside an `applies_to` or `parent` target list.
+enum ParsedTargetToken<'a> {
+    /// Explicit valid lowercase directive target.
+    Directive(&'a str),
+    /// Universal `*` wildcard token.
+    Wildcard,
+}
+
 /// Parses `allow_block <dir> <min> <max>` or `sub_block <dir> <min> <max>`.
-pub(super) fn parse_block_ref_field(
-    field: &FieldNode,
+pub(super) fn parse_block_ref_field<'a>(
+    field: &'a FieldNode,
     entity_id: &str,
     rule_id: &str,
     refs: &mut Vec<BlockRefBound>,
-    seen: &mut BTreeSet<String>,
+    seen: &mut BTreeSet<&'a str>,
     sink: &mut ErrorSink,
 ) {
     if refs.len() >= MAX_SUB_BLOCK_REFS_PER_RULE {
@@ -46,7 +56,7 @@ pub(super) fn parse_block_ref_field(
         ));
         return;
     }
-    if field.arguments.len() != 3 {
+    let [directive_token, min_token, max_token] = field.arguments.as_slice() else {
         push_meta_arg_error(
             sink,
             field.location(),
@@ -55,9 +65,8 @@ pub(super) fn parse_block_ref_field(
             "Block reference requires <directive> <min> <max>.",
         );
         return;
-    }
-    let Some(directive) =
-        bare_arg(&field.arguments[0]).filter(|raw| is_valid_lowercase_directive(raw))
+    };
+    let Some(directive) = bare_arg(directive_token).filter(|raw| is_valid_lowercase_directive(raw))
     else {
         push_meta_arg_error(
             sink,
@@ -68,9 +77,9 @@ pub(super) fn parse_block_ref_field(
         );
         return;
     };
-    let (Some(min_val), Some(max_val)) = (
-        bare_arg(&field.arguments[1]).and_then(parse_int),
-        bare_arg(&field.arguments[2]).and_then(parse_int),
+    let (Some(min_value), Some(max_value)) = (
+        bare_arg(min_token).and_then(parse_int),
+        bare_arg(max_token).and_then(parse_int),
     ) else {
         push_meta_arg_error(
             sink,
@@ -81,7 +90,7 @@ pub(super) fn parse_block_ref_field(
         );
         return;
     };
-    if max_val > i64::try_from(MAX_STMTS_PER_BLOCK).unwrap_or(2_048) {
+    if max_value > i64::try_from(MAX_STMTS_PER_BLOCK).unwrap_or(2_048) {
         sink.push(CompileError::new(
             CompileErrorCode::LimitExceeded,
             field.argument_location(2),
@@ -91,7 +100,7 @@ pub(super) fn parse_block_ref_field(
         ));
         return;
     }
-    if min_val < 0 || max_val < 1 || min_val > max_val {
+    if min_value < 0 || max_value < 1 || min_value > max_value {
         push_constraint_error(
             sink,
             field.location(),
@@ -101,7 +110,7 @@ pub(super) fn parse_block_ref_field(
         );
         return;
     }
-    if !seen.insert(directive.to_owned()) {
+    if !seen.insert(directive) {
         sink.push(CompileError::new(
             CompileErrorCode::DuplicateBlockRef,
             field.argument_location(0),
@@ -111,7 +120,7 @@ pub(super) fn parse_block_ref_field(
         ));
         return;
     }
-    if let (Ok(min), Ok(max)) = (usize::try_from(min_val), usize::try_from(max_val)) {
+    if let (Ok(min), Ok(max)) = (usize::try_from(min_value), usize::try_from(max_value)) {
         refs.push(BlockRefBound {
             directive: directive.to_owned(),
             max,
@@ -196,58 +205,15 @@ pub(super) fn parse_common_rule_field(
 ) {
     match field.name.as_str() {
         "directive" => {
-            if !common.seen.insert("directive") {
+            if !common.mark_seen(SEEN_RULE_DIRECTIVE) {
                 push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
                 return;
             }
-            let Some(raw) = extract_single_bare_word(field) else {
-                push_meta_arg_error(
-                    sink,
-                    single_arg_or_field_span(field),
-                    context.entity_id,
-                    rule_id,
-                    "Rule field directive must be a single bare word.",
-                );
-                return;
-            };
-            if is_reserved_directive(raw) {
-                sink.push(CompileError::new(
-                    CompileErrorCode::ReservedDirective,
-                    field.argument_location(0),
-                    Some(context.entity_id.to_owned()),
-                    Some(rule_id.to_owned()),
-                    format!("Directive `{raw}` is reserved."),
-                ));
-                return;
-            }
-            if !is_valid_lowercase_directive(raw) {
-                push_meta_arg_error(
-                    sink,
-                    field.argument_location(0),
-                    context.entity_id,
-                    rule_id,
-                    "Target directive must match [a-z][a-z0-9_-]{0,63}.",
-                );
-                return;
-            }
-            if enforce_external_prefix && context.origin == Some(RulesetOrigin::External) {
-                if let Some(namespace) = context.namespace {
-                    if !is_validly_prefixed_directive(raw, namespace) {
-                        sink.push(CompileError::new(
-                            CompileErrorCode::InvalidDirectiveNamespace,
-                            field.argument_location(0),
-                            Some(context.entity_id.to_owned()),
-                            Some(rule_id.to_owned()),
-                            format!("External directive `{raw}` must start with `{namespace}_`."),
-                        ));
-                        return;
-                    }
-                }
-            }
-            common.directive = Some(raw.to_owned());
+            common.directive =
+                parse_rule_directive_field(field, context, rule_id, enforce_external_prefix, sink);
         }
         "description" => {
-            if !common.seen.insert("description") {
+            if !common.mark_seen(SEEN_RULE_DESCRIPTION) {
                 push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
                 return;
             }
@@ -255,7 +221,7 @@ pub(super) fn parse_common_rule_field(
                 parse_description_field(field, context.entity_id, Some(rule_id), sink);
         }
         "unknown_fields" => {
-            if !common.seen.insert("unknown_fields") {
+            if !common.mark_seen(SEEN_RULE_UNKNOWN_FIELDS) {
                 push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
                 return;
             }
@@ -266,7 +232,7 @@ pub(super) fn parse_common_rule_field(
             }
         }
         "max_stmts" => {
-            if !common.seen.insert("max_stmts") {
+            if !common.mark_seen(SEEN_RULE_MAX_STMTS) {
                 push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
                 return;
             }
@@ -284,19 +250,19 @@ pub(super) fn parse_common_rule_field(
 }
 
 /// Parses one child Sub-Block (`field` or `any_field`) inside a Top-Level Rule Block.
-pub(super) fn parse_rule_child_sub_block(
-    sub: &BlockNode,
+pub(super) fn parse_rule_child_sub_block<'a>(
+    sub_block: &'a BlockNode,
     entity_id: &str,
     rule_id: &str,
-    container: &mut RuleFieldContainer,
+    container: &mut RuleFieldContainer<'a>,
     sink: &mut ErrorSink,
 ) {
-    match sub.directive.as_str() {
+    match sub_block.directive.as_str() {
         "field" => {
             if container.fields.len() >= MAX_FIELDS_PER_RULE {
                 sink.push(CompileError::new(
                     CompileErrorCode::LimitExceeded,
-                    sub.location(),
+                    sub_block.location(),
                     Some(entity_id.to_owned()),
                     Some(rule_id.to_owned()),
                     "Rule exceeds MAX_FIELDS_PER_RULE (128).",
@@ -304,7 +270,7 @@ pub(super) fn parse_rule_child_sub_block(
                 return;
             }
             if let Some(field_rule) = parse_named_field_block(
-                sub,
+                sub_block,
                 entity_id,
                 rule_id,
                 &mut container.seen_field_names,
@@ -317,7 +283,7 @@ pub(super) fn parse_rule_child_sub_block(
             if container.seen_any_field {
                 sink.push(CompileError::new(
                     CompileErrorCode::DuplicateWildcardField,
-                    sub.location(),
+                    sub_block.location(),
                     Some(entity_id.to_owned()),
                     Some(rule_id.to_owned()),
                     "Rule may declare at most one any_field block.",
@@ -325,30 +291,33 @@ pub(super) fn parse_rule_child_sub_block(
                 return;
             }
             container.seen_any_field = true;
-            container.any_field = parse_wildcard_field_block(sub, entity_id, rule_id, sink);
+            container.any_field = parse_wildcard_field_block(sub_block, entity_id, rule_id, sink);
         }
         _ => sink.push(CompileError::new(
             CompileErrorCode::UnknownMetaDirective,
-            sub.location(),
+            sub_block.location(),
             Some(entity_id.to_owned()),
             Some(rule_id.to_owned()),
-            format!("Unknown rule sub-block directive `{}`.", sub.directive),
+            format!(
+                "Unknown rule sub-block directive `{}`.",
+                sub_block.directive
+            ),
         )),
     }
 }
 
 /// Parses one `sub_blocks`, `sub_block`, or `unknown_sub_blocks` field on a block or sub-block rule.
-pub(super) fn parse_sub_block_container_field(
-    field: &FieldNode,
+pub(super) fn parse_sub_block_container_field<'a>(
+    field: &'a FieldNode,
     entity_id: &str,
     rule_id: &str,
-    seen: &mut BTreeSet<&'static str>,
-    sub_container: &mut SubBlockContainerFields,
+    common: &mut RuleCommonFields,
+    sub_container: &mut SubBlockContainerFields<'a>,
     sink: &mut ErrorSink,
 ) {
     match field.name.as_str() {
         "sub_blocks" => {
-            if !seen.insert("sub_blocks") {
+            if !common.mark_seen(SEEN_RULE_SUB_BLOCKS) {
                 push_duplicate_field(sink, field, entity_id, Some(rule_id));
                 return;
             }
@@ -364,7 +333,7 @@ pub(super) fn parse_sub_block_container_field(
             sink,
         ),
         "unknown_sub_blocks" => {
-            if !seen.insert("unknown_sub_blocks") {
+            if !common.mark_seen(SEEN_RULE_UNKNOWN_SUB_BLOCKS) {
                 push_duplicate_field(sink, field, entity_id, Some(rule_id));
                 return;
             }
@@ -408,41 +377,12 @@ pub(super) fn parse_target_selector_field(
     let mut has_wildcard = false;
     let mut targets = Vec::with_capacity(field.arguments.len());
     for (index, token) in field.arguments.iter().enumerate() {
-        let Some(raw) = bare_arg(token) else {
-            push_meta_arg_error(
-                sink,
-                field.argument_location(index),
-                entity_id,
-                rule_id,
-                "Target selector entries must be unquoted bare words.",
-            );
-            return None;
-        };
-        if raw == "*" {
-            has_wildcard = true;
-            continue;
+        match parse_one_target_selector_token(
+            field, index, token, entity_id, rule_id, &mut seen, sink,
+        )? {
+            ParsedTargetToken::Directive(directive) => targets.push(directive.to_owned()),
+            ParsedTargetToken::Wildcard => has_wildcard = true,
         }
-        if !is_valid_lowercase_directive(raw) {
-            push_meta_arg_error(
-                sink,
-                field.argument_location(index),
-                entity_id,
-                rule_id,
-                "Target directive must be * or match [a-z][a-z0-9_-]{0,63}.",
-            );
-            return None;
-        }
-        if !seen.insert(raw) {
-            push_constraint_error(
-                sink,
-                field.argument_location(index),
-                entity_id,
-                rule_id,
-                &format!("Duplicate target directive `{raw}`."),
-            );
-            return None;
-        }
-        targets.push(raw.to_owned());
     }
 
     if has_wildcard {
@@ -483,4 +423,105 @@ pub(super) fn parse_unknown_policy_field(
             None
         }
     }
+}
+
+/// Parses and deduplicates one token inside an `applies_to` or `parent` argument list.
+fn parse_one_target_selector_token<'a>(
+    field: &FieldNode,
+    index: usize,
+    token: &'a ArgumentToken,
+    entity_id: &str,
+    rule_id: &str,
+    seen: &mut BTreeSet<&'a str>,
+    sink: &mut ErrorSink,
+) -> Option<ParsedTargetToken<'a>> {
+    let Some(raw) = bare_arg(token) else {
+        push_meta_arg_error(
+            sink,
+            field.argument_location(index),
+            entity_id,
+            rule_id,
+            "Target selector entries must be unquoted bare words.",
+        );
+        return None;
+    };
+    if raw == "*" {
+        return Some(ParsedTargetToken::Wildcard);
+    }
+    if !is_valid_lowercase_directive(raw) {
+        push_meta_arg_error(
+            sink,
+            field.argument_location(index),
+            entity_id,
+            rule_id,
+            "Target directive must be * or match [a-z][a-z0-9_-]{0,63}.",
+        );
+        return None;
+    }
+    if !seen.insert(raw) {
+        push_constraint_error(
+            sink,
+            field.argument_location(index),
+            entity_id,
+            rule_id,
+            &format!("Duplicate target directive `{raw}`."),
+        );
+        return None;
+    }
+    Some(ParsedTargetToken::Directive(raw))
+}
+
+/// Validates `directive <name>` syntax, reserved keywords, and External namespace prefixing.
+fn parse_rule_directive_field(
+    field: &FieldNode,
+    context: &RulesetContext<'_>,
+    rule_id: &str,
+    enforce_external_prefix: bool,
+    sink: &mut ErrorSink,
+) -> Option<String> {
+    let Some(raw) = extract_single_bare_word(field) else {
+        push_meta_arg_error(
+            sink,
+            single_arg_or_field_span(field),
+            context.entity_id,
+            rule_id,
+            "Rule field directive must be a single bare word.",
+        );
+        return None;
+    };
+    if is_reserved_directive(raw) {
+        sink.push(CompileError::new(
+            CompileErrorCode::ReservedDirective,
+            field.argument_location(0),
+            Some(context.entity_id.to_owned()),
+            Some(rule_id.to_owned()),
+            format!("Directive `{raw}` is reserved."),
+        ));
+        return None;
+    }
+    if !is_valid_lowercase_directive(raw) {
+        push_meta_arg_error(
+            sink,
+            field.argument_location(0),
+            context.entity_id,
+            rule_id,
+            "Target directive must match [a-z][a-z0-9_-]{0,63}.",
+        );
+        return None;
+    }
+    if enforce_external_prefix && context.origin == Some(RulesetOrigin::External) {
+        if let Some(namespace) = context.namespace {
+            if !is_validly_prefixed_directive(raw, namespace) {
+                sink.push(CompileError::new(
+                    CompileErrorCode::InvalidDirectiveNamespace,
+                    field.argument_location(0),
+                    Some(context.entity_id.to_owned()),
+                    Some(rule_id.to_owned()),
+                    format!("External directive `{raw}` must start with `{namespace}_`."),
+                ));
+                return None;
+            }
+        }
+    }
+    Some(raw.to_owned())
 }

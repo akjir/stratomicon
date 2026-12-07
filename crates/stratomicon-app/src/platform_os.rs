@@ -42,11 +42,11 @@ pub const MAX_DEFAULT_FILE_NAME_BYTES: usize = 255;
 /// Maximum byte length accepted for a native OS dialog window title.
 pub const MAX_DIALOG_TITLE_BYTES: usize = 160;
 
-/// Maximum byte length accepted for a single normalized file extension token.
-pub const MAX_EXTENSION_BYTES: usize = 32;
-
 /// Maximum number of file extensions accepted inside a single dialog filter group.
 pub const MAX_EXTENSIONS_PER_FILTER: usize = 16;
+
+/// Maximum byte length accepted for a single normalized file extension token.
+pub const MAX_EXTENSION_BYTES: usize = 32;
 
 /// Maximum number of file filter groups applied to a native file dialog.
 pub const MAX_FILE_FILTERS: usize = 16;
@@ -134,10 +134,10 @@ pub fn open_path_externally(app_handle: &AppHandle, absolute_path: &Path) -> Res
     if !current_platform_capabilities().external_open_supported() {
         return Err(IpcError::ExternalOpenUnsupported);
     }
-    let path_str = validate_local_open_path(absolute_path)?;
+    let path_text = validate_local_open_path(absolute_path)?;
     app_handle
         .opener()
-        .open_path(path_str, None::<&str>)
+        .open_path(path_text, None::<&str>)
         .map_err(|_| IpcError::ExternalOpenFailed)
 }
 
@@ -243,10 +243,10 @@ pub fn reveal_directory_in_explorer(
         if !directory.is_dir() {
             return Err(IpcError::ExternalOpenFailed);
         }
-        let path_str = validate_local_open_path(directory)?;
+        let path_text = validate_local_open_path(directory)?;
         app_handle
             .opener()
-            .open_path(path_str, None::<&str>)
+            .open_path(path_text, None::<&str>)
             .map_err(|_| IpcError::ExternalOpenFailed)
     }
 
@@ -518,14 +518,30 @@ fn sanitize_single_filter(filter: &FilePickerFilterDto) -> Option<ValidatedFileF
     (!extensions.is_empty()).then_some(ValidatedFileFilter { extensions, name })
 }
 
-/// Validates that a local path intended for external opening is safe UTF-8 within length bounds.
+/// Validates that a local path intended for external opening is absolute, safe UTF-8, within
+/// length bounds, and free of traversal or leading-dash segments.
 fn validate_local_open_path(path: &Path) -> Result<&str, IpcError> {
+    if !path.is_absolute() {
+        return Err(IpcError::ExternalOpenFailed);
+    }
     let raw = path.to_str().ok_or(IpcError::ExternalOpenFailed)?;
     if raw.trim().is_empty()
+        || raw.starts_with('-')
         || raw.len() > MAX_PICKED_PATH_BYTES
         || raw.chars().any(is_forbidden_control_or_bidi)
     {
         return Err(IpcError::ExternalOpenFailed);
+    }
+    for component in path.components() {
+        match component {
+            Component::ParentDir => return Err(IpcError::ExternalOpenFailed),
+            Component::Normal(segment)
+                if segment.to_str().is_some_and(|text| text.starts_with('-')) =>
+            {
+                return Err(IpcError::ExternalOpenFailed);
+            }
+            _ => {}
+        }
     }
     Ok(raw)
 }
@@ -878,10 +894,22 @@ mod tests {
             Err(IpcError::ExternalOpenFailed)
         ));
         let oversized = format!("/{}", "a".repeat(MAX_PICKED_PATH_BYTES));
-        assert!(matches!(
-            validate_local_open_path(Path::new(&oversized)),
-            Err(IpcError::ExternalOpenFailed)
-        ));
+        for rejected in [
+            "relative/paper.pdf",
+            "-flag.pdf",
+            "/tmp/-flag.pdf",
+            "/tmp/-dir/paper.pdf",
+            "/tmp/../etc/passwd",
+            oversized.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    validate_local_open_path(Path::new(rejected)),
+                    Err(IpcError::ExternalOpenFailed)
+                ),
+                "expected ExternalOpenFailed for `{rejected}`"
+            );
+        }
     }
 
     #[test]

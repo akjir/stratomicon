@@ -34,8 +34,9 @@ pub use crate::manifest::{
 pub use crate::package::{
     compute_directory_package_sha256, has_nomp_extension, CorePluginLoadReport,
     CorePluginWhitelist, CorePluginWhitelistEntry, NompArchive, PluginPackageFormat, PluginVersion,
-    RejectedCorePlugin, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES, MAX_VERSION_BYTES,
-    PLUGIN_PACKAGE_EXTENSION, PLUGIN_PACKAGE_MIME_TYPE,
+    RejectedCorePlugin, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES,
+    MAX_ARCHIVE_UNCOMPRESSED_BYTES, MAX_VERSION_BYTES, PLUGIN_PACKAGE_EXTENSION,
+    PLUGIN_PACKAGE_MIME_TYPE,
 };
 pub use crate::registry::{
     ActiveCoreVaultSeed, ActivePluginRuleset, PluginDescriptor, PluginRegistry,

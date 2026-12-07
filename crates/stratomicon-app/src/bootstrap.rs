@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread;
 
 use stratomicon_core::{
     CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, CONFIG_FILE_NAME,
@@ -28,6 +30,9 @@ const APP_PLUGINS_EXCLUSION_PATTERN: &str = "app-*";
 
 /// Environment variable overriding the active `config.nom` file path.
 const CONFIG_PATH_ENV_VAR: &str = "STRATOMICON_CONFIG_PATH";
+
+/// Bounded queue depth decoupling `CoreApi` event callbacks from `WebView` IPC emission.
+const CORE_EVENT_BRIDGE_CAPACITY: usize = 256;
 
 /// Environment variable overriding the bundled core plugins directory path.
 const CORE_PLUGINS_DIR_ENV_VAR: &str = "STRATOMICON_CORE_PLUGINS_DIR";
@@ -84,23 +89,44 @@ pub(crate) fn initialize_config(app_handle: &AppHandle) {
     let config_path = resolve_config_path(app_handle);
     let state = app_handle.state::<AppState>();
     if let Err(error) = state.core().configure_config_path(&config_path) {
-        eprintln!("[warn][core] Failed to initialize config.nom: {error}");
+        let sanitized_error = sanitize_stderr_text(&error.to_string());
+        eprintln!("[warn][core] Failed to initialize config.nom: {sanitized_error}");
         return;
     }
 
     commands::platform_window::apply_configured_window_frame(app_handle, state.inner());
 }
 
-/// Subscribes to `CoreApi`'s bounded event bus and forwards committed domain events to the webview.
+/// Subscribes to `CoreApi`'s event bus and forwards committed domain events asynchronously to the webview.
 pub(crate) fn initialize_core_event_bridge(app_handle: &AppHandle) {
     let state = app_handle.state::<AppState>();
     let emitter = app_handle.clone();
+    let (sender, receiver) = mpsc::sync_channel::<CoreEventEnvelopeDto>(CORE_EVENT_BRIDGE_CAPACITY);
+
+    if let Err(error) = thread::Builder::new()
+        .name("stratomicon-event-bridge".to_owned())
+        .spawn(move || {
+            while let Ok(envelope) = receiver.recv() {
+                let _ = emitter.emit(CORE_EVENT_IPC_CHANNEL, envelope);
+            }
+        })
+    {
+        let sanitized_error = sanitize_stderr_text(&error.to_string());
+        eprintln!(
+            "[warn][transport] Failed to spawn Tauri IPC event bridge thread: {sanitized_error}"
+        );
+        return;
+    }
+
     let callback = Arc::new(move |envelope: &CoreEventEnvelope| {
         let dto = CoreEventEnvelopeDto::from(envelope.clone());
-        let _ = emitter.emit(CORE_EVENT_IPC_CHANNEL, dto);
+        let _ = sender.try_send(dto);
     });
     if let Err(error) = state.core().subscribe_events(callback) {
-        eprintln!("[warn][transport] Failed to subscribe Tauri IPC core event bridge: {error}");
+        let sanitized_error = sanitize_stderr_text(&error.to_string());
+        eprintln!(
+            "[warn][transport] Failed to subscribe Tauri IPC core event bridge: {sanitized_error}"
+        );
     }
 }
 
@@ -113,8 +139,9 @@ pub(crate) fn initialize_core_plugins(app_handle: &AppHandle) {
     let whitelist = match build_core_plugin_whitelist() {
         Ok(list) => list,
         Err(error) => {
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
             eprintln!(
-                "[error][plugin] Failed to construct compiled core plugin whitelist: {error}"
+                "[error][plugin] Failed to construct compiled core plugin whitelist: {sanitized_error}"
             );
             return;
         }
@@ -129,22 +156,27 @@ pub(crate) fn initialize_core_plugins(app_handle: &AppHandle) {
     }
     match load_verified_core_plugins(state.inner(), &source, &whitelist, excluded_plugins) {
         Ok(report) => {
-            commands::log_debug(
-                "plugin",
-                &format!(
-                    "Verified and loaded {} bundled core plugin(s).",
-                    report.loaded_ids.len()
-                ),
-            );
+            if commands::is_debug_logging_enabled() {
+                commands::log_debug(
+                    "plugin",
+                    &format!(
+                        "Verified and loaded {} bundled core plugin(s).",
+                        report.loaded_ids.len()
+                    ),
+                );
+            }
             for rejected in &report.rejected {
+                let sanitized_id = sanitize_stderr_text(&rejected.plugin_id);
+                let sanitized_reason = sanitize_stderr_text(rejected.reason_code);
+                let sanitized_detail = sanitize_stderr_text(&rejected.detail);
                 eprintln!(
-                    "[error][plugin] Rejected bundled core plugin `{}` ({}): {}",
-                    rejected.plugin_id, rejected.reason_code, rejected.detail
+                    "[error][plugin] Rejected bundled core plugin `{sanitized_id}` ({sanitized_reason}): {sanitized_detail}"
                 );
             }
         }
         Err(error) => {
-            eprintln!("[warn][plugin] Failed to load bundled core plugins: {error}");
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
+            eprintln!("[warn][plugin] Failed to load bundled core plugins: {sanitized_error}");
         }
     }
 }
@@ -161,21 +193,24 @@ pub(crate) fn initialize_embedded_server(app_handle: &AppHandle) {
                     state
                         .core()
                         .log_event("info", "transport", "server.auto_start", &fields, None);
+                let sanitized_listen = sanitize_stderr_text(&listen);
                 eprintln!(
-                    "[info][transport] Auto-started embedded HTTP and MCP server on http://{listen}"
+                    "[info][transport] Auto-started embedded HTTP and MCP server on http://{sanitized_listen}"
                 );
             }
         }
         Ok(None) => {}
         Err(error) => {
+            let error_text = error.to_string();
             let _ = state.core().log_event(
                 "warn",
                 "transport",
                 "server.auto_start_failed",
                 &BTreeMap::new(),
-                Some(&error.to_string()),
+                Some(&error_text),
             );
-            eprintln!("[warn][transport] Failed to auto-start embedded server: {error}");
+            let sanitized_error = sanitize_stderr_text(&error_text);
+            eprintln!("[warn][transport] Failed to auto-start embedded server: {sanitized_error}");
         }
     }
 }
@@ -220,11 +255,11 @@ fn load_verified_core_plugins(
     let CorePluginsSource::MaterializedBundle { storage_root, .. } = source else {
         return first_attempt;
     };
-    let Ok(refreshed_dir) = materialize_embedded_core_plugins(storage_root, true) else {
+    let Ok(refreshed_directory) = materialize_embedded_core_plugins(storage_root, true) else {
         return first_attempt;
     };
     Ok(state.core().configure_core_plugins_dir_verified(
-        &refreshed_dir,
+        &refreshed_directory,
         whitelist,
         excluded_plugins,
     )?)
@@ -261,8 +296,8 @@ fn resolve_core_plugins_source(app_handle: &AppHandle) -> Option<CorePluginsSour
         }
     }
 
-    if let Ok(resource_dir) = app_handle.path().resource_dir() {
-        let bundled = resource_dir.join("plugins").join("core");
+    if let Ok(resource_directory) = app_handle.path().resource_dir() {
+        let bundled = resource_directory.join("plugins").join("core");
         if bundled.is_dir() {
             return Some(CorePluginsSource::ExternalDirectory(bundled));
         }
@@ -286,7 +321,10 @@ fn resolve_core_plugins_source(app_handle: &AppHandle) -> Option<CorePluginsSour
             storage_root,
         }),
         Err(error) => {
-            eprintln!("[error][plugin] Failed to materialize embedded core plugins: {error}");
+            let sanitized_error = sanitize_stderr_text(&error.to_string());
+            eprintln!(
+                "[error][plugin] Failed to materialize embedded core plugins: {sanitized_error}"
+            );
             None
         }
     }
@@ -355,6 +393,19 @@ fn sanitize_data_dir_override(raw: Option<&str>) -> Option<PathBuf> {
     Some(candidate.to_path_buf())
 }
 
+/// Replaces control and `BiDi` characters with spaces before writing diagnostics to stderr.
+fn sanitize_stderr_text(raw: &str) -> String {
+    let mut sanitized = String::with_capacity(raw.len());
+    for character in raw.chars() {
+        if is_forbidden_control_or_bidi(character) {
+            sanitized.push(' ');
+        } else {
+            sanitized.push(character);
+        }
+    }
+    sanitized
+}
+
 /// Returns true only for desktop debug builds permitted to load Core plugins directly from the workspace tree.
 const fn should_use_workspace_core_plugins(is_debug_build: bool, is_android: bool) -> bool {
     is_debug_build && !is_android
@@ -374,6 +425,14 @@ mod tests {
         assert!(!commands::is_debug_log_value(Some("info")));
         assert!(!commands::is_debug_log_value(Some("")));
         assert!(!commands::is_debug_log_value(None));
+    }
+
+    #[test]
+    fn sanitize_stderr_text_neutralizes_control_and_bidi_characters() {
+        assert_eq!(
+            sanitize_stderr_text("plugin\nforged\rline\x1b[31m\u{202E}bad\0"),
+            "plugin forged line [31m bad "
+        );
     }
 
     #[test]

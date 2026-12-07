@@ -8,6 +8,9 @@ use stratomicon_library::parse_node_address;
 /// Maximum permitted inline spans produced from a single field string.
 pub const MAX_INLINE_SPANS: usize = 512;
 
+/// Initial bounded capacity for plain-text staging inside [`InlineScanner`].
+const INITIAL_TEXT_BUFFER_CAPACITY: usize = 64;
+
 /// Parsed canonical `NOM-ADDR-001` interlink targeting a 10-char Base62 Entity ID and optional block path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InlineLink {
@@ -98,22 +101,26 @@ impl<'a> InlineScanner<'a> {
             link_open_cache: DelimiterCache::new(),
             offset: 0,
             spans: Vec::new(),
-            text_buffer: String::new(),
+            text_buffer: String::with_capacity(input.len().min(INITIAL_TEXT_BUFFER_CAPACITY)),
         }
     }
 
-    /// Advances past the next UTF-8 scalar value and appends it to the pending text buffer.
-    fn advance_plain_char(&mut self) {
-        if let Some(character) = self
+    /// Advances past the current byte and any following non-delimiter bytes in one slice push.
+    fn advance_plain_run(&mut self) {
+        let search_start = self.offset + 1;
+        let run_end = self
             .input
-            .get(self.offset..)
-            .and_then(|slice| slice.chars().next())
-        {
-            self.text_buffer.push(character);
-            self.offset += character.len_utf8();
-        } else {
-            self.offset = self.input.len();
+            .as_bytes()
+            .get(search_start..)
+            .and_then(|tail| {
+                tail.iter()
+                    .position(|byte| matches!(byte, b'[' | b'`' | b'*'))
+            })
+            .map_or(self.input.len(), |relative| search_start + relative);
+        if let Some(slice) = self.input.get(self.offset..run_end) {
+            self.text_buffer.push_str(slice);
         }
+        self.offset = run_end;
     }
 
     /// Consumes the remainder of the input as a single plain-text span once span limits are reached.
@@ -153,7 +160,7 @@ impl<'a> InlineScanner<'a> {
         self.spans
     }
 
-    /// Inspects the current byte offset and consumes one formatted span or one plain character.
+    /// Inspects the current byte offset and consumes one formatted span or one plain-text run.
     fn step(&mut self) {
         let remaining = &self.input[self.offset..];
         if remaining.starts_with("[[") && self.try_parse_link() {
@@ -168,7 +175,7 @@ impl<'a> InlineScanner<'a> {
         if remaining.starts_with('*') && !remaining.starts_with("**") && self.try_parse_italic() {
             return;
         }
-        self.advance_plain_char();
+        self.advance_plain_run();
     }
 
     /// Attempts to consume a non-empty `**bold**` span at the current offset.
@@ -259,52 +266,60 @@ impl<'a> InlineScanner<'a> {
     }
 }
 
-/// Extracts every valid `NOM-ADDR-001` interlink referenced in an inline string.
-#[must_use]
-pub fn extract_links(input: &str) -> Vec<InlineLink> {
-    let mut links = Vec::new();
-    for span in parse_inline(input) {
-        if let InlineSpan::Link(link) = span {
-            links.push(link);
-        }
-    }
-    links
-}
-
 /// Parses an inline string into bounded [`InlineSpan`] values in a single `O(N)` pass.
 #[must_use]
 pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
     if input.is_empty() {
         return Vec::new();
     }
+    if !has_inline_syntax_byte(input) {
+        return vec![InlineSpan::Text(input.to_owned())];
+    }
     InlineScanner::new(input).scan()
 }
 
-/// Strips inline delimiters and projects interlinks to readable plain text for indexing.
+/// Projects readable plain text and extracts all valid `NOM-ADDR-001` interlinks in one pass.
 #[must_use]
-pub fn to_plain_text(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    for span in parse_inline(input) {
-        append_span_plain_text(&mut output, &span);
+pub(crate) fn extract_plain_text_and_links(input: &str) -> (String, Vec<InlineLink>) {
+    if !has_inline_syntax_byte(input) {
+        return (input.to_owned(), Vec::new());
     }
-    output
+    let mut output = String::with_capacity(input.len());
+    let mut links = Vec::new();
+    for span in parse_inline(input) {
+        append_span_plain_text_and_link(&mut output, &mut links, span);
+    }
+    (output, links)
 }
 
-/// Appends the plain-text representation of one [`InlineSpan`] into `output`.
-fn append_span_plain_text(output: &mut String, span: &InlineSpan) {
+/// Appends the plain-text projection of `span` into `output` and collects link spans into `links`.
+fn append_span_plain_text_and_link(
+    output: &mut String,
+    links: &mut Vec<InlineLink>,
+    span: InlineSpan,
+) {
     match span {
         InlineSpan::Bold(text)
         | InlineSpan::Code(text)
         | InlineSpan::Italic(text)
-        | InlineSpan::Text(text) => output.push_str(text),
+        | InlineSpan::Text(text) => output.push_str(&text),
         InlineSpan::Link(link) => {
             if let Some(label) = &link.label {
                 output.push_str(label);
             } else {
                 output.push_str(&link.target_entity_id);
             }
+            links.push(link);
         }
     }
+}
+
+/// Returns true when `input` contains any inline formatting or link delimiter byte.
+fn has_inline_syntax_byte(input: &str) -> bool {
+    input
+        .as_bytes()
+        .iter()
+        .any(|byte| matches!(byte, b'[' | b'`' | b'*'))
 }
 
 /// Parses the interior of `[[...]]` into a validated `NOM-ADDR-001` [`InlineLink`].
@@ -342,6 +357,36 @@ fn parse_link_inner(inner: &str) -> Option<InlineLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_plain_text_from_spans(spans: &[InlineSpan]) -> String {
+        let mut output = String::new();
+        for span in spans {
+            match span {
+                InlineSpan::Bold(text)
+                | InlineSpan::Code(text)
+                | InlineSpan::Italic(text)
+                | InlineSpan::Text(text) => output.push_str(text),
+                InlineSpan::Link(link) => {
+                    if let Some(label) = &link.label {
+                        output.push_str(label);
+                    } else {
+                        output.push_str(&link.target_entity_id);
+                    }
+                }
+            }
+        }
+        output
+    }
+
+    fn reference_links_from_spans(spans: &[InlineSpan]) -> Vec<InlineLink> {
+        let mut links = Vec::new();
+        for span in spans {
+            if let InlineSpan::Link(link) = span {
+                links.push(link.clone());
+            }
+        }
+        links
+    }
 
     #[test]
     fn parse_inline_handles_minimal_formatting_and_canonical_nom_addr_001_links() {
@@ -385,10 +430,10 @@ mod tests {
             ]
         );
 
-        let links = extract_links(input);
+        let (plain_text, links) = extract_plain_text_and_links(input);
         assert_eq!(links.len(), 4);
         assert_eq!(
-            to_plain_text(input),
+            plain_text,
             "See bold, italic, code, 4wElC0mE1a, 5cOrEdEs1g, Custom, and Deep label."
         );
     }
@@ -408,7 +453,7 @@ mod tests {
             assert!(!spans.is_empty(), "non-empty input must yield spans");
         }
 
-        let links = extract_links(
+        let (_, links) = extract_plain_text_and_links(
             "legacy [[doc-ok]] [[4wElC0mE1a#blk]] [[4wElC0mE1a:b1]] [[5cOrEdEs1g:bad!]]",
         );
         assert_eq!(
@@ -439,5 +484,45 @@ mod tests {
         );
         let adversarial_spans = parse_inline(&adversarial);
         assert_eq!(adversarial_spans, vec![InlineSpan::Text(adversarial)]);
+    }
+
+    #[test]
+    fn extract_plain_text_and_links_matches_individual_projections_across_edge_cases() {
+        let many_links = "[[4wElC0mE1a]] ".repeat(MAX_INLINE_SPANS + 20);
+        let adversarial = format!(
+            "{}{}{}",
+            "*".repeat(2_000),
+            "`".repeat(2_000),
+            "[[".repeat(2_000)
+        );
+        let cases = [
+            "",
+            "Plain ASCII without any inline syntax delimiters.",
+            "Plain UTF-8 without syntax: äöü ß 日本語 🚀 café.",
+            "See **bold**, *italic*, `code`, [[4wElC0mE1a]], [[5cOrEdEs1g:b1pR0p|Übersicht 🚀]].",
+            "UTF-8 adjacent to delimiters: ä**ö**ü*ß*`漢`[[4wElC0mE1a|日本語]]🚀",
+            "Code suppresses links: `[[4wElC0mE1a]]` and **[[4wElC0mE1a]]** vs [[5cOrEdEs1g]].",
+            "Unclosed **bold and *italic and `code and [single] bracket",
+            "Empty delimiters **** and *** and ** and `` and [[]]",
+            "Nested [[outer [[4wElC0mE1a]]]] and trailing [[5cOrEdEs1g:b1|Label]]",
+            many_links.as_str(),
+            adversarial.as_str(),
+        ];
+
+        for input in cases {
+            let spans = parse_inline(input);
+            let expected_plain = reference_plain_text_from_spans(&spans);
+            let expected_links = reference_links_from_spans(&spans);
+
+            let (combined_plain, combined_links) = extract_plain_text_and_links(input);
+            assert_eq!(
+                combined_plain, expected_plain,
+                "combined plain text diverged for input `{input}`"
+            );
+            assert_eq!(
+                combined_links, expected_links,
+                "combined links diverged for input `{input}`"
+            );
+        }
     }
 }

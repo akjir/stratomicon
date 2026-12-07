@@ -4,9 +4,11 @@
 //! CLI argument and environment variable configuration for `stratomicon-server`.
 
 use std::env;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::ffi::{OsStr, OsString};
+use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use stratomicon_library::is_truthy_env_flag;
 
@@ -54,6 +56,15 @@ const APP_PLUGINS_EXCLUSION_PATTERN: &str = "app-*";
 /// Default loopback TCP port bound when no bind address is configured.
 const DEFAULT_PORT: u16 = 3847;
 
+/// Result of parsing CLI arguments and environment variables for `stratomicon-server`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CliParseOutcome {
+    /// Server should start using the parsed configuration.
+    Config(ServerConfig),
+    /// User passed `-h` or `--help` at a flag position and expects usage text.
+    Help,
+}
+
 /// Server startup configuration parsed from CLI flags and environment variables.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ServerConfig {
@@ -86,63 +97,106 @@ impl ServerConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError`] when flags, socket address, or token bounds are invalid.
+    /// Returns [`ServerError`] when flags, socket address, token bounds are invalid, or help is requested.
     pub fn from_process() -> Result<Self, ServerError> {
-        Self::parse_args_and_env(env::args(), |name| env::var(name).ok())
+        match Self::parse_process()? {
+            CliParseOutcome::Config(config) => Ok(config),
+            CliParseOutcome::Help => Err(ServerError::BadRequest {
+                code: "help_requested",
+                message: "Usage help was requested via command-line flag.",
+            }),
+        }
     }
 
-    /// Parses configuration from explicit arguments and an environment lookup closure.
+    /// Parses configuration from explicit UTF-8 arguments and an environment lookup closure.
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError`] when flags, socket address, or token bounds are invalid.
+    /// Returns [`ServerError`] when flags, socket address, token bounds are invalid, or help is requested.
     pub fn parse_args_and_env<I, S, F>(arguments: I, env_lookup: F) -> Result<Self, ServerError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
         F: Fn(&str) -> Option<String>,
     {
+        let os_arguments = arguments
+            .into_iter()
+            .map(|entry| OsString::from(entry.as_ref()));
+        match Self::parse_os_args_and_env(os_arguments, |name| {
+            env_lookup(name).map(OsString::from)
+        })? {
+            CliParseOutcome::Config(config) => Ok(config),
+            CliParseOutcome::Help => Err(ServerError::BadRequest {
+                code: "help_requested",
+                message: "Usage help was requested via command-line flag.",
+            }),
+        }
+    }
+
+    /// Parses configuration from raw OS arguments and an OS environment lookup closure without UTF-8 panics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when flags, socket address, or token bounds are invalid.
+    pub fn parse_os_args_and_env<I, S, F>(
+        arguments: I,
+        env_lookup: F,
+    ) -> Result<CliParseOutcome, ServerError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+        F: Fn(&str) -> Option<OsString>,
+    {
         let mut config = Self::from_env(&env_lookup)?;
-        let raw_arguments: Vec<String> = arguments
+        let raw_arguments: Vec<OsString> = arguments
             .into_iter()
             .skip(1)
-            .map(|entry| entry.as_ref().to_owned())
+            .map(|entry| entry.as_ref().to_os_string())
             .collect();
-        apply_cli_arguments(&mut config, &raw_arguments)?;
-        Ok(config)
+        if apply_cli_arguments(&mut config, &raw_arguments)? {
+            return Ok(CliParseOutcome::Help);
+        }
+        Ok(CliParseOutcome::Config(config))
+    }
+
+    /// Parses current process `OsString` arguments and environment variables, distinguishing `--help`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when flags, socket address, or token bounds are invalid.
+    pub fn parse_process() -> Result<CliParseOutcome, ServerError> {
+        Self::parse_os_args_and_env(env::args_os(), |name| env::var_os(name))
     }
 
     /// Builds baseline configuration populated from environment variables.
     fn from_env<F>(env_lookup: &F) -> Result<Self, ServerError>
     where
-        F: Fn(&str) -> Option<String>,
+        F: Fn(&str) -> Option<OsString>,
     {
-        let (bind_address, explicit_bind_address) = match env_lookup(SERVER_BIND_ENV_VAR) {
-            Some(raw_value) if !raw_value.trim().is_empty() => {
-                (parse_bind_address(&raw_value)?, true)
-            }
-            _ => (
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PORT),
-                false,
-            ),
+        let (bind_address, explicit_bind_address) =
+            match env_utf8_trimmed(env_lookup, SERVER_BIND_ENV_VAR)? {
+                Some(raw_value) => (parse_bind_address(&raw_value)?, true),
+                None => (
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PORT),
+                    false,
+                ),
+            };
+        let auth_token = match env_utf8_trimmed(env_lookup, API_TOKEN_ENV_VAR)? {
+            Some(raw_value) => Some(validate_auth_token(&raw_value)?),
+            None => None,
         };
-        let auth_token = match env_lookup(API_TOKEN_ENV_VAR) {
-            Some(raw_value) if !raw_value.trim().is_empty() => {
-                Some(validate_auth_token(&raw_value)?)
-            }
-            _ => None,
+        let transport = match env_utf8_trimmed(env_lookup, SERVER_TRANSPORT_ENV_VAR)? {
+            Some(raw_value) => raw_value.parse::<TransportMode>()?,
+            None => TransportMode::Http,
         };
-        let transport = match env_lookup(SERVER_TRANSPORT_ENV_VAR) {
-            Some(raw_value) if !raw_value.trim().is_empty() => parse_transport_mode(&raw_value)?,
-            _ => TransportMode::Http,
-        };
-        let (seed_vault_if_empty, explicit_seed_flag) = match env_lookup(SEED_VAULT_ENV_VAR) {
-            Some(raw_value) if !raw_value.trim().is_empty() => (parse_bool_flag(&raw_value)?, true),
-            _ => (true, false),
-        };
-
+        let (seed_vault_if_empty, explicit_seed_flag) =
+            match env_utf8_trimmed(env_lookup, SEED_VAULT_ENV_VAR)? {
+                Some(raw_value) => (parse_bool_flag(&raw_value)?, true),
+                None => (true, false),
+            };
+        let disable_app_flag = env_utf8_trimmed(env_lookup, DISABLE_APP_PLUGINS_ENV_VAR)?;
         let excluded_core_plugins: &'static [&'static str] =
-            if is_truthy_env_flag(env_lookup(DISABLE_APP_PLUGINS_ENV_VAR).as_deref()) {
+            if is_truthy_env_flag(disable_app_flag.as_deref()) {
                 &[APP_PLUGINS_EXCLUSION_PATTERN]
             } else {
                 &[]
@@ -151,15 +205,15 @@ impl ServerConfig {
         Ok(Self {
             auth_token,
             bind_address,
-            config_path: optional_path_from_env(env_lookup, CONFIG_PATH_ENV_VAR),
-            core_plugins_dir: optional_path_from_env(env_lookup, CORE_PLUGINS_DIR_ENV_VAR),
+            config_path: optional_path_from_env(env_lookup, CONFIG_PATH_ENV_VAR)?,
+            core_plugins_dir: optional_path_from_env(env_lookup, CORE_PLUGINS_DIR_ENV_VAR)?,
             excluded_core_plugins,
             explicit_bind_address,
             explicit_seed_flag,
-            frontend_dir: optional_path_from_env(env_lookup, FRONTEND_DIR_ENV_VAR),
+            frontend_dir: optional_path_from_env(env_lookup, FRONTEND_DIR_ENV_VAR)?,
             seed_vault_if_empty,
             transport,
-            vault_path: optional_path_from_env(env_lookup, VAULT_PATH_ENV_VAR),
+            vault_path: optional_path_from_env(env_lookup, VAULT_PATH_ENV_VAR)?,
         })
     }
 }
@@ -197,6 +251,47 @@ pub enum TransportMode {
     Stdio,
 }
 
+impl TransportMode {
+    /// Returns the canonical lowercase transport mode name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Stdio => "stdio",
+        }
+    }
+}
+
+impl Display for TransportMode {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TransportMode {
+    type Err = ServerError;
+
+    fn from_str(raw_value: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw_value.trim();
+        if trimmed.eq_ignore_ascii_case("http") {
+            return Ok(Self::Http);
+        }
+        if trimmed.eq_ignore_ascii_case("stdio") {
+            return Ok(Self::Stdio);
+        }
+        Err(ServerError::BadRequest {
+            code: "invalid_transport_mode",
+            message: "Transport mode must be either http or stdio.",
+        })
+    }
+}
+
+/// Single step outcome when advancing through CLI argument tokens.
+enum CliStep {
+    Consumed(usize),
+    Help,
+}
+
 /// Returns concise CLI usage text written to stderr on `--help`.
 #[must_use]
 pub const fn usage_text() -> &'static str {
@@ -214,89 +309,156 @@ pub const fn usage_text() -> &'static str {
        -h, --help                 Display this usage message"
 }
 
-/// Applies parsed CLI flag overrides onto `config`.
-fn apply_cli_arguments(config: &mut ServerConfig, arguments: &[String]) -> Result<(), ServerError> {
+/// Applies parsed CLI flag overrides onto `config`, returning `true` when help was requested.
+fn apply_cli_arguments(
+    config: &mut ServerConfig,
+    arguments: &[OsString],
+) -> Result<bool, ServerError> {
     let mut index: usize = 0;
-    while index < arguments.len() {
-        let flag = arguments[index].as_str();
-        let consumed = apply_single_cli_flag(config, flag, arguments.get(index + 1))?;
-        index += consumed;
+    while let Some(raw_token) = arguments.get(index) {
+        let next_value = arguments.get(index + 1).map(OsString::as_os_str);
+        match apply_single_cli_flag(config, raw_token.as_os_str(), next_value)? {
+            CliStep::Consumed(count) => index += count,
+            CliStep::Help => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// Applies a standalone flag that accepts no value (`-h`, `--help`, `--no-seed`, `--stdio`).
+fn apply_flag_without_value(config: &mut ServerConfig, flag: &str) -> Option<CliStep> {
+    match flag {
+        "-h" | "--help" => Some(CliStep::Help),
+        "--no-seed" => {
+            config.seed_vault_if_empty = false;
+            config.explicit_seed_flag = true;
+            Some(CliStep::Consumed(1))
+        }
+        "--stdio" => {
+            config.transport = TransportMode::Stdio;
+            Some(CliStep::Consumed(1))
+        }
+        _ => None,
+    }
+}
+
+/// Applies one CLI token (supporting both `--flag value` and `--flag=value`) onto `config`.
+fn apply_single_cli_flag(
+    config: &mut ServerConfig,
+    raw_token: &OsStr,
+    next_value: Option<&OsStr>,
+) -> Result<CliStep, ServerError> {
+    let Some(token_text) = raw_token.to_str() else {
+        return Err(unknown_cli_argument_error());
+    };
+
+    if let Some((flag, inline_value)) = token_text.split_once('=') {
+        if matches!(flag, "-h" | "--help" | "--no-seed" | "--stdio") {
+            return Err(ServerError::BadRequest {
+                code: "unexpected_cli_value",
+                message: "Command-line flag does not accept an inline value.",
+            });
+        }
+        if !is_valued_cli_flag(flag) {
+            return Err(unknown_cli_argument_error());
+        }
+        let non_empty = require_non_empty_inline_value(inline_value)?;
+        apply_valued_cli_flag(config, flag, OsStr::new(non_empty))?;
+        return Ok(CliStep::Consumed(1));
+    }
+
+    if let Some(step) = apply_flag_without_value(config, token_text) {
+        return Ok(step);
+    }
+    if !is_valued_cli_flag(token_text) {
+        return Err(unknown_cli_argument_error());
+    }
+    let value = require_flag_value(next_value)?;
+    apply_valued_cli_flag(config, token_text, value)?;
+    Ok(CliStep::Consumed(2))
+}
+
+/// Applies a validated value onto `config` for a known valued CLI option flag.
+fn apply_valued_cli_flag(
+    config: &mut ServerConfig,
+    flag: &str,
+    value: &OsStr,
+) -> Result<(), ServerError> {
+    match flag {
+        "--auth-token" => {
+            let token_text = require_utf8_value(value)?;
+            config.auth_token = Some(validate_auth_token(token_text)?);
+        }
+        "--bind" => {
+            let address_text = require_utf8_value(value)?;
+            config.bind_address = parse_bind_address(address_text)?;
+            config.explicit_bind_address = true;
+        }
+        "--config" => config.config_path = Some(parse_non_empty_os_path(value)?),
+        "--core-plugins-dir" => config.core_plugins_dir = Some(parse_non_empty_os_path(value)?),
+        "--frontend-dir" => config.frontend_dir = Some(parse_non_empty_os_path(value)?),
+        "--transport" => {
+            let transport_text = require_utf8_value(value)?;
+            config.transport = transport_text.parse::<TransportMode>()?;
+        }
+        "--vault" => config.vault_path = Some(parse_non_empty_os_path(value)?),
+        _ => return Err(unknown_cli_argument_error()),
     }
     Ok(())
 }
 
-/// Applies one CLI flag (and optional following value) and returns the number of consumed tokens.
-fn apply_single_cli_flag(
-    config: &mut ServerConfig,
-    flag: &str,
-    next_value: Option<&String>,
-) -> Result<usize, ServerError> {
-    match flag {
-        "--no-seed" => {
-            config.seed_vault_if_empty = false;
-            config.explicit_seed_flag = true;
-            Ok(1)
-        }
-        "--stdio" => {
-            config.transport = TransportMode::Stdio;
-            Ok(1)
-        }
-        "--auth-token" => {
-            let value = require_flag_value(next_value)?;
-            config.auth_token = Some(validate_auth_token(value)?);
-            Ok(2)
-        }
-        "--bind" => {
-            let value = require_flag_value(next_value)?;
-            config.bind_address = parse_bind_address(value)?;
-            config.explicit_bind_address = true;
-            Ok(2)
-        }
-        "--config" => {
-            let value = require_flag_value(next_value)?;
-            config.config_path = Some(parse_non_empty_path(value)?);
-            Ok(2)
-        }
-        "--core-plugins-dir" => {
-            let value = require_flag_value(next_value)?;
-            config.core_plugins_dir = Some(parse_non_empty_path(value)?);
-            Ok(2)
-        }
-        "--frontend-dir" => {
-            let value = require_flag_value(next_value)?;
-            config.frontend_dir = Some(parse_non_empty_path(value)?);
-            Ok(2)
-        }
-        "--transport" => {
-            let value = require_flag_value(next_value)?;
-            config.transport = parse_transport_mode(value)?;
-            Ok(2)
-        }
-        "--vault" => {
-            let value = require_flag_value(next_value)?;
-            config.vault_path = Some(parse_non_empty_path(value)?);
-            Ok(2)
-        }
-        _ => Err(ServerError::BadRequest {
-            code: "unknown_cli_argument",
-            message: "Unrecognized command-line argument.",
-        }),
+/// Reads an optional trimmed UTF-8 environment variable, rejecting invalid UTF-8 encodings.
+fn env_utf8_trimmed<F>(env_lookup: &F, key: &str) -> Result<Option<String>, ServerError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(raw_os) = env_lookup(key) else {
+        return Ok(None);
+    };
+    let Some(raw_text) = raw_os.to_str() else {
+        return Err(ServerError::BadRequest {
+            code: "invalid_env_encoding",
+            message: "Environment configuration value must be valid UTF-8.",
+        });
+    };
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
     }
 }
 
-/// Reads an optional non-empty filesystem path from the environment lookup closure.
-fn optional_path_from_env<F>(env_lookup: &F, key: &str) -> Option<PathBuf>
+/// Returns true when `flag` is one of the CLI options requiring a value operand.
+fn is_valued_cli_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--auth-token"
+            | "--bind"
+            | "--config"
+            | "--core-plugins-dir"
+            | "--frontend-dir"
+            | "--transport"
+            | "--vault"
+    )
+}
+
+/// Reads an optional non-empty OS filesystem path from the environment lookup closure.
+fn optional_path_from_env<F>(env_lookup: &F, key: &str) -> Result<Option<PathBuf>, ServerError>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<OsString>,
 {
-    env_lookup(key).and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(trimmed))
+    let Some(raw_os) = env_lookup(key) else {
+        return Ok(None);
+    };
+    if let Some(raw_text) = raw_os.to_str() {
+        if raw_text.trim().is_empty() {
+            return Ok(None);
         }
-    })
+    } else if raw_os.is_empty() {
+        return Ok(None);
+    }
+    parse_non_empty_os_path(raw_os.as_os_str()).map(Some)
 }
 
 /// Parses a `host:port` socket address string.
@@ -325,41 +487,66 @@ fn parse_bool_flag(raw_value: &str) -> Result<bool, ServerError> {
     })
 }
 
-/// Validates a non-empty CLI path argument without null bytes.
-fn parse_non_empty_path(raw_value: &str) -> Result<PathBuf, ServerError> {
-    let trimmed = raw_value.trim();
-    if trimmed.is_empty() || trimmed.as_bytes().contains(&0) {
+/// Validates a non-empty OS filesystem path argument without null bytes.
+fn parse_non_empty_os_path(raw_value: &OsStr) -> Result<PathBuf, ServerError> {
+    if raw_value.as_encoded_bytes().contains(&0) {
         return Err(ServerError::BadRequest {
             code: "invalid_config_path",
             message: "Configured filesystem path must be non-empty and valid.",
         });
     }
-    Ok(PathBuf::from(trimmed))
+    if let Some(text) = raw_value.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::BadRequest {
+                code: "invalid_config_path",
+                message: "Configured filesystem path must be non-empty and valid.",
+            });
+        }
+        return Ok(PathBuf::from(trimmed));
+    }
+    if raw_value.is_empty() {
+        return Err(ServerError::BadRequest {
+            code: "invalid_config_path",
+            message: "Configured filesystem path must be non-empty and valid.",
+        });
+    }
+    Ok(PathBuf::from(raw_value))
 }
 
-/// Parses a transport mode string (`http` or `stdio`).
-fn parse_transport_mode(raw_value: &str) -> Result<TransportMode, ServerError> {
-    let trimmed = raw_value.trim();
-    if trimmed.eq_ignore_ascii_case("http") {
-        return Ok(TransportMode::Http);
-    }
-    if trimmed.eq_ignore_ascii_case("stdio") {
-        return Ok(TransportMode::Stdio);
-    }
-    Err(ServerError::BadRequest {
-        code: "invalid_transport_mode",
-        message: "Transport mode must be either http or stdio.",
+/// Extracts the required OS value following a CLI option flag.
+fn require_flag_value(next_value: Option<&OsStr>) -> Result<&OsStr, ServerError> {
+    next_value.ok_or(ServerError::BadRequest {
+        code: "missing_cli_value",
+        message: "Command-line option is missing its required value.",
     })
 }
 
-/// Extracts the required value following a CLI option flag.
-fn require_flag_value(next_value: Option<&String>) -> Result<&str, ServerError> {
-    next_value
-        .map(String::as_str)
-        .ok_or(ServerError::BadRequest {
+/// Ensures an inline `--flag=value` operand is non-empty.
+fn require_non_empty_inline_value(inline_value: &str) -> Result<&str, ServerError> {
+    if inline_value.trim().is_empty() {
+        return Err(ServerError::BadRequest {
             code: "missing_cli_value",
             message: "Command-line option is missing its required value.",
-        })
+        });
+    }
+    Ok(inline_value)
+}
+
+/// Converts a CLI value operand into UTF-8 text for flags requiring textual values.
+fn require_utf8_value(raw_value: &OsStr) -> Result<&str, ServerError> {
+    raw_value.to_str().ok_or(ServerError::BadRequest {
+        code: "invalid_cli_encoding",
+        message: "Command-line option value must be valid UTF-8.",
+    })
+}
+
+/// Constructs the standardized error returned for unrecognized CLI arguments.
+const fn unknown_cli_argument_error() -> ServerError {
+    ServerError::BadRequest {
+        code: "unknown_cli_argument",
+        message: "Unrecognized command-line argument.",
+    }
 }
 
 /// Validates that an optional bearer token is non-empty, printable ASCII, and within bounds.
@@ -394,6 +581,61 @@ mod tests {
                 .is_err()
         );
         assert!(ServerConfig::parse_args_and_env(["bin", "--auth-token", ""], |_| None).is_err());
+        assert!(ServerConfig::parse_args_and_env(["bin", "--bind="], |_| None).is_err());
+        assert!(ServerConfig::parse_args_and_env(["bin", "--vault="], |_| None).is_err());
+        assert!(ServerConfig::parse_args_and_env(["bin", "--stdio=true"], |_| None).is_err());
+        assert!(ServerConfig::parse_args_and_env(["bin", "--no-seed=1"], |_| None).is_err());
+    }
+
+    #[test]
+    fn config_supports_inline_equals_flags_and_positional_help_semantics() {
+        let outcome = ServerConfig::parse_os_args_and_env(
+            [
+                "bin",
+                "--bind=127.0.0.1:4199",
+                "--transport=stdio",
+                "--vault=/tmp/inline-vault",
+                "--auth-token",
+                "--help",
+            ],
+            |_| None,
+        )
+        .expect("--help as token value must not trigger help");
+        assert!(
+            matches!(outcome, CliParseOutcome::Config(_)),
+            "expected Config outcome when --help is a value operand"
+        );
+        if let CliParseOutcome::Config(config) = outcome {
+            assert_eq!(config.bind_address.to_string(), "127.0.0.1:4199");
+            assert!(config.explicit_bind_address);
+            assert_eq!(config.transport, TransportMode::Stdio);
+            assert_eq!(config.vault_path, Some(PathBuf::from("/tmp/inline-vault")));
+            assert_eq!(config.auth_token.as_deref(), Some("--help"));
+        }
+
+        let help_outcome =
+            ServerConfig::parse_os_args_and_env(["bin", "--no-seed", "--help"], |_| None)
+                .expect("--help flag must return Help");
+        assert_eq!(help_outcome, CliParseOutcome::Help);
+
+        let short_help = ServerConfig::parse_os_args_and_env(["bin", "-h"], |_| None)
+            .expect("-h flag must return Help");
+        assert_eq!(short_help, CliParseOutcome::Help);
+    }
+
+    #[test]
+    fn transport_mode_implements_display_and_from_str() {
+        assert_eq!(TransportMode::Http.to_string(), "http");
+        assert_eq!(TransportMode::Stdio.to_string(), "stdio");
+        assert_eq!(
+            "HTTP".parse::<TransportMode>().ok(),
+            Some(TransportMode::Http)
+        );
+        assert_eq!(
+            " stdio ".parse::<TransportMode>().ok(),
+            Some(TransportMode::Stdio)
+        );
+        assert!("grpc".parse::<TransportMode>().is_err());
     }
 
     #[test]
@@ -423,5 +665,31 @@ mod tests {
                 "expected `{falsy}` to leave excluded_core_plugins empty"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_args_parser_handles_non_utf8_paths_and_rejects_non_utf8_flags_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8_path = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xFF, b'v']);
+        let path_outcome = ServerConfig::parse_os_args_and_env(
+            [
+                OsString::from("bin"),
+                OsString::from("--vault"),
+                non_utf8_path.clone(),
+            ],
+            |_| None,
+        )
+        .expect("non-UTF-8 OS vault path must parse cleanly");
+        assert!(matches!(
+            path_outcome,
+            CliParseOutcome::Config(config) if config.vault_path == Some(PathBuf::from(&non_utf8_path))
+        ));
+
+        let non_utf8_flag = OsString::from_vec(vec![b'-', b'-', 0xFF]);
+        let flag_result =
+            ServerConfig::parse_os_args_and_env([OsString::from("bin"), non_utf8_flag], |_| None);
+        assert!(flag_result.is_err());
     }
 }

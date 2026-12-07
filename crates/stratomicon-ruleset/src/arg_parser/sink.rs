@@ -62,10 +62,10 @@ pub(crate) fn bare_arg(token: &ArgumentToken) -> Option<&str> {
 /// Extracts a single bare word when `field` carries exactly one `BareWord` argument.
 #[must_use]
 pub(crate) fn extract_single_bare_word(field: &FieldNode) -> Option<&str> {
-    if field.arguments.len() != 1 {
+    let [token] = field.arguments.as_slice() else {
         return None;
-    }
-    bare_arg(&field.arguments[0])
+    };
+    bare_arg(token)
 }
 
 /// Parses `description "<text>"` (`1..=512` Unicode scalars).
@@ -75,7 +75,7 @@ pub(crate) fn parse_description_field(
     rule_id: Option<&str>,
     sink: &mut ErrorSink,
 ) -> Option<String> {
-    if field.arguments.len() != 1 {
+    let [token] = field.arguments.as_slice() else {
         sink.push(CompileError::new(
             CompileErrorCode::InvalidMetaArgument,
             field.location(),
@@ -84,8 +84,8 @@ pub(crate) fn parse_description_field(
             "Field description requires a single quoted string.",
         ));
         return None;
-    }
-    let ArgumentToken::QuotedString(text) = &field.arguments[0] else {
+    };
+    let ArgumentToken::QuotedString(text) = token else {
         sink.push(CompileError::new(
             CompileErrorCode::InvalidMetaArgument,
             field.argument_location(0),
@@ -95,8 +95,7 @@ pub(crate) fn parse_description_field(
         ));
         return None;
     };
-    let scalar_count = text.chars().count();
-    if scalar_count == 0 {
+    if text.is_empty() {
         sink.push(CompileError::new(
             CompileErrorCode::InvalidMetaArgument,
             field.argument_location(0),
@@ -106,7 +105,13 @@ pub(crate) fn parse_description_field(
         ));
         return None;
     }
-    if scalar_count > MAX_DESCRIPTION_SCALARS {
+    if text.len() > MAX_DESCRIPTION_SCALARS
+        && text
+            .chars()
+            .take(MAX_DESCRIPTION_SCALARS.saturating_add(1))
+            .count()
+            > MAX_DESCRIPTION_SCALARS
+    {
         sink.push(CompileError::new(
             CompileErrorCode::LimitExceeded,
             field.argument_location(0),

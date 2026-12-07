@@ -9,7 +9,6 @@ use std::path::Path;
 use stratomicon_plugin::{PluginError, PluginPermission};
 
 use crate::api::CoreApi;
-use crate::config::ConfigScope;
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::logging::{LogLevel, LogSnapshot, LogSource, LogSubsystem};
@@ -103,6 +102,9 @@ impl CoreApi {
         if !self.plugins.is_plugin_active(plugin_id) {
             return Err(CoreError::Plugin(PluginError::PluginDisabled));
         }
+        if !self.logger.is_enabled() {
+            return Ok(false);
+        }
         let recorded = self.logger.record(
             level,
             &LogSource::Plugin(plugin_id.to_owned()),
@@ -133,18 +135,36 @@ impl CoreApi {
         });
     }
 
+    /// Records a structured diagnostic event with zero field or string allocations when logging is
+    /// disabled or filtered out by the active threshold.
+    pub(super) fn record_log_lazy(
+        &mut self,
+        level: LogLevel,
+        source: &LogSource,
+        event: &str,
+        message: Option<&str>,
+        build_fields: impl FnOnce(&mut BTreeMap<String, String>),
+    ) {
+        if !self.logger.should_record(level, source) {
+            return;
+        }
+        let mut fields = BTreeMap::new();
+        build_fields(&mut fields);
+        let recorded = self.logger.record(level, source, event, &fields, message);
+        self.emit_log_update_if_recorded(recorded);
+    }
+
     /// Synchronizes [`crate::logging::LogStore`] configuration from `section "logging"` in `config.nom`.
     pub(super) fn sync_logger_from_config(&mut self) {
-        let logging_scope = ConfigScope::Module("logging".to_owned());
         let document = self.config.document();
         let enabled = document
-            .get_bool(&logging_scope, "enabled")
+            .get_module_bool("logging", "enabled")
             .unwrap_or(false);
         let include_plugins = document
-            .get_bool(&logging_scope, "include_plugins")
+            .get_module_bool("logging", "include_plugins")
             .unwrap_or(true);
         let level = document
-            .get_str(&logging_scope, "level")
+            .get_module_str("logging", "level")
             .and_then(LogLevel::from_str_name)
             .unwrap_or(LogLevel::Info);
         self.logger

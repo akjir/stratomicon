@@ -7,19 +7,25 @@
 //! SHA-256-verify the first-party Core plugins (`app-base`, `app-log`, `pdf`) inside platform
 //! app-local storage without depending on workspace paths or Android virtual `AssetManager` URIs.
 
-use std::fs;
-use std::io::{Error as IoError, ErrorKind};
+use std::fs::{self, File};
+use std::io::{Error as IoError, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::{has_unsafe_relative_path_pattern, is_valid_plugin_id};
 
+/// Prefix for temporary sibling backup directories created during atomic bundle refreshes.
+const BACKUP_DIR_PREFIX: &str = ".backup-";
+
 /// Hidden marker file written after staging completes to confirm an intact bundle directory.
 const BUNDLE_READY_MARKER_FILE: &str = ".bundle-ready";
 
 /// Subdirectory inside app-local data storage hosting content-addressed Core plugin bundles.
 const CORE_PLUGINS_SUBDIR: &str = "core-plugins";
+
+/// Maximum accepted byte length for the `.bundle-ready` readiness marker file.
+const MAX_BUNDLE_MARKER_BYTES: usize = 128;
 
 /// Prefix for temporary sibling staging directories prior to atomic promotion.
 const STAGING_DIR_PREFIX: &str = ".staging-";
@@ -37,20 +43,6 @@ pub struct EmbeddedCorePluginFile {
 
 include!(concat!(env!("OUT_DIR"), "/embedded_core_plugins.rs"));
 
-/// Returns all compile-time embedded Core plugin runtime files.
-#[cfg(test)]
-#[must_use]
-pub(crate) const fn embedded_core_plugin_files() -> &'static [EmbeddedCorePluginFile] {
-    EMBEDDED_CORE_PLUGIN_FILES
-}
-
-/// Returns the canonical SHA-256 digest covering the embedded Core plugin bundle.
-#[cfg(test)]
-#[must_use]
-pub(crate) const fn embedded_core_plugins_digest() -> &'static str {
-    EMBEDDED_CORE_PLUGINS_DIGEST
-}
-
 /// Atomically materializes embedded Core plugins into `<storage_root>/core-plugins/<digest>`.
 ///
 /// Reuses an already-ready directory unless `force_refresh` is true, and prunes stale older
@@ -65,52 +57,97 @@ pub fn materialize_embedded_core_plugins(
     force_refresh: bool,
 ) -> Result<PathBuf, IoError> {
     let bundle_root = storage_root.join(CORE_PLUGINS_SUBDIR);
-    let target_dir = bundle_root.join(EMBEDDED_CORE_PLUGINS_DIGEST);
+    let target_directory = bundle_root.join(EMBEDDED_CORE_PLUGINS_DIGEST);
 
-    if !force_refresh && is_bundle_ready(&target_dir) {
+    if !force_refresh && is_bundle_ready(&target_directory) {
         prune_stale_bundle_directories(&bundle_root, EMBEDDED_CORE_PLUGINS_DIGEST);
-        return Ok(target_dir);
+        return Ok(target_directory);
     }
 
     fs::create_dir_all(&bundle_root)?;
-    let staging_dir = build_staging_directory_path(&bundle_root);
-    fs::create_dir_all(&staging_dir)?;
+    let staging_directory = build_sibling_temp_directory_path(&bundle_root, STAGING_DIR_PREFIX);
+    fs::create_dir_all(&staging_directory)?;
 
-    if let Err(error) = write_staged_bundle(&staging_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
+    if let Err(error) = write_staged_bundle(&staging_directory) {
+        let _ = fs::remove_dir_all(&staging_directory);
         return Err(error);
     }
 
-    if let Err(error) = promote_staged_bundle(&staging_dir, &target_dir, force_refresh) {
-        let _ = fs::remove_dir_all(&staging_dir);
+    if let Err(error) = promote_staged_bundle(&staging_directory, &target_directory, force_refresh)
+    {
+        let _ = fs::remove_dir_all(&staging_directory);
         return Err(error);
     }
 
     prune_stale_bundle_directories(&bundle_root, EMBEDDED_CORE_PLUGINS_DIGEST);
-    Ok(target_dir)
+    Ok(target_directory)
 }
 
-/// Constructs a unique sibling staging directory path under `bundle_root`.
-fn build_staging_directory_path(bundle_root: &Path) -> PathBuf {
+/// Returns all compile-time embedded Core plugin runtime files.
+#[cfg(test)]
+#[must_use]
+pub(crate) const fn embedded_core_plugin_files() -> &'static [EmbeddedCorePluginFile] {
+    EMBEDDED_CORE_PLUGIN_FILES
+}
+
+/// Returns the canonical SHA-256 digest covering the embedded Core plugin bundle.
+#[cfg(test)]
+#[must_use]
+pub(crate) const fn embedded_core_plugins_digest() -> &'static str {
+    EMBEDDED_CORE_PLUGINS_DIGEST
+}
+
+/// Constructs a unique sibling temporary directory path under `bundle_root`.
+fn build_sibling_temp_directory_path(bundle_root: &Path, prefix: &str) -> PathBuf {
     let digest_prefix = EMBEDDED_CORE_PLUGINS_DIGEST
         .get(..12)
         .unwrap_or(EMBEDDED_CORE_PLUGINS_DIGEST);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    bundle_root.join(format!(
-        "{STAGING_DIR_PREFIX}{digest_prefix}-{}-{nanos}",
-        process::id()
-    ))
+    bundle_root.join(format!("{prefix}{digest_prefix}-{}-{nanos}", process::id()))
 }
 
-/// Returns true when `target_dir` exists and carries a valid readiness marker matching this build.
-fn is_bundle_ready(target_dir: &Path) -> bool {
-    if !target_dir.is_dir() {
+/// Returns true when `target_directory` exists and carries a valid bounded readiness marker.
+fn is_bundle_ready(target_directory: &Path) -> bool {
+    let Ok(directory_metadata) = fs::symlink_metadata(target_directory) else {
+        return false;
+    };
+    if directory_metadata.file_type().is_symlink() || !directory_metadata.is_dir() {
         return false;
     }
-    let marker_path = target_dir.join(BUNDLE_READY_MARKER_FILE);
-    match fs::read_to_string(marker_path) {
+    let marker_path = target_directory.join(BUNDLE_READY_MARKER_FILE);
+    let Ok(marker_metadata) = fs::symlink_metadata(&marker_path) else {
+        return false;
+    };
+    let max_bytes = u64::try_from(MAX_BUNDLE_MARKER_BYTES).unwrap_or(128);
+    if marker_metadata.file_type().is_symlink()
+        || !marker_metadata.is_file()
+        || marker_metadata.len() > max_bytes
+    {
+        return false;
+    }
+    let Ok(file) = File::open(&marker_path) else {
+        return false;
+    };
+    let Ok(opened_metadata) = file.metadata() else {
+        return false;
+    };
+    if !opened_metadata.is_file() || opened_metadata.len() > max_bytes {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(MAX_BUNDLE_MARKER_BYTES);
+    if file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    if bytes.len() > MAX_BUNDLE_MARKER_BYTES {
+        return false;
+    }
+    match String::from_utf8(bytes) {
         Ok(contents) => contents.trim() == EMBEDDED_CORE_PLUGINS_DIGEST,
         Err(_) => false,
     }
@@ -126,21 +163,44 @@ fn is_safe_relative_asset_path(relative_path: &str) -> bool {
     !has_unsafe_relative_path_pattern(relative_path)
 }
 
-/// Promotes `staging_dir` to `target_dir`, removing an existing target when refreshing or repairing.
+/// Atomically promotes `staging_directory` to `target_directory`, restoring backup on failure.
 fn promote_staged_bundle(
-    staging_dir: &Path,
-    target_dir: &Path,
+    staging_directory: &Path,
+    target_directory: &Path,
     force_refresh: bool,
 ) -> Result<(), IoError> {
-    if force_refresh || target_dir.exists() {
-        remove_path_if_exists(target_dir)?;
-    }
-    match fs::rename(staging_dir, target_dir) {
-        Ok(()) => Ok(()),
+    let existing_target = fs::symlink_metadata(target_directory).is_ok();
+    let backup_directory = if existing_target {
+        let parent_directory = target_directory.parent().ok_or_else(|| {
+            IoError::new(ErrorKind::InvalidInput, "Missing bundle parent directory.")
+        })?;
+        let candidate = build_sibling_temp_directory_path(parent_directory, BACKUP_DIR_PREFIX);
+        match fs::rename(target_directory, &candidate) {
+            Ok(()) => Some(candidate),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+
+    match fs::rename(staging_directory, target_directory) {
+        Ok(()) => {
+            if let Some(backup) = backup_directory {
+                let _ = remove_path_if_exists(&backup);
+            }
+            Ok(())
+        }
         Err(rename_error) => {
-            if !force_refresh && is_bundle_ready(target_dir) {
-                let _ = fs::remove_dir_all(staging_dir);
+            if !force_refresh && is_bundle_ready(target_directory) {
+                if let Some(backup) = backup_directory {
+                    let _ = remove_path_if_exists(&backup);
+                }
+                let _ = fs::remove_dir_all(staging_directory);
                 return Ok(());
+            }
+            if let Some(backup) = backup_directory {
+                let _ = fs::rename(&backup, target_directory);
             }
             Err(rename_error)
         }
@@ -148,7 +208,7 @@ fn promote_staged_bundle(
 }
 
 /// Removes stale version directories and abandoned staging directories under `bundle_root`.
-fn prune_stale_bundle_directories(bundle_root: &Path, active_dir_name: &str) {
+fn prune_stale_bundle_directories(bundle_root: &Path, active_directory_name: &str) {
     let Ok(entries) = fs::read_dir(bundle_root) else {
         return;
     };
@@ -163,7 +223,7 @@ fn prune_stale_bundle_directories(bundle_root: &Path, active_dir_name: &str) {
             continue;
         }
         let name = entry.file_name();
-        if name.to_str() == Some(active_dir_name) {
+        if name.to_str() == Some(active_directory_name) {
             continue;
         }
         let path = entry.path();
@@ -178,7 +238,7 @@ fn prune_stale_bundle_directories(bundle_root: &Path, active_dir_name: &str) {
 /// Removes an existing file, symlink, or directory without following symlinks into external paths.
 fn remove_path_if_exists(path: &Path) -> Result<(), IoError> {
     let metadata = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+        Ok(entry_metadata) => entry_metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
@@ -204,13 +264,13 @@ fn write_embedded_file(staging_root: &Path, entry: &EmbeddedCorePluginFile) -> R
     fs::write(&destination, entry.bytes)
 }
 
-/// Populates `staging_dir` with all embedded Core plugin files and the completion marker.
-fn write_staged_bundle(staging_dir: &Path) -> Result<(), IoError> {
+/// Populates `staging_directory` with all embedded Core plugin files and the completion marker.
+fn write_staged_bundle(staging_directory: &Path) -> Result<(), IoError> {
     for entry in EMBEDDED_CORE_PLUGIN_FILES {
-        write_embedded_file(staging_dir, entry)?;
+        write_embedded_file(staging_directory, entry)?;
     }
     let marker = format!("{EMBEDDED_CORE_PLUGINS_DIGEST}\n");
-    fs::write(staging_dir.join(BUNDLE_READY_MARKER_FILE), marker)
+    fs::write(staging_directory.join(BUNDLE_READY_MARKER_FILE), marker)
 }
 
 #[cfg(test)]
@@ -337,6 +397,38 @@ mod tests {
             .expect("verified load must succeed after force refresh");
         assert_eq!(recovered_report.loaded_ids.len(), 3);
         assert!(recovered_report.rejected.is_empty());
+
+        let _ = fs::remove_dir_all(&storage_root);
+    }
+
+    #[test]
+    fn promote_staged_bundle_restores_existing_target_when_rename_fails_and_bounds_marker_reads() {
+        let storage_root = unique_temp_dir("promote-rollback");
+        let target_directory = storage_root.join("active-bundle");
+        fs::create_dir_all(&target_directory).expect("create target dir");
+        fs::write(target_directory.join("sentinel.txt"), "keep-me").expect("write sentinel");
+
+        let missing_staging = storage_root.join("missing-staging");
+        assert!(
+            promote_staged_bundle(&missing_staging, &target_directory, true).is_err(),
+            "missing staging directory must fail promotion"
+        );
+        assert_eq!(
+            fs::read_to_string(target_directory.join("sentinel.txt"))
+                .expect("existing target must be restored on promotion failure"),
+            "keep-me"
+        );
+
+        let oversized_marker = "x".repeat(MAX_BUNDLE_MARKER_BYTES + 16);
+        fs::write(
+            target_directory.join(BUNDLE_READY_MARKER_FILE),
+            oversized_marker,
+        )
+        .expect("write oversized marker");
+        assert!(
+            !is_bundle_ready(&target_directory),
+            "oversized readiness marker must be rejected"
+        );
 
         let _ = fs::remove_dir_all(&storage_root);
     }

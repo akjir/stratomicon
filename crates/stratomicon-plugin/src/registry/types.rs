@@ -86,7 +86,7 @@ pub struct PluginDescriptor {
     pub required: bool,
     /// Risk category string (`declarative_only`, `inspectable_script`, `opaque_wasm`, `host_access`, or `opaque_wasm_and_host_access`).
     pub risk_category: String,
-    /// Sentence-case UI badge label (`Low`, `Medium`, `High (WASM)`, `High (Host access)`, or `High (WASM + Host)`).
+    /// Sentence-case UI badge label (`Low`, `Medium`, `High (WASM)`, `High (Host access)`, or `High (WASM + host)`).
     pub risk_label: String,
     /// Automatic risk level (`low`, `medium`, or `high`).
     pub risk_level: RiskLevel,
@@ -150,4 +150,32 @@ pub(crate) struct RegisteredPlugin {
     pub(crate) package_sha256: Option<String>,
     /// Backing read-only package source.
     pub(crate) package_source: PluginPackageSource,
+    /// Cached `.wasm` artifact availability computed at registration, discovery, or reload time.
+    pub(crate) wasm_artifact_available: bool,
+}
+
+impl RegisteredPlugin {
+    /// Constructs a [`RegisteredPlugin`] and caches `.wasm` artifact availability once.
+    #[must_use]
+    pub(crate) fn new(
+        manifest: PluginManifest,
+        origin: PluginOrigin,
+        package_source: PluginPackageSource,
+        package_sha256: Option<String>,
+        inline_wasm_bytes: Option<Vec<u8>>,
+    ) -> Self {
+        let wasm_artifact_available = manifest.wasm.as_ref().is_some_and(|wasm_spec| {
+            inline_wasm_bytes.is_some() || package_source.has_file(&wasm_spec.path)
+        });
+        Self {
+            inline_rulesets: BTreeMap::new(),
+            inline_vault_seeds: BTreeMap::new(),
+            inline_wasm_bytes,
+            manifest,
+            origin,
+            package_sha256,
+            package_source,
+            wasm_artifact_available,
+        }
+    }
 }

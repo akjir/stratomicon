@@ -513,6 +513,216 @@ mod tests {
         let expanded =
             launch_ops::expand_desktop_exec_args(&tokens[1..], Path::new("/tmp/a b.txt"));
         assert_eq!(expanded, vec!["--wait", "/tmp/a b.txt"]);
+
+        let url_tokens = vec!["%u".to_owned()];
+        let expanded_url = launch_ops::expand_desktop_exec_args(
+            &url_tokens,
+            Path::new("/tmp/notes 100% #1?v=2.txt"),
+        );
+        assert_eq!(
+            expanded_url,
+            vec!["file:///tmp/notes%20100%25%20%231%3Fv=2.txt"]
+        );
+    }
+
+    #[test]
+    fn streaming_zip_verifies_crc32_and_multibyte_utf8_ustar_path_splits_cleanly() {
+        use stratomicon_plugin::NompArchive;
+
+        let root = unique_temp_dir("stream-zip-ustar").expect("temp dir");
+        let cancel = AtomicBool::new(false);
+        let manifest_path = root.join("plugin.nom");
+        fs::write(&manifest_path, "NOM 1.0.0\n").expect("write plugin.nom");
+        let source_dir = root.join("Payload");
+        fs::create_dir_all(&source_dir).expect("create Payload dir");
+        let large_text = "Stratomicon streaming archive line.\n".repeat(2_048);
+        fs::write(source_dir.join("large.txt"), &large_text).expect("write large file");
+        fs::write(source_dir.join("empty.txt"), b"").expect("write empty file");
+
+        let zip_target = root.join("streamed.zip");
+        let zip_entry = compress_entries(
+            &[
+                manifest_path.to_string_lossy().into_owned(),
+                source_dir.to_string_lossy().into_owned(),
+            ],
+            zip_target.to_str().expect("utf8 zip path"),
+            &SystemFsCompressOptionsDto {
+                format: Some("zip".to_owned()),
+                job_id: None,
+            },
+            &cancel,
+        )
+        .expect("streaming zip compression must succeed");
+        assert!(zip_entry.size_bytes > 22);
+
+        let archive = NompArchive::open(&zip_target).expect("NompArchive must parse streamed ZIP");
+        let read_large = archive
+            .read_entry("Payload/large.txt", large_text.len() + 16)
+            .expect("NompArchive must decompress and verify CRC-32 of large streamed entry");
+        assert_eq!(read_large, large_text.as_bytes());
+        let read_empty = archive
+            .read_entry("Payload/empty.txt", 16)
+            .expect("NompArchive must read empty streamed entry");
+        assert!(read_empty.is_empty());
+
+        // Construct a >155-byte path whose byte index 155 lands inside a multi-byte UTF-8 char (`ü`).
+        let utf8_prefix = format!("folder/{}", "ü".repeat(60));
+        let utf8_tail = format!("{}/report.txt", "ü".repeat(16));
+        let utf8_path = format!("{utf8_prefix}/{utf8_tail}");
+        assert!(utf8_path.len() > 155);
+        assert!(
+            !utf8_path.is_char_boundary(155),
+            "test path must cross a UTF-8 char boundary at byte 155"
+        );
+        let (prefix, name) = archive_ops::split_ustar_path(&utf8_path)
+            .expect("split_ustar_path must walk back to valid UTF-8 boundary cleanly");
+        assert!(prefix.len() <= 155);
+        assert_eq!(prefix, utf8_prefix);
+        assert_eq!(name, utf8_tail);
+
+        // Also verify a 3-byte UTF-8 char (`€`) straddling bytes 154..157 splits cleanly.
+        let euro_prefix = format!("folder/{}", "a".repeat(122));
+        let euro_tail = format!("{}/note.txt", "€".repeat(12));
+        let euro_path = format!("{euro_prefix}/{euro_tail}");
+        assert!(!euro_path.is_char_boundary(155) && !euro_path.is_char_boundary(156));
+        let (euro_split_prefix, euro_split_name) = archive_ops::split_ustar_path(&euro_path)
+            .expect("split_ustar_path must handle 3-byte UTF-8 boundary at 155..156");
+        assert_eq!(euro_split_prefix, euro_prefix);
+        assert_eq!(euro_split_name, euro_tail);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwrite_policy_preserves_existing_target_on_failure_or_cancellation_and_swaps_cleanly() {
+        let root = unique_temp_dir("overwrite-atomic").expect("temp dir");
+        let source_dir = root.join("src");
+        let target_dir = root.join("dst");
+        fs::create_dir_all(&source_dir).expect("create src");
+        fs::create_dir_all(&target_dir).expect("create dst");
+
+        let existing_target = target_dir.join("important.txt");
+        fs::write(&existing_target, "original-precious-data").expect("seed existing target");
+
+        let missing_source = source_dir.join("important.txt");
+        let overwrite_options = SystemFsTransferOptionsDto {
+            conflict_policy: Some("overwrite".to_owned()),
+            job_id: None,
+        };
+        let not_cancelled = AtomicBool::new(false);
+
+        let copy_missing = copy_entries(
+            &[missing_source.to_string_lossy().into_owned()],
+            target_dir.to_str().expect("utf8 dst"),
+            &overwrite_options,
+            &not_cancelled,
+        )
+        .expect("missing copy returns error outcome");
+        assert_eq!(copy_missing[0].status, "error");
+        assert_eq!(
+            fs::read_to_string(&existing_target).expect("existing target must survive failed copy"),
+            "original-precious-data"
+        );
+
+        let move_missing = move_entries(
+            &[missing_source.to_string_lossy().into_owned()],
+            target_dir.to_str().expect("utf8 dst"),
+            &overwrite_options,
+            &not_cancelled,
+        )
+        .expect("missing move returns error outcome");
+        assert_eq!(move_missing[0].status, "error");
+        assert_eq!(
+            fs::read_to_string(&existing_target).expect("existing target must survive failed move"),
+            "original-precious-data"
+        );
+
+        fs::write(&missing_source, "new-payload-data").expect("create source file");
+        let pre_cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            copy_entries(
+                &[missing_source.to_string_lossy().into_owned()],
+                target_dir.to_str().expect("utf8 dst"),
+                &overwrite_options,
+                &pre_cancelled,
+            ),
+            Err(IpcError::SystemFsJobCancelled)
+        ));
+        assert_eq!(
+            fs::read_to_string(&existing_target)
+                .expect("existing target must survive cancelled overwrite"),
+            "original-precious-data"
+        );
+
+        let copy_ok = copy_entries(
+            &[missing_source.to_string_lossy().into_owned()],
+            target_dir.to_str().expect("utf8 dst"),
+            &overwrite_options,
+            &not_cancelled,
+        )
+        .expect("successful overwrite copy");
+        assert_eq!(copy_ok[0].status, "ok");
+        assert_eq!(
+            fs::read_to_string(&existing_target).expect("target updated cleanly"),
+            "new-payload-data"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_directory_skips_hidden_entries_and_sorts_ascii_case_insensitively() {
+        let root = unique_temp_dir("list-sort-hidden").expect("temp dir");
+        fs::create_dir_all(root.join(".hidden-dir")).expect("create hidden dir");
+        fs::write(root.join(".hidden-file"), "secret").expect("create hidden file");
+        fs::create_dir_all(root.join("zeta")).expect("create zeta dir");
+        fs::create_dir_all(root.join("Alpha")).expect("create Alpha dir");
+        fs::write(root.join("beta.txt"), "b").expect("create beta");
+        fs::write(root.join("Apple.txt"), "a").expect("create Apple");
+        fs::write(root.join("apple.txt"), "a2").expect("create apple");
+
+        let root_str = root.to_str().expect("utf8 root");
+        let visible = list_directory(root_str, false).expect("list without hidden");
+        let visible_names: Vec<&str> = visible
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(
+            !visible_names.iter().any(|name| name.starts_with('.')),
+            "hidden entries must be skipped when include_hidden is false: {visible_names:?}"
+        );
+        assert_eq!(
+            visible_names,
+            vec!["Alpha", "zeta", "Apple.txt", "apple.txt", "beta.txt"]
+        );
+
+        let all = list_directory(root_str, true).expect("list with hidden");
+        assert!(all.entries.iter().any(|entry| entry.name == ".hidden-dir"));
+        assert!(all.entries.iter().any(|entry| entry.name == ".hidden-file"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decode_proc_mount_path_decodes_octal_escapes_in_single_pass() {
+        assert_eq!(
+            read_ops::decode_proc_mount_path("/mnt/My\\040Drive\\011Tab\\012Line\\134Slash"),
+            "/mnt/My Drive\tTab\nLine\\Slash"
+        );
+        assert_eq!(
+            read_ops::decode_proc_mount_path("/mnt/plain/path"),
+            "/mnt/plain/path"
+        );
+        assert_eq!(
+            read_ops::decode_proc_mount_path("/mnt/\\134040literal-backslash-then-040"),
+            "/mnt/\\040literal-backslash-then-040"
+        );
+        assert_eq!(
+            read_ops::decode_proc_mount_path("/mnt/Übersicht\\040Folder"),
+            "/mnt/Übersicht Folder"
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Error as IoError, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use crate::error::PluginError;
@@ -17,7 +17,6 @@ use crate::manifest::types::{
 };
 use crate::package::archive::{self, NompArchive};
 use crate::package::directory::{PluginPackageFormat, PluginPackageSource};
-use crate::package::version::PluginVersion;
 use crate::package::whitelist::{self, CorePluginLoadReport, CorePluginWhitelist};
 use crate::registry::assets;
 use crate::registry::types::{
@@ -73,18 +72,16 @@ pub(crate) fn load_core_plugins_dir_verified(
         report.loaded_ids.push(plugin_id.clone());
         plugins.insert(
             plugin_id,
-            RegisteredPlugin {
-                inline_rulesets: BTreeMap::new(),
-                inline_vault_seeds: BTreeMap::new(),
-                inline_wasm_bytes: None,
-                manifest: winner.manifest,
-                origin: PluginOrigin::Core,
-                package_sha256: Some(digest),
-                package_source: winner.package_source,
-            },
+            RegisteredPlugin::new(
+                winner.manifest,
+                PluginOrigin::Core,
+                winner.package_source,
+                Some(digest),
+                None,
+            ),
         );
     }
-    report.loaded_ids.sort();
+    report.loaded_ids.sort_unstable();
     Ok(report)
 }
 
@@ -112,15 +109,13 @@ pub(crate) fn load_plugins_from_dir(
         let plugin_id = winner.manifest.id.clone();
         plugins.insert(
             plugin_id,
-            RegisteredPlugin {
-                inline_rulesets: BTreeMap::new(),
-                inline_vault_seeds: BTreeMap::new(),
-                inline_wasm_bytes: None,
-                manifest: winner.manifest,
+            RegisteredPlugin::new(
+                winner.manifest,
                 origin,
+                winner.package_source,
                 package_sha256,
-                package_source: winner.package_source,
-            },
+                None,
+            ),
         );
     }
     Ok(loaded_count)
@@ -158,15 +153,13 @@ pub(crate) fn prepare_external_plugins_reload(
     let mut entries = Vec::with_capacity(winners.len());
     for winner in winners {
         let package_sha256 = winner.package_source.compute_sha256_hex()?;
-        entries.push(RegisteredPlugin {
-            inline_rulesets: BTreeMap::new(),
-            inline_vault_seeds: BTreeMap::new(),
-            inline_wasm_bytes: None,
-            manifest: winner.manifest,
-            origin: PluginOrigin::External,
+        entries.push(RegisteredPlugin::new(
+            winner.manifest,
+            PluginOrigin::External,
+            winner.package_source,
             package_sha256,
-            package_source: winner.package_source,
-        });
+            None,
+        ));
     }
     Ok(StagedExternalPlugins { entries })
 }
@@ -207,15 +200,13 @@ pub(crate) fn register_plugin(
     let plugin_id = manifest.id.clone();
     plugins.insert(
         plugin_id,
-        RegisteredPlugin {
-            inline_rulesets: BTreeMap::new(),
-            inline_vault_seeds: BTreeMap::new(),
-            inline_wasm_bytes,
+        RegisteredPlugin::new(
             manifest,
             origin,
-            package_sha256,
             package_source,
-        },
+            package_sha256,
+            inline_wasm_bytes,
+        ),
     );
     Ok(())
 }
@@ -236,7 +227,7 @@ fn collect_sorted_child_paths(directory: &Path) -> Result<Vec<PathBuf>, PluginEr
         }
         children.push(entry.path());
     }
-    children.sort();
+    children.sort_unstable();
     Ok(children)
 }
 
@@ -246,32 +237,38 @@ fn compare_package_precedence(left: &DiscoveredPlugin, right: &DiscoveredPlugin)
     if version_order != Ordering::Equal {
         return version_order;
     }
-    let left_is_dir = left.package_source.format() == PluginPackageFormat::Directory;
-    let right_is_dir = right.package_source.format() == PluginPackageFormat::Directory;
-    left_is_dir.cmp(&right_is_dir)
+    let left_is_directory = left.package_source.format() == PluginPackageFormat::Directory;
+    let right_is_directory = right.package_source.format() == PluginPackageFormat::Directory;
+    left_is_directory.cmp(&right_is_directory)
 }
 
 /// Inspects one direct child path and loads a plugin candidate when it is a folder or `.nomp` archive.
 fn discover_plugin_candidate(
     candidate_path: &Path,
     origin: PluginOrigin,
+    excluded_ids: &[&str],
     strict_origin_match: bool,
 ) -> Result<Option<DiscoveredPlugin>, PluginError> {
-    let link_meta = fs::symlink_metadata(candidate_path)?;
-    if link_meta.file_type().is_symlink() {
+    let link_metadata = fs::symlink_metadata(candidate_path)?;
+    if link_metadata.file_type().is_symlink() {
         return Ok(None);
     }
 
-    if link_meta.is_dir() {
-        return load_directory_candidate(candidate_path, origin, strict_origin_match);
+    if link_metadata.is_dir() {
+        return load_directory_candidate(candidate_path, origin, excluded_ids, strict_origin_match);
     }
 
-    if link_meta.is_file() {
+    if link_metadata.is_file() {
         let Some(file_name) = candidate_path.file_name().and_then(|name| name.to_str()) else {
             return Ok(None);
         };
         if archive::has_nomp_extension(file_name) {
-            return load_archive_candidate(candidate_path, origin, strict_origin_match).map(Some);
+            return load_archive_candidate(
+                candidate_path,
+                origin,
+                excluded_ids,
+                strict_origin_match,
+            );
         }
     }
 
@@ -291,12 +288,11 @@ fn discover_winning_packages(
     let child_paths = collect_sorted_child_paths(directory)?;
     let mut grouped: BTreeMap<String, Vec<DiscoveredPlugin>> = BTreeMap::new();
     for path in child_paths {
-        let Some(candidate) = discover_plugin_candidate(&path, origin, strict_origin_match)? else {
+        let Some(candidate) =
+            discover_plugin_candidate(&path, origin, excluded_ids, strict_origin_match)?
+        else {
             continue;
         };
-        if is_excluded_plugin_id(&candidate.manifest.id, excluded_ids) {
-            continue;
-        }
         if existing_plugins
             .get(&candidate.manifest.id)
             .is_some_and(|existing| Some(existing.origin) != replacing_origin)
@@ -331,8 +327,9 @@ fn is_excluded_plugin_id(plugin_id: &str, excluded_ids: &[&str]) -> bool {
 fn load_archive_candidate(
     archive_path: &Path,
     origin: PluginOrigin,
+    excluded_ids: &[&str],
     strict_origin_match: bool,
-) -> Result<DiscoveredPlugin, PluginError> {
+) -> Result<Option<DiscoveredPlugin>, PluginError> {
     let archive = NompArchive::open(archive_path)?;
     let raw_manifest = archive
         .read_entry(PLUGIN_MANIFEST_FILE_NAME, MAX_MANIFEST_BYTES)
@@ -348,6 +345,7 @@ fn load_archive_candidate(
     parse_discovered_manifest(
         &source,
         origin,
+        excluded_ids,
         strict_origin_match,
         PluginPackageSource::Archive(archive),
     )
@@ -355,19 +353,20 @@ fn load_archive_candidate(
 
 /// Loads `plugin.nom` from an unpacked directory when present and builds a [`DiscoveredPlugin`].
 fn load_directory_candidate(
-    plugin_dir: &Path,
+    plugin_directory: &Path,
     origin: PluginOrigin,
+    excluded_ids: &[&str],
     strict_origin_match: bool,
 ) -> Result<Option<DiscoveredPlugin>, PluginError> {
-    let manifest_path = plugin_dir.join(PLUGIN_MANIFEST_FILE_NAME);
-    let Ok(link_meta) = fs::symlink_metadata(&manifest_path) else {
+    let manifest_path = plugin_directory.join(PLUGIN_MANIFEST_FILE_NAME);
+    let Ok(link_metadata) = fs::symlink_metadata(&manifest_path) else {
         return Ok(None);
     };
-    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
         return Ok(None);
     }
 
-    let declared_length = usize::try_from(link_meta.len()).unwrap_or(usize::MAX);
+    let declared_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
     if declared_length > MAX_MANIFEST_BYTES {
         return Err(PluginError::ManifestFileTooLarge {
             length: declared_length,
@@ -375,13 +374,24 @@ fn load_directory_candidate(
         });
     }
 
-    let mut raw_bytes = Vec::with_capacity(declared_length);
+    let file = File::open(&manifest_path)?;
+    let open_metadata = file.metadata()?;
+    if !open_metadata.is_file() {
+        return Ok(None);
+    }
+    let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
+    if open_length > MAX_MANIFEST_BYTES {
+        return Err(PluginError::ManifestFileTooLarge {
+            length: open_length,
+            max_length: MAX_MANIFEST_BYTES,
+        });
+    }
+
+    let mut raw_bytes = Vec::with_capacity(open_length);
     let limit = u64::try_from(MAX_MANIFEST_BYTES)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    File::open(&manifest_path)?
-        .take(limit)
-        .read_to_end(&mut raw_bytes)?;
+    file.take(limit).read_to_end(&mut raw_bytes)?;
     if raw_bytes.len() > MAX_MANIFEST_BYTES {
         return Err(PluginError::ManifestFileTooLarge {
             length: raw_bytes.len(),
@@ -389,30 +399,30 @@ fn load_directory_candidate(
         });
     }
     let source = String::from_utf8(raw_bytes).map_err(|_| {
-        PluginError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        PluginError::Io(IoError::new(
+            ErrorKind::InvalidData,
             "plugin.nom must be valid UTF-8",
         ))
     })?;
-    let canonical_root = fs::canonicalize(plugin_dir)?;
+    let canonical_root = fs::canonicalize(plugin_directory)?;
     parse_discovered_manifest(
         &source,
         origin,
+        excluded_ids,
         strict_origin_match,
         PluginPackageSource::Directory(canonical_root),
     )
-    .map(Some)
 }
 
-/// Parses and validates a candidate `plugin.nom` manifest together with origin, rulesets, and `SemVer` rules.
+/// Parses and validates a candidate `plugin.nom` manifest together with exclusion, origin, and asset checks.
 fn parse_discovered_manifest(
     source: &str,
     origin: PluginOrigin,
+    excluded_ids: &[&str],
     strict_origin_match: bool,
     package_source: PluginPackageSource,
-) -> Result<DiscoveredPlugin, PluginError> {
-    let manifest = parser::parse_plugin_manifest(source)?;
-    manifest.validate()?;
+) -> Result<Option<DiscoveredPlugin>, PluginError> {
+    let (manifest, version) = parser::parse_plugin_manifest_with_version(source)?;
     if origin == PluginOrigin::External
         && (manifest.origin != PluginOrigin::External || manifest.uses_core_only_features())
     {
@@ -421,14 +431,16 @@ fn parse_discovered_manifest(
     if strict_origin_match && manifest.origin != origin {
         return Err(PluginError::OriginMismatch);
     }
+    if is_excluded_plugin_id(&manifest.id, excluded_ids) {
+        return Ok(None);
+    }
     assets::verify_package_rulesets(&manifest, &package_source)?;
     assets::verify_package_vault_seeds(&manifest, &package_source)?;
-    let version = PluginVersion::parse(&manifest.version)?;
-    Ok(DiscoveredPlugin {
+    Ok(Some(DiscoveredPlugin {
         manifest,
         package_source,
         version,
-    })
+    }))
 }
 
 /// Selects the unique winning package for one `plugin_id`: highest `SemVer` wins regardless of

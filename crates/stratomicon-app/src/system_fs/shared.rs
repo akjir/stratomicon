@@ -1,68 +1,88 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Shared path validation, entry metadata normalization, job cancellation, and directory watching
-//! primitives for the desktop `context.systemFs` backend.
+//! Shared path validation, entry metadata normalization, bounded regular-file readers, and
+//! capability projection primitives for the desktop `context.systemFs` backend.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::BTreeSet;
+#[cfg(not(target_os = "android"))]
+use std::ffi::OsStr;
+#[cfg(not(target_os = "android"))]
+use std::fs::{self, File, Metadata};
+#[cfg(not(target_os = "android"))]
+use std::io::{Error as IoError, ErrorKind, Read, Result as IoResult};
+#[cfg(all(unix, not(target_os = "android")))]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+#[cfg(not(target_os = "android"))]
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "android"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use stratomicon_core::{CoreApi, PluginPermission};
+use stratomicon_core::PluginPermission;
+#[cfg(not(target_os = "android"))]
 use stratomicon_library::{
     is_forbidden_control_or_bidi, mime_type_for_path, split_file_name_stem_extension,
     system_time_to_unix_ms,
 };
 
-use crate::dto::{SystemFsCapabilitiesDto, SystemFsEntryDto};
+use crate::dto::SystemFsCapabilitiesDto;
+#[cfg(not(target_os = "android"))]
+use crate::dto::SystemFsEntryDto;
+#[cfg(not(target_os = "android"))]
 use crate::error::IpcError;
 
-#[cfg(not(target_os = "android"))]
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-
 /// Maximum archive entries packed in a single `compressEntries` call.
+#[cfg(not(target_os = "android"))]
 pub(super) const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 
 /// Maximum total uncompressed payload bytes packed by `compressEntries` (512 MiB).
+#[cfg(not(target_os = "android"))]
 pub(super) const MAX_ARCHIVE_INPUT_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Maximum active OS directory watchers registered simultaneously.
-#[cfg(not(target_os = "android"))]
-const MAX_ACTIVE_WATCHES: usize = 64;
-
 /// Maximum batch source paths accepted in a single move, copy, delete, trash, or archive call.
+#[cfg(not(target_os = "android"))]
 pub(super) const MAX_BATCH_PATHS: usize = 10_000;
 
-/// Maximum immediate children counted per directory during `listDirectory` metadata enrichment.
-const MAX_CHILD_COUNT_SCAN: u64 = 1_000;
-
-/// Maximum concurrent tracked cancelable jobs in [`SystemFsRuntime`].
-const MAX_CONCURRENT_JOBS: usize = 64;
-
 /// Maximum entries returned by `listDirectory` before setting `truncated = true`.
+#[cfg(not(target_os = "android"))]
 pub(super) const MAX_DIR_ENTRIES: usize = 10_000;
 
-/// Maximum UTF-8 byte length permitted for a single filename or folder segment.
-const MAX_FILENAME_BYTES: usize = 255;
-
-/// Maximum UTF-8 byte length permitted for a caller-supplied job identifier.
-const MAX_JOB_ID_BYTES: usize = 128;
-
 /// Maximum recent file entries returned by `listRecents`.
+#[cfg(not(target_os = "android"))]
 pub(super) const MAX_RECENTS: usize = 200;
 
 /// Maximum matched entries returned by `searchDirectory`.
+#[cfg(not(target_os = "android"))]
 pub(super) const MAX_SEARCH_RESULTS: usize = 2_000;
 
 /// Maximum directories visited during a single `searchDirectory` traversal.
+#[cfg(not(target_os = "android"))]
 pub(super) const MAX_SEARCH_VISITED_DIRS: usize = 20_000;
 
+/// Shared 32 KiB streaming scratch buffer size for cancelable file copies and archive packing.
+#[cfg(not(target_os = "android"))]
+pub(super) const STREAM_BUFFER_BYTES: usize = 32 * 1024;
+
+/// Windows hidden file attribute mask (`FILE_ATTRIBUTE_HIDDEN`).
+#[cfg(windows)]
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+/// Maximum immediate children counted per directory during `listDirectory` metadata enrichment.
+#[cfg(not(target_os = "android"))]
+const MAX_CHILD_COUNT_SCAN: u64 = 1_000;
+
+/// Maximum UTF-8 byte length permitted for a single filename or folder segment.
+#[cfg(not(target_os = "android"))]
+const MAX_FILENAME_BYTES: usize = 255;
+
 /// Maximum UTF-8 byte length permitted for an absolute OS filesystem path argument.
+#[cfg(not(target_os = "android"))]
 const MAX_SYSTEM_PATH_BYTES: usize = 4_096;
 
 /// Collision resolution strategy for batch file move and copy operations.
+#[cfg(not(target_os = "android"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ConflictPolicy {
     /// Fail the colliding item with `"system_fs_conflict"`.
@@ -75,6 +95,7 @@ pub(super) enum ConflictPolicy {
     Skip,
 }
 
+#[cfg(not(target_os = "android"))]
 impl ConflictPolicy {
     /// Parses an optional wire conflict-policy token (`"fail"`, `"rename"`, `"overwrite"`, `"skip"`).
     ///
@@ -95,228 +116,21 @@ impl ConflictPolicy {
     }
 }
 
-/// Active RAII lease keeping a cancelable job registered until the blocking task finishes.
-pub struct JobLease {
-    cancel_flag: Arc<AtomicBool>,
-    job_id: String,
-    runtime: Arc<SystemFsRuntime>,
-}
-
-impl JobLease {
-    /// Returns the shared cancellation flag checked by long-running filesystem tasks.
-    #[must_use]
-    pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
-        &self.cancel_flag
-    }
-}
-
-impl Drop for JobLease {
-    fn drop(&mut self) {
-        self.runtime.unregister_job(&self.job_id);
-    }
-}
-
-/// Active OS directory watcher entry owned by a single plugin.
+/// Extension trait mapping `std::io::Result<T>` into sanitized desktop System-FS [`IpcError`] values.
 #[cfg(not(target_os = "android"))]
-struct ActiveWatch {
-    plugin_id: String,
-    _watcher: RecommendedWatcher,
+pub(super) trait MapSystemFsIo<T> {
+    /// Maps an I/O error into [`IpcError::SystemFsNotFound`], [`IpcError::SystemFsConflict`], or [`IpcError::SystemFsOperationFailed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the underlying I/O call returned `Err`.
+    fn map_sysfs_io(self) -> Result<T, IpcError>;
 }
 
-/// Off-lock runtime managing cancelable desktop System-FS jobs and active OS directory watches.
-pub struct SystemFsRuntime {
-    job_counter: AtomicU64,
-    jobs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
-    #[cfg(not(target_os = "android"))]
-    watch_counter: AtomicU64,
-    #[cfg(not(target_os = "android"))]
-    watches: Mutex<BTreeMap<String, ActiveWatch>>,
-}
-
-impl SystemFsRuntime {
-    /// Creates an empty desktop System-FS job and watcher runtime.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            job_counter: AtomicU64::new(1),
-            jobs: Mutex::new(BTreeMap::new()),
-            #[cfg(not(target_os = "android"))]
-            watch_counter: AtomicU64::new(1),
-            #[cfg(not(target_os = "android"))]
-            watches: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// Signals cancellation for an active job identifier, returning true if the job existed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IpcError::StateUnavailable`] if the job registry lock is poisoned.
-    pub fn cancel_job(&self, raw_job_id: &str) -> Result<bool, IpcError> {
-        let Some(job_id) = validate_job_id(Some(raw_job_id))? else {
-            return Err(IpcError::SystemFsInvalidPath);
-        };
-        let jobs = self.jobs.lock().map_err(|_| IpcError::StateUnavailable)?;
-        let Some(flag) = jobs.get(&job_id) else {
-            return Ok(false);
-        };
-        flag.store(true, Ordering::SeqCst);
-        Ok(true)
-    }
-
-    /// Registers a cancelable job and returns an RAII [`JobLease`] that unregisters it on drop.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IpcError`] when the job ID is invalid, duplicate, or concurrency capacity is full.
-    pub fn register_job(
-        self: &Arc<Self>,
-        requested_id: Option<&str>,
-    ) -> Result<JobLease, IpcError> {
-        let custom_id = validate_job_id(requested_id)?;
-        let mut jobs = self.jobs.lock().map_err(|_| IpcError::StateUnavailable)?;
-        if jobs.len() >= MAX_CONCURRENT_JOBS {
-            return Err(IpcError::SystemFsOperationFailed);
-        }
-        let job_id = if let Some(explicit) = custom_id {
-            if jobs.contains_key(&explicit) {
-                return Err(IpcError::SystemFsConflict);
-            }
-            explicit
-        } else {
-            let sequence = self.job_counter.fetch_add(1, Ordering::Relaxed);
-            format!("sysfs-job-{sequence}")
-        };
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        jobs.insert(job_id.clone(), Arc::clone(&cancel_flag));
-        Ok(JobLease {
-            cancel_flag,
-            job_id,
-            runtime: Arc::clone(self),
-        })
-    }
-
-    /// Stops and removes all directory watchers currently registered for `plugin_id`.
-    pub fn unwatch_all_for_plugin(&self, plugin_id: &str) {
-        #[cfg(not(target_os = "android"))]
-        if let Ok(mut watches) = self.watches.lock() {
-            watches.retain(|_, active| active.plugin_id != plugin_id);
-        }
-        #[cfg(target_os = "android")]
-        let _ = plugin_id;
-    }
-
-    /// Stops and removes one watcher belonging to `plugin_id`, returning true if it existed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IpcError`] on Android or if the watcher registry lock is poisoned.
-    #[cfg(not(target_os = "android"))]
-    pub fn unwatch_directory(&self, plugin_id: &str, watch_id: &str) -> Result<bool, IpcError> {
-        let trimmed = watch_id.trim();
-        if trimmed.is_empty() || trimmed.chars().any(is_forbidden_control_or_bidi) {
-            return Err(IpcError::SystemFsInvalidPath);
-        }
-        let mut watches = self
-            .watches
-            .lock()
-            .map_err(|_| IpcError::StateUnavailable)?;
-        let owned = watches
-            .get(trimmed)
-            .is_some_and(|active| active.plugin_id == plugin_id);
-        if owned {
-            watches.remove(trimmed);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Mobile stub rejecting OS directory watch removal on Android.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`IpcError::SystemFsUnavailable`].
-    #[cfg(target_os = "android")]
-    pub fn unwatch_directory(&self, _plugin_id: &str, _watch_id: &str) -> Result<bool, IpcError> {
-        Err(IpcError::SystemFsUnavailable)
-    }
-
-    /// Starts a non-recursive OS directory watcher forwarding events into `CoreApi`'s event stream.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IpcError`] when `raw_path` is invalid, missing, not a directory, at capacity, or OS watch fails.
-    #[cfg(not(target_os = "android"))]
-    pub fn watch_directory(
-        &self,
-        plugin_id: &str,
-        raw_path: &str,
-        core: Arc<Mutex<CoreApi>>,
-    ) -> Result<String, IpcError> {
-        let directory = validate_system_path(raw_path)?;
-        if !directory.is_dir() {
-            return Err(IpcError::SystemFsNotFound);
-        }
-        let sequence = self.watch_counter.fetch_add(1, Ordering::Relaxed);
-        let watch_id = format!("sysfs-watch-{sequence}");
-        let emit_watch_id = watch_id.clone();
-        let fallback_path = directory.to_string_lossy().into_owned();
-
-        let mut watcher =
-            notify::recommended_watcher(move |event_result: notify::Result<Event>| {
-                if let Ok(event) = event_result {
-                    emit_notify_event(&core, &emit_watch_id, &fallback_path, &event);
-                }
-            })
-            .map_err(|_| IpcError::SystemFsOperationFailed)?;
-        watcher
-            .watch(&directory, RecursiveMode::NonRecursive)
-            .map_err(|_| IpcError::SystemFsOperationFailed)?;
-
-        let mut watch_registry = self
-            .watches
-            .lock()
-            .map_err(|_| IpcError::StateUnavailable)?;
-        if watch_registry.len() >= MAX_ACTIVE_WATCHES {
-            return Err(IpcError::SystemFsOperationFailed);
-        }
-        watch_registry.insert(
-            watch_id.clone(),
-            ActiveWatch {
-                plugin_id: plugin_id.to_owned(),
-                _watcher: watcher,
-            },
-        );
-        Ok(watch_id)
-    }
-
-    /// Mobile stub rejecting OS directory watching on Android.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`IpcError::SystemFsUnavailable`].
-    #[cfg(target_os = "android")]
-    pub fn watch_directory(
-        &self,
-        _plugin_id: &str,
-        _raw_path: &str,
-        _core: Arc<Mutex<CoreApi>>,
-    ) -> Result<String, IpcError> {
-        Err(IpcError::SystemFsUnavailable)
-    }
-
-    /// Removes a finished job identifier from the active cancellation map.
-    fn unregister_job(&self, job_id: &str) {
-        if let Ok(mut jobs) = self.jobs.lock() {
-            jobs.remove(job_id);
-        }
-    }
-}
-
-impl Default for SystemFsRuntime {
-    fn default() -> Self {
-        Self::new()
+#[cfg(not(target_os = "android"))]
+impl<T> MapSystemFsIo<T> for IoResult<T> {
+    fn map_sysfs_io(self) -> Result<T, IpcError> {
+        self.map_err(|error| map_io_error(&error))
     }
 }
 
@@ -360,6 +174,7 @@ pub fn build_capabilities(approved: &BTreeSet<PluginPermission>) -> SystemFsCapa
 /// # Errors
 ///
 /// Returns [`IpcError::SystemFsNotFound`] or [`IpcError::SystemFsOperationFailed`] when `lstat` fails.
+#[cfg(not(target_os = "android"))]
 pub(super) fn build_system_fs_entry(
     path: &Path,
     count_children: bool,
@@ -417,6 +232,7 @@ pub(super) fn build_system_fs_entry(
 }
 
 /// Allocates a non-colliding sibling copy name (`name (copy).ext`, `name (copy 2).ext`, ...) inside `target_dir`.
+#[cfg(not(target_os = "android"))]
 #[must_use]
 pub(super) fn build_unique_collision_path(target_dir: &Path, file_name: &str) -> PathBuf {
     let (stem, extension_with_dot) = split_file_name_stem_extension(file_name);
@@ -438,6 +254,7 @@ pub(super) fn build_unique_collision_path(target_dir: &Path, file_name: &str) ->
 /// # Errors
 ///
 /// Returns [`IpcError::SystemFsJobCancelled`] if cancelled.
+#[cfg(not(target_os = "android"))]
 pub(super) fn check_not_cancelled(cancel_flag: &AtomicBool) -> Result<(), IpcError> {
     if cancel_flag.load(Ordering::SeqCst) {
         Err(IpcError::SystemFsJobCancelled)
@@ -447,41 +264,64 @@ pub(super) fn check_not_cancelled(cancel_flag: &AtomicBool) -> Result<(), IpcErr
 }
 
 /// Returns true when `path` represents a filesystem root (for example `/` or `C:\`).
+#[cfg(not(target_os = "android"))]
 #[must_use]
 pub(super) fn is_filesystem_root(path: &Path) -> bool {
     path.parent().is_none()
 }
 
-/// Extension trait mapping `std::io::Result<T>` into sanitized desktop System-FS [`IpcError`] values.
-pub(super) trait MapSystemFsIo<T> {
-    /// Maps an I/O error into [`IpcError::SystemFsNotFound`], [`IpcError::SystemFsConflict`], or [`IpcError::SystemFsOperationFailed`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IpcError`] when the underlying I/O call returned `Err`.
-    fn map_sysfs_io(self) -> Result<T, IpcError>;
-}
-
-impl<T> MapSystemFsIo<T> for std::io::Result<T> {
-    fn map_sysfs_io(self) -> Result<T, IpcError> {
-        self.map_err(|error| map_io_error(&error))
-    }
+/// Returns true when a raw OS filename begins with `.` without allocating UTF-8 strings.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub(super) fn is_hidden_entry_name(file_name: &OsStr) -> bool {
+    file_name.as_encoded_bytes().starts_with(b".")
 }
 
 /// Maps a standard I/O error reference into a sanitized [`IpcError`] variant.
+#[cfg(not(target_os = "android"))]
 #[must_use]
-pub(super) fn map_io_error(error: &std::io::Error) -> IpcError {
+pub(super) fn map_io_error(error: &IoError) -> IpcError {
     match error.kind() {
-        std::io::ErrorKind::NotFound => IpcError::SystemFsNotFound,
-        std::io::ErrorKind::AlreadyExists => IpcError::SystemFsConflict,
+        ErrorKind::NotFound => IpcError::SystemFsNotFound,
+        ErrorKind::AlreadyExists => IpcError::SystemFsConflict,
         _ => IpcError::SystemFsOperationFailed,
     }
 }
 
 /// Returns true when `path` exists on disk (including broken symlinks) without following symlinks.
+#[cfg(not(target_os = "android"))]
 #[must_use]
 pub(super) fn path_exists_no_follow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// Reads a regular, non-symlink file into memory strictly bounded by `max_bytes`.
+#[cfg(not(target_os = "android"))]
+pub(super) fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let link_metadata = fs::symlink_metadata(path).ok()?;
+    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
+        return None;
+    }
+    let max_bytes_u64 = u64::try_from(max_bytes).ok()?;
+    if link_metadata.len() > max_bytes_u64 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let opened_metadata = file.metadata().ok()?;
+    if !opened_metadata.is_file() || opened_metadata.len() > max_bytes_u64 {
+        return None;
+    }
+    let initial_capacity = usize::try_from(opened_metadata.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    file.take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
 }
 
 /// Validates a non-empty single file or folder name rejecting separators, traversal, and control chars.
@@ -489,6 +329,7 @@ pub(super) fn path_exists_no_follow(path: &Path) -> bool {
 /// # Errors
 ///
 /// Returns [`IpcError::SystemFsInvalidPath`] when `raw` fails safety checks.
+#[cfg(not(target_os = "android"))]
 pub(super) fn validate_single_segment(raw: &str) -> Result<&str, IpcError> {
     if raw.is_empty()
         || raw.len() > MAX_FILENAME_BYTES
@@ -509,6 +350,7 @@ pub(super) fn validate_single_segment(raw: &str) -> Result<&str, IpcError> {
 /// # Errors
 ///
 /// Returns [`IpcError::SystemFsInvalidPath`] when `raw` is empty, relative, oversized, or unsafe.
+#[cfg(not(target_os = "android"))]
 pub(super) fn validate_system_path(raw: &str) -> Result<PathBuf, IpcError> {
     if raw.is_empty()
         || raw.len() > MAX_SYSTEM_PATH_BYTES
@@ -529,29 +371,8 @@ pub(super) fn validate_system_path(raw: &str) -> Result<PathBuf, IpcError> {
     Ok(path.to_path_buf())
 }
 
-/// Validates an optional caller-supplied job identifier.
-///
-/// # Errors
-///
-/// Returns [`IpcError::SystemFsInvalidPath`] when `raw` exceeds bounds or contains control characters.
-fn validate_job_id(raw: Option<&str>) -> Result<Option<String>, IpcError> {
-    let Some(value) = raw else {
-        return Ok(None);
-    };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.len() > MAX_JOB_ID_BYTES
-        || trimmed.contains('\0')
-        || trimmed.chars().any(is_forbidden_control_or_bidi)
-    {
-        return Err(IpcError::SystemFsInvalidPath);
-    }
-    Ok(Some(trimmed.to_owned()))
-}
-
 /// Counts immediate children of `directory`, bounded by [`MAX_CHILD_COUNT_SCAN`].
+#[cfg(not(target_os = "android"))]
 fn count_directory_children_bounded(directory: &Path) -> Option<u64> {
     let entries = fs::read_dir(directory).ok()?;
     let mut count = 0_u64;
@@ -566,27 +387,8 @@ fn count_directory_children_bounded(directory: &Path) -> Option<u64> {
     Some(count)
 }
 
-/// Forwards a `notify` filesystem event into `CoreApi`'s reactive event stream.
-#[cfg(not(target_os = "android"))]
-fn emit_notify_event(
-    core: &Arc<Mutex<CoreApi>>,
-    watch_id: &str,
-    fallback_path: &str,
-    event: &Event,
-) {
-    let Some(change_kind) = map_notify_event_kind(event.kind) else {
-        return;
-    };
-    let target_path = event.paths.first().map_or_else(
-        || fallback_path.to_owned(),
-        |path| path.to_string_lossy().into_owned(),
-    );
-    if let Ok(mut guard) = core.lock() {
-        guard.emit_system_fs_changed(watch_id.to_owned(), target_path, change_kind.to_owned());
-    }
-}
-
 /// Extracts the display name of an entry path, falling back to the full path string for roots.
+#[cfg(not(target_os = "android"))]
 fn extract_entry_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.to_string_lossy().into_owned(),
@@ -595,6 +397,7 @@ fn extract_entry_name(path: &Path) -> String {
 }
 
 /// Extracts a lowercase file extension without leading dot (empty string for dotfiles or no dot).
+#[cfg(not(target_os = "android"))]
 fn extract_lowercase_extension(file_name: &str) -> String {
     let (_, extension_with_dot) = split_file_name_stem_extension(file_name);
     extension_with_dot
@@ -603,10 +406,8 @@ fn extract_lowercase_extension(file_name: &str) -> String {
 }
 
 /// Formats Unix rwx permission triplets (`rwxr-xr-x`).
-#[cfg(unix)]
-fn format_unix_permissions_text(metadata: &fs::Metadata) -> String {
-    use std::os::unix::fs::PermissionsExt;
-
+#[cfg(all(unix, not(target_os = "android")))]
+fn format_unix_permissions_text(metadata: &Metadata) -> String {
     let mode = metadata.permissions().mode();
     let bits = [
         (0o400, 'r'),
@@ -627,42 +428,25 @@ fn format_unix_permissions_text(metadata: &fs::Metadata) -> String {
 }
 
 /// Returns true when a regular file has any POSIX execute bit set.
-#[cfg(unix)]
-fn is_entry_executable(metadata: &fs::Metadata, is_dir_or_symlink: bool) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-
+#[cfg(all(unix, not(target_os = "android")))]
+fn is_entry_executable(metadata: &Metadata, is_dir_or_symlink: bool) -> bool {
     !is_dir_or_symlink && (metadata.permissions().mode() & 0o111) != 0
 }
 
 /// Returns false for POSIX executable bit checks on non-Unix targets.
-#[cfg(not(unix))]
-const fn is_entry_executable(_metadata: &fs::Metadata, _is_dir_or_symlink: bool) -> bool {
+#[cfg(all(not(unix), not(target_os = "android")))]
+const fn is_entry_executable(_metadata: &Metadata, _is_dir_or_symlink: bool) -> bool {
     false
 }
 
 /// Returns true when an entry is hidden according to platform conventions.
 #[cfg(windows)]
-fn is_entry_hidden(name: &str, metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+fn is_entry_hidden(name: &str, metadata: &Metadata) -> bool {
     name.starts_with('.') || (metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0
 }
 
 /// Returns true when an entry name starts with a dot on Unix platforms.
-#[cfg(not(windows))]
-fn is_entry_hidden(name: &str, _metadata: &fs::Metadata) -> bool {
+#[cfg(all(not(windows), not(target_os = "android")))]
+fn is_entry_hidden(name: &str, _metadata: &Metadata) -> bool {
     name.starts_with('.')
-}
-
-/// Translates `notify::EventKind` into canonical `core:fs:changed` change-kind tokens.
-#[cfg(not(target_os = "android"))]
-const fn map_notify_event_kind(kind: EventKind) -> Option<&'static str> {
-    match kind {
-        EventKind::Create(_) => Some("created"),
-        EventKind::Modify(_) => Some("modified"),
-        EventKind::Remove(_) => Some("deleted"),
-        EventKind::Any | EventKind::Other => Some("changed"),
-        EventKind::Access(_) => None,
-    }
 }

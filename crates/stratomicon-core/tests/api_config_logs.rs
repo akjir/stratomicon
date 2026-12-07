@@ -549,3 +549,30 @@ fn plugin_scoped_config_apis_enforce_core_module_ownership() {
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+#[test]
+fn config_document_exposes_active_options_directly_without_serialization() {
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    assert_eq!(
+        core.config_document().get_module_str("global", "language"),
+        Some("en")
+    );
+    assert_eq!(
+        core.config_document().get_module_i64("editor", "tab_width"),
+        Some(4)
+    );
+
+    let server_scope = ConfigScope::module("server").expect("server scope");
+    let _ = core
+        .set_config_option(
+            server_scope,
+            "allow_remote_vault_switch",
+            ConfigValue::Bool(true),
+        )
+        .expect("set server option");
+    assert_eq!(
+        core.config_document()
+            .get_module_bool("server", "allow_remote_vault_switch"),
+        Some(true)
+    );
+}

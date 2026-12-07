@@ -3,6 +3,7 @@
 
 //! Vault snapshots, external reconciliation outcomes, seeding, folder scanning, and validation helpers.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use stratomicon_library::rewrite_relative_path_prefix;
 use stratomicon_plugin::ActiveCoreVaultSeed;
 use stratomicon_ruleset::{
     check_ruleset, validate, CompileError, CompiledRegistry, EntityValidationStatus,
+    ValidationReport,
 };
 
 use crate::error::CoreError;
@@ -22,16 +24,16 @@ use crate::runtime::{
     INTERNAL_METADATA_DIRECTORY, NOM_EXTENSION,
 };
 use crate::storage::files::VaultFileEntry;
-use crate::storage::fs_util::write_utf8_atomically;
+use crate::storage::fs_util::{read_regular_file_bounded_utf8, write_utf8_atomically};
+
+/// Maximum number of non-hidden directories scanned inside a single vault.
+pub(super) const MAX_VAULT_FOLDERS: usize = 5_000;
 
 /// Fallback filename stem used when creating an entity with an empty or unsanitizable title.
 const DEFAULT_UNTITLED_STEM: &str = "Untitled";
 
 /// Maximum UTF-8 byte length for a filename stem derived from a requested entity title.
 const MAX_DERIVED_FILENAME_STEM_BYTES: usize = 200;
-
-/// Maximum number of non-hidden directories scanned inside a single vault.
-const MAX_VAULT_FOLDERS: usize = 5_000;
 
 /// High-level vault snapshot returned after opening or switching a vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -165,16 +167,16 @@ pub(super) fn discover_vault_folders(vault_root: &Path) -> Result<Vec<String>, C
     while let Some(directory) = pending.pop() {
         scan_dir_for_folders(vault_root, &directory, &mut pending, &mut discovered)?;
     }
-    discovered.sort();
+    discovered.sort_unstable();
     Ok(discovered)
 }
 
-/// Enforces Decision 4A on structured entity writes: rejects Layer 2 `Error` diagnostics when
-/// `entity_status == Matched`, while permitting `UnrecognizedEntity`, `MetaRuleset`, and `Warning`s.
+/// Enforces Decision 4A on structured entity writes: validates once, rejects Layer 2 `Error`
+/// diagnostics when `entity_status == Matched`, and returns the computed [`ValidationReport`].
 pub(super) fn enforce_structured_ruleset_validation(
     file: &FileNode,
     registry: &CompiledRegistry,
-) -> Result<(), CoreError> {
+) -> Result<ValidationReport, CoreError> {
     let report = validate(file, registry);
     if matches!(report.entity_status, EntityValidationStatus::Matched { .. }) && report.has_errors()
     {
@@ -182,20 +184,14 @@ pub(super) fn enforce_structured_ruleset_validation(
             detail: format_blocking_validation_detail(&report),
         });
     }
-    Ok(())
+    Ok(report)
 }
 
-/// Reads a bounded `.nom` file from disk enforcing [`MAX_FILE_BYTES`].
+/// Reads a bounded regular non-symlink `.nom` file from disk enforcing [`MAX_FILE_BYTES`].
 pub(super) fn read_bounded_nom_file(path: &Path) -> Result<String, CoreError> {
-    let metadata = fs::metadata(path)?;
-    let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-    if length > MAX_FILE_BYTES {
-        return Err(CoreError::NomFileTooLarge {
-            length,
-            max_length: MAX_FILE_BYTES,
-        });
-    }
-    Ok(fs::read_to_string(path)?)
+    read_regular_file_bounded_utf8(path, MAX_FILE_BYTES, |length, max_length| {
+        CoreError::NomFileTooLarge { length, max_length }
+    })
 }
 
 /// Removes a file from disk if present, ignoring `NotFound`.
@@ -205,6 +201,16 @@ pub(super) fn remove_file_if_exists(path: &Path) -> Result<(), CoreError> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(CoreError::Io(error)),
     }
+}
+
+/// Removes optional `SQLite` WAL/SHM sidecar files for `database_path`, ignoring `NotFound`.
+pub(super) fn remove_sqlite_sidecar_files(database_path: &Path) -> Result<(), CoreError> {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = OsString::from(database_path.as_os_str());
+        sidecar.push(suffix);
+        remove_file_if_exists(Path::new(&sidecar))?;
+    }
+    Ok(())
 }
 
 /// Validates and writes active Core plugin starter `.nom` seeds into an empty `vault_root`.
@@ -251,6 +257,32 @@ pub(super) fn write_file_atomically(target_path: &Path, content: &str) -> Result
     )
 }
 
+/// Validates and records one discovered folder path enforcing [`MAX_VAULT_FOLDERS`].
+fn record_discovered_folder(
+    vault_root: &Path,
+    entry_path: PathBuf,
+    pending: &mut Vec<PathBuf>,
+    discovered: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let Ok(relative) = entry_path.strip_prefix(vault_root) else {
+        return Ok(());
+    };
+    let Some(relative_str) = relative.to_str() else {
+        return Ok(());
+    };
+    let Ok(validated) = RelativeFolderPath::parse(relative_str) else {
+        return Ok(());
+    };
+    if discovered.len() >= MAX_VAULT_FOLDERS {
+        return Err(CoreError::VaultFileLimitExceeded {
+            max_files: MAX_VAULT_FOLDERS,
+        });
+    }
+    discovered.push(validated.as_str().to_owned());
+    pending.push(entry_path);
+    Ok(())
+}
+
 /// Scans one directory for any non-hidden `.nom` file, queueing subdirectories.
 fn scan_dir_for_any_nom(directory: &Path, pending: &mut Vec<PathBuf>) -> Result<bool, CoreError> {
     for entry_result in fs::read_dir(directory)? {
@@ -295,20 +327,7 @@ fn scan_dir_for_folders(
         if name_str.starts_with('.') {
             continue;
         }
-        let entry_path = entry.path();
-        if let Ok(relative) = entry_path.strip_prefix(vault_root) {
-            if let Some(relative_str) = relative.to_str() {
-                if let Ok(validated) = RelativeFolderPath::parse(relative_str) {
-                    if discovered.len() >= MAX_VAULT_FOLDERS {
-                        return Err(CoreError::VaultFileLimitExceeded {
-                            max_files: MAX_VAULT_FOLDERS,
-                        });
-                    }
-                    discovered.push(validated.as_str().to_owned());
-                    pending.push(entry_path);
-                }
-            }
-        }
+        record_discovered_folder(vault_root, entry.path(), pending, discovered)?;
     }
     Ok(())
 }

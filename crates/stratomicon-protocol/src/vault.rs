@@ -7,12 +7,11 @@ use std::net::SocketAddr;
 
 use serde::Serialize;
 use stratomicon_core::{
-    ConfigDocument, ConfigScope, RuntimeStatus, VaultEntry, VaultMutationResult,
-    VaultRegistrySnapshot, VaultSnapshot, DEFAULT_SERVER_BIND_ADDRESS,
+    ConfigDocument, RuntimeStatus, VaultEntry, VaultMutationResult, VaultRegistrySnapshot,
+    VaultSnapshot, DEFAULT_SERVER_BIND_ADDRESS,
 };
 
-use crate::entities::EntitySummaryDto;
-pub use crate::entities::IndexStatsDto;
+use crate::entities::{EntitySummaryDto, IndexStatsDto};
 use crate::files::VaultFileEntryDto;
 
 /// Serializable runtime status snapshot returned across IPC and HTTP boundaries.
@@ -197,13 +196,12 @@ pub fn build_server_status(
     mode: &'static str,
     supported: bool,
 ) -> ServerStatusDto {
-    let server_scope = ConfigScope::Module("server".to_owned());
     let bind_address = document
-        .get_str(&server_scope, "bind_address")
+        .get_module_str("server", "bind_address")
         .unwrap_or(DEFAULT_SERVER_BIND_ADDRESS)
         .to_owned();
     let mcp_enabled = document
-        .get_bool(&server_scope, "mcp_enabled")
+        .get_module_bool("server", "mcp_enabled")
         .unwrap_or(true);
 
     if !supported {
@@ -220,16 +218,16 @@ pub fn build_server_status(
     }
 
     let allow_remote_vault_switch = document
-        .get_bool(&server_scope, "allow_remote_vault_switch")
+        .get_module_bool("server", "allow_remote_vault_switch")
         .unwrap_or(false);
     let auto_start = document
-        .get_bool(&server_scope, "auto_start")
+        .get_module_bool("server", "auto_start")
         .unwrap_or(false);
-    let formatted_listen = listen_address.map(|addr| addr.to_string());
+    let formatted_listen = listen_address.map(|address| address.to_string());
     let mcp_url = if mcp_enabled {
         formatted_listen
             .as_deref()
-            .map(|addr| format!("http://{addr}/mcp"))
+            .map(|address| format!("http://{address}/mcp"))
     } else {
         None
     };
@@ -252,7 +250,7 @@ pub fn build_server_status(
 
 #[cfg(test)]
 mod tests {
-    use stratomicon_core::ConfigValue;
+    use stratomicon_core::{ConfigScope, ConfigValue};
 
     use super::*;
 

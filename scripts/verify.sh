@@ -43,6 +43,7 @@ python3 scripts/check-rules.py
 
 echo "[2/5] Checking Rust formatting..."
 cargo fmt --all -- --check
+cargo fmt --manifest-path plugins/core/pdf/wasm/Cargo.toml -- --check
 
 if [[ "$FAST_MODE" == "true" ]]; then
     echo "[3/5] Running frontend tests..."
@@ -52,11 +53,13 @@ if [[ "$FAST_MODE" == "true" ]]; then
     exit 0
 fi
 
-echo "[3/5] Running Clippy across workspace..."
+echo "[3/5] Running Clippy across workspace and plugin WASM crates..."
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path plugins/core/pdf/wasm/Cargo.toml --all-targets -- -D warnings
 
-echo "[4/5] Running Rust workspace tests..."
+echo "[4/5] Running Rust workspace and plugin WASM tests..."
 cargo test --workspace
+cargo test --manifest-path plugins/core/pdf/wasm/Cargo.toml
 
 echo "[5/5] Running frontend tests..."
 node --test tests/frontend/*.test.mjs

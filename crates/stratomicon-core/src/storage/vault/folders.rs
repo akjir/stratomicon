@@ -1,40 +1,66 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Vault folder lifecycle, directory/file listing, index rebuilds, and snapshots on [`VaultService`].
+//! Vault folder lifecycle, directory/file listing, atomic index rebuilds, and snapshots on [`VaultService`].
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use stratomicon_library::{compose_renamed_folder_relative_path, is_valid_folder_name};
 use stratomicon_ruleset::CompiledRegistry;
 
-use super::helpers::{
-    discover_vault_folders, remove_file_if_exists, validate_descendant_folder_paths, VaultSnapshot,
-};
-use super::service::VaultService;
 use crate::error::CoreError;
 use crate::nom::IndexStats;
 use crate::runtime::{RelativeFolderPath, INTERNAL_METADATA_DIRECTORY};
 use crate::storage::files::{
-    delete_contained_vault_folder, discover_vault_files, prepare_contained_folder_move,
-    prepare_contained_folder_rename, rename_directory_on_disk, DeletedFolder, RenamedFolder,
-    VaultFileEntry,
+    delete_contained_vault_folder, discover_vault_files, discover_vault_files_and_folders,
+    ensure_contained_target_parent, prepare_contained_folder_move, prepare_contained_folder_rename,
+    rename_directory_on_disk, DeletedFolder, RenamedFolder, VaultFileEntry,
 };
-use crate::storage::index::{EntityFilter, VaultIndex};
+use crate::storage::index::VaultIndex;
+
+use super::helpers::{
+    discover_vault_folders, remove_file_if_exists, remove_sqlite_sidecar_files,
+    validate_descendant_folder_paths, VaultSnapshot, MAX_VAULT_FOLDERS,
+};
+use super::service::VaultService;
+
+/// Monotonic sequence counter disambiguating staging `SQLite` rebuild filenames within a process.
+static REBUILD_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 impl VaultService {
-    /// Creates a new directory inside the open vault and returns the refreshed folder list.
+    /// Creates a new directory inside the open vault after rejecting symlinked ancestors and
+    /// returns the refreshed folder list.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the folder path is unsafe, already exists, or creation fails.
+    /// Returns [`CoreError`] when the folder path is unsafe, symlinked, already exists, or creation fails.
     pub fn create_folder(&mut self, raw_relative_path: &str) -> Result<Vec<String>, CoreError> {
         let folder_path = RelativeFolderPath::parse(raw_relative_path)?;
         let absolute_path = self.root_directory.join(folder_path.as_str());
-        if absolute_path.exists() {
+        if fs::symlink_metadata(&absolute_path).is_ok() {
             return Err(CoreError::TargetPathExists);
         }
-        fs::create_dir_all(&absolute_path)?;
+        ensure_contained_target_parent(
+            &self.canonical_root,
+            &self.root_directory,
+            folder_path.as_str(),
+        )
+        .map_err(map_folder_parent_error)?;
+        if let Err(error) = fs::create_dir(&absolute_path) {
+            if error.kind() == ErrorKind::AlreadyExists {
+                return Err(CoreError::TargetPathExists);
+            }
+            return Err(CoreError::Io(error));
+        }
+        let canonical_created = fs::canonicalize(&absolute_path)?;
+        if !canonical_created.starts_with(&self.canonical_root) || !canonical_created.is_dir() {
+            return Err(CoreError::InvalidRelativeFolderPath);
+        }
         self.list_folders()
     }
 
@@ -50,7 +76,12 @@ impl VaultService {
         recursive: bool,
     ) -> Result<DeletedFolder, CoreError> {
         let folder = RelativeFolderPath::parse(relative_path)?;
-        delete_contained_vault_folder(&self.root_directory, &folder, recursive)?;
+        delete_contained_vault_folder(
+            &self.canonical_root,
+            &self.root_directory,
+            &folder,
+            recursive,
+        )?;
         let deleted_entity_count = self.index.delete_entities_in_folder(folder.as_str())?;
         Ok(DeletedFolder {
             deleted_entity_count,
@@ -68,14 +99,22 @@ impl VaultService {
         discover_vault_folders(&self.root_directory)
     }
 
-    /// Lists all non-hidden regular files in the vault (including non-`.nom` files).
+    /// Lists all non-hidden regular files in the vault (including non-`.nom` files) with complete
+    /// indexed `.nom` entity metadata for vaults of any size.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when directory scanning or index lookup fails.
     pub fn list_vault_files(&self) -> Result<Vec<VaultFileEntry>, CoreError> {
-        let entities = self.index.list_entities(&EntityFilter::default())?;
-        discover_vault_files(&self.root_directory, &entities)
+        let metadata = self.index.list_entity_path_metadata()?;
+        let mut entity_meta_by_path = HashMap::with_capacity(metadata.len());
+        for entry in &metadata {
+            entity_meta_by_path.insert(
+                entry.relative_path.as_str(),
+                (entry.id.as_str(), entry.directive.as_str()),
+            );
+        }
+        discover_vault_files(&self.root_directory, &entity_meta_by_path)
     }
 
     /// Moves a vault folder to a new relative vault path, updating all indexed descendant `.nom` paths
@@ -92,8 +131,12 @@ impl VaultService {
     ) -> Result<RenamedFolder, CoreError> {
         let source_folder = RelativeFolderPath::parse(old_relative_path)?;
         let target_folder = RelativeFolderPath::parse(new_relative_path)?;
-        let resolved =
-            prepare_contained_folder_move(&self.root_directory, &source_folder, &target_folder)?;
+        let resolved = prepare_contained_folder_move(
+            &self.canonical_root,
+            &self.root_directory,
+            &source_folder,
+            &target_folder,
+        )?;
 
         if source_folder == target_folder {
             return Ok(RenamedFolder {
@@ -136,28 +179,53 @@ impl VaultService {
         })
     }
 
-    /// Deletes the `SQLite` database file and rebuilds it completely from canonical `.nom` files.
+    /// Rebuilds the disposable `SQLite` database completely in a staging file first and atomically
+    /// swaps it into place only after the rebuild succeeds, preserving the live index on failure.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if removing or rebuilding the index fails.
+    /// Returns [`CoreError`] if rebuilding or atomically replacing the index fails.
     pub fn rebuild_index(&mut self, registry: &CompiledRegistry) -> Result<IndexStats, CoreError> {
         let database_path = self.index.database_path().to_path_buf();
-        let placeholder_path = self
+        let sequence = REBUILD_STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let staging_path = self
             .root_directory
             .join(INTERNAL_METADATA_DIRECTORY)
-            .join("rebuild-staging.sqlite3");
+            .join(format!(
+                "rebuild-staging-{}-{sequence}.sqlite3",
+                process::id()
+            ));
+        cleanup_sqlite_files(&staging_path);
 
-        let staging_index = VaultIndex::open(placeholder_path.clone())?;
-        let previous_index = std::mem::replace(&mut self.index, staging_index);
+        let mut staging_index = VaultIndex::open(staging_path.clone())?;
+        let stats = match staging_index.rebuild_from_vault_directory(&self.root_directory, registry)
+        {
+            Ok(stats) => stats,
+            Err(error) => {
+                drop(staging_index);
+                cleanup_sqlite_files(&staging_path);
+                return Err(error);
+            }
+        };
+        if let Err(error) = staging_index.finalize_for_rename() {
+            cleanup_sqlite_files(&staging_path);
+            return Err(error);
+        }
+
+        let placeholder = VaultIndex::open_in_memory()?;
+        let previous_index = std::mem::replace(&mut self.index, placeholder);
         drop(previous_index);
 
-        remove_file_if_exists(&database_path)?;
-        let mut rebuilt_index = VaultIndex::open(database_path)?;
-        let stats = rebuilt_index.rebuild_from_vault_directory(&self.root_directory, registry)?;
-        let old_staging = std::mem::replace(&mut self.index, rebuilt_index);
-        drop(old_staging);
-        remove_file_if_exists(&placeholder_path)?;
+        let _ = remove_sqlite_sidecar_files(&database_path);
+        if let Err(rename_error) = fs::rename(&staging_path, &database_path) {
+            cleanup_sqlite_files(&staging_path);
+            if let Ok(restored) = VaultIndex::open(database_path) {
+                self.index = restored;
+            }
+            return Err(CoreError::Io(rename_error));
+        }
+
+        self.index = VaultIndex::open(database_path)?;
         Ok(stats)
     }
 
@@ -182,8 +250,12 @@ impl VaultService {
             .ok_or(CoreError::InvalidFolderName)?;
         let target_folder =
             RelativeFolderPath::parse(&target_raw).map_err(|_| CoreError::InvalidFolderName)?;
-        let resolved =
-            prepare_contained_folder_rename(&self.root_directory, &source_folder, &target_folder)?;
+        let resolved = prepare_contained_folder_rename(
+            &self.canonical_root,
+            &self.root_directory,
+            &source_folder,
+            &target_folder,
+        )?;
 
         if source_folder == target_folder {
             return Ok(RenamedFolder {
@@ -226,15 +298,26 @@ impl VaultService {
         })
     }
 
-    /// Returns a full list snapshot and index stats for the currently open vault.
+    /// Returns a complete untruncated snapshot and index stats for the currently open vault using
+    /// a single directory walk for files and folders.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if querying the index fails.
+    /// Returns [`CoreError`] if querying the index or scanning the vault fails.
     pub fn snapshot(&self) -> Result<VaultSnapshot, CoreError> {
-        let entities = self.index.list_entities(&EntityFilter::default())?;
-        let files = discover_vault_files(&self.root_directory, &entities)?;
-        let folders = self.list_folders()?;
+        let entities = self.index.list_all_entities()?;
+        let mut entity_meta_by_path = HashMap::with_capacity(entities.len());
+        for summary in &entities {
+            entity_meta_by_path.insert(
+                summary.relative_path.as_str(),
+                (summary.id.as_str(), summary.directive.as_str()),
+            );
+        }
+        let (files, folders) = discover_vault_files_and_folders(
+            &self.root_directory,
+            &entity_meta_by_path,
+            MAX_VAULT_FOLDERS,
+        )?;
         let stats = self.index.get_stats()?;
         Ok(VaultSnapshot {
             entities,
@@ -256,5 +339,19 @@ impl VaultService {
     ) -> Result<IndexStats, CoreError> {
         self.index
             .rebuild_from_vault_directory(&self.root_directory, registry)
+    }
+}
+
+/// Best-effort removes a staging `SQLite` file and its optional `-wal`/`-shm` sidecars.
+fn cleanup_sqlite_files(database_path: &Path) {
+    let _ = remove_file_if_exists(database_path);
+    let _ = remove_sqlite_sidecar_files(database_path);
+}
+
+/// Maps parent-directory containment errors from `ensure_contained_target_parent` into folder errors.
+fn map_folder_parent_error(error: CoreError) -> CoreError {
+    match error {
+        CoreError::InvalidRelativeVaultPath => CoreError::InvalidRelativeFolderPath,
+        other => other,
     }
 }

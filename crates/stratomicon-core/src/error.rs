@@ -232,119 +232,24 @@ impl CoreError {
     /// Returns a stable machine-readable error code for transport boundaries.
     #[must_use]
     pub const fn code(&self) -> &'static str {
-        match self {
-            Self::ConfigControlCharacter { .. } => "config_control_character",
-            Self::ConfigFileTooLarge { .. } => "config_file_too_large",
-            Self::ConfigInvalidEscape { .. } => "config_invalid_escape",
-            Self::ConfigInvalidKey => "config_invalid_key",
-            Self::ConfigInvalidScope => "config_invalid_scope",
-            Self::ConfigInvalidValue { .. } => "config_invalid_value",
-            Self::ConfigMaxOptionsExceeded { .. } => "config_max_options_exceeded",
-            Self::ConfigMaxScopesExceeded { .. } => "config_max_scopes_exceeded",
-            Self::ConfigScopeForbidden => "config_scope_forbidden",
-            Self::ConfigUnexpectedToken { .. } => "config_unexpected_token",
-            Self::ConfigUnterminatedString { .. } => "config_unterminated_string",
-            Self::ConfigValueTooLarge { .. } => "config_value_too_large",
-            Self::DuplicateEntityId => "duplicate_entity_id",
-            Self::EmptyVaultPath => "empty_vault_path",
-            Self::EntityDirectiveMismatch => "entity_directive_mismatch",
-            Self::EntityIdMismatch => "entity_id_mismatch",
-            Self::EntityNotFound => "entity_not_found",
-            Self::EventSubscriberLimitExceeded { .. } => "event_subscriber_limit_exceeded",
-            Self::FileNotFound => "file_not_found",
-            Self::FolderAlreadyExists => "folder_already_exists",
-            Self::FolderMoveIntoSelf => "folder_move_into_self",
-            Self::FolderNotEmpty => "folder_not_empty",
-            Self::FolderNotFound => "folder_not_found",
-            Self::IndexFailure(_) => "index_failure",
-            Self::InvalidFileHandlerSelection => "invalid_file_handler_selection",
-            Self::InvalidFolderName => "invalid_folder_name",
-            Self::InvalidIdentifier => "invalid_identifier",
-            Self::InvalidLogLevel => "invalid_log_level",
-            Self::InvalidLogSubsystem => "invalid_log_subsystem",
-            Self::InvalidRawTextPath => "invalid_raw_text_path",
-            Self::InvalidRelativeFolderPath => "invalid_relative_folder_path",
-            Self::InvalidRelativeNomPath => "invalid_relative_nom_path",
-            Self::InvalidRelativeVaultPath => "invalid_relative_vault_path",
-            Self::InvalidVaultName => "invalid_vault_name",
-            Self::InvalidVaultPathSegment => "invalid_vault_path_segment",
-            Self::Io(_) => "io_error",
-            Self::NomBase(error) => nom_base_code_str(error.code),
-            Self::NomFileTooLarge { .. } => "nom_file_too_large",
-            Self::NullByteInVaultPath => "null_byte_in_vault_path",
-            Self::Plugin(error) => error.code(),
-            Self::RawTextFileTooLarge { .. } => "raw_text_file_too_large",
-            Self::RawTextInvalidContent => "raw_text_invalid_content",
-            Self::SchemaValidationFailed { .. } => "schema_validation_failed",
-            Self::TargetPathExists => "target_path_exists",
-            Self::TargetPathIsFile => "target_path_is_file",
-            Self::UnsupportedFileHandlerExtension => "unsupported_file_handler_extension",
-            Self::VaultFileLimitExceeded { .. } => "vault_file_limit_exceeded",
-            Self::VaultLimitExceeded { .. } => "vault_limit_exceeded",
-            Self::VaultMoveIntoSelf => "vault_move_into_self",
-            Self::VaultNotFound => "vault_not_found",
-            Self::VaultNotOpen => "vault_not_open",
-            Self::VaultPathTooLong { .. } => "vault_path_too_long",
-        }
+        self.presentation().code
     }
 
     /// Returns a sanitized Sentence-case message safe to expose over IPC or HTTP.
     #[must_use]
     pub const fn public_message(&self) -> &'static str {
-        match self {
-            Self::ConfigControlCharacter { .. } => MSG_CONFIG_CONTROL_CHARACTER,
-            Self::ConfigFileTooLarge { .. } => MSG_CONFIG_FILE_TOO_LARGE,
-            Self::ConfigInvalidEscape { .. } => MSG_CONFIG_INVALID_ESCAPE,
-            Self::ConfigInvalidKey => MSG_CONFIG_INVALID_KEY,
-            Self::ConfigInvalidScope => MSG_CONFIG_INVALID_SCOPE,
-            Self::ConfigInvalidValue { .. } => "Configuration option has an invalid value.",
-            Self::ConfigMaxOptionsExceeded { .. } => MSG_CONFIG_MAX_OPTIONS,
-            Self::ConfigMaxScopesExceeded { .. } => MSG_CONFIG_MAX_SCOPES,
-            Self::ConfigScopeForbidden => MSG_CONFIG_SCOPE_FORBIDDEN,
-            Self::ConfigUnexpectedToken { .. } => MSG_CONFIG_UNEXPECTED_TOKEN,
-            Self::ConfigUnterminatedString { .. } => MSG_CONFIG_UNTERMINATED_STRING,
-            Self::ConfigValueTooLarge { .. } => MSG_CONFIG_VALUE_TOO_LARGE,
-            Self::DuplicateEntityId => "Vault contains duplicate entity IDs.",
-            Self::EmptyVaultPath => "Vault path must not be empty.",
-            Self::EntityDirectiveMismatch => "Entity directive must match the existing entity.",
-            Self::EntityIdMismatch => "Entity ID must match the active entity ID.",
-            Self::EntityNotFound => "Entity was not found.",
-            Self::EventSubscriberLimitExceeded { .. } => MSG_EVENT_SUBSCRIBER_LIMIT,
-            Self::FileNotFound => "Requested vault file was not found.",
-            Self::FolderAlreadyExists => "A folder with that name already exists in this location.",
-            Self::FolderMoveIntoSelf => "Folder cannot be moved inside itself.",
-            Self::FolderNotEmpty => "Folder is not empty.",
-            Self::FolderNotFound => "Requested vault folder was not found.",
-            Self::IndexFailure(_) => "SQLite index operation failed.",
-            Self::InvalidFileHandlerSelection => MSG_INVALID_FILE_HANDLER,
-            Self::InvalidFolderName => "Folder name must be a single valid folder name.",
-            Self::InvalidIdentifier => MSG_INVALID_IDENTIFIER,
-            Self::InvalidLogLevel => "Log level must be one of debug, info, warn, error, or crash.",
-            Self::InvalidLogSubsystem => "Log subsystem must be a valid core subsystem identifier.",
-            Self::InvalidRawTextPath => MSG_INVALID_RAW_TEXT_PATH,
-            Self::InvalidRelativeFolderPath => "Folder path must be a safe relative vault path.",
-            Self::InvalidRelativeNomPath => MSG_INVALID_RELATIVE_NOM_PATH,
-            Self::InvalidRelativeVaultPath => "File path must be a safe relative vault path.",
-            Self::InvalidVaultName => "Vault name must be a single valid folder name.",
-            Self::InvalidVaultPathSegment => "Vault path contains an invalid segment.",
-            Self::Io(_) => "Local vault file operation failed.",
-            Self::NomBase(error) => nom_base_public_message(error.code),
-            Self::NomFileTooLarge { .. } => "NOM file exceeds the maximum allowed size.",
-            Self::NullByteInVaultPath => "Vault path must not contain null bytes.",
-            Self::Plugin(error) => error.public_message(),
-            Self::RawTextFileTooLarge { .. } => "Raw text file exceeds the maximum allowed size.",
-            Self::RawTextInvalidContent => "Raw text content must not contain null bytes.",
-            Self::SchemaValidationFailed { .. } => "Entity failed active ruleset validation.",
-            Self::TargetPathExists => "Target file path already exists in the vault.",
-            Self::TargetPathIsFile => "A file with that name already exists in this location.",
-            Self::UnsupportedFileHandlerExtension => MSG_UNSUPPORTED_FILE_HANDLER_EXT,
-            Self::VaultFileLimitExceeded { .. } => MSG_VAULT_FILE_LIMIT,
-            Self::VaultLimitExceeded { .. } => MSG_VAULT_LIMIT,
-            Self::VaultMoveIntoSelf => "Vault cannot be moved inside itself.",
-            Self::VaultNotFound => "Requested vault was not found.",
-            Self::VaultNotOpen => "No vault is currently open.",
-            Self::VaultPathTooLong { .. } => "Vault path exceeds the maximum allowed length.",
+        self.presentation().message
+    }
+
+    /// Resolves the paired wire error code and sanitized message across domain groups.
+    const fn presentation(&self) -> ErrorPresentation {
+        if let Some(presentation) = config_error_presentation(self) {
+            return presentation;
         }
+        if let Some(presentation) = vault_and_file_error_presentation(self) {
+            return presentation;
+        }
+        entity_and_runtime_error_presentation(self)
     }
 }
 
@@ -358,15 +263,13 @@ impl Display for CoreError {
             | Self::ConfigUnterminatedString { line } => {
                 write!(formatter, "{} (line {line})", self.public_message())
             }
-            Self::NomBase(error) => {
-                write!(
-                    formatter,
-                    "{} (line {}, column {})",
-                    self.public_message(),
-                    error.line,
-                    error.column
-                )
-            }
+            Self::NomBase(error) => write!(
+                formatter,
+                "{} (line {}, column {})",
+                self.public_message(),
+                error.line,
+                error.column
+            ),
             Self::SchemaValidationFailed { detail } => {
                 write!(formatter, "{} ({detail})", self.public_message())
             }
@@ -391,40 +294,7 @@ impl Display for CoreError {
                 write!(formatter, "{} (max {limit})", self.public_message())
             }
             Self::Plugin(error) => Display::fmt(error, formatter),
-            Self::ConfigInvalidKey
-            | Self::ConfigInvalidScope
-            | Self::ConfigScopeForbidden
-            | Self::DuplicateEntityId
-            | Self::EmptyVaultPath
-            | Self::EntityDirectiveMismatch
-            | Self::EntityIdMismatch
-            | Self::EntityNotFound
-            | Self::FileNotFound
-            | Self::FolderAlreadyExists
-            | Self::FolderMoveIntoSelf
-            | Self::FolderNotEmpty
-            | Self::FolderNotFound
-            | Self::IndexFailure(_)
-            | Self::InvalidFileHandlerSelection
-            | Self::InvalidFolderName
-            | Self::InvalidIdentifier
-            | Self::InvalidLogLevel
-            | Self::InvalidLogSubsystem
-            | Self::InvalidRawTextPath
-            | Self::InvalidRelativeFolderPath
-            | Self::InvalidRelativeNomPath
-            | Self::InvalidRelativeVaultPath
-            | Self::InvalidVaultName
-            | Self::InvalidVaultPathSegment
-            | Self::Io(_)
-            | Self::NullByteInVaultPath
-            | Self::RawTextInvalidContent
-            | Self::TargetPathExists
-            | Self::TargetPathIsFile
-            | Self::UnsupportedFileHandlerExtension
-            | Self::VaultMoveIntoSelf
-            | Self::VaultNotFound
-            | Self::VaultNotOpen => formatter.write_str(self.public_message()),
+            _ => formatter.write_str(self.public_message()),
         }
     }
 }
@@ -436,54 +306,7 @@ impl Error for CoreError {
             Self::Io(source) => Some(source),
             Self::NomBase(source) => Some(source),
             Self::Plugin(source) => Some(source),
-            Self::ConfigControlCharacter { .. }
-            | Self::ConfigFileTooLarge { .. }
-            | Self::ConfigInvalidEscape { .. }
-            | Self::ConfigInvalidKey
-            | Self::ConfigInvalidScope
-            | Self::ConfigInvalidValue { .. }
-            | Self::ConfigMaxOptionsExceeded { .. }
-            | Self::ConfigMaxScopesExceeded { .. }
-            | Self::ConfigScopeForbidden
-            | Self::ConfigUnexpectedToken { .. }
-            | Self::ConfigUnterminatedString { .. }
-            | Self::ConfigValueTooLarge { .. }
-            | Self::DuplicateEntityId
-            | Self::EmptyVaultPath
-            | Self::EntityDirectiveMismatch
-            | Self::EntityIdMismatch
-            | Self::EntityNotFound
-            | Self::EventSubscriberLimitExceeded { .. }
-            | Self::FileNotFound
-            | Self::FolderAlreadyExists
-            | Self::FolderMoveIntoSelf
-            | Self::FolderNotEmpty
-            | Self::FolderNotFound
-            | Self::InvalidFileHandlerSelection
-            | Self::InvalidFolderName
-            | Self::InvalidIdentifier
-            | Self::InvalidLogLevel
-            | Self::InvalidLogSubsystem
-            | Self::InvalidRawTextPath
-            | Self::InvalidRelativeFolderPath
-            | Self::InvalidRelativeNomPath
-            | Self::InvalidRelativeVaultPath
-            | Self::InvalidVaultName
-            | Self::InvalidVaultPathSegment
-            | Self::NomFileTooLarge { .. }
-            | Self::NullByteInVaultPath
-            | Self::RawTextFileTooLarge { .. }
-            | Self::RawTextInvalidContent
-            | Self::SchemaValidationFailed { .. }
-            | Self::TargetPathExists
-            | Self::TargetPathIsFile
-            | Self::UnsupportedFileHandlerExtension
-            | Self::VaultFileLimitExceeded { .. }
-            | Self::VaultLimitExceeded { .. }
-            | Self::VaultMoveIntoSelf
-            | Self::VaultNotFound
-            | Self::VaultNotOpen
-            | Self::VaultPathTooLong { .. } => None,
+            _ => None,
         }
     }
 }
@@ -503,6 +326,130 @@ impl From<NomBaseError> for CoreError {
 impl From<PluginError> for CoreError {
     fn from(error: PluginError) -> Self {
         Self::Plugin(error)
+    }
+}
+
+/// Co-located wire error code and sanitized user-facing message for one [`CoreError`].
+#[derive(Clone, Copy)]
+struct ErrorPresentation {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl ErrorPresentation {
+    /// Constructs a static error presentation pair.
+    const fn new(code: &'static str, message: &'static str) -> Self {
+        Self { code, message }
+    }
+}
+
+/// Resolves wire metadata for `config.nom` validation and parsing errors.
+const fn config_error_presentation(error: &CoreError) -> Option<ErrorPresentation> {
+    let presentation = match error {
+        CoreError::ConfigControlCharacter { .. } => {
+            ErrorPresentation::new("config_control_character", MSG_CONFIG_CONTROL_CHARACTER)
+        }
+        CoreError::ConfigFileTooLarge { .. } => {
+            ErrorPresentation::new("config_file_too_large", MSG_CONFIG_FILE_TOO_LARGE)
+        }
+        CoreError::ConfigInvalidEscape { .. } => {
+            ErrorPresentation::new("config_invalid_escape", MSG_CONFIG_INVALID_ESCAPE)
+        }
+        CoreError::ConfigInvalidKey => {
+            ErrorPresentation::new("config_invalid_key", MSG_CONFIG_INVALID_KEY)
+        }
+        CoreError::ConfigInvalidScope => {
+            ErrorPresentation::new("config_invalid_scope", MSG_CONFIG_INVALID_SCOPE)
+        }
+        CoreError::ConfigInvalidValue { .. } => ErrorPresentation::new(
+            "config_invalid_value",
+            "Configuration option has an invalid value.",
+        ),
+        CoreError::ConfigMaxOptionsExceeded { .. } => {
+            ErrorPresentation::new("config_max_options_exceeded", MSG_CONFIG_MAX_OPTIONS)
+        }
+        CoreError::ConfigMaxScopesExceeded { .. } => {
+            ErrorPresentation::new("config_max_scopes_exceeded", MSG_CONFIG_MAX_SCOPES)
+        }
+        CoreError::ConfigScopeForbidden => {
+            ErrorPresentation::new("config_scope_forbidden", MSG_CONFIG_SCOPE_FORBIDDEN)
+        }
+        CoreError::ConfigUnexpectedToken { .. } => {
+            ErrorPresentation::new("config_unexpected_token", MSG_CONFIG_UNEXPECTED_TOKEN)
+        }
+        CoreError::ConfigUnterminatedString { .. } => {
+            ErrorPresentation::new("config_unterminated_string", MSG_CONFIG_UNTERMINATED_STRING)
+        }
+        CoreError::ConfigValueTooLarge { .. } => {
+            ErrorPresentation::new("config_value_too_large", MSG_CONFIG_VALUE_TOO_LARGE)
+        }
+        _ => return None,
+    };
+    Some(presentation)
+}
+
+/// Resolves wire metadata for entity, ruleset, logging, plugin, and runtime errors.
+const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresentation {
+    match error {
+        CoreError::DuplicateEntityId => ErrorPresentation::new(
+            "duplicate_entity_id",
+            "Vault contains duplicate entity IDs.",
+        ),
+        CoreError::EntityDirectiveMismatch => ErrorPresentation::new(
+            "entity_directive_mismatch",
+            "Entity directive must match the existing entity.",
+        ),
+        CoreError::EntityIdMismatch => ErrorPresentation::new(
+            "entity_id_mismatch",
+            "Entity ID must match the active entity ID.",
+        ),
+        CoreError::EntityNotFound => {
+            ErrorPresentation::new("entity_not_found", "Entity was not found.")
+        }
+        CoreError::EventSubscriberLimitExceeded { .. } => ErrorPresentation::new(
+            "event_subscriber_limit_exceeded",
+            MSG_EVENT_SUBSCRIBER_LIMIT,
+        ),
+        CoreError::IndexFailure(_) => {
+            ErrorPresentation::new("index_failure", "SQLite index operation failed.")
+        }
+        CoreError::InvalidFileHandlerSelection => {
+            ErrorPresentation::new("invalid_file_handler_selection", MSG_INVALID_FILE_HANDLER)
+        }
+        CoreError::InvalidIdentifier => {
+            ErrorPresentation::new("invalid_identifier", MSG_INVALID_IDENTIFIER)
+        }
+        CoreError::InvalidLogLevel => ErrorPresentation::new(
+            "invalid_log_level",
+            "Log level must be one of debug, info, warn, error, or crash.",
+        ),
+        CoreError::InvalidLogSubsystem => ErrorPresentation::new(
+            "invalid_log_subsystem",
+            "Log subsystem must be a valid core subsystem identifier.",
+        ),
+        CoreError::Io(_) => {
+            ErrorPresentation::new("io_error", "Local vault file operation failed.")
+        }
+        CoreError::NomBase(nom_error) => ErrorPresentation::new(
+            nom_base_code_str(nom_error.code),
+            nom_base_public_message(nom_error.code),
+        ),
+        CoreError::NomFileTooLarge { .. } => ErrorPresentation::new(
+            "nom_file_too_large",
+            "NOM file exceeds the maximum allowed size.",
+        ),
+        CoreError::Plugin(plugin_error) => {
+            ErrorPresentation::new(plugin_error.code(), plugin_error.public_message())
+        }
+        CoreError::SchemaValidationFailed { .. } => ErrorPresentation::new(
+            "schema_validation_failed",
+            "Entity failed active ruleset validation.",
+        ),
+        CoreError::UnsupportedFileHandlerExtension => ErrorPresentation::new(
+            "unsupported_file_handler_extension",
+            MSG_UNSUPPORTED_FILE_HANDLER_EXT,
+        ),
+        _ => ErrorPresentation::new("internal_core_error", "Core operation failed."),
     }
 }
 
@@ -552,6 +499,100 @@ const fn nom_base_public_message(code: NomBaseErrorCode) -> &'static str {
     }
 }
 
+/// Resolves wire metadata for vault, folder, file, path, and raw-text errors.
+const fn vault_and_file_error_presentation(error: &CoreError) -> Option<ErrorPresentation> {
+    let presentation = match error {
+        CoreError::EmptyVaultPath => {
+            ErrorPresentation::new("empty_vault_path", "Vault path must not be empty.")
+        }
+        CoreError::FileNotFound => {
+            ErrorPresentation::new("file_not_found", "Requested vault file was not found.")
+        }
+        CoreError::FolderAlreadyExists => ErrorPresentation::new(
+            "folder_already_exists",
+            "A folder with that name already exists in this location.",
+        ),
+        CoreError::FolderMoveIntoSelf => ErrorPresentation::new(
+            "folder_move_into_self",
+            "Folder cannot be moved inside itself.",
+        ),
+        CoreError::FolderNotEmpty => {
+            ErrorPresentation::new("folder_not_empty", "Folder is not empty.")
+        }
+        CoreError::FolderNotFound => {
+            ErrorPresentation::new("folder_not_found", "Requested vault folder was not found.")
+        }
+        CoreError::InvalidFolderName => ErrorPresentation::new(
+            "invalid_folder_name",
+            "Folder name must be a single valid folder name.",
+        ),
+        CoreError::InvalidRawTextPath => {
+            ErrorPresentation::new("invalid_raw_text_path", MSG_INVALID_RAW_TEXT_PATH)
+        }
+        CoreError::InvalidRelativeFolderPath => ErrorPresentation::new(
+            "invalid_relative_folder_path",
+            "Folder path must be a safe relative vault path.",
+        ),
+        CoreError::InvalidRelativeNomPath => {
+            ErrorPresentation::new("invalid_relative_nom_path", MSG_INVALID_RELATIVE_NOM_PATH)
+        }
+        CoreError::InvalidRelativeVaultPath => ErrorPresentation::new(
+            "invalid_relative_vault_path",
+            "File path must be a safe relative vault path.",
+        ),
+        CoreError::InvalidVaultName => ErrorPresentation::new(
+            "invalid_vault_name",
+            "Vault name must be a single valid folder name.",
+        ),
+        CoreError::InvalidVaultPathSegment => ErrorPresentation::new(
+            "invalid_vault_path_segment",
+            "Vault path contains an invalid segment.",
+        ),
+        CoreError::NullByteInVaultPath => ErrorPresentation::new(
+            "null_byte_in_vault_path",
+            "Vault path must not contain null bytes.",
+        ),
+        CoreError::RawTextFileTooLarge { .. } => ErrorPresentation::new(
+            "raw_text_file_too_large",
+            "Raw text file exceeds the maximum allowed size.",
+        ),
+        CoreError::RawTextInvalidContent => ErrorPresentation::new(
+            "raw_text_invalid_content",
+            "Raw text content must not contain null bytes.",
+        ),
+        CoreError::TargetPathExists => ErrorPresentation::new(
+            "target_path_exists",
+            "Target file path already exists in the vault.",
+        ),
+        CoreError::TargetPathIsFile => ErrorPresentation::new(
+            "target_path_is_file",
+            "A file with that name already exists in this location.",
+        ),
+        CoreError::VaultFileLimitExceeded { .. } => {
+            ErrorPresentation::new("vault_file_limit_exceeded", MSG_VAULT_FILE_LIMIT)
+        }
+        CoreError::VaultLimitExceeded { .. } => {
+            ErrorPresentation::new("vault_limit_exceeded", MSG_VAULT_LIMIT)
+        }
+        CoreError::VaultMoveIntoSelf => ErrorPresentation::new(
+            "vault_move_into_self",
+            "Vault cannot be moved inside itself.",
+        ),
+        CoreError::VaultNotFound => {
+            ErrorPresentation::new("vault_not_found", "Requested vault was not found.")
+        }
+        CoreError::VaultNotOpen => {
+            ErrorPresentation::new("vault_not_open", "No vault is currently open.")
+        }
+        CoreError::VaultPathTooLong { .. } => ErrorPresentation::new(
+            "vault_path_too_long",
+            "Vault path exceeds the maximum allowed length.",
+        ),
+        _ => return None,
+    };
+    Some(presentation)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
@@ -574,6 +615,227 @@ mod tests {
                 error.to_string().contains(error.public_message()),
                 "display must include public message for {error:?}"
             );
+        }
+    }
+
+    fn expected_code_exhaustive(error: &CoreError) -> &'static str {
+        match error {
+            CoreError::ConfigControlCharacter { .. } => "config_control_character",
+            CoreError::ConfigFileTooLarge { .. } => "config_file_too_large",
+            CoreError::ConfigInvalidEscape { .. } => "config_invalid_escape",
+            CoreError::ConfigInvalidKey => "config_invalid_key",
+            CoreError::ConfigInvalidScope => "config_invalid_scope",
+            CoreError::ConfigInvalidValue { .. } => "config_invalid_value",
+            CoreError::ConfigMaxOptionsExceeded { .. } => "config_max_options_exceeded",
+            CoreError::ConfigMaxScopesExceeded { .. } => "config_max_scopes_exceeded",
+            CoreError::ConfigScopeForbidden => "config_scope_forbidden",
+            CoreError::ConfigUnexpectedToken { .. } => "config_unexpected_token",
+            CoreError::ConfigUnterminatedString { .. } => "config_unterminated_string",
+            CoreError::ConfigValueTooLarge { .. } => "config_value_too_large",
+            CoreError::DuplicateEntityId => "duplicate_entity_id",
+            CoreError::EmptyVaultPath => "empty_vault_path",
+            CoreError::EntityDirectiveMismatch => "entity_directive_mismatch",
+            CoreError::EntityIdMismatch => "entity_id_mismatch",
+            CoreError::EntityNotFound => "entity_not_found",
+            CoreError::EventSubscriberLimitExceeded { .. } => "event_subscriber_limit_exceeded",
+            CoreError::FileNotFound => "file_not_found",
+            CoreError::FolderAlreadyExists => "folder_already_exists",
+            CoreError::FolderMoveIntoSelf => "folder_move_into_self",
+            CoreError::FolderNotEmpty => "folder_not_empty",
+            CoreError::FolderNotFound => "folder_not_found",
+            CoreError::IndexFailure(_) => "index_failure",
+            CoreError::InvalidFileHandlerSelection => "invalid_file_handler_selection",
+            CoreError::InvalidFolderName => "invalid_folder_name",
+            CoreError::InvalidIdentifier => "invalid_identifier",
+            CoreError::InvalidLogLevel => "invalid_log_level",
+            CoreError::InvalidLogSubsystem => "invalid_log_subsystem",
+            CoreError::InvalidRawTextPath => "invalid_raw_text_path",
+            CoreError::InvalidRelativeFolderPath => "invalid_relative_folder_path",
+            CoreError::InvalidRelativeNomPath => "invalid_relative_nom_path",
+            CoreError::InvalidRelativeVaultPath => "invalid_relative_vault_path",
+            CoreError::InvalidVaultName => "invalid_vault_name",
+            CoreError::InvalidVaultPathSegment => "invalid_vault_path_segment",
+            CoreError::Io(_) => "io_error",
+            CoreError::NomBase(nom_error) => nom_base_code_str(nom_error.code),
+            CoreError::NomFileTooLarge { .. } => "nom_file_too_large",
+            CoreError::NullByteInVaultPath => "null_byte_in_vault_path",
+            CoreError::Plugin(plugin_error) => plugin_error.code(),
+            CoreError::RawTextFileTooLarge { .. } => "raw_text_file_too_large",
+            CoreError::RawTextInvalidContent => "raw_text_invalid_content",
+            CoreError::SchemaValidationFailed { .. } => "schema_validation_failed",
+            CoreError::TargetPathExists => "target_path_exists",
+            CoreError::TargetPathIsFile => "target_path_is_file",
+            CoreError::UnsupportedFileHandlerExtension => "unsupported_file_handler_extension",
+            CoreError::VaultFileLimitExceeded { .. } => "vault_file_limit_exceeded",
+            CoreError::VaultLimitExceeded { .. } => "vault_limit_exceeded",
+            CoreError::VaultMoveIntoSelf => "vault_move_into_self",
+            CoreError::VaultNotFound => "vault_not_found",
+            CoreError::VaultNotOpen => "vault_not_open",
+            CoreError::VaultPathTooLong { .. } => "vault_path_too_long",
+        }
+    }
+
+    fn expected_message_exhaustive(error: &CoreError) -> &'static str {
+        match error {
+            CoreError::ConfigControlCharacter { .. } => MSG_CONFIG_CONTROL_CHARACTER,
+            CoreError::ConfigFileTooLarge { .. } => MSG_CONFIG_FILE_TOO_LARGE,
+            CoreError::ConfigInvalidEscape { .. } => MSG_CONFIG_INVALID_ESCAPE,
+            CoreError::ConfigInvalidKey => MSG_CONFIG_INVALID_KEY,
+            CoreError::ConfigInvalidScope => MSG_CONFIG_INVALID_SCOPE,
+            CoreError::ConfigInvalidValue { .. } => "Configuration option has an invalid value.",
+            CoreError::ConfigMaxOptionsExceeded { .. } => MSG_CONFIG_MAX_OPTIONS,
+            CoreError::ConfigMaxScopesExceeded { .. } => MSG_CONFIG_MAX_SCOPES,
+            CoreError::ConfigScopeForbidden => MSG_CONFIG_SCOPE_FORBIDDEN,
+            CoreError::ConfigUnexpectedToken { .. } => MSG_CONFIG_UNEXPECTED_TOKEN,
+            CoreError::ConfigUnterminatedString { .. } => MSG_CONFIG_UNTERMINATED_STRING,
+            CoreError::ConfigValueTooLarge { .. } => MSG_CONFIG_VALUE_TOO_LARGE,
+            CoreError::DuplicateEntityId => "Vault contains duplicate entity IDs.",
+            CoreError::EmptyVaultPath => "Vault path must not be empty.",
+            CoreError::EntityDirectiveMismatch => {
+                "Entity directive must match the existing entity."
+            }
+            CoreError::EntityIdMismatch => "Entity ID must match the active entity ID.",
+            CoreError::EntityNotFound => "Entity was not found.",
+            CoreError::EventSubscriberLimitExceeded { .. } => MSG_EVENT_SUBSCRIBER_LIMIT,
+            CoreError::FileNotFound => "Requested vault file was not found.",
+            CoreError::FolderAlreadyExists => {
+                "A folder with that name already exists in this location."
+            }
+            CoreError::FolderMoveIntoSelf => "Folder cannot be moved inside itself.",
+            CoreError::FolderNotEmpty => "Folder is not empty.",
+            CoreError::FolderNotFound => "Requested vault folder was not found.",
+            CoreError::IndexFailure(_) => "SQLite index operation failed.",
+            CoreError::InvalidFileHandlerSelection => MSG_INVALID_FILE_HANDLER,
+            CoreError::InvalidFolderName => "Folder name must be a single valid folder name.",
+            CoreError::InvalidIdentifier => MSG_INVALID_IDENTIFIER,
+            CoreError::InvalidLogLevel => {
+                "Log level must be one of debug, info, warn, error, or crash."
+            }
+            CoreError::InvalidLogSubsystem => {
+                "Log subsystem must be a valid core subsystem identifier."
+            }
+            CoreError::InvalidRawTextPath => MSG_INVALID_RAW_TEXT_PATH,
+            CoreError::InvalidRelativeFolderPath => {
+                "Folder path must be a safe relative vault path."
+            }
+            CoreError::InvalidRelativeNomPath => MSG_INVALID_RELATIVE_NOM_PATH,
+            CoreError::InvalidRelativeVaultPath => "File path must be a safe relative vault path.",
+            CoreError::InvalidVaultName => "Vault name must be a single valid folder name.",
+            CoreError::InvalidVaultPathSegment => "Vault path contains an invalid segment.",
+            CoreError::Io(_) => "Local vault file operation failed.",
+            CoreError::NomBase(nom_error) => nom_base_public_message(nom_error.code),
+            CoreError::NomFileTooLarge { .. } => "NOM file exceeds the maximum allowed size.",
+            CoreError::NullByteInVaultPath => "Vault path must not contain null bytes.",
+            CoreError::Plugin(plugin_error) => plugin_error.public_message(),
+            CoreError::RawTextFileTooLarge { .. } => {
+                "Raw text file exceeds the maximum allowed size."
+            }
+            CoreError::RawTextInvalidContent => "Raw text content must not contain null bytes.",
+            CoreError::SchemaValidationFailed { .. } => "Entity failed active ruleset validation.",
+            CoreError::TargetPathExists => "Target file path already exists in the vault.",
+            CoreError::TargetPathIsFile => "A file with that name already exists in this location.",
+            CoreError::UnsupportedFileHandlerExtension => MSG_UNSUPPORTED_FILE_HANDLER_EXT,
+            CoreError::VaultFileLimitExceeded { .. } => MSG_VAULT_FILE_LIMIT,
+            CoreError::VaultLimitExceeded { .. } => MSG_VAULT_LIMIT,
+            CoreError::VaultMoveIntoSelf => "Vault cannot be moved inside itself.",
+            CoreError::VaultNotFound => "Requested vault was not found.",
+            CoreError::VaultNotOpen => "No vault is currently open.",
+            CoreError::VaultPathTooLong { .. } => "Vault path exceeds the maximum allowed length.",
+        }
+    }
+
+    #[test]
+    fn all_core_error_variants_map_to_expected_codes_and_messages_without_fallback() {
+        let all_variants = vec![
+            CoreError::ConfigControlCharacter { line: 2 },
+            CoreError::ConfigFileTooLarge {
+                length: 300_000,
+                max_length: 262_144,
+            },
+            CoreError::ConfigInvalidEscape { line: 3 },
+            CoreError::ConfigInvalidKey,
+            CoreError::ConfigInvalidScope,
+            CoreError::ConfigInvalidValue { line: 4 },
+            CoreError::ConfigMaxOptionsExceeded { max_options: 128 },
+            CoreError::ConfigMaxScopesExceeded { max_scopes: 128 },
+            CoreError::ConfigScopeForbidden,
+            CoreError::ConfigUnexpectedToken { line: 5 },
+            CoreError::ConfigUnterminatedString { line: 6 },
+            CoreError::ConfigValueTooLarge {
+                length: 5_000,
+                max_length: 4_096,
+            },
+            CoreError::DuplicateEntityId,
+            CoreError::EmptyVaultPath,
+            CoreError::EntityDirectiveMismatch,
+            CoreError::EntityIdMismatch,
+            CoreError::EntityNotFound,
+            CoreError::EventSubscriberLimitExceeded {
+                max_subscribers: 64,
+            },
+            CoreError::FileNotFound,
+            CoreError::FolderAlreadyExists,
+            CoreError::FolderMoveIntoSelf,
+            CoreError::FolderNotEmpty,
+            CoreError::FolderNotFound,
+            CoreError::IndexFailure(Box::new(IoError::other("raw sql text"))),
+            CoreError::InvalidFileHandlerSelection,
+            CoreError::InvalidFolderName,
+            CoreError::InvalidIdentifier,
+            CoreError::InvalidLogLevel,
+            CoreError::InvalidLogSubsystem,
+            CoreError::InvalidRawTextPath,
+            CoreError::InvalidRelativeFolderPath,
+            CoreError::InvalidRelativeNomPath,
+            CoreError::InvalidRelativeVaultPath,
+            CoreError::InvalidVaultName,
+            CoreError::InvalidVaultPathSegment,
+            CoreError::Io(IoError::new(ErrorKind::NotFound, "/secret/path")),
+            CoreError::NomBase(NomBaseError::new(
+                NomBaseErrorCode::MissingVersionHeader,
+                1,
+                1,
+            )),
+            CoreError::NomFileTooLarge {
+                length: 5_000_000,
+                max_length: 4_194_304,
+            },
+            CoreError::NullByteInVaultPath,
+            CoreError::Plugin(PluginError::PluginNotFound),
+            CoreError::RawTextFileTooLarge {
+                length: 2_000_000,
+                max_length: 1_048_576,
+            },
+            CoreError::RawTextInvalidContent,
+            CoreError::SchemaValidationFailed {
+                detail: "MissingRequiredField at line 3".to_owned(),
+            },
+            CoreError::TargetPathExists,
+            CoreError::TargetPathIsFile,
+            CoreError::UnsupportedFileHandlerExtension,
+            CoreError::VaultFileLimitExceeded { max_files: 10_000 },
+            CoreError::VaultLimitExceeded { max_vaults: 64 },
+            CoreError::VaultMoveIntoSelf,
+            CoreError::VaultNotFound,
+            CoreError::VaultNotOpen,
+            CoreError::VaultPathTooLong {
+                length: 5_000,
+                max_length: 4_096,
+            },
+        ];
+
+        for variant in &all_variants {
+            assert_eq!(
+                variant.code(),
+                expected_code_exhaustive(variant),
+                "code mismatch for {variant:?}"
+            );
+            assert_eq!(
+                variant.public_message(),
+                expected_message_exhaustive(variant),
+                "message mismatch for {variant:?}"
+            );
+            assert_ne!(variant.code(), "internal_core_error");
         }
     }
 

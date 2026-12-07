@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::types::{PluginManifest, PluginOrigin, PluginPermission, WasmMode};
 
-/// Default maximum input payload passed into a WASM invocation (8 MiB).
-pub const DEFAULT_WASM_MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
-
 /// Default deterministic instruction fuel budget per WASM call.
 pub const DEFAULT_WASM_MAX_FUEL: u64 = 5_000_000;
+
+/// Default maximum input payload passed into a WASM invocation (8 MiB).
+pub const DEFAULT_WASM_MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default maximum guest linear memory allocation (16 MiB).
 pub const DEFAULT_WASM_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
@@ -479,7 +479,7 @@ pub fn classify_risk_metadata(
         (
             RiskLevel::High,
             "opaque_wasm_and_host_access",
-            "High (WASM + Host)",
+            "High (WASM + host)",
         )
     } else if has_wasm {
         (RiskLevel::High, "opaque_wasm", "High (WASM)")
@@ -515,8 +515,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::manifest::parse_plugin_manifest;
+
+    use super::*;
 
     #[test]
     fn risk_classification_distinguishes_declarative_script_and_opaque_wasm() {
@@ -687,5 +688,33 @@ plugin 4fIlEsEx01 2026-12-06T00:00:00Z {
         assert!(policy
             .approved_host_permissions_for("stratomicon-files")
             .is_empty());
+
+        let combined_manifest = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 4cOmBiNe01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id combined-risk
+    name "Combined risk"
+    version 0.1.0
+    origin external
+    permissions system_fs:read wasm:execute
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "combined.wasm"
+        mode optional
+    }
+}
+"#,
+        )
+        .expect("combined manifest must parse");
+        assert_eq!(
+            classify_risk_metadata(&combined_manifest),
+            (
+                RiskLevel::High,
+                "opaque_wasm_and_host_access",
+                "High (WASM + host)"
+            )
+        );
     }
 }

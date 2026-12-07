@@ -19,4 +19,6 @@ pub use self::types::{
 };
 
 pub(crate) use self::store::ConfigStore;
-pub(crate) use self::types::{NomFormatOptions, StoredPluginPolicy, StoredVaultRecord};
+pub(crate) use self::types::{
+    config_section_to_json, NomFormatOptions, StoredPluginPolicy, StoredVaultRecord,
+};

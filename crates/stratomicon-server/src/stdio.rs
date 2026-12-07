@@ -3,17 +3,38 @@
 
 //! Bounded newline-delimited JSON-RPC 2.0 stdio transport for MCP clients.
 
+use std::io::ErrorKind;
+use std::mem;
+
+use serde_json::Value as JsonValue;
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::error::{ServerError, JSONRPC_INVALID_REQUEST};
 use crate::mcp::{handle_mcp_raw_message, jsonrpc_error, McpOutcome, MAX_MCP_MESSAGE_BYTES};
-use crate::state::ServerState;
+use crate::state::{run_blocking, ServerState};
+
+/// Initial and steady-state capacity retained by the reusable stdio line scratch buffer.
+const INITIAL_STDIO_LINE_CAPACITY: usize = 4096;
+
+/// Outcome of reading one newline-delimited frame under [`MAX_MCP_MESSAGE_BYTES`].
+enum BoundedLine {
+    Eof,
+    Line,
+    Oversized,
+}
+
+/// Outcome of processing one stdio frame and flushing any JSON-RPC response line.
+enum LoopStep {
+    Continue,
+    Stop,
+}
 
 /// Processes newline-delimited JSON-RPC 2.0 MCP messages from `reader` and writes replies to `writer`.
 ///
 /// # Errors
 ///
-/// Returns [`ServerError`] when reading or writing the underlying streams fails.
+/// Returns [`ServerError`] when reading or writing the underlying streams fails with an error
+/// other than a clean downstream `BrokenPipe`.
 pub async fn run_stdio_loop<R, W>(
     state: &ServerState,
     mut reader: R,
@@ -23,29 +44,14 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut line_buffer = Vec::with_capacity(4096);
+    let mut line_buffer = Vec::with_capacity(INITIAL_STDIO_LINE_CAPACITY);
     loop {
         line_buffer.clear();
-        match read_bounded_line(&mut reader, &mut line_buffer).await? {
-            BoundedLine::Eof => return Ok(()),
-            BoundedLine::Oversized => {
-                let error_payload = jsonrpc_error(
-                    &serde_json::Value::Null,
-                    JSONRPC_INVALID_REQUEST,
-                    "MCP message exceeds maximum permitted byte size.",
-                );
-                write_json_line(&mut writer, &error_payload).await?;
-            }
-            BoundedLine::Line => {
-                if line_buffer.iter().all(u8::is_ascii_whitespace) {
-                    continue;
-                }
-                if let McpOutcome::Response { payload, .. } =
-                    handle_mcp_raw_message(state, &line_buffer)
-                {
-                    write_json_line(&mut writer, &payload).await?;
-                }
-            }
+        let line_kind = read_bounded_line(&mut reader, &mut line_buffer).await?;
+        let step = process_bounded_line(state, line_kind, &mut line_buffer, &mut writer).await?;
+        shrink_line_buffer(&mut line_buffer);
+        if matches!(step, LoopStep::Stop) {
+            return Ok(());
         }
     }
 }
@@ -62,21 +68,54 @@ pub async fn run_stdio_server(state: ServerState) -> Result<(), ServerError> {
     run_stdio_loop(&state, stdin, stdout).await
 }
 
-/// Outcome of reading one newline-delimited frame under [`MAX_MCP_MESSAGE_BYTES`].
-enum BoundedLine {
-    Eof,
-    Line,
-    Oversized,
-}
-
 /// Resolves end-of-stream state after reading zero bytes from `fill_buf`.
-fn finish_eof(output: &[u8], oversized: bool) -> BoundedLine {
+const fn finish_eof(output: &[u8], oversized: bool) -> BoundedLine {
     if oversized {
         BoundedLine::Oversized
     } else if output.is_empty() {
         BoundedLine::Eof
     } else {
         BoundedLine::Line
+    }
+}
+
+/// Dispatches one bounded stdio frame via the blocking pool and writes any reply line.
+async fn process_bounded_line<W>(
+    state: &ServerState,
+    line_kind: BoundedLine,
+    line_buffer: &mut Vec<u8>,
+    writer: &mut W,
+) -> Result<LoopStep, ServerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    match line_kind {
+        BoundedLine::Eof => Ok(LoopStep::Stop),
+        BoundedLine::Oversized => {
+            let error_payload = jsonrpc_error(
+                JsonValue::Null,
+                JSONRPC_INVALID_REQUEST,
+                "MCP message exceeds maximum permitted byte size.",
+            );
+            write_json_line(writer, &error_payload).await
+        }
+        BoundedLine::Line => {
+            if line_buffer.iter().all(u8::is_ascii_whitespace) {
+                return Ok(LoopStep::Continue);
+            }
+            let payload_bytes = mem::take(line_buffer);
+            let cloned_state = state.clone();
+            let (outcome, returned_buffer) = run_blocking(move || {
+                let outcome = handle_mcp_raw_message(&cloned_state, &payload_bytes);
+                Ok((outcome, payload_bytes))
+            })
+            .await?;
+            *line_buffer = returned_buffer;
+            match outcome {
+                McpOutcome::NoResponse => Ok(LoopStep::Continue),
+                McpOutcome::Response { payload, .. } => write_json_line(writer, &payload).await,
+            }
+        }
     }
 }
 
@@ -113,7 +152,7 @@ fn scan_chunk_for_newline(
     oversized: &mut bool,
 ) -> (usize, bool) {
     let (slice, consumed, found_newline) = match chunk.iter().position(|&byte| byte == b'\n') {
-        Some(position) => (&chunk[..position], position + 1, true),
+        Some(position) => (chunk.get(..position).unwrap_or(chunk), position + 1, true),
         None => (chunk, chunk.len(), false),
     };
 
@@ -130,23 +169,73 @@ fn scan_chunk_for_newline(
     (consumed, found_newline)
 }
 
-/// Serializes `payload` as one compact JSON line followed by `\n` and flushes immediately.
-async fn write_json_line<W>(writer: &mut W, payload: &serde_json::Value) -> Result<(), ServerError>
+/// Shrinks an expanded line scratch buffer back toward [`INITIAL_STDIO_LINE_CAPACITY`] after large frames.
+fn shrink_line_buffer(line_buffer: &mut Vec<u8>) {
+    line_buffer.clear();
+    if line_buffer.capacity() > INITIAL_STDIO_LINE_CAPACITY {
+        line_buffer.shrink_to(INITIAL_STDIO_LINE_CAPACITY);
+    }
+}
+
+/// Serializes `payload` and a trailing `\n` in one write call, treating `BrokenPipe` as clean exit.
+async fn write_json_line<W>(writer: &mut W, payload: &JsonValue) -> Result<LoopStep, ServerError>
 where
     W: AsyncWrite + Unpin,
 {
-    let encoded = serde_json::to_vec(payload).map_err(|_| ServerError::StateUnavailable)?;
-    writer.write_all(&encoded).await?;
-    writer.write_all(b"\n").await?;
-    writer.flush().await?;
-    Ok(())
+    let mut encoded = serde_json::to_vec(payload).map_err(|_| ServerError::StateUnavailable)?;
+    encoded.push(b'\n');
+    if let Err(error) = writer.write_all(&encoded).await {
+        if error.kind() == ErrorKind::BrokenPipe {
+            return Ok(LoopStep::Stop);
+        }
+        return Err(ServerError::Io(error));
+    }
+    if let Err(error) = writer.flush().await {
+        if error.kind() == ErrorKind::BrokenPipe {
+            return Ok(LoopStep::Stop);
+        }
+        return Err(ServerError::Io(error));
+    }
+    Ok(LoopStep::Continue)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
     use stratomicon_core::RuntimeMode;
 
     use super::*;
+
+    struct BrokenPipeWriter;
+
+    impl AsyncWrite for BrokenPipeWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "downstream closed pipe",
+            )))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[tokio::test]
     async fn stdio_loop_rejects_oversized_line_and_continues_processing() {
@@ -164,10 +253,31 @@ mod tests {
         let text = String::from_utf8(output).expect("valid utf8 output");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
-        let first: serde_json::Value = serde_json::from_str(lines[0]).expect("line 1 JSON");
+        let first: JsonValue = serde_json::from_str(lines[0]).expect("line 1 JSON");
         assert_eq!(first["error"]["code"], serde_json::json!(-32600));
-        let second: serde_json::Value = serde_json::from_str(lines[1]).expect("line 2 JSON");
+        let second: JsonValue = serde_json::from_str(lines[1]).expect("line 2 JSON");
         assert_eq!(second["id"], serde_json::json!(7));
         assert_eq!(second["result"], serde_json::json!({}));
+    }
+
+    #[tokio::test]
+    async fn stdio_loop_exits_cleanly_on_broken_pipe() {
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let result =
+            run_stdio_loop(&state, BufReader::new(input.as_slice()), BrokenPipeWriter).await;
+        assert!(
+            result.is_ok(),
+            "downstream BrokenPipe must terminate stdio loop cleanly without error: {result:?}"
+        );
+    }
+
+    #[test]
+    fn shrink_line_buffer_reclaims_oversized_capacity() {
+        let mut buffer = Vec::with_capacity(INITIAL_STDIO_LINE_CAPACITY * 8);
+        buffer.extend_from_slice(b"large payload");
+        shrink_line_buffer(&mut buffer);
+        assert!(buffer.is_empty());
+        assert!(buffer.capacity() <= INITIAL_STDIO_LINE_CAPACITY * 2);
     }
 }

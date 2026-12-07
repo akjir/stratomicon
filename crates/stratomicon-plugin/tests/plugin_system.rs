@@ -14,8 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value as JsonValue};
 use stratomicon_plugin::{
-    extension_to_config_key, is_known_binary_extension, is_known_handled_extension,
-    normalize_handled_extension, parse_plugin_manifest, ConflictResolutionPolicy,
+    detect_binary_label, extension_to_config_key, has_nom_extension, has_nomp_extension,
+    is_known_binary_extension, is_known_handled_extension, normalize_handled_extension,
+    parse_plugin_manifest, validate_vault_seed_target_path, ConflictResolutionPolicy,
     ExternalChangePolicy, FileClassifier, FileDispatchResult, MemoryAuthority, PluginError,
     PluginOrigin, PluginPermission, PluginRegistry, PluginStatus, PluginTrustPolicy, RiskLevel,
     SyncDecision, SyncFileState, SyncHookContext, SyncHookKind, SyncStrategy, WasmDependencyMode,
@@ -1929,4 +1930,165 @@ plugin 9cOrOvR002 2026-12-06T00:00:00Z {
         .expect("explicit applies_to must outrank higher-priority wildcard");
     assert_eq!(resolved_document.tag_name, "core-card-doc");
     assert!(resolved_document.explicit_match);
+}
+
+#[test]
+fn utf8_multibyte_paths_never_panic_during_extension_and_seed_checks() {
+    for non_nom in [
+        "café.md",
+        "Prüfung.md",
+        "café.txt",
+        "日本語.md",
+        "café.nomp",
+    ] {
+        assert!(
+            !has_nom_extension(non_nom),
+            "expected has_nom_extension false for `{non_nom}`"
+        );
+        assert!(
+            matches!(
+                validate_vault_seed_target_path(non_nom),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "expected non-.nom seed path rejection for `{non_nom}`"
+        );
+    }
+
+    assert!(has_nom_extension("café.nom"));
+    assert!(has_nom_extension("folder/café.NOM"));
+    assert_eq!(
+        validate_vault_seed_target_path("café.nom").expect("multibyte .nom seed path must succeed"),
+        "café.nom"
+    );
+    assert_eq!(
+        validate_vault_seed_target_path("Prüfung.nom")
+            .expect("multibyte .nom seed path must succeed"),
+        "Prüfung.nom"
+    );
+
+    for non_nomp in ["café.md", "Prüfung.md", "café.txt", "日本語.md", "café.nom"] {
+        assert!(
+            !has_nomp_extension(non_nomp),
+            "expected has_nomp_extension false for `{non_nomp}`"
+        );
+    }
+    assert!(has_nomp_extension("café.nomp"));
+    assert!(has_nomp_extension("café.NOMP"));
+}
+
+#[test]
+fn detect_binary_label_sanitizes_and_clamps_untrusted_mime_hints() {
+    let dirty_mime = "application/x-custom\r\nX-Injected: 1\x1b[31m\u{202E}\u{009B}";
+    let label = detect_binary_label("files/blob.bin", Some(dirty_mime), b"\x00\x01");
+    assert!(!label.contains('\r'));
+    assert!(!label.contains('\n'));
+    assert!(!label.contains('\x1b'));
+    assert!(!label.contains('\u{202E}'));
+    assert!(!label.contains('\u{009B}'));
+    assert!(label.starts_with("application/x-custom"));
+
+    let only_controls = "\0\r\n\x1b\u{202E}";
+    let fallback = detect_binary_label("files/doc.pdf", Some(only_controls), b"%PDF-1.7");
+    assert_eq!(fallback, "PDF document (application/pdf)");
+
+    let oversized = format!("application/{}", "a".repeat(300));
+    let clamped = detect_binary_label("files/blob.bin", Some(&oversized), b"\x00");
+    assert!(
+        clamped.len() <= 128,
+        "clamped MIME label exceeded 128 bytes: {}",
+        clamped.len()
+    );
+}
+
+#[test]
+fn manifest_validate_rejects_malformed_and_duplicate_mime_types() {
+    let mut manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9mImEvAl01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id mime-check
+    name "MIME check"
+    version 0.1.0
+    origin external
+
+    file_handler fh-pdf 2026-12-06T00:00:00Z {
+        mime_types "application/pdf"
+    }
+}
+"#,
+    )
+    .expect("baseline manifest must parse");
+
+    manifest.file_handlers[0].mime_types = vec!["invalid mime\r\n".to_owned()];
+    assert!(
+        matches!(
+            manifest.validate(),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ),
+        "PluginManifest::validate must reject malformed mime_types"
+    );
+
+    manifest.file_handlers[0].mime_types =
+        vec!["application/pdf".to_owned(), "Application/PDF".to_owned()];
+    assert!(
+        matches!(
+            manifest.validate(),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ),
+        "PluginManifest::validate must reject duplicate mime_types"
+    );
+}
+
+#[test]
+fn excluded_plugins_skip_ruleset_and_seed_verification_during_discovery() {
+    let temp_root = unique_temp_dir("exclude-before-verify");
+    let excluded_dir = temp_root.join("app-skipped");
+    let included_dir = temp_root.join("tool-kept");
+    fs::create_dir_all(&excluded_dir).expect("create excluded dir");
+    fs::create_dir_all(&included_dir).expect("create included dir");
+
+    // Excluded plugin declares a missing ruleset file; discovery must skip it before reading rulesets.
+    fs::write(
+        excluded_dir.join("plugin.nom"),
+        r#"NOM 1.0.0
+
+plugin 9sKiPpEd01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id app-skipped
+    name "Skipped app"
+    version 0.1.0
+    origin core
+
+    ruleset_file rs-missing 2026-12-06T00:00:00Z {
+        path "rulesets/does-not-exist.nom"
+    }
+}
+"#,
+    )
+    .expect("write excluded manifest");
+    fs::write(
+        included_dir.join("plugin.nom"),
+        r#"NOM 1.0.0
+
+plugin 9kEpTtOl01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id tool-kept
+    name "Kept tool"
+    version 0.1.0
+    origin core
+}
+"#,
+    )
+    .expect("write kept manifest");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let loaded = registry
+        .load_core_plugins_dir_excluding(&temp_root, &["app-*"])
+        .expect("excluded plugin must skip ruleset file verification");
+    assert_eq!(loaded, 1);
+    assert!(registry.contains_plugin("tool-kept"));
+    assert!(!registry.contains_plugin("app-skipped"));
+
+    let _ = fs::remove_dir_all(&temp_root);
 }

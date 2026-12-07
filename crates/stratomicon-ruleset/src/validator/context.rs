@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Validation context types, rule scope projections, bounded [`DiagnosticSink`], and diagnostic
-//! builders shared across the Layer 2 validator.
+//! Validation context types, rule scope projections, stack-backed occurrence counters, bounded
+//! [`DiagnosticSink`], and diagnostic builders shared across the Layer 2 validator.
 
 use std::collections::BTreeSet;
 
@@ -17,6 +17,12 @@ use crate::model::{
     MAX_DIAGNOSTICS_PER_FILE,
 };
 use crate::registry::{BlockRule, EntityRule, SubBlockRule};
+
+/// Inline stack capacity for per-container `allow_block` / `sub_block` occurrence counts.
+const INLINE_CHILD_BLOCK_CAPACITY: usize = 16;
+
+/// Inline stack capacity for per-container named `field` occurrence counts.
+const INLINE_NAMED_FIELD_CAPACITY: usize = 16;
 
 /// Unified read-only view of a [`BlockRule`] or [`SubBlockRule`] during recursive tree validation.
 #[derive(Clone, Copy)]
@@ -65,6 +71,14 @@ impl<'a> BlockNodeRuleRef<'a> {
         }
     }
 
+    /// Returns the declaration-order index of an explicit `sub_block` bound, if listed.
+    pub(super) fn sub_block_index_by_directive(self, child_directive: &str) -> Option<usize> {
+        match self {
+            Self::Block(rule) => rule.sub_block_index_by_directive(child_directive),
+            Self::SubBlock(rule) => rule.sub_block_index_by_directive(child_directive),
+        }
+    }
+
     /// Returns explicit `sub_block` cardinality bounds in declaration order.
     pub(super) fn sub_block_refs(self) -> &'a [BlockRefBound] {
         match self {
@@ -97,6 +111,58 @@ pub(super) struct ChildBlockCodes {
     pub(super) missing: DiagnosticCode,
     /// Diagnostic emitted when more than `max` matching child blocks appear.
     pub(super) too_many: DiagnosticCode,
+}
+
+/// Stack-backed child block occurrence counter aligned with `allow_blocks()` / `sub_block_refs()`.
+pub(super) enum ChildBlockCounts {
+    /// Rule declares zero explicit child block cardinality bounds; counting is skipped.
+    Empty,
+    /// Inline stack counter array avoiding heap allocation for `1..=16` bounds.
+    Inline([usize; INLINE_CHILD_BLOCK_CAPACITY]),
+    /// Heap spill counter buffer for `17..=64` bounds.
+    Spilled(Vec<usize>),
+}
+
+impl ChildBlockCounts {
+    /// Creates an occurrence counter sized to `bound_count` explicit child block references.
+    #[must_use]
+    pub(super) fn new(bound_count: usize) -> Self {
+        if bound_count == 0 {
+            Self::Empty
+        } else if bound_count <= INLINE_CHILD_BLOCK_CAPACITY {
+            Self::Inline([0; INLINE_CHILD_BLOCK_CAPACITY])
+        } else {
+            Self::Spilled(vec![0; bound_count])
+        }
+    }
+
+    /// Returns the recorded count for the bound at `index`, or `0` if empty or out of bounds.
+    #[must_use]
+    pub(super) fn get(&self, index: usize) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline(inline) => inline.get(index).copied().unwrap_or(0),
+            Self::Spilled(spilled) => spilled.get(index).copied().unwrap_or(0),
+        }
+    }
+
+    /// Increments the recorded count for the bound at `index` using saturating arithmetic.
+    pub(super) fn increment(&mut self, index: usize) {
+        let slice = match self {
+            Self::Empty => return,
+            Self::Inline(inline) => inline.as_mut_slice(),
+            Self::Spilled(spilled) => spilled.as_mut_slice(),
+        };
+        if let Some(slot) = slice.get_mut(index) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    /// Returns true when at least one explicit child block bound is being tracked.
+    #[must_use]
+    pub(super) const fn is_tracking(&self) -> bool {
+        !matches!(self, Self::Empty)
+    }
 }
 
 /// Canonical address, source span, and originating rule anchor for emitted diagnostics.
@@ -236,22 +302,33 @@ impl FieldSlotTarget {
 
 /// Per-container occurrence tracker for named `field` rules and `any_field` wildcard keys.
 pub(super) struct FieldTracker<'a> {
-    /// Occurrence counts aligned with [`FieldRuleScope::fields`] indices.
-    pub(super) named_counts: Vec<usize>,
     /// Previously matched wildcard field names when `unique_keys` is enforced.
     pub(super) seen_wildcard_keys: BTreeSet<&'a str>,
     /// Total occurrences matched by `any_field`.
     pub(super) wildcard_count: usize,
+    named_counts: NamedFieldCounts,
 }
 
 impl FieldTracker<'_> {
-    /// Creates an empty tracker sized to `named_field_count`.
+    /// Creates an empty tracker sized to `named_field_count` without heap allocation up to 16 fields.
+    #[must_use]
     pub(super) fn new(named_field_count: usize) -> Self {
         Self {
-            named_counts: vec![0; named_field_count],
+            named_counts: NamedFieldCounts::new(named_field_count),
             seen_wildcard_keys: BTreeSet::new(),
             wildcard_count: 0,
         }
+    }
+
+    /// Increments the recorded count for the named field rule at `index`.
+    pub(super) fn increment_named(&mut self, index: usize) {
+        self.named_counts.increment(index);
+    }
+
+    /// Returns the recorded occurrence count for the named field rule at `index`.
+    #[must_use]
+    pub(super) fn named_count(&self, index: usize) -> usize {
+        self.named_counts.get(index)
     }
 }
 
@@ -262,6 +339,45 @@ pub(super) struct RuleOriginMeta<'a> {
     pub(super) rule_id: &'a str,
     /// Originating `ruleset` `<entity_id>`.
     pub(super) ruleset_id: &'a str,
+}
+
+/// Inline-first named field occurrence counter avoiding heap allocation for `<= 16` named fields.
+enum NamedFieldCounts {
+    /// Stack-backed counter array for rules with up to [`INLINE_NAMED_FIELD_CAPACITY`] fields.
+    Inline([usize; INLINE_NAMED_FIELD_CAPACITY]),
+    /// Heap-backed counter buffer for rules exceeding [`INLINE_NAMED_FIELD_CAPACITY`] fields.
+    Spilled(Vec<usize>),
+}
+
+impl NamedFieldCounts {
+    /// Creates a zero-initialized counter buffer for `named_field_count` fields.
+    fn new(named_field_count: usize) -> Self {
+        if named_field_count <= INLINE_NAMED_FIELD_CAPACITY {
+            Self::Inline([0; INLINE_NAMED_FIELD_CAPACITY])
+        } else {
+            Self::Spilled(vec![0; named_field_count])
+        }
+    }
+
+    /// Returns the recorded count at `index`, or `0` if out of bounds.
+    fn get(&self, index: usize) -> usize {
+        let slice = match self {
+            Self::Inline(inline) => inline.as_slice(),
+            Self::Spilled(spilled) => spilled.as_slice(),
+        };
+        slice.get(index).copied().unwrap_or(0)
+    }
+
+    /// Increments the recorded count at `index` using saturating arithmetic.
+    fn increment(&mut self, index: usize) {
+        let slice = match self {
+            Self::Inline(inline) => inline.as_mut_slice(),
+            Self::Spilled(spilled) => spilled.as_mut_slice(),
+        };
+        if let Some(slot) = slice.get_mut(index) {
+            *slot = slot.saturating_add(1);
+        }
+    }
 }
 
 /// Constructs one [`ValidationDiagnostic`] from normalized coordinates and metadata.

@@ -3,8 +3,8 @@
 
 //! Unpacked plugin directory hashing, bounded file reads, and unified [`PluginPackageSource`] backend.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, DirEntry, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -121,14 +121,15 @@ impl PluginPackageSource {
 ///
 /// # Errors
 ///
-/// Returns [`PluginError`] when `plugin_dir` is unreadable, contains invalid paths, or exceeds caps.
-pub fn compute_directory_package_sha256(plugin_dir: &Path) -> Result<String, PluginError> {
-    let canonical_root = fs::canonicalize(plugin_dir)?;
+/// Returns [`PluginError`] when `plugin_directory` is unreadable, contains invalid paths, or exceeds caps.
+pub fn compute_directory_package_sha256(plugin_directory: &Path) -> Result<String, PluginError> {
+    let canonical_root = fs::canonicalize(plugin_directory)?;
     let relative_files = collect_sorted_runtime_directory_files(&canonical_root)?;
     let mut hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
+    let mut scratch = Vec::new();
     for (relative_path, absolute_path) in relative_files {
-        let bytes = read_bounded_directory_file(&absolute_path, MAX_ARCHIVE_FILE_BYTES)?;
-        hasher.add_entry(&relative_path, &bytes);
+        read_bounded_directory_file_into(&absolute_path, MAX_ARCHIVE_FILE_BYTES, &mut scratch)?;
+        hasher.add_entry(&relative_path, &scratch);
     }
     Ok(hasher.finalize_hex())
 }
@@ -140,18 +141,76 @@ fn collect_sorted_runtime_directory_files(
     let mut pending = vec![(String::new(), canonical_root.to_path_buf())];
     let mut collected = Vec::new();
 
-    while let Some((prefix, current_dir)) = pending.pop() {
-        scan_runtime_directory_level(&prefix, &current_dir, &mut pending, &mut collected)?;
+    while let Some((prefix, current_directory)) = pending.pop() {
+        scan_runtime_directory_level(&prefix, &current_directory, &mut pending, &mut collected)?;
     }
 
-    collected.sort_by(|left, right| left.0.cmp(&right.0));
+    collected.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     Ok(collected)
+}
+
+/// Processes one directory entry during runtime tree traversal, skipping symlinks, hidden files,
+/// `.nomp` archives, and excluded top-level development directories.
+fn process_runtime_directory_entry(
+    prefix: &str,
+    entry: &DirEntry,
+    pending: &mut Vec<(String, PathBuf)>,
+    collected: &mut Vec<(String, PathBuf)>,
+) -> Result<(), PluginError> {
+    let file_type = entry.file_type()?;
+    if file_type.is_symlink() {
+        return Ok(());
+    }
+    let file_name = entry.file_name();
+    let Some(entry_name) = file_name.to_str() else {
+        return Ok(());
+    };
+    if entry_name.starts_with('.') {
+        return Ok(());
+    }
+    let relative = if prefix.is_empty() {
+        entry_name.to_owned()
+    } else {
+        format!("{prefix}/{entry_name}")
+    };
+    if file_type.is_dir() {
+        if !(prefix.is_empty() && PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&entry_name)) {
+            pending.push((relative, entry.path()));
+        }
+        return Ok(());
+    }
+    if !file_type.is_file() || archive::has_nomp_extension(entry_name) {
+        return Ok(());
+    }
+    if collected.len() >= MAX_ARCHIVE_ENTRIES {
+        return Err(PluginError::InvalidArchive {
+            reason: "plugin directory exceeds maximum runtime file count".into(),
+        });
+    }
+    let _ = validate::validate_plugin_relative_path(&relative)?;
+    collected.push((relative, entry.path()));
+    Ok(())
 }
 
 /// Reads a validated directory file enforcing `max_bytes` both before and during streaming.
 fn read_bounded_directory_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PluginError> {
-    let metadata = fs::metadata(path)?;
-    let declared_length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+    let mut output = Vec::new();
+    read_bounded_directory_file_into(path, max_bytes, &mut output)?;
+    Ok(output)
+}
+
+/// Reads a validated regular non-symlink directory file into `output`, verifying post-open `is_file()`
+/// and enforcing `max_bytes` via `Read::take(max_bytes + 1)`.
+fn read_bounded_directory_file_into(
+    path: &Path,
+    max_bytes: usize,
+    output: &mut Vec<u8>,
+) -> Result<(), PluginError> {
+    let link_metadata = fs::symlink_metadata(path)?;
+    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let declared_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
     if declared_length > max_bytes {
         return Err(PluginError::AssetTooLarge {
             length: declared_length,
@@ -160,31 +219,55 @@ fn read_bounded_directory_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>,
     }
 
     let file = File::open(path)?;
+    let open_metadata = file.metadata()?;
+    if !open_metadata.is_file() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
+    if open_length > max_bytes {
+        return Err(PluginError::AssetTooLarge {
+            length: open_length,
+            max_length: max_bytes,
+        });
+    }
+
+    output.clear();
+    if open_length > output.capacity() {
+        output.reserve(open_length.saturating_sub(output.len()));
+    }
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let mut output = Vec::with_capacity(declared_length);
-    file.take(limit).read_to_end(&mut output)?;
+    file.take(limit).read_to_end(output)?;
     if output.len() > max_bytes {
         return Err(PluginError::AssetTooLarge {
             length: output.len(),
             max_length: max_bytes,
         });
     }
-    Ok(output)
+    Ok(())
 }
 
-/// Resolves `raw_relative_path` under `canonical_root`, rejecting missing files or symlink escapes.
+/// Resolves `raw_relative_path` under `canonical_root`, walking every segment with `symlink_metadata`
+/// to reject internal/escaping symlinks, hidden segments, excluded top directories, and non-files.
 fn resolve_contained_directory_file(
     canonical_root: &Path,
     raw_relative_path: &str,
 ) -> Result<PathBuf, PluginError> {
-    let normalized = validate::normalize_plugin_relative_path(raw_relative_path)?;
-    let candidate = canonical_root.join(normalized);
-    if !candidate.exists() {
-        return Err(PluginError::AssetNotFound);
+    let normalized = validate::validate_plugin_relative_path(raw_relative_path)?;
+    let top_segment = normalized.split('/').next().unwrap_or("");
+    if PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&top_segment) {
+        return Err(PluginError::InvalidRelativePath);
     }
-    let canonical_target = fs::canonicalize(candidate)?;
+
+    let mut current = canonical_root.to_path_buf();
+    let mut segments = normalized.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        current.push(segment);
+        verify_directory_path_segment(&current, segments.peek().is_none())?;
+    }
+
+    let canonical_target = fs::canonicalize(&current)?;
     if !canonical_target.starts_with(canonical_root) || !canonical_target.is_file() {
         return Err(PluginError::InvalidRelativePath);
     }
@@ -200,44 +283,39 @@ fn scan_runtime_directory_level(
 ) -> Result<(), PluginError> {
     for entry_result in fs::read_dir(directory)? {
         let entry = entry_result?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
+        process_runtime_directory_entry(prefix, &entry, pending, collected)?;
+    }
+    Ok(())
+}
+
+/// Verifies one walked path segment under a plugin root is non-symlink and matches its expected kind.
+fn verify_directory_path_segment(path: &Path, is_final_segment: bool) -> Result<(), PluginError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(PluginError::AssetNotFound);
         }
-        let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            continue;
-        };
-        if name_str.starts_with('.') {
-            continue;
-        }
-        let relative = if prefix.is_empty() {
-            name_str.to_owned()
-        } else {
-            format!("{prefix}/{name_str}")
-        };
-        if file_type.is_dir() {
-            if prefix.is_empty() && PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&name_str) {
-                continue;
-            }
-            pending.push((relative, entry.path()));
-        } else if file_type.is_file() && !archive::has_nomp_extension(name_str) {
-            if collected.len() >= MAX_ARCHIVE_ENTRIES {
-                return Err(PluginError::InvalidArchive {
-                    reason: "plugin directory exceeds maximum runtime file count".into(),
-                });
-            }
-            let normalized = validate::normalize_plugin_relative_path(&relative)?;
-            collected.push((normalized, entry.path()));
-        }
+        Err(error) => return Err(PluginError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let expected_kind = if is_final_segment {
+        metadata.is_file()
+    } else {
+        metadata.is_dir()
+    };
+    if !expected_kind {
+        return Err(PluginError::InvalidRelativePath);
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::package::archive::PLUGIN_PACKAGE_MIME_TYPE;
+
+    use super::*;
 
     #[test]
     fn package_format_strings_are_stable() {

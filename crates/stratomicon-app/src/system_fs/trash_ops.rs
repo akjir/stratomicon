@@ -3,6 +3,7 @@
 
 //! Desktop OS Trash / Windows Recycle Bin operations (`system_fs:trash`) backed by the `trash` crate.
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -10,6 +11,9 @@ use crate::dto::SystemTrashEntryDto;
 use crate::error::IpcError;
 
 use super::shared::{is_filesystem_root, validate_system_path, MAX_BATCH_PATHS};
+
+/// Maximum OS Trash entries returned by `listTrash` to bound metadata queries and memory.
+const MAX_TRASH_ENTRIES: usize = 2_000;
 
 /// Permanently empties all entries currently stored in the OS Trash / Recycle Bin.
 ///
@@ -24,42 +28,20 @@ pub(super) fn empty_trash() -> Result<(), IpcError> {
     trash::os_limited::purge_all(items).map_err(|error| map_trash_error(&error))
 }
 
-/// Lists all entries currently stored in the OS Trash / Recycle Bin, newest first.
+/// Lists entries currently stored in the OS Trash / Recycle Bin, newest first, bounded by [`MAX_TRASH_ENTRIES`].
 ///
 /// # Errors
 ///
 /// Returns [`IpcError::SystemFsOperationFailed`] when querying the OS Trash fails.
 pub(super) fn list_trash() -> Result<Vec<SystemTrashEntryDto>, IpcError> {
-    let items = trash::os_limited::list().map_err(|error| map_trash_error(&error))?;
-    let mut entries = Vec::with_capacity(items.len());
+    let mut items = trash::os_limited::list().map_err(|error| map_trash_error(&error))?;
+    items.sort_unstable_by_key(|item| Reverse(item.time_deleted));
+    items.truncate(MAX_TRASH_ENTRIES);
 
-    for item in items {
-        let (is_dir, size_bytes) = match trash::os_limited::metadata(&item) {
-            Ok(meta) => match meta.size {
-                trash::TrashItemSize::Bytes(bytes) => (false, bytes),
-                trash::TrashItemSize::Entries(_) => (true, 0),
-            },
-            Err(_) => (false, 0),
-        };
-        let id = item.id.to_string_lossy().into_owned();
-        let name = item.name.to_string_lossy().into_owned();
-        let original_path = item.original_path().to_string_lossy().into_owned();
-        let deleted_at_ms = if item.time_deleted >= 0 {
-            item.time_deleted.checked_mul(1_000)
-        } else {
-            None
-        };
-        entries.push(SystemTrashEntryDto {
-            deleted_at_ms,
-            id: id.clone(),
-            is_dir,
-            name,
-            original_path,
-            size_bytes,
-            trash_path: id,
-        });
+    let mut entries = Vec::with_capacity(items.len());
+    for item in &items {
+        entries.push(build_trash_entry_dto(item));
     }
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.deleted_at_ms));
     Ok(entries)
 }
 
@@ -103,6 +85,34 @@ pub(super) fn trash_entries(paths: &[String]) -> Result<(), IpcError> {
         validated.push(path);
     }
     trash::delete_all(validated).map_err(|error| map_trash_error(&error))
+}
+
+/// Converts one `trash::TrashItem` into a normalized [`SystemTrashEntryDto`].
+fn build_trash_entry_dto(item: &trash::TrashItem) -> SystemTrashEntryDto {
+    let (is_dir, size_bytes) = match trash::os_limited::metadata(item) {
+        Ok(metadata) => match metadata.size {
+            trash::TrashItemSize::Bytes(bytes) => (false, bytes),
+            trash::TrashItemSize::Entries(_) => (true, 0),
+        },
+        Err(_) => (false, 0),
+    };
+    let id = item.id.to_string_lossy().into_owned();
+    let name = item.name.to_string_lossy().into_owned();
+    let original_path = item.original_path().to_string_lossy().into_owned();
+    let deleted_at_ms = if item.time_deleted >= 0 {
+        item.time_deleted.checked_mul(1_000)
+    } else {
+        None
+    };
+    SystemTrashEntryDto {
+        deleted_at_ms,
+        id: id.clone(),
+        is_dir,
+        name,
+        original_path,
+        size_bytes,
+        trash_path: id,
+    }
 }
 
 /// Translates `trash::Error` into sanitized [`IpcError`] variants.

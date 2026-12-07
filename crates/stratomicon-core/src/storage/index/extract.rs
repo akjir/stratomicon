@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Single-pass parallel `.nom` file ingestion and pre-extraction into [`PreparedEntityRows`].
+//!
+//! Runs inside `rayon` worker threads so full [`FileNode`] ASTs are dropped immediately per file
+//! and each `QuotedString` argument is inline-scanned once via `extract_plain_text_and_links`.
+
+use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
+use stratomicon_library::nom_base::{
+    parse_nom_base_str, ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, FileNode,
+};
+use stratomicon_library::{is_valid_entity_id, parse_node_address, truncate_utf8};
+use stratomicon_ruleset::{
+    ArgSlotRule, BlockRule, BlocksMode, CompiledRegistry, EntityRule, FieldRule, PrimitiveType,
+    SubBlockRule, WildcardFieldRule,
+};
+
+use crate::error::CoreError;
+use crate::nom::{extract_plain_text_and_links, EntityLink, LinkKind};
+use crate::runtime::RelativeNomPath;
+use crate::storage::fs_util::read_regular_file_bounded_utf8;
+
+use super::schema::{
+    DiscoveredNomFile, FileStatSignature, PreparedBlockFieldRow, PreparedBlockRow,
+    PreparedEntityFieldRow, PreparedEntityRows, MAX_INDEXED_BLOCK_FIELDS_PER_FILE,
+    MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES,
+};
+
+/// Borrowed schema context active on an entity, block, or sub-block during single-pass extraction.
+#[derive(Clone, Copy)]
+enum ActiveRuleContext<'a> {
+    Block(&'a BlockRule),
+    Entity(&'a EntityRule),
+    SubBlock(&'a SubBlockRule),
+}
+
+impl<'a> ActiveRuleContext<'a> {
+    /// Resolves the active argument slot rule for `(field_name, argument_index)` if governed by a rule.
+    fn arg_slot(self, field_name: &str, argument_index: usize) -> Option<&'a ArgSlotRule> {
+        match self {
+            Self::Entity(rule) => resolve_slot(
+                rule.field_by_name(field_name),
+                rule.any_field(),
+                argument_index,
+            ),
+            Self::Block(rule) => resolve_slot(
+                rule.field_by_name(field_name),
+                rule.any_field(),
+                argument_index,
+            ),
+            Self::SubBlock(rule) => resolve_slot(
+                rule.field_by_name(field_name),
+                rule.any_field(),
+                argument_index,
+            ),
+        }
+    }
+
+    /// Resolves the active child [`SubBlockRule`] for `child_directive`, if governed by a rule.
+    fn resolve_child_sub_block(
+        self,
+        registry: &'a CompiledRegistry,
+        child_directive: &str,
+    ) -> Option<&'a SubBlockRule> {
+        match self {
+            Self::Entity(_) => None,
+            Self::Block(rule) => {
+                let allow_wildcard = rule.sub_blocks_mode() == BlocksMode::Open;
+                if !allow_wildcard && !rule.allows_sub_block(child_directive) {
+                    return None;
+                }
+                registry.resolve_sub_block_rule(
+                    rule.namespace(),
+                    rule.directive(),
+                    child_directive,
+                    allow_wildcard,
+                )
+            }
+            Self::SubBlock(rule) => {
+                let allow_wildcard = rule.sub_blocks_mode() == BlocksMode::Open;
+                if !allow_wildcard && !rule.allows_sub_block(child_directive) {
+                    return None;
+                }
+                registry.resolve_sub_block_rule(
+                    rule.namespace(),
+                    rule.directive(),
+                    child_directive,
+                    allow_wildcard,
+                )
+            }
+        }
+    }
+}
+
+/// Flattened block item paired with its resolved optional ruleset context for single-pass indexing.
+struct FlattenedBlock<'a> {
+    block: &'a BlockNode,
+    block_path: String,
+    parent_path: Option<String>,
+    position: usize,
+    rule_context: Option<ActiveRuleContext<'a>>,
+}
+
+/// Reads, Layer-1-parses, and pre-extracts one `.nom` file for parallel indexing, skipping
+/// oversized, symlinked, or Layer-1-corrupt files without aborting vault scans.
+pub(super) fn parse_and_prepare_nom_file_for_index(
+    entry: &DiscoveredNomFile,
+    registry: &CompiledRegistry,
+) -> Option<PreparedEntityRows> {
+    let raw_nom = read_regular_file_bounded_utf8(
+        &entry.absolute_path,
+        MAX_FILE_BYTES,
+        |length, max_length| CoreError::NomFileTooLarge { length, max_length },
+    )
+    .ok()?;
+    let file = parse_nom_base_str(&raw_nom).ok()?;
+    Some(prepare_entity_rows(
+        &entry.relative_path,
+        &file,
+        registry,
+        entry.stat,
+    ))
+}
+
+/// Pre-extracts all bounded `SQLite` rows (`entities`, `entity_fields`, `blocks`, `block_fields`,
+/// and `links`) from `file` in a single pass, inline-scanning each `QuotedString` once.
+pub(super) fn prepare_entity_rows(
+    relative_path: &RelativeNomPath,
+    file: &FileNode,
+    registry: &CompiledRegistry,
+    stat: FileStatSignature,
+) -> PreparedEntityRows {
+    let entity = &file.entity;
+    let entity_rule = registry.entity_rule(&entity.directive);
+    let entity_context = entity_rule.map(ActiveRuleContext::Entity);
+
+    let mut entity_fields = Vec::with_capacity(entity.fields.len().min(MAX_INDEXED_ENTITY_FIELDS));
+    let mut links = Vec::new();
+    for (field_index, field) in entity.fields.iter().enumerate() {
+        extract_direct_entity_field(
+            field_index,
+            field,
+            entity_context,
+            &mut entity_fields,
+            &mut links,
+        );
+    }
+
+    let flattened = flatten_entity_blocks_with_rules(entity, entity_rule, registry);
+    let mut blocks = Vec::with_capacity(flattened.len());
+    let mut block_fields = Vec::new();
+    for item in flattened {
+        let block_row = extract_flattened_block(&item, &mut block_fields, &mut links);
+        blocks.push(block_row);
+    }
+
+    PreparedEntityRows {
+        block_count: i64::try_from(entity.blocks.len()).unwrap_or(i64::MAX),
+        block_fields,
+        blocks,
+        directive: entity.directive.clone(),
+        entity_fields,
+        id: entity.id.clone(),
+        links,
+        modified: entity.modified.to_string(),
+        relative_path: relative_path.as_str().to_owned(),
+        stat,
+        title_plain: relative_path.title().to_owned(),
+    }
+}
+
+/// Appends one trimmed plain-text fragment to `plain_buffer` separated by a single ASCII space.
+fn append_plain_fragment(plain_buffer: &mut String, fragment: &str) {
+    let trimmed = fragment.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !plain_buffer.is_empty() {
+        plain_buffer.push(' ');
+    }
+    plain_buffer.push_str(trimmed);
+}
+
+/// Extracts bounded block-field rows, plain text, and links for one direct [`FieldNode`] of a block.
+fn extract_block_field(
+    item: &FlattenedBlock<'_>,
+    field: &FieldNode,
+    plain_buffer: &mut String,
+    block_fields: &mut Vec<PreparedBlockFieldRow>,
+    links: &mut Vec<EntityLink>,
+) {
+    for (argument_index, token) in field.arguments.iter().enumerate() {
+        extract_block_field_argument(
+            item,
+            &field.name,
+            argument_index,
+            token,
+            plain_buffer,
+            block_fields,
+            links,
+        );
+    }
+}
+
+/// Projects one positional argument token of a block field into plain text, a bounded row, and links.
+fn extract_block_field_argument(
+    item: &FlattenedBlock<'_>,
+    field_name: &str,
+    argument_index: usize,
+    token: &ArgumentToken,
+    plain_buffer: &mut String,
+    block_fields: &mut Vec<PreparedBlockFieldRow>,
+    links: &mut Vec<EntityLink>,
+) {
+    let argument_index_i64 = i64::try_from(argument_index).unwrap_or(i64::MAX);
+    let record_row = block_fields.len() < MAX_INDEXED_BLOCK_FIELDS_PER_FILE;
+    match token {
+        ArgumentToken::BareWord(raw) => {
+            append_plain_fragment(plain_buffer, raw);
+            if record_row {
+                let capped = truncate_utf8(raw, MAX_INDEXED_VALUE_BYTES).to_owned();
+                block_fields.push(PreparedBlockFieldRow {
+                    argument_index: argument_index_i64,
+                    block_directive: item.block.directive.clone(),
+                    block_path: item.block_path.clone(),
+                    field_name: field_name.to_owned(),
+                    token_kind: "bare",
+                    value_plain: capped.clone(),
+                    value_raw: capped,
+                });
+            }
+            maybe_push_field_ref_link(
+                raw,
+                Some(&item.block_path),
+                field_name,
+                argument_index,
+                item.rule_context,
+                links,
+            );
+        }
+        ArgumentToken::QuotedString(text) => {
+            let plain =
+                extract_quoted_plain_and_links(text, Some(&item.block_path), field_name, links);
+            append_plain_fragment(plain_buffer, &plain);
+            if record_row {
+                block_fields.push(PreparedBlockFieldRow {
+                    argument_index: argument_index_i64,
+                    block_directive: item.block.directive.clone(),
+                    block_path: item.block_path.clone(),
+                    field_name: field_name.to_owned(),
+                    token_kind: "quoted",
+                    value_plain: truncate_utf8(&plain, MAX_INDEXED_VALUE_BYTES).to_owned(),
+                    value_raw: truncate_utf8(text, MAX_INDEXED_VALUE_BYTES).to_owned(),
+                });
+            }
+        }
+    }
+}
+
+/// Extracts bounded `entity_fields` rows and links for one direct Entity [`FieldNode`].
+fn extract_direct_entity_field(
+    field_index: usize,
+    field: &FieldNode,
+    entity_context: Option<ActiveRuleContext<'_>>,
+    entity_fields: &mut Vec<PreparedEntityFieldRow>,
+    links: &mut Vec<EntityLink>,
+) {
+    for (argument_index, token) in field.arguments.iter().enumerate() {
+        extract_direct_entity_field_argument(
+            field_index,
+            &field.name,
+            argument_index,
+            token,
+            entity_context,
+            entity_fields,
+            links,
+        );
+    }
+}
+
+/// Projects one positional argument token of a direct Entity field into a bounded row and links.
+fn extract_direct_entity_field_argument(
+    field_index: usize,
+    field_name: &str,
+    argument_index: usize,
+    token: &ArgumentToken,
+    entity_context: Option<ActiveRuleContext<'_>>,
+    entity_fields: &mut Vec<PreparedEntityFieldRow>,
+    links: &mut Vec<EntityLink>,
+) {
+    let record_field_rows = field_index < MAX_INDEXED_ENTITY_FIELDS;
+    let field_index_i64 = i64::try_from(field_index).unwrap_or(i64::MAX);
+    let argument_index_i64 = i64::try_from(argument_index).unwrap_or(i64::MAX);
+    match token {
+        ArgumentToken::BareWord(raw) => {
+            if record_field_rows {
+                let capped = truncate_utf8(raw, MAX_INDEXED_VALUE_BYTES).to_owned();
+                entity_fields.push(PreparedEntityFieldRow {
+                    argument_index: argument_index_i64,
+                    field_index: field_index_i64,
+                    field_name: field_name.to_owned(),
+                    token_kind: "bare",
+                    value_plain: capped.clone(),
+                    value_raw: capped,
+                });
+            }
+            maybe_push_field_ref_link(raw, None, field_name, argument_index, entity_context, links);
+        }
+        ArgumentToken::QuotedString(text) => {
+            let plain = extract_quoted_plain_and_links(text, None, field_name, links);
+            if record_field_rows {
+                entity_fields.push(PreparedEntityFieldRow {
+                    argument_index: argument_index_i64,
+                    field_index: field_index_i64,
+                    field_name: field_name.to_owned(),
+                    token_kind: "quoted",
+                    value_plain: truncate_utf8(&plain, MAX_INDEXED_VALUE_BYTES).to_owned(),
+                    value_raw: truncate_utf8(text, MAX_INDEXED_VALUE_BYTES).to_owned(),
+                });
+            }
+        }
+    }
+}
+
+/// Projects one flattened block node into its [`PreparedBlockRow`], block fields, and links.
+fn extract_flattened_block(
+    item: &FlattenedBlock<'_>,
+    block_fields: &mut Vec<PreparedBlockFieldRow>,
+    links: &mut Vec<EntityLink>,
+) -> PreparedBlockRow {
+    let mut plain_buffer = String::new();
+    for member in &item.block.children {
+        if let BlockMember::Field(field) = member {
+            extract_block_field(item, field, &mut plain_buffer, block_fields, links);
+        }
+    }
+    let plain_text = truncate_utf8(&plain_buffer, MAX_INDEXED_VALUE_BYTES).to_owned();
+    let modified = item.block.modified.map(|timestamp| timestamp.to_string());
+    PreparedBlockRow {
+        block_id: item.block.id.clone(),
+        block_path: item.block_path.clone(),
+        directive: item.block.directive.clone(),
+        modified,
+        parent_path: item.parent_path.clone(),
+        plain_text,
+        position: i64::try_from(item.position).unwrap_or(i64::MAX),
+    }
+}
+
+/// Inline-scans `text` once, appends bounded `Inline` links into `links`, and returns plain text.
+fn extract_quoted_plain_and_links(
+    text: &str,
+    source_block_path: Option<&str>,
+    source_field: &str,
+    links: &mut Vec<EntityLink>,
+) -> String {
+    let (plain, inline_links) = extract_plain_text_and_links(text);
+    for link in inline_links {
+        if links.len() >= MAX_INDEXED_LINKS_PER_FILE {
+            break;
+        }
+        links.push(EntityLink {
+            label: link.label,
+            link_kind: LinkKind::Inline,
+            source_block_path: source_block_path.map(str::to_owned),
+            source_field: source_field.to_owned(),
+            target_block_path: link.target_block_path,
+            target_entity_id: link.target_entity_id,
+        });
+    }
+    plain
+}
+
+/// Flattens Top-Level Blocks and Nested Sub-Blocks iteratively in declaration order alongside their
+/// resolved ruleset contexts without nested loops.
+fn flatten_entity_blocks_with_rules<'a>(
+    entity: &'a EntityNode,
+    entity_rule: Option<&'a EntityRule>,
+    registry: &'a CompiledRegistry,
+) -> Vec<FlattenedBlock<'a>> {
+    let allow_wildcard_blocks =
+        entity_rule.is_none_or(|rule| rule.blocks_mode() == BlocksMode::Open);
+    let mut flattened = Vec::with_capacity(entity.blocks.len());
+    let mut stack: Vec<FlattenedBlock<'a>> = Vec::with_capacity(entity.blocks.len());
+
+    for (position, block) in entity.blocks.iter().enumerate().rev() {
+        let block_rule = resolve_top_block_rule(
+            registry,
+            entity_rule,
+            &entity.directive,
+            &block.directive,
+            allow_wildcard_blocks,
+        );
+        stack.push(FlattenedBlock {
+            block,
+            block_path: block.id.clone(),
+            parent_path: None,
+            position,
+            rule_context: block_rule.map(ActiveRuleContext::Block),
+        });
+    }
+
+    while let Some(item) = stack.pop() {
+        push_child_sub_blocks(&item, registry, &mut stack);
+        flattened.push(item);
+    }
+    flattened
+}
+
+/// Appends one `FieldRef` link when `context` types `(source_field, argument_index)` as an
+/// `entity_id` or `node_address` and `raw` satisfies the target grammar.
+fn maybe_push_field_ref_link(
+    raw: &str,
+    source_block_path: Option<&str>,
+    source_field: &str,
+    argument_index: usize,
+    context: Option<ActiveRuleContext<'_>>,
+    links: &mut Vec<EntityLink>,
+) {
+    if links.len() >= MAX_INDEXED_LINKS_PER_FILE {
+        return;
+    }
+    let Some(slot) = context.and_then(|active| active.arg_slot(source_field, argument_index))
+    else {
+        return;
+    };
+    match slot.primitive_type() {
+        PrimitiveType::EntityId if is_valid_entity_id(raw) => {
+            links.push(EntityLink {
+                label: None,
+                link_kind: LinkKind::FieldRef,
+                source_block_path: source_block_path.map(str::to_owned),
+                source_field: source_field.to_owned(),
+                target_block_path: None,
+                target_entity_id: raw.to_owned(),
+            });
+        }
+        PrimitiveType::NodeAddress => {
+            let Ok(segments) = parse_node_address(raw) else {
+                return;
+            };
+            let Some(&entity_id) = segments.first() else {
+                return;
+            };
+            let target_block_path = (segments.len() > 1).then(|| segments[1..].join(":"));
+            links.push(EntityLink {
+                label: None,
+                link_kind: LinkKind::FieldRef,
+                source_block_path: source_block_path.map(str::to_owned),
+                source_field: source_field.to_owned(),
+                target_block_path,
+                target_entity_id: entity_id.to_owned(),
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Pushes direct Nested Sub-Blocks of `parent_item` onto `stack` in reverse declaration order.
+fn push_child_sub_blocks<'a>(
+    parent_item: &FlattenedBlock<'a>,
+    registry: &'a CompiledRegistry,
+    stack: &mut Vec<FlattenedBlock<'a>>,
+) {
+    let mut child_sub_blocks: Vec<FlattenedBlock<'a>> = Vec::new();
+    let mut child_position: usize = 0;
+    for member in &parent_item.block.children {
+        if let BlockMember::SubBlock(sub_block) = member {
+            let sub_path = format!("{}:{}", parent_item.block_path, sub_block.id);
+            let child_context = parent_item
+                .rule_context
+                .and_then(|context| context.resolve_child_sub_block(registry, &sub_block.directive))
+                .map(ActiveRuleContext::SubBlock);
+            child_sub_blocks.push(FlattenedBlock {
+                block: sub_block,
+                block_path: sub_path,
+                parent_path: Some(parent_item.block_path.clone()),
+                position: child_position,
+                rule_context: child_context,
+            });
+            child_position += 1;
+        }
+    }
+    for child in child_sub_blocks.into_iter().rev() {
+        stack.push(child);
+    }
+}
+
+/// Resolves the positional or variadic [`ArgSlotRule`] from a named [`FieldRule`] or fallback [`WildcardFieldRule`].
+fn resolve_slot<'a>(
+    named: Option<&'a FieldRule>,
+    wildcard: Option<&'a WildcardFieldRule>,
+    argument_index: usize,
+) -> Option<&'a ArgSlotRule> {
+    if let Some(rule) = named {
+        return rule
+            .fixed_args()
+            .get(argument_index)
+            .or_else(|| rule.rest_arg());
+    }
+    let any = wildcard?;
+    any.fixed_args()
+        .get(argument_index)
+        .or_else(|| any.rest_arg())
+}
+
+/// Resolves the active [`BlockRule`] for one Top-Level Block respecting closed entity allow-lists.
+fn resolve_top_block_rule<'a>(
+    registry: &'a CompiledRegistry,
+    entity_rule: Option<&'a EntityRule>,
+    entity_directive: &str,
+    block_directive: &str,
+    allow_wildcard: bool,
+) -> Option<&'a BlockRule> {
+    if !allow_wildcard && entity_rule.is_some_and(|rule| !rule.allows_block(block_directive)) {
+        return None;
+    }
+    registry.resolve_block_rule(entity_directive, block_directive, allow_wildcard)
+}
+
+#[cfg(test)]
+mod tests {
+    use stratomicon_library::nom_base::parse_nom_base_str;
+    use stratomicon_ruleset::{compile, RulesetInput, RulesetOrigin};
+
+    use super::*;
+
+    const ACME_LINK_RULESET: &str = r"NOM 1.0.0
+
+ruleset 9aCmErS001 2026-12-06T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace acme
+
+    entity_rule ent-board 2026-12-06T00:00:00Z {
+        directive acme_board
+        blocks open
+        field owner_ref {
+            name owner_ref
+            cardinality 0 1
+            arg 1 {
+                type entity_id
+            }
+        }
+    }
+
+    block_rule blk-card 2026-12-06T00:00:00Z {
+        directive acme_card
+        applies_to acme_board
+        sub_blocks open
+        field related {
+            name related
+            cardinality 0 4
+            arg 1 {
+                type node_address
+            }
+        }
+        field note {
+            name note
+            cardinality 0 1
+            arg 1 {
+                type string
+            }
+        }
+    }
+
+    sub_block_rule sub-detail 2026-12-06T00:00:00Z {
+        directive detail
+        parent acme_card
+        field target {
+            name target
+            cardinality 0 1
+            arg 1 {
+                type node_address
+            }
+        }
+    }
+}
+";
+
+    #[test]
+    fn prepare_entity_rows_extracts_inline_and_ruleset_typed_field_ref_links_across_tree() {
+        let ruleset_ast = parse_nom_base_str(ACME_LINK_RULESET).expect("ruleset must parse");
+        let registry = compile(&[RulesetInput {
+            file_node: &ruleset_ast,
+            origin: RulesetOrigin::External,
+            verified_namespace: "acme",
+        }])
+        .expect("ruleset must compile");
+
+        let board_source = r#"NOM 1.0.0
+
+acme_board 4bOaRd0001 2026-12-06T12:00:00Z {
+    owner_ref 5cOrEdEs1g
+
+    acme_card c1 2026-12-06T12:00:00Z {
+        related 6tSkMv01aB:b2sTp1
+        note "See [[4wElC0mE1a|Home]] for context."
+        detail d1 {
+            target 7tPlN0tE1a:tpl-body
+        }
+    }
+}
+"#;
+        let board_ast = parse_nom_base_str(board_source).expect("board must parse");
+        let relative_path = RelativeNomPath::parse("boards/Roadmap.nom").expect("path");
+        let prepared = prepare_entity_rows(
+            &relative_path,
+            &board_ast,
+            &registry,
+            FileStatSignature::default(),
+        );
+
+        assert_eq!(
+            prepared.links,
+            vec![
+                EntityLink {
+                    label: None,
+                    link_kind: LinkKind::FieldRef,
+                    source_block_path: None,
+                    source_field: "owner_ref".to_owned(),
+                    target_block_path: None,
+                    target_entity_id: "5cOrEdEs1g".to_owned(),
+                },
+                EntityLink {
+                    label: None,
+                    link_kind: LinkKind::FieldRef,
+                    source_block_path: Some("c1".to_owned()),
+                    source_field: "related".to_owned(),
+                    target_block_path: Some("b2sTp1".to_owned()),
+                    target_entity_id: "6tSkMv01aB".to_owned(),
+                },
+                EntityLink {
+                    label: Some("Home".to_owned()),
+                    link_kind: LinkKind::Inline,
+                    source_block_path: Some("c1".to_owned()),
+                    source_field: "note".to_owned(),
+                    target_block_path: None,
+                    target_entity_id: "4wElC0mE1a".to_owned(),
+                },
+                EntityLink {
+                    label: None,
+                    link_kind: LinkKind::FieldRef,
+                    source_block_path: Some("c1:d1".to_owned()),
+                    source_field: "target".to_owned(),
+                    target_block_path: Some("tpl-body".to_owned()),
+                    target_entity_id: "7tPlN0tE1a".to_owned(),
+                },
+            ]
+        );
+    }
+}

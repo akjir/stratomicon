@@ -7,16 +7,11 @@ use std::fs;
 
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{
-    parse_nom_base_str, serialize_nom_base, EntityNode, FileNode, NOM_BASE_VERSION,
+    parse_nom_base_str, serialize_nom_base_with_indent, EntityNode, FileNode, NOM_BASE_VERSION,
 };
 use stratomicon_library::{is_valid_directive_name, NomUtcTimestamp};
 use stratomicon_ruleset::{validate, CompiledRegistry};
 
-use super::helpers::{
-    collect_ruleset_authoring_errors, enforce_structured_ruleset_validation, read_bounded_nom_file,
-    write_file_atomically, ExternalNomReconcile,
-};
-use super::service::VaultService;
 use crate::config::NomFormatOptions;
 use crate::error::CoreError;
 use crate::nom::{
@@ -25,10 +20,16 @@ use crate::nom::{
 };
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::{
-    build_vault_file_entry, ensure_safe_create_target, ensure_safe_move_target, extract_file_name,
-    resolve_contained_vault_file, OpenedVaultFile, VaultFileEntry,
+    build_vault_file_entry, ensure_safe_create_target_with_root, ensure_safe_move_target_with_root,
+    extract_file_name, resolve_contained_vault_file_with_root, OpenedVaultFile, VaultFileEntry,
 };
-use crate::storage::index::EntityFilter;
+use crate::storage::index::{EntityFilter, FileStatSignature};
+
+use super::helpers::{
+    collect_ruleset_authoring_errors, enforce_structured_ruleset_validation, read_bounded_nom_file,
+    write_file_atomically, ExternalNomReconcile,
+};
+use super::service::VaultService;
 
 impl VaultService {
     /// Copies a `.nom` file inside the vault, assigning a fresh unique Base62 entity ID when Layer-1 valid.
@@ -48,8 +49,16 @@ impl VaultService {
         if source_nom == target_nom {
             return Err(CoreError::TargetPathExists);
         }
-        let source_absolute = resolve_contained_vault_file(&self.root_directory, source)?;
-        let target_absolute = ensure_safe_create_target(&self.root_directory, target.as_str())?;
+        let source_absolute = resolve_contained_vault_file_with_root(
+            &self.canonical_root,
+            &self.root_directory,
+            source,
+        )?;
+        let target_absolute = ensure_safe_create_target_with_root(
+            &self.canonical_root,
+            &self.root_directory,
+            target.as_str(),
+        )?;
         let raw_source = read_bounded_nom_file(&source_absolute)?;
 
         if let Ok(mut parsed) = parse_nom_base_str(&raw_source) {
@@ -57,10 +66,11 @@ impl VaultService {
             parsed.entity.id.clone_from(&new_id);
             parsed.entity.modified = NomUtcTimestamp::now();
             let directive = parsed.entity.directive.clone();
-            let canonical = serialize_nom_base(&parsed)?;
-            let formatted = format_nom_base_source(&canonical, indent_width)?;
+            let formatted = serialize_nom_base_with_indent(&parsed, indent_width)?;
             write_file_atomically(&target_absolute, &formatted)?;
-            self.index.upsert_entity(&target_nom, &parsed, registry)?;
+            let stat = FileStatSignature::from_path(&target_absolute);
+            self.index
+                .upsert_entity(&target_nom, &parsed, registry, stat)?;
             let entry = build_vault_file_entry(
                 &target_absolute,
                 target.as_str(),
@@ -93,10 +103,11 @@ impl VaultService {
             return Err(CoreError::InvalidIdentifier);
         }
         let relative_path = self.resolve_create_path(request)?;
-        let absolute_path = self.absolute_path_for(&relative_path);
-        if absolute_path.exists() {
-            return Err(CoreError::TargetPathExists);
-        }
+        let absolute_path = ensure_safe_create_target_with_root(
+            &self.canonical_root,
+            &self.root_directory,
+            relative_path.as_str(),
+        )?;
 
         let entity_id = self.allocate_unique_entity_id()?;
         let now = NomUtcTimestamp::now();
@@ -113,28 +124,36 @@ impl VaultService {
             nom_version: NOM_BASE_VERSION.to_owned(),
         };
         let reconciled = reconcile_local_save(None, candidate, now, retention_days)?;
-        let canonical = serialize_nom_base(&reconciled)?;
-        enforce_structured_ruleset_validation(&reconciled, registry)?;
-        let output_source = format_nom_base_source(&canonical, indent_width)?;
+        let output_source = serialize_nom_base_with_indent(&reconciled, indent_width)?;
+        let validation = enforce_structured_ruleset_validation(&reconciled, registry)?;
         write_file_atomically(&absolute_path, &output_source)?;
+        let stat = FileStatSignature::from_path(&absolute_path);
         self.index
-            .upsert_entity(&relative_path, &reconciled, registry)?;
-        self.get_entity(&reconciled.entity.id, registry)
+            .upsert_entity(&relative_path, &reconciled, registry, stat)?;
+        self.assemble_entity_detail_with_validation(
+            &relative_path,
+            output_source,
+            reconciled,
+            validation,
+        )
     }
 
-    /// Deletes a `.nom` entity from disk and removes it from the `SQLite` index.
+    /// Deletes a `.nom` entity from disk and removes it from the `SQLite` index, returning its
+    /// deleted relative path and refreshed index statistics.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when the entity does not exist or deletion fails.
-    pub fn delete_entity(&mut self, entity_id: &str) -> Result<IndexStats, CoreError> {
+    /// Returns [`CoreError`] when the entity does not exist, points to a symlink, or deletion fails.
+    pub fn delete_entity(&mut self, entity_id: &str) -> Result<(String, IndexStats), CoreError> {
         let relative_path = self.require_relative_path(entity_id)?;
-        let absolute_path = self.absolute_path_for(&relative_path);
-        if absolute_path.exists() {
-            fs::remove_file(&absolute_path)?;
+        match self.resolve_contained_nom_file(&relative_path) {
+            Ok(absolute_path) => fs::remove_file(&absolute_path)?,
+            Err(CoreError::FileNotFound) => {}
+            Err(error) => return Err(error),
         }
         self.index.delete_entity(entity_id)?;
-        self.index.get_stats()
+        let stats = self.index.get_stats()?;
+        Ok((relative_path.as_str().to_owned(), stats))
     }
 
     /// Loads one entity from disk together with live backlinks, outgoing links, Layer 2 validation,
@@ -149,7 +168,7 @@ impl VaultService {
         registry: &CompiledRegistry,
     ) -> Result<EntityDetail, CoreError> {
         let relative_path = self.require_relative_path(entity_id)?;
-        let absolute_path = self.absolute_path_for(&relative_path);
+        let absolute_path = self.resolve_contained_nom_file(&relative_path)?;
         let raw_nom = read_bounded_nom_file(&absolute_path)?;
         let file = parse_nom_base_str(&raw_nom)?;
         self.assemble_entity_detail(&relative_path, raw_nom, file, registry)
@@ -164,7 +183,8 @@ impl VaultService {
         self.index.list_entities(filter)
     }
 
-    /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID and links.
+    /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID and links,
+    /// returning `(old_relative_path, detail)` with an in-place `SQLite` path update.
     ///
     /// # Errors
     ///
@@ -174,36 +194,37 @@ impl VaultService {
         entity_id: &str,
         new_relative_path: &str,
         registry: &CompiledRegistry,
-    ) -> Result<EntityDetail, CoreError> {
+    ) -> Result<(String, EntityDetail), CoreError> {
         let current_relative = self.require_relative_path(entity_id)?;
+        let old_relative = current_relative.as_str().to_owned();
         let target_relative = RelativeNomPath::parse(new_relative_path)?;
         if current_relative == target_relative {
-            return self.get_entity(entity_id, registry);
+            let detail = self.get_entity(entity_id, registry)?;
+            return Ok((old_relative, detail));
         }
 
-        let source_absolute = self.absolute_path_for(&current_relative);
-        let source_meta = fs::symlink_metadata(&source_absolute)?;
-        if source_meta.file_type().is_symlink() || !source_meta.is_file() {
-            return Err(CoreError::InvalidRelativeNomPath);
-        }
-        let canonical_source = fs::canonicalize(&source_absolute)?;
-        let target_absolute = ensure_safe_move_target(
+        let canonical_source = self.resolve_contained_nom_file(&current_relative)?;
+        let target_absolute = ensure_safe_move_target_with_root(
+            &self.canonical_root,
             &self.root_directory,
             &canonical_source,
             current_relative.as_str(),
             target_relative.as_str(),
         )?;
 
-        let raw_nom = read_bounded_nom_file(&source_absolute)?;
+        let raw_nom = read_bounded_nom_file(&canonical_source)?;
         let file = parse_nom_base_str(&raw_nom)?;
+        let source_absolute = self.absolute_path_for(&current_relative);
         fs::rename(&source_absolute, &target_absolute)?;
+        let stat = FileStatSignature::from_path(&target_absolute);
         self.index
-            .upsert_entity(&target_relative, &file, registry)?;
-        self.get_entity(entity_id, registry)
+            .update_entity_path(entity_id, &target_relative, stat)?;
+        let detail = self.assemble_entity_detail(&target_relative, raw_nom, file, registry)?;
+        Ok((old_relative, detail))
     }
 
     /// Reconciles an edited [`FileNode`] through `NOM Sync 1.0.0`, validates Layer 1 + active Layer 2
-    /// ruleset constraints, writes atomically, and updates `SQLite`.
+    /// ruleset constraints once, writes atomically, and updates `SQLite`.
     ///
     /// # Errors
     ///
@@ -217,7 +238,7 @@ impl VaultService {
         retention_days: i64,
     ) -> Result<EntityDetail, CoreError> {
         let relative_path = self.require_relative_path(&file.entity.id)?;
-        let absolute_path = self.absolute_path_for(&relative_path);
+        let absolute_path = self.resolve_contained_nom_file(&relative_path)?;
         let existing_raw = read_bounded_nom_file(&absolute_path)?;
         let existing_file = parse_nom_base_str(&existing_raw)?;
 
@@ -227,13 +248,18 @@ impl VaultService {
             NomUtcTimestamp::now(),
             retention_days,
         )?;
-        let canonical = serialize_nom_base(&reconciled)?;
-        enforce_structured_ruleset_validation(&reconciled, registry)?;
-        let output_source = format_nom_base_source(&canonical, indent_width)?;
+        let output_source = serialize_nom_base_with_indent(&reconciled, indent_width)?;
+        let validation = enforce_structured_ruleset_validation(&reconciled, registry)?;
         write_file_atomically(&absolute_path, &output_source)?;
+        let stat = FileStatSignature::from_path(&absolute_path);
         self.index
-            .upsert_entity(&relative_path, &reconciled, registry)?;
-        self.get_entity(&reconciled.entity.id, registry)
+            .upsert_entity(&relative_path, &reconciled, registry, stat)?;
+        self.assemble_entity_detail_with_validation(
+            &relative_path,
+            output_source,
+            reconciled,
+            validation,
+        )
     }
 
     /// Parses raw `NOM 1.0.0` text, enforces Layer 1 syntax + ID preservation (non-blocking on Layer 2),
@@ -260,12 +286,18 @@ impl VaultService {
             return Err(CoreError::EntityIdMismatch);
         }
         let relative_path = self.require_relative_path(entity_id)?;
-        let absolute_path = self.absolute_path_for(&relative_path);
+        let absolute_path = self.resolve_contained_nom_file(&relative_path)?;
         let output_source = format_nom_base_source(raw_source, indent_width)?;
+        let final_file = if output_source == raw_source {
+            parsed
+        } else {
+            parse_nom_base_str(&output_source)?
+        };
         write_file_atomically(&absolute_path, &output_source)?;
+        let stat = FileStatSignature::from_path(&absolute_path);
         self.index
-            .upsert_entity(&relative_path, &parsed, registry)?;
-        self.get_entity(entity_id, registry)
+            .upsert_entity(&relative_path, &final_file, registry, stat)?;
+        self.assemble_entity_detail(&relative_path, output_source, final_file, registry)
     }
 
     /// Persists raw `.nom` source text directly to an existing vault `.nom` file even when Layer 1
@@ -283,8 +315,7 @@ impl VaultService {
         registry: &CompiledRegistry,
     ) -> Result<RawNomSaveResult, CoreError> {
         let validated = RelativeNomPath::parse(relative_path)?;
-        let vault_path = RelativeVaultPath::parse(validated.as_str())?;
-        let absolute_path = resolve_contained_vault_file(&self.root_directory, &vault_path)?;
+        let absolute_path = self.resolve_contained_nom_file(&validated)?;
         if raw_source.len() > MAX_FILE_BYTES {
             return Err(CoreError::NomFileTooLarge {
                 length: raw_source.len(),
@@ -300,14 +331,22 @@ impl VaultService {
                 } else {
                     raw_source.to_owned()
                 };
+                let final_file = if output_source == raw_source {
+                    file
+                } else {
+                    parse_nom_base_str(&output_source)?
+                };
                 write_file_atomically(&absolute_path, &output_source)?;
                 if let Some(previous_id) = previous_id_at_path {
-                    if previous_id != file.entity.id {
+                    if previous_id != final_file.entity.id {
                         self.index.delete_entity(&previous_id)?;
                     }
                 }
-                self.index.upsert_entity(&validated, &file, registry)?;
-                let detail = self.get_entity(&file.entity.id, registry)?;
+                let stat = FileStatSignature::from_path(&absolute_path);
+                self.index
+                    .upsert_entity(&validated, &final_file, registry, stat)?;
+                let detail =
+                    self.assemble_entity_detail(&validated, output_source, final_file, registry)?;
                 Ok(RawNomSaveResult::Valid {
                     detail: Box::new(detail),
                 })
@@ -376,8 +415,7 @@ impl VaultService {
         relative_path: &RelativeNomPath,
         registry: &CompiledRegistry,
     ) -> Result<OpenedVaultFile, CoreError> {
-        let vault_path = RelativeVaultPath::parse(relative_path.as_str())?;
-        let absolute_path = resolve_contained_vault_file(&self.root_directory, &vault_path)?;
+        let absolute_path = self.resolve_contained_nom_file(relative_path)?;
         let raw_nom = read_bounded_nom_file(&absolute_path)?;
         let size_bytes = u64::try_from(raw_nom.len()).unwrap_or(u64::MAX);
 
@@ -400,7 +438,8 @@ impl VaultService {
         }
     }
 
-    /// Reconciles an externally created, modified, moved, or deleted `.nom` file against the index.
+    /// Reconciles an externally created, modified, moved, or deleted `.nom` file against the index
+    /// without following symlinks.
     ///
     /// # Errors
     ///
@@ -410,52 +449,75 @@ impl VaultService {
         relative_path: &RelativeNomPath,
         registry: &CompiledRegistry,
     ) -> Result<ExternalNomReconcile, CoreError> {
-        let absolute_path = self.absolute_path_for(relative_path);
-        if absolute_path.is_file() {
-            let Ok(raw_nom) = read_bounded_nom_file(&absolute_path) else {
-                return self.invalidate_indexed_path(relative_path);
-            };
-            let Ok(file) = self.validate_layer1_for_path(Some(relative_path), &raw_nom)? else {
-                return self.invalidate_indexed_path(relative_path);
-            };
-            let entity_id = file.entity.id.clone();
-            let entity_directive = file.entity.directive.clone();
-            let previous_path = self.index.find_relative_path(&entity_id)?;
-            if let Some(previous_id_at_path) =
-                self.index.find_entity_id_by_path(relative_path.as_str())?
-            {
-                if previous_id_at_path != entity_id {
-                    self.index.delete_entity(&previous_id_at_path)?;
+        let canonical_file = match self.resolve_contained_nom_file(relative_path) {
+            Ok(path) => path,
+            Err(CoreError::FileNotFound) => {
+                if let Some(existing_id) =
+                    self.index.find_entity_id_by_path(relative_path.as_str())?
+                {
+                    self.index.delete_entity(&existing_id)?;
+                    return Ok(ExternalNomReconcile::Deleted {
+                        entity_id: existing_id,
+                        relative_path: relative_path.as_str().to_owned(),
+                    });
                 }
+                return Ok(ExternalNomReconcile::Unchanged);
             }
-            self.index.upsert_entity(relative_path, &file, registry)?;
-            return Ok(match previous_path {
-                None => ExternalNomReconcile::Created {
-                    entity_directive,
-                    entity_id,
-                    relative_path: relative_path.as_str().to_owned(),
-                },
-                Some(old_path) if old_path.as_str() != relative_path.as_str() => {
-                    ExternalNomReconcile::Moved {
-                        entity_id,
-                        new_relative_path: relative_path.as_str().to_owned(),
-                        old_relative_path: old_path.as_str().to_owned(),
-                    }
+            Err(_) => {
+                if self
+                    .index
+                    .find_entity_id_by_path(relative_path.as_str())?
+                    .is_some()
+                {
+                    return self.invalidate_indexed_path(relative_path);
                 }
-                Some(_) => ExternalNomReconcile::Updated {
-                    entity_id,
-                    relative_path: relative_path.as_str().to_owned(),
-                },
-            });
+                return Ok(ExternalNomReconcile::Unchanged);
+            }
+        };
+
+        let Ok(raw_nom) = read_bounded_nom_file(&canonical_file) else {
+            return self.invalidate_indexed_path(relative_path);
+        };
+        let Ok(file) = parse_nom_base_str(&raw_nom) else {
+            return self.invalidate_indexed_path(relative_path);
+        };
+        let entity_id = file.entity.id.clone();
+        let entity_directive = file.entity.directive.clone();
+        let previous_path = self.index.find_relative_path(&entity_id)?;
+
+        if let Some(ref old_path) = previous_path {
+            if old_path != relative_path && self.resolve_contained_nom_file(old_path).is_ok() {
+                return self.invalidate_indexed_path(relative_path);
+            }
+        }
+        if let Some(previous_id_at_path) =
+            self.index.find_entity_id_by_path(relative_path.as_str())?
+        {
+            if previous_id_at_path != entity_id {
+                self.index.delete_entity(&previous_id_at_path)?;
+            }
         }
 
-        if let Some(existing_id) = self.index.find_entity_id_by_path(relative_path.as_str())? {
-            self.index.delete_entity(&existing_id)?;
-            return Ok(ExternalNomReconcile::Deleted {
-                entity_id: existing_id,
+        let stat = FileStatSignature::from_path(&canonical_file);
+        self.index
+            .upsert_entity(relative_path, &file, registry, stat)?;
+        Ok(match previous_path {
+            None => ExternalNomReconcile::Created {
+                entity_directive,
+                entity_id,
                 relative_path: relative_path.as_str().to_owned(),
-            });
-        }
-        Ok(ExternalNomReconcile::Unchanged)
+            },
+            Some(old_path) if old_path.as_str() != relative_path.as_str() => {
+                ExternalNomReconcile::Moved {
+                    entity_id,
+                    new_relative_path: relative_path.as_str().to_owned(),
+                    old_relative_path: old_path.as_str().to_owned(),
+                }
+            }
+            Some(_) => ExternalNomReconcile::Updated {
+                entity_id,
+                relative_path: relative_path.as_str().to_owned(),
+            },
+        })
     }
 }

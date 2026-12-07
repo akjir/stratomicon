@@ -91,7 +91,7 @@ pub fn extract_lowercase_extension(relative_path: &str) -> Option<String> {
     if dot_index == 0 || dot_index + 1 >= file_name.len() {
         return None;
     }
-    Some(file_name[dot_index..].to_ascii_lowercase())
+    file_name.get(dot_index..).map(str::to_ascii_lowercase)
 }
 
 /// Returns true when `relative_path` ends with `.nom` (ASCII case-insensitive) and has a stem.
@@ -100,7 +100,11 @@ pub fn has_nom_extension(relative_path: &str) -> bool {
     let Some(file_name) = relative_path.rsplit(['/', '\\']).next() else {
         return false;
     };
-    file_name.len() > 4 && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".nom")
+    let bytes = file_name.as_bytes();
+    bytes.len() > 4
+        && bytes
+            .get(bytes.len() - 4..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".nom"))
 }
 
 /// Normalizes a dot-prefixed or bare extension into canonical lowercase `".pdf"`, rejecting `.nom`,
@@ -250,6 +254,37 @@ fn insert_normalized_handler_extensions(
     for raw_extension in raw_extensions {
         if let Some(normalized) = normalize_extension(raw_extension) {
             extensions.insert(normalized);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_nom_extension_handles_multibyte_utf8_without_panicking() {
+        for non_nom in [
+            "",
+            ".nom",
+            "café.md",
+            "Prüfung.md",
+            "café.txt",
+            "日本語.md",
+            "café.nomp",
+            "é.md",
+        ] {
+            assert!(
+                !has_nom_extension(non_nom),
+                "expected has_nom_extension false for `{non_nom}`"
+            );
+        }
+
+        for valid_nom in ["café.nom", "folder/Prüfung.NOM", "日本語.nom"] {
+            assert!(
+                has_nom_extension(valid_nom),
+                "expected has_nom_extension true for `{valid_nom}`"
+            );
         }
     }
 }

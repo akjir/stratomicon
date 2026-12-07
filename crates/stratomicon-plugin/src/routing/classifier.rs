@@ -10,6 +10,7 @@
 //! 4. Unhandled binary or oversized files -> [`FileDispatchResult::BinaryUnsupported`]
 
 use serde::{Deserialize, Serialize};
+use stratomicon_library::is_forbidden_control_or_bidi;
 
 use crate::manifest::types::FileHandlerSpec;
 use crate::registry::PluginRegistry;
@@ -44,6 +45,57 @@ const KNOWN_BINARY_EXTENSIONS: &[&str] = &[
     ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav", ".webm",
     ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
 ];
+
+/// Maximum byte length retained for caller-supplied MIME hints in binary fallback labels.
+const MAX_BINARY_LABEL_MIME_BYTES: usize = 128;
+
+/// Pure, I/O-free classifier routing vault files into native `.nom`, plugin, raw text, or binary fallback.
+pub struct FileClassifier;
+
+impl FileClassifier {
+    /// Classifies a vault file from its normalized relative path, optional MIME hint,
+    /// leading byte sample, and total byte size.
+    #[must_use]
+    pub fn classify(
+        registry: &PluginRegistry,
+        relative_path: &str,
+        mime_type: Option<&str>,
+        sample_bytes: &[u8],
+        size_bytes: u64,
+    ) -> FileDispatchResult {
+        if has_nom_extension(relative_path) {
+            return FileDispatchResult::NativeNom;
+        }
+
+        if let Some(resolved) = registry.resolve_file_handler(relative_path, mime_type) {
+            return FileDispatchResult::from_resolved_handler(resolved);
+        }
+
+        Self::classify_without_plugins(relative_path, mime_type, sample_bytes, size_bytes)
+    }
+
+    /// Classifies a vault file bypassing all plugin handlers (`.nom`, raw UTF-8 text, or binary fallback).
+    #[must_use]
+    pub fn classify_without_plugins(
+        relative_path: &str,
+        mime_type: Option<&str>,
+        sample_bytes: &[u8],
+        size_bytes: u64,
+    ) -> FileDispatchResult {
+        if has_nom_extension(relative_path) {
+            return FileDispatchResult::NativeNom;
+        }
+
+        if is_probably_utf8_text(relative_path, sample_bytes, size_bytes) {
+            return FileDispatchResult::RawText { size_bytes };
+        }
+
+        FileDispatchResult::BinaryUnsupported {
+            detected_type: detect_binary_label(relative_path, mime_type, sample_bytes),
+            size_bytes,
+        }
+    }
+}
 
 /// Four-way classification result produced by [`FileClassifier::classify`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -101,54 +153,6 @@ impl FileDispatchResult {
     }
 }
 
-/// Pure, I/O-free classifier routing vault files into native `.nom`, plugin, raw text, or binary fallback.
-pub struct FileClassifier;
-
-impl FileClassifier {
-    /// Classifies a vault file from its normalized relative path, optional MIME hint,
-    /// leading byte sample, and total byte size.
-    #[must_use]
-    pub fn classify(
-        registry: &PluginRegistry,
-        relative_path: &str,
-        mime_type: Option<&str>,
-        sample_bytes: &[u8],
-        size_bytes: u64,
-    ) -> FileDispatchResult {
-        if has_nom_extension(relative_path) {
-            return FileDispatchResult::NativeNom;
-        }
-
-        if let Some(resolved) = registry.resolve_file_handler(relative_path, mime_type) {
-            return FileDispatchResult::from_resolved_handler(resolved);
-        }
-
-        Self::classify_without_plugins(relative_path, mime_type, sample_bytes, size_bytes)
-    }
-
-    /// Classifies a vault file bypassing all plugin handlers (`.nom`, raw UTF-8 text, or binary fallback).
-    #[must_use]
-    pub fn classify_without_plugins(
-        relative_path: &str,
-        mime_type: Option<&str>,
-        sample_bytes: &[u8],
-        size_bytes: u64,
-    ) -> FileDispatchResult {
-        if has_nom_extension(relative_path) {
-            return FileDispatchResult::NativeNom;
-        }
-
-        if is_probably_utf8_text(relative_path, sample_bytes, size_bytes) {
-            return FileDispatchResult::RawText { size_bytes };
-        }
-
-        FileDispatchResult::BinaryUnsupported {
-            detected_type: detect_binary_label(relative_path, mime_type, sample_bytes),
-            size_bytes,
-        }
-    }
-}
-
 /// Detects a concise Sentence-case type description from MIME hints, magic headers, or extension.
 #[must_use]
 pub fn detect_binary_label(
@@ -156,8 +160,8 @@ pub fn detect_binary_label(
     mime_type: Option<&str>,
     sample_bytes: &[u8],
 ) -> String {
-    if let Some(mime) = mime_type.map(str::trim).filter(|value| !value.is_empty()) {
-        return mime.to_owned();
+    if let Some(mime_label) = mime_type.and_then(sanitize_mime_label) {
+        return mime_label;
     }
     if sample_bytes.starts_with(b"%PDF-") {
         return "PDF document (application/pdf)".to_owned();
@@ -177,7 +181,9 @@ pub fn detect_binary_label(
     if sample_bytes.starts_with(b"SQLite format 3\0") {
         return "SQLite database".to_owned();
     }
-    if let Some(extension) = extract_lowercase_extension(relative_path) {
+    if let Some(extension) =
+        extract_lowercase_extension(relative_path).and_then(|value| sanitize_mime_label(&value))
+    {
         return format!("Binary file ({extension})");
     }
     "Binary data (application/octet-stream)".to_owned()
@@ -225,8 +231,8 @@ pub fn is_probably_utf8_text(relative_path: &str, sample_bytes: &[u8], size_byte
         }
     }
 
-    let inspect_len = sample_bytes.len().min(TEXT_SNIFF_BYTES);
-    let prefix = &sample_bytes[..inspect_len];
+    let inspect_length = sample_bytes.len().min(TEXT_SNIFF_BYTES);
+    let prefix = &sample_bytes[..inspect_length];
     if prefix.contains(&0) {
         return false;
     }
@@ -234,7 +240,7 @@ pub fn is_probably_utf8_text(relative_path: &str, sample_bytes: &[u8], size_byte
         return false;
     }
 
-    let is_truncated = usize::try_from(size_bytes).map_or(true, |total| inspect_len < total);
+    let is_truncated = usize::try_from(size_bytes).map_or(true, |total| inspect_length < total);
     match std::str::from_utf8(prefix) {
         Ok(_) => true,
         Err(error) => is_truncated && error.error_len().is_none(),
@@ -244,4 +250,24 @@ pub fn is_probably_utf8_text(relative_path: &str, sample_bytes: &[u8], size_byte
 /// Returns true for non-whitespace ASCII control bytes that signal binary payloads.
 const fn is_binary_control_byte(byte: u8) -> bool {
     byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+/// Strips forbidden control/`BiDi` characters and clamps untrusted MIME hints to [`MAX_BINARY_LABEL_MIME_BYTES`].
+fn sanitize_mime_label(raw: &str) -> Option<String> {
+    let mut sanitized = String::with_capacity(raw.len().min(MAX_BINARY_LABEL_MIME_BYTES));
+    for character in raw.trim().chars() {
+        if is_forbidden_control_or_bidi(character) {
+            continue;
+        }
+        if sanitized.len().saturating_add(character.len_utf8()) > MAX_BINARY_LABEL_MIME_BYTES {
+            break;
+        }
+        sanitized.push(character);
+    }
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }

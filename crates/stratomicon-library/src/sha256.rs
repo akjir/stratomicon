@@ -3,6 +3,18 @@
 
 //! Pure `std` FIPS 180-4 SHA-256 cryptographic digest and constant-time comparison helpers.
 
+/// Top-level development directories excluded from runtime plugin packages and package digests.
+pub const PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS: &[&str] = &["node_modules", "target", "tests", "wasm"];
+
+/// Canonical domain prefix separating Stratomicon plugin package digests from raw digests.
+pub const PLUGIN_PACKAGE_HASH_DOMAIN: &str = "stratomicon-plugin-sha256-v1";
+
+/// Byte length of a raw SHA-256 digest (256 bits).
+pub const SHA256_DIGEST_BYTES: usize = 32;
+
+/// Character length of a hexadecimal-encoded SHA-256 digest.
+pub const SHA256_HEX_LEN: usize = 64;
+
 /// Lowercase hexadecimal ASCII lookup table.
 const HEX_DIGITS_LOWER: &[u8; 16] = b"0123456789abcdef";
 
@@ -86,22 +98,13 @@ const ROUND_CONSTANTS: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Canonical domain prefix separating Stratomicon plugin package digests from raw digests.
-pub const PLUGIN_PACKAGE_HASH_DOMAIN: &str = "stratomicon-plugin-sha256-v1";
-
-/// Top-level development directories excluded from runtime plugin packages and package digests.
-pub const PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS: &[&str] = &["node_modules", "target", "tests", "wasm"];
-
 /// Fixed message block length in bytes for SHA-256 (512 bits).
 const SHA256_BLOCK_BYTES: usize = 64;
 
-/// Byte length of a raw SHA-256 digest (256 bits).
-pub const SHA256_DIGEST_BYTES: usize = 32;
-
-/// Character length of a hexadecimal-encoded SHA-256 digest.
-pub const SHA256_HEX_LEN: usize = 64;
-
 /// Domain-separated, length-prefixed SHA-256 accumulator for ordered `(path, bytes)` entries.
+///
+/// Wire format (`stratomicon-plugin-sha256-v1`):
+/// `<domain_tag>\n` followed by `<relative_path>\0<u64_be_len><bytes>` per entry.
 #[derive(Clone, Debug)]
 pub struct CanonicalDigestHasher {
     hasher: Sha256,
@@ -109,8 +112,14 @@ pub struct CanonicalDigestHasher {
 
 impl CanonicalDigestHasher {
     /// Creates a new canonical digest hasher seeded with `domain_tag`.
+    ///
+    /// Callers must pass a `domain_tag` containing no `\n` delimiter bytes.
     #[must_use]
     pub fn new(domain_tag: &str) -> Self {
+        debug_assert!(
+            !domain_tag.as_bytes().contains(&b'\n'),
+            "domain_tag must not contain newline delimiter"
+        );
         let mut hasher = Sha256::new();
         hasher.update(domain_tag.as_bytes());
         hasher.update(b"\n");
@@ -118,11 +127,17 @@ impl CanonicalDigestHasher {
     }
 
     /// Appends one normalized relative path and its raw file bytes with length-prefixed framing.
+    ///
+    /// Callers must pass a `relative_path` containing no `\0` delimiter bytes.
     pub fn add_entry(&mut self, relative_path: &str, bytes: &[u8]) {
+        debug_assert!(
+            !relative_path.as_bytes().contains(&0),
+            "relative_path must not contain NUL delimiter"
+        );
         self.hasher.update(relative_path.as_bytes());
         self.hasher.update(&[0]);
-        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        self.hasher.update(&byte_len.to_be_bytes());
+        let byte_length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.hasher.update(&byte_length.to_be_bytes());
         self.hasher.update(bytes);
     }
 
@@ -137,7 +152,7 @@ impl CanonicalDigestHasher {
 #[derive(Clone, Debug)]
 pub struct Sha256 {
     buffer: [u8; SHA256_BLOCK_BYTES],
-    buffer_len: usize,
+    buffer_length: usize,
     state: [u32; 8],
     total_bytes: u64,
 }
@@ -148,7 +163,7 @@ impl Sha256 {
     pub const fn new() -> Self {
         Self {
             buffer: [0; SHA256_BLOCK_BYTES],
-            buffer_len: 0,
+            buffer_length: 0,
             state: INITIAL_HASH_STATE,
             total_bytes: 0,
         }
@@ -158,24 +173,29 @@ impl Sha256 {
     #[must_use]
     pub fn finalize(mut self) -> [u8; SHA256_DIGEST_BYTES] {
         let total_bits = self.total_bytes.wrapping_mul(8);
-        self.buffer[self.buffer_len] = 0x80;
-        self.buffer_len += 1;
+        if let Some(slot) = self.buffer.get_mut(self.buffer_length) {
+            *slot = 0x80;
+        }
+        self.buffer_length += 1;
 
-        if self.buffer_len > 56 {
-            self.buffer[self.buffer_len..SHA256_BLOCK_BYTES].fill(0);
+        if self.buffer_length > 56 {
+            if let Some(tail) = self.buffer.get_mut(self.buffer_length..SHA256_BLOCK_BYTES) {
+                tail.fill(0);
+            }
             compress_block(&mut self.state, &self.buffer);
             self.buffer.fill(0);
-        } else {
-            self.buffer[self.buffer_len..56].fill(0);
+        } else if let Some(padding) = self.buffer.get_mut(self.buffer_length..56) {
+            padding.fill(0);
         }
 
-        self.buffer[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        if let Some(length_slot) = self.buffer.get_mut(56..SHA256_BLOCK_BYTES) {
+            length_slot.copy_from_slice(&total_bits.to_be_bytes());
+        }
         compress_block(&mut self.state, &self.buffer);
 
         let mut digest = [0_u8; SHA256_DIGEST_BYTES];
-        for (index, word) in self.state.iter().enumerate() {
-            let offset = index * 4;
-            digest[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        for (chunk, word) in digest.chunks_exact_mut(4).zip(self.state.iter()) {
+            chunk.copy_from_slice(&word.to_be_bytes());
         }
         digest
     }
@@ -192,32 +212,38 @@ impl Sha256 {
             .total_bytes
             .wrapping_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
 
-        if self.buffer_len > 0 {
-            let needed = SHA256_BLOCK_BYTES - self.buffer_len;
+        if self.buffer_length > 0 {
+            let needed = SHA256_BLOCK_BYTES - self.buffer_length;
             if bytes.len() < needed {
-                let end = self.buffer_len + bytes.len();
-                self.buffer[self.buffer_len..end].copy_from_slice(bytes);
-                self.buffer_len = end;
+                let end = self.buffer_length + bytes.len();
+                if let Some(target) = self.buffer.get_mut(self.buffer_length..end) {
+                    target.copy_from_slice(bytes);
+                }
+                self.buffer_length = end;
                 return;
             }
             let (head, tail) = bytes.split_at(needed);
-            self.buffer[self.buffer_len..SHA256_BLOCK_BYTES].copy_from_slice(head);
+            if let Some(target) = self.buffer.get_mut(self.buffer_length..SHA256_BLOCK_BYTES) {
+                target.copy_from_slice(head);
+            }
             compress_block(&mut self.state, &self.buffer);
-            self.buffer_len = 0;
+            self.buffer_length = 0;
             bytes = tail;
         }
 
         let chunks = bytes.chunks_exact(SHA256_BLOCK_BYTES);
         let remainder = chunks.remainder();
         for chunk in chunks {
-            let mut block = [0_u8; SHA256_BLOCK_BYTES];
-            block.copy_from_slice(chunk);
-            compress_block(&mut self.state, &block);
+            if let Ok(block) = <&[u8; SHA256_BLOCK_BYTES]>::try_from(chunk) {
+                compress_block(&mut self.state, block);
+            }
         }
 
         if !remainder.is_empty() {
-            self.buffer[..remainder.len()].copy_from_slice(remainder);
-            self.buffer_len = remainder.len();
+            if let Some(target) = self.buffer.get_mut(..remainder.len()) {
+                target.copy_from_slice(remainder);
+            }
+            self.buffer_length = remainder.len();
         }
     }
 }
@@ -234,20 +260,24 @@ pub fn constant_time_eq_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut diff: u8 = 0;
+    let mut difference: u8 = 0;
     for (left_byte, right_byte) in left.iter().zip(right.iter()) {
-        diff |= left_byte ^ right_byte;
+        difference |= left_byte ^ right_byte;
     }
-    diff == 0
+    difference == 0
 }
 
 /// Encodes raw bytes as a lowercase hexadecimal string.
 #[must_use]
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        output.push(char::from(HEX_DIGITS_LOWER[usize::from(*byte >> 4)]));
-        output.push(char::from(HEX_DIGITS_LOWER[usize::from(*byte & 0x0F)]));
+    for &byte in bytes {
+        if let Some(&high) = HEX_DIGITS_LOWER.get(usize::from(byte >> 4)) {
+            output.push(char::from(high));
+        }
+        if let Some(&low) = HEX_DIGITS_LOWER.get(usize::from(byte & 0x0F)) {
+            output.push(char::from(low));
+        }
     }
     output
 }
@@ -280,12 +310,12 @@ fn compress_block(state: &mut [u32; 8], block: &[u8; SHA256_BLOCK_BYTES]) {
     let schedule = expand_message_schedule(block);
     let mut working = *state;
 
-    for round in 0..64 {
-        execute_round(&mut working, schedule[round], ROUND_CONSTANTS[round]);
+    for (&schedule_word, &round_constant) in schedule.iter().zip(ROUND_CONSTANTS.iter()) {
+        execute_round(&mut working, schedule_word, round_constant);
     }
 
-    for index in 0..8 {
-        state[index] = state[index].wrapping_add(working[index]);
+    for (state_word, &working_word) in state.iter_mut().zip(working.iter()) {
+        *state_word = state_word.wrapping_add(working_word);
     }
 }
 
@@ -319,21 +349,19 @@ fn execute_round(working: &mut [u32; 8], schedule_word: u32, round_constant: u32
 /// Expands a 64-byte message block into the 64-word SHA-256 message schedule.
 fn expand_message_schedule(block: &[u8; SHA256_BLOCK_BYTES]) -> [u32; 64] {
     let mut schedule = [0_u32; 64];
-    for (index, slot) in schedule.iter_mut().enumerate().take(16) {
-        let offset = index * 4;
-        *slot = u32::from_be_bytes([
-            block[offset],
-            block[offset + 1],
-            block[offset + 2],
-            block[offset + 3],
-        ]);
+    for (slot, chunk) in schedule.iter_mut().take(16).zip(block.chunks_exact(4)) {
+        if let Ok(word_bytes) = <[u8; 4]>::try_from(chunk) {
+            *slot = u32::from_be_bytes(word_bytes);
+        }
     }
     for index in 16..64 {
-        let prev_fifteen = schedule[index - 15];
-        let prev_two = schedule[index - 2];
-        let sigma_zero =
-            prev_fifteen.rotate_right(7) ^ prev_fifteen.rotate_right(18) ^ (prev_fifteen >> 3);
-        let sigma_one = prev_two.rotate_right(17) ^ prev_two.rotate_right(19) ^ (prev_two >> 10);
+        let previous_fifteen = schedule[index - 15];
+        let previous_two = schedule[index - 2];
+        let sigma_zero = previous_fifteen.rotate_right(7)
+            ^ previous_fifteen.rotate_right(18)
+            ^ (previous_fifteen >> 3);
+        let sigma_one =
+            previous_two.rotate_right(17) ^ previous_two.rotate_right(19) ^ (previous_two >> 10);
         schedule[index] = schedule[index - 16]
             .wrapping_add(sigma_zero)
             .wrapping_add(schedule[index - 7])

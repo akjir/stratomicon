@@ -11,7 +11,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::error::ServerError;
-use crate::state::ServerState;
+use crate::state::{run_blocking, ServerState};
 
 /// Request wrapper for `POST /api/vaults/create`.
 #[derive(Deserialize)]
@@ -81,7 +81,7 @@ pub(super) fn router() -> Router<ServerState> {
 
 /// Handles `POST /api/vault/close`.
 async fn handle_close_vault(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let status = state.close_vault()?;
+    let status = run_blocking(move || state.close_vault()).await?;
     super::log_debug("transport", "Handled POST /api/vault/close.");
     Ok(Json(status).into_response())
 }
@@ -92,11 +92,14 @@ async fn handle_create_vault(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: CreateVaultBody = super::parse_json_body(&body)?;
-    let result = state.create_vault(
-        &payload.parent_path,
-        &payload.vault_name,
-        payload.seed_if_empty.unwrap_or(false),
-    )?;
+    let result = run_blocking(move || {
+        state.create_vault(
+            &payload.parent_path,
+            &payload.vault_name,
+            payload.seed_if_empty.unwrap_or(false),
+        )
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/vaults/create.");
     Ok(Json(result).into_response())
 }
@@ -105,7 +108,7 @@ async fn handle_create_vault(
 async fn handle_get_runtime_status(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
-    let status = state.get_runtime_status()?;
+    let status = run_blocking(move || state.get_runtime_status()).await?;
     super::log_debug("transport", "Handled GET /api/runtime/status.");
     Ok(Json(status).into_response())
 }
@@ -114,14 +117,14 @@ async fn handle_get_runtime_status(
 async fn handle_get_server_status(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
-    let status = state.get_server_status()?;
+    let status = run_blocking(move || state.get_server_status()).await?;
     super::log_debug("transport", "Handled GET /api/server/status.");
     Ok(Json(status).into_response())
 }
 
 /// Handles `GET /api/vaults`.
 async fn handle_list_vaults(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let registry = state.core().list_vaults()?;
+    let registry = run_blocking(move || Ok(state.core().list_vaults()?)).await?;
     super::log_debug("transport", "Handled GET /api/vaults.");
     Ok(Json(registry).into_response())
 }
@@ -132,7 +135,8 @@ async fn handle_move_vault(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: MoveVaultBody = super::parse_json_body(&body)?;
-    let result = state.move_vault(&payload.vault_id, &payload.new_parent_path)?;
+    let result =
+        run_blocking(move || state.move_vault(&payload.vault_id, &payload.new_parent_path)).await?;
     super::log_debug("transport", "Handled POST /api/vaults/move.");
     Ok(Json(result).into_response())
 }
@@ -143,18 +147,21 @@ async fn handle_open_vault(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: OpenVaultBody = super::parse_optional_json_body(&body)?;
-    let snapshot = if payload.must_exist.unwrap_or(false) {
-        let explicit = payload.raw_path.as_deref().ok_or(ServerError::BadRequest {
-            code: "empty_vault_path",
-            message: "Vault path must not be empty.",
-        })?;
-        state.open_existing_vault(explicit)?
-    } else {
-        state.open_vault(
-            payload.raw_path.as_deref(),
-            payload.seed_if_empty.unwrap_or(true),
-        )?
-    };
+    let snapshot = run_blocking(move || {
+        if payload.must_exist.unwrap_or(false) {
+            let explicit = payload.raw_path.as_deref().ok_or(ServerError::BadRequest {
+                code: "empty_vault_path",
+                message: "Vault path must not be empty.",
+            })?;
+            state.open_existing_vault(explicit)
+        } else {
+            state.open_vault(
+                payload.raw_path.as_deref(),
+                payload.seed_if_empty.unwrap_or(true),
+            )
+        }
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/vault/open.");
     Ok(Json(snapshot).into_response())
 }
@@ -165,7 +172,8 @@ async fn handle_remove_vault(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: VaultIdOnlyBody = super::parse_json_body(&body)?;
-    let registry = state.core().remove_vault_from_list(&payload.vault_id)?;
+    let registry =
+        run_blocking(move || Ok(state.core().remove_vault_from_list(&payload.vault_id)?)).await?;
     super::log_debug("transport", "Handled POST /api/vaults/remove.");
     Ok(Json(registry).into_response())
 }
@@ -176,7 +184,8 @@ async fn handle_rename_vault(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: RenameVaultBody = super::parse_json_body(&body)?;
-    let result = state.rename_vault(&payload.vault_id, &payload.new_name)?;
+    let result =
+        run_blocking(move || state.rename_vault(&payload.vault_id, &payload.new_name)).await?;
     super::log_debug("transport", "Handled POST /api/vaults/rename.");
     Ok(Json(result).into_response())
 }
@@ -187,9 +196,12 @@ async fn handle_reveal_vault(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: VaultIdOnlyBody = super::parse_json_body(&body)?;
-    let _ = state
-        .core()
-        .resolve_vault_directory_path(&payload.vault_id)?;
+    let _ = run_blocking(move || {
+        Ok(state
+            .core()
+            .resolve_vault_directory_path(&payload.vault_id)?)
+    })
+    .await?;
     Err(ServerError::ExternalOpenUnsupported)
 }
 
@@ -207,7 +219,7 @@ async fn handle_set_vault_path(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SetVaultPathBody = super::parse_json_body(&body)?;
-    let status = state.set_vault_path(&payload.raw_path)?;
+    let status = run_blocking(move || state.set_vault_path(&payload.raw_path)).await?;
     super::log_debug("transport", "Handled POST /api/runtime/vault-path.");
     Ok(Json(status).into_response())
 }

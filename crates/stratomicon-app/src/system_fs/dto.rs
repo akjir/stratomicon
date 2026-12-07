@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Serializable system application descriptor returned by `listOpenWithApps`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemAppInfoDto {
     /// Stable host-assigned application identifier (desktop ID or Windows ProgID/command key).
@@ -18,7 +18,7 @@ pub struct SystemAppInfoDto {
 }
 
 /// Serializable directory listing snapshot returned by `listDirectory`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemDirListingDto {
     /// Immediate child entries of `path`, bounded by `MAX_DIR_ENTRIES`.
@@ -32,7 +32,7 @@ pub struct SystemDirListingDto {
 }
 
 /// Serializable per-item result returned by batch transfer operations (`moveEntries`, `copyEntries`).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsBatchOutcomeDto {
     /// Resulting destination path on disk when the operation succeeded.
@@ -46,7 +46,7 @@ pub struct SystemFsBatchOutcomeDto {
 }
 
 /// Serializable capability snapshot returned by `getCapabilities` without throwing.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsCapabilitiesDto {
     /// True when POSIX executable bit toggling (`setExecutable`) is supported and permitted.
@@ -74,7 +74,7 @@ pub struct SystemFsCapabilitiesDto {
 }
 
 /// Serializable options accepted by `compressEntries`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsCompressOptionsDto {
     /// Archive format (`"zip"` default, or `"tar.gz"`).
@@ -86,7 +86,7 @@ pub struct SystemFsCompressOptionsDto {
 }
 
 /// Serializable options accepted by `deletePermanently`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsDeleteOptionsDto {
     /// Optional caller-supplied job identifier for cancellation via `cancelJob`.
@@ -95,7 +95,7 @@ pub struct SystemFsDeleteOptionsDto {
 }
 
 /// Serializable metadata for a single OS filesystem entry (file, directory, or symlink).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsEntryDto {
     /// Bounded immediate child count for directories (`None` for non-directories or unreadable dirs).
@@ -131,7 +131,7 @@ pub struct SystemFsEntryDto {
 }
 
 /// Serializable options accepted by `listDirectory`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsListOptionsDto {
     /// Include dot-prefixed or OS-hidden entries when true.
@@ -140,7 +140,7 @@ pub struct SystemFsListOptionsDto {
 }
 
 /// Serializable options accepted by `listRecents`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsRecentsOptionsDto {
     /// Maximum number of recent items to return (clamped to `<= 200`).
@@ -149,7 +149,7 @@ pub struct SystemFsRecentsOptionsDto {
 }
 
 /// Serializable options accepted by `searchDirectory`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsSearchOptionsDto {
     /// Optional lowercase file extensions filter without leading dots.
@@ -170,7 +170,7 @@ pub struct SystemFsSearchOptionsDto {
 }
 
 /// Serializable options accepted by `moveEntries` and `copyEntries`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsTransferOptionsDto {
     /// Collision resolution policy: `"fail"` (default), `"rename"`, `"overwrite"`, or `"skip"`.
@@ -182,7 +182,7 @@ pub struct SystemFsTransferOptionsDto {
 }
 
 /// Serializable OS place entry (Home, Known Folders, mounts, or drive roots) returned by `listPlaces`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemPlaceEntryDto {
     /// Shell icon token (`"home"`, `"folder"`, `"documents"`, `"download"`, `"music"`, `"image"`, `"video"`, `"hard-drive"`).
@@ -198,7 +198,7 @@ pub struct SystemPlaceEntryDto {
 }
 
 /// Serializable OS Trash / Recycle Bin entry returned by `listTrash`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemTrashEntryDto {
     /// Deletion timestamp in Unix epoch milliseconds when available.

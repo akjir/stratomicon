@@ -10,10 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::extract_relative_file_name;
 
-use super::ops::ensure_contained_target_parent;
-use super::types::ResolvedFolderRename;
 use crate::error::CoreError;
 use crate::runtime::RelativeFolderPath;
+
+use super::ops::ensure_contained_target_parent;
+use super::types::ResolvedFolderRename;
 
 /// Deletes a contained non-symlink vault folder (`recursive = false` rejects non-empty folders).
 ///
@@ -23,13 +24,13 @@ use crate::runtime::RelativeFolderPath;
 ///
 /// Returns [`CoreError`] when the folder is missing, symlinked, non-empty (when `!recursive`), or I/O fails.
 pub(crate) fn delete_contained_vault_folder(
+    canonical_root: &Path,
     vault_root: &Path,
     folder_path: &RelativeFolderPath,
     recursive: bool,
 ) -> Result<(), CoreError> {
-    let canonical_root = fs::canonicalize(vault_root)?;
     let (source_absolute, _) =
-        resolve_contained_vault_folder(&canonical_root, vault_root, folder_path)?;
+        resolve_contained_vault_folder(canonical_root, vault_root, folder_path)?;
     if !recursive {
         if fs::read_dir(&source_absolute)?.next().is_some() {
             return Err(CoreError::FolderNotEmpty);
@@ -49,6 +50,7 @@ pub(crate) fn delete_contained_vault_folder(
 /// [`CoreError::FolderAlreadyExists`], [`CoreError::TargetPathIsFile`],
 /// [`CoreError::InvalidRelativeFolderPath`], or [`CoreError::Io`].
 pub(crate) fn prepare_contained_folder_move(
+    canonical_root: &Path,
     vault_root: &Path,
     source_folder: &RelativeFolderPath,
     target_folder: &RelativeFolderPath,
@@ -60,9 +62,8 @@ pub(crate) fn prepare_contained_folder_move(
     {
         return Err(CoreError::FolderMoveIntoSelf);
     }
-    let canonical_root = fs::canonicalize(vault_root)?;
     let (source_absolute, canonical_source) =
-        resolve_contained_vault_folder(&canonical_root, vault_root, source_folder)?;
+        resolve_contained_vault_folder(canonical_root, vault_root, source_folder)?;
     let target_absolute = vault_root.join(target_folder.as_str());
     if source_folder == target_folder {
         return Ok(ResolvedFolderRename {
@@ -72,7 +73,7 @@ pub(crate) fn prepare_contained_folder_move(
         });
     }
 
-    ensure_contained_target_parent(&canonical_root, vault_root, target_folder.as_str())?;
+    ensure_contained_target_parent(canonical_root, vault_root, target_folder.as_str())?;
     let Some(target_parent) = target_absolute.parent() else {
         return Err(CoreError::InvalidRelativeFolderPath);
     };
@@ -80,7 +81,7 @@ pub(crate) fn prepare_contained_folder_move(
     let target_name = extract_relative_file_name(target_folder.as_str());
     let same_parent = source_absolute
         .parent()
-        .and_then(|p| fs::canonicalize(p).ok())
+        .and_then(|parent| fs::canonicalize(parent).ok())
         == fs::canonicalize(target_parent).ok();
     let is_case_only_same_dir = if same_parent {
         inspect_direct_folder_rename_target(
@@ -118,13 +119,13 @@ pub(crate) fn prepare_contained_folder_move(
 /// Returns [`CoreError::FolderNotFound`], [`CoreError::FolderAlreadyExists`],
 /// [`CoreError::TargetPathIsFile`], [`CoreError::InvalidRelativeFolderPath`], or [`CoreError::Io`].
 pub(crate) fn prepare_contained_folder_rename(
+    canonical_root: &Path,
     vault_root: &Path,
     source_folder: &RelativeFolderPath,
     target_folder: &RelativeFolderPath,
 ) -> Result<ResolvedFolderRename, CoreError> {
-    let canonical_root = fs::canonicalize(vault_root)?;
     let (source_absolute, canonical_source) =
-        resolve_contained_vault_folder(&canonical_root, vault_root, source_folder)?;
+        resolve_contained_vault_folder(canonical_root, vault_root, source_folder)?;
     let target_absolute = vault_root.join(target_folder.as_str());
     if source_folder == target_folder {
         return Ok(ResolvedFolderRename {
@@ -219,6 +220,24 @@ fn classify_file_type_conflict(file_type: FileType) -> CoreError {
     }
 }
 
+/// Removes direct non-directory children of `directory` and queues subdirectories onto `stack`.
+fn enqueue_directory_children_for_removal(
+    directory: &Path,
+    stack: &mut Vec<(PathBuf, bool)>,
+) -> Result<(), CoreError> {
+    for entry_result in fs::read_dir(directory)? {
+        let entry = entry_result?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            fs::remove_file(&path)?;
+        } else {
+            stack.push((path, false));
+        }
+    }
+    Ok(())
+}
+
 /// Rejects any distinct sibling in `parent_directory` whose name matches `target_name` case-insensitively.
 fn ensure_no_case_insensitive_sibling_conflict(
     parent_directory: &Path,
@@ -291,16 +310,7 @@ fn remove_directory_tree_no_follow(root: &Path) -> Result<(), CoreError> {
             continue;
         }
         stack.push((current.clone(), true));
-        for entry_result in fs::read_dir(&current)? {
-            let entry = entry_result?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            if file_type.is_symlink() || !file_type.is_dir() {
-                fs::remove_file(&path)?;
-            } else {
-                stack.push((path, false));
-            }
-        }
+        enqueue_directory_children_for_removal(&current, &mut stack)?;
     }
     Ok(())
 }

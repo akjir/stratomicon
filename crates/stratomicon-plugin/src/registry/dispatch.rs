@@ -40,14 +40,13 @@ pub(crate) fn active_file_handler_extensions(
     extensions.into_iter().collect()
 }
 
-/// Builds a [`PluginDescriptor`] for one registered plugin.
+/// Builds a [`PluginDescriptor`] for one registered plugin without probing the filesystem.
 #[must_use]
 pub(crate) fn describe_plugin(
     policy: &PluginTrustPolicy,
     entry: &RegisteredPlugin,
 ) -> PluginDescriptor {
     let (risk_level, risk_category, risk_label) = security::classify_risk_metadata(&entry.manifest);
-    let wasm_artifact_available = has_wasm_artifact(entry);
     let lifecycle = evaluate_plugin_lifecycle(policy, entry);
     let wasm_commands = entry
         .manifest
@@ -55,7 +54,11 @@ pub(crate) fn describe_plugin(
         .as_ref()
         .map_or_else(Vec::new, |wasm| wasm.commands.clone());
     let host_permissions_declared = entry.manifest.host_privileged_permissions();
-    let approved_host_permissions = effective_approved_host_permissions(policy, entry);
+    let approved_host_permissions = host_permissions_declared
+        .iter()
+        .copied()
+        .filter(|permission| policy.is_host_permission_approved(&entry.manifest.id, *permission))
+        .collect();
 
     PluginDescriptor {
         active: lifecycle.active,
@@ -87,7 +90,7 @@ pub(crate) fn describe_plugin(
         wasm_approved: entry.manifest.wasm.is_some()
             && (entry.origin == PluginOrigin::Core
                 || policy.is_external_wasm_approved(&entry.manifest.id)),
-        wasm_artifact_available,
+        wasm_artifact_available: entry.wasm_artifact_available,
         wasm_commands,
         wasm_declared: entry.manifest.wasm.is_some(),
         wasm_enabled: lifecycle.active && lifecycle.wasm_access.is_executable(),
@@ -121,7 +124,7 @@ pub(crate) fn evaluate_plugin_lifecycle(
         entry.manifest.required,
         entry.manifest.wasm_mode(),
         entry.manifest.has_permission(PluginPermission::WasmExecute),
-        has_wasm_artifact(entry),
+        entry.wasm_artifact_available,
     )
 }
 
@@ -246,7 +249,7 @@ pub(crate) fn matching_file_handlers_for_extension(
             });
         }
     }
-    matches.sort_by(file::compare_candidate_precedence);
+    matches.sort_unstable_by(file::compare_candidate_precedence);
     matches
 }
 
@@ -321,28 +324,7 @@ pub(crate) fn resolve_file_handler(
     relative_path: &str,
     mime_type: Option<&str>,
 ) -> Option<ResolvedFileHandler> {
-    if file::has_nom_extension(relative_path) {
-        return None;
-    }
-
-    let extension = file::extract_lowercase_extension(relative_path);
-    let normalized_mime = file::normalize_mime_type(mime_type);
-
-    let mut best_match: Option<(&RegisteredPlugin, &FileHandlerSpec)> = None;
-    for entry in plugins.values() {
-        if !is_entry_active(policy, entry) {
-            continue;
-        }
-        if let Some(handler) = file::find_best_handler(
-            &entry.manifest.file_handlers,
-            extension.as_deref(),
-            normalized_mime.as_deref(),
-        ) {
-            best_match = Some(select_higher_precedence_match(best_match, (entry, handler)));
-        }
-    }
-
-    let (winner, handler) = best_match?;
+    let (winner, handler) = find_winning_file_handler(plugins, policy, relative_path, mime_type)?;
     Some(build_resolved_file_handler(policy, winner, handler))
 }
 
@@ -386,22 +368,18 @@ pub(crate) fn sync_rules_for(
         };
     }
 
-    if let Some(resolved) = resolve_file_handler(plugins, policy, relative_path, None) {
-        if let Some(entry) = plugins.get(&resolved.plugin_id) {
-            if entry.manifest.has_permission(PluginPermission::SyncRules) {
-                if let Some(rules) = entry.manifest.sync {
-                    return ResolvedSyncRules {
-                        plugin_id: Some(entry.manifest.id.clone()),
-                        rules,
-                    };
-                }
-            }
-        }
+    let Some((winner, _)) = find_winning_file_handler(plugins, policy, relative_path, None) else {
+        return default_binary_sync_rules();
+    };
+    if !winner.manifest.has_permission(PluginPermission::SyncRules) {
+        return default_binary_sync_rules();
     }
-
+    let Some(rules) = winner.manifest.sync else {
+        return default_binary_sync_rules();
+    };
     ResolvedSyncRules {
-        plugin_id: None,
-        rules: SyncRuleSpec::default_binary(),
+        plugin_id: Some(winner.manifest.id.clone()),
+        rules,
     }
 }
 
@@ -420,15 +398,42 @@ fn build_resolved_file_handler(
     )
 }
 
-/// Returns true when the plugin's declared `.wasm` binary exists in memory or inside its package.
-fn has_wasm_artifact(entry: &RegisteredPlugin) -> bool {
-    let Some(wasm_spec) = &entry.manifest.wasm else {
-        return false;
-    };
-    if entry.inline_wasm_bytes.is_some() {
-        return true;
+/// Returns default binary sync rules with no owning plugin.
+const fn default_binary_sync_rules() -> ResolvedSyncRules {
+    ResolvedSyncRules {
+        plugin_id: None,
+        rules: SyncRuleSpec::default_binary(),
     }
-    entry.package_source.has_file(&wasm_spec.path)
+}
+
+/// Finds the highest-precedence active `(RegisteredPlugin, FileHandlerSpec)` without cloning.
+fn find_winning_file_handler<'a>(
+    plugins: &'a BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    relative_path: &str,
+    mime_type: Option<&str>,
+) -> Option<(&'a RegisteredPlugin, &'a FileHandlerSpec)> {
+    if file::has_nom_extension(relative_path) {
+        return None;
+    }
+
+    let extension = file::extract_lowercase_extension(relative_path);
+    let normalized_mime = file::normalize_mime_type(mime_type);
+
+    let mut best_match: Option<(&RegisteredPlugin, &FileHandlerSpec)> = None;
+    for entry in plugins.values() {
+        if !is_entry_active(policy, entry) {
+            continue;
+        }
+        if let Some(handler) = file::find_best_handler(
+            &entry.manifest.file_handlers,
+            extension.as_deref(),
+            normalized_mime.as_deref(),
+        ) {
+            best_match = Some(select_higher_precedence_match(best_match, (entry, handler)));
+        }
+    }
+    best_match
 }
 
 /// Enforces trust policy and loads validated `.wasm` binary bytes from directory or `.nomp` archive.

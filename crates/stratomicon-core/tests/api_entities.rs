@@ -381,3 +381,164 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+fn sample_record_request(
+    block_id: &str,
+    body_text: &str,
+    state: &str,
+    relative_path: &str,
+    title: &str,
+) -> CreateEntityRequest {
+    CreateEntityRequest {
+        blocks: vec![BlockNode {
+            children: vec![BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::QuotedString(body_text.to_owned())],
+                name: "body".to_owned(),
+                span: None,
+            })],
+            directive: "text".to_owned(),
+            id: block_id.to_owned(),
+            modified: None,
+            span: None,
+        }],
+        directive: "record".to_owned(),
+        fields: vec![FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord(state.to_owned())],
+            name: "state".to_owned(),
+            span: None,
+        }],
+        relative_path: Some(relative_path.to_owned()),
+        title: title.to_owned(),
+    }
+}
+
+#[test]
+fn move_entity_preserves_blocks_fields_links_and_atomic_rebuild_parity() {
+    let vault_dir = common::unique_temp_vault("move-entity-parity");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_str, false)
+        .expect("empty vault must open");
+
+    let target = core
+        .create_entity(&sample_record_request(
+            "b1tRgT",
+            "Target body",
+            "active",
+            "inbox/Target Note.nom",
+            "Target Note",
+        ))
+        .expect("create target entity");
+
+    let link_body = format!("See [[{}:b1tRgT|Target]]", target.file.entity.id);
+    let source = core
+        .create_entity(&sample_record_request(
+            "b1sRc1",
+            &link_body,
+            "review",
+            "inbox/Source Note.nom",
+            "Source Note",
+        ))
+        .expect("create source entity");
+
+    let moved_target = core
+        .move_entity(&target.file.entity.id, "archive/Relocated Target.nom")
+        .expect("move target entity");
+    assert_eq!(moved_target.relative_path, "archive/Relocated Target.nom");
+    assert_eq!(moved_target.title, "Relocated Target");
+    assert_eq!(moved_target.file.entity.blocks.len(), 1);
+    assert_eq!(moved_target.file.entity.fields.len(), 1);
+    assert_eq!(moved_target.backlinks.len(), 1);
+    assert_eq!(
+        moved_target.backlinks[0].source_entity_id,
+        source.file.entity.id
+    );
+
+    let moved_source = core
+        .move_entity(&source.file.entity.id, "archive/Relocated Source.nom")
+        .expect("move source entity");
+    assert_eq!(moved_source.outgoing_links.len(), 1);
+    assert_eq!(
+        moved_source.outgoing_links[0]
+            .target_relative_path
+            .as_deref(),
+        Some("archive/Relocated Target.nom")
+    );
+    assert_eq!(
+        moved_source.outgoing_links[0].target_title_plain.as_deref(),
+        Some("Relocated Target")
+    );
+
+    let refreshed_target = core
+        .get_entity(&target.file.entity.id)
+        .expect("reload target after source move");
+    assert_eq!(
+        refreshed_target.backlinks[0].source_relative_path,
+        "archive/Relocated Source.nom"
+    );
+    assert_eq!(
+        refreshed_target.backlinks[0].source_title_plain,
+        "Relocated Source"
+    );
+
+    let before_rebuild_stats = refreshed_target.stats.clone();
+    let rebuilt_stats = core.rebuild_index().expect("atomic rebuild must succeed");
+    assert_eq!(rebuilt_stats, before_rebuild_stats);
+    assert_eq!(rebuilt_stats.entity_count, 2);
+    assert_eq!(rebuilt_stats.block_count, 2);
+    assert_eq!(rebuilt_stats.link_count, 1);
+    assert_eq!(rebuilt_stats.broken_link_count, 0);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn create_folder_and_reconcile_reject_symlink_escapes() {
+    use stratomicon_core::{CoreApi, CoreError, RuntimeMode};
+
+    let workspace = common::unique_temp_vault("symlink-guard");
+    let vault_dir = workspace.join("vault");
+    let outside_dir = workspace.join("outside");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let outside_nom = outside_dir.join("Secret.nom");
+    fs::write(
+        &outside_nom,
+        "NOM 1.0.0\n\nrecord 9sEcReT001 2026-12-06T12:00:00Z {\n}\n",
+    )
+    .expect("write outside nom");
+
+    std::os::unix::fs::symlink(&outside_dir, vault_dir.join("escape"))
+        .expect("create symlinked folder");
+    std::os::unix::fs::symlink(&outside_nom, vault_dir.join("Linked.nom"))
+        .expect("create symlinked nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    assert!(matches!(
+        core.create_folder("escape/nested"),
+        Err(CoreError::InvalidRelativeFolderPath)
+    ));
+    assert!(
+        !outside_dir.join("nested").exists(),
+        "create_folder must never create directories across a symlinked ancestor"
+    );
+
+    let outcome = core
+        .reconcile_external_file_change("Linked.nom", MutationSource::FileWatcher)
+        .expect("reconcile symlinked nom must return unchanged cleanly");
+    assert_eq!(outcome, ExternalFileReconcileOutcome::Unchanged);
+    assert!(
+        core.get_entity("9sEcReT001").is_err(),
+        "reconcile_external_file_change must never index a symlinked .nom file"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}

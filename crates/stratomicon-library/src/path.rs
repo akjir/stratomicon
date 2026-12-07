@@ -55,16 +55,26 @@ pub fn compose_renamed_relative_path(
         return None;
     }
 
-    let parent_folder = extract_relative_parent_folder(source_relative_path);
     let (_, extension) = split_file_name_stem_extension(file_name);
-    let mut renamed_file_name = String::with_capacity(trimmed_stem.len() + extension.len());
-    renamed_file_name.push_str(trimmed_stem);
-    renamed_file_name.push_str(extension);
-    if !is_valid_relative_path_segment(&renamed_file_name) {
+    if extension.chars().any(is_forbidden_segment_character) {
         return None;
     }
 
-    Some(join_relative_path(parent_folder, &renamed_file_name))
+    let trimmed_parent = extract_relative_parent_folder(source_relative_path).trim_matches('/');
+    if trimmed_parent.is_empty() {
+        let mut renamed = String::with_capacity(trimmed_stem.len() + extension.len());
+        renamed.push_str(trimmed_stem);
+        renamed.push_str(extension);
+        return Some(renamed);
+    }
+
+    let mut renamed =
+        String::with_capacity(trimmed_parent.len() + 1 + trimmed_stem.len() + extension.len());
+    renamed.push_str(trimmed_parent);
+    renamed.push('/');
+    renamed.push_str(trimmed_stem);
+    renamed.push_str(extension);
+    Some(renamed)
 }
 
 /// Extracts the base file name segment from a normalized forward-slash relative path.
@@ -85,24 +95,10 @@ pub fn extract_relative_parent_folder(relative_path: &str) -> &str {
 /// empty segments, NUL bytes, or forbidden control/`BiDi` characters.
 #[must_use]
 pub fn has_unsafe_relative_path_pattern(decoded: &str) -> bool {
-    if decoded.is_empty()
-        || decoded.contains('\\')
-        || decoded.contains(':')
-        || decoded.as_bytes().contains(&0)
-    {
+    if decoded.is_empty() {
         return true;
     }
-    for segment in decoded.split('/') {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.starts_with('.')
-            || segment.chars().any(is_forbidden_control_or_bidi)
-        {
-            return true;
-        }
-    }
-    false
+    decoded.split('/').any(is_unsafe_relative_segment)
 }
 
 /// Returns true when `character` is a C0/DEL/C1 control character or a Unicode `BiDi` override/isolate.
@@ -140,7 +136,7 @@ pub fn is_valid_folder_name(name: &str) -> bool {
 /// control/`BiDi` characters, and cross-platform forbidden filename characters.
 #[must_use]
 pub fn is_valid_relative_path_segment(segment: &str) -> bool {
-    if segment.trim().is_empty() || segment == "." || segment == ".." || segment.starts_with('.') {
+    if segment.trim().is_empty() || segment.starts_with('.') {
         return false;
     }
 
@@ -232,7 +228,10 @@ pub fn split_file_name_stem_extension(file_name: &str) -> (&str, &str) {
     if dot_index == 0 || dot_index + 1 >= file_name.len() {
         return (file_name, "");
     }
-    (&file_name[..dot_index], &file_name[dot_index..])
+    (
+        file_name.get(..dot_index).unwrap_or(file_name),
+        file_name.get(dot_index..).unwrap_or_default(),
+    )
 }
 
 /// Returns true when `character` is forbidden in a portable relative filename segment.
@@ -242,6 +241,15 @@ const fn is_forbidden_segment_character(character: char) -> bool {
             character,
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
         )
+}
+
+/// Returns true when a single `/` path segment is empty, dot-prefixed, or holds unsafe characters.
+fn is_unsafe_relative_segment(segment: &str) -> bool {
+    segment.is_empty()
+        || segment.starts_with('.')
+        || segment.chars().any(|character| {
+            matches!(character, '\\' | ':') || is_forbidden_control_or_bidi(character)
+        })
 }
 
 /// Returns true when `segment` matches a Windows reserved DOS device name (with or without extension).
@@ -254,10 +262,11 @@ fn is_windows_reserved_name(segment: &str) -> bool {
     {
         return true;
     }
-    let bytes = base.as_bytes();
-    if bytes.len() == 4 && bytes[3].is_ascii_digit() && bytes[3] != b'0' {
-        let prefix = &base[..3];
-        return prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT");
+    if let Some((&last_byte, prefix_bytes)) = base.as_bytes().split_last() {
+        if prefix_bytes.len() == 3 && matches!(last_byte, b'1'..=b'9') {
+            return prefix_bytes.eq_ignore_ascii_case(b"COM")
+                || prefix_bytes.eq_ignore_ascii_case(b"LPT");
+        }
     }
     false
 }
@@ -374,6 +383,7 @@ mod tests {
             compose_renamed_relative_path("docs/archive.tar.gz", "backup.tar"),
             Some("docs/backup.tar.gz".to_owned())
         );
+        assert_eq!(compose_renamed_relative_path("docs/bad.p*f", "Clean"), None);
 
         for invalid_stem in ["", "   ", ".hidden", "../escape", "sub/name", "bad*name"] {
             assert_eq!(

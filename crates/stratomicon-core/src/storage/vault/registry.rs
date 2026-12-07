@@ -4,26 +4,28 @@
 //! Known-vault registry persistence (`config.nom` `section "vaults"`) and safe directory mutations.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use stratomicon_library::{generate_unique_entity_id, is_valid_folder_name};
 
-use super::helpers::VaultSnapshot;
 use crate::config::{ConfigStore, StoredVaultRecord};
 use crate::error::CoreError;
 use crate::runtime::VaultPath;
 
-/// Maximum depth permitted during recursive fallback directory copies across devices.
-const MAX_COPY_DEPTH: usize = 64;
-
-/// Maximum files copied during a cross-device fallback vault move.
-const MAX_COPY_ENTRIES: usize = 50_000;
+use super::helpers::VaultSnapshot;
 
 /// Maximum number of registered vaults stored inside `config.nom`.
 pub const MAX_KNOWN_VAULTS: usize = 64;
 
 /// Maximum permitted byte length for a single vault folder name.
 pub const MAX_VAULT_NAME_BYTES: usize = 128;
+
+/// Maximum depth permitted during recursive fallback directory copies across devices.
+const MAX_COPY_DEPTH: usize = 64;
+
+/// Maximum files copied during a cross-device fallback vault move.
+const MAX_COPY_ENTRIES: usize = 50_000;
 
 /// Metadata describing one registered local Stratomicon vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -252,7 +254,7 @@ pub(crate) fn update_vault_entry_path(
     vault_id: &str,
     new_normalized_path: &str,
     open_vault_path: Option<&str>,
-) -> Result<VaultEntry, CoreError> {
+) -> Result<(VaultEntry, VaultRegistrySnapshot), CoreError> {
     let mut snapshot = read_registry_from_config(store, open_vault_path);
     let Some(target) = snapshot
         .vaults
@@ -273,10 +275,16 @@ pub(crate) fn update_vault_entry_path(
                 .find(|entry| entry.path == open_path)
                 .map(|entry| entry.id.as_str())
         })
-        .or(snapshot.active_vault_id.as_deref());
+        .or(snapshot.active_vault_id.as_deref())
+        .map(str::to_owned);
 
-    write_registry_to_config(store, &snapshot.vaults, preserved_active_id)?;
-    Ok(updated)
+    write_registry_to_config(store, &snapshot.vaults, preserved_active_id.as_deref())?;
+    let refreshed = VaultRegistrySnapshot {
+        active_vault_id: preserved_active_id,
+        active_vault_path: open_vault_path.map(ToOwned::to_owned),
+        vaults: snapshot.vaults,
+    };
+    Ok((updated, refreshed))
 }
 
 /// Validates a single folder name for creating or renaming a vault directory.
@@ -325,6 +333,24 @@ pub(crate) fn write_registry_to_config(
     Ok(())
 }
 
+/// Recursively copies `source` into `target` with explicit depth and entry-count bounds.
+fn copy_directory_recursively(
+    source: &Path,
+    target: &Path,
+    depth: usize,
+    copied_entries: &mut usize,
+) -> Result<(), CoreError> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    fs::create_dir_all(target)?;
+    for entry_result in fs::read_dir(source)? {
+        let entry = entry_result?;
+        copy_single_entry(&entry, target, depth, copied_entries)?;
+    }
+    Ok(())
+}
+
 /// Copies a single directory entry during a bounded cross-device fallback move.
 fn copy_single_entry(
     entry: &fs::DirEntry,
@@ -348,24 +374,6 @@ fn copy_single_entry(
         copy_directory_recursively(&entry.path(), &destination, depth + 1, copied_entries)?;
     } else if file_type.is_file() {
         let _ = fs::copy(entry.path(), destination)?;
-    }
-    Ok(())
-}
-
-/// Recursively copies `source` into `target` with explicit depth and entry-count bounds.
-fn copy_directory_recursively(
-    source: &Path,
-    target: &Path,
-    depth: usize,
-    copied_entries: &mut usize,
-) -> Result<(), CoreError> {
-    if depth > MAX_COPY_DEPTH {
-        return Err(CoreError::InvalidVaultPathSegment);
-    }
-    fs::create_dir_all(target)?;
-    for entry_result in fs::read_dir(source)? {
-        let entry = entry_result?;
-        copy_single_entry(&entry, target, depth, copied_entries)?;
     }
     Ok(())
 }
@@ -399,9 +407,25 @@ fn resolve_active_vault_id(
     })
 }
 
-/// Returns true when an `fs::rename` I/O error likely reflects a cross-device filesystem move.
+/// Returns true strictly when an `fs::rename` I/O error reflects a cross-device filesystem move.
 fn should_fallback_to_recursive_copy(error: &std::io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(17 | 18))
+    if error.kind() == ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Windows ERROR_NOT_SAME_DEVICE (17)
+        error.raw_os_error() == Some(17)
+    }
+    #[cfg(unix)]
+    {
+        // Unix EXDEV (18); never match 17 (EEXIST)
+        error.raw_os_error() == Some(18)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -500,5 +524,37 @@ mod tests {
                 max_vaults: MAX_KNOWN_VAULTS
             })
         ));
+    }
+
+    #[test]
+    fn should_fallback_to_recursive_copy_rejects_unix_eexist_and_matches_cross_device_only() {
+        let cross_device = std::io::Error::new(ErrorKind::CrossesDevices, "cross device");
+        assert!(
+            should_fallback_to_recursive_copy(&cross_device),
+            "ErrorKind::CrossesDevices must trigger cross-device fallback"
+        );
+
+        #[cfg(unix)]
+        {
+            let eexist = std::io::Error::from_raw_os_error(17);
+            assert!(
+                !should_fallback_to_recursive_copy(&eexist),
+                "Unix errno 17 (EEXIST) must never trigger recursive copy fallback"
+            );
+            let exdev = std::io::Error::from_raw_os_error(18);
+            assert!(
+                should_fallback_to_recursive_copy(&exdev),
+                "Unix errno 18 (EXDEV) must trigger cross-device fallback"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let not_same_device = std::io::Error::from_raw_os_error(17);
+            assert!(
+                should_fallback_to_recursive_copy(&not_same_device),
+                "Windows ERROR_NOT_SAME_DEVICE (17) must trigger cross-device fallback"
+            );
+        }
     }
 }

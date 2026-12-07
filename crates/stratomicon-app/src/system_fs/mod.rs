@@ -18,6 +18,7 @@ pub(crate) mod dto;
 mod launch_ops;
 #[cfg(not(target_os = "android"))]
 mod read_ops;
+mod runtime;
 mod shared;
 #[cfg(not(target_os = "android"))]
 mod trash_ops;
@@ -44,7 +45,8 @@ pub(crate) use desktop::{
     open_terminal, open_with_app, rename_entry, restore_trash_entries, search_directory,
     set_executable, stat_path, trash_entries,
 };
-pub(crate) use shared::{build_capabilities, SystemFsRuntime};
+pub(crate) use runtime::SystemFsRuntime;
+pub(crate) use shared::build_capabilities;
 
 /// Returns capability flags reflecting OS support and currently approved plugin permissions.
 #[must_use]

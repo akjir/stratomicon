@@ -12,9 +12,13 @@ pub(crate) mod system_fs;
 pub(crate) mod vault;
 
 use std::env;
+use std::sync::OnceLock;
 
 /// Environment variable name enabling verbose stderr diagnostics.
 const LOG_LEVEL_ENV_VAR: &str = "STRATOMICON_LOG";
+
+/// Process-lifetime cache of whether `STRATOMICON_LOG=debug` is enabled.
+static DEBUG_LOGGING_ENABLED: OnceLock<bool> = OnceLock::new();
 
 /// Builds the complete audited Tauri v2 IPC invoke handler table.
 macro_rules! build_tauri_invoke_handler {
@@ -133,10 +137,17 @@ pub(crate) fn is_debug_log_value(raw_value: Option<&str>) -> bool {
     raw_value.is_some_and(|value| value.trim().eq_ignore_ascii_case("debug"))
 }
 
+/// Returns true when `STRATOMICON_LOG=debug` was configured at process startup.
+pub(crate) fn is_debug_logging_enabled() -> bool {
+    *DEBUG_LOGGING_ENABLED.get_or_init(|| {
+        let env_value = env::var(LOG_LEVEL_ENV_VAR).ok();
+        is_debug_log_value(env_value.as_deref())
+    })
+}
+
 /// Emits a structured stderr debug log line when `STRATOMICON_LOG=debug` is set.
 pub(crate) fn log_debug(subsystem: &str, message: &str) {
-    let env_value = env::var(LOG_LEVEL_ENV_VAR).ok();
-    if is_debug_log_value(env_value.as_deref()) {
+    if is_debug_logging_enabled() {
         eprintln!("[debug][{subsystem}] {message}");
     }
 }

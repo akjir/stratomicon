@@ -143,6 +143,12 @@ pub struct RelativeFolderPath {
 }
 
 impl RelativeFolderPath {
+    /// Returns the normalized relative folder path using forward slashes.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.normalized.as_str()
+    }
+
     /// Validates and normalizes a relative vault folder path without performing filesystem I/O.
     ///
     /// # Errors
@@ -166,12 +172,6 @@ impl RelativeFolderPath {
         let normalized = normalize_relative_folder_segments(trimmed)?;
         Ok(Self { normalized })
     }
-
-    /// Returns the normalized relative folder path using forward slashes.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.normalized.as_str()
-    }
 }
 
 /// Validated, normalized relative path pointing to a `.nom` file inside a vault.
@@ -181,6 +181,12 @@ pub struct RelativeNomPath {
 }
 
 impl RelativeNomPath {
+    /// Returns the normalized relative path string using forward slashes.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.normalized.as_str()
+    }
+
     /// Validates and normalizes a relative `.nom` path without performing filesystem I/O.
     ///
     /// # Errors
@@ -208,12 +214,6 @@ impl RelativeNomPath {
         Ok(Self { normalized })
     }
 
-    /// Returns the normalized relative path string using forward slashes.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.normalized.as_str()
-    }
-
     /// Returns the document title derived from the `.nom` filename stem (segment after final `/`, minus `.nom`).
     #[must_use]
     pub fn title(&self) -> &str {
@@ -233,6 +233,12 @@ pub struct RelativeVaultPath {
 }
 
 impl RelativeVaultPath {
+    /// Returns the normalized relative file path using forward slashes.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.normalized.as_str()
+    }
+
     /// Validates and normalizes a relative vault file path without performing filesystem I/O.
     ///
     /// # Errors
@@ -257,12 +263,6 @@ impl RelativeVaultPath {
 
         let normalized = normalize_relative_vault_segments(trimmed)?;
         Ok(Self { normalized })
-    }
-
-    /// Returns the normalized relative file path using forward slashes.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.normalized.as_str()
     }
 }
 
@@ -345,6 +345,12 @@ pub struct VaultPath {
 }
 
 impl VaultPath {
+    /// Returns the normalized path string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.normalized.as_str()
+    }
+
     /// Validates and normalizes a raw vault path string without performing filesystem I/O.
     ///
     /// # Errors
@@ -369,12 +375,6 @@ impl VaultPath {
 
         let normalized = normalize_validated_path(trimmed)?;
         Ok(Self { normalized })
-    }
-
-    /// Returns the normalized path string.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.normalized.as_str()
     }
 }
 
@@ -502,14 +502,16 @@ fn validate_relative_segment(segment: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Validates a single non-empty path segment against traversal and ASCII control characters.
+/// Validates a single non-empty path segment against traversal, control characters, and `BiDi` overrides.
 fn validate_segment(segment: &str) -> Result<(), CoreError> {
     if segment == "." || segment == ".." {
         return Err(CoreError::InvalidVaultPathSegment);
     }
 
-    let has_control = segment.bytes().any(|byte| byte < 0x20 || byte == 0x7F);
-    if has_control {
+    if segment
+        .chars()
+        .any(stratomicon_library::is_forbidden_control_or_bidi)
+    {
         return Err(CoreError::InvalidVaultPathSegment);
     }
 
@@ -830,5 +832,50 @@ mod tests {
             RelativeFolderPath::parse(&path_n_plus_one),
             Err(CoreError::InvalidRelativeFolderPath)
         ));
+    }
+
+    #[test]
+    fn paths_reject_c1_controls_and_unicode_bidi_overrides() {
+        let forbidden_tokens = [
+            "\u{0080}", "\u{0085}", "\u{009B}", "\u{061C}", "\u{200E}", "\u{200F}", "\u{202E}",
+            "\u{2066}", "\u{2069}",
+        ];
+        for token in forbidden_tokens {
+            let vault_input = format!("/tmp/vault{token}dir");
+            assert!(
+                matches!(
+                    VaultPath::parse(&vault_input),
+                    Err(CoreError::InvalidVaultPathSegment)
+                ),
+                "VaultPath must reject `{vault_input:?}`"
+            );
+
+            let nom_input = format!("notes/doc{token}.nom");
+            assert!(
+                matches!(
+                    RelativeNomPath::parse(&nom_input),
+                    Err(CoreError::InvalidRelativeNomPath)
+                ),
+                "RelativeNomPath must reject `{nom_input:?}`"
+            );
+
+            let vault_file_input = format!("assets/file{token}.txt");
+            assert!(
+                matches!(
+                    RelativeVaultPath::parse(&vault_file_input),
+                    Err(CoreError::InvalidRelativeVaultPath)
+                ),
+                "RelativeVaultPath must reject `{vault_file_input:?}`"
+            );
+
+            let folder_input = format!("projects/sub{token}dir");
+            assert!(
+                matches!(
+                    RelativeFolderPath::parse(&folder_input),
+                    Err(CoreError::InvalidRelativeFolderPath)
+                ),
+                "RelativeFolderPath must reject `{folder_input:?}`"
+            );
+        }
     }
 }

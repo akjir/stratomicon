@@ -23,7 +23,9 @@ use crate::meta_parser::field_parsers::{
 };
 use crate::meta_parser::types::{
     EntityBlockFields, ParsedHeader, ParsedRuleset, RuleCommonFields, RuleFieldContainer,
-    RulesetContext, SubBlockContainerFields,
+    RulesetContext, SubBlockContainerFields, SEEN_HEADER_DESCRIPTION, SEEN_HEADER_NAMESPACE,
+    SEEN_HEADER_RULESET_SPEC, SEEN_HEADER_VERSION, SEEN_RULE_APPLIES_TO, SEEN_RULE_BLOCKS,
+    SEEN_RULE_DIRECTIVE, SEEN_RULE_MAX_BLOCKS, SEEN_RULE_PARENT, SEEN_RULE_UNKNOWN_BLOCKS,
 };
 use crate::model::{
     BlocksMode, RulesetOrigin, TargetSelector, UnknownMemberPolicy, MAX_RULES_PER_RULESET,
@@ -35,6 +37,24 @@ use crate::registry::{
 };
 
 pub(crate) use crate::meta_parser::types::{ParsedRuleEntry, ParsedRuleKind, PendingSubBlockRule};
+
+/// Mutable accumulator populated while scanning direct members of a `block_rule`.
+#[derive(Default)]
+struct BlockRuleAccumulator<'a> {
+    applies_to: Option<TargetSelector>,
+    common: RuleCommonFields,
+    container: RuleFieldContainer<'a>,
+    sub_container: SubBlockContainerFields<'a>,
+}
+
+/// Mutable accumulator populated while scanning direct members of a `sub_block_rule`.
+#[derive(Default)]
+struct SubBlockRuleAccumulator<'a> {
+    common: RuleCommonFields,
+    container: RuleFieldContainer<'a>,
+    parents: Option<TargetSelector>,
+    sub_container: SubBlockContainerFields<'a>,
+}
 
 /// Validates and parses one `ruleset` [`FileNode`] in deterministic file traversal order.
 pub(crate) fn parse_single_ruleset(
@@ -64,7 +84,7 @@ pub(crate) fn parse_single_ruleset(
         namespace: header.namespace.as_deref(),
         origin: header.origin,
     };
-    let mut rules = Vec::new();
+    let mut rules = Vec::with_capacity(entity.blocks.len().min(MAX_RULES_PER_RULESET));
     for (index, block) in entity.blocks.iter().enumerate() {
         if sink.is_full() {
             break;
@@ -113,47 +133,16 @@ fn parse_block_rule(
     sink: &mut ErrorSink,
 ) -> Option<BlockRule> {
     let rule_id = block.id.as_str();
-    let mut common = RuleCommonFields::default();
-    let mut container = RuleFieldContainer::default();
-    let mut sub_container = SubBlockContainerFields::default();
-    let mut applies_to: Option<TargetSelector> = None;
+    let mut state = BlockRuleAccumulator::default();
 
     for member in &block.children {
         if sink.is_full() {
             break;
         }
-        match member {
-            BlockMember::Field(field) => match field.name.as_str() {
-                "directive" | "description" | "unknown_fields" | "max_stmts" => {
-                    parse_common_rule_field(field, context, rule_id, true, &mut common, sink);
-                }
-                "applies_to" => {
-                    if !common.seen.insert("applies_to") {
-                        push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
-                        continue;
-                    }
-                    applies_to =
-                        parse_target_selector_field(field, context.entity_id, rule_id, sink);
-                }
-                "sub_blocks" | "sub_block" | "unknown_sub_blocks" => {
-                    parse_sub_block_container_field(
-                        field,
-                        context.entity_id,
-                        rule_id,
-                        &mut common.seen,
-                        &mut sub_container,
-                        sink,
-                    );
-                }
-                _ => push_unknown_field(sink, field, context.entity_id, Some(rule_id)),
-            },
-            BlockMember::SubBlock(sub) => {
-                parse_rule_child_sub_block(sub, context.entity_id, rule_id, &mut container, sink);
-            }
-        }
+        parse_block_rule_member(member, context, rule_id, &mut state, sink);
     }
 
-    if !common.seen.contains("directive") {
+    if !state.common.has_seen(SEEN_RULE_DIRECTIVE) {
         push_missing_field(
             sink,
             block.location(),
@@ -162,7 +151,7 @@ fn parse_block_rule(
             "directive",
         );
     }
-    if !common.seen.contains("applies_to") {
+    if !state.common.has_seen(SEEN_RULE_APPLIES_TO) {
         push_missing_field(
             sink,
             block.location(),
@@ -172,27 +161,80 @@ fn parse_block_rule(
         );
     }
     let (sub_blocks_mode, sub_block_refs, unknown_sub_blocks) =
-        sub_container.finish(context.entity_id, rule_id, sink);
+        state.sub_container.finish(context.entity_id, rule_id, sink);
 
-    let (Some(directive), Some(applies_to)) = (common.directive, applies_to) else {
+    let (Some(directive), Some(applies_to)) = (state.common.directive, state.applies_to) else {
         return None;
     };
     Some(BlockRule::from_parts(BlockRuleParts {
-        any_field: container.any_field,
+        any_field: state.container.any_field,
         applies_to,
-        description: common.description,
+        description: state.common.description,
         directive,
-        fields: container.fields,
-        max_stmts: common.max_stmts,
+        fields: state.container.fields,
+        max_stmts: state.common.max_stmts,
         namespace: context.namespace.unwrap_or_default().to_owned(),
         origin: context.origin.unwrap_or(RulesetOrigin::External),
         rule_id: rule_id.to_owned(),
         ruleset_id: context.entity_id.to_owned(),
         sub_block_refs,
         sub_blocks_mode,
-        unknown_fields: common.unknown_fields,
+        unknown_fields: state.common.unknown_fields,
         unknown_sub_blocks,
     }))
+}
+
+/// Dispatches one direct Field statement inside a `block_rule` block.
+fn parse_block_rule_field<'a>(
+    field: &'a FieldNode,
+    context: &RulesetContext<'_>,
+    rule_id: &str,
+    state: &mut BlockRuleAccumulator<'a>,
+    sink: &mut ErrorSink,
+) {
+    match field.name.as_str() {
+        "directive" | "description" | "unknown_fields" | "max_stmts" => {
+            parse_common_rule_field(field, context, rule_id, true, &mut state.common, sink);
+        }
+        "applies_to" => {
+            if !state.common.mark_seen(SEEN_RULE_APPLIES_TO) {
+                push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
+                return;
+            }
+            state.applies_to = parse_target_selector_field(field, context.entity_id, rule_id, sink);
+        }
+        "sub_blocks" | "sub_block" | "unknown_sub_blocks" => {
+            parse_sub_block_container_field(
+                field,
+                context.entity_id,
+                rule_id,
+                &mut state.common,
+                &mut state.sub_container,
+                sink,
+            );
+        }
+        _ => push_unknown_field(sink, field, context.entity_id, Some(rule_id)),
+    }
+}
+
+/// Dispatches one Field or Sub-Block member inside a `block_rule`.
+fn parse_block_rule_member<'a>(
+    member: &'a BlockMember,
+    context: &RulesetContext<'_>,
+    rule_id: &str,
+    state: &mut BlockRuleAccumulator<'a>,
+    sink: &mut ErrorSink,
+) {
+    match member {
+        BlockMember::Field(field) => parse_block_rule_field(field, context, rule_id, state, sink),
+        BlockMember::SubBlock(sub_block) => parse_rule_child_sub_block(
+            sub_block,
+            context.entity_id,
+            rule_id,
+            &mut state.container,
+            sink,
+        ),
+    }
 }
 
 /// Parses and validates an `entity_rule` Top-Level Block (`STRAT-RULESET-005`).
@@ -219,13 +261,19 @@ fn parse_entity_rule(
                 &mut entity_fields,
                 sink,
             ),
-            BlockMember::SubBlock(sub) => {
-                parse_rule_child_sub_block(sub, context.entity_id, rule_id, &mut container, sink);
+            BlockMember::SubBlock(sub_block) => {
+                parse_rule_child_sub_block(
+                    sub_block,
+                    context.entity_id,
+                    rule_id,
+                    &mut container,
+                    sink,
+                );
             }
         }
     }
 
-    if !common.seen.contains("directive") {
+    if !common.has_seen(SEEN_RULE_DIRECTIVE) {
         push_missing_field(
             sink,
             block.location(),
@@ -234,7 +282,7 @@ fn parse_entity_rule(
             "directive",
         );
     }
-    if !common.seen.contains("blocks") {
+    if !common.has_seen(SEEN_RULE_BLOCKS) {
         push_missing_field(
             sink,
             block.location(),
@@ -279,12 +327,12 @@ fn parse_entity_rule(
 }
 
 /// Dispatches one direct Field statement inside an `entity_rule` block.
-fn parse_entity_rule_field(
-    field: &FieldNode,
+fn parse_entity_rule_field<'a>(
+    field: &'a FieldNode,
     context: &RulesetContext<'_>,
     rule_id: &str,
     common: &mut RuleCommonFields,
-    entity_fields: &mut EntityBlockFields,
+    entity_fields: &mut EntityBlockFields<'a>,
     sink: &mut ErrorSink,
 ) {
     match field.name.as_str() {
@@ -292,7 +340,7 @@ fn parse_entity_rule_field(
             parse_common_rule_field(field, context, rule_id, true, common, sink);
         }
         "blocks" => {
-            if !common.seen.insert("blocks") {
+            if !common.mark_seen(SEEN_RULE_BLOCKS) {
                 push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
                 return;
             }
@@ -308,7 +356,7 @@ fn parse_entity_rule_field(
             sink,
         ),
         "unknown_blocks" => {
-            if !common.seen.insert("unknown_blocks") {
+            if !common.mark_seen(SEEN_RULE_UNKNOWN_BLOCKS) {
                 push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
                 return;
             }
@@ -319,7 +367,7 @@ fn parse_entity_rule_field(
             }
         }
         "max_blocks" => {
-            if !common.seen.insert("max_blocks") {
+            if !common.mark_seen(SEEN_RULE_MAX_BLOCKS) {
                 push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
                 return;
             }
@@ -346,15 +394,14 @@ fn parse_one_header_field(
 ) {
     match field.name.as_str() {
         "ruleset_spec" => {
-            if !header.seen.insert("ruleset_spec") {
+            if !header.mark_seen(SEEN_HEADER_RULESET_SPEC) {
                 push_duplicate_field(sink, field, entity_id, None);
                 return;
             }
-            let is_supported = field.arguments.len() == 1
-                && matches!(
-                    &field.arguments[0],
-                    ArgumentToken::BareWord(token) if token == RULESET_SPEC_VERSION
-                );
+            let is_supported = matches!(
+                field.arguments.as_slice(),
+                [ArgumentToken::BareWord(token)] if token == RULESET_SPEC_VERSION
+            );
             if !is_supported {
                 sink.push(CompileError::new(
                     CompileErrorCode::UnsupportedRulesetSpec,
@@ -366,7 +413,7 @@ fn parse_one_header_field(
             }
         }
         "version" => {
-            if !header.seen.insert("version") {
+            if !header.mark_seen(SEEN_HEADER_VERSION) {
                 push_duplicate_field(sink, field, entity_id, None);
                 return;
             }
@@ -382,7 +429,7 @@ fn parse_one_header_field(
             }
         }
         "namespace" => {
-            if !header.seen.insert("namespace") {
+            if !header.mark_seen(SEEN_HEADER_NAMESPACE) {
                 push_duplicate_field(sink, field, entity_id, None);
                 return;
             }
@@ -394,7 +441,7 @@ fn parse_one_header_field(
             }
         }
         "description" => {
-            if !header.seen.insert("description") {
+            if !header.mark_seen(SEEN_HEADER_DESCRIPTION) {
                 push_duplicate_field(sink, field, entity_id, None);
                 return;
             }
@@ -418,7 +465,7 @@ fn parse_ruleset_header(
         parse_one_header_field(field, entity.id.as_str(), expected, &mut header, sink);
     }
 
-    if !header.seen.contains("ruleset_spec") {
+    if !header.has_seen(SEEN_HEADER_RULESET_SPEC) {
         sink.push(CompileError::new(
             CompileErrorCode::UnsupportedRulesetSpec,
             entity.location(),
@@ -427,10 +474,10 @@ fn parse_ruleset_header(
             "Ruleset is missing required ruleset_spec field.",
         ));
     }
-    if !header.seen.contains("version") {
+    if !header.has_seen(SEEN_HEADER_VERSION) {
         push_missing_field(sink, entity.location(), entity.id.as_str(), None, "version");
     }
-    if !header.seen.contains("namespace") {
+    if !header.has_seen(SEEN_HEADER_NAMESPACE) {
         sink.push(CompileError::new(
             CompileErrorCode::NamespaceMismatch,
             entity.location(),
@@ -449,46 +496,16 @@ fn parse_sub_block_rule(
     sink: &mut ErrorSink,
 ) -> Option<PendingSubBlockRule> {
     let rule_id = block.id.as_str();
-    let mut common = RuleCommonFields::default();
-    let mut container = RuleFieldContainer::default();
-    let mut sub_container = SubBlockContainerFields::default();
-    let mut parents: Option<TargetSelector> = None;
+    let mut state = SubBlockRuleAccumulator::default();
 
     for member in &block.children {
         if sink.is_full() {
             break;
         }
-        match member {
-            BlockMember::Field(field) => match field.name.as_str() {
-                "directive" | "description" | "unknown_fields" | "max_stmts" => {
-                    parse_common_rule_field(field, context, rule_id, false, &mut common, sink);
-                }
-                "parent" => {
-                    if !common.seen.insert("parent") {
-                        push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
-                        continue;
-                    }
-                    parents = parse_target_selector_field(field, context.entity_id, rule_id, sink);
-                }
-                "sub_blocks" | "sub_block" | "unknown_sub_blocks" => {
-                    parse_sub_block_container_field(
-                        field,
-                        context.entity_id,
-                        rule_id,
-                        &mut common.seen,
-                        &mut sub_container,
-                        sink,
-                    );
-                }
-                _ => push_unknown_field(sink, field, context.entity_id, Some(rule_id)),
-            },
-            BlockMember::SubBlock(sub) => {
-                parse_rule_child_sub_block(sub, context.entity_id, rule_id, &mut container, sink);
-            }
-        }
+        parse_sub_block_rule_member(member, context, rule_id, &mut state, sink);
     }
 
-    if !common.seen.contains("directive") {
+    if !state.common.has_seen(SEEN_RULE_DIRECTIVE) {
         push_missing_field(
             sink,
             block.location(),
@@ -497,7 +514,7 @@ fn parse_sub_block_rule(
             "directive",
         );
     }
-    if !common.seen.contains("parent") {
+    if !state.common.has_seen(SEEN_RULE_PARENT) {
         push_missing_field(
             sink,
             block.location(),
@@ -507,19 +524,19 @@ fn parse_sub_block_rule(
         );
     }
     let (sub_blocks_mode, sub_block_refs, unknown_sub_blocks) =
-        sub_container.finish(context.entity_id, rule_id, sink);
+        state.sub_container.finish(context.entity_id, rule_id, sink);
 
-    let (Some(directive), Some(parents)) = (common.directive, parents) else {
+    let (Some(directive), Some(parents)) = (state.common.directive, state.parents) else {
         return None;
     };
     Some(PendingSubBlockRule {
         parts: SubBlockRuleParts {
-            any_field: container.any_field,
-            description: common.description,
+            any_field: state.container.any_field,
+            description: state.common.description,
             directive,
-            fields: container.fields,
+            fields: state.container.fields,
             is_plugin_private: false,
-            max_stmts: common.max_stmts,
+            max_stmts: state.common.max_stmts,
             namespace: context.namespace.unwrap_or_default().to_owned(),
             origin: context.origin.unwrap_or(RulesetOrigin::External),
             parents,
@@ -527,10 +544,65 @@ fn parse_sub_block_rule(
             ruleset_id: context.entity_id.to_owned(),
             sub_block_refs,
             sub_blocks_mode,
-            unknown_fields: common.unknown_fields,
+            unknown_fields: state.common.unknown_fields,
             unknown_sub_blocks,
         },
     })
+}
+
+/// Dispatches one direct Field statement inside a `sub_block_rule` block.
+fn parse_sub_block_rule_field<'a>(
+    field: &'a FieldNode,
+    context: &RulesetContext<'_>,
+    rule_id: &str,
+    state: &mut SubBlockRuleAccumulator<'a>,
+    sink: &mut ErrorSink,
+) {
+    match field.name.as_str() {
+        "directive" | "description" | "unknown_fields" | "max_stmts" => {
+            parse_common_rule_field(field, context, rule_id, false, &mut state.common, sink);
+        }
+        "parent" => {
+            if !state.common.mark_seen(SEEN_RULE_PARENT) {
+                push_duplicate_field(sink, field, context.entity_id, Some(rule_id));
+                return;
+            }
+            state.parents = parse_target_selector_field(field, context.entity_id, rule_id, sink);
+        }
+        "sub_blocks" | "sub_block" | "unknown_sub_blocks" => {
+            parse_sub_block_container_field(
+                field,
+                context.entity_id,
+                rule_id,
+                &mut state.common,
+                &mut state.sub_container,
+                sink,
+            );
+        }
+        _ => push_unknown_field(sink, field, context.entity_id, Some(rule_id)),
+    }
+}
+
+/// Dispatches one Field or Sub-Block member inside a `sub_block_rule`.
+fn parse_sub_block_rule_member<'a>(
+    member: &'a BlockMember,
+    context: &RulesetContext<'_>,
+    rule_id: &str,
+    state: &mut SubBlockRuleAccumulator<'a>,
+    sink: &mut ErrorSink,
+) {
+    match member {
+        BlockMember::Field(field) => {
+            parse_sub_block_rule_field(field, context, rule_id, state, sink);
+        }
+        BlockMember::SubBlock(sub_block) => parse_rule_child_sub_block(
+            sub_block,
+            context.entity_id,
+            rule_id,
+            &mut state.container,
+            sink,
+        ),
+    }
 }
 
 /// Dispatches one Top-Level Rule Block (`entity_rule`, `block_rule`, or `sub_block_rule`).

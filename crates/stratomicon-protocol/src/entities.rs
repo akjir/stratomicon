@@ -680,9 +680,9 @@ fn convert_wire_block(
             NomBlockMemberDto::Field(field_dto) => {
                 children.push(BlockMember::Field(convert_wire_field(field_dto)?));
             }
-            NomBlockMemberDto::SubBlock(sub_dto) => {
+            NomBlockMemberDto::SubBlock(sub_block_dto) => {
                 children.push(BlockMember::SubBlock(convert_wire_block(
-                    sub_dto,
+                    sub_block_dto,
                     depth + 1,
                     total_blocks,
                 )?));
@@ -827,7 +827,7 @@ mod tests {
         };
         assert!(too_deep.try_into_core().is_err());
 
-        let bad_ts = NomFileDto {
+        let bad_timestamp = NomFileDto {
             deleted: Vec::new(),
             entity: NomEntityDto {
                 blocks: Vec::new(),
@@ -838,6 +838,6 @@ mod tests {
             },
             nom_version: "1.0.0".to_owned(),
         };
-        assert!(bad_ts.try_into_core().is_err());
+        assert!(bad_timestamp.try_into_core().is_err());
     }
 }

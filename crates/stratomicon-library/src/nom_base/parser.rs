@@ -5,44 +5,13 @@
 
 use std::collections::BTreeSet;
 
-use crate::nom_base::lexer::{
-    lex_physical_line, line_column_at_byte, parse_block_id_arg, parse_entity_id_arg,
-    parse_timestamp_arg, slice_physical_line, split_spanned_args, ParsedLine, SpannedArg,
-};
+use crate::nom_base::lexer::{self, ParsedLine, SpannedArgument};
 use crate::nom_base::model::{
     ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode, FileNode,
     NomBaseError, NomBaseErrorCode, SourceSpan, MAX_BLOCKS_PER_FILE, MAX_DELETED_RECORDS,
     MAX_FILE_BYTES, MAX_NESTING_DEPTH, MAX_STMTS_PER_BLOCK, NOM_BASE_VERSION,
 };
 use crate::NomUtcTimestamp;
-
-/// Active open container on the parser's explicit nesting stack (`depth` `1..=8`).
-enum OpenFrame {
-    /// Root Entity body (`depth == 1`).
-    Entity {
-        blocks: Vec<BlockNode>,
-        directive: String,
-        fields: Vec<FieldNode>,
-        id: String,
-        modified: NomUtcTimestamp,
-        span: SourceSpan,
-        top_block_ids: BTreeSet<String>,
-    },
-    /// Top-Level Block (`depth == 2`) or Nested Sub-Block (`depth` `3..=8`).
-    Block {
-        child_block_ids: BTreeSet<String>,
-        children: Vec<BlockMember>,
-        directive: String,
-        id: String,
-        modified: Option<NomUtcTimestamp>,
-        span: SourceSpan,
-    },
-    /// Optional trailing `deleted` block (`depth == 1`).
-    Deleted {
-        records: Vec<DeletedBlockRecord>,
-        seen_ids: BTreeSet<String>,
-    },
-}
 
 /// Stateful single-pass `NOM Base 1.0.0` parser.
 struct NomBaseParser {
@@ -73,53 +42,149 @@ impl NomBaseParser {
         }
     }
 
+    /// Attaches a closed Block to its enclosing Entity or parent Block.
+    fn attach_closed_block(
+        &mut self,
+        block: BlockNode,
+        line: usize,
+        column: usize,
+    ) -> Result<(), NomBaseError> {
+        let Some(parent) = self.frames.last_mut() else {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidStructure,
+                line,
+                column,
+            ));
+        };
+        match parent {
+            OpenFrame::Block { children, .. } => children.push(BlockMember::SubBlock(block)),
+            OpenFrame::Deleted { .. } => {
+                return Err(NomBaseError::new(
+                    NomBaseErrorCode::InvalidStructure,
+                    line,
+                    column,
+                ));
+            }
+            OpenFrame::Entity { blocks, .. } => blocks.push(block),
+        }
+        Ok(())
+    }
+
+    /// Closes the innermost `{ ... }` frame on `}`.
+    fn close_frame(&mut self, line: usize, column: usize) -> Result<(), NomBaseError> {
+        let Some(frame) = self.frames.pop() else {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidStructure,
+                line,
+                column,
+            ));
+        };
+        match frame {
+            OpenFrame::Block {
+                children,
+                directive,
+                id,
+                modified,
+                span,
+                ..
+            } => {
+                let block = BlockNode {
+                    children,
+                    directive,
+                    id,
+                    modified,
+                    span: Some(span),
+                };
+                self.attach_closed_block(block, line, column)?;
+            }
+            OpenFrame::Deleted { records, .. } => {
+                self.deleted = Some(records);
+            }
+            OpenFrame::Entity {
+                blocks,
+                directive,
+                fields,
+                id,
+                modified,
+                span,
+                top_block_ids,
+            } => {
+                self.entity_top_block_ids = top_block_ids;
+                self.entity = Some(EntityNode {
+                    blocks,
+                    directive,
+                    fields,
+                    id,
+                    modified,
+                    span: Some(span),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Processes one lexed line into the active stack frame.
     fn consume_line(&mut self, parsed_line: ParsedLine) -> Result<(), NomBaseError> {
         if !self.has_version_header {
             return self.consume_version_header(parsed_line);
         }
         match parsed_line {
+            ParsedLine::CloseBrace { column, line } => self.close_frame(line, column),
             ParsedLine::Empty => Ok(()),
-            ParsedLine::CloseBrace { line, column } => self.close_frame(line, column),
-            ParsedLine::OpenBlock {
-                args,
-                directive,
-                directive_column,
-                line,
-            } => self.open_block(directive, directive_column, line, &args),
             ParsedLine::Field {
-                args,
+                arguments,
                 directive,
                 directive_column,
                 line,
-            } => self.push_field(directive, directive_column, line, args),
+            } => self.push_field(directive, directive_column, line, arguments),
+            ParsedLine::OpenBlock {
+                arguments,
+                directive,
+                directive_column,
+                line,
+            } => self.open_block(directive, directive_column, line, arguments),
         }
     }
 
     /// Enforces Statement 1 `NOM 1.0.0` (`NOM-COMPAT-001`).
     fn consume_version_header(&mut self, parsed_line: ParsedLine) -> Result<(), NomBaseError> {
         match parsed_line {
+            ParsedLine::CloseBrace { column, line } => Err(NomBaseError::new(
+                NomBaseErrorCode::MissingVersionHeader,
+                line,
+                column,
+            )),
             ParsedLine::Empty => Ok(()),
             ParsedLine::Field {
-                args,
+                arguments,
                 directive,
                 directive_column,
                 line,
             } => {
-                if directive != "NOM" || args.is_empty() {
+                let Some(first_argument) = arguments.first() else {
+                    return Err(NomBaseError::new(
+                        NomBaseErrorCode::MissingVersionHeader,
+                        line,
+                        directive_column,
+                    ));
+                };
+                if directive != "NOM" {
                     return Err(NomBaseError::new(
                         NomBaseErrorCode::MissingVersionHeader,
                         line,
                         directive_column,
                     ));
                 }
-                let is_exact_v1 = args.len() == 1
-                    && matches!(&args[0].token, ArgumentToken::BareWord(v) if v == NOM_BASE_VERSION);
-                if !is_exact_v1 {
+                let is_exact_version_one = arguments.len() == 1
+                    && matches!(
+                        &first_argument.token,
+                        ArgumentToken::BareWord(version) if version == NOM_BASE_VERSION
+                    );
+                if !is_exact_version_one {
                     return Err(NomBaseError::new(
                         NomBaseErrorCode::UnsupportedVersion,
                         line,
-                        args[0].column,
+                        first_argument.column,
                     ));
                 }
                 self.has_version_header = true;
@@ -133,11 +198,6 @@ impl NomBaseParser {
                 NomBaseErrorCode::MissingVersionHeader,
                 line,
                 directive_column,
-            )),
-            ParsedLine::CloseBrace { column, line } => Err(NomBaseError::new(
-                NomBaseErrorCode::MissingVersionHeader,
-                line,
-                column,
             )),
         }
     }
@@ -166,93 +226,14 @@ impl NomBaseParser {
             ));
         };
         let mut deleted = self.deleted.unwrap_or_default();
-        deleted.sort_by(|left, right| left.block_id.as_bytes().cmp(right.block_id.as_bytes()));
+        deleted.sort_unstable_by(|left, right| {
+            left.block_id.as_bytes().cmp(right.block_id.as_bytes())
+        });
         Ok(FileNode {
             deleted,
             entity,
             nom_version: NOM_BASE_VERSION.to_owned(),
         })
-    }
-
-    /// Closes the innermost `{ ... }` frame on `}`.
-    fn close_frame(&mut self, line: usize, column: usize) -> Result<(), NomBaseError> {
-        let Some(frame) = self.frames.pop() else {
-            return Err(NomBaseError::new(
-                NomBaseErrorCode::InvalidStructure,
-                line,
-                column,
-            ));
-        };
-        match frame {
-            OpenFrame::Entity {
-                blocks,
-                directive,
-                fields,
-                id,
-                modified,
-                span,
-                top_block_ids,
-            } => {
-                self.entity_top_block_ids = top_block_ids;
-                self.entity = Some(EntityNode {
-                    blocks,
-                    directive,
-                    fields,
-                    id,
-                    modified,
-                    span: Some(span),
-                });
-            }
-            OpenFrame::Deleted { records, .. } => {
-                self.deleted = Some(records);
-            }
-            OpenFrame::Block {
-                children,
-                directive,
-                id,
-                modified,
-                span,
-                ..
-            } => {
-                let block = BlockNode {
-                    children,
-                    directive,
-                    id,
-                    modified,
-                    span: Some(span),
-                };
-                self.attach_closed_block(block, line, column)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Attaches a closed Block to its enclosing Entity or parent Block.
-    fn attach_closed_block(
-        &mut self,
-        block: BlockNode,
-        line: usize,
-        column: usize,
-    ) -> Result<(), NomBaseError> {
-        let Some(parent) = self.frames.last_mut() else {
-            return Err(NomBaseError::new(
-                NomBaseErrorCode::InvalidStructure,
-                line,
-                column,
-            ));
-        };
-        match parent {
-            OpenFrame::Entity { blocks, .. } => blocks.push(block),
-            OpenFrame::Block { children, .. } => children.push(BlockMember::SubBlock(block)),
-            OpenFrame::Deleted { .. } => {
-                return Err(NomBaseError::new(
-                    NomBaseErrorCode::InvalidStructure,
-                    line,
-                    column,
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Opens an Entity, `deleted`, Top-Level Block, or Nested Sub-Block frame.
@@ -261,7 +242,7 @@ impl NomBaseParser {
         directive: String,
         directive_column: usize,
         line: usize,
-        args: &[SpannedArg],
+        arguments: Vec<SpannedArgument>,
     ) -> Result<(), NomBaseError> {
         let depth = self.frames.len();
         if depth >= MAX_NESTING_DEPTH {
@@ -273,71 +254,10 @@ impl NomBaseParser {
         }
 
         match depth {
-            0 => self.open_root_block(directive, directive_column, line, args),
-            1 => self.open_depth_one_block(directive, directive_column, line, args),
-            _ => self.open_sub_block(directive, directive_column, line, args),
+            0 => self.open_root_block(directive, directive_column, line, arguments),
+            1 => self.open_depth_one_block(directive, directive_column, line, arguments),
+            _ => self.open_sub_block(directive, directive_column, line, arguments),
         }
-    }
-
-    /// Opens a root-level Entity or trailing `deleted` block (`depth == 0`).
-    fn open_root_block(
-        &mut self,
-        directive: String,
-        directive_column: usize,
-        line: usize,
-        args: &[SpannedArg],
-    ) -> Result<(), NomBaseError> {
-        if directive == "deleted" {
-            if self.entity.is_none() || self.deleted.is_some() {
-                return Err(NomBaseError::new(
-                    NomBaseErrorCode::InvalidStructure,
-                    line,
-                    directive_column,
-                ));
-            }
-            if !args.is_empty() {
-                return Err(NomBaseError::new(
-                    NomBaseErrorCode::InvalidBlockHeader,
-                    line,
-                    args[0].column,
-                ));
-            }
-            self.frames.push(OpenFrame::Deleted {
-                records: Vec::new(),
-                seen_ids: BTreeSet::new(),
-            });
-            return Ok(());
-        }
-
-        if self.entity.is_some() {
-            return Err(NomBaseError::new(
-                NomBaseErrorCode::InvalidStructure,
-                line,
-                directive_column,
-            ));
-        }
-        if args.len() != 2 {
-            return Err(NomBaseError::new(
-                NomBaseErrorCode::InvalidBlockHeader,
-                line,
-                directive_column,
-            ));
-        }
-        let id = parse_entity_id_arg(&args[0], line)?;
-        let modified = parse_timestamp_arg(&args[1], line)?;
-        self.frames.push(OpenFrame::Entity {
-            blocks: Vec::new(),
-            directive,
-            fields: Vec::new(),
-            id,
-            modified,
-            span: SourceSpan {
-                column: directive_column,
-                line,
-            },
-            top_block_ids: BTreeSet::new(),
-        });
-        Ok(())
     }
 
     /// Opens a Top-Level Block inside Entity (`depth == 1`) or rejects nested blocks in `deleted`.
@@ -346,11 +266,11 @@ impl NomBaseParser {
         directive: String,
         directive_column: usize,
         line: usize,
-        args: &[SpannedArg],
+        arguments: Vec<SpannedArgument>,
     ) -> Result<(), NomBaseError> {
         let Some(OpenFrame::Entity {
-            fields,
             blocks,
+            fields,
             top_block_ids,
             ..
         }) = self.frames.last_mut()
@@ -362,14 +282,11 @@ impl NomBaseParser {
             ));
         };
 
-        if args.len() != 2 {
-            return Err(NomBaseError::new(
-                NomBaseErrorCode::InvalidBlockHeader,
-                line,
-                directive_column,
-            ));
-        }
-        if fields.len() + blocks.len() >= MAX_STMTS_PER_BLOCK
+        let [block_id_argument, modified_argument] = <[SpannedArgument; 2]>::try_from(arguments)
+            .map_err(|_| {
+                NomBaseError::new(NomBaseErrorCode::InvalidBlockHeader, line, directive_column)
+            })?;
+        if fields.len().saturating_add(blocks.len()) >= MAX_STMTS_PER_BLOCK
             || self.total_blocks >= MAX_BLOCKS_PER_FILE
         {
             return Err(NomBaseError::new(
@@ -378,13 +295,14 @@ impl NomBaseParser {
                 directive_column,
             ));
         }
-        let id = parse_block_id_arg(&args[0], line)?;
-        let modified = parse_timestamp_arg(&args[1], line)?;
+        let block_id_column = block_id_argument.column;
+        let id = lexer::take_block_id_argument(block_id_argument, line)?;
+        let modified = lexer::parse_timestamp_argument(&modified_argument, line)?;
         if !top_block_ids.insert(id.clone()) {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::DuplicateIdentifier,
                 line,
-                args[0].column,
+                block_id_column,
             ));
         }
         self.total_blocks += 1;
@@ -402,17 +320,75 @@ impl NomBaseParser {
         Ok(())
     }
 
+    /// Opens a root-level Entity or trailing `deleted` block (`depth == 0`).
+    fn open_root_block(
+        &mut self,
+        directive: String,
+        directive_column: usize,
+        line: usize,
+        arguments: Vec<SpannedArgument>,
+    ) -> Result<(), NomBaseError> {
+        if directive == "deleted" {
+            if self.entity.is_none() || self.deleted.is_some() {
+                return Err(NomBaseError::new(
+                    NomBaseErrorCode::InvalidStructure,
+                    line,
+                    directive_column,
+                ));
+            }
+            if let Some(first_argument) = arguments.first() {
+                return Err(NomBaseError::new(
+                    NomBaseErrorCode::InvalidBlockHeader,
+                    line,
+                    first_argument.column,
+                ));
+            }
+            self.frames.push(OpenFrame::Deleted {
+                records: Vec::new(),
+                seen_ids: BTreeSet::new(),
+            });
+            return Ok(());
+        }
+
+        if self.entity.is_some() {
+            return Err(NomBaseError::new(
+                NomBaseErrorCode::InvalidStructure,
+                line,
+                directive_column,
+            ));
+        }
+        let [entity_id_argument, modified_argument] = <[SpannedArgument; 2]>::try_from(arguments)
+            .map_err(|_| {
+            NomBaseError::new(NomBaseErrorCode::InvalidBlockHeader, line, directive_column)
+        })?;
+        let id = lexer::take_entity_id_argument(entity_id_argument, line)?;
+        let modified = lexer::parse_timestamp_argument(&modified_argument, line)?;
+        self.frames.push(OpenFrame::Entity {
+            blocks: Vec::new(),
+            directive,
+            fields: Vec::new(),
+            id,
+            modified,
+            span: SourceSpan {
+                column: directive_column,
+                line,
+            },
+            top_block_ids: BTreeSet::new(),
+        });
+        Ok(())
+    }
+
     /// Opens a Nested Sub-Block (`depth` `2..=7`) inside a Block body.
     fn open_sub_block(
         &mut self,
         directive: String,
         directive_column: usize,
         line: usize,
-        args: &[SpannedArg],
+        arguments: Vec<SpannedArgument>,
     ) -> Result<(), NomBaseError> {
         let Some(OpenFrame::Block {
-            children,
             child_block_ids,
+            children,
             ..
         }) = self.frames.last_mut()
         else {
@@ -423,13 +399,9 @@ impl NomBaseParser {
             ));
         };
 
-        if args.len() != 1 {
-            return Err(NomBaseError::new(
-                NomBaseErrorCode::InvalidBlockHeader,
-                line,
-                directive_column,
-            ));
-        }
+        let [block_id_argument] = <[SpannedArgument; 1]>::try_from(arguments).map_err(|_| {
+            NomBaseError::new(NomBaseErrorCode::InvalidBlockHeader, line, directive_column)
+        })?;
         if children.len() >= MAX_STMTS_PER_BLOCK || self.total_blocks >= MAX_BLOCKS_PER_FILE {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::LimitExceeded,
@@ -437,12 +409,13 @@ impl NomBaseParser {
                 directive_column,
             ));
         }
-        let id = parse_block_id_arg(&args[0], line)?;
+        let block_id_column = block_id_argument.column;
+        let id = lexer::take_block_id_argument(block_id_argument, line)?;
         if !child_block_ids.insert(id.clone()) {
             return Err(NomBaseError::new(
                 NomBaseErrorCode::DuplicateIdentifier,
                 line,
-                args[0].column,
+                block_id_column,
             ));
         }
         self.total_blocks += 1;
@@ -466,7 +439,7 @@ impl NomBaseParser {
         directive: String,
         directive_column: usize,
         line: usize,
-        args: Vec<SpannedArg>,
+        arguments: Vec<SpannedArgument>,
     ) -> Result<(), NomBaseError> {
         let Some(frame) = self.frames.last_mut() else {
             return Err(NomBaseError::new(
@@ -477,51 +450,8 @@ impl NomBaseParser {
         };
 
         match frame {
-            OpenFrame::Deleted { records, seen_ids } => push_deleted_field(
-                &self.entity_top_block_ids,
-                records,
-                seen_ids,
-                &directive,
-                directive_column,
-                line,
-                &args,
-            ),
-            OpenFrame::Entity { fields, blocks, .. } => {
-                if !blocks.is_empty() {
-                    return Err(NomBaseError::new(
-                        NomBaseErrorCode::InvalidStructure,
-                        line,
-                        directive_column,
-                    ));
-                }
-                if args.is_empty() {
-                    return Err(NomBaseError::new(
-                        NomBaseErrorCode::MissingDirectiveArgument,
-                        line,
-                        directive_column,
-                    ));
-                }
-                if fields.len() + blocks.len() >= MAX_STMTS_PER_BLOCK {
-                    return Err(NomBaseError::new(
-                        NomBaseErrorCode::LimitExceeded,
-                        line,
-                        directive_column,
-                    ));
-                }
-                let (arguments, argument_spans) = split_spanned_args(args, line);
-                fields.push(FieldNode {
-                    argument_spans,
-                    arguments,
-                    name: directive,
-                    span: Some(SourceSpan {
-                        column: directive_column,
-                        line,
-                    }),
-                });
-                Ok(())
-            }
             OpenFrame::Block { children, .. } => {
-                if args.is_empty() {
+                if arguments.is_empty() {
                     return Err(NomBaseError::new(
                         NomBaseErrorCode::MissingDirectiveArgument,
                         line,
@@ -535,10 +465,10 @@ impl NomBaseParser {
                         directive_column,
                     ));
                 }
-                let (arguments, argument_spans) = split_spanned_args(args, line);
+                let (tokens, argument_spans) = lexer::split_spanned_arguments(arguments, line);
                 children.push(BlockMember::Field(FieldNode {
                     argument_spans,
-                    arguments,
+                    arguments: tokens,
                     name: directive,
                     span: Some(SourceSpan {
                         column: directive_column,
@@ -547,62 +477,79 @@ impl NomBaseParser {
                 }));
                 Ok(())
             }
+            OpenFrame::Deleted { records, seen_ids } => push_deleted_field(
+                &self.entity_top_block_ids,
+                records,
+                seen_ids,
+                &directive,
+                directive_column,
+                line,
+                arguments,
+            ),
+            OpenFrame::Entity { blocks, fields, .. } => {
+                if !blocks.is_empty() {
+                    return Err(NomBaseError::new(
+                        NomBaseErrorCode::InvalidStructure,
+                        line,
+                        directive_column,
+                    ));
+                }
+                if arguments.is_empty() {
+                    return Err(NomBaseError::new(
+                        NomBaseErrorCode::MissingDirectiveArgument,
+                        line,
+                        directive_column,
+                    ));
+                }
+                if fields.len().saturating_add(blocks.len()) >= MAX_STMTS_PER_BLOCK {
+                    return Err(NomBaseError::new(
+                        NomBaseErrorCode::LimitExceeded,
+                        line,
+                        directive_column,
+                    ));
+                }
+                let (tokens, argument_spans) = lexer::split_spanned_arguments(arguments, line);
+                fields.push(FieldNode {
+                    argument_spans,
+                    arguments: tokens,
+                    name: directive,
+                    span: Some(SourceSpan {
+                        column: directive_column,
+                        line,
+                    }),
+                });
+                Ok(())
+            }
         }
     }
 }
 
-/// Appends one validated `block <block_id> <deleted_at_utc>` entry inside trailing `deleted`.
-fn push_deleted_field(
-    entity_top_block_ids: &BTreeSet<String>,
-    records: &mut Vec<DeletedBlockRecord>,
-    seen_ids: &mut BTreeSet<String>,
-    directive: &str,
-    directive_column: usize,
-    line: usize,
-    args: &[SpannedArg],
-) -> Result<(), NomBaseError> {
-    if directive != "block" {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::InvalidStructure,
-            line,
-            directive_column,
-        ));
-    }
-    if args.is_empty() {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::MissingDirectiveArgument,
-            line,
-            directive_column,
-        ));
-    }
-    if args.len() != 2 {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::UnexpectedToken,
-            line,
-            directive_column,
-        ));
-    }
-    if records.len() >= MAX_DELETED_RECORDS {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::LimitExceeded,
-            line,
-            directive_column,
-        ));
-    }
-    let block_id = parse_block_id_arg(&args[0], line)?;
-    let deleted_at = parse_timestamp_arg(&args[1], line)?;
-    if entity_top_block_ids.contains(&block_id) || !seen_ids.insert(block_id.clone()) {
-        return Err(NomBaseError::new(
-            NomBaseErrorCode::DuplicateIdentifier,
-            line,
-            args[0].column,
-        ));
-    }
-    records.push(DeletedBlockRecord {
-        block_id,
-        deleted_at,
-    });
-    Ok(())
+/// Active open container on the parser's explicit nesting stack (`depth` `1..=8`).
+enum OpenFrame {
+    /// Top-Level Block (`depth == 2`) or Nested Sub-Block (`depth` `3..=8`).
+    Block {
+        child_block_ids: BTreeSet<String>,
+        children: Vec<BlockMember>,
+        directive: String,
+        id: String,
+        modified: Option<NomUtcTimestamp>,
+        span: SourceSpan,
+    },
+    /// Optional trailing `deleted` block (`depth == 1`).
+    Deleted {
+        records: Vec<DeletedBlockRecord>,
+        seen_ids: BTreeSet<String>,
+    },
+    /// Root Entity body (`depth == 1`).
+    Entity {
+        blocks: Vec<BlockNode>,
+        directive: String,
+        fields: Vec<FieldNode>,
+        id: String,
+        modified: NomUtcTimestamp,
+        span: SourceSpan,
+        top_block_ids: BTreeSet<String>,
+    },
 }
 
 /// Parses raw UTF-8 bytes of a `NOM Base 1.0.0` file in a single `O(N)` pass.
@@ -617,7 +564,7 @@ pub fn parse_nom_base(input: &[u8]) -> Result<FileNode, NomBaseError> {
     let text = match std::str::from_utf8(input) {
         Ok(valid) => valid,
         Err(utf8_error) => {
-            let (line, column) = line_column_at_byte(input, utf8_error.valid_up_to());
+            let (line, column) = lexer::line_column_at_byte(input, utf8_error.valid_up_to());
             return Err(NomBaseError::new(
                 NomBaseErrorCode::UnexpectedToken,
                 line,
@@ -644,8 +591,9 @@ pub fn parse_nom_base_str(input: &str) -> Result<FileNode, NomBaseError> {
     let mut parser = NomBaseParser::new();
 
     while cursor < bytes.len() {
-        let (line_slice, next_cursor, ended_with_newline) = slice_physical_line(input, cursor);
-        let parsed = lex_physical_line(line_slice, line_number)?;
+        let (line_slice, next_cursor, ended_with_newline) =
+            lexer::slice_physical_line(input, cursor);
+        let parsed = lexer::lex_physical_line(line_slice, line_number)?;
         parser.consume_line(parsed)?;
         cursor = next_cursor;
         if ended_with_newline {
@@ -656,19 +604,73 @@ pub fn parse_nom_base_str(input: &str) -> Result<FileNode, NomBaseError> {
     let eof_column = if bytes.is_empty() || bytes.ends_with(b"\n") {
         1
     } else {
-        let last_nl = bytes.iter().rposition(|&b| b == b'\n');
-        match last_nl {
-            Some(pos) => bytes.len() - pos,
+        let last_newline = bytes.iter().rposition(|&byte| byte == b'\n');
+        match last_newline {
+            Some(position) => bytes.len() - position,
             None => bytes.len() + 1,
         }
     };
     parser.finish(line_number, eof_column)
 }
 
+/// Appends one validated `block <block_id> <deleted_at_utc>` entry inside trailing `deleted`.
+fn push_deleted_field(
+    entity_top_block_ids: &BTreeSet<String>,
+    records: &mut Vec<DeletedBlockRecord>,
+    seen_ids: &mut BTreeSet<String>,
+    directive: &str,
+    directive_column: usize,
+    line: usize,
+    arguments: Vec<SpannedArgument>,
+) -> Result<(), NomBaseError> {
+    if directive != "block" {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::InvalidStructure,
+            line,
+            directive_column,
+        ));
+    }
+    if arguments.is_empty() {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::MissingDirectiveArgument,
+            line,
+            directive_column,
+        ));
+    }
+    let [block_id_argument, deleted_at_argument] = <[SpannedArgument; 2]>::try_from(arguments)
+        .map_err(|_| {
+            NomBaseError::new(NomBaseErrorCode::UnexpectedToken, line, directive_column)
+        })?;
+    if records.len() >= MAX_DELETED_RECORDS {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            line,
+            directive_column,
+        ));
+    }
+    let block_id_column = block_id_argument.column;
+    let block_id = lexer::take_block_id_argument(block_id_argument, line)?;
+    let deleted_at = lexer::parse_timestamp_argument(&deleted_at_argument, line)?;
+    if entity_top_block_ids.contains(&block_id) || !seen_ids.insert(block_id.clone()) {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::DuplicateIdentifier,
+            line,
+            block_id_column,
+        ));
+    }
+    records.push(DeletedBlockRecord {
+        block_id,
+        deleted_at,
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::nom_base::model::MAX_TOKEN_BYTES;
+    use crate::nom_base::serializer;
+
     use super::*;
-    use crate::nom_base::serializer::serialize_nom_base;
 
     #[test]
     fn parses_canonical_appendix_b_example_and_roundtrips_byte_identically() {
@@ -707,7 +709,7 @@ mod tests {
         assert_eq!(parsed.entity.blocks.len(), 2);
         assert_eq!(parsed.deleted.len(), 2);
 
-        let reserialized = serialize_nom_base(&parsed).expect("canonical serialize");
+        let reserialized = serializer::serialize_nom_base(&parsed).expect("canonical serialize");
         assert_eq!(reserialized, canonical);
     }
 
@@ -740,7 +742,7 @@ mod tests {
         let parsed_clean = parse_nom_base_str(clean).expect("clean valid");
         assert_eq!(parsed_messy, parsed_clean);
         assert_eq!(
-            serialize_nom_base(&parsed_messy).expect("serialize messy"),
+            serializer::serialize_nom_base(&parsed_messy).expect("serialize messy"),
             clean
         );
     }
@@ -763,9 +765,46 @@ mod tests {
             "NOM 1.0.0\r# standalone CR\nentity 8jKaCdOkD2 2026-12-05T12:00:00Z {\n}\n",
         ];
         for case in invalid_cases {
-            let err = parse_nom_base_str(case).expect_err("forbidden scalar must fail");
-            assert_eq!(err.code, NomBaseErrorCode::UnexpectedToken);
+            let error = parse_nom_base_str(case).expect_err("forbidden scalar must fail");
+            assert_eq!(error.code, NomBaseErrorCode::UnexpectedToken);
         }
+    }
+
+    #[test]
+    fn decodes_escape_free_and_escaped_quoted_strings_and_enforces_token_limits() {
+        let source = concat!(
+            "NOM 1.0.0\n\n",
+            "document 8jKaCdOkD2 2026-12-05T12:00:00Z {\n",
+            "    empty \"\"\n",
+            "    clean \"Übersicht 日本語 plain text\"\n",
+            "    escaped \"\\\"\\\\\\n\\r\\t\"\n",
+            "    mixed \"head\\nmid\\\"tail\\\\end\"\n",
+            "}\n",
+        );
+        let parsed = parse_nom_base_str(source).expect("valid quoted variants");
+        assert_eq!(parsed.entity.fields[0].arguments[0].as_str(), "");
+        assert_eq!(
+            parsed.entity.fields[1].arguments[0].as_str(),
+            "Übersicht 日本語 plain text"
+        );
+        assert_eq!(parsed.entity.fields[2].arguments[0].as_str(), "\"\\\n\r\t");
+        assert_eq!(
+            parsed.entity.fields[3].arguments[0].as_str(),
+            "head\nmid\"tail\\end"
+        );
+
+        let exact_limit_quoted = format!(
+            "NOM 1.0.0\n\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z {{\n    payload \"{}\"\n}}\n",
+            "x".repeat(MAX_TOKEN_BYTES - 2)
+        );
+        assert!(parse_nom_base_str(&exact_limit_quoted).is_ok());
+
+        let over_limit_quoted = format!(
+            "NOM 1.0.0\n\ndocument 8jKaCdOkD2 2026-12-05T12:00:00Z {{\n    payload \"{}\"\n}}\n",
+            "x".repeat(MAX_TOKEN_BYTES - 1)
+        );
+        let error = parse_nom_base_str(&over_limit_quoted).expect_err("overlong quoted token");
+        assert_eq!(error.code, NomBaseErrorCode::LimitExceeded);
     }
 
     #[test]
@@ -827,9 +866,9 @@ mod tests {
         ];
 
         for (source, expected) in cases {
-            let err = parse_nom_base_str(source)
+            let error = parse_nom_base_str(source)
                 .expect_err(&format!("expected {expected:?} for `{source}`"));
-            assert_eq!(err.code, expected, "wrong code for `{source}`");
+            assert_eq!(error.code, expected, "wrong code for `{source}`");
         }
     }
 
@@ -861,8 +900,8 @@ mod tests {
             "                                ok 1\n",
             "                                b8 id8 {\n                                }\n",
         );
-        let err = parse_nom_base_str(&invalid_depth_9).expect_err("depth 9 must exceed limit");
-        assert_eq!(err.code, NomBaseErrorCode::LimitExceeded);
+        let error = parse_nom_base_str(&invalid_depth_9).expect_err("depth 9 must exceed limit");
+        assert_eq!(error.code, NomBaseErrorCode::LimitExceeded);
     }
 
     #[test]
@@ -904,7 +943,7 @@ mod tests {
         assert_eq!(block.location(), SourceSpan { column: 5, line: 5 });
 
         let sub_block = match &block.children[0] {
-            BlockMember::SubBlock(sub) => Some(sub),
+            BlockMember::SubBlock(sub_block) => Some(sub_block),
             BlockMember::Field(_) => None,
         }
         .expect("expected sub-block");

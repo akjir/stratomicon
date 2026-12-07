@@ -1086,3 +1086,132 @@ plugin 4sEeDcOr01 2026-12-06T00:00:00Z {
     let _ = fs::remove_dir_all(&utf8_dir);
     let _ = fs::remove_dir_all(&big_dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn directory_plugin_rejects_internal_symlinks_and_excluded_top_dirs() {
+    use std::os::unix::fs::symlink;
+
+    let temp = unique_temp_dir("internal-symlink").expect("temp dir");
+    let manifest = simple_ui_manifest("symlink-demo", "0.1.0", "external");
+    write_unpacked_plugin(&temp, "symlink-demo", &manifest, "export const ok = true;")
+        .expect("write unpacked plugin");
+    let plugin_root = temp.join("symlink-demo");
+
+    // 1. Internal file symlink pointing inside the plugin root must be rejected.
+    symlink(
+        plugin_root.join("ui").join("view.js"),
+        plugin_root.join("ui").join("alias.js"),
+    )
+    .expect("create internal file symlink");
+
+    // 2. Internal directory symlink pointing inside the plugin root must be rejected.
+    symlink(plugin_root.join("ui"), plugin_root.join("ui-link"))
+        .expect("create internal directory symlink");
+
+    // 3. Excluded development top-level directory file must be rejected.
+    fs::create_dir_all(plugin_root.join("wasm")).expect("create wasm dir");
+    fs::write(plugin_root.join("wasm").join("secret.rs"), "fn secret() {}")
+        .expect("write dev file");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry.set_allow_external_plugins(true);
+    registry
+        .load_external_plugins_dir(&temp)
+        .expect("plugin dir loads");
+
+    assert!(registry
+        .read_plugin_asset("symlink-demo", "ui/view.js", 4096)
+        .is_ok());
+    assert!(
+        matches!(
+            registry.read_plugin_asset("symlink-demo", "ui/alias.js", 4096),
+            Err(PluginError::InvalidRelativePath)
+        ),
+        "internal file symlink must be rejected"
+    );
+    assert!(
+        matches!(
+            registry.read_plugin_asset("symlink-demo", "ui-link/view.js", 4096),
+            Err(PluginError::InvalidRelativePath)
+        ),
+        "internal directory symlink must be rejected"
+    );
+    assert!(
+        matches!(
+            registry.read_plugin_asset("symlink-demo", "wasm/secret.rs", 4096),
+            Err(PluginError::InvalidRelativePath)
+        ),
+        "excluded top-level development directory must be rejected"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn nomp_archive_enforces_cumulative_uncompressed_cap() {
+    let temp = unique_temp_dir("cumulative-cap").expect("temp dir");
+    let manifest = simple_ui_manifest("bomb-multi", "0.1.0", "external");
+    // 33 entries each inflating to 2 MiB of zeros (tiny compressed, 66 MiB total > 64 MiB cap).
+    let two_mib = vec![0_u8; 2 * 1024 * 1024];
+    let entry_names: Vec<String> = (0..33)
+        .map(|index| format!("assets/chunk-{index}.bin"))
+        .collect();
+    let mut entries = Vec::with_capacity(entry_names.len() + 1);
+    entries.push(ZipTestEntry::stored("plugin.nom", manifest.as_bytes()));
+    for name in &entry_names {
+        entries.push(ZipTestEntry::deflated(name, &two_mib));
+    }
+
+    let archive_path = temp.join("bomb-multi.nomp");
+    fs::write(
+        &archive_path,
+        build_zip_bytes(&entries).expect("build multi-entry zip bomb"),
+    )
+    .expect("write bomb archive");
+
+    assert!(
+        matches!(
+            NompArchive::open(&archive_path),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "archive exceeding cumulative uncompressed byte cap must be rejected at open"
+    );
+
+    // Entry declaring 100 bytes but inflating 2 MiB must stop at 101 bytes even under a 32 MiB caller cap.
+    let spoofed_path = temp.join("spoofed-entry.nomp");
+    let mut spoofed_entry = ZipTestEntry::deflated("ui/view.js", &two_mib);
+    spoofed_entry.uncompressed_size_override = Some(100);
+    fs::write(
+        &spoofed_path,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            spoofed_entry,
+        ])
+        .expect("build spoofed zip"),
+    )
+    .expect("write spoofed archive");
+    let spoofed_archive = NompArchive::open(&spoofed_path).expect("spoofed header opens");
+    assert!(
+        matches!(
+            spoofed_archive.read_entry("ui/view.js", 32 * 1024 * 1024),
+            Err(PluginError::AssetTooLarge {
+                length: 101,
+                max_length: 100
+            })
+        ),
+        "deflate reader must cap inflation at declared_size + 1"
+    );
+    assert!(
+        matches!(
+            spoofed_archive.compute_sha256_hex(),
+            Err(PluginError::AssetTooLarge {
+                length: 101,
+                max_length: 100
+            })
+        ),
+        "single-FD archive hashing must also enforce per-entry declared inflation cap"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}

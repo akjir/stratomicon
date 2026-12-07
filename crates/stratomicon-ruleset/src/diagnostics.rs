@@ -27,6 +27,23 @@ pub struct CompileError {
 }
 
 impl CompileError {
+    /// Constructs a registry-level [`CompileError`] anchored at `(1, 1)`.
+    #[must_use]
+    pub fn at_origin(
+        code: CompileErrorCode,
+        ruleset_entity_id: Option<String>,
+        rule_block_id: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            code,
+            SourceSpan::ORIGIN,
+            ruleset_entity_id,
+            rule_block_id,
+            message,
+        )
+    }
+
     /// Constructs a [`CompileError`] anchored to a [`SourceSpan`].
     #[must_use]
     pub(crate) fn new(
@@ -44,23 +61,6 @@ impl CompileError {
             rule_block_id,
             ruleset_entity_id,
         }
-    }
-
-    /// Constructs a registry-level [`CompileError`] anchored at `(1, 1)`.
-    #[must_use]
-    pub fn at_origin(
-        code: CompileErrorCode,
-        ruleset_entity_id: Option<String>,
-        rule_block_id: Option<String>,
-        message: impl Into<String>,
-    ) -> Self {
-        Self::new(
-            code,
-            SourceSpan::ORIGIN,
-            ruleset_entity_id,
-            rule_block_id,
-            message,
-        )
     }
 }
 

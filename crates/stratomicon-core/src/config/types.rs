@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::Value as JsonValue;
+use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::{is_valid_entity_id, is_valid_identifier, NomUtcTimestamp};
 
 use crate::error::CoreError;
@@ -48,7 +48,7 @@ pub struct ConfigDocument {
 
 impl ConfigDocument {
     /// Creates a [`ConfigDocument`] populated with canonical built-in defaults for
-    /// `app`, `global`, `core`, `editor`, `logging`, `plugins`, and `server`.
+    /// `app`, `global`, `core`, `editor`, `logging`, `plugins`, `server`, and `sync`.
     #[must_use]
     pub fn with_defaults() -> Self {
         let mut sections = BTreeMap::new();
@@ -119,44 +119,6 @@ impl ConfigDocument {
         Self { sections }
     }
 
-    /// Constructs a validated [`ConfigDocument`] from parsed scoped sections.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when any scope, key, value, or bound fails validation.
-    pub(crate) fn from_sections(
-        sections: BTreeMap<ConfigScope, BTreeMap<String, ConfigValue>>,
-    ) -> Result<Self, CoreError> {
-        let document = Self { sections };
-        document.validate()?;
-        Ok(document)
-    }
-
-    /// Resolves normalized raw `.nom` auto-formatting and tab-width options from `section "editor"`.
-    #[must_use]
-    pub(crate) fn editor_format_options(&self) -> NomFormatOptions {
-        let scope = ConfigScope::Module("editor".to_owned());
-        let auto_format = self.get_bool(&scope, "auto_format").unwrap_or(true);
-        let tab_width = match self.get_i64(&scope, "tab_width") {
-            Some(value) if value >= 1 => usize::try_from(value)
-                .unwrap_or(MAX_EDITOR_TAB_WIDTH)
-                .clamp(MIN_EDITOR_TAB_WIDTH, MAX_EDITOR_TAB_WIDTH),
-            _ => DEFAULT_EDITOR_TAB_WIDTH,
-        };
-        NomFormatOptions {
-            auto_format,
-            tab_width,
-        }
-    }
-
-    /// Resolves the configured `sync.tombstone_retention_days` clamped to `1..=3650` (default `30`).
-    #[must_use]
-    pub(crate) fn tombstone_retention_days(&self) -> i64 {
-        let scope = ConfigScope::Module("sync".to_owned());
-        self.get_i64(&scope, "tombstone_retention_days")
-            .map_or(30, |days| days.clamp(1, 3_650))
-    }
-
     /// Looks up one option inside `scope`.
     #[must_use]
     pub fn get(&self, scope: &ConfigScope, key: &str) -> Option<&ConfigValue> {
@@ -177,6 +139,60 @@ impl ConfigDocument {
     pub fn get_i64(&self, scope: &ConfigScope, key: &str) -> Option<i64> {
         match self.get(scope, key) {
             Some(ConfigValue::Integer(number)) => Some(*number),
+            _ => None,
+        }
+    }
+
+    /// Reads a boolean option from a module scope without allocating a [`ConfigScope`].
+    #[must_use]
+    pub fn get_module_bool(&self, module: &str, key: &str) -> Option<bool> {
+        match self.get_module_section(module).and_then(|map| map.get(key)) {
+            Some(ConfigValue::Bool(flag)) => Some(*flag),
+            _ => None,
+        }
+    }
+
+    /// Reads an integer option from a module scope without allocating a [`ConfigScope`].
+    #[must_use]
+    pub fn get_module_i64(&self, module: &str, key: &str) -> Option<i64> {
+        match self.get_module_section(module).and_then(|map| map.get(key)) {
+            Some(ConfigValue::Integer(number)) => Some(*number),
+            _ => None,
+        }
+    }
+
+    /// Looks up a module section by borrowed name without allocating a [`ConfigScope`].
+    ///
+    /// Normalizes legacy `"file_handling"` to canonical `"file-handling"`.
+    #[must_use]
+    pub fn get_module_section(&self, module: &str) -> Option<&BTreeMap<String, ConfigValue>> {
+        let normalized = if module == "file_handling" {
+            "file-handling"
+        } else {
+            module
+        };
+        self.sections
+            .iter()
+            .find_map(|(scope, options)| match scope {
+                ConfigScope::Module(name) if name == normalized => Some(options),
+                ConfigScope::Module(_) | ConfigScope::Plugin(_) => None,
+            })
+    }
+
+    /// Reads a string option from a module scope without allocating a [`ConfigScope`].
+    #[must_use]
+    pub fn get_module_str(&self, module: &str, key: &str) -> Option<&str> {
+        match self.get_module_section(module).and_then(|map| map.get(key)) {
+            Some(ConfigValue::String(text)) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Reads a string-list option from a module scope without allocating a [`ConfigScope`].
+    #[must_use]
+    pub fn get_module_string_list(&self, module: &str, key: &str) -> Option<&[String]> {
+        match self.get_module_section(module).and_then(|map| map.get(key)) {
+            Some(ConfigValue::StringList(items)) => Some(items.as_slice()),
             _ => None,
         }
     }
@@ -210,9 +226,7 @@ impl ConfigDocument {
         let defaults = Self::with_defaults();
         for (scope, default_options) in defaults.sections {
             let target_section = self.sections.entry(scope).or_default();
-            for (key, value) in default_options {
-                target_section.entry(key).or_insert(value);
-            }
+            merge_section_defaults(target_section, default_options);
         }
     }
 
@@ -239,6 +253,14 @@ impl ConfigDocument {
             self.sections.remove(scope);
         }
         Ok(removed)
+    }
+
+    /// Converts all options stored under `scope` into a canonical JSON object map.
+    #[must_use]
+    pub fn section_to_json(&self, scope: &ConfigScope) -> JsonMap<String, JsonValue> {
+        self.sections
+            .get(scope)
+            .map_or_else(JsonMap::new, config_section_to_json)
     }
 
     /// Returns a read-only view of all configured module and plugin scopes.
@@ -301,12 +323,50 @@ impl ConfigDocument {
         }
         Ok(())
     }
+
+    /// Constructs a validated [`ConfigDocument`] from parsed scoped sections.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when any scope, key, value, or bound fails validation.
+    pub(crate) fn from_sections(
+        sections: BTreeMap<ConfigScope, BTreeMap<String, ConfigValue>>,
+    ) -> Result<Self, CoreError> {
+        let document = Self { sections };
+        document.validate()?;
+        Ok(document)
+    }
+
+    /// Resolves normalized raw `.nom` auto-formatting and tab-width options from `editor`.
+    #[must_use]
+    pub(crate) fn editor_format_options(&self) -> NomFormatOptions {
+        let auto_format = self
+            .get_module_bool("editor", "auto_format")
+            .unwrap_or(true);
+        let tab_width = match self.get_module_i64("editor", "tab_width") {
+            Some(value) if value >= 1 => usize::try_from(value)
+                .unwrap_or(MAX_EDITOR_TAB_WIDTH)
+                .clamp(MIN_EDITOR_TAB_WIDTH, MAX_EDITOR_TAB_WIDTH),
+            _ => DEFAULT_EDITOR_TAB_WIDTH,
+        };
+        NomFormatOptions {
+            auto_format,
+            tab_width,
+        }
+    }
+
+    /// Resolves the configured `sync.tombstone_retention_days` clamped to `1..=3650` (default `30`).
+    #[must_use]
+    pub(crate) fn tombstone_retention_days(&self) -> i64 {
+        self.get_module_i64("sync", "tombstone_retention_days")
+            .map_or(30, |days| days.clamp(1, 3_650))
+    }
 }
 
 /// Identifies the owning namespace of every configuration option in `config.nom`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ConfigScope {
-    /// Core or application module namespace (`app`, `core`, `file_handling`, `global`, `logging`, `plugins`, `server`, `sync`, ...).
+    /// Core or application module namespace (`app`, `core`, `file-handling`, `global`, `logging`, `plugins`, `server`, `sync`, ...).
     Module(String),
     /// Plugin-owned namespace keyed by stable plugin identifier (`pdf`, `tiertask`, ...).
     Plugin(String),
@@ -504,23 +564,6 @@ pub(crate) struct StoredVaultRecord {
     pub(crate) path: String,
 }
 
-/// Validates a single config string value against byte bounds and forbidden control characters.
-fn validate_config_string(text: &str) -> Result<(), CoreError> {
-    if text.len() > MAX_CONFIG_STRING_BYTES {
-        return Err(CoreError::ConfigValueTooLarge {
-            length: text.len(),
-            max_length: MAX_CONFIG_STRING_BYTES,
-        });
-    }
-    let has_forbidden_control = text
-        .bytes()
-        .any(|byte| (byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t')) || byte == 0x7F);
-    if has_forbidden_control {
-        return Err(CoreError::ConfigControlCharacter { line: 1 });
-    }
-    Ok(())
-}
-
 /// Converts a [`ConfigValue`] into its canonical JSON representation.
 #[must_use]
 pub fn config_value_to_json(value: &ConfigValue) -> JsonValue {
@@ -541,7 +584,8 @@ pub fn config_value_to_json(value: &ConfigValue) -> JsonValue {
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::ConfigInvalidValue`] for unsupported JSON shapes.
+/// Returns [`CoreError::ConfigInvalidValue`] for unsupported JSON shapes or
+/// [`CoreError::ConfigValueTooLarge`] when a string array exceeds [`MAX_CONFIG_LIST_ITEMS`].
 pub fn json_to_config_value(value: &JsonValue) -> Result<ConfigValue, CoreError> {
     match value {
         JsonValue::Bool(flag) => Ok(ConfigValue::Bool(*flag)),
@@ -551,6 +595,12 @@ pub fn json_to_config_value(value: &JsonValue) -> Result<ConfigValue, CoreError>
             .ok_or(CoreError::ConfigInvalidValue { line: 1 }),
         JsonValue::String(text) => Ok(ConfigValue::String(text.clone())),
         JsonValue::Array(items) => {
+            if items.len() > MAX_CONFIG_LIST_ITEMS {
+                return Err(CoreError::ConfigValueTooLarge {
+                    length: items.len(),
+                    max_length: MAX_CONFIG_LIST_ITEMS,
+                });
+            }
             let mut strings = Vec::with_capacity(items.len());
             for item in items {
                 let text = item
@@ -564,12 +614,51 @@ pub fn json_to_config_value(value: &JsonValue) -> Result<ConfigValue, CoreError>
     }
 }
 
+/// Converts a scoped option map into a JSON object map.
+#[must_use]
+pub(crate) fn config_section_to_json(
+    options: &BTreeMap<String, ConfigValue>,
+) -> JsonMap<String, JsonValue> {
+    let mut map = JsonMap::with_capacity(options.len());
+    for (key, value) in options {
+        map.insert(key.clone(), config_value_to_json(value));
+    }
+    map
+}
+
 /// Returns true when `key` is a valid option key inside `scope` (accepting Base62 vault IDs in `vaults`).
 fn is_valid_option_key_for_scope(scope: &ConfigScope, key: &str) -> bool {
     if matches!(scope, ConfigScope::Module(name) if name == "vaults") && is_valid_entity_id(key) {
         return true;
     }
     is_valid_identifier(key)
+}
+
+/// Inserts missing default options from `defaults` into `target` without overwriting existing keys.
+fn merge_section_defaults(
+    target: &mut BTreeMap<String, ConfigValue>,
+    defaults: BTreeMap<String, ConfigValue>,
+) {
+    for (key, value) in defaults {
+        target.entry(key).or_insert(value);
+    }
+}
+
+/// Validates a single config string value against byte bounds and forbidden control characters.
+fn validate_config_string(text: &str) -> Result<(), CoreError> {
+    if text.len() > MAX_CONFIG_STRING_BYTES {
+        return Err(CoreError::ConfigValueTooLarge {
+            length: text.len(),
+            max_length: MAX_CONFIG_STRING_BYTES,
+        });
+    }
+    let has_forbidden_control = text
+        .bytes()
+        .any(|byte| (byte < 0x20 && !matches!(byte, b'\n' | b'\r' | b'\t')) || byte == 0x7F);
+    if has_forbidden_control {
+        return Err(CoreError::ConfigControlCharacter { line: 1 });
+    }
+    Ok(())
 }
 
 /// Validates every option key and value inside a single scope map.
@@ -584,4 +673,91 @@ fn validate_section_options(
         value.validate()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_module_lookups_match_scoped_getters_without_allocating_scope() {
+        let mut document = ConfigDocument::with_defaults();
+        let file_handling_scope =
+            ConfigScope::module("file_handling").expect("legacy module name must normalize");
+        document
+            .set(
+                file_handling_scope,
+                "pdf",
+                ConfigValue::String("plugin:pdf".to_owned()),
+            )
+            .expect("set file-handling override");
+
+        assert_eq!(
+            document.get_module_bool("app", "left_panel_open"),
+            Some(true)
+        );
+        assert_eq!(document.get_module_i64("editor", "tab_width"), Some(4));
+        assert_eq!(document.get_module_str("global", "theme"), Some("dark"));
+        assert_eq!(
+            document.get_module_string_list("plugins", "disabled"),
+            Some(&[][..])
+        );
+        assert_eq!(
+            document.get_module_str("file-handling", "pdf"),
+            Some("plugin:pdf")
+        );
+        assert_eq!(
+            document.get_module_str("file_handling", "pdf"),
+            Some("plugin:pdf")
+        );
+        assert!(document.get_module_section("missing").is_none());
+        assert_eq!(document.get_module_str("app", "missing"), None);
+    }
+
+    #[test]
+    fn json_to_config_value_rejects_oversized_arrays_before_allocation() {
+        let oversized = JsonValue::Array(
+            (0..=MAX_CONFIG_LIST_ITEMS)
+                .map(|index| JsonValue::String(format!("item-{index}")))
+                .collect(),
+        );
+        assert!(matches!(
+            json_to_config_value(&oversized),
+            Err(CoreError::ConfigValueTooLarge {
+                length,
+                max_length: MAX_CONFIG_LIST_ITEMS,
+            }) if length == MAX_CONFIG_LIST_ITEMS + 1
+        ));
+
+        let exact_bound = JsonValue::Array(
+            (0..MAX_CONFIG_LIST_ITEMS)
+                .map(|index| JsonValue::String(format!("item-{index}")))
+                .collect(),
+        );
+        let parsed = json_to_config_value(&exact_bound).expect("exact bound must succeed");
+        assert!(matches!(
+            parsed,
+            ConfigValue::StringList(items) if items.len() == MAX_CONFIG_LIST_ITEMS
+        ));
+    }
+
+    #[test]
+    fn config_section_to_json_converts_all_option_types_deterministically() {
+        let document = ConfigDocument::with_defaults();
+        let editor_scope = ConfigScope::module("editor").expect("editor scope");
+        let section_json = document.section_to_json(&editor_scope);
+        assert_eq!(
+            section_json.get("auto_format"),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(
+            section_json.get("auto_indent"),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(section_json.get("tab_width"), Some(&JsonValue::from(4)));
+        assert_eq!(
+            section_json,
+            config_section_to_json(&document.get_section(&editor_scope))
+        );
+    }
 }

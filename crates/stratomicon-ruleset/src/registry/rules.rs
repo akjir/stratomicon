@@ -4,7 +4,7 @@
 //! Compiled rule descriptors (`EntityRule`, `BlockRule`, `SubBlockRule`), ruleset metadata, and
 //! internal builder payloads for [`crate::registry::CompiledRegistry`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::model::{
     BlockRefBound, BlocksMode, FieldRule, RulesetOrigin, TargetSelector, UnknownMemberPolicy,
@@ -25,43 +25,18 @@ pub struct BlockRule {
     origin: RulesetOrigin,
     rule_id: String,
     ruleset_id: String,
+    sub_block_index: BTreeMap<String, usize>,
     sub_block_refs: Vec<BlockRefBound>,
-    sub_block_set: BTreeSet<String>,
     sub_blocks_mode: BlocksMode,
     unknown_fields: UnknownMemberPolicy,
     unknown_sub_blocks: UnknownMemberPolicy,
 }
 
 impl BlockRule {
-    /// Constructs a validated [`BlockRule`] with precomputed lookup tables.
+    /// Returns true when `child_directive` is explicitly listed in `sub_block`.
     #[must_use]
-    pub(crate) fn from_parts(parts: BlockRuleParts) -> Self {
-        let field_index = build_field_index(&parts.fields);
-        let sub_block_set = build_block_ref_set(&parts.sub_block_refs);
-        Self {
-            any_field: parts.any_field,
-            applies_to: parts.applies_to,
-            description: parts.description,
-            directive: parts.directive,
-            field_index,
-            fields: parts.fields,
-            max_stmts: parts.max_stmts,
-            namespace: parts.namespace,
-            origin: parts.origin,
-            rule_id: parts.rule_id,
-            ruleset_id: parts.ruleset_id,
-            sub_block_refs: parts.sub_block_refs,
-            sub_block_set,
-            sub_blocks_mode: parts.sub_blocks_mode,
-            unknown_fields: parts.unknown_fields,
-            unknown_sub_blocks: parts.unknown_sub_blocks,
-        }
-    }
-
-    /// Returns true when `sub_directive` is explicitly listed in `sub_block`.
-    #[must_use]
-    pub fn allows_sub_block(&self, sub_directive: &str) -> bool {
-        self.sub_block_set.contains(sub_directive)
+    pub fn allows_sub_block(&self, child_directive: &str) -> bool {
+        self.sub_block_index.contains_key(child_directive)
     }
 
     /// Returns the optional wildcard `any_field` rule.
@@ -93,13 +68,7 @@ impl BlockRule {
     pub fn field_by_name(&self, name: &str) -> Option<&FieldRule> {
         self.field_index
             .get(name)
-            .and_then(|&idx| self.fields.get(idx))
-    }
-
-    /// Returns the index of a named [`FieldRule`] in declaration order.
-    #[must_use]
-    pub(crate) fn field_index_by_name(&self, name: &str) -> Option<usize> {
-        self.field_index.get(name).copied()
+            .and_then(|&field_index| self.fields.get(field_index))
     }
 
     /// Returns all named [`FieldRule`]s in rule declaration order.
@@ -161,6 +130,43 @@ impl BlockRule {
     pub const fn unknown_sub_blocks(&self) -> UnknownMemberPolicy {
         self.unknown_sub_blocks
     }
+
+    /// Returns the index of a named [`FieldRule`] in declaration order.
+    #[must_use]
+    pub(crate) fn field_index_by_name(&self, name: &str) -> Option<usize> {
+        self.field_index.get(name).copied()
+    }
+
+    /// Constructs a validated [`BlockRule`] with precomputed lookup tables.
+    #[must_use]
+    pub(crate) fn from_parts(parts: BlockRuleParts) -> Self {
+        let field_index = build_field_index(&parts.fields);
+        let sub_block_index = build_block_ref_index(&parts.sub_block_refs);
+        Self {
+            any_field: parts.any_field,
+            applies_to: parts.applies_to,
+            description: parts.description,
+            directive: parts.directive,
+            field_index,
+            fields: parts.fields,
+            max_stmts: parts.max_stmts,
+            namespace: parts.namespace,
+            origin: parts.origin,
+            rule_id: parts.rule_id,
+            ruleset_id: parts.ruleset_id,
+            sub_block_index,
+            sub_block_refs: parts.sub_block_refs,
+            sub_blocks_mode: parts.sub_blocks_mode,
+            unknown_fields: parts.unknown_fields,
+            unknown_sub_blocks: parts.unknown_sub_blocks,
+        }
+    }
+
+    /// Returns the declaration-order index of an explicit `sub_block` reference, if present.
+    #[must_use]
+    pub(crate) fn sub_block_index_by_directive(&self, child_directive: &str) -> Option<usize> {
+        self.sub_block_index.get(child_directive).copied()
+    }
 }
 
 /// Read-only metadata descriptor for one compiled `ruleset` file.
@@ -183,7 +189,7 @@ pub struct CompiledRulesetMeta {
 /// Compiled read-only descriptor for an `entity_rule` (`STRAT-RULESET-005`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityRule {
-    allow_block_set: BTreeSet<String>,
+    allow_block_index: BTreeMap<String, usize>,
     allow_blocks: Vec<BlockRefBound>,
     any_field: Option<WildcardFieldRule>,
     blocks_mode: BlocksMode,
@@ -202,31 +208,6 @@ pub struct EntityRule {
 }
 
 impl EntityRule {
-    /// Constructs a validated [`EntityRule`] with precomputed lookup tables.
-    #[must_use]
-    pub(crate) fn from_parts(parts: EntityRuleParts) -> Self {
-        let field_index = build_field_index(&parts.fields);
-        let allow_block_set = build_block_ref_set(&parts.allow_blocks);
-        Self {
-            allow_block_set,
-            allow_blocks: parts.allow_blocks,
-            any_field: parts.any_field,
-            blocks_mode: parts.blocks_mode,
-            description: parts.description,
-            directive: parts.directive,
-            field_index,
-            fields: parts.fields,
-            max_blocks: parts.max_blocks,
-            max_stmts: parts.max_stmts,
-            namespace: parts.namespace,
-            origin: parts.origin,
-            rule_id: parts.rule_id,
-            ruleset_id: parts.ruleset_id,
-            unknown_blocks: parts.unknown_blocks,
-            unknown_fields: parts.unknown_fields,
-        }
-    }
-
     /// Returns explicit `allow_block` cardinality bounds in declaration order.
     #[must_use]
     pub fn allow_blocks(&self) -> &[BlockRefBound] {
@@ -236,7 +217,7 @@ impl EntityRule {
     /// Returns true when `block_directive` is explicitly listed in `allow_block`.
     #[must_use]
     pub fn allows_block(&self, block_directive: &str) -> bool {
-        self.allow_block_set.contains(block_directive)
+        self.allow_block_index.contains_key(block_directive)
     }
 
     /// Returns the optional wildcard `any_field` rule.
@@ -268,13 +249,7 @@ impl EntityRule {
     pub fn field_by_name(&self, name: &str) -> Option<&FieldRule> {
         self.field_index
             .get(name)
-            .and_then(|&idx| self.fields.get(idx))
-    }
-
-    /// Returns the index of a named [`FieldRule`] in declaration order.
-    #[must_use]
-    pub(crate) fn field_index_by_name(&self, name: &str) -> Option<usize> {
-        self.field_index.get(name).copied()
+            .and_then(|&field_index| self.fields.get(field_index))
     }
 
     /// Returns all named [`FieldRule`]s in rule declaration order.
@@ -330,6 +305,43 @@ impl EntityRule {
     pub const fn unknown_fields(&self) -> UnknownMemberPolicy {
         self.unknown_fields
     }
+
+    /// Returns the declaration-order index of an explicit `allow_block` reference, if present.
+    #[must_use]
+    pub(crate) fn allow_block_index_by_directive(&self, block_directive: &str) -> Option<usize> {
+        self.allow_block_index.get(block_directive).copied()
+    }
+
+    /// Returns the index of a named [`FieldRule`] in declaration order.
+    #[must_use]
+    pub(crate) fn field_index_by_name(&self, name: &str) -> Option<usize> {
+        self.field_index.get(name).copied()
+    }
+
+    /// Constructs a validated [`EntityRule`] with precomputed lookup tables.
+    #[must_use]
+    pub(crate) fn from_parts(parts: EntityRuleParts) -> Self {
+        let field_index = build_field_index(&parts.fields);
+        let allow_block_index = build_block_ref_index(&parts.allow_blocks);
+        Self {
+            allow_block_index,
+            allow_blocks: parts.allow_blocks,
+            any_field: parts.any_field,
+            blocks_mode: parts.blocks_mode,
+            description: parts.description,
+            directive: parts.directive,
+            field_index,
+            fields: parts.fields,
+            max_blocks: parts.max_blocks,
+            max_stmts: parts.max_stmts,
+            namespace: parts.namespace,
+            origin: parts.origin,
+            rule_id: parts.rule_id,
+            ruleset_id: parts.ruleset_id,
+            unknown_blocks: parts.unknown_blocks,
+            unknown_fields: parts.unknown_fields,
+        }
+    }
 }
 
 /// Compiled read-only descriptor for a `sub_block_rule` (`STRAT-RULESET-005`).
@@ -347,44 +359,18 @@ pub struct SubBlockRule {
     parents: TargetSelector,
     rule_id: String,
     ruleset_id: String,
+    sub_block_index: BTreeMap<String, usize>,
     sub_block_refs: Vec<BlockRefBound>,
-    sub_block_set: BTreeSet<String>,
     sub_blocks_mode: BlocksMode,
     unknown_fields: UnknownMemberPolicy,
     unknown_sub_blocks: UnknownMemberPolicy,
 }
 
 impl SubBlockRule {
-    /// Constructs a validated [`SubBlockRule`] with precomputed lookup tables.
+    /// Returns true when `child_directive` is explicitly listed in `sub_block`.
     #[must_use]
-    pub(crate) fn from_parts(parts: SubBlockRuleParts) -> Self {
-        let field_index = build_field_index(&parts.fields);
-        let sub_block_set = build_block_ref_set(&parts.sub_block_refs);
-        Self {
-            any_field: parts.any_field,
-            description: parts.description,
-            directive: parts.directive,
-            field_index,
-            fields: parts.fields,
-            is_plugin_private: parts.is_plugin_private,
-            max_stmts: parts.max_stmts,
-            namespace: parts.namespace,
-            origin: parts.origin,
-            parents: parts.parents,
-            rule_id: parts.rule_id,
-            ruleset_id: parts.ruleset_id,
-            sub_block_refs: parts.sub_block_refs,
-            sub_block_set,
-            sub_blocks_mode: parts.sub_blocks_mode,
-            unknown_fields: parts.unknown_fields,
-            unknown_sub_blocks: parts.unknown_sub_blocks,
-        }
-    }
-
-    /// Returns true when `sub_directive` is explicitly listed in `sub_block`.
-    #[must_use]
-    pub fn allows_sub_block(&self, sub_directive: &str) -> bool {
-        self.sub_block_set.contains(sub_directive)
+    pub fn allows_sub_block(&self, child_directive: &str) -> bool {
+        self.sub_block_index.contains_key(child_directive)
     }
 
     /// Returns the optional wildcard `any_field` rule.
@@ -410,13 +396,7 @@ impl SubBlockRule {
     pub fn field_by_name(&self, name: &str) -> Option<&FieldRule> {
         self.field_index
             .get(name)
-            .and_then(|&idx| self.fields.get(idx))
-    }
-
-    /// Returns the index of a named [`FieldRule`] in declaration order.
-    #[must_use]
-    pub(crate) fn field_index_by_name(&self, name: &str) -> Option<usize> {
-        self.field_index.get(name).copied()
+            .and_then(|&field_index| self.fields.get(field_index))
     }
 
     /// Returns all named [`FieldRule`]s in rule declaration order.
@@ -490,6 +470,44 @@ impl SubBlockRule {
     pub const fn unknown_sub_blocks(&self) -> UnknownMemberPolicy {
         self.unknown_sub_blocks
     }
+
+    /// Returns the index of a named [`FieldRule`] in declaration order.
+    #[must_use]
+    pub(crate) fn field_index_by_name(&self, name: &str) -> Option<usize> {
+        self.field_index.get(name).copied()
+    }
+
+    /// Constructs a validated [`SubBlockRule`] with precomputed lookup tables.
+    #[must_use]
+    pub(crate) fn from_parts(parts: SubBlockRuleParts) -> Self {
+        let field_index = build_field_index(&parts.fields);
+        let sub_block_index = build_block_ref_index(&parts.sub_block_refs);
+        Self {
+            any_field: parts.any_field,
+            description: parts.description,
+            directive: parts.directive,
+            field_index,
+            fields: parts.fields,
+            is_plugin_private: parts.is_plugin_private,
+            max_stmts: parts.max_stmts,
+            namespace: parts.namespace,
+            origin: parts.origin,
+            parents: parts.parents,
+            rule_id: parts.rule_id,
+            ruleset_id: parts.ruleset_id,
+            sub_block_index,
+            sub_block_refs: parts.sub_block_refs,
+            sub_blocks_mode: parts.sub_blocks_mode,
+            unknown_fields: parts.unknown_fields,
+            unknown_sub_blocks: parts.unknown_sub_blocks,
+        }
+    }
+
+    /// Returns the declaration-order index of an explicit `sub_block` reference, if present.
+    #[must_use]
+    pub(crate) fn sub_block_index_by_directive(&self, child_directive: &str) -> Option<usize> {
+        self.sub_block_index.get(child_directive).copied()
+    }
 }
 
 /// Internal builder payload for [`BlockRule`].
@@ -547,13 +565,13 @@ pub(crate) struct SubBlockRuleParts {
     pub(crate) unknown_sub_blocks: UnknownMemberPolicy,
 }
 
-/// Builds a `BTreeSet` of explicitly listed block reference directives.
-fn build_block_ref_set(refs: &[BlockRefBound]) -> BTreeSet<String> {
-    let mut allowed = BTreeSet::new();
-    for entry in refs {
-        allowed.insert(entry.directive.clone());
+/// Builds a `<directive> -> declaration index` lookup table for explicit block references.
+fn build_block_ref_index(refs: &[BlockRefBound]) -> BTreeMap<String, usize> {
+    let mut index = BTreeMap::new();
+    for (position, entry) in refs.iter().enumerate() {
+        index.insert(entry.directive.clone(), position);
     }
-    allowed
+    index
 }
 
 /// Builds a `<field_name> -> declaration index` lookup table for named [`FieldRule`]s.

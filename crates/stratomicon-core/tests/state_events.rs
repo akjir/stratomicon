@@ -509,3 +509,67 @@ fn event_bus_enforces_replay_bounds_and_subscriber_capacity() {
         EventReplay::ResyncRequired { .. }
     ));
 }
+
+#[test]
+fn logs_updated_event_reports_accurate_warning_and_error_counts() {
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let _ = core
+        .set_config_option(logging_scope, "enabled", ConfigValue::Bool(true))
+        .expect("enable diagnostic logging");
+
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed_handle = Arc::clone(&observed);
+    let _subscription = core
+        .subscribe_events(Arc::new(move |envelope| {
+            if let Ok(mut guard) = observed_handle.lock() {
+                guard.push(envelope.clone());
+            }
+        }))
+        .expect("subscribe events");
+
+    let empty_fields = std::collections::BTreeMap::new();
+    assert!(core.log_event(
+        LogLevel::Warn,
+        LogSubsystem::Core,
+        "test.warning",
+        &empty_fields,
+        Some("Sample warning"),
+    ));
+    assert!(core.log_event(
+        LogLevel::Error,
+        LogSubsystem::Index,
+        "test.error",
+        &empty_fields,
+        Some("Sample error"),
+    ));
+
+    let events = observed.lock().expect("lock observed").clone();
+    let log_events: Vec<_> = events
+        .iter()
+        .filter_map(|envelope| match envelope.event {
+            CoreEvent::LogsUpdated {
+                error_count,
+                revision,
+                total_entries,
+                warning_count,
+            } => Some((error_count, revision, total_entries, warning_count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        log_events.len(),
+        2,
+        "must emit one LogsUpdated per log entry"
+    );
+    assert!(
+        log_events[0].3 >= 1,
+        "LogsUpdated after LogLevel::Warn must report warning_count >= 1, got {:?}",
+        log_events[0]
+    );
+    assert!(
+        log_events[1].0 >= 1 && log_events[1].3 >= 1,
+        "LogsUpdated after LogLevel::Error must report error_count >= 1 and warning_count >= 1, got {:?}",
+        log_events[1]
+    );
+}

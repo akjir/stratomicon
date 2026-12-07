@@ -8,18 +8,14 @@ mod tools;
 
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
+use crate::error::{
+    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
+};
 use crate::mcp::resources::{
     get_prompt, list_prompts, list_resource_templates, list_resources, read_resource,
 };
 use crate::mcp::tools::{call_tool, list_tool_definitions};
 use crate::state::ServerState;
-
-use crate::error::{
-    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
-};
-
-/// JSON-RPC 2.0 protocol version string.
-const JSONRPC_VERSION: &str = "2.0";
 
 /// Maximum number of JSON-RPC requests allowed in a single MCP batch payload.
 pub const MAX_MCP_BATCH_SIZE: usize = 32;
@@ -29,6 +25,9 @@ pub const MAX_MCP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Primary MCP protocol version advertised by `stratomicon-server`.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// JSON-RPC 2.0 protocol version string.
+const JSONRPC_VERSION: &str = "2.0";
 
 /// Ordered list of supported MCP protocol versions negotiated during `initialize`.
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = [MCP_PROTOCOL_VERSION, "2024-11-05"];
@@ -54,7 +53,7 @@ pub fn handle_mcp_raw_message(state: &ServerState, raw_message: &[u8]) -> McpOut
         return McpOutcome::Response {
             initialize_succeeded: false,
             payload: jsonrpc_error(
-                &JsonValue::Null,
+                JsonValue::Null,
                 JSONRPC_INVALID_REQUEST,
                 "MCP message exceeds maximum permitted byte size.",
             ),
@@ -67,7 +66,7 @@ pub fn handle_mcp_raw_message(state: &ServerState, raw_message: &[u8]) -> McpOut
             return McpOutcome::Response {
                 initialize_succeeded: false,
                 payload: jsonrpc_error(
-                    &JsonValue::Null,
+                    JsonValue::Null,
                     JSONRPC_PARSE_ERROR,
                     "Message body is not valid JSON.",
                 ),
@@ -82,12 +81,12 @@ pub fn handle_mcp_raw_message(state: &ServerState, raw_message: &[u8]) -> McpOut
 #[must_use]
 pub fn handle_mcp_value(state: &ServerState, value: JsonValue) -> McpOutcome {
     match value {
-        JsonValue::Object(object) => handle_single_object(state, &object),
+        JsonValue::Object(object) => handle_single_object(state, object),
         JsonValue::Array(items) => handle_batch(state, items),
         _ => McpOutcome::Response {
             initialize_succeeded: false,
             payload: jsonrpc_error(
-                &JsonValue::Null,
+                JsonValue::Null,
                 JSONRPC_INVALID_REQUEST,
                 "JSON-RPC payload must be an object or non-empty array.",
             ),
@@ -95,61 +94,87 @@ pub fn handle_mcp_value(state: &ServerState, value: JsonValue) -> McpOutcome {
     }
 }
 
-/// Constructs a JSON-RPC 2.0 error response payload.
+/// Constructs a JSON-RPC 2.0 error response payload taking ownership of `id`.
 #[must_use]
-pub(crate) fn jsonrpc_error(id: &JsonValue, code: i64, message: &str) -> JsonValue {
-    json!({
-        "jsonrpc": JSONRPC_VERSION,
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    })
+pub(crate) fn jsonrpc_error(id: JsonValue, code: i64, message: &str) -> JsonValue {
+    let mut error_body = JsonMap::with_capacity(2);
+    error_body.insert("code".to_owned(), JsonValue::from(code));
+    error_body.insert("message".to_owned(), JsonValue::String(message.to_owned()));
+
+    let mut envelope = JsonMap::with_capacity(3);
+    envelope.insert(
+        "jsonrpc".to_owned(),
+        JsonValue::String(JSONRPC_VERSION.to_owned()),
+    );
+    envelope.insert("id".to_owned(), id);
+    envelope.insert("error".to_owned(), JsonValue::Object(error_body));
+    JsonValue::Object(envelope)
 }
 
-/// Constructs a JSON-RPC 2.0 success response payload.
+/// Constructs a JSON-RPC 2.0 success response payload moving `id` and `result` without cloning.
 #[must_use]
-pub(crate) fn jsonrpc_result(id: &JsonValue, result: &JsonValue) -> JsonValue {
-    json!({
-        "jsonrpc": JSONRPC_VERSION,
-        "id": id,
-        "result": result,
-    })
+pub(crate) fn jsonrpc_result(id: JsonValue, result: JsonValue) -> JsonValue {
+    let mut envelope = JsonMap::with_capacity(3);
+    envelope.insert(
+        "jsonrpc".to_owned(),
+        JsonValue::String(JSONRPC_VERSION.to_owned()),
+    );
+    envelope.insert("id".to_owned(), id);
+    envelope.insert("result".to_owned(), result);
+    JsonValue::Object(envelope)
+}
+
+/// Wraps a single key/value entry into a JSON object without extra Serde traversal.
+fn build_singleton_object(key: &str, value: JsonValue) -> JsonValue {
+    let mut object = JsonMap::with_capacity(1);
+    object.insert(key.to_owned(), value);
+    JsonValue::Object(object)
 }
 
 /// Dispatches one JSON-RPC request method and returns its JSON-RPC result or error payload.
 fn dispatch_method(
     state: &ServerState,
-    id: &JsonValue,
+    id: JsonValue,
     method: &str,
-    params: &JsonValue,
+    parameters: JsonValue,
 ) -> (bool, JsonValue) {
     match method {
-        "initialize" => (true, jsonrpc_result(id, &handle_initialize(params))),
-        "ping" => (false, jsonrpc_result(id, &json!({}))),
+        "initialize" => (true, jsonrpc_result(id, handle_initialize(&parameters))),
+        "ping" => (false, jsonrpc_result(id, JsonValue::Object(JsonMap::new()))),
         "tools/list" => (
             false,
-            jsonrpc_result(id, &json!({ "tools": list_tool_definitions() })),
+            jsonrpc_result(
+                id,
+                build_singleton_object("tools", JsonValue::Array(list_tool_definitions().to_vec())),
+            ),
         ),
-        "tools/call" => (false, handle_tools_call(state, id, params)),
+        "tools/call" => (false, handle_tools_call(state, id, parameters)),
         "resources/list" => (
             false,
-            jsonrpc_result(id, &json!({ "resources": list_resources(state) })),
+            jsonrpc_result(
+                id,
+                build_singleton_object("resources", JsonValue::Array(list_resources(state))),
+            ),
         ),
         "resources/templates/list" => (
             false,
             jsonrpc_result(
                 id,
-                &json!({ "resourceTemplates": list_resource_templates() }),
+                build_singleton_object(
+                    "resourceTemplates",
+                    JsonValue::Array(list_resource_templates().to_vec()),
+                ),
             ),
         ),
-        "resources/read" => (false, handle_resources_read(state, id, params)),
+        "resources/read" => (false, handle_resources_read(state, id, &parameters)),
         "prompts/list" => (
             false,
-            jsonrpc_result(id, &json!({ "prompts": list_prompts() })),
+            jsonrpc_result(
+                id,
+                build_singleton_object("prompts", JsonValue::Array(list_prompts().to_vec())),
+            ),
         ),
-        "prompts/get" => (false, handle_prompts_get(state, id, params)),
+        "prompts/get" => (false, handle_prompts_get(state, id, &parameters)),
         _ => (
             false,
             jsonrpc_error(
@@ -167,7 +192,7 @@ fn handle_batch(state: &ServerState, items: Vec<JsonValue>) -> McpOutcome {
         return McpOutcome::Response {
             initialize_succeeded: false,
             payload: jsonrpc_error(
-                &JsonValue::Null,
+                JsonValue::Null,
                 JSONRPC_INVALID_REQUEST,
                 "JSON-RPC batch must contain between 1 and 32 items.",
             ),
@@ -178,22 +203,22 @@ fn handle_batch(state: &ServerState, items: Vec<JsonValue>) -> McpOutcome {
     let mut initialize_succeeded = false;
     for item in items {
         let item_outcome = match item {
-            JsonValue::Object(object) => handle_single_object(state, &object),
+            JsonValue::Object(object) => handle_single_object(state, object),
             _ => McpOutcome::Response {
                 initialize_succeeded: false,
                 payload: jsonrpc_error(
-                    &JsonValue::Null,
+                    JsonValue::Null,
                     JSONRPC_INVALID_REQUEST,
                     "Each batch entry must be a JSON-RPC object.",
                 ),
             },
         };
         if let McpOutcome::Response {
-            initialize_succeeded: did_init,
+            initialize_succeeded: item_initialized,
             payload,
         } = item_outcome
         {
-            initialize_succeeded |= did_init;
+            initialize_succeeded |= item_initialized;
             responses.push(payload);
         }
     }
@@ -209,8 +234,8 @@ fn handle_batch(state: &ServerState, items: Vec<JsonValue>) -> McpOutcome {
 }
 
 /// Builds the MCP `initialize` handshake response negotiating protocol version and capabilities.
-fn handle_initialize(params: &JsonValue) -> JsonValue {
-    let requested = params
+fn handle_initialize(parameters: &JsonValue) -> JsonValue {
+    let requested = parameters
         .as_object()
         .and_then(|object| object.get("protocolVersion"))
         .and_then(JsonValue::as_str);
@@ -234,8 +259,8 @@ fn handle_initialize(params: &JsonValue) -> JsonValue {
 }
 
 /// Handles `prompts/get` parameter extraction and resolution.
-fn handle_prompts_get(state: &ServerState, id: &JsonValue, params: &JsonValue) -> JsonValue {
-    let Some(object) = params.as_object() else {
+fn handle_prompts_get(state: &ServerState, id: JsonValue, parameters: &JsonValue) -> JsonValue {
+    let Some(object) = parameters.as_object() else {
         return jsonrpc_error(
             id,
             JSONRPC_INVALID_PARAMS,
@@ -247,14 +272,14 @@ fn handle_prompts_get(state: &ServerState, id: &JsonValue, params: &JsonValue) -
     };
     let arguments = object.get("arguments");
     match get_prompt(state, name, arguments) {
-        Ok(result) => jsonrpc_result(id, &result),
-        Err((code, message)) => jsonrpc_error(id, code, &message),
+        Ok(result) => jsonrpc_result(id, result),
+        Err(error) => jsonrpc_error(id, error.code, &error.message),
     }
 }
 
 /// Handles `resources/read` parameter validation and resource retrieval.
-fn handle_resources_read(state: &ServerState, id: &JsonValue, params: &JsonValue) -> JsonValue {
-    let Some(uri) = params
+fn handle_resources_read(state: &ServerState, id: JsonValue, parameters: &JsonValue) -> JsonValue {
+    let Some(uri) = parameters
         .as_object()
         .and_then(|object| object.get("uri"))
         .and_then(JsonValue::as_str)
@@ -262,15 +287,19 @@ fn handle_resources_read(state: &ServerState, id: &JsonValue, params: &JsonValue
         return jsonrpc_error(id, JSONRPC_INVALID_PARAMS, "Resource URI is required.");
     };
     match read_resource(state, uri) {
-        Ok(contents) => jsonrpc_result(id, &json!({ "contents": contents })),
-        Err((code, message)) => jsonrpc_error(id, code, &message),
+        Ok(contents) => jsonrpc_result(
+            id,
+            build_singleton_object("contents", JsonValue::Array(contents)),
+        ),
+        Err(error) => jsonrpc_error(id, error.code, &error.message),
     }
 }
 
-/// Handles a single JSON-RPC 2.0 request or notification object.
-fn handle_single_object(state: &ServerState, object: &JsonMap<String, JsonValue>) -> McpOutcome {
-    let has_id = object.contains_key("id");
-    let id = object.get("id").unwrap_or(&JsonValue::Null);
+/// Handles a single owned JSON-RPC 2.0 request or notification object without DOM cloning.
+fn handle_single_object(state: &ServerState, mut object: JsonMap<String, JsonValue>) -> McpOutcome {
+    let id_entry = object.remove("id");
+    let has_id = id_entry.is_some();
+    let id = id_entry.unwrap_or(JsonValue::Null);
 
     let version_valid = object
         .get("jsonrpc")
@@ -287,7 +316,7 @@ fn handle_single_object(state: &ServerState, object: &JsonMap<String, JsonValue>
         };
     }
 
-    let Some(method) = object.get("method").and_then(JsonValue::as_str) else {
+    let Some(JsonValue::String(method)) = object.remove("method") else {
         if has_id && (object.contains_key("result") || object.contains_key("error")) {
             return McpOutcome::NoResponse;
         }
@@ -305,40 +334,40 @@ fn handle_single_object(state: &ServerState, object: &JsonMap<String, JsonValue>
         return McpOutcome::NoResponse;
     }
 
-    if !is_valid_jsonrpc_id(id) {
+    if !is_valid_jsonrpc_id(&id) {
         return McpOutcome::Response {
             initialize_succeeded: false,
             payload: jsonrpc_error(
-                &JsonValue::Null,
+                JsonValue::Null,
                 JSONRPC_INVALID_REQUEST,
                 "Field id must be a string, number, or null.",
             ),
         };
     }
 
-    let params = object.get("params").unwrap_or(&JsonValue::Null);
-    let (initialize_succeeded, payload) = dispatch_method(state, id, method, params);
+    let parameters = object.remove("params").unwrap_or(JsonValue::Null);
+    let (initialize_succeeded, payload) = dispatch_method(state, id, &method, parameters);
     McpOutcome::Response {
         initialize_succeeded,
         payload,
     }
 }
 
-/// Handles `tools/call` parameter validation and delegation to [`call_tool`].
-fn handle_tools_call(state: &ServerState, id: &JsonValue, params: &JsonValue) -> JsonValue {
-    let Some(object) = params.as_object() else {
+/// Handles `tools/call` parameter validation and delegation to [`call_tool`] without cloning arguments.
+fn handle_tools_call(state: &ServerState, id: JsonValue, parameters: JsonValue) -> JsonValue {
+    let JsonValue::Object(mut parameter_object) = parameters else {
         return jsonrpc_error(
             id,
             JSONRPC_INVALID_PARAMS,
             "Tool call parameters must be an object.",
         );
     };
-    let Some(tool_name) = object.get("name").and_then(JsonValue::as_str) else {
+    let Some(JsonValue::String(tool_name)) = parameter_object.remove("name") else {
         return jsonrpc_error(id, JSONRPC_INVALID_PARAMS, "Tool name is required.");
     };
-    let arguments = match object.get("arguments") {
+    let arguments = match parameter_object.remove("arguments") {
         None | Some(JsonValue::Null) => JsonValue::Object(JsonMap::new()),
-        Some(value @ JsonValue::Object(_)) => value.clone(),
+        Some(value @ JsonValue::Object(_)) => value,
         Some(_) => {
             return jsonrpc_error(
                 id,
@@ -348,9 +377,9 @@ fn handle_tools_call(state: &ServerState, id: &JsonValue, params: &JsonValue) ->
         }
     };
 
-    match call_tool(state, tool_name, arguments) {
-        Ok(result) => jsonrpc_result(id, &result),
-        Err((code, message)) => jsonrpc_error(id, code, &message),
+    match call_tool(state, &tool_name, arguments) {
+        Ok(result) => jsonrpc_result(id, result),
+        Err(error) => jsonrpc_error(id, error.code, &error.message),
     }
 }
 

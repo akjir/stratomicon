@@ -4,21 +4,22 @@
 //! Pure structured diagnostic logging domain types, single-pass `O(N)` secret sanitizer,
 //! deterministic line formatting, and `@meta` header serialization (zero disk I/O).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use stratomicon_library::{sanitize_slug_token, truncate_utf8};
-
-/// Closing delimiter line of the `@meta` diagnostic log header block.
-pub const LOG_HEADER_END_BANNER: &str = "==================================";
-
-/// Opening delimiter line of the `@meta` diagnostic log header block.
-pub const LOG_HEADER_START_BANNER: &str = "=== STRATOMICON DIAGNOSTIC LOG ===";
+use stratomicon_library::{is_forbidden_control_or_bidi, sanitize_slug_token, truncate_utf8};
 
 /// Canonical filename prefix for daily diagnostic log files.
 pub const LOG_FILE_PREFIX: &str = "stratomicon_";
 
 /// Canonical filename extension for daily diagnostic log files.
 pub const LOG_FILE_SUFFIX: &str = ".log";
+
+/// Closing delimiter line of the `@meta` diagnostic log header block.
+pub const LOG_HEADER_END_BANNER: &str = "==================================";
+
+/// Opening delimiter line of the `@meta` diagnostic log header block.
+pub const LOG_HEADER_START_BANNER: &str = "=== STRATOMICON DIAGNOSTIC LOG ===";
 
 /// Maximum permitted byte length of a single log event token.
 pub const MAX_LOG_EVENT_BYTES: usize = 128;
@@ -46,6 +47,15 @@ pub const MAX_RETAINED_LOG_DAYS: i64 = 7;
 
 /// Maximum number of dated local log files retained per platform and vault stream.
 pub const MAX_RETAINED_LOG_FILES: usize = 5;
+
+/// Initial pre-allocated byte capacity for a formatted single-line diagnostic entry.
+const INITIAL_LOG_LINE_CAPACITY: usize = 128;
+
+/// Maximum permitted byte length of a sanitized structured field key.
+const MAX_LOG_FIELD_KEY_BYTES: usize = 64;
+
+/// Minimum credential token byte length required before redacting free-text auth schemes.
+const MIN_AUTH_TOKEN_BYTES: usize = 6;
 
 /// Redaction placeholder replacing sensitive credential and token substrings.
 const REDACTED_MARKER: &str = "[REDACTED]";
@@ -305,6 +315,14 @@ impl LogSubsystem {
     }
 }
 
+/// Single-pass scanner state for stripping ANSI and 8-bit CSI escape sequences.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ControlScanState {
+    AfterEscape,
+    InCsi,
+    Normal,
+}
+
 /// Builds the canonical dated log filename `stratomicon_<YYYY-MM-DD>_<platform>_<vault>.log`.
 #[must_use]
 pub fn format_log_file_name(utc_date: &str, platform: &str, vault_id: &str) -> String {
@@ -325,7 +343,7 @@ pub fn format_log_line(
     secrets: &[String],
 ) -> String {
     let safe_event = sanitize_event_token(event, secrets);
-    let mut line = String::with_capacity(128);
+    let mut line = String::with_capacity(INITIAL_LOG_LINE_CAPACITY);
     line.push_str(timestamp_iso);
     line.push_str(" [");
     line.push_str(level.padded_label());
@@ -429,32 +447,24 @@ pub fn sanitize_log_text(input: &str, secrets: &[String]) -> String {
         return String::new();
     }
 
-    let mut stage = input.to_owned();
+    let mut stage = Cow::Borrowed(input);
     for secret in secrets {
         if !secret.is_empty() && stage.contains(secret.as_str()) {
-            stage = stage.replace(secret.as_str(), REDACTED_MARKER);
+            stage = Cow::Owned(stage.replace(secret.as_str(), REDACTED_MARKER));
         }
     }
 
-    redact_patterns_single_pass(&stage)
+    redact_patterns_single_pass(stage.as_ref())
 }
 
-/// Replaces newlines, tabs, and ASCII control bytes with single spaces to prevent log injection.
+/// Replaces control characters with collapsed spaces and strips ANSI CSI, C1, and `BiDi` overrides.
 fn collapse_control_chars(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut previous_was_space = false;
+    let mut state = ControlScanState::Normal;
 
     for character in input.chars() {
-        let code = character as u32;
-        if code < 0x20 || code == 0x7F {
-            if !previous_was_space {
-                output.push(' ');
-                previous_was_space = true;
-            }
-        } else {
-            output.push(character);
-            previous_was_space = character == ' ';
-        }
+        state = process_control_char(character, state, &mut previous_was_space, &mut output);
     }
     output
 }
@@ -493,16 +503,16 @@ fn format_field_value(raw: &str, secrets: &[String], always_quote: bool) -> Stri
     quoted
 }
 
-/// Returns true when `byte` terminates a bearer/basic token or secret value inside free text.
-const fn is_secret_value_delimiter(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || matches!(byte, b',' | b';' | b'"' | b'\'' | b'&' | b')' | b']')
-}
-
 /// Returns true when `key` identifies a sensitive secret field name.
 fn is_secret_field_key(key: &str) -> bool {
     SECRET_FIELD_KEYS
         .iter()
         .any(|secret_key| key.eq_ignore_ascii_case(secret_key))
+}
+
+/// Returns true when `byte` terminates a bearer/basic token or secret value inside free text.
+const fn is_secret_value_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b',' | b';' | b'"' | b'\'' | b'&' | b')' | b']')
 }
 
 /// Returns true when `byte` is a token character permitted inside an HTTP Basic or Bearer credential.
@@ -515,53 +525,36 @@ fn is_word_boundary(bytes: &[u8], index: usize) -> bool {
     index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_')
 }
 
-/// Attempts to match and redact `http(s)://user:password@` at `cursor`.
-fn match_url_userinfo(input: &str, cursor: usize, output: &mut String) -> Option<usize> {
-    let tail = &input[cursor..];
-    let scheme_len = if tail.len() >= 8 && tail[..8].eq_ignore_ascii_case("https://") {
-        8
-    } else if tail.len() >= 7 && tail[..7].eq_ignore_ascii_case("http://") {
-        7
-    } else {
-        return None;
-    };
-
-    let authority_start = cursor + scheme_len;
-    let authority_tail = &input[authority_start..];
-    let stop = authority_tail
-        .bytes()
-        .position(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'?' | b'#' | b'"'))
-        .unwrap_or(authority_tail.len());
-    let authority = &authority_tail[..stop];
-    let at_pos = authority.find('@')?;
-    let userinfo = &authority[..at_pos];
-    let colon_pos = userinfo.find(':')?;
-
-    output.push_str(&input[cursor..=(authority_start + colon_pos)]);
-    output.push_str(REDACTED_MARKER);
-    output.push('@');
-    Some(authority_start + at_pos + 1)
-}
-
-/// Attempts to match and redact `Authorization: Bearer/Basic ...` or `Bearer/Basic <token>` at `cursor`.
+/// Attempts to match and redact `Bearer/Basic <token>` at `cursor`.
 fn match_auth_scheme(input: &str, cursor: usize, output: &mut String) -> Option<usize> {
     let bytes = input.as_bytes();
     if !is_word_boundary(bytes, cursor) {
         return None;
     }
-    let tail = &input[cursor..];
-    let scheme_len = if tail.len() >= 7 && tail[..6].eq_ignore_ascii_case("bearer") {
+    let tail_bytes = bytes.get(cursor..)?;
+    let scheme_length = if tail_bytes.len() >= 7
+        && tail_bytes
+            .get(..6)
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(b"bearer"))
+    {
         6
-    } else if tail.len() >= 6 && tail[..5].eq_ignore_ascii_case("basic") {
+    } else if tail_bytes.len() >= 6
+        && tail_bytes
+            .get(..5)
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(b"basic"))
+    {
         5
     } else {
         return None;
     };
-    if !bytes[cursor + scheme_len].is_ascii_whitespace() {
+    if !bytes
+        .get(cursor + scheme_length)
+        .is_some_and(u8::is_ascii_whitespace)
+    {
         return None;
     }
 
-    let mut token_start = cursor + scheme_len;
+    let mut token_start = cursor + scheme_length;
     while token_start < bytes.len() && bytes[token_start].is_ascii_whitespace() {
         token_start += 1;
     }
@@ -569,57 +562,13 @@ fn match_auth_scheme(input: &str, cursor: usize, output: &mut String) -> Option<
     while token_end < bytes.len() && is_token_byte(bytes[token_end]) {
         token_end += 1;
     }
-    if token_end.saturating_sub(token_start) < 6 {
+    if token_end.saturating_sub(token_start) < MIN_AUTH_TOKEN_BYTES {
         return None;
     }
 
     output.push_str(&input[cursor..token_start]);
     output.push_str(REDACTED_MARKER);
     Some(token_end)
-}
-
-/// Attempts to match and redact `password=...`, `token:...`, `authorization:...` at `cursor`.
-fn match_secret_kv(input: &str, cursor: usize, output: &mut String) -> Option<usize> {
-    let bytes = input.as_bytes();
-    if !is_word_boundary(bytes, cursor) {
-        return None;
-    }
-    let tail = &input[cursor..];
-    let matched_key = SECRET_KV_PREFIXES.iter().find(|prefix| {
-        tail.len() > prefix.len() && tail[..prefix.len()].eq_ignore_ascii_case(prefix)
-    })?;
-
-    let mut pos = cursor + matched_key.len();
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    if pos >= bytes.len() || (bytes[pos] != b'=' && bytes[pos] != b':') {
-        return None;
-    }
-    pos += 1;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-
-    if matched_key.eq_ignore_ascii_case("authorization") {
-        if let Some(next_after_scheme) =
-            match_authorization_header_value(input, cursor, pos, output)
-        {
-            return Some(next_after_scheme);
-        }
-    }
-
-    let value_start = pos;
-    while pos < bytes.len() && !is_secret_value_delimiter(bytes[pos]) {
-        pos += 1;
-    }
-    if pos == value_start {
-        return None;
-    }
-
-    output.push_str(&input[cursor..value_start]);
-    output.push_str(REDACTED_MARKER);
-    Some(pos)
 }
 
 /// Redacts `Authorization: Bearer <token>` or `Authorization: Basic <token>` preserving the scheme.
@@ -630,19 +579,30 @@ fn match_authorization_header_value(
     output: &mut String,
 ) -> Option<usize> {
     let bytes = input.as_bytes();
-    let tail = &input[value_start..];
-    let scheme_len = if tail.len() >= 7 && tail[..6].eq_ignore_ascii_case("bearer") {
+    let tail_bytes = bytes.get(value_start..)?;
+    let scheme_length = if tail_bytes.len() >= 7
+        && tail_bytes
+            .get(..6)
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(b"bearer"))
+    {
         6
-    } else if tail.len() >= 6 && tail[..5].eq_ignore_ascii_case("basic") {
+    } else if tail_bytes.len() >= 6
+        && tail_bytes
+            .get(..5)
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(b"basic"))
+    {
         5
     } else {
         return None;
     };
-    if !bytes[value_start + scheme_len].is_ascii_whitespace() {
+    if !bytes
+        .get(value_start + scheme_length)
+        .is_some_and(u8::is_ascii_whitespace)
+    {
         return None;
     }
 
-    let mut token_start = value_start + scheme_len;
+    let mut token_start = value_start + scheme_length;
     while token_start < bytes.len() && bytes[token_start].is_ascii_whitespace() {
         token_start += 1;
     }
@@ -657,6 +617,125 @@ fn match_authorization_header_value(
     output.push_str(&input[header_start..token_start]);
     output.push_str(REDACTED_MARKER);
     Some(token_end)
+}
+
+/// Attempts to match and redact `password=...`, `token:...`, `authorization:...` at `cursor`.
+fn match_secret_kv(input: &str, cursor: usize, output: &mut String) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if !is_word_boundary(bytes, cursor) {
+        return None;
+    }
+    let tail_bytes = bytes.get(cursor..)?;
+    let matched_key = SECRET_KV_PREFIXES.iter().find(|prefix| {
+        let prefix_bytes = prefix.as_bytes();
+        tail_bytes.len() > prefix_bytes.len()
+            && tail_bytes
+                .get(..prefix_bytes.len())
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(prefix_bytes))
+    })?;
+
+    let mut scan_index = cursor + matched_key.len();
+    while scan_index < bytes.len() && bytes[scan_index].is_ascii_whitespace() {
+        scan_index += 1;
+    }
+    if scan_index >= bytes.len() || (bytes[scan_index] != b'=' && bytes[scan_index] != b':') {
+        return None;
+    }
+    scan_index += 1;
+    while scan_index < bytes.len() && bytes[scan_index].is_ascii_whitespace() {
+        scan_index += 1;
+    }
+
+    if matched_key.eq_ignore_ascii_case("authorization") {
+        if let Some(next_after_scheme) =
+            match_authorization_header_value(input, cursor, scan_index, output)
+        {
+            return Some(next_after_scheme);
+        }
+    }
+
+    let value_start = scan_index;
+    while scan_index < bytes.len() && !is_secret_value_delimiter(bytes[scan_index]) {
+        scan_index += 1;
+    }
+    if scan_index == value_start {
+        return None;
+    }
+
+    output.push_str(&input[cursor..value_start]);
+    output.push_str(REDACTED_MARKER);
+    Some(scan_index)
+}
+
+/// Attempts to match and redact `http(s)://user:password@` at `cursor`.
+fn match_url_userinfo(input: &str, cursor: usize, output: &mut String) -> Option<usize> {
+    let tail_bytes = input.as_bytes().get(cursor..)?;
+    let scheme_length = if tail_bytes
+        .get(..8)
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(b"https://"))
+    {
+        8
+    } else if tail_bytes
+        .get(..7)
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(b"http://"))
+    {
+        7
+    } else {
+        return None;
+    };
+
+    let authority_start = cursor + scheme_length;
+    let authority_tail = &input[authority_start..];
+    let stop = authority_tail
+        .bytes()
+        .position(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'?' | b'#' | b'"'))
+        .unwrap_or(authority_tail.len());
+    let authority = &authority_tail[..stop];
+    let at_index = authority.find('@')?;
+    let userinfo = &authority[..at_index];
+    let colon_index = userinfo.find(':')?;
+
+    output.push_str(&input[cursor..=(authority_start + colon_index)]);
+    output.push_str(REDACTED_MARKER);
+    output.push('@');
+    Some(authority_start + at_index + 1)
+}
+
+/// Advances [`collapse_control_chars`] by one Unicode scalar value and returns the next scan state.
+fn process_control_char(
+    character: char,
+    state: ControlScanState,
+    previous_was_space: &mut bool,
+    output: &mut String,
+) -> ControlScanState {
+    match state {
+        ControlScanState::AfterEscape if character == '[' => return ControlScanState::InCsi,
+        ControlScanState::InCsi if matches!(character, '\u{0020}'..='\u{003F}') => {
+            return ControlScanState::InCsi;
+        }
+        ControlScanState::InCsi if matches!(character, '\u{0040}'..='\u{007E}') => {
+            return ControlScanState::Normal;
+        }
+        ControlScanState::AfterEscape | ControlScanState::InCsi | ControlScanState::Normal => {}
+    }
+
+    if character == '\x1b' {
+        return ControlScanState::AfterEscape;
+    }
+    if character == '\u{009B}' {
+        return ControlScanState::InCsi;
+    }
+    if is_forbidden_control_or_bidi(character) {
+        if (character.is_ascii_control() || character == '\u{0085}') && !*previous_was_space {
+            output.push(' ');
+            *previous_was_space = true;
+        }
+        return ControlScanState::Normal;
+    }
+
+    output.push(character);
+    *previous_was_space = character == ' ';
+    ControlScanState::Normal
 }
 
 /// Scans `input` once in `O(N)` time, redacting URL userinfo, auth headers/tokens, and secret keys.
@@ -710,9 +789,9 @@ fn sanitize_event_token(raw_event: &str, secrets: &[String]) -> String {
 
 /// Sanitizes a structured field key into safe ASCII identifier characters.
 fn sanitize_field_key(raw_key: &str) -> String {
-    let mut key = String::with_capacity(raw_key.len().min(64));
+    let mut key = String::with_capacity(raw_key.len().min(MAX_LOG_FIELD_KEY_BYTES));
     for byte in raw_key.trim().bytes() {
-        if key.len() >= 64 {
+        if key.len() >= MAX_LOG_FIELD_KEY_BYTES {
             break;
         }
         if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
@@ -810,5 +889,70 @@ mod tests {
             format_log_file_name("2026-11-28", "../bad", "   "),
             "stratomicon_2026-11-28_bad_app.log"
         );
+    }
+
+    #[test]
+    fn sanitize_handles_multibyte_utf8_boundaries_without_panicking() {
+        let registered = vec!["unmatched-secret".to_owned(), "Ü-secret-token".to_owned()];
+        let cases = [
+            ("projects/Übersicht", "projects/Übersicht"),
+            ("äöü://user:pass@host", "äöü://user:pass@host"),
+            ("12345Ü67890", "12345Ü67890"),
+            ("123456Ü789012", "123456Ü789012"),
+            ("123456789012Ü", "123456789012Ü"),
+            ("日本語 Bearer secret123", "日本語 Bearer [REDACTED]"),
+            ("αβγδεζηθ password=s3cr3t", "αβγδεζηθ password=[REDACTED]"),
+            ("Authorization: äöü", "Authorization: [REDACTED]"),
+            (
+                "Authorization: Basic äöü",
+                "Authorization: Basic [REDACTED]",
+            ),
+            (
+                "Übersicht https://alice:secret42@example.com/notes",
+                "Übersicht https://alice:[REDACTED]@example.com/notes",
+            ),
+            ("prefix Ü-secret-token suffix", "prefix [REDACTED] suffix"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(
+                sanitize_log_text(raw, &registered),
+                expected,
+                "utf8 input `{raw}`"
+            );
+            assert_eq!(
+                sanitize_log_text(raw, &[]),
+                if raw.contains("Ü-secret-token") {
+                    raw
+                } else {
+                    expected
+                },
+                "empty-secrets utf8 input `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn collapse_strips_c1_ansi_csi_and_bidi_while_preserving_utf8() {
+        let line = format_log_line(
+            "2026-11-28T10:20:44.123Z",
+            LogLevel::Warn,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "audit.check",
+            &BTreeMap::new(),
+            Some("projects/Übersicht \x1b[31mRED\x1b[0m \u{009B}31mCSI\u{009B}0m file\u{202E}gpj.exe"),
+            &[],
+        );
+        assert!(
+            line.contains("projects/Übersicht RED CSI filegpj.exe"),
+            "expected stripped ANSI/C1/BiDi with preserved UTF-8, got `{line}`"
+        );
+        assert!(!line.contains('\x1b'));
+        assert!(!line.contains('\u{009B}'));
+        assert!(!line.contains('\u{202E}'));
+
+        let collapsed = collapse_control_chars(
+            "alpha\u{0085}beta\u{0080}\u{061C}\u{200E}\u{200F}\u{2066}gamma\u{2069}\x1b[1;33m!\x1b[31",
+        );
+        assert_eq!(collapsed, "alpha betagamma!");
     }
 }

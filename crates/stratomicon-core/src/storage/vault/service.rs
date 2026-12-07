@@ -3,27 +3,33 @@
 
 //! Core [`VaultService`] coordinator state, vault opening, and shared index/path helpers.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_library::{generate_unique_entity_id, is_valid_entity_id};
 use stratomicon_plugin::ActiveCoreVaultSeed;
-use stratomicon_ruleset::{validate, CompiledRegistry};
+use stratomicon_ruleset::{validate, CompiledRegistry, ValidationReport};
 
-use super::helpers::{
-    collect_ruleset_authoring_errors, derive_filename_stem_from_title, directory_has_nom_files,
-    ensure_vault_directories, seed_vault_from_core_plugins, ExternalNomReconcile,
-};
 use crate::error::CoreError;
 use crate::nom::{
     build_nom_base_diagnostic, build_nom_diagnostic, find_entity_id_span, CreateEntityRequest,
     EntityDetail, IndexStats, NomDiagnostic,
 };
-use crate::runtime::{RelativeNomPath, VaultPath, INTERNAL_METADATA_DIRECTORY, NOM_EXTENSION};
+use crate::runtime::{
+    RelativeNomPath, RelativeVaultPath, VaultPath, INTERNAL_METADATA_DIRECTORY, NOM_EXTENSION,
+};
+use crate::storage::files::resolve_contained_vault_file_with_root;
 use crate::storage::index::{VaultIndex, INDEX_FILE_NAME};
+
+use super::helpers::{
+    collect_ruleset_authoring_errors, derive_filename_stem_from_title, directory_has_nom_files,
+    ensure_vault_directories, seed_vault_from_core_plugins, ExternalNomReconcile,
+};
 
 /// Coordinates canonical `.nom` file operations on disk with the disposable `SQLite` index.
 pub struct VaultService {
+    pub(super) canonical_root: PathBuf,
     pub(super) index: VaultIndex,
     pub(super) root_directory: PathBuf,
     pub(super) vault_path: VaultPath,
@@ -31,7 +37,7 @@ pub struct VaultService {
 
 impl VaultService {
     /// Opens a local vault directory, optionally seeding validated Core plugin `.nom` seeds when empty,
-    /// and builds the disposable `SQLite` index using `registry` for `FieldRef` link extraction.
+    /// and incrementally synchronizes the disposable `SQLite` index using `registry` for `FieldRef` links.
     ///
     /// # Errors
     ///
@@ -44,6 +50,7 @@ impl VaultService {
         let vault_path = VaultPath::parse(raw_vault_path)?;
         let root_directory = PathBuf::from(vault_path.as_str());
         ensure_vault_directories(&root_directory)?;
+        let canonical_root = fs::canonicalize(&root_directory)?;
 
         if !core_seeds.is_empty() && !directory_has_nom_files(&root_directory)? {
             seed_vault_from_core_plugins(&root_directory, core_seeds)?;
@@ -53,9 +60,10 @@ impl VaultService {
             .join(INTERNAL_METADATA_DIRECTORY)
             .join(INDEX_FILE_NAME);
         let mut index = VaultIndex::open(database_path)?;
-        index.rebuild_from_vault_directory(&root_directory, registry)?;
+        index.sync_from_vault_directory(&root_directory, registry)?;
 
         Ok(Self {
+            canonical_root,
             index,
             root_directory,
             vault_path,
@@ -66,6 +74,12 @@ impl VaultService {
     #[must_use]
     pub const fn vault_path(&self) -> &VaultPath {
         &self.vault_path
+    }
+
+    /// Returns the cached canonical filesystem root directory of the open vault.
+    #[must_use]
+    pub(crate) fn canonical_root(&self) -> &Path {
+        self.canonical_root.as_path()
     }
 
     /// Finds the indexed entity identifier for a normalized relative `.nom` path.
@@ -80,18 +94,6 @@ impl VaultService {
         self.index.find_entity_id_by_path(relative_path)
     }
 
-    /// Finds the normalized relative `.nom` path currently indexed for `entity_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when the index query fails.
-    pub(crate) fn find_relative_path(&self, entity_id: &str) -> Result<Option<String>, CoreError> {
-        Ok(self
-            .index
-            .find_relative_path(entity_id)?
-            .map(|path| path.as_str().to_owned()))
-    }
-
     /// Returns aggregate entity, block, and link counts from the disposable `SQLite` index.
     ///
     /// # Errors
@@ -99,6 +101,17 @@ impl VaultService {
     /// Returns [`CoreError`] when the index query fails.
     pub(crate) fn get_index_stats(&self) -> Result<IndexStats, CoreError> {
         self.index.get_stats()
+    }
+
+    /// Returns true when `relative_path` resolves to a regular non-symlink file contained inside the vault.
+    #[must_use]
+    pub(crate) fn is_regular_contained_file(&self, relative_path: &RelativeVaultPath) -> bool {
+        resolve_contained_vault_file_with_root(
+            &self.canonical_root,
+            &self.root_directory,
+            relative_path,
+        )
+        .is_ok()
     }
 
     /// Returns the filesystem root directory of the open vault.
@@ -124,7 +137,7 @@ impl VaultService {
         .ok_or(CoreError::DuplicateEntityId)
     }
 
-    /// Builds a complete [`EntityDetail`] from an already-parsed [`FileNode`].
+    /// Builds a complete [`EntityDetail`] from an already-parsed [`FileNode`] by validating Layer 2 once.
     pub(super) fn assemble_entity_detail(
         &self,
         relative_path: &RelativeNomPath,
@@ -132,10 +145,21 @@ impl VaultService {
         file: FileNode,
         registry: &CompiledRegistry,
     ) -> Result<EntityDetail, CoreError> {
+        let validation = validate(&file, registry);
+        self.assemble_entity_detail_with_validation(relative_path, raw_nom, file, validation)
+    }
+
+    /// Builds a complete [`EntityDetail`] reusing an already-computed Layer 2 [`ValidationReport`].
+    pub(super) fn assemble_entity_detail_with_validation(
+        &self,
+        relative_path: &RelativeNomPath,
+        raw_nom: String,
+        file: FileNode,
+        validation: ValidationReport,
+    ) -> Result<EntityDetail, CoreError> {
         let backlinks = self.index.get_backlinks(&file.entity.id)?;
         let outgoing_links = self.index.get_outgoing_links(&file.entity.id)?;
         let stats = self.index.get_stats()?;
-        let validation = validate(&file, registry);
         let ruleset_errors = collect_ruleset_authoring_errors(&file);
         Ok(EntityDetail {
             backlinks,
@@ -176,6 +200,19 @@ impl VaultService {
             .ok_or(CoreError::EntityNotFound)
     }
 
+    /// Resolves an existing regular non-symlink `.nom` file strictly contained inside this vault.
+    pub(super) fn resolve_contained_nom_file(
+        &self,
+        relative_path: &RelativeNomPath,
+    ) -> Result<PathBuf, CoreError> {
+        let vault_path = RelativeVaultPath::parse(relative_path.as_str())?;
+        resolve_contained_vault_file_with_root(
+            &self.canonical_root,
+            &self.root_directory,
+            &vault_path,
+        )
+    }
+
     /// Resolves either the user-requested relative path or `<sanitized_title>.nom` at vault root.
     pub(super) fn resolve_create_path(
         &self,
@@ -191,7 +228,7 @@ impl VaultService {
         let stem = derive_filename_stem_from_title(&request.title);
         let candidate = format!("{stem}{NOM_EXTENSION}");
         let parsed = RelativeNomPath::parse(&candidate)?;
-        if !self.absolute_path_for(&parsed).exists() {
+        if fs::symlink_metadata(self.absolute_path_for(&parsed)).is_err() {
             return Ok(parsed);
         }
         Err(CoreError::TargetPathExists)

@@ -4,6 +4,10 @@
 //! `STRAT-RULESET 0.5.0` constants, primitive/constraint descriptors, and `field`/`any_field`/`arg`
 //! rule models (`STRAT-RULESET-006` through `STRAT-RULESET-009`, `STRAT-RULESET-012`).
 
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::str::FromStr;
+
 use stratomicon_library::NomUtcTimestamp;
 
 /// Maximum active `ruleset` inputs compiled into one registry (`STRAT-RULESET-012`).
@@ -77,22 +81,6 @@ pub struct ArgSlotRule {
 }
 
 impl ArgSlotRule {
-    /// Constructs a validated [`ArgSlotRule`].
-    #[must_use]
-    pub(crate) fn from_parts(parts: ArgSlotParts) -> Self {
-        Self {
-            default_value: parts.default_value,
-            description: parts.description,
-            enum_values: parts.enum_values,
-            float_range: parts.float_range,
-            int_range: parts.int_range,
-            kind: parts.kind,
-            length_range: parts.length_range,
-            optional: parts.optional,
-            primitive_type: parts.primitive_type,
-        }
-    }
-
     /// Returns the optional validated default value for read-only introspection (`STRAT-RULESET-009`).
     #[must_use]
     pub const fn default_value(&self) -> Option<&DefaultValue> {
@@ -146,6 +134,22 @@ impl ArgSlotRule {
     pub const fn primitive_type(&self) -> PrimitiveType {
         self.primitive_type
     }
+
+    /// Constructs a validated [`ArgSlotRule`].
+    #[must_use]
+    pub(crate) fn from_parts(parts: ArgSlotParts) -> Self {
+        Self {
+            default_value: parts.default_value,
+            description: parts.description,
+            enum_values: parts.enum_values,
+            float_range: parts.float_range,
+            int_range: parts.int_range,
+            kind: parts.kind,
+            length_range: parts.length_range,
+            optional: parts.optional,
+            primitive_type: parts.primitive_type,
+        }
+    }
 }
 
 /// Allowed child block directive and inclusive occurrence count bounds (`allow_block` / `sub_block`).
@@ -198,30 +202,19 @@ pub enum DefaultValue {
 pub struct FieldRule {
     description: Option<String>,
     fixed_args: Vec<ArgSlotRule>,
+    max_args: usize,
     max_occurrences: usize,
+    min_args: usize,
     min_occurrences: usize,
     name: String,
     rest_arg: Option<ArgSlotRule>,
 }
 
 impl FieldRule {
-    /// Constructs a validated [`FieldRule`].
-    #[must_use]
-    pub(crate) fn from_parts(parts: FieldRuleParts) -> Self {
-        Self {
-            description: parts.description,
-            fixed_args: parts.fixed_args,
-            max_occurrences: parts.max_occurrences,
-            min_occurrences: parts.min_occurrences,
-            name: parts.name,
-            rest_arg: parts.rest_arg,
-        }
-    }
-
     /// Returns `(min_allowed, max_allowed)` argument counts derived from `fixed_args` and `rest_arg`.
     #[must_use]
-    pub fn argument_arity_bounds(&self) -> (usize, usize) {
-        compute_arity_bounds(&self.fixed_args, self.rest_arg.as_ref())
+    pub const fn argument_arity_bounds(&self) -> (usize, usize) {
+        (self.min_args, self.max_args)
     }
 
     /// Returns the optional plain-text field description.
@@ -259,6 +252,22 @@ impl FieldRule {
     pub const fn rest_arg(&self) -> Option<&ArgSlotRule> {
         self.rest_arg.as_ref()
     }
+
+    /// Constructs a validated [`FieldRule`] with precomputed argument arity bounds.
+    #[must_use]
+    pub(crate) fn from_parts(parts: FieldRuleParts) -> Self {
+        let (min_args, max_args) = compute_arity_bounds(&parts.fixed_args, parts.rest_arg.as_ref());
+        Self {
+            description: parts.description,
+            fixed_args: parts.fixed_args,
+            max_args,
+            max_occurrences: parts.max_occurrences,
+            min_args,
+            min_occurrences: parts.min_occurrences,
+            name: parts.name,
+            rest_arg: parts.rest_arg,
+        }
+    }
 }
 
 /// Inclusive finite IEEE-754 `f64` numeric range constraint (`STRAT-RULESET-009`).
@@ -287,6 +296,18 @@ pub struct LengthRange {
     /// Inclusive minimum length.
     pub min: usize,
 }
+
+/// Error returned when parsing an unknown [`PrimitiveType`] token via [`FromStr`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParsePrimitiveTypeError;
+
+impl Display for ParsePrimitiveTypeError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str("unknown STRAT-RULESET primitive type")
+    }
+}
+
+impl Error for ParsePrimitiveTypeError {}
 
 /// Fixed 13-type regex-free primitive value system (`STRAT-RULESET-008`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -362,6 +383,20 @@ impl PrimitiveType {
     }
 }
 
+impl Display for PrimitiveType {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PrimitiveType {
+    type Err = ParsePrimitiveTypeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::from_token(raw).ok_or(ParsePrimitiveTypeError)
+    }
+}
+
 /// Host-verified trust origin of an active plugin ruleset (`STRAT-RULESET-003`).
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RulesetOrigin {
@@ -408,30 +443,19 @@ pub enum UnknownMemberPolicy {
 pub struct WildcardFieldRule {
     description: Option<String>,
     fixed_args: Vec<ArgSlotRule>,
+    max_args: usize,
     max_occurrences: usize,
+    min_args: usize,
     min_occurrences: usize,
     rest_arg: Option<ArgSlotRule>,
     unique_keys: bool,
 }
 
 impl WildcardFieldRule {
-    /// Constructs a validated [`WildcardFieldRule`].
-    #[must_use]
-    pub(crate) fn from_parts(parts: WildcardFieldRuleParts) -> Self {
-        Self {
-            description: parts.description,
-            fixed_args: parts.fixed_args,
-            max_occurrences: parts.max_occurrences,
-            min_occurrences: parts.min_occurrences,
-            rest_arg: parts.rest_arg,
-            unique_keys: parts.unique_keys,
-        }
-    }
-
     /// Returns `(min_allowed, max_allowed)` argument counts derived from `fixed_args` and `rest_arg`.
     #[must_use]
-    pub fn argument_arity_bounds(&self) -> (usize, usize) {
-        compute_arity_bounds(&self.fixed_args, self.rest_arg.as_ref())
+    pub const fn argument_arity_bounds(&self) -> (usize, usize) {
+        (self.min_args, self.max_args)
     }
 
     /// Returns the optional plain-text wildcard field description.
@@ -468,6 +492,22 @@ impl WildcardFieldRule {
     #[must_use]
     pub const fn unique_keys(&self) -> bool {
         self.unique_keys
+    }
+
+    /// Constructs a validated [`WildcardFieldRule`] with precomputed argument arity bounds.
+    #[must_use]
+    pub(crate) fn from_parts(parts: WildcardFieldRuleParts) -> Self {
+        let (min_args, max_args) = compute_arity_bounds(&parts.fixed_args, parts.rest_arg.as_ref());
+        Self {
+            description: parts.description,
+            fixed_args: parts.fixed_args,
+            max_args,
+            max_occurrences: parts.max_occurrences,
+            min_args,
+            min_occurrences: parts.min_occurrences,
+            rest_arg: parts.rest_arg,
+            unique_keys: parts.unique_keys,
+        }
     }
 }
 
@@ -512,9 +552,10 @@ fn compute_arity_bounds(
     let fixed_count = fixed_args.len();
     if let Some(slot) = rest_arg {
         match slot.kind {
-            ArgSlotKind::Rest { max_args, min_args } => {
-                (fixed_count + min_args, fixed_count + max_args)
-            }
+            ArgSlotKind::Rest { max_args, min_args } => (
+                fixed_count.saturating_add(min_args),
+                fixed_count.saturating_add(max_args),
+            ),
             ArgSlotKind::Fixed(_) => (fixed_count, fixed_count),
         }
     } else {

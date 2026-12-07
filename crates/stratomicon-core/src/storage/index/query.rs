@@ -1,20 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Parameterized `SQLite` query builders, row mappers, field reconstruction, and stats queries.
+//! Parameterized `SQLite` query builders, row mappers, chunked batch field attachment, and stats queries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params_from_iter, Connection, Row};
 use stratomicon_library::nom_base::{ArgumentToken, FieldNode};
 use stratomicon_library::NomUtcTimestamp;
 
-use super::schema::{wrap_sqlite_error, EntityFilter, MAX_SEARCH_RESULTS};
 use crate::error::CoreError;
 use crate::nom::{BacklinkEntry, EntitySummary, LinkKind, OutgoingLinkEntry};
 
-/// Attaches ordered direct Entity `FieldNode`s from `entity_fields` onto each [`EntitySummary`].
+use super::schema::{wrap_sqlite_error, EntityFilter, MAX_SEARCH_RESULTS};
+
+/// Maximum number of entity IDs queried per chunked `IN (...)` batch for `entity_fields`.
+const ATTACH_FIELDS_CHUNK_SIZE: usize = 200;
+
+/// Single decoded row returned by the batched `entity_fields` query.
+struct EntityFieldRow {
+    entity_id: String,
+    field_index: i64,
+    field_name: String,
+    token_kind: String,
+    value_raw: String,
+}
+
+/// Attaches ordered direct Entity `FieldNode`s from `entity_fields` onto each [`EntitySummary`]
+/// using chunked batched `IN (...)` queries instead of per-entity `N+1` lookups.
 pub(super) fn attach_fields_to_summaries(
     connection: &Connection,
     summaries: &mut [EntitySummary],
@@ -22,28 +36,8 @@ pub(super) fn attach_fields_to_summaries(
     if summaries.is_empty() {
         return Ok(());
     }
-    let mut stmt = connection
-        .prepare(
-            "SELECT field_index, field_name, token_kind, value_raw
-             FROM entity_fields
-             WHERE entity_id = ?1
-             ORDER BY field_index ASC, arg_index ASC",
-        )
-        .map_err(wrap_sqlite_error)?;
-
-    for summary in summaries {
-        let rows = stmt
-            .query_map(params![summary.id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(wrap_sqlite_error)?;
-        let raw_rows = collect_rows(rows)?;
-        summary.fields = reconstruct_field_nodes(&raw_rows);
+    for chunk in summaries.chunks_mut(ATTACH_FIELDS_CHUNK_SIZE) {
+        attach_fields_chunk(connection, chunk)?;
     }
     Ok(())
 }
@@ -53,7 +47,7 @@ pub(super) fn build_list_entities_query(filter: &EntityFilter) -> (String, Vec<S
     let mut query = String::from(
         "SELECT id, relative_path, directive, title_plain, modified, block_count FROM entities e WHERE 1 = 1",
     );
-    let mut params_out: Vec<SqlValue> = Vec::new();
+    let mut parameters: Vec<SqlValue> = Vec::new();
 
     if let Some(directive) = filter
         .directive
@@ -62,12 +56,12 @@ pub(super) fn build_list_entities_query(filter: &EntityFilter) -> (String, Vec<S
         .filter(|value| !value.is_empty())
     {
         query.push_str(" AND e.directive = ?");
-        params_out.push(SqlValue::Text(directive.to_owned()));
+        parameters.push(SqlValue::Text(directive.to_owned()));
     }
 
-    append_entity_field_filter(filter, &mut query, &mut params_out);
-    append_block_filter(filter, &mut query, &mut params_out);
-    append_search_query_filter(filter, &mut query, &mut params_out);
+    append_entity_field_filter(filter, &mut query, &mut parameters);
+    append_block_filter(filter, &mut query, &mut parameters);
+    append_search_query_filter(filter, &mut query, &mut parameters);
 
     query.push_str(" ORDER BY e.title_plain COLLATE NOCASE ASC, e.relative_path ASC LIMIT ?");
     let effective_limit = filter
@@ -75,8 +69,8 @@ pub(super) fn build_list_entities_query(filter: &EntityFilter) -> (String, Vec<S
         .unwrap_or(MAX_SEARCH_RESULTS)
         .clamp(1, MAX_SEARCH_RESULTS);
     let limit_i64 = i64::try_from(effective_limit).unwrap_or(200);
-    params_out.push(SqlValue::Integer(limit_i64));
-    (query, params_out)
+    parameters.push(SqlValue::Integer(limit_i64));
+    (query, parameters)
 }
 
 /// Collects mapped `rusqlite` rows into a `Vec`, translating `SQLite` failures into [`CoreError::IndexFailure`].
@@ -90,16 +84,19 @@ pub(super) fn collect_rows<T>(
     Ok(output)
 }
 
-/// Escapes `%`, `_`, and `\` for safe parameterized `SQLite` `LIKE ... ESCAPE '\'` queries.
-pub(super) fn escape_like_pattern(raw: &str) -> String {
-    let mut escaped = String::with_capacity(raw.len());
-    for character in raw.chars() {
-        if matches!(character, '%' | '_' | '\\') {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped
+/// Computes exact half-open binary B-tree prefix bounds `[lower, upper)` matching `"{folder_prefix}/..."`.
+///
+/// Relies on exact ASCII codepoint adjacency (`'/' = 0x2F`, `'0' = 0x30`) so `SQLite` uses the
+/// `UNIQUE(relative_path)` index instead of a full-table `LIKE` scan.
+#[must_use]
+pub(super) fn folder_prefix_bounds(folder_prefix: &str) -> (String, String) {
+    let mut lower = String::with_capacity(folder_prefix.len() + 1);
+    lower.push_str(folder_prefix);
+    lower.push('/');
+    let mut upper = String::with_capacity(folder_prefix.len() + 1);
+    upper.push_str(folder_prefix);
+    upper.push('0');
+    (lower, upper)
 }
 
 /// Maps one backlinks SQL row into [`BacklinkEntry`].
@@ -150,10 +147,11 @@ pub(super) fn map_outgoing_link_row(row: &Row<'_>) -> Result<OutgoingLinkEntry, 
     })
 }
 
-/// Executes a single `COUNT(*)` query returning `usize`.
+/// Executes a cached single `COUNT(*)` query returning `usize`.
 pub(super) fn query_count(connection: &Connection, sql: &str) -> Result<usize, CoreError> {
-    let count: i64 = connection
-        .query_row(sql, [], |row| row.get(0))
+    let mut statement = connection.prepare(sql).map_err(wrap_sqlite_error)?;
+    let count: i64 = statement
+        .query_row([], |row| row.get(0))
         .map_err(wrap_sqlite_error)?;
     Ok(usize::try_from(count).unwrap_or(0))
 }
@@ -180,8 +178,8 @@ pub(super) fn query_directive_counts(
 }
 
 /// Appends optional `block_directive` / `block_field_name` / `block_field_value` predicates to `query`.
-fn append_block_filter(filter: &EntityFilter, query: &mut String, params_out: &mut Vec<SqlValue>) {
-    let block_dir = filter
+fn append_block_filter(filter: &EntityFilter, query: &mut String, parameters: &mut Vec<SqlValue>) {
+    let block_directive = filter
         .block_directive
         .as_deref()
         .map(str::trim)
@@ -201,29 +199,56 @@ fn append_block_filter(filter: &EntityFilter, query: &mut String, params_out: &m
         query.push_str(
             " AND EXISTS (SELECT 1 FROM block_fields bf WHERE bf.entity_id = e.id AND bf.field_name = ?",
         );
-        params_out.push(SqlValue::Text(name.to_owned()));
-        if let Some(directive) = block_dir {
+        parameters.push(SqlValue::Text(name.to_owned()));
+        if let Some(directive) = block_directive {
             query.push_str(" AND bf.block_directive = ?");
-            params_out.push(SqlValue::Text(directive.to_owned()));
+            parameters.push(SqlValue::Text(directive.to_owned()));
         }
         if let Some(value) = field_value {
-            query.push_str(" AND LOWER(bf.value_plain) = LOWER(?)");
-            params_out.push(SqlValue::Text(value.to_owned()));
+            query.push_str(" AND bf.value_plain = ? COLLATE NOCASE");
+            parameters.push(SqlValue::Text(value.to_owned()));
         }
         query.push(')');
-    } else if let Some(directive) = block_dir {
+    } else if let Some(directive) = block_directive {
         query.push_str(
             " AND EXISTS (SELECT 1 FROM blocks b WHERE b.entity_id = e.id AND b.directive = ?)",
         );
-        params_out.push(SqlValue::Text(directive.to_owned()));
+        parameters.push(SqlValue::Text(directive.to_owned()));
     }
+}
+
+/// Appends one ordered `entity_fields` row directly onto its target summary's field list.
+fn append_entity_field_row(
+    fields: &mut Vec<FieldNode>,
+    active_group: &mut Option<(usize, i64)>,
+    slot: usize,
+    row: EntityFieldRow,
+) {
+    let token = if row.token_kind == "bare" {
+        ArgumentToken::BareWord(row.value_raw)
+    } else {
+        ArgumentToken::QuotedString(row.value_raw)
+    };
+    if *active_group == Some((slot, row.field_index)) {
+        if let Some(last) = fields.last_mut() {
+            last.arguments.push(token);
+        }
+        return;
+    }
+    *active_group = Some((slot, row.field_index));
+    fields.push(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![token],
+        name: row.field_name,
+        span: None,
+    });
 }
 
 /// Appends optional `entity_field_name` / `entity_field_value` predicates to `query`.
 fn append_entity_field_filter(
     filter: &EntityFilter,
     query: &mut String,
-    params_out: &mut Vec<SqlValue>,
+    parameters: &mut Vec<SqlValue>,
 ) {
     let Some(field_name) = filter
         .entity_field_name
@@ -236,15 +261,15 @@ fn append_entity_field_filter(
     query.push_str(
         " AND EXISTS (SELECT 1 FROM entity_fields ef WHERE ef.entity_id = e.id AND ef.field_name = ?",
     );
-    params_out.push(SqlValue::Text(field_name.to_owned()));
+    parameters.push(SqlValue::Text(field_name.to_owned()));
     if let Some(field_value) = filter
         .entity_field_value
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        query.push_str(" AND LOWER(ef.value_plain) = LOWER(?)");
-        params_out.push(SqlValue::Text(field_value.to_owned()));
+        query.push_str(" AND ef.value_plain = ? COLLATE NOCASE");
+        parameters.push(SqlValue::Text(field_value.to_owned()));
     }
     query.push(')');
 }
@@ -253,7 +278,7 @@ fn append_entity_field_filter(
 fn append_search_query_filter(
     filter: &EntityFilter,
     query: &mut String,
-    params_out: &mut Vec<SqlValue>,
+    parameters: &mut Vec<SqlValue>,
 ) {
     let Some(search) = filter
         .search_query
@@ -275,34 +300,75 @@ fn append_search_query_filter(
         )",
     );
     for _ in 0..7 {
-        params_out.push(SqlValue::Text(like_pattern.clone()));
+        parameters.push(SqlValue::Text(like_pattern.clone()));
     }
 }
 
-/// Reconstructs ordered direct [`FieldNode`]s from sorted `(field_index, field_name, token_kind, value_raw)` rows.
-fn reconstruct_field_nodes(raw_rows: &[(i64, String, String, String)]) -> Vec<FieldNode> {
-    let mut fields: Vec<FieldNode> = Vec::new();
-    let mut current_index: Option<i64> = None;
-
-    for (field_index, field_name, token_kind, value_raw) in raw_rows {
-        let token = if token_kind == "bare" {
-            ArgumentToken::BareWord(value_raw.clone())
-        } else {
-            ArgumentToken::QuotedString(value_raw.clone())
-        };
-        if current_index == Some(*field_index) {
-            if let Some(last) = fields.last_mut() {
-                last.arguments.push(token);
-            }
-        } else {
-            current_index = Some(*field_index);
-            fields.push(FieldNode {
-                argument_spans: Vec::new(),
-                arguments: vec![token],
-                name: field_name.clone(),
-                span: None,
-            });
-        }
+/// Attaches direct entity fields for one bounded slice of summaries in a single batched query.
+fn attach_fields_chunk(
+    connection: &Connection,
+    chunk: &mut [EntitySummary],
+) -> Result<(), CoreError> {
+    let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(chunk.len());
+    let mut parameters: Vec<SqlValue> = Vec::with_capacity(chunk.len());
+    for (slot, summary) in chunk.iter().enumerate() {
+        index_by_id.insert(summary.id.clone(), slot);
+        parameters.push(SqlValue::Text(summary.id.clone()));
     }
-    fields
+
+    let sql = build_entity_fields_in_query(chunk.len());
+    let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
+    let rows = statement
+        .query_map(params_from_iter(parameters), map_entity_field_row)
+        .map_err(wrap_sqlite_error)?;
+    let mut active_group: Option<(usize, i64)> = None;
+    for row_result in rows {
+        let row = row_result.map_err(wrap_sqlite_error)?;
+        let Some(&slot) = index_by_id.get(&row.entity_id) else {
+            continue;
+        };
+        append_entity_field_row(&mut chunk[slot].fields, &mut active_group, slot, row);
+    }
+    Ok(())
+}
+
+/// Builds a batched `SELECT ... FROM entity_fields WHERE entity_id IN (?, ...)` statement for `count` IDs.
+fn build_entity_fields_in_query(count: usize) -> String {
+    let mut sql = String::with_capacity(140 + count.saturating_mul(2));
+    sql.push_str(
+        "SELECT entity_id, field_index, field_name, token_kind, value_raw
+         FROM entity_fields
+         WHERE entity_id IN (",
+    );
+    for placeholder_index in 0..count {
+        if placeholder_index > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+    sql.push_str(") ORDER BY entity_id ASC, field_index ASC, arg_index ASC");
+    sql
+}
+
+/// Escapes `%`, `_`, and `\` for safe parameterized `SQLite` `LIKE ... ESCAPE '\'` queries.
+fn escape_like_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for character in raw.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+/// Maps one batched `entity_fields` SQL row into [`EntityFieldRow`].
+fn map_entity_field_row(row: &Row<'_>) -> Result<EntityFieldRow, rusqlite::Error> {
+    Ok(EntityFieldRow {
+        entity_id: row.get(0)?,
+        field_index: row.get(1)?,
+        field_name: row.get(2)?,
+        token_kind: row.get(3)?,
+        value_raw: row.get(4)?,
+    })
 }

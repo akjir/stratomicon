@@ -539,3 +539,160 @@ fn vault_v1_metadata_and_plugin_copy_delete_move_mutations_enforce_file_write_an
         .expect("folder move and delete verification must succeed");
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn large_vault_over_200_entities_never_truncates_list_vault_files_or_snapshot() {
+    let vault_dir = common::unique_temp_vault("large-vault-206");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    fs::create_dir_all(vault_dir.join("notes")).expect("create notes directory");
+
+    let total_entities: usize = 206;
+    for index in 0..total_entities {
+        let entity_id = format!("4lRgVt{index:04}");
+        let file_path = vault_dir.join("notes").join(format!("Note {index:03}.nom"));
+        let source = format!(
+            "NOM 1.0.0\n\nrecord {entity_id} 2026-12-06T12:00:00Z {{\n    tags \"batch\" \"n{index:03}\"\n}}\n"
+        );
+        fs::write(&file_path, source).expect("write seeded entity");
+    }
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let snapshot = core
+        .open_vault(vault_str, false)
+        .expect("large vault must open");
+
+    assert_eq!(
+        snapshot.stats.entity_count, total_entities,
+        "index stats must count every entity"
+    );
+    assert_eq!(
+        snapshot.entities.len(),
+        total_entities,
+        "VaultSnapshot.entities must not truncate vaults above 200 entities"
+    );
+    assert!(
+        snapshot
+            .entities
+            .iter()
+            .all(|summary| !summary.fields.is_empty()),
+        "batched entity_fields attachment must populate fields across all >200 entities"
+    );
+
+    let snapshot_nom_files: Vec<_> = snapshot.files.iter().filter(|entry| entry.is_nom).collect();
+    assert_eq!(snapshot_nom_files.len(), total_entities);
+    assert!(
+        snapshot_nom_files
+            .iter()
+            .all(|entry| entry.entity_id.is_some()
+                && entry.entity_directive.as_deref() == Some("record")),
+        "VaultSnapshot.files must attach entity_id and entity_directive on all >200 .nom files"
+    );
+
+    let listed_files = core.list_vault_files().expect("list_vault_files");
+    let listed_nom_files: Vec<_> = listed_files.iter().filter(|entry| entry.is_nom).collect();
+    assert_eq!(listed_nom_files.len(), total_entities);
+    assert!(
+        listed_nom_files
+            .iter()
+            .all(|entry| entry.entity_id.is_some()
+                && entry.entity_directive.as_deref() == Some("record")),
+        "list_vault_files must attach entity_id on every >200 .nom file"
+    );
+
+    let bounded_search = core
+        .list_entities(&EntityFilter::default())
+        .expect("default list_entities must stay bounded");
+    assert_eq!(
+        bounded_search.len(),
+        stratomicon_core::MAX_SEARCH_RESULTS,
+        "list_entities with default filter must remain clamped to MAX_SEARCH_RESULTS"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn incremental_vault_open_syncs_unchanged_added_modified_and_deleted_entities() {
+    let vault_dir = common::unique_temp_vault("incremental-open-sync");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let keep_path = vault_dir.join("Keep.nom");
+    let edit_path = vault_dir.join("Edit.nom");
+    let drop_path = vault_dir.join("Drop.nom");
+    let add_path = vault_dir.join("Added.nom");
+
+    fs::write(
+        &keep_path,
+        "NOM 1.0.0\n\nrecord 4kEeP00001 2026-12-06T12:00:00Z {\n    state stable\n}\n",
+    )
+    .expect("write keep");
+    fs::write(
+        &edit_path,
+        "NOM 1.0.0\n\nrecord 5eDiT00002 2026-12-06T12:00:00Z {\n    state draft\n}\n",
+    )
+    .expect("write edit");
+    fs::write(
+        &drop_path,
+        "NOM 1.0.0\n\nrecord 6dRoP00003 2026-12-06T12:00:00Z {\n    state obsolete\n}\n",
+    )
+    .expect("write drop");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let first = core.open_vault(vault_str, false).expect("initial open");
+    assert_eq!(first.stats.entity_count, 3);
+    assert!(core.close_vault());
+
+    // Mutate vault externally while closed: keep one untouched, edit one, delete one, add one.
+    fs::write(
+        &edit_path,
+        "NOM 1.0.0\n\nrecord 5eDiT00002 2026-12-06T12:05:00Z {\n    state published\n    note \"Links [[4kEeP00001|Keep]]\"\n}\n",
+    )
+    .expect("modify edit");
+    fs::remove_file(&drop_path).expect("delete drop");
+    fs::write(
+        &add_path,
+        "NOM 1.0.0\n\nrecord 7aDdE00004 2026-12-06T12:10:00Z {\n    state fresh\n}\n",
+    )
+    .expect("write added");
+
+    let reopened = core
+        .open_vault(vault_str, false)
+        .expect("incremental reopen");
+    assert_eq!(reopened.stats.entity_count, 3);
+    assert_eq!(reopened.stats.link_count, 1);
+    assert!(core.get_entity("6dRoP00003").is_err());
+    assert_eq!(
+        core.get_entity("7aDdE00004")
+            .expect("added entity indexed")
+            .relative_path,
+        "Added.nom"
+    );
+    let keep_detail = core.get_entity("4kEeP00001").expect("keep entity");
+    assert_eq!(
+        keep_detail.backlinks.len(),
+        1,
+        "modified file link must create backlink on unchanged entity"
+    );
+
+    let published = core
+        .list_entities(&EntityFilter {
+            entity_field_name: Some("state".to_owned()),
+            entity_field_value: Some("PUBLISHED".to_owned()),
+            ..EntityFilter::default()
+        })
+        .expect("case-insensitive field lookup");
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].id, "5eDiT00002");
+
+    // Reopen again with zero filesystem changes (fast path).
+    assert!(core.close_vault());
+    let unchanged_reopen = core.open_vault(vault_str, false).expect("unchanged reopen");
+    assert_eq!(unchanged_reopen.stats, reopened.stats);
+
+    // Full rebuild must match incremental state identically.
+    let rebuilt_stats = core.rebuild_index().expect("atomic rebuild_index");
+    assert_eq!(rebuilt_stats, reopened.stats);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

@@ -6,16 +6,22 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::is_valid_identifier;
 use stratomicon_plugin::{PluginPermission, PluginRegistry};
 
 use crate::api::{CoreApi, LOGS_SUBDIRECTORY};
-use crate::config::{config_value_to_json, ConfigScope, ConfigSnapshot, ConfigValue};
+use crate::config::{ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 
 impl CoreApi {
+    /// Returns a read-only reference to the active resolved [`ConfigDocument`] without
+    /// serializing `config.nom`.
+    #[must_use]
+    pub const fn config_document(&self) -> &ConfigDocument {
+        self.config.document()
+    }
+
     /// Attaches an on-disk `config.nom` path, loading existing options or writing built-in defaults.
     ///
     /// # Errors
@@ -227,17 +233,6 @@ impl CoreApi {
         }
         Ok(snapshot)
     }
-}
-
-/// Converts a scoped option map into a JSON object map.
-pub(super) fn config_section_to_json(
-    options: &BTreeMap<String, ConfigValue>,
-) -> JsonMap<String, JsonValue> {
-    let mut map = JsonMap::with_capacity(options.len());
-    for (key, value) in options {
-        map.insert(key.clone(), config_value_to_json(value));
-    }
-    map
 }
 
 /// Verifies that a plugin config read complies with least-privilege rules (`STRAT-CONFIG-010`).

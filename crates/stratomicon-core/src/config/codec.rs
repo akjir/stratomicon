@@ -15,6 +15,8 @@ use stratomicon_library::{
 };
 use stratomicon_plugin::PluginPermission;
 
+use crate::error::CoreError;
+
 use super::types::{
     ConfigDocument, ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord,
     MAX_CONFIG_FILE_BYTES,
@@ -24,7 +26,6 @@ use super::validation::{
     is_valid_plugin_namespace, parse_config_entity_headers, validate_config_bounds,
     validate_config_scopes, CONFIG_SPEC_VERSION,
 };
-use crate::error::CoreError;
 
 /// Validated in-memory `STRAT-CONFIG 0.8.0` file backed directly by a lossless `NOM Base 1.0.0` [`FileNode`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,7 +170,7 @@ impl StoredConfigFile {
         document
     }
 
-    /// Returns all Top-Level Blocks matching `directive` in ascending `(modified, canonical_bytes)` order.
+    /// Returns all Top-Level Blocks matching `directive` in ascending `(modified, id)` order.
     fn blocks_for_directive(&self, directive: &str) -> Vec<&BlockNode> {
         let mut matched: Vec<&BlockNode> = self
             .file_node
@@ -178,7 +179,7 @@ impl StoredConfigFile {
             .iter()
             .filter(|block| block.directive == directive)
             .collect();
-        matched.sort_by(|left, right| compare_duplicate_scope_blocks(left, right));
+        matched.sort_unstable_by(|left, right| compare_duplicate_scope_blocks(left, right));
         matched
     }
 
@@ -193,7 +194,7 @@ impl StoredConfigFile {
         }
         for blocks in grouped.values_mut() {
             if blocks.len() > 1 {
-                blocks.sort_by(|left, right| compare_duplicate_scope_blocks(left, right));
+                blocks.sort_unstable_by(|left, right| compare_duplicate_scope_blocks(left, right));
             }
         }
         grouped
@@ -268,46 +269,8 @@ fn apply_folded_blocks_to_document(
                 project_file_handling_block(document, scope, block);
             }
         }
-        "plugins" => {
-            let mut policies = BTreeMap::new();
-            for block in blocks {
-                project_scalar_fields(document, scope, block);
-                collect_plugin_policy_sub_blocks(block, &mut policies);
-            }
-            let disabled: Vec<String> = policies
-                .iter()
-                .filter(|(_, policy)| policy.enabled == Some(false))
-                .map(|(id, _)| id.clone())
-                .collect();
-            let approved: Vec<String> = policies
-                .iter()
-                .filter(|(_, policy)| policy.wasm_approved)
-                .map(|(id, _)| id.clone())
-                .collect();
-            let _ = document.set(scope.clone(), "disabled", ConfigValue::StringList(disabled));
-            let _ = document.set(
-                scope.clone(),
-                "approved_external_wasm",
-                ConfigValue::StringList(approved),
-            );
-        }
-        "vaults" => {
-            let mut active_id = None;
-            let mut records = Vec::new();
-            let mut seen = BTreeSet::new();
-            for block in blocks {
-                collect_vault_entries_from_block(block, &mut active_id, &mut records, &mut seen);
-            }
-            let mut ids = Vec::with_capacity(records.len());
-            for record in records {
-                ids.push(record.id.clone());
-                let _ = document.set(scope.clone(), &record.id, ConfigValue::String(record.path));
-            }
-            let _ = document.set(scope.clone(), "vault_ids", ConfigValue::StringList(ids));
-            if let Some(active) = active_id {
-                let _ = document.set(scope.clone(), "active_id", ConfigValue::String(active));
-            }
-        }
+        "plugins" => project_plugins_blocks(document, scope, blocks),
+        "vaults" => project_vaults_blocks(document, scope, blocks),
         _ => {
             for block in blocks {
                 project_scalar_fields(document, scope, block);
@@ -316,70 +279,70 @@ fn apply_folded_blocks_to_document(
     }
 }
 
+/// Applies one direct field from a `plugin <id>` sub-block onto `entry`.
+fn apply_plugin_policy_field(field: &FieldNode, entry: &mut StoredPluginPolicy) {
+    let Some(first) = field.arguments.first() else {
+        return;
+    };
+    match field.name.as_str() {
+        "approved_permissions" => {
+            entry.approved_permissions = collect_approved_host_permissions(&field.arguments);
+        }
+        "enabled" => {
+            if let Some(flag) = parse_bare_bool(first) {
+                entry.enabled = Some(flag);
+            }
+        }
+        "permissions_approved_at" => {
+            if let Some(timestamp) = parse_bare_timestamp(first) {
+                entry.permissions_approved_at = Some(timestamp);
+            }
+        }
+        "permissions_sha256" => {
+            if let Some(digest) = parse_quoted_sha256(first) {
+                entry.permissions_sha256 = Some(digest);
+            }
+        }
+        "wasm_approved" => {
+            if let Some(flag) = parse_bare_bool(first) {
+                entry.wasm_approved = flag;
+            }
+        }
+        "wasm_approved_at" => {
+            if let Some(timestamp) = parse_bare_timestamp(first) {
+                entry.wasm_approved_at = Some(timestamp);
+            }
+        }
+        "wasm_sha256" => {
+            if let Some(digest) = parse_quoted_sha256(first) {
+                entry.wasm_sha256 = Some(digest);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Applies fields from one `plugin <id>` sub-block onto `entry`.
-fn apply_plugin_sub_block_fields(sub: &BlockNode, entry: &mut StoredPluginPolicy) {
-    for member in &sub.children {
-        let BlockMember::Field(field) = member else {
-            continue;
-        };
-        let Some(first) = field.arguments.first() else {
-            continue;
-        };
-        match field.name.as_str() {
-            "approved_permissions" => {
-                let mut collected = BTreeSet::new();
-                for arg in &field.arguments {
-                    if let ArgumentToken::BareWord(raw) = arg {
-                        if PluginPermission::from_str_name(raw)
-                            .is_some_and(PluginPermission::is_host_privileged)
-                        {
-                            collected.insert(raw.clone());
-                        }
-                    }
-                }
-                entry.approved_permissions = collected.into_iter().collect();
-            }
-            "enabled" => {
-                if let ArgumentToken::BareWord(raw) = first {
-                    if let Ok(flag) = raw.parse::<bool>() {
-                        entry.enabled = Some(flag);
-                    }
-                }
-            }
-            "permissions_approved_at" => {
-                if let ArgumentToken::BareWord(raw) = first {
-                    entry.permissions_approved_at = NomUtcTimestamp::parse_strict(raw);
-                }
-            }
-            "permissions_sha256" => {
-                if let ArgumentToken::QuotedString(hex) = first {
-                    if is_valid_sha256_hex(hex) {
-                        entry.permissions_sha256 = Some(hex.clone());
-                    }
-                }
-            }
-            "wasm_approved" => {
-                if let ArgumentToken::BareWord(raw) = first {
-                    if let Ok(flag) = raw.parse::<bool>() {
-                        entry.wasm_approved = flag;
-                    }
-                }
-            }
-            "wasm_sha256" => {
-                if let ArgumentToken::QuotedString(hex) = first {
-                    if is_valid_sha256_hex(hex) {
-                        entry.wasm_sha256 = Some(hex.clone());
-                    }
-                }
-            }
-            "wasm_approved_at" => {
-                if let ArgumentToken::BareWord(raw) = first {
-                    entry.wasm_approved_at = NomUtcTimestamp::parse_strict(raw);
-                }
-            }
-            _ => {}
+fn apply_plugin_sub_block_fields(sub_block: &BlockNode, entry: &mut StoredPluginPolicy) {
+    for member in &sub_block.children {
+        if let BlockMember::Field(field) = member {
+            apply_plugin_policy_field(field, entry);
         }
     }
+}
+
+/// Collects deduplicated sorted host-privileged permissions from an `approved_permissions` field.
+fn collect_approved_host_permissions(arguments: &[ArgumentToken]) -> Vec<String> {
+    let mut collected = BTreeSet::new();
+    for argument in arguments {
+        let ArgumentToken::BareWord(raw) = argument else {
+            continue;
+        };
+        if PluginPermission::from_str_name(raw).is_some_and(PluginPermission::is_host_privileged) {
+            collected.insert(raw.clone());
+        }
+    }
+    collected.into_iter().collect()
 }
 
 /// Extracts `plugin <id>` sub-blocks from a `plugins` Top-Level Block.
@@ -388,14 +351,14 @@ fn collect_plugin_policy_sub_blocks(
     policies: &mut BTreeMap<String, StoredPluginPolicy>,
 ) {
     for member in &block.children {
-        let BlockMember::SubBlock(sub) = member else {
+        let BlockMember::SubBlock(sub_block) = member else {
             continue;
         };
-        if sub.directive != "plugin" || !is_valid_plugin_namespace(&sub.id) {
+        if sub_block.directive != "plugin" || !is_valid_plugin_namespace(&sub_block.id) {
             continue;
         }
-        let entry = policies.entry(sub.id.clone()).or_default();
-        apply_plugin_sub_block_fields(sub, entry);
+        let entry = policies.entry(sub_block.id.clone()).or_default();
+        apply_plugin_sub_block_fields(sub_block, entry);
     }
 }
 
@@ -409,35 +372,46 @@ fn collect_vault_entries_from_block(
     for member in &block.children {
         match member {
             BlockMember::Field(field) if field.name == "active_id" => {
-                if let Some(first) = field.arguments.first() {
-                    let candidate = first.as_str();
-                    if is_valid_entity_id(candidate) || is_valid_config_key(candidate) {
-                        *active_id = Some(candidate.to_owned());
-                    }
-                }
+                update_vault_active_id(field, active_id);
             }
-            BlockMember::SubBlock(sub) if sub.directive == "vault" => {
-                let path = sub.children.iter().find_map(|child| match child {
-                    BlockMember::Field(field) if field.name == "path" => {
-                        match field.arguments.first() {
-                            Some(ArgumentToken::QuotedString(text)) => Some(text.clone()),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                });
-                if let Some(vault_path) = path {
-                    if seen.insert(sub.id.clone()) {
-                        records.push(StoredVaultRecord {
-                            id: sub.id.clone(),
-                            path: vault_path,
-                        });
-                    }
-                }
+            BlockMember::SubBlock(sub_block) if sub_block.directive == "vault" => {
+                record_vault_sub_block(sub_block, records, seen);
             }
-            _ => {}
+            BlockMember::Field(_) | BlockMember::SubBlock(_) => {}
         }
     }
+}
+
+/// Extracts the quoted `path` field value from one `vault <id>` sub-block.
+fn extract_vault_path_field(sub_block: &BlockNode) -> Option<String> {
+    for child in &sub_block.children {
+        let BlockMember::Field(field) = child else {
+            continue;
+        };
+        if field.name != "path" {
+            continue;
+        }
+        if let Some(ArgumentToken::QuotedString(text)) = field.arguments.first() {
+            return Some(text.clone());
+        }
+    }
+    None
+}
+
+/// Parses a `BareWord` boolean token (`true` or `false`).
+fn parse_bare_bool(token: &ArgumentToken) -> Option<bool> {
+    let ArgumentToken::BareWord(raw) = token else {
+        return None;
+    };
+    raw.parse::<bool>().ok()
+}
+
+/// Parses a `BareWord` strict UTC timestamp token (`NOM-TYPE-001`).
+fn parse_bare_timestamp(token: &ArgumentToken) -> Option<NomUtcTimestamp> {
+    let ArgumentToken::BareWord(raw) = token else {
+        return None;
+    };
+    NomUtcTimestamp::parse_strict(raw)
 }
 
 /// Parses a `NOM Base 1.0.0` [`FieldNode`] into a typed [`ConfigValue`].
@@ -466,6 +440,14 @@ fn parse_field_to_config_value(field: &FieldNode) -> Option<ConfigValue> {
     }
 }
 
+/// Parses a `QuotedString` token validated as a 64-character lowercase SHA-256 hex digest.
+fn parse_quoted_sha256(token: &ArgumentToken) -> Option<String> {
+    let ArgumentToken::QuotedString(hex) = token else {
+        return None;
+    };
+    is_valid_sha256_hex(hex).then(|| hex.clone())
+}
+
 /// Projects `file-handling` `handler <ext>` sub-blocks into flat `ConfigDocument` override strings.
 fn project_file_handling_block(
     document: &mut ConfigDocument,
@@ -473,36 +455,68 @@ fn project_file_handling_block(
     block: &BlockNode,
 ) {
     for member in &block.children {
-        let BlockMember::SubBlock(sub) = member else {
+        let BlockMember::SubBlock(sub_block) = member else {
             continue;
         };
-        if sub.directive != "handler" {
-            continue;
-        }
-        let action = sub.children.iter().find_map(|child| match child {
-            BlockMember::Field(field) if field.name == "action" => {
-                field.arguments.first().map(ArgumentToken::as_str)
-            }
-            _ => None,
-        });
-        let plugin_id = sub.children.iter().find_map(|child| match child {
-            BlockMember::Field(field) if field.name == "plugin_id" => {
-                field.arguments.first().map(ArgumentToken::as_str)
-            }
-            _ => None,
-        });
-        let projected = match (action, plugin_id) {
-            (Some("external"), None) => Some("external".to_owned()),
-            (Some("none"), None) => Some("none".to_owned()),
-            (Some("plugin"), Some(id)) if is_valid_plugin_namespace(id) => {
-                Some(format!("plugin:{id}"))
-            }
-            _ => None,
-        };
-        if let Some(value) = projected {
-            let _ = document.set(scope.clone(), &sub.id, ConfigValue::String(value));
+        if let Some(value) = project_handler_sub_block(sub_block) {
+            let _ = document.set(scope.clone(), &sub_block.id, ConfigValue::String(value));
         }
     }
+}
+
+/// Projects one `handler <ext>` sub-block into `"external"`, `"none"`, or `"plugin:<id>"`.
+fn project_handler_sub_block(sub_block: &BlockNode) -> Option<String> {
+    if sub_block.directive != "handler" {
+        return None;
+    }
+    let mut action: Option<&str> = None;
+    let mut plugin_id: Option<&str> = None;
+    for child in &sub_block.children {
+        let BlockMember::Field(field) = child else {
+            continue;
+        };
+        let first_value = field.arguments.first().map(ArgumentToken::as_str);
+        if field.name == "action" && action.is_none() {
+            action = first_value;
+        } else if field.name == "plugin_id" && plugin_id.is_none() {
+            plugin_id = first_value;
+        }
+    }
+    match (action, plugin_id) {
+        (Some("external"), None) => Some("external".to_owned()),
+        (Some("none"), None) => Some("none".to_owned()),
+        (Some("plugin"), Some(id)) if is_valid_plugin_namespace(id) => Some(format!("plugin:{id}")),
+        _ => None,
+    }
+}
+
+/// Projects folded `plugins` Top-Level Blocks into flat `ConfigDocument` fields and policy lists.
+fn project_plugins_blocks(
+    document: &mut ConfigDocument,
+    scope: &ConfigScope,
+    blocks: &[&BlockNode],
+) {
+    let mut policies = BTreeMap::new();
+    for block in blocks {
+        project_scalar_fields(document, scope, block);
+        collect_plugin_policy_sub_blocks(block, &mut policies);
+    }
+    let disabled: Vec<String> = policies
+        .iter()
+        .filter(|(_, policy)| policy.enabled == Some(false))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let approved: Vec<String> = policies
+        .iter()
+        .filter(|(_, policy)| policy.wasm_approved)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let _ = document.set(scope.clone(), "disabled", ConfigValue::StringList(disabled));
+    let _ = document.set(
+        scope.clone(),
+        "approved_external_wasm",
+        ConfigValue::StringList(approved),
+    );
 }
 
 /// Projects direct scalar/list Fields of `block` into `document`.
@@ -514,6 +528,57 @@ fn project_scalar_fields(document: &mut ConfigDocument, scope: &ConfigScope, blo
         if let Some(value) = parse_field_to_config_value(field) {
             let _ = document.set(scope.clone(), &field.name, value);
         }
+    }
+}
+
+/// Projects folded `vaults` Top-Level Blocks into flat `ConfigDocument` vault entries.
+fn project_vaults_blocks(
+    document: &mut ConfigDocument,
+    scope: &ConfigScope,
+    blocks: &[&BlockNode],
+) {
+    let mut active_id = None;
+    let mut records = Vec::new();
+    let mut seen = BTreeSet::new();
+    for block in blocks {
+        collect_vault_entries_from_block(block, &mut active_id, &mut records, &mut seen);
+    }
+    let mut ids = Vec::with_capacity(records.len());
+    for record in records {
+        ids.push(record.id.clone());
+        let _ = document.set(scope.clone(), &record.id, ConfigValue::String(record.path));
+    }
+    let _ = document.set(scope.clone(), "vault_ids", ConfigValue::StringList(ids));
+    if let Some(active) = active_id {
+        let _ = document.set(scope.clone(), "active_id", ConfigValue::String(active));
+    }
+}
+
+/// Records one unique `vault <id>` sub-block with a quoted `path` into `records`.
+fn record_vault_sub_block(
+    sub_block: &BlockNode,
+    records: &mut Vec<StoredVaultRecord>,
+    seen: &mut BTreeSet<String>,
+) {
+    let Some(vault_path) = extract_vault_path_field(sub_block) else {
+        return;
+    };
+    if seen.insert(sub_block.id.clone()) {
+        records.push(StoredVaultRecord {
+            id: sub_block.id.clone(),
+            path: vault_path,
+        });
+    }
+}
+
+/// Updates `active_id` when a `vaults` `active_id` field carries a valid vault identifier.
+fn update_vault_active_id(field: &FieldNode, active_id: &mut Option<String>) {
+    let Some(first) = field.arguments.first() else {
+        return;
+    };
+    let candidate = first.as_str();
+    if is_valid_entity_id(candidate) || is_valid_config_key(candidate) {
+        *active_id = Some(candidate.to_owned());
     }
 }
 

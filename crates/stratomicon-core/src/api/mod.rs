@@ -8,6 +8,7 @@ mod entities;
 mod events;
 mod files;
 mod logging;
+mod plugin_helpers;
 mod plugins;
 mod ruleset;
 mod vault;
@@ -62,11 +63,10 @@ impl CoreApi {
         }
     }
 
-    /// Emits a domain event tagged with the active vault epoch and mutation source.
+    /// Emits a domain event tagged with the active vault epoch and mutation source without cloning.
     fn emit_event(&mut self, event: CoreEvent) {
-        let _ = self
-            .events
-            .emit(self.session.vault_epoch(), self.active_source, event);
+        self.events
+            .emit_and_notify(self.session.vault_epoch(), self.active_source, event);
     }
 
     /// Borrows the open vault service or returns [`CoreError::VaultNotOpen`].

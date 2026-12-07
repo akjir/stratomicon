@@ -24,8 +24,10 @@ impl CoreBridge {
         request_dto: CreateEntityRequestDto,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
         let request = request_dto.try_into_core()?;
-        let mut core = self.lock_core()?;
-        let detail = core.with_mutation_source(self.source, |api| api.create_entity(&request))?;
+        let detail = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| api.create_entity(&request))?
+        };
         Ok(EntityDetailDto::from(detail))
     }
 
@@ -45,8 +47,10 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, the entity is missing, or deletion fails.
     pub fn delete_entity(&self, entity_id: &str) -> Result<IndexStatsDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let stats = core.with_mutation_source(self.source, |api| api.delete_entity(entity_id))?;
+        let stats = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| api.delete_entity(entity_id))?
+        };
         Ok(IndexStatsDto::from(stats))
     }
 
@@ -60,10 +64,12 @@ impl CoreBridge {
         relative_path: &str,
         recursive: bool,
     ) -> Result<DeletedFolderDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let deleted = core.with_mutation_source(self.source, |api| {
-            api.delete_folder(relative_path, recursive)
-        })?;
+        let deleted = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.delete_folder(relative_path, recursive)
+            })?
+        };
         Ok(DeletedFolderDto::from(deleted))
     }
 
@@ -83,8 +89,10 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or the entity cannot be loaded.
     pub fn get_entity(&self, entity_id: &str) -> Result<EntityDetailDto, CoreBridgeError> {
-        let core = self.lock_core()?;
-        let detail = core.get_entity(entity_id)?;
+        let detail = {
+            let core = self.lock_core()?;
+            core.get_entity(entity_id)?
+        };
         Ok(EntityDetailDto::from(detail))
     }
 
@@ -98,8 +106,10 @@ impl CoreBridge {
         filter_dto: EntityFilterDto,
     ) -> Result<Vec<EntitySummaryDto>, CoreBridgeError> {
         let filter = EntityFilter::from(filter_dto);
-        let core = self.lock_core()?;
-        let summaries = core.list_entities(&filter)?;
+        let summaries = {
+            let core = self.lock_core()?;
+            core.list_entities(&filter)?
+        };
         Ok(summaries.into_iter().map(EntitySummaryDto::from).collect())
     }
 
@@ -123,10 +133,12 @@ impl CoreBridge {
         entity_id: &str,
         new_relative_path: &str,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let detail = core.with_mutation_source(self.source, |api| {
-            api.move_entity(entity_id, new_relative_path)
-        })?;
+        let detail = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.move_entity(entity_id, new_relative_path)
+            })?
+        };
         Ok(EntityDetailDto::from(detail))
     }
 
@@ -140,10 +152,12 @@ impl CoreBridge {
         old_relative_path: &str,
         new_relative_path: &str,
     ) -> Result<RenamedFolderDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let moved = core.with_mutation_source(self.source, |api| {
-            api.move_folder(old_relative_path, new_relative_path)
-        })?;
+        let moved = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.move_folder(old_relative_path, new_relative_path)
+            })?
+        };
         Ok(RenamedFolderDto::from(moved))
     }
 
@@ -158,10 +172,12 @@ impl CoreBridge {
         relative_path: &str,
         recursive: bool,
     ) -> Result<DeletedFolderDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let deleted = core.with_mutation_source(self.source, |api| {
-            api.plugin_delete_folder(plugin_id, relative_path, recursive)
-        })?;
+        let deleted = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.plugin_delete_folder(plugin_id, relative_path, recursive)
+            })?
+        };
         Ok(DeletedFolderDto::from(deleted))
     }
 
@@ -176,10 +192,12 @@ impl CoreBridge {
         old_relative_path: &str,
         new_relative_path: &str,
     ) -> Result<RenamedFolderDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let moved = core.with_mutation_source(self.source, |api| {
-            api.plugin_move_folder(plugin_id, old_relative_path, new_relative_path)
-        })?;
+        let moved = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.plugin_move_folder(plugin_id, old_relative_path, new_relative_path)
+            })?
+        };
         Ok(RenamedFolderDto::from(moved))
     }
 
@@ -194,10 +212,12 @@ impl CoreBridge {
         old_relative_path: &str,
         new_name: &str,
     ) -> Result<RenamedFolderDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let renamed = core.with_mutation_source(self.source, |api| {
-            api.plugin_rename_folder(plugin_id, old_relative_path, new_name)
-        })?;
+        let renamed = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.plugin_rename_folder(plugin_id, old_relative_path, new_name)
+            })?
+        };
         Ok(RenamedFolderDto::from(renamed))
     }
 
@@ -207,8 +227,10 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or rebuilding fails.
     pub fn rebuild_index(&self) -> Result<IndexStatsDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let stats = core.with_mutation_source(self.source, CoreApi::rebuild_index)?;
+        let stats = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, CoreApi::rebuild_index)?
+        };
         Ok(IndexStatsDto::from(stats))
     }
 
@@ -222,10 +244,12 @@ impl CoreBridge {
         old_relative_path: &str,
         new_name: &str,
     ) -> Result<RenamedFolderDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let renamed = core.with_mutation_source(self.source, |api| {
-            api.rename_folder(old_relative_path, new_name)
-        })?;
+        let renamed = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.rename_folder(old_relative_path, new_name)
+            })?
+        };
         Ok(RenamedFolderDto::from(renamed))
     }
 
@@ -236,8 +260,10 @@ impl CoreBridge {
     /// Returns [`CoreBridgeError`] when validation, reconciliation, or persistence fails.
     pub fn save_entity(&self, file_dto: NomFileDto) -> Result<EntityDetailDto, CoreBridgeError> {
         let file = file_dto.try_into_core()?;
-        let mut core = self.lock_core()?;
-        let detail = core.with_mutation_source(self.source, |api| api.save_entity(&file))?;
+        let detail = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| api.save_entity(&file))?
+        };
         Ok(EntityDetailDto::from(detail))
     }
 
@@ -251,9 +277,10 @@ impl CoreBridge {
         entity_id: &str,
         raw_source: &str,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let detail =
-            core.with_mutation_source(self.source, |api| api.save_raw_nom(entity_id, raw_source))?;
+        let detail = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| api.save_raw_nom(entity_id, raw_source))?
+        };
         Ok(EntityDetailDto::from(detail))
     }
 
@@ -267,10 +294,12 @@ impl CoreBridge {
         relative_path: &str,
         raw_source: &str,
     ) -> Result<RawNomSaveResultDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let result = core.with_mutation_source(self.source, |api| {
-            api.save_raw_nom_file(relative_path, raw_source)
-        })?;
+        let result = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.save_raw_nom_file(relative_path, raw_source)
+            })?
+        };
         Ok(RawNomSaveResultDto::from(result))
     }
 
@@ -284,8 +313,10 @@ impl CoreBridge {
         relative_path: Option<&str>,
         raw_source: &str,
     ) -> Result<RawNomValidationDto, CoreBridgeError> {
-        let core = self.lock_core()?;
-        let diagnostic = core.validate_raw_nom(relative_path, raw_source)?;
+        let diagnostic = {
+            let core = self.lock_core()?;
+            core.validate_raw_nom(relative_path, raw_source)?
+        };
         Ok(RawNomValidationDto::from(diagnostic))
     }
 }

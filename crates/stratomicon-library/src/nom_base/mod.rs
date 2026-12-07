@@ -13,4 +13,4 @@ pub use crate::nom_base::model::{
     NomBaseError, NomBaseErrorCode, SourceSpan, NOM_BASE_VERSION,
 };
 pub use crate::nom_base::parser::{parse_nom_base, parse_nom_base_str};
-pub use crate::nom_base::serializer::serialize_nom_base;
+pub use crate::nom_base::serializer::{serialize_nom_base, serialize_nom_base_with_indent};

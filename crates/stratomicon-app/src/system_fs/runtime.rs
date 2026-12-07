@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Off-lock desktop System-FS job cancellation and coalesced OS directory watcher runtime.
+
+use std::collections::BTreeMap;
+#[cfg(not(target_os = "android"))]
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_os = "android"))]
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "android"))]
+use std::thread;
+#[cfg(not(target_os = "android"))]
+use std::time::{Duration, Instant};
+
+#[cfg(not(target_os = "android"))]
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use stratomicon_core::CoreApi;
+use stratomicon_library::is_forbidden_control_or_bidi;
+
+use crate::error::IpcError;
+
+#[cfg(not(target_os = "android"))]
+use super::shared::validate_system_path;
+
+/// Maximum active OS directory watchers registered simultaneously.
+#[cfg(not(target_os = "android"))]
+const MAX_ACTIVE_WATCHES: usize = 64;
+
+/// Maximum deduplicated watcher events buffered in a single coalesced flush batch.
+#[cfg(not(target_os = "android"))]
+const MAX_COALESCED_WATCH_BATCH: usize = 256;
+
+/// Maximum concurrent tracked cancelable jobs in [`SystemFsRuntime`].
+const MAX_CONCURRENT_JOBS: usize = 64;
+
+/// Maximum UTF-8 byte length permitted for a caller-supplied job identifier.
+const MAX_JOB_ID_BYTES: usize = 128;
+
+/// Coalescing window batching bursty OS `notify` callbacks before locking `CoreApi`.
+#[cfg(not(target_os = "android"))]
+const WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(40);
+
+/// Bounded channel capacity decoupling raw OS `notify` callbacks from the coalescer thread.
+#[cfg(not(target_os = "android"))]
+const WATCH_EVENT_QUEUE_CAPACITY: usize = 1_024;
+
+/// Active RAII lease keeping a cancelable job registered until the blocking task finishes.
+pub struct JobLease {
+    cancel_flag: Arc<AtomicBool>,
+    job_id: String,
+    runtime: Arc<SystemFsRuntime>,
+}
+
+impl JobLease {
+    /// Returns the shared cancellation flag checked by long-running filesystem tasks.
+    #[must_use]
+    pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
+        &self.cancel_flag
+    }
+}
+
+impl Drop for JobLease {
+    fn drop(&mut self) {
+        self.runtime.unregister_job(&self.job_id);
+    }
+}
+
+/// Off-lock runtime managing cancelable desktop System-FS jobs and active OS directory watches.
+pub struct SystemFsRuntime {
+    job_counter: AtomicU64,
+    jobs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    #[cfg(not(target_os = "android"))]
+    watch_counter: AtomicU64,
+    #[cfg(not(target_os = "android"))]
+    watch_event_sender: Mutex<Option<SyncSender<PendingWatchEvent>>>,
+    #[cfg(not(target_os = "android"))]
+    watches: Mutex<BTreeMap<String, ActiveWatch>>,
+}
+
+impl SystemFsRuntime {
+    /// Creates an empty desktop System-FS job and watcher runtime.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            job_counter: AtomicU64::new(1),
+            jobs: Mutex::new(BTreeMap::new()),
+            #[cfg(not(target_os = "android"))]
+            watch_counter: AtomicU64::new(1),
+            #[cfg(not(target_os = "android"))]
+            watch_event_sender: Mutex::new(None),
+            #[cfg(not(target_os = "android"))]
+            watches: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Signals cancellation for an active job identifier, returning true if the job existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::StateUnavailable`] if the job registry lock is poisoned.
+    pub fn cancel_job(&self, raw_job_id: &str) -> Result<bool, IpcError> {
+        let Some(job_id) = validate_job_id(Some(raw_job_id))? else {
+            return Err(IpcError::SystemFsInvalidPath);
+        };
+        let jobs = self.jobs.lock().map_err(|_| IpcError::StateUnavailable)?;
+        let Some(flag) = jobs.get(&job_id) else {
+            return Ok(false);
+        };
+        flag.store(true, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    /// Registers a cancelable job and returns an RAII [`JobLease`] that unregisters it on drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when the job ID is invalid, duplicate, or concurrency capacity is full.
+    pub fn register_job(
+        self: &Arc<Self>,
+        requested_id: Option<&str>,
+    ) -> Result<JobLease, IpcError> {
+        let custom_id = validate_job_id(requested_id)?;
+        let mut jobs = self.jobs.lock().map_err(|_| IpcError::StateUnavailable)?;
+        if jobs.len() >= MAX_CONCURRENT_JOBS {
+            return Err(IpcError::SystemFsOperationFailed);
+        }
+        let job_id = if let Some(explicit) = custom_id {
+            if jobs.contains_key(&explicit) {
+                return Err(IpcError::SystemFsConflict);
+            }
+            explicit
+        } else {
+            let sequence = self.job_counter.fetch_add(1, Ordering::Relaxed);
+            format!("sysfs-job-{sequence}")
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        jobs.insert(job_id.clone(), Arc::clone(&cancel_flag));
+        Ok(JobLease {
+            cancel_flag,
+            job_id,
+            runtime: Arc::clone(self),
+        })
+    }
+
+    /// Stops and removes all directory watchers currently registered for `plugin_id`.
+    pub fn unwatch_all_for_plugin(&self, plugin_id: &str) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let removed = {
+                let Ok(mut watches) = self.watches.lock() else {
+                    return;
+                };
+                let keys_to_remove: Vec<String> = watches
+                    .iter()
+                    .filter(|(_, active)| active.plugin_id == plugin_id)
+                    .map(|(watch_id, _)| watch_id.clone())
+                    .collect();
+                let mut detached = Vec::with_capacity(keys_to_remove.len());
+                for key in keys_to_remove {
+                    if let Some(entry) = watches.remove(&key) {
+                        detached.push(entry);
+                    }
+                }
+                detached
+            };
+            drop(removed);
+        }
+        #[cfg(target_os = "android")]
+        let _ = plugin_id;
+    }
+
+    /// Stops and removes all directory watchers owned by any plugin in `plugin_ids` under one lock.
+    pub fn unwatch_all_for_plugins(&self, plugin_ids: &[String]) {
+        #[cfg(not(target_os = "android"))]
+        {
+            if plugin_ids.is_empty() {
+                return;
+            }
+            let target_ids: BTreeSet<&str> = plugin_ids.iter().map(String::as_str).collect();
+            let removed = {
+                let Ok(mut watches) = self.watches.lock() else {
+                    return;
+                };
+                let keys_to_remove: Vec<String> = watches
+                    .iter()
+                    .filter(|(_, active)| target_ids.contains(active.plugin_id.as_str()))
+                    .map(|(watch_id, _)| watch_id.clone())
+                    .collect();
+                let mut detached = Vec::with_capacity(keys_to_remove.len());
+                for key in keys_to_remove {
+                    if let Some(entry) = watches.remove(&key) {
+                        detached.push(entry);
+                    }
+                }
+                detached
+            };
+            drop(removed);
+        }
+        #[cfg(target_os = "android")]
+        let _ = plugin_ids;
+    }
+
+    /// Stops and removes one watcher belonging to `plugin_id`, returning true if it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on Android or if the watcher registry lock is poisoned.
+    #[cfg(not(target_os = "android"))]
+    pub fn unwatch_directory(&self, plugin_id: &str, watch_id: &str) -> Result<bool, IpcError> {
+        let trimmed = watch_id.trim();
+        if trimmed.is_empty() || trimmed.chars().any(is_forbidden_control_or_bidi) {
+            return Err(IpcError::SystemFsInvalidPath);
+        }
+        let removed = {
+            let mut watches = self
+                .watches
+                .lock()
+                .map_err(|_| IpcError::StateUnavailable)?;
+            let owned = watches
+                .get(trimmed)
+                .is_some_and(|active| active.plugin_id == plugin_id);
+            if owned {
+                watches.remove(trimmed)
+            } else {
+                None
+            }
+        };
+        let existed = removed.is_some();
+        drop(removed);
+        Ok(existed)
+    }
+
+    /// Mobile stub rejecting OS directory watch removal on Android.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`IpcError::SystemFsUnavailable`].
+    #[cfg(target_os = "android")]
+    pub fn unwatch_directory(&self, _plugin_id: &str, _watch_id: &str) -> Result<bool, IpcError> {
+        Err(IpcError::SystemFsUnavailable)
+    }
+
+    /// Starts a non-recursive OS directory watcher forwarding coalesced events into `CoreApi`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when `raw_path` is invalid, missing, not a directory, at capacity, or OS watch fails.
+    #[cfg(not(target_os = "android"))]
+    pub fn watch_directory(
+        &self,
+        plugin_id: &str,
+        raw_path: &str,
+        core: Arc<Mutex<CoreApi>>,
+    ) -> Result<String, IpcError> {
+        let directory = validate_system_path(raw_path)?;
+        if !directory.is_dir() {
+            return Err(IpcError::SystemFsNotFound);
+        }
+        {
+            let watch_registry = self
+                .watches
+                .lock()
+                .map_err(|_| IpcError::StateUnavailable)?;
+            if watch_registry.len() >= MAX_ACTIVE_WATCHES {
+                return Err(IpcError::SystemFsOperationFailed);
+            }
+        }
+
+        let event_sender = self.ensure_watch_event_sender()?;
+        let sequence = self.watch_counter.fetch_add(1, Ordering::Relaxed);
+        let watch_id = format!("sysfs-watch-{sequence}");
+        let emit_watch_id = watch_id.clone();
+        let fallback_path = directory.to_string_lossy().into_owned();
+
+        let mut watcher =
+            notify::recommended_watcher(move |event_result: notify::Result<Event>| {
+                if let Ok(event) = event_result {
+                    enqueue_notify_event(
+                        &event_sender,
+                        &core,
+                        &emit_watch_id,
+                        &fallback_path,
+                        &event,
+                    );
+                }
+            })
+            .map_err(|_| IpcError::SystemFsOperationFailed)?;
+        watcher
+            .watch(&directory, RecursiveMode::NonRecursive)
+            .map_err(|_| IpcError::SystemFsOperationFailed)?;
+
+        let inserted = {
+            let mut watch_registry = self
+                .watches
+                .lock()
+                .map_err(|_| IpcError::StateUnavailable)?;
+            if watch_registry.len() >= MAX_ACTIVE_WATCHES {
+                Err(watcher)
+            } else {
+                watch_registry.insert(
+                    watch_id.clone(),
+                    ActiveWatch {
+                        plugin_id: plugin_id.to_owned(),
+                        _watcher: watcher,
+                    },
+                );
+                Ok(())
+            }
+        };
+        if let Err(excess_watcher) = inserted {
+            drop(excess_watcher);
+            return Err(IpcError::SystemFsOperationFailed);
+        }
+        Ok(watch_id)
+    }
+
+    /// Mobile stub rejecting OS directory watching on Android.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`IpcError::SystemFsUnavailable`].
+    #[cfg(target_os = "android")]
+    pub fn watch_directory(
+        &self,
+        _plugin_id: &str,
+        _raw_path: &str,
+        _core: Arc<Mutex<CoreApi>>,
+    ) -> Result<String, IpcError> {
+        Err(IpcError::SystemFsUnavailable)
+    }
+
+    /// Lazily spawns the bounded watcher coalescer thread and returns a cloned sender handle.
+    #[cfg(not(target_os = "android"))]
+    fn ensure_watch_event_sender(&self) -> Result<SyncSender<PendingWatchEvent>, IpcError> {
+        let mut guard = self
+            .watch_event_sender
+            .lock()
+            .map_err(|_| IpcError::StateUnavailable)?;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
+        let (sender, receiver) = mpsc::sync_channel(WATCH_EVENT_QUEUE_CAPACITY);
+        thread::Builder::new()
+            .name("stratomicon-watch-coalescer".to_owned())
+            .spawn(move || run_watch_event_coalescer(&receiver))
+            .map_err(|_| IpcError::SystemFsOperationFailed)?;
+        *guard = Some(sender.clone());
+        Ok(sender)
+    }
+
+    /// Removes a finished job identifier from the active cancellation map.
+    fn unregister_job(&self, job_id: &str) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.remove(job_id);
+        }
+    }
+}
+
+impl Default for SystemFsRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Active OS directory watcher entry owned by a single plugin.
+#[cfg(not(target_os = "android"))]
+struct ActiveWatch {
+    plugin_id: String,
+    _watcher: RecommendedWatcher,
+}
+
+/// Coalesced watcher records grouped for emission against a single shared [`CoreApi`].
+#[cfg(not(target_os = "android"))]
+struct CoalescedCoreWatchGroup {
+    core: Arc<Mutex<CoreApi>>,
+    events: Vec<WatchEmitRecord>,
+}
+
+/// Normalized `notify` event queued for coalesced delivery into `CoreApi`.
+#[cfg(not(target_os = "android"))]
+struct PendingWatchEvent {
+    change_kind: &'static str,
+    core: Arc<Mutex<CoreApi>>,
+    path: String,
+    watch_id: String,
+}
+
+/// Deduplicated watcher record ready to emit into `CoreApi::emit_system_fs_changed`.
+#[cfg(not(target_os = "android"))]
+struct WatchEmitRecord {
+    change_kind: &'static str,
+    path: String,
+    watch_id: String,
+}
+
+/// Drains additional watcher events within [`WATCH_DEBOUNCE_WINDOW`] into `batch`.
+#[cfg(not(target_os = "android"))]
+fn collect_coalesced_watch_events(
+    receiver: &Receiver<PendingWatchEvent>,
+    batch: &mut BTreeMap<(String, &'static str, String), Arc<Mutex<CoreApi>>>,
+) {
+    let deadline = Instant::now() + WATCH_DEBOUNCE_WINDOW;
+    while batch.len() < MAX_COALESCED_WATCH_BATCH {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(event) => insert_pending_watch_event(batch, event),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// Acquires `core` once and emits every deduplicated watch event in `events`.
+#[cfg(not(target_os = "android"))]
+fn emit_watch_event_batch(core: &Arc<Mutex<CoreApi>>, events: Vec<WatchEmitRecord>) {
+    let Ok(mut guard) = core.lock() else {
+        return;
+    };
+    for record in events {
+        guard.emit_system_fs_changed(record.watch_id, record.path, record.change_kind.to_owned());
+    }
+}
+
+/// Enqueues a translated `notify` event onto the bounded coalescer channel without locking `CoreApi`.
+#[cfg(not(target_os = "android"))]
+fn enqueue_notify_event(
+    sender: &SyncSender<PendingWatchEvent>,
+    core: &Arc<Mutex<CoreApi>>,
+    watch_id: &str,
+    fallback_path: &str,
+    event: &Event,
+) {
+    let Some(change_kind) = map_notify_event_kind(event.kind) else {
+        return;
+    };
+    let target_path = event.paths.first().map_or_else(
+        || fallback_path.to_owned(),
+        |path| path.to_string_lossy().into_owned(),
+    );
+    let _ = sender.try_send(PendingWatchEvent {
+        change_kind,
+        core: Arc::clone(core),
+        path: target_path,
+        watch_id: watch_id.to_owned(),
+    });
+}
+
+/// Groups deduplicated watcher events by `CoreApi` instance and flushes each group under one lock.
+#[cfg(not(target_os = "android"))]
+fn flush_coalesced_watch_events(
+    batch: &mut BTreeMap<(String, &'static str, String), Arc<Mutex<CoreApi>>>,
+) {
+    let drained = std::mem::take(batch);
+    let mut grouped: Vec<CoalescedCoreWatchGroup> = Vec::new();
+    for ((watch_id, change_kind, path), core) in drained {
+        let record = WatchEmitRecord {
+            change_kind,
+            path,
+            watch_id,
+        };
+        if let Some(group) = grouped
+            .iter_mut()
+            .find(|existing| Arc::ptr_eq(&existing.core, &core))
+        {
+            group.events.push(record);
+        } else {
+            grouped.push(CoalescedCoreWatchGroup {
+                core,
+                events: vec![record],
+            });
+        }
+    }
+    for group in grouped {
+        emit_watch_event_batch(&group.core, group.events);
+    }
+}
+
+/// Inserts one pending watch event into the deduplicated coalescing batch map.
+#[cfg(not(target_os = "android"))]
+fn insert_pending_watch_event(
+    batch: &mut BTreeMap<(String, &'static str, String), Arc<Mutex<CoreApi>>>,
+    event: PendingWatchEvent,
+) {
+    batch.insert((event.watch_id, event.change_kind, event.path), event.core);
+}
+
+/// Translates `notify::EventKind` into canonical `core:fs:changed` change-kind tokens.
+#[cfg(not(target_os = "android"))]
+const fn map_notify_event_kind(kind: EventKind) -> Option<&'static str> {
+    match kind {
+        EventKind::Create(_) => Some("created"),
+        EventKind::Modify(_) => Some("modified"),
+        EventKind::Remove(_) => Some("deleted"),
+        EventKind::Any | EventKind::Other => Some("changed"),
+        EventKind::Access(_) => None,
+    }
+}
+
+/// Runs the background watcher coalescer loop until all runtime senders drop.
+#[cfg(not(target_os = "android"))]
+fn run_watch_event_coalescer(receiver: &Receiver<PendingWatchEvent>) {
+    let mut batch: BTreeMap<(String, &'static str, String), Arc<Mutex<CoreApi>>> = BTreeMap::new();
+    while let Ok(first_event) = receiver.recv() {
+        insert_pending_watch_event(&mut batch, first_event);
+        collect_coalesced_watch_events(receiver, &mut batch);
+        flush_coalesced_watch_events(&mut batch);
+    }
+}
+
+/// Validates an optional caller-supplied job identifier.
+///
+/// # Errors
+///
+/// Returns [`IpcError::SystemFsInvalidPath`] when `raw` exceeds bounds or contains control characters.
+fn validate_job_id(raw: Option<&str>) -> Result<Option<String>, IpcError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_JOB_ID_BYTES
+        || trimmed.contains('\0')
+        || trimmed.chars().any(is_forbidden_control_or_bidi)
+    {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    Ok(Some(trimmed.to_owned()))
+}

@@ -15,6 +15,60 @@ use crate::registry::{
     BlockRule, CompiledRulesetMeta, EntityRule, SubBlockRule, SubBlockRuleParts,
 };
 
+/// Bitflag indicating `description` was encountered in a `ruleset` header.
+pub(super) const SEEN_HEADER_DESCRIPTION: u16 = 1 << 0;
+
+/// Bitflag indicating `namespace` was encountered in a `ruleset` header.
+pub(super) const SEEN_HEADER_NAMESPACE: u16 = 1 << 1;
+
+/// Bitflag indicating `ruleset_spec` was encountered in a `ruleset` header.
+pub(super) const SEEN_HEADER_RULESET_SPEC: u16 = 1 << 2;
+
+/// Bitflag indicating `version` was encountered in a `ruleset` header.
+pub(super) const SEEN_HEADER_VERSION: u16 = 1 << 3;
+
+/// Bitflag indicating `applies_to` was encountered on a `block_rule`.
+pub(super) const SEEN_RULE_APPLIES_TO: u16 = 1 << 0;
+
+/// Bitflag indicating `blocks` was encountered on an `entity_rule`.
+pub(super) const SEEN_RULE_BLOCKS: u16 = 1 << 1;
+
+/// Bitflag indicating `description` was encountered on a Top-Level Rule Block.
+pub(super) const SEEN_RULE_DESCRIPTION: u16 = 1 << 2;
+
+/// Bitflag indicating `directive` was encountered on a Top-Level Rule Block.
+pub(super) const SEEN_RULE_DIRECTIVE: u16 = 1 << 3;
+
+/// Bitflag indicating `max_blocks` was encountered on an `entity_rule`.
+pub(super) const SEEN_RULE_MAX_BLOCKS: u16 = 1 << 4;
+
+/// Bitflag indicating `max_stmts` was encountered on a Top-Level Rule Block.
+pub(super) const SEEN_RULE_MAX_STMTS: u16 = 1 << 5;
+
+/// Bitflag indicating `parent` was encountered on a `sub_block_rule`.
+pub(super) const SEEN_RULE_PARENT: u16 = 1 << 6;
+
+/// Bitflag indicating `sub_blocks` was encountered on a `block_rule` or `sub_block_rule`.
+pub(super) const SEEN_RULE_SUB_BLOCKS: u16 = 1 << 7;
+
+/// Bitflag indicating `unknown_blocks` was encountered on an `entity_rule`.
+pub(super) const SEEN_RULE_UNKNOWN_BLOCKS: u16 = 1 << 8;
+
+/// Bitflag indicating `unknown_fields` was encountered on a Top-Level Rule Block.
+pub(super) const SEEN_RULE_UNKNOWN_FIELDS: u16 = 1 << 9;
+
+/// Bitflag indicating `unknown_sub_blocks` was encountered on a `block_rule` or `sub_block_rule`.
+pub(super) const SEEN_RULE_UNKNOWN_SUB_BLOCKS: u16 = 1 << 10;
+
+/// Total distinct singleton `SEEN_HEADER_*` bitflags tracked in `u16`.
+const SEEN_HEADER_FLAG_COUNT: u32 = 4;
+
+/// Total distinct singleton `SEEN_RULE_*` bitflags tracked in `u16`.
+const SEEN_RULE_FLAG_COUNT: u32 = 11;
+
+const _: () = assert!(SEEN_HEADER_FLAG_COUNT <= u16::BITS);
+const _: () = assert!(SEEN_RULE_FLAG_COUNT <= u16::BITS);
+
 /// Intermediate parsed rule entry retaining source spans for Stage 5 and Stage 6 diagnostics.
 pub(crate) struct ParsedRuleEntry {
     /// Compiled rule payload.
@@ -62,15 +116,15 @@ impl PendingSubBlockRule {
 
 /// Entity-specific direct fields (`blocks`, `allow_block`, `unknown_blocks`, `max_blocks`).
 #[derive(Default)]
-pub(super) struct EntityBlockFields {
+pub(super) struct EntityBlockFields<'a> {
     /// Explicit `allow_block` references in declaration order.
     pub(super) allow_blocks: Vec<BlockRefBound>,
     /// Declared Top-Level Block openness mode (`open` or `closed`).
     pub(super) blocks_mode: Option<BlocksMode>,
     /// Optional tightened live block count limit.
     pub(super) max_blocks: Option<usize>,
-    /// Deduplication set for `allow_block` directives.
-    pub(super) seen_allow_blocks: BTreeSet<String>,
+    /// Borrowed deduplication set for `allow_block` directives.
+    pub(super) seen_allow_blocks: BTreeSet<&'a str>,
     /// Optional unknown Top-Level Block policy with declaration span.
     pub(super) unknown_blocks: Option<(UnknownMemberPolicy, SourceSpan)>,
 }
@@ -84,10 +138,26 @@ pub(super) struct ParsedHeader {
     pub(super) namespace: Option<String>,
     /// Verified trust origin (`Core` or `External`).
     pub(super) origin: Option<RulesetOrigin>,
-    /// Singleton header field names already encountered.
-    pub(super) seen: BTreeSet<&'static str>,
     /// Declared strict `SemVer` 2.0.0 ruleset version.
     pub(super) version: Option<String>,
+    seen_flags: u16,
+}
+
+impl ParsedHeader {
+    /// Returns true when the given `SEEN_HEADER_*` bitflag was already encountered.
+    #[must_use]
+    pub(super) const fn has_seen(&self, flag: u16) -> bool {
+        (self.seen_flags & flag) != 0
+    }
+
+    /// Marks `flag` as seen and returns `true` when it was not previously set.
+    pub(super) fn mark_seen(&mut self, flag: u16) -> bool {
+        if (self.seen_flags & flag) != 0 {
+            return false;
+        }
+        self.seen_flags |= flag;
+        true
+    }
 }
 
 /// Parsed common direct fields shared by `entity_rule`, `block_rule`, and `sub_block_rule`.
@@ -99,23 +169,39 @@ pub(super) struct RuleCommonFields {
     pub(super) directive: Option<String>,
     /// Optional tightened statement count bound.
     pub(super) max_stmts: Option<usize>,
-    /// Singleton field names already encountered on this rule block.
-    pub(super) seen: BTreeSet<&'static str>,
     /// Effective policy for unmatched direct Fields.
     pub(super) unknown_fields: UnknownMemberPolicy,
+    seen_flags: u16,
+}
+
+impl RuleCommonFields {
+    /// Returns true when the given `SEEN_RULE_*` bitflag was already encountered.
+    #[must_use]
+    pub(super) const fn has_seen(&self, flag: u16) -> bool {
+        (self.seen_flags & flag) != 0
+    }
+
+    /// Marks `flag` as seen and returns `true` when it was not previously set.
+    pub(super) fn mark_seen(&mut self, flag: u16) -> bool {
+        if (self.seen_flags & flag) != 0 {
+            return false;
+        }
+        self.seen_flags |= flag;
+        true
+    }
 }
 
 /// Parsed child `field` / `any_field` container shared across all three rule kinds.
 #[derive(Default)]
-pub(super) struct RuleFieldContainer {
+pub(super) struct RuleFieldContainer<'a> {
     /// Optional wildcard `any_field` rule.
     pub(super) any_field: Option<WildcardFieldRule>,
     /// Named `field` rules in declaration order.
     pub(super) fields: Vec<FieldRule>,
     /// True once an `any_field` sub-block has been seen.
     pub(super) seen_any_field: bool,
-    /// Deduplication set for sibling named `field` names.
-    pub(super) seen_field_names: BTreeSet<String>,
+    /// Borrowed deduplication set for sibling named `field` names.
+    pub(super) seen_field_names: BTreeSet<&'a str>,
 }
 
 /// Shared context passed while scanning one `ruleset` file.
@@ -130,9 +216,9 @@ pub(super) struct RulesetContext<'a> {
 
 /// Shared sub-block containment fields (`sub_blocks`, `sub_block`, `unknown_sub_blocks`).
 #[derive(Default)]
-pub(super) struct SubBlockContainerFields {
-    /// Deduplication set for `sub_block` directives.
-    pub(super) seen_refs: BTreeSet<String>,
+pub(super) struct SubBlockContainerFields<'a> {
+    /// Borrowed deduplication set for `sub_block` directives.
+    pub(super) seen_refs: BTreeSet<&'a str>,
     /// Explicit `sub_block` references in declaration order.
     pub(super) sub_block_refs: Vec<BlockRefBound>,
     /// Declared nested sub-block openness mode (`open` or `closed`).
@@ -141,7 +227,7 @@ pub(super) struct SubBlockContainerFields {
     pub(super) unknown_sub_blocks: Option<(UnknownMemberPolicy, SourceSpan)>,
 }
 
-impl SubBlockContainerFields {
+impl SubBlockContainerFields<'_> {
     /// Validates `unknown_sub_blocks` compatibility with effective `sub_blocks` mode.
     pub(super) fn finish(
         self,

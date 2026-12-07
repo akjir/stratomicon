@@ -3,8 +3,6 @@
 
 //! Entity-blind `.nom` entity, folder, and disposable `SQLite` index operations on [`CoreApi`].
 
-use std::collections::BTreeMap;
-
 use stratomicon_plugin::PluginPermission;
 
 use crate::api::CoreApi;
@@ -36,18 +34,17 @@ impl CoreApi {
             let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
             vault.create_entity(request, &self.rulesets, tab_width, retention_days)?
         };
-        let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), detail.file.entity.id.clone());
-        fields.insert("path".to_owned(), detail.relative_path.clone());
-        fields.insert("directive".to_owned(), detail.file.entity.directive.clone());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
             "entity.create",
-            &fields,
             None,
+            |fields| {
+                fields.insert("id".to_owned(), detail.file.entity.id.clone());
+                fields.insert("path".to_owned(), detail.relative_path.clone());
+                fields.insert("directive".to_owned(), detail.file.entity.directive.clone());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::EntityCreated {
             entity_directive: detail.file.entity.directive.clone(),
             entity_id: detail.file.entity.id.clone(),
@@ -66,16 +63,15 @@ impl CoreApi {
         let folders = self
             .vault_mut()?
             .create_folder(normalized_folder.as_str())?;
-        let mut fields = BTreeMap::new();
-        fields.insert("path".to_owned(), normalized_folder.as_str().to_owned());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
             "folder.create",
-            &fields,
             None,
+            |fields| {
+                fields.insert("path".to_owned(), normalized_folder.as_str().to_owned());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::FolderCreated {
             relative_path: normalized_folder.as_str().to_owned(),
         });
@@ -88,27 +84,54 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when no vault is open, the entity is missing, or deletion fails.
     pub fn delete_entity(&mut self, entity_id: &str) -> Result<IndexStats, CoreError> {
-        let relative_path = self
-            .vault()?
-            .find_relative_path(entity_id)?
-            .ok_or(CoreError::EntityNotFound)?;
-        let stats = self.vault_mut()?.delete_entity(entity_id)?;
-        let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), entity_id.to_owned());
-        fields.insert("entities".to_owned(), stats.entity_count.to_string());
-        let recorded = self.logger.record(
+        let (relative_path, stats) = self.vault_mut()?.delete_entity(entity_id)?;
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
             "entity.delete",
-            &fields,
             None,
+            |fields| {
+                fields.insert("id".to_owned(), entity_id.to_owned());
+                fields.insert("entities".to_owned(), stats.entity_count.to_string());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::EntityDeleted {
             entity_id: entity_id.to_owned(),
             relative_path,
         });
         Ok(stats)
+    }
+
+    /// Deletes a folder inside the open vault (`recursive = false` requires empty), cleans up indexed
+    /// descendant `.nom` entities, and emits [`CoreEvent::FolderDeleted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the folder is invalid, missing, non-empty (when `!recursive`), or fails.
+    pub fn delete_folder(
+        &mut self,
+        relative_path: &str,
+        recursive: bool,
+    ) -> Result<DeletedFolder, CoreError> {
+        let deleted = self.vault_mut()?.delete_folder(relative_path, recursive)?;
+        self.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "folder.delete",
+            None,
+            |fields| {
+                fields.insert("path".to_owned(), deleted.relative_path.clone());
+                fields.insert("recursive".to_owned(), recursive.to_string());
+                fields.insert(
+                    "deleted_entities".to_owned(),
+                    deleted.deleted_entity_count.to_string(),
+                );
+            },
+        );
+        self.emit_event(CoreEvent::FolderDeleted {
+            relative_path: deleted.relative_path.clone(),
+        });
+        Ok(deleted)
     }
 
     /// Loads one entity together with live backlinks, outgoing links, Layer 2 validation, and stats.
@@ -148,25 +171,20 @@ impl CoreApi {
         entity_id: &str,
         new_relative_path: &str,
     ) -> Result<EntityDetail, CoreError> {
-        let old_relative_path = self
-            .vault()?
-            .find_relative_path(entity_id)?
-            .ok_or(CoreError::EntityNotFound)?;
-        let detail = {
+        let (old_relative_path, detail) = {
             let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
             vault.move_entity(entity_id, new_relative_path, &self.rulesets)?
         };
-        let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), detail.file.entity.id.clone());
-        fields.insert("path".to_owned(), detail.relative_path.clone());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
             "entity.move",
-            &fields,
             None,
+            |fields| {
+                fields.insert("id".to_owned(), detail.file.entity.id.clone());
+                fields.insert("path".to_owned(), detail.relative_path.clone());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         if old_relative_path != detail.relative_path {
             self.emit_event(CoreEvent::EntityMoved {
                 entity_id: detail.file.entity.id.clone(),
@@ -175,39 +193,6 @@ impl CoreApi {
             });
         }
         Ok(detail)
-    }
-
-    /// Deletes a folder inside the open vault (`recursive = false` requires empty), cleans up indexed
-    /// descendant `.nom` entities, and emits [`CoreEvent::FolderDeleted`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when no vault is open, the folder is invalid, missing, non-empty (when `!recursive`), or fails.
-    pub fn delete_folder(
-        &mut self,
-        relative_path: &str,
-        recursive: bool,
-    ) -> Result<DeletedFolder, CoreError> {
-        let deleted = self.vault_mut()?.delete_folder(relative_path, recursive)?;
-        let mut fields = BTreeMap::new();
-        fields.insert("path".to_owned(), deleted.relative_path.clone());
-        fields.insert("recursive".to_owned(), recursive.to_string());
-        fields.insert(
-            "deleted_entities".to_owned(),
-            deleted.deleted_entity_count.to_string(),
-        );
-        let recorded = self.logger.record(
-            LogLevel::Info,
-            &LogSource::CoreSubsystem(LogSubsystem::Core),
-            "folder.delete",
-            &fields,
-            None,
-        );
-        self.emit_log_update_if_recorded(recorded);
-        self.emit_event(CoreEvent::FolderDeleted {
-            relative_path: deleted.relative_path.clone(),
-        });
-        Ok(deleted)
     }
 
     /// Moves a folder inside the open vault to `new_relative_path`, updating nested `.nom` index
@@ -225,21 +210,20 @@ impl CoreApi {
             .vault_mut()?
             .move_folder(old_relative_path, new_relative_path)?;
         if moved.old_relative_path != moved.new_relative_path {
-            let mut fields = BTreeMap::new();
-            fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
-            fields.insert("new_path".to_owned(), moved.new_relative_path.clone());
-            fields.insert(
-                "moved_entities".to_owned(),
-                moved.moved_entity_count.to_string(),
-            );
-            let recorded = self.logger.record(
+            self.record_log_lazy(
                 LogLevel::Info,
                 &LogSource::CoreSubsystem(LogSubsystem::Core),
                 "folder.move",
-                &fields,
                 None,
+                |fields| {
+                    fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
+                    fields.insert("new_path".to_owned(), moved.new_relative_path.clone());
+                    fields.insert(
+                        "moved_entities".to_owned(),
+                        moved.moved_entity_count.to_string(),
+                    );
+                },
             );
-            self.emit_log_update_if_recorded(recorded);
             self.emit_event(CoreEvent::FolderRenamed {
                 new_relative_path: moved.new_relative_path.clone(),
                 old_relative_path: moved.old_relative_path.clone(),
@@ -296,7 +280,7 @@ impl CoreApi {
         self.rename_folder(old_relative_path, new_name)
     }
 
-    /// Deletes and rebuilds the disposable `SQLite` index from canonical `.nom` files.
+    /// Rebuilds the disposable `SQLite` index atomically from canonical `.nom` files.
     ///
     /// # Errors
     ///
@@ -306,18 +290,17 @@ impl CoreApi {
             let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
             vault.rebuild_index(&self.rulesets)?
         };
-        let mut fields = BTreeMap::new();
-        fields.insert("entities".to_owned(), stats.entity_count.to_string());
-        fields.insert("blocks".to_owned(), stats.block_count.to_string());
-        fields.insert("links".to_owned(), stats.link_count.to_string());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Index),
             "index.rebuild",
-            &fields,
             None,
+            |fields| {
+                fields.insert("entities".to_owned(), stats.entity_count.to_string());
+                fields.insert("blocks".to_owned(), stats.block_count.to_string());
+                fields.insert("links".to_owned(), stats.link_count.to_string());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::IndexRebuilt {
             stats: stats.clone(),
         });
@@ -340,21 +323,20 @@ impl CoreApi {
             .vault_mut()?
             .rename_folder(old_relative_path, new_name)?;
         if renamed.old_relative_path != renamed.new_relative_path {
-            let mut fields = BTreeMap::new();
-            fields.insert("old_path".to_owned(), renamed.old_relative_path.clone());
-            fields.insert("new_path".to_owned(), renamed.new_relative_path.clone());
-            fields.insert(
-                "moved_entities".to_owned(),
-                renamed.moved_entity_count.to_string(),
-            );
-            let recorded = self.logger.record(
+            self.record_log_lazy(
                 LogLevel::Info,
                 &LogSource::CoreSubsystem(LogSubsystem::Core),
                 "folder.rename",
-                &fields,
                 None,
+                |fields| {
+                    fields.insert("old_path".to_owned(), renamed.old_relative_path.clone());
+                    fields.insert("new_path".to_owned(), renamed.new_relative_path.clone());
+                    fields.insert(
+                        "moved_entities".to_owned(),
+                        renamed.moved_entity_count.to_string(),
+                    );
+                },
             );
-            self.emit_log_update_if_recorded(recorded);
             self.emit_event(CoreEvent::FolderRenamed {
                 new_relative_path: renamed.new_relative_path.clone(),
                 old_relative_path: renamed.old_relative_path.clone(),
@@ -376,20 +358,19 @@ impl CoreApi {
             let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
             vault.save_entity(file, &self.rulesets, tab_width, retention_days)?
         };
-        let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), detail.file.entity.id.clone());
-        fields.insert(
-            "blocks".to_owned(),
-            detail.file.entity.blocks.len().to_string(),
-        );
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
             "entity.save",
-            &fields,
             None,
+            |fields| {
+                fields.insert("id".to_owned(), detail.file.entity.id.clone());
+                fields.insert(
+                    "blocks".to_owned(),
+                    detail.file.entity.blocks.len().to_string(),
+                );
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::EntityUpdated {
             entity_id: detail.file.entity.id.clone(),
             relative_path: detail.relative_path.clone(),
@@ -413,17 +394,16 @@ impl CoreApi {
             let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
             vault.save_raw_nom(entity_id, raw_source, &self.rulesets, tab_width)?
         };
-        let mut fields = BTreeMap::new();
-        fields.insert("id".to_owned(), detail.file.entity.id.clone());
-        fields.insert("bytes".to_owned(), raw_source.len().to_string());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Nom),
             "entity.save_raw",
-            &fields,
             None,
+            |fields| {
+                fields.insert("id".to_owned(), detail.file.entity.id.clone());
+                fields.insert("bytes".to_owned(), raw_source.len().to_string());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::EntityUpdated {
             entity_id: detail.file.entity.id.clone(),
             relative_path: detail.relative_path.clone(),
@@ -454,42 +434,40 @@ impl CoreApi {
                 relative_path: saved_path,
                 ..
             } => {
-                let mut fields = BTreeMap::new();
-                fields.insert("path".to_owned(), saved_path.clone());
-                fields.insert("code".to_owned(), diagnostic.code.clone());
-                fields.insert("line".to_owned(), diagnostic.start_line.to_string());
-                fields.insert("bytes".to_owned(), raw_source.len().to_string());
-                let recorded = self.logger.record(
+                self.record_log_lazy(
                     LogLevel::Warn,
                     &LogSource::CoreSubsystem(LogSubsystem::Nom),
                     "entity.save_raw_invalid",
-                    &fields,
                     None,
+                    |fields| {
+                        fields.insert("path".to_owned(), saved_path.clone());
+                        fields.insert("code".to_owned(), diagnostic.code.clone());
+                        fields.insert("line".to_owned(), diagnostic.start_line.to_string());
+                        fields.insert("bytes".to_owned(), raw_source.len().to_string());
+                    },
                 );
-                self.emit_log_update_if_recorded(recorded);
                 self.emit_event(CoreEvent::VaultFileChanged {
                     change_kind: VaultFileChangeKind::Modified,
                     relative_path: saved_path.clone(),
                 });
             }
             RawNomSaveResult::Valid { detail } => {
-                let mut fields = BTreeMap::new();
-                fields.insert("id".to_owned(), detail.file.entity.id.clone());
-                fields.insert("path".to_owned(), detail.relative_path.clone());
-                fields.insert("bytes".to_owned(), detail.raw_nom.len().to_string());
-                fields.insert(
-                    "auto_format".to_owned(),
-                    format_options.auto_format.to_string(),
-                );
-                fields.insert("tab_width".to_owned(), format_options.tab_width.to_string());
-                let recorded = self.logger.record(
+                self.record_log_lazy(
                     LogLevel::Info,
                     &LogSource::CoreSubsystem(LogSubsystem::Nom),
                     "entity.save_raw",
-                    &fields,
                     None,
+                    |fields| {
+                        fields.insert("id".to_owned(), detail.file.entity.id.clone());
+                        fields.insert("path".to_owned(), detail.relative_path.clone());
+                        fields.insert("bytes".to_owned(), detail.raw_nom.len().to_string());
+                        fields.insert(
+                            "auto_format".to_owned(),
+                            format_options.auto_format.to_string(),
+                        );
+                        fields.insert("tab_width".to_owned(), format_options.tab_width.to_string());
+                    },
                 );
-                self.emit_log_update_if_recorded(recorded);
                 self.emit_event(CoreEvent::EntityUpdated {
                     entity_id: detail.file.entity.id.clone(),
                     relative_path: detail.relative_path.clone(),

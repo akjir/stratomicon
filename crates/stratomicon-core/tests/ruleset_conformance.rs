@@ -1633,23 +1633,24 @@ fn check_ruleset_supports_unconstrained_authoring_and_caps_errors_at_256() {
     assert!(core.ruleset_registry().is_empty());
 
     // Authoring check infers Core for `namespace core` and External for `namespace acme`.
-    assert!(core
-        .check_ruleset_nom(APPENDIX_B1_CORE_RULESET, None)
+    assert!(CoreApi::check_ruleset_nom(APPENDIX_B1_CORE_RULESET, None)
         .expect("l1")
         .is_ok());
-    assert!(core
-        .check_ruleset_nom(APPENDIX_B3_EXTERNAL_RULESET, None)
-        .expect("l1")
-        .is_ok());
+    assert!(
+        CoreApi::check_ruleset_nom(APPENDIX_B3_EXTERNAL_RULESET, None)
+            .expect("l1")
+            .is_ok()
+    );
 
     // Deleted tombstones inside a ruleset file must be accepted and ignored (STRAT-RULESET-004).
     let with_deleted = format!(
         "{APPENDIX_B1_CORE_RULESET}\ndeleted {{\n    block old-rule 2026-12-05T11:00:00Z\n}}\n"
     );
-    assert!(core
-        .check_ruleset_nom(&with_deleted, Some((RulesetOrigin::Core, "core")))
-        .expect("l1")
-        .is_ok());
+    assert!(
+        CoreApi::check_ruleset_nom(&with_deleted, Some((RulesetOrigin::Core, "core")))
+            .expect("l1")
+            .is_ok()
+    );
 
     // Cap check_ruleset errors at MAX_DIAGNOSTICS_PER_FILE (256).
     let mut noisy_ruleset = String::from(
@@ -1659,8 +1660,7 @@ fn check_ruleset_supports_unconstrained_authoring_and_caps_errors_at_256() {
         let _ = writeln!(noisy_ruleset, "    bad_header_{idx} 1");
     }
     noisy_ruleset.push_str("}\n");
-    let errors = core
-        .check_ruleset_nom(&noisy_ruleset, None)
+    let errors = CoreApi::check_ruleset_nom(&noisy_ruleset, None)
         .expect("l1")
         .expect_err("noisy ruleset must return errors");
     assert_eq!(errors.len(), MAX_DIAGNOSTICS_PER_FILE);

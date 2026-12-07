@@ -11,7 +11,7 @@ pub(crate) mod whitelist;
 
 pub use self::archive::{
     has_nomp_extension, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES,
-    PLUGIN_PACKAGE_EXTENSION, PLUGIN_PACKAGE_MIME_TYPE,
+    MAX_ARCHIVE_UNCOMPRESSED_BYTES, PLUGIN_PACKAGE_EXTENSION, PLUGIN_PACKAGE_MIME_TYPE,
 };
 pub use self::directory::{compute_directory_package_sha256, PluginPackageFormat};
 pub use self::version::{PluginVersion, MAX_VERSION_BYTES};

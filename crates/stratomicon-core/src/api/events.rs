@@ -176,11 +176,7 @@ impl CoreApi {
             return Ok(self.emit_reconciled_nom_outcome(reconciled));
         }
 
-        let exists_on_disk = self
-            .vault()?
-            .root_directory()
-            .join(validated.as_str())
-            .is_file();
+        let exists_on_disk = self.vault()?.is_regular_contained_file(&validated);
         let change_kind = if exists_on_disk {
             VaultFileChangeKind::Modified
         } else {

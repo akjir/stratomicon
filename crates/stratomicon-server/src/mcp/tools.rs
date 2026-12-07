@@ -7,23 +7,115 @@
 //! plugin enablement, external plugin policy, and config writes) are intentionally excluded
 //! from the MCP tool surface so AI agents cannot weaken host trust boundaries.
 
+use std::sync::OnceLock;
+
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
+use stratomicon_core::MAX_SEARCH_RESULTS;
 use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, NomFileDto};
 
-use crate::error::{ServerError, JSONRPC_INVALID_PARAMS};
+use crate::error::{McpRpcError, ServerError, JSONRPC_INVALID_PARAMS};
 use crate::state::ServerState;
+
+/// Cached catalog of static MCP tool schema definitions.
+static TOOL_DEFINITIONS: OnceLock<Vec<JsonValue>> = OnceLock::new();
+
+/// Arguments for `delete_entity` and `get_entity`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EntityIdArguments {
+    entity_id: String,
+}
+
+/// Arguments for `invoke_plugin_command`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InvokePluginArguments {
+    command: String,
+    payload: Option<JsonValue>,
+    plugin_id: String,
+}
+
+/// Arguments for `move_entity`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveEntityArguments {
+    entity_id: String,
+    new_relative_path: String,
+}
+
+/// Arguments for `move_vault_file`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveVaultFileArguments {
+    new_relative_path: String,
+    old_relative_path: String,
+}
+
+/// Arguments for `open_vault`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenVaultArguments {
+    raw_path: Option<String>,
+    seed_if_empty: Option<bool>,
+}
+
+/// Arguments for `open_vault_file`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenVaultFileArguments {
+    mime_type: Option<String>,
+    relative_path: String,
+}
+
+/// Arguments for tools accepting a single `relativePath`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelativePathArguments {
+    relative_path: String,
+}
+
+/// Arguments for `rename_folder`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameFolderArguments {
+    new_name: String,
+    old_relative_path: String,
+}
+
+/// Arguments for `save_entity`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveEntityArguments {
+    file: NomFileDto,
+}
+
+/// Arguments for `save_raw_nom`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRawNomArguments {
+    entity_id: String,
+    raw_source: String,
+}
+
+/// Arguments for `save_raw_text_file`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRawTextArguments {
+    content: String,
+    relative_path: String,
+}
 
 /// Executes one named MCP tool against [`ServerState`] and returns a `CallToolResult` JSON value.
 ///
-/// Unknown tool names return `Err((JSONRPC_INVALID_PARAMS, ...))`. Domain failures for known tools
-/// return `Ok(CallToolResult { isError: true, ... })` per MCP specification.
+/// Unknown tool names return `Err(McpRpcError { code: JSONRPC_INVALID_PARAMS, .. })`. Domain
+/// failures for known tools return `Ok(CallToolResult { isError: true, ... })` per MCP specification.
 pub(crate) fn call_tool(
     state: &ServerState,
     tool_name: &str,
     arguments: JsonValue,
-) -> Result<JsonValue, (i64, String)> {
+) -> Result<JsonValue, McpRpcError> {
     let mcp_state = state.as_mcp();
     let outcome = match tool_name {
         "create_entity" => execute_create_entity(&mcp_state, arguments),
@@ -49,22 +141,27 @@ pub(crate) fn call_tool(
         "save_raw_nom" => execute_save_raw_nom(&mcp_state, arguments),
         "save_raw_text_file" => execute_save_raw_text_file(&mcp_state, arguments),
         _ => {
-            return Err((
+            return Err(McpRpcError::new(
                 JSONRPC_INVALID_PARAMS,
-                "Requested MCP tool was not found.".to_owned(),
-            ))
+                "Requested MCP tool was not found.",
+            ));
         }
     };
 
     Ok(match outcome {
-        Ok(structured) => tool_success(&structured),
+        Ok(structured) => tool_success(structured),
         Err(error) => tool_error(&error),
     })
 }
 
-/// Returns the complete catalog of MCP tool definitions with JSON Schema `inputSchema` objects.
+/// Returns the cached catalog of MCP tool definitions with JSON Schema `inputSchema` objects.
 #[must_use]
-pub(crate) fn list_tool_definitions() -> Vec<JsonValue> {
+pub(crate) fn list_tool_definitions() -> &'static [JsonValue] {
+    TOOL_DEFINITIONS.get_or_init(build_tool_definitions)
+}
+
+/// Builds the complete static list of MCP tool schema definitions once.
+fn build_tool_definitions() -> Vec<JsonValue> {
     let mut definitions = Vec::with_capacity(22);
     definitions.extend(entity_read_tool_definitions());
     definitions.extend(entity_write_tool_definitions());
@@ -73,94 +170,8 @@ pub(crate) fn list_tool_definitions() -> Vec<JsonValue> {
     definitions
 }
 
-/// Arguments for `delete_entity` and `get_entity`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EntityIdArgs {
-    entity_id: String,
-}
-
-/// Arguments for `invoke_plugin_command`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InvokePluginArgs {
-    command: String,
-    payload: Option<JsonValue>,
-    plugin_id: String,
-}
-
-/// Arguments for `move_entity`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MoveEntityArgs {
-    entity_id: String,
-    new_relative_path: String,
-}
-
-/// Arguments for `move_vault_file`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MoveVaultFileArgs {
-    new_relative_path: String,
-    old_relative_path: String,
-}
-
-/// Arguments for `open_vault`.
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OpenVaultArgs {
-    raw_path: Option<String>,
-    seed_if_empty: Option<bool>,
-}
-
-/// Arguments for `open_vault_file`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OpenVaultFileArgs {
-    mime_type: Option<String>,
-    relative_path: String,
-}
-
-/// Arguments for tools accepting a single `relativePath`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RelativePathArgs {
-    relative_path: String,
-}
-
-/// Arguments for `rename_folder`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RenameFolderArgs {
-    new_name: String,
-    old_relative_path: String,
-}
-
-/// Arguments for `save_entity`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SaveEntityArgs {
-    file: NomFileDto,
-}
-
-/// Arguments for `save_raw_nom`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SaveRawNomArgs {
-    entity_id: String,
-    raw_source: String,
-}
-
-/// Arguments for `save_raw_text_file`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SaveRawTextArgs {
-    content: String,
-    relative_path: String,
-}
-
 /// Deserializes tool arguments into `T`, returning a sanitized [`ServerError`] on schema mismatch.
-fn decode_tool_args<T: DeserializeOwned>(arguments: JsonValue) -> Result<T, ServerError> {
+fn decode_tool_arguments<T: DeserializeOwned>(arguments: JsonValue) -> Result<T, ServerError> {
     serde_json::from_value(arguments).map_err(|_| ServerError::BadRequest {
         code: "invalid_tool_arguments",
         message: "Tool arguments do not match the declared input schema.",
@@ -316,7 +327,7 @@ fn execute_create_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let request: CreateEntityRequestDto = decode_tool_args(arguments)?;
+    let request: CreateEntityRequestDto = decode_tool_arguments(arguments)?;
     let detail = state.core().create_entity(request)?;
     to_json_value(detail)
 }
@@ -326,8 +337,8 @@ fn execute_create_folder(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: RelativePathArgs = decode_tool_args(arguments)?;
-    let folders = state.core().create_folder(&args.relative_path)?;
+    let parsed: RelativePathArguments = decode_tool_arguments(arguments)?;
+    let folders = state.core().create_folder(&parsed.relative_path)?;
     Ok(json!({ "folders": folders }))
 }
 
@@ -336,8 +347,8 @@ fn execute_delete_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: EntityIdArgs = decode_tool_args(arguments)?;
-    let index_stats = state.core().delete_entity(&args.entity_id)?;
+    let parsed: EntityIdArguments = decode_tool_arguments(arguments)?;
+    let index_stats = state.core().delete_entity(&parsed.entity_id)?;
     to_json_value(index_stats)
 }
 
@@ -353,8 +364,8 @@ fn execute_get_config(state: &ServerState) -> Result<JsonValue, ServerError> {
 
 /// Executes `get_entity`.
 fn execute_get_entity(state: &ServerState, arguments: JsonValue) -> Result<JsonValue, ServerError> {
-    let args: EntityIdArgs = decode_tool_args(arguments)?;
-    let detail = state.core().get_entity(&args.entity_id)?;
+    let parsed: EntityIdArguments = decode_tool_arguments(arguments)?;
+    let detail = state.core().get_entity(&parsed.entity_id)?;
     to_json_value(detail)
 }
 
@@ -368,8 +379,8 @@ fn execute_get_sync_rules_for(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: RelativePathArgs = decode_tool_args(arguments)?;
-    to_json_value(state.core().get_sync_rules_for(&args.relative_path)?)
+    let parsed: RelativePathArguments = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().get_sync_rules_for(&parsed.relative_path)?)
 }
 
 /// Executes `invoke_plugin_command`.
@@ -377,23 +388,31 @@ fn execute_invoke_plugin_command(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: InvokePluginArgs = decode_tool_args(arguments)?;
-    let payload = args
+    let parsed: InvokePluginArguments = decode_tool_arguments(arguments)?;
+    let payload = parsed
         .payload
         .unwrap_or_else(|| JsonValue::Object(JsonMap::new()));
     Ok(state
         .core()
-        .invoke_plugin_command(&args.plugin_id, &args.command, &payload)?)
+        .invoke_plugin_command(&parsed.plugin_id, &parsed.command, &payload)?)
 }
 
-/// Executes `list_entities`.
+/// Executes `list_entities`, clamping `limit` to `1..=MAX_SEARCH_RESULTS` per schema bounds.
 fn execute_list_entities(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let filter: EntityFilterDto = decode_tool_args(arguments)?;
+    let mut filter: EntityFilterDto = decode_tool_arguments(arguments)?;
+    filter.limit = Some(
+        filter
+            .limit
+            .unwrap_or(MAX_SEARCH_RESULTS)
+            .clamp(1, MAX_SEARCH_RESULTS),
+    );
     let entities = state.core().list_entities(filter)?;
-    Ok(json!({ "entities": to_json_value(entities)? }))
+    let mut payload = JsonMap::with_capacity(1);
+    payload.insert("entities".to_owned(), to_json_value(entities)?);
+    Ok(JsonValue::Object(payload))
 }
 
 /// Executes `list_folders`.
@@ -405,13 +424,17 @@ fn execute_list_folders(state: &ServerState) -> Result<JsonValue, ServerError> {
 /// Executes `list_plugins`.
 fn execute_list_plugins(state: &ServerState) -> Result<JsonValue, ServerError> {
     let plugins = state.core().list_plugins()?;
-    Ok(json!({ "plugins": to_json_value(plugins)? }))
+    let mut payload = JsonMap::with_capacity(1);
+    payload.insert("plugins".to_owned(), to_json_value(plugins)?);
+    Ok(JsonValue::Object(payload))
 }
 
 /// Executes `list_vault_files`.
 fn execute_list_vault_files(state: &ServerState) -> Result<JsonValue, ServerError> {
     let files = state.core().list_vault_files()?;
-    Ok(json!({ "files": to_json_value(files)? }))
+    let mut payload = JsonMap::with_capacity(1);
+    payload.insert("files".to_owned(), to_json_value(files)?);
+    Ok(JsonValue::Object(payload))
 }
 
 /// Executes `move_entity`.
@@ -419,10 +442,10 @@ fn execute_move_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: MoveEntityArgs = decode_tool_args(arguments)?;
+    let parsed: MoveEntityArguments = decode_tool_arguments(arguments)?;
     let detail = state
         .core()
-        .move_entity(&args.entity_id, &args.new_relative_path)?;
+        .move_entity(&parsed.entity_id, &parsed.new_relative_path)?;
     to_json_value(detail)
 }
 
@@ -431,18 +454,20 @@ fn execute_move_vault_file(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: MoveVaultFileArgs = decode_tool_args(arguments)?;
+    let parsed: MoveVaultFileArguments = decode_tool_arguments(arguments)?;
     let moved = state
         .core()
-        .move_vault_file(&args.old_relative_path, &args.new_relative_path)?;
+        .move_vault_file(&parsed.old_relative_path, &parsed.new_relative_path)?;
     to_json_value(moved)
 }
 
 /// Executes `open_vault`.
 fn execute_open_vault(state: &ServerState, arguments: JsonValue) -> Result<JsonValue, ServerError> {
-    let args: OpenVaultArgs = decode_tool_args(arguments)?;
-    let snapshot =
-        state.open_vault(args.raw_path.as_deref(), args.seed_if_empty.unwrap_or(true))?;
+    let parsed: OpenVaultArguments = decode_tool_arguments(arguments)?;
+    let snapshot = state.open_vault(
+        parsed.raw_path.as_deref(),
+        parsed.seed_if_empty.unwrap_or(true),
+    )?;
     to_json_value(snapshot)
 }
 
@@ -451,10 +476,10 @@ fn execute_open_vault_file(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: OpenVaultFileArgs = decode_tool_args(arguments)?;
+    let parsed: OpenVaultFileArguments = decode_tool_arguments(arguments)?;
     let opened = state
         .core()
-        .open_vault_file(&args.relative_path, args.mime_type.as_deref())?;
+        .open_vault_file(&parsed.relative_path, parsed.mime_type.as_deref())?;
     to_json_value(opened)
 }
 
@@ -468,10 +493,10 @@ fn execute_rename_folder(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: RenameFolderArgs = decode_tool_args(arguments)?;
+    let parsed: RenameFolderArguments = decode_tool_arguments(arguments)?;
     let renamed = state
         .core()
-        .rename_folder(&args.old_relative_path, &args.new_name)?;
+        .rename_folder(&parsed.old_relative_path, &parsed.new_name)?;
     to_json_value(renamed)
 }
 
@@ -480,8 +505,8 @@ fn execute_save_entity(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: SaveEntityArgs = decode_tool_args(arguments)?;
-    let detail = state.core().save_entity(args.file)?;
+    let parsed: SaveEntityArguments = decode_tool_arguments(arguments)?;
+    let detail = state.core().save_entity(parsed.file)?;
     to_json_value(detail)
 }
 
@@ -490,10 +515,10 @@ fn execute_save_raw_nom(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: SaveRawNomArgs = decode_tool_args(arguments)?;
+    let parsed: SaveRawNomArguments = decode_tool_arguments(arguments)?;
     let detail = state
         .core()
-        .save_raw_nom(&args.entity_id, &args.raw_source)?;
+        .save_raw_nom(&parsed.entity_id, &parsed.raw_source)?;
     to_json_value(detail)
 }
 
@@ -502,10 +527,10 @@ fn execute_save_raw_text_file(
     state: &ServerState,
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    let args: SaveRawTextArgs = decode_tool_args(arguments)?;
+    let parsed: SaveRawTextArguments = decode_tool_arguments(arguments)?;
     let saved = state
         .core()
-        .save_raw_text_file(&args.relative_path, &args.content)?;
+        .save_raw_text_file(&parsed.relative_path, &parsed.content)?;
     to_json_value(saved)
 }
 
@@ -562,14 +587,21 @@ fn tool_error(error: &ServerError) -> JsonValue {
     })
 }
 
-/// Wraps a structured JSON payload into an MCP `CallToolResult` with `isError: false`.
-fn tool_success(structured: &JsonValue) -> JsonValue {
-    let serialized = serde_json::to_string(structured).unwrap_or_else(|_| "{}".to_owned());
-    json!({
-        "content": [{ "type": "text", "text": serialized }],
-        "structuredContent": structured,
-        "isError": false
-    })
+/// Wraps an owned structured JSON payload into an MCP `CallToolResult` without cloning the DOM.
+fn tool_success(structured: JsonValue) -> JsonValue {
+    let serialized = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_owned());
+    let mut text_block = JsonMap::with_capacity(2);
+    text_block.insert("type".to_owned(), JsonValue::String("text".to_owned()));
+    text_block.insert("text".to_owned(), JsonValue::String(serialized));
+
+    let mut result = JsonMap::with_capacity(3);
+    result.insert(
+        "content".to_owned(),
+        JsonValue::Array(vec![JsonValue::Object(text_block)]),
+    );
+    result.insert("structuredContent".to_owned(), structured);
+    result.insert("isError".to_owned(), JsonValue::Bool(false));
+    JsonValue::Object(result)
 }
 
 /// Tool schema definitions covering runtime, vault lifecycle, folders, and vault files.

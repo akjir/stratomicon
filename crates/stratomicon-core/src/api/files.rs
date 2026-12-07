@@ -87,19 +87,24 @@ impl CoreApi {
             return Ok(entry);
         }
 
-        let vault_root = self.vault()?.root_directory().to_path_buf();
-        let entry = files::copy_non_nom_vault_file(&vault_root, &source, &target)?;
-        let mut fields = BTreeMap::new();
-        fields.insert("source_path".to_owned(), source.as_str().to_owned());
-        fields.insert("target_path".to_owned(), entry.relative_path.clone());
-        let recorded = self.logger.record(
+        let (canonical_root, vault_root) = {
+            let vault = self.vault()?;
+            (
+                vault.canonical_root().to_path_buf(),
+                vault.root_directory().to_path_buf(),
+            )
+        };
+        let entry = files::copy_non_nom_vault_file(&canonical_root, &vault_root, &source, &target)?;
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
             "vault_file.copy",
-            &fields,
             None,
+            |fields| {
+                fields.insert("source_path".to_owned(), source.as_str().to_owned());
+                fields.insert("target_path".to_owned(), entry.relative_path.clone());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::VaultFileChanged {
             change_kind: VaultFileChangeKind::Created,
             relative_path: entry.relative_path.clone(),
@@ -121,19 +126,24 @@ impl CoreApi {
                 return self.delete_entity(&entity_id);
             }
         }
-        let vault_root = self.vault()?.root_directory().to_path_buf();
-        files::delete_contained_vault_file(&vault_root, &validated)?;
+        let (canonical_root, vault_root) = {
+            let vault = self.vault()?;
+            (
+                vault.canonical_root().to_path_buf(),
+                vault.root_directory().to_path_buf(),
+            )
+        };
+        files::delete_contained_vault_file(&canonical_root, &vault_root, &validated)?;
         let stats = self.vault()?.get_index_stats()?;
-        let mut fields = BTreeMap::new();
-        fields.insert("path".to_owned(), validated.as_str().to_owned());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
             "vault_file.delete",
-            &fields,
             None,
+            |fields| {
+                fields.insert("path".to_owned(), validated.as_str().to_owned());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::VaultFileChanged {
             change_kind: VaultFileChangeKind::Deleted,
             relative_path: validated.as_str().to_owned(),
@@ -163,13 +173,15 @@ impl CoreApi {
             known_extensions.insert(extension);
         }
 
-        let scope = ConfigScope::Module(FILE_HANDLING_CONFIG_SECTION.to_owned());
-        let configured_section = self.config.document().get_section(&scope);
+        let configured_section = self
+            .config
+            .document()
+            .get_module_section(FILE_HANDLING_CONFIG_SECTION);
         let mut entries = Vec::with_capacity(known_extensions.len());
         for extension in known_extensions {
             entries.push(build_file_handler_entry(
                 &self.plugins,
-                &configured_section,
+                configured_section,
                 &extension,
             ));
         }
@@ -222,8 +234,19 @@ impl CoreApi {
                 });
             }
 
-            let vault_root = self.vault()?.root_directory().to_path_buf();
-            let moved = files::move_unindexed_nom_vault_file(&vault_root, &source, &target)?;
+            let (canonical_root, vault_root) = {
+                let vault = self.vault()?;
+                (
+                    vault.canonical_root().to_path_buf(),
+                    vault.root_directory().to_path_buf(),
+                )
+            };
+            let moved = files::move_unindexed_nom_vault_file(
+                &canonical_root,
+                &vault_root,
+                &source,
+                &target,
+            )?;
             if moved.old_relative_path != moved.new_relative_path {
                 self.emit_event(CoreEvent::VaultFileMoved {
                     new_relative_path: moved.new_relative_path.clone(),
@@ -236,20 +259,25 @@ impl CoreApi {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
 
-        let vault_root = self.vault()?.root_directory().to_path_buf();
-        let moved = files::move_non_nom_vault_file(&vault_root, &source, &target)?;
+        let (canonical_root, vault_root) = {
+            let vault = self.vault()?;
+            (
+                vault.canonical_root().to_path_buf(),
+                vault.root_directory().to_path_buf(),
+            )
+        };
+        let moved = files::move_non_nom_vault_file(&canonical_root, &vault_root, &source, &target)?;
         if moved.old_relative_path != moved.new_relative_path {
-            let mut fields = BTreeMap::new();
-            fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
-            fields.insert("new_path".to_owned(), moved.new_relative_path.clone());
-            let recorded = self.logger.record(
+            self.record_log_lazy(
                 LogLevel::Info,
                 &LogSource::CoreSubsystem(LogSubsystem::Core),
                 "vault_file.move",
-                &fields,
                 None,
+                |fields| {
+                    fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
+                    fields.insert("new_path".to_owned(), moved.new_relative_path.clone());
+                },
             );
-            self.emit_log_update_if_recorded(recorded);
             self.emit_event(CoreEvent::VaultFileMoved {
                 new_relative_path: moved.new_relative_path.clone(),
                 old_relative_path: moved.old_relative_path.clone(),
@@ -258,7 +286,7 @@ impl CoreApi {
         Ok(moved)
     }
 
-    /// Classifies and opens any vault file applying native `.nom` routing, local `file_handling`
+    /// Classifies and opens any vault file applying native `.nom` routing, local `file-handling`
     /// preferences for known extensions, registered plugin dispatch, raw UTF-8 text, and binary fallback.
     ///
     /// # Errors
@@ -271,8 +299,11 @@ impl CoreApi {
     ) -> Result<OpenedVaultFile, CoreError> {
         let vault = self.vault()?;
         let validated = RelativeVaultPath::parse(relative_path)?;
-        let absolute_path =
-            files::resolve_contained_vault_file(vault.root_directory(), &validated)?;
+        let absolute_path = files::resolve_contained_vault_file_with_root(
+            vault.canonical_root(),
+            vault.root_directory(),
+            &validated,
+        )?;
         let normalized = validated.as_str();
         if stratomicon_plugin::has_nom_extension(normalized) {
             return open_native_nom_file(vault, normalized, &self.rulesets);
@@ -281,9 +312,9 @@ impl CoreApi {
         let (sample, size_bytes) = files::read_classification_sample(&absolute_path)?;
         let extension = stratomicon_plugin::extract_lowercase_extension(normalized);
         let folder_path = files::extract_folder_path(normalized);
-        let is_known_extension = extension
-            .as_deref()
-            .is_some_and(|ext| stratomicon_plugin::is_known_handled_extension(&self.plugins, ext));
+        let is_known_extension = extension.as_deref().is_some_and(|extension_token| {
+            stratomicon_plugin::is_known_handled_extension(&self.plugins, extension_token)
+        });
         let configured_override = if is_known_extension {
             self.configured_file_handler_override(extension.as_deref())
         } else {
@@ -474,8 +505,11 @@ impl CoreApi {
     ) -> Result<(Vec<u8>, &'static str), CoreError> {
         let vault = self.vault()?;
         let validated = RelativeVaultPath::parse(relative_path)?;
-        let absolute_path =
-            files::resolve_contained_vault_file(vault.root_directory(), &validated)?;
+        let absolute_path = files::resolve_contained_vault_file_with_root(
+            vault.canonical_root(),
+            vault.root_directory(),
+            &validated,
+        )?;
         let bytes = files::read_bounded_bytes(&absolute_path, MAX_VAULT_BINARY_BYTES)?;
         Ok((bytes, mime_type_for_path(validated.as_str())))
     }
@@ -488,7 +522,11 @@ impl CoreApi {
     pub fn resolve_vault_file_path(&self, relative_path: &str) -> Result<PathBuf, CoreError> {
         let vault = self.vault()?;
         let validated = RelativeVaultPath::parse(relative_path)?;
-        files::resolve_contained_vault_file(vault.root_directory(), &validated)
+        files::resolve_contained_vault_file_with_root(
+            vault.canonical_root(),
+            vault.root_directory(),
+            &validated,
+        )
     }
 
     /// Writes an unmodified non-`.nom` UTF-8 plain-text file atomically inside the open vault.
@@ -503,24 +541,30 @@ impl CoreApi {
     ) -> Result<RawTextFileDetail, CoreError> {
         let validated = RelativeVaultPath::parse(relative_path)?;
         let sync_rules = self.plugins.sync_rules_for(validated.as_str());
-        let vault_root = self.vault()?.root_directory().to_path_buf();
-        let existed_before = vault_root.join(validated.as_str()).is_file();
-        let saved =
-            files::save_raw_text_in_vault(&vault_root, validated.as_str(), content, sync_rules)?;
+        let (canonical_root, vault_root) = {
+            let vault = self.vault()?;
+            (
+                vault.canonical_root().to_path_buf(),
+                vault.root_directory().to_path_buf(),
+            )
+        };
+        let saved = files::save_raw_text_in_vault(
+            &canonical_root,
+            &vault_root,
+            validated.as_str(),
+            content,
+            sync_rules,
+        )?;
         self.emit_event(CoreEvent::VaultFileChanged {
-            change_kind: if existed_before {
-                VaultFileChangeKind::Modified
-            } else {
-                VaultFileChangeKind::Created
-            },
+            change_kind: VaultFileChangeKind::Modified,
             relative_path: validated.as_str().to_owned(),
         });
         Ok(saved)
     }
 
     /// Sets or clears a local file handling override for a known non-`.nom` extension, persists it
-    /// in `config.nom` under `section "file_handling"`, emits [`CoreEvent::ConfigChanged`], and
-    /// returns the refreshed [`FileHandlerPreferenceEntry`] list.
+    /// in `config.nom` under `file-handling`, emits [`CoreEvent::ConfigChanged`], and returns the
+    /// refreshed [`FileHandlerPreferenceEntry`] list.
     ///
     /// # Errors
     ///
@@ -567,17 +611,16 @@ impl CoreApi {
             FILE_HANDLER_AUTO.to_owned()
         };
 
-        let mut fields = BTreeMap::new();
-        fields.insert("extension".to_owned(), normalized_extension);
-        fields.insert("handler".to_owned(), logged_handler);
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
             "file_handling.set",
-            &fields,
             None,
+            |fields| {
+                fields.insert("extension".to_owned(), normalized_extension);
+                fields.insert("handler".to_owned(), logged_handler);
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::ConfigChanged {
             keys: vec![config_key],
             scope,
@@ -585,7 +628,7 @@ impl CoreApi {
         Ok(self.list_file_handlers())
     }
 
-    /// Classifies a non-`.nom` vault file honoring an optional local `section "file_handling"` override.
+    /// Classifies a non-`.nom` vault file honoring an optional local `file-handling` override.
     fn classify_with_file_handler_override(
         &self,
         configured_override: Option<&str>,
@@ -621,18 +664,21 @@ impl CoreApi {
         )
     }
 
-    /// Reads the validated local file-handling override string for `extension` from `section "file_handling"`.
+    /// Reads the validated local file-handling override string for `extension` from `file-handling`.
     fn configured_file_handler_override(&self, extension: Option<&str>) -> Option<&str> {
         let config_key = extension.and_then(stratomicon_plugin::extension_to_config_key)?;
-        let scope = ConfigScope::Module(FILE_HANDLING_CONFIG_SECTION.to_owned());
-        parse_configured_file_handler(self.config.document().get_str(&scope, &config_key))
+        parse_configured_file_handler(
+            self.config
+                .document()
+                .get_module_str(FILE_HANDLING_CONFIG_SECTION, &config_key),
+        )
     }
 }
 
 /// Builds one [`FileHandlerPreferenceEntry`] combining active plugin matches and local config overrides.
 fn build_file_handler_entry(
     plugins: &PluginRegistry,
-    configured_section: &BTreeMap<String, ConfigValue>,
+    configured_section: Option<&BTreeMap<String, ConfigValue>>,
     extension: &str,
 ) -> FileHandlerPreferenceEntry {
     let candidates = plugins.matching_file_handlers_for_extension(extension);
@@ -648,8 +694,10 @@ fn build_file_handler_entry(
     let default_plugin_id = available_plugins
         .first()
         .map(|option| option.plugin_id.clone());
-    let configured_handler = stratomicon_plugin::extension_to_config_key(extension)
-        .and_then(|key| configured_section.get(&key))
+    let configured_handler = configured_section
+        .and_then(|section| {
+            stratomicon_plugin::extension_to_config_key(extension).and_then(|key| section.get(&key))
+        })
         .and_then(|value| match value {
             ConfigValue::String(text) => parse_configured_file_handler(Some(text.as_str())),
             ConfigValue::Bool(_) | ConfigValue::Integer(_) | ConfigValue::StringList(_) => None,
@@ -681,7 +729,7 @@ fn open_native_nom_file(
     vault.open_nom_file(&nom_path, registry)
 }
 
-/// Parses a stored `section "file_handling"` string into a recognized override token.
+/// Parses a stored `file-handling` string into a recognized override token.
 fn parse_configured_file_handler(raw_value: Option<&str>) -> Option<&str> {
     let trimmed = raw_value?.trim();
     if trimmed == FILE_HANDLER_EXTERNAL || trimmed == FILE_HANDLER_NONE {

@@ -5,15 +5,16 @@
 
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::response::sse::Event;
 use futures_core::Stream;
 use stratomicon_core::{CoreEventEnvelope, EventReplay};
+use stratomicon_protocol::{CoreEventDto, CoreEventEnvelopeDto};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc};
-
-pub use stratomicon_protocol::{CoreEventDto, CoreEventEnvelopeDto};
+use tokio::sync::{broadcast, mpsc, watch};
 
 /// Maximum buffered outbound SSE frames per connected HTTP client.
 const SSE_CLIENT_CHANNEL_CAPACITY: usize = 128;
@@ -21,29 +22,114 @@ const SSE_CLIENT_CHANNEL_CAPACITY: usize = 128;
 /// Initial state collected atomically before spawning an HTTP client's SSE bridge task.
 pub(crate) struct EventStreamSetup {
     /// Live broadcast receiver registered before inspecting the core replay buffer.
-    pub broadcast_rx: broadcast::Receiver<CoreEventEnvelope>,
+    pub broadcast_receiver: broadcast::Receiver<Arc<PreparedSseEvent>>,
     /// Latest committed event sequence number at subscribe time.
-    pub current_seq: u64,
+    pub current_sequence: u64,
+    /// Shared atomic counter tracking the latest committed core event sequence.
+    pub latest_sequence: Arc<AtomicU64>,
+    /// Shared atomic counter tracking the latest committed core vault epoch.
+    pub latest_vault_epoch: Arc<AtomicU64>,
     /// Optional replay result computed when the client supplied `Last-Event-ID` or `?since=`.
     pub replay: Option<EventReplay>,
+    /// Shutdown signal terminating the stream immediately when the HTTP server stops.
+    pub shutdown_receiver: watch::Receiver<bool>,
     /// Current core vault epoch counter at subscribe time.
     pub vault_epoch: u64,
 }
 
+/// Pre-serialized SSE frame shared across all active subscribers to avoid per-client JSON encoding.
+pub(crate) struct PreparedSseEvent {
+    /// Canonical JSON payload serialized once per committed core event.
+    pub data: Arc<str>,
+    /// Static SSE event type name (`entity_created`, `vault_opened`, and so on).
+    pub event_type: &'static str,
+    /// Committed monotonic core event sequence number.
+    pub sequence: u64,
+    /// Committed core vault epoch at the time this event fired.
+    pub vault_epoch: u64,
+}
+
+impl PreparedSseEvent {
+    /// Serializes one committed [`CoreEventEnvelope`] once for shared broadcast fan-out.
+    #[must_use]
+    pub(crate) fn from_envelope(envelope: CoreEventEnvelope) -> Option<Self> {
+        let event_type = envelope.event.event_type();
+        let sequence = envelope.seq;
+        let vault_epoch = envelope.vault_epoch;
+        let envelope_dto = CoreEventEnvelopeDto::from(envelope);
+        let serialized = serde_json::to_string(&envelope_dto).ok()?;
+        Some(Self {
+            data: Arc::from(serialized),
+            event_type,
+            sequence,
+            vault_epoch,
+        })
+    }
+
+    /// Converts this pre-serialized payload into an `axum` SSE [`Event`].
+    fn to_sse_event(&self) -> Event {
+        Event::default()
+            .id(self.sequence.to_string())
+            .event(self.event_type)
+            .data(self.data.as_ref())
+    }
+}
+
+/// RAII slot guard decrementing the active SSE connection counter when dropped.
+pub(crate) struct SseConnectionGuard {
+    active_connections: Arc<AtomicUsize>,
+    released: bool,
+}
+
+impl SseConnectionGuard {
+    /// Wraps an already-incremented connection counter so dropping releases the slot.
+    #[must_use]
+    pub(crate) const fn new(active_connections: Arc<AtomicUsize>) -> Self {
+        Self {
+            active_connections,
+            released: false,
+        }
+    }
+
+    /// Explicitly releases the acquired SSE connection slot at most once.
+    pub(crate) fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.active_connections.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for SseConnectionGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Bounded `futures_core::Stream` delivering SSE frames from a background Tokio bridge task.
 pub(crate) struct SseEventStream {
+    connection_guard: SseConnectionGuard,
     receiver: mpsc::Receiver<Event>,
 }
 
 impl SseEventStream {
     /// Spawns a bounded SSE bridge task that replays missed events and streams live broadcasts.
     #[must_use]
-    pub(crate) fn spawn(setup: EventStreamSetup) -> Self {
+    pub(crate) fn spawn(setup: EventStreamSetup, connection_guard: SseConnectionGuard) -> Self {
         let (sender, receiver) = mpsc::channel(SSE_CLIENT_CHANNEL_CAPACITY);
         tokio::spawn(async move {
             run_sse_bridge(setup, sender).await;
         });
-        Self { receiver }
+        Self {
+            connection_guard,
+            receiver,
+        }
+    }
+}
+
+impl Drop for SseEventStream {
+    fn drop(&mut self) {
+        self.connection_guard.release();
     }
 }
 
@@ -59,98 +145,165 @@ impl Stream for SseEventStream {
     }
 }
 
-/// Formats one committed [`CoreEventEnvelope`] into a canonical SSE frame with `id`, `event`, and JSON `data`.
-fn format_envelope_sse_event(envelope: CoreEventEnvelope) -> Option<Event> {
-    let event_type = envelope.event.event_type();
-    let seq = envelope.seq;
-    let dto = CoreEventEnvelopeDto::from(envelope);
-    let data = serde_json::to_string(&dto).ok()?;
-    Some(
-        Event::default()
-            .id(seq.to_string())
-            .event(event_type)
-            .data(data),
-    )
+/// Mutable cursor state maintained by one active SSE bridge task.
+struct SseBridgeCursor {
+    last_sent_sequence: u64,
+    last_vault_epoch: u64,
+    latest_sequence: Arc<AtomicU64>,
+    latest_vault_epoch: Arc<AtomicU64>,
 }
 
 /// Formats a synthetic `resync_required` SSE frame signaling that the client must refresh snapshots.
-fn format_resync_sse_event(current_seq: u64, vault_epoch: u64, reason: &str) -> Option<Event> {
-    let dto = CoreEventEnvelopeDto {
+fn format_resync_sse_event(current_sequence: u64, vault_epoch: u64, reason: &str) -> Option<Event> {
+    let envelope_dto = CoreEventEnvelopeDto {
         event: CoreEventDto::ResyncRequired {
             reason: reason.to_owned(),
         },
-        seq: current_seq,
+        seq: current_sequence,
         source: "core",
         vault_epoch,
     };
-    let data = serde_json::to_string(&dto).ok()?;
+    let data = serde_json::to_string(&envelope_dto).ok()?;
     Some(
         Event::default()
-            .id(current_seq.to_string())
+            .id(current_sequence.to_string())
             .event("resync_required")
             .data(data),
     )
 }
 
-/// Drives replay delivery and live broadcast forwarding until the client disconnects.
+/// Processes one live broadcast receive result, returning `false` when the stream should end.
+async fn handle_broadcast_outcome(
+    outcome: Result<Arc<PreparedSseEvent>, RecvError>,
+    cursor: &mut SseBridgeCursor,
+    sender: &mpsc::Sender<Event>,
+    shutdown_receiver: &mut watch::Receiver<bool>,
+) -> bool {
+    match outcome {
+        Ok(prepared) => {
+            if prepared.sequence <= cursor.last_sent_sequence {
+                return true;
+            }
+            cursor.last_sent_sequence = prepared.sequence;
+            cursor.last_vault_epoch = prepared.vault_epoch;
+            send_frame_or_shutdown(sender, shutdown_receiver, prepared.to_sse_event()).await
+        }
+        Err(RecvError::Lagged(_)) => {
+            let current_sequence = cursor
+                .latest_sequence
+                .load(Ordering::Acquire)
+                .max(cursor.last_sent_sequence);
+            let current_epoch = cursor
+                .latest_vault_epoch
+                .load(Ordering::Acquire)
+                .max(cursor.last_vault_epoch);
+            cursor.last_sent_sequence = current_sequence;
+            cursor.last_vault_epoch = current_epoch;
+            let Some(frame) =
+                format_resync_sse_event(current_sequence, current_epoch, "stream_lagged")
+            else {
+                return true;
+            };
+            send_frame_or_shutdown(sender, shutdown_receiver, frame).await
+        }
+        Err(RecvError::Closed) => false,
+    }
+}
+
+/// Delivers optional missed-event replay before switching to live broadcasts.
+async fn replay_missed_events(
+    replay: EventReplay,
+    cursor: &mut SseBridgeCursor,
+    sender: &mpsc::Sender<Event>,
+    shutdown_receiver: &mut watch::Receiver<bool>,
+) -> bool {
+    match replay {
+        EventReplay::Events(envelopes) => {
+            for envelope in envelopes {
+                cursor.last_sent_sequence = envelope.seq;
+                cursor.last_vault_epoch = envelope.vault_epoch;
+                let Some(prepared) = PreparedSseEvent::from_envelope(envelope) else {
+                    continue;
+                };
+                if !send_frame_or_shutdown(sender, shutdown_receiver, prepared.to_sse_event()).await
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        EventReplay::ResyncRequired {
+            current_seq: current_sequence,
+            reason,
+        } => {
+            cursor.last_sent_sequence = current_sequence;
+            let Some(frame) =
+                format_resync_sse_event(current_sequence, cursor.last_vault_epoch, reason)
+            else {
+                return true;
+            };
+            send_frame_or_shutdown(sender, shutdown_receiver, frame).await
+        }
+    }
+}
+
+/// Drives replay delivery and live broadcast forwarding until client disconnect or server shutdown.
 async fn run_sse_bridge(setup: EventStreamSetup, sender: mpsc::Sender<Event>) {
-    let mut broadcast_rx = setup.broadcast_rx;
-    let mut last_sent_seq = setup.current_seq;
-    let mut latest_vault_epoch = setup.vault_epoch;
+    let mut broadcast_receiver = setup.broadcast_receiver;
+    let mut shutdown_receiver = setup.shutdown_receiver;
+    let mut cursor = SseBridgeCursor {
+        last_sent_sequence: setup.current_sequence,
+        last_vault_epoch: setup.vault_epoch,
+        latest_sequence: setup.latest_sequence,
+        latest_vault_epoch: setup.latest_vault_epoch,
+    };
+
+    if *shutdown_receiver.borrow() {
+        return;
+    }
 
     if let Some(replay) = setup.replay {
-        match replay {
-            EventReplay::Events(envelopes) => {
-                for envelope in envelopes {
-                    last_sent_seq = envelope.seq;
-                    latest_vault_epoch = envelope.vault_epoch;
-                    if let Some(frame) = format_envelope_sse_event(envelope) {
-                        if sender.send(frame).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-            EventReplay::ResyncRequired {
-                current_seq,
-                reason,
-            } => {
-                last_sent_seq = current_seq;
-                if let Some(frame) =
-                    format_resync_sse_event(current_seq, latest_vault_epoch, reason)
-                {
-                    if sender.send(frame).await.is_err() {
-                        return;
-                    }
-                }
-            }
+        if !replay_missed_events(replay, &mut cursor, &sender, &mut shutdown_receiver).await {
+            return;
         }
     }
 
     loop {
-        match broadcast_rx.recv().await {
-            Ok(envelope) => {
-                if envelope.seq <= last_sent_seq {
-                    continue;
-                }
-                last_sent_seq = envelope.seq;
-                latest_vault_epoch = envelope.vault_epoch;
-                if let Some(frame) = format_envelope_sse_event(envelope) {
-                    if sender.send(frame).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Err(RecvError::Lagged(_)) => {
-                if let Some(frame) =
-                    format_resync_sse_event(last_sent_seq, latest_vault_epoch, "stream_lagged")
-                {
-                    if sender.send(frame).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Err(RecvError::Closed) => break,
+        let outcome = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_receiver) => break,
+            received = broadcast_receiver.recv() => received,
+        };
+        if !handle_broadcast_outcome(outcome, &mut cursor, &sender, &mut shutdown_receiver).await {
+            break;
+        }
+    }
+}
+
+/// Sends one SSE frame to the client channel unless shutdown triggers or the receiver closes.
+async fn send_frame_or_shutdown(
+    sender: &mpsc::Sender<Event>,
+    shutdown_receiver: &mut watch::Receiver<bool>,
+    frame: Event,
+) -> bool {
+    if *shutdown_receiver.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_receiver) => false,
+        send_result = sender.send(frame) => send_result.is_ok(),
+    }
+}
+
+/// Resolves as soon as the server shutdown watch channel becomes `true` or its sender drops.
+async fn wait_for_shutdown(shutdown_receiver: &mut watch::Receiver<bool>) {
+    if *shutdown_receiver.borrow() {
+        return;
+    }
+    while shutdown_receiver.changed().await.is_ok() {
+        if *shutdown_receiver.borrow() {
+            return;
         }
     }
 }

@@ -11,13 +11,14 @@ mod vaults;
 
 use std::env;
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{
     HeaderName, HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ALLOW, AUTHORIZATION,
-    CACHE_CONTROL, CONTENT_TYPE, ORIGIN, VARY, WWW_AUTHENTICATE,
+    CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH, ORIGIN, VARY, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -27,6 +28,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use stratomicon_library::{encode_hex_lower, sha256_bytes};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -36,13 +38,19 @@ use crate::error::ServerError;
 use crate::events::SseEventStream;
 use crate::mcp::{self, McpOutcome};
 use crate::security;
-use crate::state::ServerState;
+use crate::state::{run_blocking, ServerState};
 
 /// Maximum permitted HTTP JSON request body size (4 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Canonical application name included in liveness responses.
 const APPLICATION_NAME: &str = "Stratomicon";
+
+/// Cached flag indicating whether `STRATOMICON_LOG=debug` was enabled at process start.
+static DEBUG_LOG_ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// Byte length of the SHA-256 prefix encoded into strong HTTP `ETag` headers (128 bits).
+const ETAG_DIGEST_PREFIX_BYTES: usize = 16;
 
 /// Standard Server-Sent Events header carrying the last sequence ID seen by a reconnecting client.
 const LAST_EVENT_ID_HEADER: HeaderName = HeaderName::from_static("last-event-id");
@@ -59,8 +67,9 @@ const SSE_BUFFERING_HEADER: HeaderName = HeaderName::from_static("x-accel-buffer
 /// Handle controlling a running background `axum` HTTP/MCP server task (for embedded desktop mode).
 pub struct RunningServerHandle {
     join_handle: Option<JoinHandle<()>>,
-    local_addr: SocketAddr,
+    local_address: SocketAddr,
     shutdown_sender: Option<oneshot::Sender<()>>,
+    state: ServerState,
 }
 
 impl RunningServerHandle {
@@ -75,11 +84,13 @@ impl RunningServerHandle {
     /// Returns the actual bound local socket address of the running server.
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.local_address
     }
 
-    /// Signals graceful shutdown and awaits server termination so the TCP port is released.
+    /// Signals graceful shutdown (cancelling live SSE streams) and awaits server termination so
+    /// the TCP port is released promptly.
     pub async fn stop(mut self) {
+        self.state.signal_shutdown();
         if let Some(sender) = self.shutdown_sender.take() {
             let _ = sender.send(());
         }
@@ -91,10 +102,18 @@ impl RunningServerHandle {
 
 impl Drop for RunningServerHandle {
     fn drop(&mut self) {
+        self.state.signal_shutdown();
         if let Some(sender) = self.shutdown_sender.take() {
             let _ = sender.send(());
         }
     }
+}
+
+/// Request wrapper for endpoints accepting a single `relativePath` string.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RelativePathBody {
+    pub relative_path: String,
 }
 
 /// Response payload for `GET /health`.
@@ -107,14 +126,14 @@ struct HealthResponse {
     vault_open: bool,
 }
 
-/// Request wrapper for endpoints accepting a single `relativePath` string.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RelativePathBody {
-    relative_path: String,
+/// Result produced by the blocking MCP `POST /mcp` handler step.
+struct McpPostResult {
+    new_session_id: Option<String>,
+    outcome: McpOutcome,
 }
 
 /// Builds the complete `axum` router for `/health`, `/api/*`, `/mcp`, and optional frontend assets.
+#[must_use = "serve or mount the configured Stratomicon HTTP/MCP router"]
 pub fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/health", get(handle_health))
@@ -149,6 +168,7 @@ pub async fn run_http_server(
     bind_address: SocketAddr,
     state: ServerState,
 ) -> Result<(), ServerError> {
+    state.reset_shutdown();
     let listener = TcpListener::bind(bind_address).await?;
     let local_address = listener.local_addr()?;
     state.set_listen_address(Some(local_address));
@@ -156,9 +176,14 @@ pub async fn run_http_server(
         "[info][transport] Stratomicon HTTP and MCP server listening on http://{local_address}"
     );
     let router = build_router(state.clone());
+    let shutdown_state = state.clone();
     let serve_result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_state.signal_shutdown();
+        })
         .await;
+    state.signal_shutdown();
     state.set_listen_address(None);
     serve_result?;
     Ok(())
@@ -173,26 +198,98 @@ pub async fn spawn_http_server(
     bind_address: SocketAddr,
     state: ServerState,
 ) -> Result<RunningServerHandle, ServerError> {
+    state.reset_shutdown();
     let listener = TcpListener::bind(bind_address).await?;
-    let local_addr = listener.local_addr()?;
-    state.set_listen_address(Some(local_addr));
+    let local_address = listener.local_addr()?;
+    state.set_listen_address(Some(local_address));
     let router = build_router(state.clone());
     let (shutdown_sender, shutdown_receiver) = oneshot::channel::<()>();
+    let handle_state = state.clone();
+    let shutdown_state = state.clone();
 
     let join_handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(async {
+            .with_graceful_shutdown(async move {
                 let _ = shutdown_receiver.await;
+                shutdown_state.signal_shutdown();
             })
             .await;
+        state.signal_shutdown();
         state.set_listen_address(None);
     });
 
     Ok(RunningServerHandle {
         join_handle: Some(join_handle),
-        local_addr,
+        local_address,
         shutdown_sender: Some(shutdown_sender),
+        state: handle_state,
     })
+}
+
+/// Builds a binary HTTP response with explicit `Content-Type`, `X-Content-Type-Options: nosniff`,
+/// `Cache-Control: no-cache`, strong `ETag`, and conditional `304 Not Modified` support.
+#[must_use]
+pub(super) fn build_binary_response(
+    request_headers: &HeaderMap,
+    bytes: Vec<u8>,
+    content_type: &'static str,
+) -> Response {
+    let digest = sha256_bytes(&bytes);
+    let prefix = digest.get(..ETAG_DIGEST_PREFIX_BYTES).unwrap_or(&digest);
+    let etag = format!("\"{}\"", encode_hex_lower(prefix));
+
+    if if_none_match_matches(request_headers, &etag) {
+        let mut not_modified = StatusCode::NOT_MODIFIED.into_response();
+        let headers = not_modified.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        if let Ok(etag_value) = HeaderValue::from_str(&etag) {
+            headers.insert(ETAG, etag_value);
+        }
+        return not_modified;
+    }
+
+    let mut response = (StatusCode::OK, bytes).into_response();
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(etag_value) = HeaderValue::from_str(&etag) {
+        headers.insert(ETAG, etag_value);
+    }
+    response
+}
+
+/// Emits a structured stderr debug log line when `STRATOMICON_LOG=debug` is set.
+pub(super) fn log_debug(subsystem: &str, message: &str) {
+    let is_debug = *DEBUG_LOG_ENABLED.get_or_init(|| {
+        env::var_os(LOG_LEVEL_ENV_VAR)
+            .and_then(|value| value.into_string().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("debug"))
+    });
+    if is_debug {
+        eprintln!("[debug][{subsystem}] {message}");
+    }
+}
+
+/// Deserializes a required JSON request body into `T`, returning sanitized errors on failure.
+pub(super) fn parse_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, ServerError> {
+    if body.len() > MAX_HTTP_BODY_BYTES {
+        return Err(ServerError::PayloadTooLarge);
+    }
+    serde_json::from_slice(body).map_err(|_| ServerError::InvalidJsonPayload)
+}
+
+/// Deserializes an optional JSON request body into `T`, defaulting when the body is empty.
+pub(super) fn parse_optional_json_body<T: Default + DeserializeOwned>(
+    body: &[u8],
+) -> Result<T, ServerError> {
+    if body.len() > MAX_HTTP_BODY_BYTES {
+        return Err(ServerError::PayloadTooLarge);
+    }
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|_| ServerError::InvalidJsonPayload)
 }
 
 /// Attaches safe loopback CORS headers onto `headers` when a validated origin is supplied.
@@ -200,7 +297,7 @@ fn apply_loopback_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
     headers.insert(VARY, HeaderValue::from_static("Origin"));
     headers.insert(
         ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Mcp-Session-Id"),
+        HeaderValue::from_static("Mcp-Session-Id, ETag"),
     );
     if let Some(allowed_origin) = origin {
         if let Ok(value) = HeaderValue::from_str(allowed_origin) {
@@ -209,24 +306,72 @@ fn apply_loopback_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
     }
 }
 
-/// Builds a binary HTTP response with explicit `Content-Type` and `X-Content-Type-Options: nosniff`.
-fn build_binary_response(bytes: Vec<u8>, content_type: &'static str) -> Response {
-    let mut response = (StatusCode::OK, bytes).into_response();
-    let headers = response.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
+/// Converts a completed [`McpPostResult`] into an HTTP `200 OK` or `202 Accepted` response.
+fn build_mcp_post_response(result: McpPostResult) -> Response {
+    let McpOutcome::Response { payload, .. } = result.outcome else {
+        log_debug("mcp", "Handled MCP notification with 202 Accepted.");
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let mut response = (StatusCode::OK, Json(payload)).into_response();
+    if let Some(session_id) = result.new_session_id {
+        if let Ok(header_value) = HeaderValue::from_str(&session_id) {
+            response
+                .headers_mut()
+                .insert(MCP_SESSION_HEADER, header_value);
+        }
+    }
+    log_debug("mcp", "Handled MCP JSON-RPC HTTP request.");
     response
 }
 
-/// Handles `GET /api/events` as a Server-Sent Events stream with optional `Last-Event-ID` or `?since=` replay.
+/// Runs the blocking MCP `POST /mcp` policy checks, JSON-RPC dispatch, and session creation.
+fn execute_mcp_post_blocking(
+    state: &ServerState,
+    session_header: Option<Result<String, ServerError>>,
+    body: &[u8],
+) -> Result<McpPostResult, ServerError> {
+    if !state.is_mcp_enabled()? {
+        return Err(ServerError::StaticAssetNotFound);
+    }
+    if body.len() > MAX_HTTP_BODY_BYTES {
+        return Err(ServerError::PayloadTooLarge);
+    }
+    if let Some(session_result) = session_header {
+        let session_id = session_result?;
+        if !state.has_mcp_session(&session_id)? {
+            return Err(ServerError::SessionNotFound);
+        }
+    }
+
+    let outcome = mcp::handle_mcp_raw_message(state, body);
+    let initialize_succeeded = matches!(
+        outcome,
+        McpOutcome::Response {
+            initialize_succeeded: true,
+            ..
+        }
+    );
+    let new_session_id = if initialize_succeeded {
+        Some(state.create_mcp_session()?)
+    } else {
+        None
+    };
+    Ok(McpPostResult {
+        new_session_id,
+        outcome,
+    })
+}
+
+/// Handles `GET /api/events` as a bounded Server-Sent Events stream with optional replay.
 async fn handle_events_sse(
     State(state): State<ServerState>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Response, ServerError> {
+    let connection_guard = state.try_acquire_sse_slot()?;
     let since = parse_sse_since_sequence(&headers, uri.query());
-    let setup = state.prepare_event_stream(since)?;
-    let stream = SseEventStream::spawn(setup);
+    let setup = run_blocking(move || state.prepare_event_stream(since)).await?;
+    let stream = SseEventStream::spawn(setup, connection_guard);
     let mut response = Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response();
@@ -237,10 +382,10 @@ async fn handle_events_sse(
     Ok(response)
 }
 
-/// Handles `GET /health`.
+/// Handles `GET /health` using a single core lock read.
 async fn handle_health(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let runtime = state.get_runtime_status()?;
-    let vault_open = state.is_vault_open()?;
+    let runtime = run_blocking(move || state.get_runtime_status()).await?;
+    let vault_open = runtime.vault_state == "open";
     Ok(Json(HealthResponse {
         application_name: APPLICATION_NAME,
         core_version: runtime.core_version,
@@ -255,28 +400,38 @@ async fn handle_mcp_delete(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Response, ServerError> {
-    if !state.is_mcp_enabled()? {
-        return Err(ServerError::StaticAssetNotFound);
-    }
     let session_id = headers
         .get(&MCP_SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or(ServerError::BadRequest {
-            code: "missing_mcp_session_id",
-            message: "Mcp-Session-Id header is required to terminate a session.",
-        })?;
-    if !state.remove_mcp_session(session_id)? {
-        return Err(ServerError::SessionNotFound);
-    }
+        .map(str::to_owned);
+
+    run_blocking(move || {
+        if !state.is_mcp_enabled()? {
+            return Err(ServerError::StaticAssetNotFound);
+        }
+        let Some(session_id) = session_id else {
+            return Err(ServerError::BadRequest {
+                code: "missing_mcp_session_id",
+                message: "Mcp-Session-Id header is required to terminate a session.",
+            });
+        };
+        if !state.remove_mcp_session(&session_id)? {
+            return Err(ServerError::SessionNotFound);
+        }
+        Ok(())
+    })
+    .await?;
+
     log_debug("mcp", "Terminated MCP HTTP session.");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Handles `GET /mcp` by returning `405 Method Not Allowed` per MCP Streamable HTTP spec.
 async fn handle_mcp_get(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    if !state.is_mcp_enabled()? {
+    let mcp_enabled = run_blocking(move || state.is_mcp_enabled()).await?;
+    if !mcp_enabled {
         return Err(ServerError::StaticAssetNotFound);
     }
     let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -292,104 +447,73 @@ async fn handle_mcp_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ServerError> {
-    if !state.is_mcp_enabled()? {
-        return Err(ServerError::StaticAssetNotFound);
-    }
-    if body.len() > MAX_HTTP_BODY_BYTES {
-        return Err(ServerError::PayloadTooLarge);
-    }
-    if let Some(session_header) = headers.get(&MCP_SESSION_HEADER) {
-        let session_id = session_header
+    let session_header = headers.get(&MCP_SESSION_HEADER).map(|value| {
+        value
             .to_str()
-            .map(str::trim)
-            .map_err(|_| ServerError::SessionNotFound)?;
-        if !state.has_mcp_session(session_id)? {
-            return Err(ServerError::SessionNotFound);
-        }
-    }
-
-    match mcp::handle_mcp_raw_message(&state, &body) {
-        McpOutcome::NoResponse => {
-            log_debug("mcp", "Handled MCP notification with 202 Accepted.");
-            Ok(StatusCode::ACCEPTED.into_response())
-        }
-        McpOutcome::Response {
-            initialize_succeeded,
-            payload,
-        } => {
-            let mut response = (StatusCode::OK, Json(payload)).into_response();
-            if initialize_succeeded {
-                let session_id = state.create_mcp_session()?;
-                if let Ok(header_value) = HeaderValue::from_str(&session_id) {
-                    response
-                        .headers_mut()
-                        .insert(MCP_SESSION_HEADER, header_value);
-                }
-            }
-            log_debug("mcp", "Handled MCP JSON-RPC HTTP request.");
-            Ok(response)
-        }
-    }
+            .map(|text| text.trim().to_owned())
+            .map_err(|_| ServerError::SessionNotFound)
+    });
+    let result =
+        run_blocking(move || execute_mcp_post_blocking(&state, session_header, &body)).await?;
+    Ok(build_mcp_post_response(result))
 }
 
 /// Handles fallback `GET /{*path}` for optional local static frontend debugging.
 async fn handle_static_asset(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     uri: Uri,
 ) -> Result<Response, ServerError> {
-    let Some(frontend_dir) = state.frontend_dir() else {
+    let Some(canonical_root) = state.canonical_frontend_dir() else {
         return Err(ServerError::StaticAssetNotFound);
     };
-    let raw_path = uri.path().trim_start_matches('/');
+    let raw_path = uri.path().trim_start_matches('/').to_owned();
     if raw_path.starts_with("api/") || raw_path == "api" || raw_path == "mcp" {
         return Err(ServerError::StaticAssetNotFound);
     }
-    let (bytes, content_type) = security::resolve_contained_static_file(frontend_dir, raw_path)?;
-    Ok(build_binary_response(bytes, content_type))
+    let (bytes, content_type) = run_blocking(move || {
+        security::resolve_contained_static_file_from_canonical(&canonical_root, &raw_path)
+    })
+    .await?;
+    Ok(build_binary_response(&headers, bytes, content_type))
 }
 
 /// Handles `GET /` by serving `index.html` when static frontend debugging is configured.
-async fn handle_static_index(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let Some(frontend_dir) = state.frontend_dir() else {
+async fn handle_static_index(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    let Some(canonical_root) = state.canonical_frontend_dir() else {
         return Err(ServerError::StaticAssetNotFound);
     };
-    let (bytes, content_type) =
-        security::resolve_contained_static_file(frontend_dir, "index.html")?;
-    Ok(build_binary_response(bytes, content_type))
+    let (bytes, content_type) = run_blocking(move || {
+        security::resolve_contained_static_file_from_canonical(&canonical_root, "index.html")
+    })
+    .await?;
+    Ok(build_binary_response(&headers, bytes, content_type))
+}
+
+/// Returns true when `If-None-Match` matches `current_etag` under RFC 9110 weak comparison.
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let Some(raw_header) = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    raw_header.split(',').any(|candidate| {
+        let trimmed = candidate.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        let normalized = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+        normalized == current_etag
+    })
 }
 
 /// Returns true when the requested URI path requires bearer authentication if configured.
 fn is_auth_protected_path(path: &str) -> bool {
     path == "/mcp" || path == "/api" || path.starts_with("/api/")
-}
-
-/// Emits a structured stderr debug log line when `STRATOMICON_LOG=debug` is set.
-fn log_debug(subsystem: &str, message: &str) {
-    let is_debug = env::var(LOG_LEVEL_ENV_VAR)
-        .ok()
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("debug"));
-    if is_debug {
-        eprintln!("[debug][{subsystem}] {message}");
-    }
-}
-
-/// Deserializes a required JSON request body into `T`, returning sanitized errors on failure.
-fn parse_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, ServerError> {
-    if body.len() > MAX_HTTP_BODY_BYTES {
-        return Err(ServerError::PayloadTooLarge);
-    }
-    serde_json::from_slice(body).map_err(|_| ServerError::InvalidJsonPayload)
-}
-
-/// Deserializes an optional JSON request body into `T`, defaulting when the body is empty.
-fn parse_optional_json_body<T: Default + DeserializeOwned>(body: &[u8]) -> Result<T, ServerError> {
-    if body.len() > MAX_HTTP_BODY_BYTES {
-        return Err(ServerError::PayloadTooLarge);
-    }
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(body).map_err(|_| ServerError::InvalidJsonPayload)
 }
 
 /// Parses an optional SSE replay sequence number from `Last-Event-ID` or `?since=<u64>`.
@@ -438,7 +562,7 @@ async fn security_middleware(
         headers.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static(
-                "Authorization, Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, Mcp-Protocol-Version",
+                "Authorization, Content-Type, Accept, If-None-Match, Last-Event-ID, Mcp-Session-Id, Mcp-Protocol-Version",
             ),
         );
         return preflight;
@@ -475,11 +599,11 @@ fn validate_request_origin(headers: &HeaderMap) -> Result<Option<String>, Server
     let Some(raw_origin) = headers.get(ORIGIN) else {
         return Ok(None);
     };
-    let origin_str = raw_origin
+    let origin_text = raw_origin
         .to_str()
         .map_err(|_| ServerError::ForbiddenOrigin)?;
-    if !security::is_allowed_loopback_origin(origin_str) {
+    if !security::is_allowed_loopback_origin(origin_text) {
         return Err(ServerError::ForbiddenOrigin);
     }
-    Ok(Some(origin_str.to_owned()))
+    Ok(Some(origin_text.to_owned()))
 }

@@ -14,9 +14,10 @@ use serde::Deserialize;
 use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, NomFileDto};
 
 use crate::error::ServerError;
-use crate::http::RelativePathBody;
 use crate::security;
-use crate::state::ServerState;
+use crate::state::{run_blocking, ServerState};
+
+use super::RelativePathBody;
 
 /// Request wrapper for `POST /api/entities/create`.
 #[derive(Deserialize)]
@@ -172,7 +173,7 @@ async fn handle_create_entity(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: CreateEntityBody = super::parse_json_body(&body)?;
-    let detail = state.core().create_entity(payload.request)?;
+    let detail = run_blocking(move || Ok(state.core().create_entity(payload.request)?)).await?;
     super::log_debug("transport", "Handled POST /api/entities/create.");
     Ok(Json(detail).into_response())
 }
@@ -183,7 +184,8 @@ async fn handle_create_folder(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: RelativePathBody = super::parse_json_body(&body)?;
-    let folders = state.core().create_folder(&payload.relative_path)?;
+    let folders =
+        run_blocking(move || Ok(state.core().create_folder(&payload.relative_path)?)).await?;
     super::log_debug("transport", "Handled POST /api/folders/create.");
     Ok(Json(folders).into_response())
 }
@@ -194,7 +196,8 @@ async fn handle_delete_entity(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: EntityIdBody = super::parse_json_body(&body)?;
-    let index_stats = state.core().delete_entity(&payload.entity_id)?;
+    let index_stats =
+        run_blocking(move || Ok(state.core().delete_entity(&payload.entity_id)?)).await?;
     super::log_debug("transport", "Handled POST /api/entities/delete.");
     Ok(Json(index_stats).into_response())
 }
@@ -205,9 +208,12 @@ async fn handle_delete_folder(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: DeleteFolderBody = super::parse_json_body(&body)?;
-    let deleted = state
-        .core()
-        .delete_folder(&payload.relative_path, payload.recursive)?;
+    let deleted = run_blocking(move || {
+        Ok(state
+            .core()
+            .delete_folder(&payload.relative_path, payload.recursive)?)
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/folders/delete.");
     Ok(Json(deleted).into_response())
 }
@@ -216,7 +222,7 @@ async fn handle_delete_folder(
 async fn handle_get_active_schema(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
-    let schema = state.core().get_active_schema()?;
+    let schema = run_blocking(move || Ok(state.core().get_active_schema()?)).await?;
     super::log_debug("transport", "Handled GET /api/schema.");
     Ok(Json(schema).into_response())
 }
@@ -226,12 +232,12 @@ async fn handle_get_entity(
     State(state): State<ServerState>,
     uri: Uri,
 ) -> Result<Response, ServerError> {
-    let raw_id = uri
+    let raw_entity_id = uri
         .path()
         .strip_prefix("/api/entities/")
         .ok_or(ServerError::InvalidPathSegment)?;
-    let entity_id = security::percent_decode_relative_path(raw_id)?;
-    let detail = state.core().get_entity(&entity_id)?;
+    let entity_id = security::percent_decode_single_segment(raw_entity_id)?;
+    let detail = run_blocking(move || Ok(state.core().get_entity(&entity_id)?)).await?;
     super::log_debug("transport", "Handled GET /api/entities/{entity_id}.");
     Ok(Json(detail).into_response())
 }
@@ -242,14 +248,14 @@ async fn handle_list_entities(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: ListEntitiesBody = super::parse_optional_json_body(&body)?;
-    let entities = state.core().list_entities(payload.filter)?;
+    let entities = run_blocking(move || Ok(state.core().list_entities(payload.filter)?)).await?;
     super::log_debug("index", "Handled POST /api/entities/list.");
     Ok(Json(entities).into_response())
 }
 
 /// Handles `GET /api/folders`.
 async fn handle_list_folders(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let folders = state.core().list_folders()?;
+    let folders = run_blocking(move || Ok(state.core().list_folders()?)).await?;
     super::log_debug("transport", "Handled GET /api/folders.");
     Ok(Json(folders).into_response())
 }
@@ -260,9 +266,12 @@ async fn handle_move_entity(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: MoveEntityBody = super::parse_json_body(&body)?;
-    let detail = state
-        .core()
-        .move_entity(&payload.entity_id, &payload.new_relative_path)?;
+    let detail = run_blocking(move || {
+        Ok(state
+            .core()
+            .move_entity(&payload.entity_id, &payload.new_relative_path)?)
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/entities/move.");
     Ok(Json(detail).into_response())
 }
@@ -273,9 +282,12 @@ async fn handle_move_folder(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: MoveFolderBody = super::parse_json_body(&body)?;
-    let moved = state
-        .core()
-        .move_folder(&payload.old_relative_path, &payload.new_relative_path)?;
+    let moved = run_blocking(move || {
+        Ok(state
+            .core()
+            .move_folder(&payload.old_relative_path, &payload.new_relative_path)?)
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/folders/move.");
     Ok(Json(moved).into_response())
 }
@@ -286,11 +298,14 @@ async fn handle_plugin_delete_folder(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginDeleteFolderBody = super::parse_json_body(&body)?;
-    let deleted = state.core().plugin_delete_folder(
-        &payload.plugin_id,
-        &payload.relative_path,
-        payload.recursive,
-    )?;
+    let deleted = run_blocking(move || {
+        Ok(state.core().plugin_delete_folder(
+            &payload.plugin_id,
+            &payload.relative_path,
+            payload.recursive,
+        )?)
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/plugins/folders/delete.");
     Ok(Json(deleted).into_response())
 }
@@ -301,11 +316,14 @@ async fn handle_plugin_move_folder(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginMoveFolderBody = super::parse_json_body(&body)?;
-    let moved = state.core().plugin_move_folder(
-        &payload.plugin_id,
-        &payload.old_relative_path,
-        &payload.new_relative_path,
-    )?;
+    let moved = run_blocking(move || {
+        Ok(state.core().plugin_move_folder(
+            &payload.plugin_id,
+            &payload.old_relative_path,
+            &payload.new_relative_path,
+        )?)
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/plugins/folders/move.");
     Ok(Json(moved).into_response())
 }
@@ -316,18 +334,21 @@ async fn handle_plugin_rename_folder(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginRenameFolderBody = super::parse_json_body(&body)?;
-    let renamed = state.core().plugin_rename_folder(
-        &payload.plugin_id,
-        &payload.old_relative_path,
-        &payload.new_name,
-    )?;
+    let renamed = run_blocking(move || {
+        Ok(state.core().plugin_rename_folder(
+            &payload.plugin_id,
+            &payload.old_relative_path,
+            &payload.new_name,
+        )?)
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/plugins/folders/rename.");
     Ok(Json(renamed).into_response())
 }
 
 /// Handles `POST /api/index/rebuild`.
 async fn handle_rebuild_index(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let index_stats = state.core().rebuild_index()?;
+    let index_stats = run_blocking(move || Ok(state.core().rebuild_index()?)).await?;
     super::log_debug("index", "Handled POST /api/index/rebuild.");
     Ok(Json(index_stats).into_response())
 }
@@ -338,9 +359,12 @@ async fn handle_rename_folder(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: RenameFolderBody = super::parse_json_body(&body)?;
-    let renamed = state
-        .core()
-        .rename_folder(&payload.old_relative_path, &payload.new_name)?;
+    let renamed = run_blocking(move || {
+        Ok(state
+            .core()
+            .rename_folder(&payload.old_relative_path, &payload.new_name)?)
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/folders/rename.");
     Ok(Json(renamed).into_response())
 }
@@ -351,7 +375,7 @@ async fn handle_save_entity(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SaveEntityBody = super::parse_json_body(&body)?;
-    let detail = state.core().save_entity(payload.file)?;
+    let detail = run_blocking(move || Ok(state.core().save_entity(payload.file)?)).await?;
     super::log_debug("transport", "Handled POST /api/entities/save.");
     Ok(Json(detail).into_response())
 }
@@ -362,9 +386,12 @@ async fn handle_save_raw_nom(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SaveRawNomBody = super::parse_json_body(&body)?;
-    let detail = state
-        .core()
-        .save_raw_nom(&payload.entity_id, &payload.raw_source)?;
+    let detail = run_blocking(move || {
+        Ok(state
+            .core()
+            .save_raw_nom(&payload.entity_id, &payload.raw_source)?)
+    })
+    .await?;
     super::log_debug("nom", "Handled POST /api/entities/save-raw.");
     Ok(Json(detail).into_response())
 }
@@ -375,9 +402,12 @@ async fn handle_save_raw_nom_file(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SaveRawNomFileBody = super::parse_json_body(&body)?;
-    let outcome = state
-        .core()
-        .save_raw_nom_file(&payload.relative_path, &payload.raw_source)?;
+    let outcome = run_blocking(move || {
+        Ok(state
+            .core()
+            .save_raw_nom_file(&payload.relative_path, &payload.raw_source)?)
+    })
+    .await?;
     super::log_debug("nom", "Handled POST /api/entities/save-raw-file.");
     Ok(Json(outcome).into_response())
 }
@@ -388,9 +418,12 @@ async fn handle_validate_raw_nom(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: ValidateRawNomBody = super::parse_json_body(&body)?;
-    let validation = state
-        .core()
-        .validate_raw_nom(payload.relative_path.as_deref(), &payload.raw_source)?;
+    let validation = run_blocking(move || {
+        Ok(state
+            .core()
+            .validate_raw_nom(payload.relative_path.as_deref(), &payload.raw_source)?)
+    })
+    .await?;
     super::log_debug("nom", "Handled POST /api/entities/validate-raw.");
     Ok(Json(validation).into_response())
 }

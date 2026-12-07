@@ -4,13 +4,20 @@
 //! Read-only desktop System-FS operations: places, bounded directory listings, stat,
 //! cancelable recursive search, and OS recent files (`system_fs:read`).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::File;
+use std::fs::{self, DirEntry};
+#[cfg(target_os = "linux")]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+#[cfg(target_os = "linux")]
 use stratomicon_library::percent_decode_utf8;
+use stratomicon_library::split_file_name_stem_extension;
 
 use crate::dto::{
     SystemDirListingDto, SystemFsEntryDto, SystemFsSearchOptionsDto, SystemPlaceEntryDto,
@@ -18,12 +25,53 @@ use crate::dto::{
 use crate::error::IpcError;
 
 use super::shared::{
-    build_system_fs_entry, check_not_cancelled, validate_system_path, MapSystemFsIo,
-    MAX_DIR_ENTRIES, MAX_RECENTS, MAX_SEARCH_RESULTS, MAX_SEARCH_VISITED_DIRS,
+    build_system_fs_entry, check_not_cancelled, is_hidden_entry_name, read_regular_file_bounded,
+    validate_system_path, MapSystemFsIo, MAX_DIR_ENTRIES, MAX_RECENTS, MAX_SEARCH_RESULTS,
+    MAX_SEARCH_VISITED_DIRS,
 };
 
-/// Maximum bytes read from `recently-used.xbel` or `user-dirs.dirs` metadata files (8 MiB).
+/// Maximum bytes read from `recently-used.xbel`, `/proc/mounts`, or `user-dirs.dirs` metadata files (8 MiB).
 const MAX_XDG_METADATA_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum bytes read from procfs pseudo-files as `u64` (8 MiB).
+#[cfg(target_os = "linux")]
+const MAX_XDG_METADATA_BYTES_U64: u64 = 8 * 1024 * 1024;
+
+/// Immutable parameters shared across directories visited by `search_directory`.
+struct SearchContext<'a> {
+    cancel_flag: &'a AtomicBool,
+    extensions: &'a BTreeSet<String>,
+    include_hidden: bool,
+    max_results: usize,
+    query_lower: &'a str,
+}
+
+/// Decodes standard octal escapes (`\040`, `\011`, `\012`, `\134`) in `/proc/mounts` in one pass.
+#[cfg(target_os = "linux")]
+pub(super) fn decode_proc_mount_path(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = String::with_capacity(raw.len());
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if let Some(replacement) = match_proc_mount_escape(bytes, index) {
+            decoded.push(replacement);
+            index += 4;
+            continue;
+        }
+        let Some(rest) = raw.get(index..) else {
+            break;
+        };
+        let Some(character) = rest.chars().next() else {
+            break;
+        };
+        decoded.push(character);
+        index += character.len_utf8();
+    }
+    decoded
+}
 
 /// Lists immediate children of `raw_path`, bounded by [`MAX_DIR_ENTRIES`] and sorted folders-first.
 ///
@@ -48,6 +96,9 @@ pub(super) fn list_directory(
         let Ok(item) = item_result else {
             continue;
         };
+        if !include_hidden && is_hidden_entry_name(&item.file_name()) {
+            continue;
+        }
         let Ok(entry) = build_system_fs_entry(&item.path(), true) else {
             continue;
         };
@@ -61,7 +112,7 @@ pub(super) fn list_directory(
         entries.push(entry);
     }
 
-    entries.sort_by(compare_entries_dirs_first);
+    entries.sort_unstable_by(compare_entries_dirs_first);
     let parent_path = directory
         .parent()
         .map(|parent| parent.to_string_lossy().into_owned());
@@ -118,13 +169,21 @@ pub(super) fn list_recents(limit: Option<usize>) -> Vec<SystemFsEntryDto> {
     results
 }
 
-/// Immutable parameters shared across directories visited by `search_directory`.
-struct SearchContext<'a> {
-    cancel_flag: &'a AtomicBool,
-    extensions: &'a BTreeSet<String>,
-    include_hidden: bool,
-    max_results: usize,
-    query_lower: &'a str,
+/// Parses Linux `recently-used.xbel` bookmark tags into existing local paths ordered newest first.
+#[cfg(target_os = "linux")]
+pub(super) fn parse_recently_used_xbel(content: &str, limit: usize) -> Vec<PathBuf> {
+    let mut parsed: Vec<(String, PathBuf)> = Vec::new();
+    for segment in content.split("<bookmark ").skip(1) {
+        if let Some(bookmark) = parse_xbel_bookmark_tag(segment) {
+            parsed.push(bookmark);
+        }
+    }
+    parsed.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+    parsed
+        .into_iter()
+        .take(limit.saturating_mul(2))
+        .map(|(_, path)| path)
+        .collect()
 }
 
 /// Performs a bounded, cancelable, non-symlink-following recursive search under `raw_root`.
@@ -158,18 +217,23 @@ pub(super) fn search_directory(
 
     let mut stack = vec![root];
     let mut results = Vec::new();
-    let mut visited_dirs = 0_usize;
+    let mut visited_directories = 0_usize;
 
-    while let Some(current_dir) = stack.pop() {
+    while let Some(current_directory) = stack.pop() {
         check_not_cancelled(cancel_flag)?;
-        visited_dirs = visited_dirs.saturating_add(1);
-        if visited_dirs > MAX_SEARCH_VISITED_DIRS || results.len() >= max_results {
+        visited_directories = visited_directories.saturating_add(1);
+        if visited_directories > MAX_SEARCH_VISITED_DIRS || results.len() >= max_results {
             break;
         }
-        scan_search_directory(&current_dir, &search_context, &mut stack, &mut results)?;
+        scan_search_directory(
+            &current_directory,
+            &search_context,
+            &mut stack,
+            &mut results,
+        )?;
     }
 
-    results.sort_by(compare_entries_dirs_first);
+    results.sort_unstable_by(compare_entries_dirs_first);
     Ok(results)
 }
 
@@ -183,7 +247,7 @@ pub(super) fn stat_path(raw_path: &str) -> Result<SystemFsEntryDto, IpcError> {
     build_system_fs_entry(&path, true)
 }
 
-/// Appends Linux root and removable/local mount points from `/proc/mounts`.
+/// Appends Linux root and removable/local mount points from `/proc/mounts` with a bounded read.
 #[cfg(target_os = "linux")]
 fn append_drives_and_mounts(places: &mut Vec<SystemPlaceEntryDto>, seen: &mut BTreeSet<String>) {
     push_place_if_dir(
@@ -195,7 +259,7 @@ fn append_drives_and_mounts(places: &mut Vec<SystemPlaceEntryDto>, seen: &mut BT
         "Filesystem",
         Path::new("/"),
     );
-    let Ok(raw_mounts) = fs::read_to_string("/proc/mounts") else {
+    let Some(raw_mounts) = read_proc_mounts_bounded() else {
         return;
     };
     let mut mount_index = 1_usize;
@@ -281,27 +345,37 @@ fn append_user_directories(
         ),
         ("videos", "XDG_VIDEOS_DIR", "video", "Videos", "Videos"),
     ];
-    for (id, xdg_key, icon, label, fallback_dir) in standard {
+    for (id, xdg_key, icon, label, fallback_directory) in standard {
         let candidate = xdg_overrides
             .get(xdg_key)
             .cloned()
-            .unwrap_or_else(|| home.join(fallback_dir));
+            .unwrap_or_else(|| home.join(fallback_directory));
         push_place_if_dir(places, seen, id, icon, "user_dir", label, &candidate);
     }
 }
 
-/// Collects recent file paths on Linux from XDG `recently-used.xbel`.
+/// Compares two strings ASCII case-insensitively without allocating temporary lowercase strings.
+fn cmp_ascii_case_insensitive(left: &str, right: &str) -> Ordering {
+    for (left_byte, right_byte) in left.bytes().zip(right.bytes()) {
+        let ordering = left_byte
+            .to_ascii_lowercase()
+            .cmp(&right_byte.to_ascii_lowercase());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+/// Collects recent file paths on Linux from XDG `recently-used.xbel` with bounded regular-file reads.
 #[cfg(target_os = "linux")]
 fn collect_recent_paths(limit: usize) -> Vec<PathBuf> {
     let Some(xbel_path) = resolve_linux_xbel_path() else {
         return Vec::new();
     };
-    let Ok(bytes) = fs::read(&xbel_path) else {
+    let Some(bytes) = read_regular_file_bounded(&xbel_path, MAX_XDG_METADATA_BYTES) else {
         return Vec::new();
     };
-    if bytes.len() > MAX_XDG_METADATA_BYTES {
-        return Vec::new();
-    }
     let Ok(content) = String::from_utf8(bytes) else {
         return Vec::new();
     };
@@ -314,11 +388,11 @@ fn collect_recent_paths(limit: usize) -> Vec<PathBuf> {
     let Ok(appdata) = env::var("APPDATA") else {
         return Vec::new();
     };
-    let recent_dir = PathBuf::from(appdata)
+    let recent_directory = PathBuf::from(appdata)
         .join("Microsoft")
         .join("Windows")
         .join("Recent");
-    let Ok(entries) = fs::read_dir(recent_dir) else {
+    let Ok(entries) = fs::read_dir(recent_directory) else {
         return Vec::new();
     };
     let mut items = Vec::new();
@@ -326,10 +400,13 @@ fn collect_recent_paths(limit: usize) -> Vec<PathBuf> {
         let Ok(entry) = entry_result else {
             continue;
         };
-        let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
         items.push((modified, entry.path()));
     }
-    items.sort_by(|left, right| right.0.cmp(&left.0));
+    items.sort_unstable_by(|left, right| right.0.cmp(&left.0));
     items
         .into_iter()
         .take(limit)
@@ -343,38 +420,91 @@ fn collect_recent_paths(_limit: usize) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Sorts directories before files, then case-insensitively by entry name.
-fn compare_entries_dirs_first(
-    left: &SystemFsEntryDto,
-    right: &SystemFsEntryDto,
-) -> std::cmp::Ordering {
+/// Sorts directories before files, then ASCII case-insensitively by entry name without allocations.
+fn compare_entries_dirs_first(left: &SystemFsEntryDto, right: &SystemFsEntryDto) -> Ordering {
     right
         .is_dir
         .cmp(&left.is_dir)
-        .then_with(|| {
-            left.name
-                .to_ascii_lowercase()
-                .cmp(&right.name.to_ascii_lowercase())
-        })
+        .then_with(|| cmp_ascii_case_insensitive(&left.name, &right.name))
         .then_with(|| left.name.cmp(&right.name))
 }
 
-/// Decodes standard octal space escapes (`\040`) appearing in `/proc/mounts` paths.
-#[cfg(target_os = "linux")]
-fn decode_proc_mount_path(raw: &str) -> String {
-    raw.replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\134", "\\")
+/// Returns true when `haystack` contains lowercase `needle_lower` ASCII case-insensitively.
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let needle_bytes = needle_lower.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
 }
 
-/// Extracts an XML attribute value (`attr="..."`) from a single bookmark tag slice.
+/// Extracts an XML attribute value (`attr="..."`) from a bookmark tag slice without allocating.
 #[cfg(target_os = "linux")]
 fn extract_xml_attribute<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
-    let needle = format!("{attribute}=\"");
-    let start = tag.find(&needle)?.saturating_add(needle.len());
-    let rest = tag.get(start..)?;
-    let end = rest.find('"')?;
-    rest.get(..end)
+    let mut remaining = tag;
+    while let Some(position) = remaining.find(attribute) {
+        let after_name = remaining.get(position + attribute.len()..)?;
+        let boundary_ok = position == 0
+            || remaining
+                .as_bytes()
+                .get(position - 1)
+                .is_some_and(u8::is_ascii_whitespace);
+        if boundary_ok {
+            if let Some(after_quote) = after_name.strip_prefix("=\"") {
+                let end = after_quote.find('"')?;
+                return after_quote.get(..end);
+            }
+        }
+        remaining = after_name;
+    }
+    None
+}
+
+/// Evaluates one directory child during recursive search, pruning before metadata hydration.
+fn inspect_search_entry(
+    item: &DirEntry,
+    search_context: &SearchContext<'_>,
+    stack: &mut Vec<PathBuf>,
+    results: &mut Vec<SystemFsEntryDto>,
+) {
+    let file_name = item.file_name();
+    if !search_context.include_hidden && is_hidden_entry_name(&file_name) {
+        return;
+    }
+    let Ok(file_type) = item.file_type() else {
+        return;
+    };
+    let is_symlink = file_type.is_symlink();
+    let is_dir = !is_symlink && file_type.is_dir();
+    let path = item.path();
+
+    if is_dir {
+        if search_context.include_hidden || !is_windows_hidden_entry(&path) {
+            stack.push(path.clone());
+        } else {
+            return;
+        }
+    }
+
+    let name_text = file_name.to_string_lossy();
+    if !matches_raw_search_criteria(
+        &name_text,
+        is_dir,
+        search_context.query_lower,
+        search_context.extensions,
+    ) {
+        return;
+    }
+    let Ok(entry) = build_system_fs_entry(&path, false) else {
+        return;
+    };
+    if !search_context.include_hidden && entry.is_hidden {
+        return;
+    }
+    results.push(entry);
 }
 
 /// Returns true when a Linux mount path belongs to user-visible removable or mounted storage.
@@ -383,19 +513,59 @@ fn is_user_visible_mount(path: &str) -> bool {
     path.starts_with("/mnt/") || path.starts_with("/media/") || path.starts_with("/run/media/")
 }
 
-/// Returns true when `entry` matches both the substring query and optional extension allowlist.
-fn matches_search_criteria(
-    entry: &SystemFsEntryDto,
+/// Returns true when a path carries the Windows hidden attribute (always false on Unix).
+#[cfg(windows)]
+fn is_windows_hidden_entry(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    fs::symlink_metadata(path)
+        .map(|metadata| (metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0)
+        .unwrap_or(false)
+}
+
+/// Returns false for Windows hidden attribute checks on non-Windows targets.
+#[cfg(not(windows))]
+const fn is_windows_hidden_entry(_path: &Path) -> bool {
+    false
+}
+
+/// Matches a four-byte `/proc/mounts` octal escape sequence at `index`.
+#[cfg(target_os = "linux")]
+fn match_proc_mount_escape(bytes: &[u8], index: usize) -> Option<char> {
+    match bytes.get(index..index + 4) {
+        Some(b"\\040") => Some(' '),
+        Some(b"\\011") => Some('\t'),
+        Some(b"\\012") => Some('\n'),
+        Some(b"\\134") => Some('\\'),
+        _ => None,
+    }
+}
+
+/// Checks filename substring and optional extension allowlist before running `symlink_metadata`.
+fn matches_raw_search_criteria(
+    file_name: &str,
+    is_dir: bool,
     query_lower: &str,
     extensions: &BTreeSet<String>,
 ) -> bool {
-    if !query_lower.is_empty() && !entry.name.to_ascii_lowercase().contains(query_lower) {
+    if !query_lower.is_empty() && !contains_ascii_case_insensitive(file_name, query_lower) {
         return false;
     }
-    if !extensions.is_empty() && (entry.is_dir || !extensions.contains(&entry.extension)) {
+    if extensions.is_empty() {
+        return true;
+    }
+    if is_dir {
         return false;
     }
-    true
+    let (_, extension_with_dot) = split_file_name_stem_extension(file_name);
+    let extension = extension_with_dot.trim_start_matches('.');
+    if extension.is_empty() {
+        return false;
+    }
+    extensions
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(extension))
 }
 
 /// Normalizes caller extension filters by trimming whitespace, leading dots, and lowercasing.
@@ -410,54 +580,32 @@ fn normalize_extension_filters(raw_extensions: &[String]) -> BTreeSet<String> {
     normalized
 }
 
-/// Parses Linux `recently-used.xbel` bookmark tags into existing local paths ordered newest first.
+/// Parses one `<bookmark ...>` tag fragment from `recently-used.xbel`.
 #[cfg(target_os = "linux")]
-pub(super) fn parse_recently_used_xbel(content: &str, limit: usize) -> Vec<PathBuf> {
-    let mut parsed: Vec<(String, PathBuf)> = Vec::new();
-    for segment in content.split("<bookmark ").skip(1) {
-        let Some(tag_end) = segment.find('>') else {
-            continue;
-        };
-        let Some(tag) = segment.get(..tag_end) else {
-            continue;
-        };
-        let Some(href) = extract_xml_attribute(tag, "href") else {
-            continue;
-        };
-        let Some(raw_file_path) = href.strip_prefix("file://") else {
-            continue;
-        };
-        let Ok(decoded) = percent_decode_utf8(raw_file_path) else {
-            continue;
-        };
-        let Ok(path) = validate_system_path(&decoded) else {
-            continue;
-        };
-        let sort_key = extract_xml_attribute(tag, "visited")
-            .or_else(|| extract_xml_attribute(tag, "modified"))
-            .unwrap_or("")
-            .to_owned();
-        parsed.push((sort_key, path));
-    }
-    parsed.sort_by(|left, right| right.0.cmp(&left.0));
-    parsed
-        .into_iter()
-        .take(limit.saturating_mul(2))
-        .map(|(_, path)| path)
-        .collect()
+fn parse_xbel_bookmark_tag(segment: &str) -> Option<(String, PathBuf)> {
+    let tag_end = segment.find('>')?;
+    let tag = segment.get(..tag_end)?;
+    let href = extract_xml_attribute(tag, "href")?;
+    let raw_file_path = href.strip_prefix("file://")?;
+    let decoded = percent_decode_utf8(raw_file_path).ok()?;
+    let path = validate_system_path(&decoded).ok()?;
+    let sort_key = extract_xml_attribute(tag, "visited")
+        .or_else(|| extract_xml_attribute(tag, "modified"))
+        .unwrap_or("")
+        .to_owned();
+    Some((sort_key, path))
 }
 
-/// Parses `~/.config/user-dirs.dirs` into resolved absolute directory paths on Linux.
+/// Parses `~/.config/user-dirs.dirs` into resolved absolute directory paths with bounded reads.
 fn parse_xdg_user_dirs(home: &Path) -> BTreeMap<String, PathBuf> {
     let mut map = BTreeMap::new();
     let config_root =
         env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
-    let Ok(bytes) = fs::read(config_root.join("user-dirs.dirs")) else {
+    let Some(bytes) =
+        read_regular_file_bounded(&config_root.join("user-dirs.dirs"), MAX_XDG_METADATA_BYTES)
+    else {
         return map;
     };
-    if bytes.len() > MAX_XDG_METADATA_BYTES {
-        return map;
-    }
     let Ok(content) = String::from_utf8(bytes) else {
         return map;
     };
@@ -509,6 +657,20 @@ fn push_place_if_dir(
     }
 }
 
+/// Reads `/proc/mounts` strictly bounded via `Read::take` (procfs reports `len() == 0`).
+#[cfg(target_os = "linux")]
+fn read_proc_mounts_bounded() -> Option<String> {
+    let file = File::open("/proc/mounts").ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_XDG_METADATA_BYTES_U64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_XDG_METADATA_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Resolves the current desktop user's home directory from platform environment variables.
 fn resolve_home_directory() -> Option<PathBuf> {
     env::var_os("HOME")
@@ -553,23 +715,7 @@ fn scan_search_directory(
         let Ok(item) = item_result else {
             continue;
         };
-        let path = item.path();
-        let Ok(entry) = build_system_fs_entry(&path, false) else {
-            continue;
-        };
-        if !search_context.include_hidden && entry.is_hidden {
-            continue;
-        }
-        if entry.is_dir && !entry.is_symlink {
-            stack.push(path);
-        }
-        if matches_search_criteria(
-            &entry,
-            search_context.query_lower,
-            search_context.extensions,
-        ) {
-            results.push(entry);
-        }
+        inspect_search_entry(&item, search_context, stack, results);
     }
     Ok(())
 }

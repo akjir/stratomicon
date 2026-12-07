@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use stratomicon_library::is_valid_entity_id;
 use stratomicon_library::nom_base::{ArgumentToken, BlockMember, BlockNode, FieldNode, FileNode};
 
+use crate::error::CoreError;
+
 use super::types::{
     ConfigScope, ConfigTier, ConfigValue, MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_SCOPES,
     MAX_CONFIG_STRING_BYTES,
 };
-use crate::error::CoreError;
 
 /// Canonical `STRAT-CONFIG` entity schema version (`STRAT-CONFIG-004`).
 pub(super) const CONFIG_SPEC_VERSION: &str = "0.8.0";
@@ -43,6 +44,14 @@ const MAX_TOMBSTONE_RETENTION_DAYS: i64 = 3_650;
 
 /// Minimum `sync.tombstone_retention_days` value (`NOM-SYNC-007`).
 const MIN_TOMBSTONE_RETENTION_DAYS: i64 = 1;
+
+/// Accumulated header fields parsed from the root `config` entity before final verification.
+#[derive(Default)]
+struct ParsedConfigHeaders {
+    has_spec: bool,
+    tier: Option<ConfigTier>,
+    vault_id: Option<String>,
+}
 
 /// Maps a `<scope_directive>` back into [`ConfigScope`] (primary `<plugin_id>_config` -> `Plugin`).
 pub(super) fn directive_to_scope(directive: &str) -> Option<ConfigScope> {
@@ -123,53 +132,18 @@ pub(super) fn is_valid_plugin_namespace(plugin_id: &str) -> bool {
 pub(super) fn parse_config_entity_headers(
     fields: &[FieldNode],
 ) -> Result<(ConfigTier, Option<String>), CoreError> {
-    let mut has_spec = false;
-    let mut tier: Option<ConfigTier> = None;
-    let mut vault_id: Option<String> = None;
-
+    let mut headers = ParsedConfigHeaders::default();
     for field in fields {
-        match field.name.as_str() {
-            "config_spec" => {
-                if has_spec
-                    || field.arguments.len() != 1
-                    || !matches!(&field.arguments[0], ArgumentToken::BareWord(v) if v == CONFIG_SPEC_VERSION)
-                {
-                    return Err(CoreError::ConfigInvalidValue { line: 1 });
-                }
-                has_spec = true;
-            }
-            "tier" => {
-                if tier.is_some() || field.arguments.len() != 1 {
-                    return Err(CoreError::ConfigInvalidValue { line: 1 });
-                }
-                let ArgumentToken::BareWord(raw) = &field.arguments[0] else {
-                    return Err(CoreError::ConfigInvalidValue { line: 1 });
-                };
-                tier = Some(
-                    ConfigTier::from_token(raw).ok_or(CoreError::ConfigInvalidValue { line: 1 })?,
-                );
-            }
-            "vault_id" => {
-                if vault_id.is_some() || field.arguments.len() != 1 {
-                    return Err(CoreError::ConfigInvalidValue { line: 1 });
-                }
-                let ArgumentToken::BareWord(raw) = &field.arguments[0] else {
-                    return Err(CoreError::ConfigInvalidValue { line: 1 });
-                };
-                if !is_valid_entity_id(raw) {
-                    return Err(CoreError::ConfigInvalidValue { line: 1 });
-                }
-                vault_id = Some(raw.clone());
-            }
-            _ => {}
-        }
+        apply_config_header_field(field, &mut headers)?;
     }
 
-    if !has_spec {
+    if !headers.has_spec {
         return Err(CoreError::ConfigInvalidValue { line: 1 });
     }
-    let resolved_tier = tier.ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
-    Ok((resolved_tier, vault_id))
+    let resolved_tier = headers
+        .tier
+        .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
+    Ok((resolved_tier, headers.vault_id))
 }
 
 /// Converts a [`ConfigScope`] into its canonical `STRAT-CONFIG 0.8.0` `<scope_directive>`.
@@ -244,23 +218,12 @@ pub(super) fn validate_config_scopes(
     let mut plugin_block_counts: BTreeMap<&str, usize> = BTreeMap::new();
 
     for block in blocks {
-        if reject_duplicate_scopes && !seen_directives.insert(block.directive.as_str()) {
-            return Err(CoreError::ConfigInvalidScope);
-        }
-        if let Some((plugin_id, section)) = block.directive.split_once('_') {
-            if !is_valid_plugin_namespace(plugin_id) || !is_valid_plugin_section_suffix(section) {
-                return Err(CoreError::ConfigInvalidScope);
-            }
-            let count = plugin_block_counts.entry(plugin_id).or_insert(0);
-            *count += 1;
-            if *count > MAX_BLOCKS_PER_PLUGIN {
-                return Err(CoreError::ConfigMaxScopesExceeded {
-                    max_scopes: MAX_BLOCKS_PER_PLUGIN,
-                });
-            }
-        } else if !is_valid_core_module_name(&block.directive) {
-            return Err(CoreError::ConfigInvalidScope);
-        }
+        validate_single_scope_block(
+            block,
+            &mut seen_directives,
+            &mut plugin_block_counts,
+            reject_duplicate_scopes,
+        )?;
     }
     Ok(())
 }
@@ -281,16 +244,58 @@ pub(super) fn validate_option_entry(
     validate_core_option_value(module_name, key, value)
 }
 
+/// Validates and records one direct `config` entity header field into `headers`.
+fn apply_config_header_field(
+    field: &FieldNode,
+    headers: &mut ParsedConfigHeaders,
+) -> Result<(), CoreError> {
+    match field.name.as_str() {
+        "config_spec" => {
+            let version = expect_single_bare_word(field)?;
+            if headers.has_spec || version != CONFIG_SPEC_VERSION {
+                return Err(CoreError::ConfigInvalidValue { line: 1 });
+            }
+            headers.has_spec = true;
+        }
+        "tier" => {
+            let raw = expect_single_bare_word(field)?;
+            if headers.tier.is_some() {
+                return Err(CoreError::ConfigInvalidValue { line: 1 });
+            }
+            let parsed_tier =
+                ConfigTier::from_token(raw).ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
+            headers.tier = Some(parsed_tier);
+        }
+        "vault_id" => {
+            let raw = expect_single_bare_word(field)?;
+            if headers.vault_id.is_some() || !is_valid_entity_id(raw) {
+                return Err(CoreError::ConfigInvalidValue { line: 1 });
+            }
+            headers.vault_id = Some(raw.to_owned());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Extracts the single `BareWord` token from a config header field or rejects invalid shapes.
+fn expect_single_bare_word(field: &FieldNode) -> Result<&str, CoreError> {
+    let [ArgumentToken::BareWord(token)] = field.arguments.as_slice() else {
+        return Err(CoreError::ConfigInvalidValue { line: 1 });
+    };
+    Ok(token.as_str())
+}
+
 /// Validates a loopback socket address (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
 fn is_valid_loopback_bind_address(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.len() < 3 || trimmed.len() > 256 {
         return false;
     }
-    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+    let Some((host, port_text)) = trimmed.rsplit_once(':') else {
         return false;
     };
-    if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+    if port_text.is_empty() || port_text.parse::<u16>().is_err() {
         return false;
     }
     matches!(host, "127.0.0.1" | "[::1]" | "localhost")
@@ -334,20 +339,30 @@ fn validate_config_block_bounds(
     }
 
     for member in &block.children {
-        match member {
-            BlockMember::Field(field) => validate_config_field_bounds(field)?,
-            BlockMember::SubBlock(sub) => {
-                *scope_sub_blocks += 1;
-                if *scope_sub_blocks > MAX_SUB_BLOCKS_PER_SCOPE {
-                    return Err(CoreError::ConfigMaxOptionsExceeded {
-                        max_options: MAX_SUB_BLOCKS_PER_SCOPE,
-                    });
-                }
-                validate_config_block_bounds(sub, body_depth + 1, total_blocks, scope_sub_blocks)?;
-            }
-        }
+        validate_config_block_member(member, body_depth, total_blocks, scope_sub_blocks)?;
     }
     Ok(())
+}
+
+/// Validates bounds on one direct field or nested sub-block member inside a config block.
+fn validate_config_block_member(
+    member: &BlockMember,
+    body_depth: usize,
+    total_blocks: &mut usize,
+    scope_sub_blocks: &mut usize,
+) -> Result<(), CoreError> {
+    match member {
+        BlockMember::Field(field) => validate_config_field_bounds(field),
+        BlockMember::SubBlock(sub_block) => {
+            *scope_sub_blocks += 1;
+            if *scope_sub_blocks > MAX_SUB_BLOCKS_PER_SCOPE {
+                return Err(CoreError::ConfigMaxOptionsExceeded {
+                    max_options: MAX_SUB_BLOCKS_PER_SCOPE,
+                });
+            }
+            validate_config_block_bounds(sub_block, body_depth + 1, total_blocks, scope_sub_blocks)
+        }
+    }
 }
 
 /// Validates list cardinality and decoded UTF-8 string byte cap on one config Field.
@@ -359,13 +374,14 @@ fn validate_config_field_bounds(field: &FieldNode) -> Result<(), CoreError> {
         });
     }
     for argument in &field.arguments {
-        if let ArgumentToken::QuotedString(text) = argument {
-            if text.len() > MAX_CONFIG_STRING_BYTES {
-                return Err(CoreError::ConfigValueTooLarge {
-                    length: text.len(),
-                    max_length: MAX_CONFIG_STRING_BYTES,
-                });
-            }
+        let ArgumentToken::QuotedString(text) = argument else {
+            continue;
+        };
+        if text.len() > MAX_CONFIG_STRING_BYTES {
+            return Err(CoreError::ConfigValueTooLarge {
+                length: text.len(),
+                max_length: MAX_CONFIG_STRING_BYTES,
+            });
         }
     }
     Ok(())
@@ -395,7 +411,7 @@ fn validate_core_option_value(
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("server", "bind_address") => match value {
-            ConfigValue::String(addr) if is_valid_loopback_bind_address(addr) => Ok(()),
+            ConfigValue::String(address) if is_valid_loopback_bind_address(address) => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("sync", "tombstone_retention_days") => match value {
@@ -408,4 +424,33 @@ fn validate_core_option_value(
         },
         _ => Ok(()),
     }
+}
+
+/// Validates one Top-Level Scope Block directive, duplicate constraint, and per-plugin block cap.
+fn validate_single_scope_block<'a>(
+    block: &'a BlockNode,
+    seen_directives: &mut BTreeSet<&'a str>,
+    plugin_block_counts: &mut BTreeMap<&'a str, usize>,
+    reject_duplicate_scopes: bool,
+) -> Result<(), CoreError> {
+    if reject_duplicate_scopes && !seen_directives.insert(block.directive.as_str()) {
+        return Err(CoreError::ConfigInvalidScope);
+    }
+    let Some((plugin_id, section)) = block.directive.split_once('_') else {
+        if !is_valid_core_module_name(&block.directive) {
+            return Err(CoreError::ConfigInvalidScope);
+        }
+        return Ok(());
+    };
+    if !is_valid_plugin_namespace(plugin_id) || !is_valid_plugin_section_suffix(section) {
+        return Err(CoreError::ConfigInvalidScope);
+    }
+    let count = plugin_block_counts.entry(plugin_id).or_insert(0);
+    *count += 1;
+    if *count > MAX_BLOCKS_PER_PLUGIN {
+        return Err(CoreError::ConfigMaxScopesExceeded {
+            max_scopes: MAX_BLOCKS_PER_PLUGIN,
+        });
+    }
+    Ok(())
 }

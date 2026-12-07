@@ -5,24 +5,14 @@
 //! node address validation and unbiased random ID generation primitives.
 
 use std::collections::hash_map::RandomState;
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::hash::{BuildHasher, Hasher};
+use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sha256::{Sha256, SHA256_DIGEST_BYTES};
-
-/// Canonical 62-character ASCII Base62 alphabet (`0-9`, `A-Z`, `a-z`).
-const BASE62_ALPHABET: &[u8; 62] =
-    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-/// Largest multiple of `62` below `256` (`4 * 62 = 248`) for unbiased rejection sampling.
-const BASE62_REJECTION_LIMIT: u8 = 248;
-
-/// Monotonic counter diversifying entropy seeds generated within the same instant.
-static ENTROPY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-
-/// Maximum retry iterations when generating a collision-free identifier.
-const MAX_ID_GENERATION_ATTEMPTS: usize = 1_024;
 
 /// Default compact length in characters for newly generated random Base62 `<block_id>` values.
 pub const NOM_DEFAULT_BLOCK_ID_LEN: usize = 6;
@@ -42,6 +32,19 @@ pub const NOM_MAX_BLOCK_ID_LEN: usize = 64;
 /// Maximum raw ASCII byte length of a `<directive_name>` (`1..=64`).
 pub const NOM_MAX_DIRECTIVE_LEN: usize = 64;
 
+/// Canonical 62-character ASCII Base62 alphabet (`0-9`, `A-Z`, `a-z`).
+const BASE62_ALPHABET: &[u8; 62] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Largest multiple of `62` below `256` (`4 * 62 = 248`) for unbiased rejection sampling.
+const BASE62_REJECTION_LIMIT: u8 = 248;
+
+/// Monotonic counter diversifying entropy seeds generated within the same instant.
+static ENTROPY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum retry iterations when generating a collision-free identifier.
+const MAX_ID_GENERATION_ATTEMPTS: usize = 1_024;
+
 /// Typed validation failure returned by [`parse_node_address`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NodeAddressError {
@@ -50,6 +53,19 @@ pub enum NodeAddressError {
     /// Address exceeds `NOM_MAX_ADDRESS_DEPTH` (`7`) block segments or `NOM_MAX_BLOCK_ID_LEN` (`64`) bytes.
     LimitExceeded,
 }
+
+impl Display for NodeAddressError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::InvalidIdentifier => formatter.write_str("invalid node address identifier"),
+            Self::LimitExceeded => {
+                formatter.write_str("node address depth or length limit exceeded")
+            }
+        }
+    }
+}
+
+impl Error for NodeAddressError {}
 
 /// Generates a random Base62 identifier of `length` characters using OS-seeded SHA-256 CTR
 /// mixing and unbiased rejection sampling.
@@ -143,10 +159,7 @@ pub fn is_valid_directive_name(candidate: &str) -> bool {
     let Some((&first, rest)) = bytes.split_first() else {
         return false;
     };
-    if bytes.len() > NOM_MAX_DIRECTIVE_LEN {
-        return false;
-    }
-    if !(first.is_ascii_alphabetic() || first == b'_') {
+    if bytes.len() > NOM_MAX_DIRECTIVE_LEN || !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
     rest.iter()
@@ -158,6 +171,31 @@ pub fn is_valid_directive_name(candidate: &str) -> bool {
 pub fn is_valid_entity_id(candidate: &str) -> bool {
     let bytes = candidate.as_bytes();
     bytes.len() == NOM_ENTITY_ID_LEN && bytes.iter().all(u8::is_ascii_alphanumeric)
+}
+
+/// Validates a `NOM Base 1.0.0` canonical node address `<entity_id>[:<block_id>]{0..=7}`
+/// without heap allocation.
+#[must_use]
+pub fn is_valid_node_address(address: &str) -> bool {
+    if address.is_empty() {
+        return false;
+    }
+    let mut segments = address.split(':');
+    let Some(entity_id) = segments.next() else {
+        return false;
+    };
+    if !is_valid_entity_id(entity_id) {
+        return false;
+    }
+
+    let mut block_depth: usize = 0;
+    for segment in segments {
+        block_depth += 1;
+        if block_depth > NOM_MAX_ADDRESS_DEPTH || !is_valid_block_id(segment) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Validates and splits a `NOM Base 1.0.0` canonical node address `<entity_id>[:<block_id>]*`.
@@ -188,26 +226,24 @@ pub fn parse_node_address(address: &str) -> Result<Vec<&str>, NodeAddressError> 
         validate_address_block_segment(segment)?;
         parsed.push(segment);
     }
-    if address.len() > NOM_MAX_ADDRESS_BYTES {
-        return Err(NodeAddressError::LimitExceeded);
-    }
-
     Ok(parsed)
 }
 
-/// Appends unbiased Base62 characters from `digest` into `output` until `target_len` is reached.
+/// Appends unbiased Base62 characters from `digest` into `output` until `target_length` is reached.
 fn append_unbiased_base62_bytes(
     digest: &[u8; SHA256_DIGEST_BYTES],
-    target_len: usize,
+    target_length: usize,
     output: &mut String,
 ) {
     for &byte in digest {
-        if output.len() >= target_len {
+        if output.len() >= target_length {
             break;
         }
         if byte < BASE62_REJECTION_LIMIT {
             let index = usize::from(byte % 62);
-            output.push(char::from(BASE62_ALPHABET[index]));
+            if let Some(&encoded) = BASE62_ALPHABET.get(index) {
+                output.push(char::from(encoded));
+            }
         }
     }
 }
@@ -215,7 +251,7 @@ fn append_unbiased_base62_bytes(
 /// Collects a 256-bit OS-seeded entropy block from `std` `RandomState`, clock, PID, and atomic counter.
 fn collect_os_entropy_seed() -> [u8; SHA256_DIGEST_BYTES] {
     let sequence = ENTROPY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
+    let nanoseconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0_u128, |duration| duration.as_nanos());
 
@@ -224,8 +260,8 @@ fn collect_os_entropy_seed() -> [u8; SHA256_DIGEST_BYTES] {
     hasher.update(&sample_random_state_u64(sequence.wrapping_add(1)).to_be_bytes());
     hasher.update(&sample_random_state_u64(sequence.wrapping_add(2)).to_be_bytes());
     hasher.update(&sample_random_state_u64(sequence.wrapping_add(3)).to_be_bytes());
-    hasher.update(&nanos.to_be_bytes());
-    hasher.update(&std::process::id().to_be_bytes());
+    hasher.update(&nanoseconds.to_be_bytes());
+    hasher.update(&process::id().to_be_bytes());
     hasher.update(&sequence.to_be_bytes());
     hasher.finalize()
 }
@@ -233,9 +269,9 @@ fn collect_os_entropy_seed() -> [u8; SHA256_DIGEST_BYTES] {
 /// Draws 64 bits from a fresh OS-seeded `RandomState` instance.
 fn sample_random_state_u64(salt: u64) -> u64 {
     let state = RandomState::new();
-    let mut sip = state.build_hasher();
-    sip.write_u64(salt);
-    sip.finish()
+    let mut sip_hasher = state.build_hasher();
+    sip_hasher.write_u64(salt);
+    sip_hasher.finish()
 }
 
 /// Validates a single `<block_id>` segment of a canonical node address, distinguishing length limits.
@@ -356,17 +392,25 @@ mod tests {
             Ok(vec!["8jKaCdOkD2", "intro", "part-1"])
         );
 
-        let max_depth_addr = format!("8jKaCdOkD2:{}", ["a"; NOM_MAX_ADDRESS_DEPTH].join(":"));
+        let max_depth_address = format!("8jKaCdOkD2:{}", ["a"; NOM_MAX_ADDRESS_DEPTH].join(":"));
         assert_eq!(
-            parse_node_address(&max_depth_addr)
+            parse_node_address(&max_depth_address)
                 .expect("7 block segments valid")
                 .len(),
             8
         );
 
-        let too_deep_addr = format!("8jKaCdOkD2:{}", ["a"; NOM_MAX_ADDRESS_DEPTH + 1].join(":"));
+        let max_bytes_segment = "z".repeat(NOM_MAX_BLOCK_ID_LEN);
+        let max_bytes_address = format!(
+            "8jKaCdOkD2:{}",
+            [max_bytes_segment.as_str(); NOM_MAX_ADDRESS_DEPTH].join(":")
+        );
+        assert_eq!(max_bytes_address.len(), NOM_MAX_ADDRESS_BYTES);
+        assert!(parse_node_address(&max_bytes_address).is_ok());
+
+        let too_deep_address = format!("8jKaCdOkD2:{}", ["a"; NOM_MAX_ADDRESS_DEPTH + 1].join(":"));
         assert_eq!(
-            parse_node_address(&too_deep_addr),
+            parse_node_address(&too_deep_address),
             Err(NodeAddressError::LimitExceeded)
         );
 
@@ -389,5 +433,30 @@ mod tests {
                 "expected InvalidIdentifier for `{invalid}`"
             );
         }
+
+        for candidate in [
+            "",
+            "8jKaCdOkD2",
+            "8jKaCdOkD2:intro:part-1",
+            max_depth_address.as_str(),
+            max_bytes_address.as_str(),
+            too_deep_address.as_str(),
+            overlong_segment.as_str(),
+            "bad_id",
+            "8jKaCdOkD2:",
+            "8jKaCdOkD2::intro",
+            "8jKaCdOkD2:a b",
+        ] {
+            assert_eq!(
+                is_valid_node_address(candidate),
+                parse_node_address(candidate).is_ok(),
+                "zero-alloc parity mismatch for `{candidate}`"
+            );
+        }
+
+        assert!(!NodeAddressError::InvalidIdentifier.to_string().is_empty());
+        assert!(!NodeAddressError::LimitExceeded.to_string().is_empty());
+        let error_ref: &dyn Error = &NodeAddressError::LimitExceeded;
+        assert!(error_ref.source().is_none());
     }
 }

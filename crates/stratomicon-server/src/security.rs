@@ -5,7 +5,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use stratomicon_library::{
     has_unsafe_relative_path_pattern, mime_type_for_path,
@@ -46,13 +46,7 @@ pub fn is_allowed_loopback_origin(origin: &str) -> bool {
         return false;
     };
 
-    if authority.is_empty()
-        || authority.contains('/')
-        || authority.contains('?')
-        || authority.contains('#')
-        || authority.contains('@')
-        || authority.bytes().any(|byte| byte <= 0x20 || byte >= 0x7F)
-    {
+    if !is_valid_loopback_authority_chars(authority) {
         return false;
     }
 
@@ -106,35 +100,71 @@ pub fn percent_decode_relative_path(raw: &str) -> Result<String, ServerError> {
     Ok(decoded)
 }
 
+/// Percent-decodes a single URI path segment while rejecting slashes (`/` or `%2F`), traversal,
+/// hidden segments, and null bytes.
+///
+/// # Errors
+///
+/// Returns [`ServerError::InvalidPathSegment`] for malformed escapes, path separators, or unsafe segments.
+pub fn percent_decode_single_segment(raw: &str) -> Result<String, ServerError> {
+    let decoded = percent_decode_relative_path(raw)?;
+    if decoded.contains('/') {
+        return Err(ServerError::InvalidPathSegment);
+    }
+    Ok(decoded)
+}
+
 /// Reads a bounded static frontend file strictly contained inside `root`.
 ///
 /// # Errors
 ///
-/// Returns [`ServerError`] when the path escapes `root`, is missing, or exceeds size bounds.
+/// Returns [`ServerError`] when the path escapes `root`, traverses a symlink, is missing,
+/// or exceeds size bounds.
 pub fn resolve_contained_static_file(
     root: &Path,
     relative_path: &str,
 ) -> Result<(Vec<u8>, &'static str), ServerError> {
-    let decoded = percent_decode_relative_path(relative_path)?;
     let canonical_root = fs::canonicalize(root).map_err(|_| ServerError::StaticAssetNotFound)?;
-    let candidate = canonical_root.join(&decoded);
-    let canonical_file =
-        fs::canonicalize(&candidate).map_err(|_| ServerError::StaticAssetNotFound)?;
+    resolve_contained_static_file_from_canonical(&canonical_root, relative_path)
+}
 
-    if !canonical_file.starts_with(&canonical_root) || !canonical_file.is_file() {
+/// Reads a bounded static frontend file strictly contained inside an already-canonicalized `canonical_root`.
+///
+/// # Errors
+///
+/// Returns [`ServerError`] when the path escapes `canonical_root`, traverses a symlink, is not a
+/// regular file, is missing, or exceeds [`MAX_STATIC_ASSET_BYTES`].
+pub(crate) fn resolve_contained_static_file_from_canonical(
+    canonical_root: &Path,
+    relative_path: &str,
+) -> Result<(Vec<u8>, &'static str), ServerError> {
+    let decoded = percent_decode_relative_path(relative_path)?;
+    let verified_path = verify_no_symlink_segments(canonical_root, &decoded)?;
+    let canonical_file =
+        fs::canonicalize(&verified_path).map_err(|_| ServerError::StaticAssetNotFound)?;
+    if !canonical_file.starts_with(canonical_root) {
         return Err(ServerError::InvalidPathSegment);
     }
 
-    let metadata = fs::metadata(&canonical_file).map_err(|_| ServerError::StaticAssetNotFound)?;
-    let file_size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-    if file_size > MAX_STATIC_ASSET_BYTES {
+    let mut file = File::open(&canonical_file).map_err(|_| ServerError::StaticAssetNotFound)?;
+    let open_metadata = file
+        .metadata()
+        .map_err(|_| ServerError::StaticAssetNotFound)?;
+    if !open_metadata.is_file() {
+        return Err(ServerError::InvalidPathSegment);
+    }
+
+    let max_asset_bytes = u64::try_from(MAX_STATIC_ASSET_BYTES).unwrap_or(u64::MAX);
+    if open_metadata.len() > max_asset_bytes {
         return Err(ServerError::PayloadTooLarge);
     }
 
-    let mut file = File::open(&canonical_file).map_err(|_| ServerError::StaticAssetNotFound)?;
-    let mut bytes = Vec::with_capacity(file_size);
+    let initial_capacity = usize::try_from(open_metadata.len())
+        .unwrap_or(MAX_STATIC_ASSET_BYTES)
+        .min(MAX_STATIC_ASSET_BYTES);
+    let mut bytes = Vec::with_capacity(initial_capacity);
     file.by_ref()
-        .take((MAX_STATIC_ASSET_BYTES + 1) as u64)
+        .take(max_asset_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| ServerError::StaticAssetNotFound)?;
     if bytes.len() > MAX_STATIC_ASSET_BYTES {
@@ -142,4 +172,110 @@ pub fn resolve_contained_static_file(
     }
 
     Ok((bytes, mime_type_for_path(&decoded)))
+}
+
+/// Checks in a single byte pass that an origin authority is non-empty and free of forbidden bytes.
+fn is_valid_loopback_authority_chars(authority: &str) -> bool {
+    !authority.is_empty()
+        && !authority
+            .bytes()
+            .any(|byte| byte <= 0x20 || byte >= 0x7F || matches!(byte, b'/' | b'?' | b'#' | b'@'))
+}
+
+/// Walks every path segment under `canonical_root`, rejecting symlinks and non-regular final entries
+/// before opening the file handle.
+fn verify_no_symlink_segments(
+    canonical_root: &Path,
+    decoded_relative_path: &str,
+) -> Result<PathBuf, ServerError> {
+    let mut current = canonical_root.to_path_buf();
+    let mut final_is_regular_file = false;
+    for segment in decoded_relative_path.split('/') {
+        current.push(segment);
+        let segment_metadata =
+            fs::symlink_metadata(&current).map_err(|_| ServerError::StaticAssetNotFound)?;
+        let file_type = segment_metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(ServerError::InvalidPathSegment);
+        }
+        final_is_regular_file = file_type.is_file();
+    }
+    if !final_is_regular_file {
+        return Err(ServerError::InvalidPathSegment);
+    }
+    Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        std::env::temp_dir().join(format!(
+            "stratomicon-security-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn single_segment_decoder_rejects_encoded_and_literal_slashes() {
+        assert_eq!(
+            percent_decode_single_segment("4wElC0mE1a").expect("valid entity id"),
+            "4wElC0mE1a"
+        );
+        for invalid in [
+            "abc/def",
+            "abc%2Fdef",
+            "abc%2fdef",
+            "../escape",
+            "%2e%2e",
+            "bad%00id",
+        ] {
+            assert!(
+                percent_decode_single_segment(invalid).is_err(),
+                "expected single-segment rejection for `{invalid}`"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_file_resolver_rejects_symlink_segments_and_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("symlink-check");
+        let outside = unique_temp_dir("symlink-outside");
+        fs::create_dir_all(root.join("nested")).expect("nested dir");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(root.join("nested").join("ok.js"), "console.warn('ok');").expect("ok asset");
+        fs::write(outside.join("secret.txt"), "top secret").expect("outside file");
+        symlink(outside.join("secret.txt"), root.join("link.js")).expect("file symlink");
+        symlink(&outside, root.join("dirlink")).expect("dir symlink");
+
+        let (bytes, content_type) =
+            resolve_contained_static_file(&root, "nested/ok.js").expect("regular file allowed");
+        assert_eq!(bytes, b"console.warn('ok');");
+        assert_eq!(content_type, "text/javascript; charset=utf-8");
+
+        assert!(matches!(
+            resolve_contained_static_file(&root, "link.js"),
+            Err(ServerError::InvalidPathSegment)
+        ));
+        assert!(matches!(
+            resolve_contained_static_file(&root, "dirlink/secret.txt"),
+            Err(ServerError::InvalidPathSegment)
+        ));
+        assert!(matches!(
+            resolve_contained_static_file(&root, "nested"),
+            Err(ServerError::InvalidPathSegment)
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
 }

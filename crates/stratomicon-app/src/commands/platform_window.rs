@@ -20,16 +20,43 @@ use crate::platform_os::{self, FilePickerOptionsDto, PlatformCapabilitiesDto};
 
 /// Applies the configured `app.window_frame` decoration state to the main desktop window.
 pub(crate) fn apply_configured_window_frame(app_handle: &AppHandle, state: &AppState) {
+    let frame_mode = configured_window_frame_mode(state);
+    apply_window_frame_mode(app_handle, frame_mode);
+}
+
+/// Applies a resolved desktop window frame mode (`"custom"` or `"native"`) to the main window.
+pub(crate) fn apply_window_frame_mode(app_handle: &AppHandle, frame_mode: &str) {
     #[cfg(not(target_os = "android"))]
     {
-        let frame_mode = configured_window_frame_mode(state);
         if let Some(window) = app_handle.get_webview_window("main") {
             let _ = window.set_decorations(frame_mode == "native");
         }
     }
     #[cfg(target_os = "android")]
     {
-        let _ = (app_handle, state);
+        let _ = (app_handle, frame_mode);
+    }
+}
+
+/// Reads the canonical desktop window frame mode directly from `section "app"` without cloning config.
+pub(crate) fn configured_window_frame_mode(state: &AppState) -> &'static str {
+    #[cfg(not(target_os = "android"))]
+    {
+        let app_scope = ConfigScope::Module("app".to_owned());
+        match state
+            .core()
+            .get_config_option(&app_scope, "window_frame")
+            .ok()
+            .flatten()
+        {
+            Some(ConfigValue::String(raw)) if raw.trim().eq_ignore_ascii_case("native") => "native",
+            _ => "custom",
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = state;
+        "native"
     }
 }
 
@@ -51,10 +78,15 @@ pub(crate) async fn open_file_externally(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let absolute_path = state.core().resolve_vault_file_path(&relative_path)?;
-    let outcome = platform_os::open_path_externally(&app_handle, &absolute_path);
-    record_external_open_log(state.inner(), "transport.open_file_externally", &outcome);
-    outcome?;
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let absolute_path = app_state.core().resolve_vault_file_path(&relative_path)?;
+        let outcome = platform_os::open_path_externally(&app_handle, &absolute_path);
+        record_external_open_log(&app_state, "transport.open_file_externally", &outcome);
+        outcome
+    })
+    .await
+    .map_err(|_| IpcError::ExternalOpenFailed)??;
     commands::log_debug("transport", "Handled open_file_externally IPC request.");
     Ok(())
 }
@@ -131,14 +163,15 @@ pub(crate) async fn reveal_file_in_explorer(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let absolute_path = state.core().resolve_vault_file_path(&relative_path)?;
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        platform_os::reveal_file_in_explorer(&app_handle, &absolute_path)
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let absolute_path = app_state.core().resolve_vault_file_path(&relative_path)?;
+        let outcome = platform_os::reveal_file_in_explorer(&app_handle, &absolute_path);
+        record_external_open_log(&app_state, "transport.reveal_file_in_explorer", &outcome);
+        outcome
     })
     .await
-    .map_err(|_| IpcError::ExternalOpenFailed)?;
-    record_external_open_log(state.inner(), "transport.reveal_file_in_explorer", &outcome);
-    outcome?;
+    .map_err(|_| IpcError::ExternalOpenFailed)??;
     commands::log_debug("transport", "Handled reveal_file_in_explorer IPC request.");
     Ok(())
 }
@@ -150,14 +183,15 @@ pub(crate) async fn reveal_vault_in_explorer(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let directory = state.core().resolve_vault_directory_path(&vault_id)?;
-    let outcome = platform_os::reveal_directory_in_explorer(&app_handle, &directory);
-    record_external_open_log(
-        state.inner(),
-        "transport.reveal_vault_in_explorer",
-        &outcome,
-    );
-    outcome?;
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let directory = app_state.core().resolve_vault_directory_path(&vault_id)?;
+        let outcome = platform_os::reveal_directory_in_explorer(&app_handle, &directory);
+        record_external_open_log(&app_state, "transport.reveal_vault_in_explorer", &outcome);
+        outcome
+    })
+    .await
+    .map_err(|_| IpcError::ExternalOpenFailed)??;
     commands::log_debug("transport", "Handled reveal_vault_in_explorer IPC request.");
     Ok(())
 }
@@ -281,21 +315,6 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
             maximized: false,
             platform: "android",
         }
-    }
-}
-
-/// Reads the canonical desktop window frame mode directly from `section "app"` without cloning config.
-#[cfg(not(target_os = "android"))]
-fn configured_window_frame_mode(state: &AppState) -> &'static str {
-    let app_scope = ConfigScope::Module("app".to_owned());
-    match state
-        .core()
-        .get_config_option(&app_scope, "window_frame")
-        .ok()
-        .flatten()
-    {
-        Some(ConfigValue::String(raw)) if raw.trim().eq_ignore_ascii_case("native") => "native",
-        _ => "custom",
     }
 }
 

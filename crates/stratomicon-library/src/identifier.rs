@@ -3,6 +3,8 @@
 
 //! Canonical Stratomicon lowercase ASCII identifier validation and filename slug helpers.
 
+use crate::uri;
+
 /// Maximum permitted byte length for a Stratomicon config section suffix (`STRAT-CONFIG-005`).
 pub const MAX_CONFIG_SECTION_SUFFIX_BYTES: usize = 31;
 
@@ -15,16 +17,7 @@ pub const MAX_PLUGIN_ID_BYTES: usize = 32;
 /// Validates a `STRAT-CONFIG 0.8.0` plugin section suffix (`[a-z][a-z0-9-]{0,30}`, zero `_`).
 #[must_use]
 pub fn is_valid_config_section_suffix(candidate: &str) -> bool {
-    let bytes = candidate.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_CONFIG_SECTION_SUFFIX_BYTES {
-        return false;
-    }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    is_valid_lowercase_hyphen_identifier(candidate, MAX_CONFIG_SECTION_SUFFIX_BYTES)
 }
 
 /// Validates a custom HTML element tag name (lowercase ASCII with at least one hyphen, `3..=64` bytes).
@@ -34,10 +27,13 @@ pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
     if bytes.len() < 3 || bytes.len() > MAX_IDENTIFIER_BYTES {
         return false;
     }
-    if !bytes[0].is_ascii_lowercase() || !bytes.contains(&b'-') {
+    let Some(&first) = bytes.first() else {
         return false;
-    }
-    if bytes[bytes.len() - 1] == b'-' {
+    };
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() || last == b'-' || !bytes.contains(&b'-') {
         return false;
     }
     bytes
@@ -49,13 +45,14 @@ pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
 #[must_use]
 pub fn is_valid_identifier(candidate: &str) -> bool {
     let bytes = candidate.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_IDENTIFIER_BYTES {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if bytes.len() > MAX_IDENTIFIER_BYTES || !(first.is_ascii_lowercase() || first.is_ascii_digit())
+    {
         return false;
     }
-    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
-        return false;
-    }
-    bytes.iter().all(|byte| {
+    rest.iter().all(|byte| {
         byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'_'
     })
 }
@@ -64,13 +61,13 @@ pub fn is_valid_identifier(candidate: &str) -> bool {
 #[must_use]
 pub fn is_valid_lowercase_identifier(candidate: &str) -> bool {
     let bytes = candidate.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_IDENTIFIER_BYTES {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if bytes.len() > MAX_IDENTIFIER_BYTES || !first.is_ascii_lowercase() {
         return false;
     }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes[1..].iter().all(|byte| {
+    rest.iter().all(|byte| {
         byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'_'
     })
 }
@@ -78,16 +75,7 @@ pub fn is_valid_lowercase_identifier(candidate: &str) -> bool {
 /// Validates a canonical `STRAT-RULESET 0.5.0` namespace (`[a-z][a-z0-9-]{0,31}`, zero `_`).
 #[must_use]
 pub fn is_valid_namespace(candidate: &str) -> bool {
-    let bytes = candidate.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_PLUGIN_ID_BYTES {
-        return false;
-    }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    is_valid_lowercase_hyphen_identifier(candidate, MAX_PLUGIN_ID_BYTES)
 }
 
 /// Validates a canonical `STRAT-PLUGIN 0.2.0` plugin identifier (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
@@ -119,12 +107,26 @@ pub fn sanitize_slug_token(raw: &str, fallback: &str, max_bytes: usize) -> Strin
         }
     }
 
-    let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        fallback.chars().take(max_bytes).collect()
-    } else {
-        trimmed.to_owned()
+    if slug.ends_with('-') {
+        slug.pop();
     }
+    if slug.is_empty() {
+        return uri::truncate_utf8(fallback, max_bytes).to_owned();
+    }
+    slug
+}
+
+/// Validates a lowercase letter-prefixed ASCII identifier with hyphens only (`[a-z][a-z0-9-]*`).
+fn is_valid_lowercase_hyphen_identifier(candidate: &str, max_bytes: usize) -> bool {
+    let bytes = candidate.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if bytes.len() > max_bytes || !first.is_ascii_lowercase() {
+        return false;
+    }
+    rest.iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
 #[cfg(test)]
@@ -193,6 +195,26 @@ mod tests {
         assert_eq!(sanitize_slug_token("Linux_X64", "unknown", 32), "linux_x64");
         assert_eq!(sanitize_slug_token("abcdefghij", "fallback", 5), "abcde");
         assert_eq!(sanitize_slug_token("../../../etc", "vault", 32), "etc");
+        assert_eq!(sanitize_slug_token("trailing---", "vault", 32), "trailing");
+        assert_eq!(sanitize_slug_token("anything", "fallback", 0), "");
+
+        let umlaut_three = sanitize_slug_token("   ", "Übersicht", 3);
+        assert!(
+            umlaut_three.len() <= 3,
+            "UTF-8 fallback must not exceed max_bytes: `{umlaut_three}`"
+        );
+        assert_eq!(umlaut_three, "Üb");
+
+        let umlaut_one = sanitize_slug_token("   ", "Übersicht", 1);
+        assert!(umlaut_one.len() <= 1);
+        assert_eq!(umlaut_one, "");
+
+        let cjk_five = sanitize_slug_token("!!!", "日本語", 5);
+        assert!(
+            cjk_five.len() <= 5,
+            "multi-byte CJK fallback must respect UTF-8 byte cap: `{cjk_five}`"
+        );
+        assert_eq!(cjk_five, "日");
     }
 
     #[test]

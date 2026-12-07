@@ -49,7 +49,7 @@ ADVISORY_PROD_LINE_LIMIT = 900
 
 RUST_DEBUG_MACRO_RE = re.compile(r"\b(?:println|eprintln|dbg)!")
 RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
-RUST_CRATE_IMPORT_RE = re.compile(r"\bcrate::([a-z][a-z0-9_]*)(?:::([a-z][a-z0-9_]*))?")
+RUST_INTERNAL_PATH_RE = re.compile(r"\b((?:crate|self|super)(?:::[A-Za-z_][A-Za-z0-9_]*)+)")
 JS_FORBIDDEN_SINKS = (
     (re.compile(r"\.innerHTML\b"), "forbidden DOM sink .innerHTML"),
     (re.compile(r"\.outerHTML\b"), "forbidden DOM sink .outerHTML"),
@@ -93,8 +93,8 @@ def iter_workspace_files() -> list[pathlib.Path]:
 
 
 def split_rust_production_lines(text: str) -> list[str]:
-    """Returns lines before the first top-level #[cfg(test)] block."""
-    match = re.search(r"(?m)^#\[cfg\(test\)\]", text)
+    """Returns lines before the first top-level #[cfg(test)] or #[cfg(all(test, ...))] block."""
+    match = re.search(r"(?m)^#\[cfg\((?:test|all\(test\b)", text)
     prod_text = text[: match.start()] if match else text
     return prod_text.splitlines()
 
@@ -162,15 +162,20 @@ def check_agents_budget(errors: list[str]) -> None:
 
 
 def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: list[str]) -> None:
-    """Checks core I/O isolation, #[allow] discipline, crate root unsafe forbids, and sizes."""
+    """Checks core I/O isolation, #[allow] discipline, import order, unsafe forbids, and sizes."""
     for path in files:
         if path.suffix != ".rs":
             continue
         rel = path.relative_to(ROOT).as_posix()
-        if not rel.startswith("crates/"):
+        is_workspace_crate = rel.startswith("crates/")
+        is_plugin_crate = rel.startswith("plugins/")
+        if not is_workspace_crate and not is_plugin_crate:
             continue
         text = path.read_text(encoding="utf-8")
-        if path.name in {"lib.rs", "main.rs", "build.rs"} and "/src/" in f"/{rel}" or path.name == "build.rs":
+        if is_workspace_crate and (
+            (path.name in {"lib.rs", "main.rs"} and "/src/" in f"/{rel}")
+            or path.name == "build.rs"
+        ):
             if "#![forbid(unsafe_code)]" not in text:
                 errors.append(f"{rel}: missing #![forbid(unsafe_code)]")
         if "/tests/" in f"/{rel}":
@@ -180,13 +185,22 @@ def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: l
             advisories.append(
                 f"{rel}: {len(prod_lines)} production lines (> {ADVISORY_PROD_LINE_LIMIT})"
             )
-        is_core_lib = any(rel.startswith(prefix) for prefix in CORE_LIB_CRATES)
+        forbid_debug_macros = is_plugin_crate or any(
+            rel.startswith(prefix) for prefix in CORE_LIB_CRATES
+        )
+        seen_relative_use = False
         for idx, line in enumerate(prod_lines, 1):
             stripped = line.lstrip()
             if stripped.startswith("//"):
                 continue
-            if is_core_lib and RUST_DEBUG_MACRO_RE.search(line):
-                errors.append(f"{rel}:{idx}: forbidden stdout/stderr debug macro in core crate")
+            if line.startswith(("use super::", "use self::")):
+                seen_relative_use = True
+            elif line.startswith("use crate::") and seen_relative_use:
+                errors.append(
+                    f"{rel}:{idx}: use crate:: must precede use super::/self:: (P-DIRECTIVES-ORDER)"
+                )
+            if forbid_debug_macros and RUST_DEBUG_MACRO_RE.search(line):
+                errors.append(f"{rel}:{idx}: forbidden stdout/stderr debug macro in library/plugin crate")
             if RUST_ALLOW_ATTR_RE.search(line):
                 prev_line = prod_lines[idx - 2].strip() if idx >= 2 else ""
                 is_tauri_pass_by_value = (
@@ -199,19 +213,50 @@ def check_rust_rules(files: list[pathlib.Path], errors: list[str], advisories: l
     check_rust_module_cycles(files, errors)
 
 
+def resolve_rust_import_target(
+    raw_path: str,
+    source_mod: tuple[str, ...],
+    module_to_file: dict[tuple[str, ...], pathlib.Path],
+) -> pathlib.Path | None:
+    """Resolves a crate::, self::, or super:: path to its target internal Rust module file."""
+    segments = raw_path.split("::")
+    head = segments[0]
+    rest = segments[1:]
+    if head == "crate":
+        base: tuple[str, ...] = ()
+    elif head == "self":
+        base = source_mod
+    else:
+        up_levels = 1
+        while rest and rest[0] == "super":
+            up_levels += 1
+            rest = rest[1:]
+        if len(source_mod) < up_levels:
+            return None
+        base = source_mod[:-up_levels]
+
+    for prefix_len in range(len(rest), 0, -1):
+        candidate = base + tuple(rest[:prefix_len])
+        if candidate in module_to_file:
+            return module_to_file[candidate]
+    return module_to_file.get(base)
+
+
 def check_rust_module_cycles(files: list[pathlib.Path], errors: list[str]) -> None:
     """Enforces an acyclic internal Rust module DAG (0 circular SCCs) inside every crate."""
     crates_files: dict[pathlib.Path, list[pathlib.Path]] = defaultdict(list)
     for path in files:
         if path.suffix != ".rs":
             continue
-        rel = path.relative_to(ROOT).as_posix()
-        if not rel.startswith("crates/") or "/src/" not in f"/{rel}":
+        rel_parts = path.relative_to(ROOT).parts
+        if len(rel_parts) < 4 or rel_parts[0] not in {"crates", "plugins"}:
             continue
-        parts = path.relative_to(ROOT).parts
-        if len(parts) < 4 or parts[2] != "src":
+        if "src" not in rel_parts:
             continue
-        crate_src_root = ROOT / parts[0] / parts[1] / "src"
+        src_idx = rel_parts.index("src")
+        if src_idx + 1 >= len(rel_parts):
+            continue
+        crate_src_root = ROOT.joinpath(*rel_parts[: src_idx + 1])
         crates_files[crate_src_root].append(path)
 
     for crate_src_root, rs_files in sorted(crates_files.items()):
@@ -242,14 +287,10 @@ def check_rust_module_cycles(files: list[pathlib.Path], errors: list[str]) -> No
                 if stripped.startswith("//"):
                     continue
                 code = strip_js_comments_and_strings(line)
-                for match in RUST_CRATE_IMPORT_RE.finditer(code):
-                    first = match.group(1)
-                    second = match.group(2)
-                    target: pathlib.Path | None = None
-                    if second and (first, second) in module_to_file:
-                        target = module_to_file[(first, second)]
-                    elif (first,) in module_to_file:
-                        target = module_to_file[(first,)]
+                for match in RUST_INTERNAL_PATH_RE.finditer(code):
+                    target = resolve_rust_import_target(
+                        match.group(1), source_mod, module_to_file
+                    )
                     if target is not None and target != resolved and target not in seen_targets:
                         seen_targets.add(target)
                         graph[resolved].append(target)

@@ -5,10 +5,13 @@
 //! into `STRAT-CONFIG 0.8.0`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use stratomicon_library::{
     generate_unique_entity_id, is_valid_entity_id, is_valid_identifier, NomUtcTimestamp,
 };
+
+use crate::error::CoreError;
 
 use super::codec::StoredConfigFile;
 use super::types::{
@@ -16,10 +19,54 @@ use super::types::{
     MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES,
 };
 use super::validation::{is_valid_plugin_namespace, split_file_handler_value};
-use crate::error::CoreError;
+
+/// Initial output buffer capacity reserved when serializing legacy `config.nom` text.
+const INITIAL_SERIALIZED_CONFIG_CAPACITY: usize = 512;
 
 /// Maximum permitted byte length for a single lexical token inside `config.nom`.
 const MAX_CONFIG_TOKEN_BYTES: usize = 8_192;
+
+impl ConfigDocument {
+    /// Serializes this document to canonical `config.nom` plain text.
+    #[must_use]
+    pub fn to_nom_string(&self) -> String {
+        serialize_config_nom(self)
+    }
+}
+
+impl StoredConfigFile {
+    /// Migrates a legacy pre-1.0 [`ConfigDocument`] into a canonical `tier device` `STRAT-CONFIG 0.8.0` file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when bounds or validation fail.
+    pub(crate) fn from_legacy_document(
+        legacy: &ConfigDocument,
+        now: NomUtcTimestamp,
+    ) -> Result<Self, CoreError> {
+        let mut stored = Self::new_minimal(ConfigTier::Device, now);
+        for (scope, options) in legacy.sections() {
+            if options.is_empty() {
+                continue;
+            }
+            match scope {
+                ConfigScope::Module(name) if name == "file_handling" || name == "file-handling" => {
+                    migrate_legacy_file_handling(&mut stored, options, now)?;
+                }
+                ConfigScope::Module(name) if name == "plugins" => {
+                    migrate_legacy_plugins(&mut stored, options, now)?;
+                }
+                ConfigScope::Module(name) if name == "vaults" => {
+                    migrate_legacy_vaults(&mut stored, options, now)?;
+                }
+                ConfigScope::Module(_) | ConfigScope::Plugin(_) => {
+                    stored.replace_section(scope, options, now)?;
+                }
+            }
+        }
+        Ok(stored)
+    }
+}
 
 /// Internal single-pass lexer state for `config.nom`.
 struct ConfigLexer<'a> {
@@ -321,7 +368,7 @@ pub(crate) fn parse_config_nom(source: &str) -> Result<ConfigDocument, CoreError
 /// Serializes a [`ConfigDocument`] into deterministic canonical `config.nom` plain text.
 #[must_use]
 pub(crate) fn serialize_config_nom(document: &ConfigDocument) -> String {
-    let mut output = String::with_capacity(512);
+    let mut output = String::with_capacity(INITIAL_SERIALIZED_CONFIG_CAPACITY);
     output.push_str("# Stratomicon configuration (config.nom)\n\nconfig {\n");
 
     let mut first_section = true;
@@ -340,8 +387,8 @@ pub(crate) fn serialize_config_nom(document: &ConfigDocument) -> String {
 /// Appends an escaped quoted `.nom` string literal onto `output`.
 fn append_quoted(output: &mut String, text: &str) {
     output.push('"');
-    for ch in text.chars() {
-        match ch {
+    for character in text.chars() {
+        match character {
             '\\' => output.push_str("\\\\"),
             '"' => output.push_str("\\\""),
             '\n' => output.push_str("\\n"),
@@ -351,6 +398,137 @@ fn append_quoted(output: &mut String, text: &str) {
         }
     }
     output.push('"');
+}
+
+/// Decodes one supported backslash escape sequence byte.
+fn decode_escape_byte(escaped: Option<u8>, line: usize) -> Result<u8, CoreError> {
+    match escaped {
+        Some(b'\\') => Ok(b'\\'),
+        Some(b'"') => Ok(b'"'),
+        Some(b'n') => Ok(b'\n'),
+        Some(b'r') => Ok(b'\r'),
+        Some(b't') => Ok(b'\t'),
+        _ => Err(CoreError::ConfigInvalidEscape { line }),
+    }
+}
+
+/// Decodes one raw or escaped byte from a quoted string, advancing `index` (`Ok(None)` at closing `"`).
+fn decode_quoted_byte(
+    bytes: &[u8],
+    index: &mut usize,
+    line: usize,
+) -> Result<Option<u8>, CoreError> {
+    let byte = bytes[*index];
+    if byte == b'"' {
+        *index += 1;
+        return Ok(None);
+    }
+    if byte == b'\n' || byte == b'\r' {
+        return Err(CoreError::ConfigUnterminatedString { line });
+    }
+    if byte < 0x20 || byte == 0x7F {
+        return Err(CoreError::ConfigControlCharacter { line });
+    }
+    let decoded_byte = if byte == b'\\' {
+        *index += 1;
+        decode_escape_byte(bytes.get(*index).copied(), line)?
+    } else {
+        byte
+    };
+    *index += 1;
+    Ok(Some(decoded_byte))
+}
+
+/// Returns true when `byte` is permitted inside a bare `config.nom` token.
+const fn is_bare_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// Migrates legacy `section "file_handling"` entries into `file-handling` `handler <ext>` sub-blocks.
+fn migrate_legacy_file_handling(
+    stored: &mut StoredConfigFile,
+    options: &BTreeMap<String, ConfigValue>,
+    now: NomUtcTimestamp,
+) -> Result<(), CoreError> {
+    for (extension_key, value) in options {
+        if let ConfigValue::String(raw_handler) = value {
+            if let Ok((action, plugin_id)) = split_file_handler_value(raw_handler) {
+                stored.set_file_handler(extension_key, Some((action, plugin_id)), now)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Migrates legacy `section "plugins"` lists into `plugins` `plugin <id>` sub-blocks.
+fn migrate_legacy_plugins(
+    stored: &mut StoredConfigFile,
+    options: &BTreeMap<String, ConfigValue>,
+    now: NomUtcTimestamp,
+) -> Result<(), CoreError> {
+    let allow_external = matches!(options.get("allow_external"), Some(ConfigValue::Bool(true)));
+    let wasm_enabled = !matches!(options.get("wasm_enabled"), Some(ConfigValue::Bool(false)));
+    let mut policies: BTreeMap<String, StoredPluginPolicy> = BTreeMap::new();
+    if let Some(ConfigValue::StringList(disabled)) = options.get("disabled") {
+        for plugin_id in disabled {
+            if is_valid_plugin_namespace(plugin_id) {
+                policies.entry(plugin_id.clone()).or_default().enabled = Some(false);
+            }
+        }
+    }
+    stored.set_plugin_policies(allow_external, wasm_enabled, &policies, now)
+}
+
+/// Migrates legacy `section "vaults"` into ordered `vault <10-char Base62>` sub-blocks (`Appendix C`).
+fn migrate_legacy_vaults(
+    stored: &mut StoredConfigFile,
+    options: &BTreeMap<String, ConfigValue>,
+    now: NomUtcTimestamp,
+) -> Result<(), CoreError> {
+    let mut ordered_legacy_ids = Vec::new();
+    let mut seen_legacy_ids = BTreeSet::new();
+    if let Some(ConfigValue::StringList(raw_ids)) = options.get("vault_ids") {
+        for candidate in raw_ids {
+            if options.contains_key(candidate) && seen_legacy_ids.insert(candidate.as_str()) {
+                ordered_legacy_ids.push(candidate.clone());
+            }
+        }
+    }
+    for key in options.keys() {
+        if key != "active_id" && key != "vault_ids" && seen_legacy_ids.insert(key.as_str()) {
+            ordered_legacy_ids.push(key.clone());
+        }
+    }
+
+    let mut id_remap = BTreeMap::new();
+    let mut used_ids = BTreeSet::new();
+    let mut records = Vec::with_capacity(ordered_legacy_ids.len());
+    for legacy_id in ordered_legacy_ids {
+        let Some(ConfigValue::String(path)) = options.get(&legacy_id) else {
+            continue;
+        };
+        let new_id = if is_valid_entity_id(&legacy_id) && used_ids.insert(legacy_id.clone()) {
+            legacy_id.clone()
+        } else {
+            let generated = generate_unique_entity_id(|candidate| used_ids.contains(candidate))
+                .ok_or(CoreError::ConfigMaxScopesExceeded {
+                    max_scopes: MAX_CONFIG_SCOPES,
+                })?;
+            used_ids.insert(generated.clone());
+            generated
+        };
+        id_remap.insert(legacy_id, new_id.clone());
+        records.push(StoredVaultRecord {
+            id: new_id,
+            path: path.clone(),
+        });
+    }
+
+    let active_id = match options.get("active_id") {
+        Some(ConfigValue::String(raw_active)) => id_remap.get(raw_active).cloned(),
+        _ => None,
+    };
+    stored.set_vault_registry(&records, active_id.as_deref(), now)
 }
 
 /// Parses one `option` or `option_list` directive inside a scope block.
@@ -505,27 +683,13 @@ fn scan_quoted_token(
     *index += 1;
     let mut decoded = Vec::new();
     while *index < bytes.len() {
-        let byte = bytes[*index];
-        if byte == b'"' {
-            *index += 1;
+        let Some(next_byte) = decode_quoted_byte(bytes, index, line)? else {
             let text = String::from_utf8(decoded)
                 .map_err(|_| CoreError::ConfigUnexpectedToken { line })?;
             return Ok(ConfigToken {
                 kind: ConfigTokenKind::Quoted(text),
                 line,
             });
-        }
-        if byte == b'\n' || byte == b'\r' {
-            return Err(CoreError::ConfigUnterminatedString { line });
-        }
-        if byte < 0x20 || byte == 0x7F {
-            return Err(CoreError::ConfigControlCharacter { line });
-        }
-        let next_byte = if byte == b'\\' {
-            *index += 1;
-            decode_escape_byte(bytes.get(*index).copied(), line)?
-        } else {
-            byte
         };
         if decoded.len() >= MAX_CONFIG_TOKEN_BYTES {
             return Err(CoreError::ConfigValueTooLarge {
@@ -534,27 +698,9 @@ fn scan_quoted_token(
             });
         }
         decoded.push(next_byte);
-        *index += 1;
     }
 
     Err(CoreError::ConfigUnterminatedString { line })
-}
-
-/// Decodes one supported backslash escape sequence byte.
-fn decode_escape_byte(escaped: Option<u8>, line: usize) -> Result<u8, CoreError> {
-    match escaped {
-        Some(b'\\') => Ok(b'\\'),
-        Some(b'"') => Ok(b'"'),
-        Some(b'n') => Ok(b'\n'),
-        Some(b'r') => Ok(b'\r'),
-        Some(b't') => Ok(b'\t'),
-        _ => Err(CoreError::ConfigInvalidEscape { line }),
-    }
-}
-
-/// Returns true when `byte` is permitted inside a bare `config.nom` token.
-const fn is_bare_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
 /// Skips an inline `#` comment through the end of the current line.
@@ -587,9 +733,7 @@ fn write_option_line(output: &mut String, key: &str, value: &ConfigValue) {
         ConfigValue::Integer(number) => {
             output.push_str("        option ");
             append_quoted(output, key);
-            output.push(' ');
-            output.push_str(&number.to_string());
-            output.push('\n');
+            let _ = writeln!(output, " {number}");
         }
         ConfigValue::String(text) => {
             output.push_str("        option ");
@@ -633,134 +777,6 @@ fn write_scope_block(
     }
 
     output.push_str("    }\n");
-}
-
-impl ConfigDocument {
-    /// Serializes this document to canonical `config.nom` plain text.
-    #[must_use]
-    pub fn to_nom_string(&self) -> String {
-        serialize_config_nom(self)
-    }
-}
-
-impl StoredConfigFile {
-    /// Migrates a legacy pre-1.0 [`ConfigDocument`] into a canonical `tier device` `STRAT-CONFIG 0.8.0` file.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when bounds or validation fail.
-    pub(crate) fn from_legacy_document(
-        legacy: &ConfigDocument,
-        now: NomUtcTimestamp,
-    ) -> Result<Self, CoreError> {
-        let mut stored = Self::new_minimal(ConfigTier::Device, now);
-        for (scope, options) in legacy.sections() {
-            if options.is_empty() {
-                continue;
-            }
-            match scope {
-                ConfigScope::Module(name) if name == "file_handling" || name == "file-handling" => {
-                    migrate_legacy_file_handling(&mut stored, options, now)?;
-                }
-                ConfigScope::Module(name) if name == "plugins" => {
-                    migrate_legacy_plugins(&mut stored, options, now)?;
-                }
-                ConfigScope::Module(name) if name == "vaults" => {
-                    migrate_legacy_vaults(&mut stored, options, now)?;
-                }
-                ConfigScope::Module(_) | ConfigScope::Plugin(_) => {
-                    stored.replace_section(scope, options, now)?;
-                }
-            }
-        }
-        Ok(stored)
-    }
-}
-
-/// Migrates legacy `section "file_handling"` entries into `file-handling` `handler <ext>` sub-blocks.
-fn migrate_legacy_file_handling(
-    stored: &mut StoredConfigFile,
-    options: &BTreeMap<String, ConfigValue>,
-    now: NomUtcTimestamp,
-) -> Result<(), CoreError> {
-    for (ext_key, value) in options {
-        if let ConfigValue::String(raw_handler) = value {
-            if let Ok((action, plugin_id)) = split_file_handler_value(raw_handler) {
-                stored.set_file_handler(ext_key, Some((action, plugin_id)), now)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Migrates legacy `section "plugins"` lists into `plugins` `plugin <id>` sub-blocks.
-fn migrate_legacy_plugins(
-    stored: &mut StoredConfigFile,
-    options: &BTreeMap<String, ConfigValue>,
-    now: NomUtcTimestamp,
-) -> Result<(), CoreError> {
-    let allow_external = matches!(options.get("allow_external"), Some(ConfigValue::Bool(true)));
-    let wasm_enabled = !matches!(options.get("wasm_enabled"), Some(ConfigValue::Bool(false)));
-    let mut policies: BTreeMap<String, StoredPluginPolicy> = BTreeMap::new();
-    if let Some(ConfigValue::StringList(disabled)) = options.get("disabled") {
-        for plugin_id in disabled {
-            if is_valid_plugin_namespace(plugin_id) {
-                policies.entry(plugin_id.clone()).or_default().enabled = Some(false);
-            }
-        }
-    }
-    stored.set_plugin_policies(allow_external, wasm_enabled, &policies, now)
-}
-
-/// Migrates legacy `section "vaults"` into ordered `vault <10-char Base62>` sub-blocks (`Appendix C`).
-fn migrate_legacy_vaults(
-    stored: &mut StoredConfigFile,
-    options: &BTreeMap<String, ConfigValue>,
-    now: NomUtcTimestamp,
-) -> Result<(), CoreError> {
-    let mut ordered_legacy_ids = Vec::new();
-    if let Some(ConfigValue::StringList(raw_ids)) = options.get("vault_ids") {
-        for candidate in raw_ids {
-            if options.contains_key(candidate) && !ordered_legacy_ids.contains(candidate) {
-                ordered_legacy_ids.push(candidate.clone());
-            }
-        }
-    }
-    for key in options.keys() {
-        if key != "active_id" && key != "vault_ids" && !ordered_legacy_ids.contains(key) {
-            ordered_legacy_ids.push(key.clone());
-        }
-    }
-
-    let mut id_remap = BTreeMap::new();
-    let mut used_ids = BTreeSet::new();
-    let mut records = Vec::with_capacity(ordered_legacy_ids.len());
-    for legacy_id in ordered_legacy_ids {
-        let Some(ConfigValue::String(path)) = options.get(&legacy_id) else {
-            continue;
-        };
-        let new_id = if is_valid_entity_id(&legacy_id) && used_ids.insert(legacy_id.clone()) {
-            legacy_id.clone()
-        } else {
-            let generated = generate_unique_entity_id(|candidate| used_ids.contains(candidate))
-                .ok_or(CoreError::ConfigMaxScopesExceeded {
-                    max_scopes: MAX_CONFIG_SCOPES,
-                })?;
-            used_ids.insert(generated.clone());
-            generated
-        };
-        id_remap.insert(legacy_id, new_id.clone());
-        records.push(StoredVaultRecord {
-            id: new_id,
-            path: path.clone(),
-        });
-    }
-
-    let active_id = match options.get("active_id") {
-        Some(ConfigValue::String(raw_active)) => id_remap.get(raw_active).cloned(),
-        _ => None,
-    };
-    stored.set_vault_registry(&records, active_id.as_deref(), now)
 }
 
 #[cfg(test)]

@@ -35,6 +35,7 @@ use serde_json::Value as JsonValue;
 use crate::error::PluginError;
 use crate::manifest::types::{ConfigTierPolicy, PluginManifest, PluginOrigin, PluginPermission};
 use crate::package::whitelist::{CorePluginLoadReport, CorePluginWhitelist};
+use crate::registry::types::RegisteredPlugin;
 use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
 use crate::security::PluginTrustPolicy;
@@ -45,8 +46,6 @@ pub use self::types::{
     ActiveCoreVaultSeed, ActivePluginRuleset, PluginDescriptor, StagedExternalPlugins,
     MAX_REGISTERED_PLUGINS,
 };
-
-use self::types::RegisteredPlugin;
 
 /// Central registry managing Core and External runtime plugins, trust policy, assets, and WASM calls.
 pub struct PluginRegistry {
@@ -60,16 +59,6 @@ impl PluginRegistry {
     #[must_use]
     pub fn new(policy: PluginTrustPolicy) -> Self {
         Self::with_engine(policy, wasm_runtime::default_wasm_engine())
-    }
-
-    /// Creates an empty plugin registry backed by a custom [`WasmEngine`] (for tests or alternate runtimes).
-    #[must_use]
-    pub fn with_engine(policy: PluginTrustPolicy, engine: Arc<dyn WasmEngine>) -> Self {
-        Self {
-            engine,
-            plugins: BTreeMap::new(),
-            policy,
-        }
     }
 
     /// Returns a sorted deduplicated list of normalized non-`.nom` extensions declared by active plugins.
@@ -582,11 +571,7 @@ impl PluginRegistry {
         } else {
             self.policy.revoke_external_wasm(plugin_id);
         }
-        let entry = self
-            .plugins
-            .get(plugin_id)
-            .ok_or(PluginError::PluginNotFound)?;
-        Ok(dispatch::describe_plugin(&self.policy, entry))
+        Ok(dispatch::describe_plugin(&self.policy, existing))
     }
 
     /// Toggles global WASM execution across all plugins (including Core plugins).
@@ -628,11 +613,7 @@ impl PluginRegistry {
             validated.push(PluginPermission::SystemFsRead);
         }
         self.policy.set_host_permissions(plugin_id, &validated);
-        let entry = self
-            .plugins
-            .get(plugin_id)
-            .ok_or(PluginError::PluginNotFound)?;
-        Ok(dispatch::describe_plugin(&self.policy, entry))
+        Ok(dispatch::describe_plugin(&self.policy, existing))
     }
 
     /// Enables or disables a registered plugin and returns its updated descriptor.
@@ -653,16 +634,22 @@ impl PluginRegistry {
             return Err(PluginError::RequiredPluginCannotBeDisabled);
         }
         self.policy.set_plugin_enabled(plugin_id, enabled);
-        let updated_entry = self
-            .plugins
-            .get(plugin_id)
-            .ok_or(PluginError::PluginNotFound)?;
-        Ok(dispatch::describe_plugin(&self.policy, updated_entry))
+        Ok(dispatch::describe_plugin(&self.policy, entry))
     }
 
     /// Resolves effective declarative sync rules for `relative_path`.
     #[must_use]
     pub fn sync_rules_for(&self, relative_path: &str) -> ResolvedSyncRules {
         dispatch::sync_rules_for(&self.plugins, &self.policy, relative_path)
+    }
+
+    /// Creates an empty plugin registry backed by a custom [`WasmEngine`] (for tests or alternate runtimes).
+    #[must_use]
+    pub fn with_engine(policy: PluginTrustPolicy, engine: Arc<dyn WasmEngine>) -> Self {
+        Self {
+            engine,
+            plugins: BTreeMap::new(),
+            policy,
+        }
     }
 }

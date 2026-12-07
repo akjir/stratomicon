@@ -707,4 +707,120 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_vault);
     }
+
+    #[tokio::test]
+    async fn mcp_clamps_list_entities_limit_rejects_encoded_slashes_and_uses_explicit_directive() {
+        let temp_vault = unique_temp_vault("bounds-and-errors");
+        let vault_str = temp_vault.to_str().expect("utf8 path");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        state
+            .open_vault(Some(vault_str), true)
+            .expect("vault must open");
+        let router = build_router(state);
+        let session_id = initialize_http_session(&router).await;
+
+        let (zero_status, _, zero_body) = post_mcp(
+            &router,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": { "name": "list_entities", "arguments": { "limit": 0 } }
+            }),
+            &[("mcp-session-id", &session_id)],
+        )
+        .await;
+        assert_eq!(zero_status, StatusCode::OK);
+        assert_eq!(zero_body["result"]["isError"], json!(false));
+        assert_eq!(
+            zero_body["result"]["structuredContent"]["entities"]
+                .as_array()
+                .expect("entities array")
+                .len(),
+            1,
+            "limit 0 must clamp to minimum 1"
+        );
+
+        let (huge_status, _, huge_body) = post_mcp(
+            &router,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": { "name": "list_entities", "arguments": { "limit": 99_999 } }
+            }),
+            &[("mcp-session-id", &session_id)],
+        )
+        .await;
+        assert_eq!(huge_status, StatusCode::OK);
+        assert_eq!(huge_body["result"]["isError"], json!(false));
+
+        let (slash_status, _, slash_body) = post_mcp(
+            &router,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "resources/read",
+                "params": { "uri": "stratomicon://entities/abc%2Fdef" }
+            }),
+            &[("mcp-session-id", &session_id)],
+        )
+        .await;
+        assert_eq!(slash_status, StatusCode::OK);
+        assert_eq!(slash_body["error"]["code"], json!(-32602));
+
+        let (prompt_status, _, prompt_body) = post_mcp(
+            &router,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "prompts/get",
+                "params": {
+                    "name": "draft_nom_entity",
+                    "arguments": { "title": "Explicit Directive", "directive": "custom_card" }
+                }
+            }),
+            &[("mcp-session-id", &session_id)],
+        )
+        .await;
+        assert_eq!(prompt_status, StatusCode::OK);
+        assert!(prompt_body["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("prompt text")
+            .contains("`custom_card`"));
+
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[test]
+    fn mcp_resource_read_preserves_internal_error_on_poisoned_core_state() {
+        let poisoned_core = std::sync::Arc::new(std::sync::Mutex::new(
+            stratomicon_core::CoreApi::new(RuntimeMode::LocalVault),
+        ));
+        let poisoned_state = ServerState::from_shared_core(std::sync::Arc::clone(&poisoned_core));
+        let poison_handle = std::thread::spawn(move || {
+            let guard = poisoned_core.lock().expect("lock before poison");
+            assert!(
+                guard.get_runtime_status().vault_path.is_some(),
+                "intentional failure to poison core mutex"
+            );
+        });
+        assert!(poison_handle.join().is_err());
+
+        let poisoned_reply = expect_mcp_response(
+            handle_mcp_raw_message(
+                &poisoned_state,
+                br#"{"jsonrpc":"2.0","id":34,"method":"resources/read","params":{"uri":"stratomicon://runtime/status"}}"#,
+            ),
+            "poisoned resource read must respond",
+        );
+        assert_eq!(
+            poisoned_reply["error"]["code"],
+            json!(-32603),
+            "internal state unavailability must preserve JSONRPC_INTERNAL_ERROR (-32603)"
+        );
+    }
 }

@@ -8,7 +8,8 @@
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, is_valid_plugin_id, percent_decode_utf8, PercentDecodeError,
+    has_unsafe_relative_path_pattern, is_valid_plugin_id, percent_decode_utf8, sha256_hex,
+    PercentDecodeError,
 };
 use tauri::http::Response as HttpResponse;
 
@@ -17,6 +18,9 @@ use crate::ipc::AppState;
 
 /// Custom protocol scheme registered by the Tauri v2 shell for plugin assets and vault previews.
 pub const PLUGIN_PROTOCOL_SCHEME: &str = "stratomicon-plugin";
+
+/// Number of lowercase hex characters retained from SHA-256 digests for strong `ETag` tokens.
+const PROTOCOL_ETAG_HEX_LEN: usize = 32;
 
 /// Decoded protocol route targeting either a plugin asset or a vault file.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -132,20 +136,56 @@ pub fn resolve_protocol_response(state: &AppState, raw_uri_path: &str) -> Protoc
     }
 }
 
-/// Builds a sanitized HTTP response for a `stratomicon-plugin://` request with validated CORS.
+/// Builds a sanitized HTTP response for a `stratomicon-plugin://` request with validated CORS,
+/// `Cache-Control`, strong `ETag`, and `If-None-Match` (`304 Not Modified`) handling.
 pub(crate) fn build_plugin_protocol_http_response(
     state: &AppState,
     uri_path: &str,
     raw_origin: Option<&str>,
+    raw_if_none_match: Option<&str>,
 ) -> HttpResponse<Vec<u8>> {
     let resolved = resolve_protocol_response(state, uri_path);
+    let allowed_origin = allowed_plugin_protocol_origin(raw_origin);
+
+    if resolved.status_code == 200 {
+        let etag = compute_protocol_etag(&resolved.body);
+        if if_none_match_matches(raw_if_none_match, &etag) {
+            let mut builder = HttpResponse::builder()
+                .status(304)
+                .header("Cache-Control", "no-cache")
+                .header("ETag", &etag)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Vary", "Origin");
+            if let Some(origin) = allowed_origin {
+                builder = builder.header("Access-Control-Allow-Origin", origin);
+            }
+            return builder
+                .body(Vec::new())
+                .unwrap_or_else(|_| HttpResponse::new(Vec::new()));
+        }
+
+        let mut builder = HttpResponse::builder()
+            .status(200)
+            .header("Content-Type", resolved.content_type)
+            .header("Cache-Control", "no-cache")
+            .header("ETag", &etag)
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Vary", "Origin");
+        if let Some(origin) = allowed_origin {
+            builder = builder.header("Access-Control-Allow-Origin", origin);
+        }
+        return builder
+            .body(resolved.body)
+            .unwrap_or_else(|_| HttpResponse::new(Vec::new()));
+    }
+
     let mut builder = HttpResponse::builder()
         .status(resolved.status_code)
         .header("Content-Type", resolved.content_type)
         .header("X-Content-Type-Options", "nosniff")
         .header("Vary", "Origin");
-    if let Some(allowed_origin) = allowed_plugin_protocol_origin(raw_origin) {
-        builder = builder.header("Access-Control-Allow-Origin", allowed_origin);
+    if let Some(origin) = allowed_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
     }
     builder
         .body(resolved.body)
@@ -161,6 +201,28 @@ fn allowed_plugin_protocol_origin(raw_origin: Option<&str>) -> Option<&'static s
         Some("https://tauri.localhost") => Some("https://tauri.localhost"),
         _ => None,
     }
+}
+
+/// Computes a quoted SHA-256 prefix `ETag` header value for a `200 OK` protocol response body.
+fn compute_protocol_etag(body: &[u8]) -> String {
+    let digest = sha256_hex(body);
+    let prefix = digest.get(..PROTOCOL_ETAG_HEX_LEN).unwrap_or(&digest);
+    format!("\"{prefix}\"")
+}
+
+/// Returns true when an RFC 7232 `If-None-Match` header matches `etag` (supporting weak tags and `*`).
+fn if_none_match_matches(raw_header: Option<&str>, etag: &str) -> bool {
+    let Some(header_value) = raw_header.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    if header_value == "*" {
+        return true;
+    }
+    header_value.split(',').any(|candidate| {
+        let trimmed = candidate.trim();
+        let normalized = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+        normalized == etag
+    })
 }
 
 /// Percent-decodes a URI path segment string while rejecting malformed escapes and null bytes.
@@ -253,6 +315,77 @@ mod tests {
 
         let escape = resolve_protocol_response(&state, "/plugins/pdf/../../Cargo.toml");
         assert_eq!(escape.status_code, 400);
+    }
+
+    #[test]
+    fn protocol_http_response_emits_etag_cache_control_and_returns_304_on_if_none_match() {
+        let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("core");
+        let state = AppState::new(RuntimeMode::LocalVault);
+        state
+            .core()
+            .configure_core_plugins_dir(&core_plugins)
+            .expect("core plugins must load");
+
+        let initial = build_plugin_protocol_http_response(
+            &state,
+            "/plugins/pdf/ui/pdf-viewer.js",
+            Some("tauri://localhost"),
+            None,
+        );
+        assert_eq!(initial.status().as_u16(), 200);
+        assert_eq!(
+            initial
+                .headers()
+                .get("Cache-Control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
+        );
+        let etag = initial
+            .headers()
+            .get("ETag")
+            .and_then(|value| value.to_str().ok())
+            .expect("200 response must emit ETag")
+            .to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+        assert!(!initial.body().is_empty());
+
+        let cached = build_plugin_protocol_http_response(
+            &state,
+            "/plugins/pdf/ui/pdf-viewer.js",
+            Some("tauri://localhost"),
+            Some(&etag),
+        );
+        assert_eq!(cached.status().as_u16(), 304);
+        assert!(cached.body().is_empty());
+        assert_eq!(
+            cached
+                .headers()
+                .get("ETag")
+                .and_then(|value| value.to_str().ok()),
+            Some(etag.as_str())
+        );
+
+        let weak_cached = build_plugin_protocol_http_response(
+            &state,
+            "/plugins/pdf/ui/pdf-viewer.js",
+            Some("tauri://localhost"),
+            Some(&format!("\"other\", W/{etag}")),
+        );
+        assert_eq!(weak_cached.status().as_u16(), 304);
+        assert!(weak_cached.body().is_empty());
+
+        let mismatched_response = build_plugin_protocol_http_response(
+            &state,
+            "/plugins/pdf/ui/pdf-viewer.js",
+            Some("tauri://localhost"),
+            Some("\"00000000000000000000000000000000\""),
+        );
+        assert_eq!(mismatched_response.status().as_u16(), 200);
+        assert!(!mismatched_response.body().is_empty());
     }
 
     fn compute_crc32(bytes: &[u8]) -> u32 {

@@ -8,6 +8,8 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "android"))]
+use std::time::Duration;
 
 use stratomicon_core::CoreApi;
 #[cfg(not(target_os = "android"))]
@@ -16,6 +18,10 @@ use stratomicon_server::{spawn_http_server, RunningServerHandle, ServerState};
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
 
 use crate::error::IpcError;
+
+/// Maximum duration waited when tearing down the embedded server Tokio runtime on drop.
+#[cfg(not(target_os = "android"))]
+const SERVER_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Manages an optional in-process `stratomicon-server` instance on desktop targets (Linux/Windows).
 pub struct EmbeddedServerManager {
@@ -92,9 +98,9 @@ impl EmbeddedServerManager {
             let handle = runtime
                 .block_on(spawn_http_server(bind_address, server_state))
                 .map_err(|_| IpcError::ServerStartFailed)?;
-            let actual_addr = handle.local_addr();
+            let actual_address = handle.local_addr();
             self.handle = Some(handle);
-            Ok(actual_addr)
+            Ok(actual_address)
         }
     }
 
@@ -149,5 +155,62 @@ impl Default for EmbeddedServerManager {
 impl Drop for EmbeddedServerManager {
     fn drop(&mut self) {
         let _ = self.stop();
+        #[cfg(not(target_os = "android"))]
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(SERVER_RUNTIME_SHUTDOWN_TIMEOUT);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Instant;
+
+    use stratomicon_core::RuntimeMode;
+
+    use super::*;
+
+    #[test]
+    fn embedded_server_stop_returns_promptly_with_active_sse_client() {
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let mut manager = EmbeddedServerManager::new();
+        let listen = manager
+            .start(core, "127.0.0.1:0")
+            .expect("embedded server must bind ephemeral port");
+
+        let mut stream = TcpStream::connect(listen).expect("connect to SSE endpoint");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let request = format!(
+            "GET /api/events HTTP/1.1\r\nHost: {listen}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .expect("write SSE request");
+
+        let mut header_buffer = [0_u8; 512];
+        let header_bytes = stream
+            .read(&mut header_buffer)
+            .expect("read initial SSE headers");
+        let header_text = String::from_utf8_lossy(&header_buffer[..header_bytes]);
+        assert!(
+            header_text.starts_with("HTTP/1.1 200 OK"),
+            "expected HTTP 200 SSE stream response: {header_text}"
+        );
+
+        let started_stop = Instant::now();
+        manager
+            .stop()
+            .expect("stopping server with open SSE client must succeed");
+        let stop_elapsed = started_stop.elapsed();
+        assert!(
+            stop_elapsed < Duration::from_secs(2),
+            "server stop hung with active SSE client ({stop_elapsed:?})"
+        );
+        assert!(manager.listen_address().is_none());
+        drop(stream);
     }
 }

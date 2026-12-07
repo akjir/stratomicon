@@ -43,16 +43,16 @@ pub(crate) fn collect_entry_vault_seeds(
     entry: &RegisteredPlugin,
     output: &mut Vec<ActiveCoreVaultSeed>,
 ) -> Result<(), PluginError> {
-    let mut specs: Vec<&VaultSeedSpec> = entry.manifest.vault_seeds.iter().collect();
-    specs.sort_by(|left, right| left.target.cmp(&right.target));
+    let mut seed_entries: Vec<&VaultSeedSpec> = entry.manifest.vault_seeds.iter().collect();
+    seed_entries.sort_unstable_by(|left, right| left.target.cmp(&right.target));
 
-    for spec in specs {
-        let raw_nom = read_entry_vault_seed(entry, &spec.source)?;
+    for seed in seed_entries {
+        let raw_nom = read_entry_vault_seed(entry, &seed.source)?;
         output.push(ActiveCoreVaultSeed {
             plugin_id: entry.manifest.id.clone(),
             raw_nom,
-            source: spec.source.clone(),
-            target: spec.target.clone(),
+            source: seed.source.clone(),
+            target: seed.target.clone(),
         });
     }
     Ok(())
@@ -124,8 +124,8 @@ pub(crate) fn verify_package_rulesets(
     manifest: &PluginManifest,
     package_source: &PluginPackageSource,
 ) -> Result<(), PluginError> {
-    for spec in &manifest.rulesets {
-        let _ = read_package_ruleset(package_source, &spec.path)?;
+    for ruleset in &manifest.rulesets {
+        let _ = read_package_ruleset(package_source, &ruleset.path)?;
     }
     Ok(())
 }
@@ -135,8 +135,8 @@ pub(crate) fn verify_package_vault_seeds(
     manifest: &PluginManifest,
     package_source: &PluginPackageSource,
 ) -> Result<(), PluginError> {
-    for spec in &manifest.vault_seeds {
-        let _ = read_package_vault_seed(package_source, &spec.source)?;
+    for seed in &manifest.vault_seeds {
+        let _ = read_package_vault_seed(package_source, &seed.source)?;
     }
     Ok(())
 }

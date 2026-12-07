@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Universal `SQLite` v3 index schema, DDL, filter/record types, and `.nom` ingestion helpers.
+//! Universal `SQLite` v4 index schema, DDL, filter/record types, ruleset fingerprinting, and
+//! `.nom` directory discovery helpers.
 
-use std::fs;
+use std::fs::{self, DirEntry, Metadata};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, Statement, Transaction};
-use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
-use stratomicon_library::nom_base::{
-    parse_nom_base_str, ArgumentToken, BlockMember, BlockNode, FieldNode, FileNode,
+use stratomicon_library::Sha256;
+use stratomicon_ruleset::{
+    ArgSlotRule, BlockRefBound, BlockRule, BlocksMode, CompiledRegistry, EntityRule, FieldRule,
+    RulesetOrigin, SubBlockRule, TargetSelector, WildcardFieldRule,
 };
-use stratomicon_library::truncate_utf8;
-use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
-use crate::nom::{extract_block_plain_text, extract_file_links, to_plain_text};
+use crate::nom::EntityLink;
 use crate::runtime::{RelativeNomPath, NOM_EXTENSION};
 
 /// Canonical filename of the disposable `SQLite` database inside `.stratomicon/`.
@@ -39,9 +40,20 @@ pub const MAX_SEARCH_RESULTS: usize = 200;
 /// Maximum number of `.nom` files indexed in a single vault.
 pub const MAX_VAULT_FILES: usize = 10_000;
 
+/// Disposable `SQLite` cache connection pragmas applied immediately after opening the database.
+pub(super) const INDEX_CONNECTION_PRAGMAS_SQL: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16000;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+";
+
 /// DDL statements dropping obsolete disposable index tables during schema upgrades.
 pub(super) const INDEX_RESET_SQL: &str = "
 PRAGMA foreign_keys = OFF;
+DROP TABLE IF EXISTS index_meta;
 DROP TABLE IF EXISTS links;
 DROP TABLE IF EXISTS block_fields;
 DROP TABLE IF EXISTS blocks;
@@ -53,9 +65,14 @@ DROP TABLE IF EXISTS documents;
 PRAGMA foreign_keys = ON;
 ";
 
-/// DDL statements initializing the universal rule-blind `SQLite` cache schema (`v3`).
+/// DDL statements initializing the universal rule-blind `SQLite` cache schema (`v4`).
 pub(super) const INDEX_SCHEMA_SQL: &str = "
 PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS index_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS entities (
     id TEXT PRIMARY KEY,
@@ -63,7 +80,9 @@ CREATE TABLE IF NOT EXISTS entities (
     directive TEXT NOT NULL,
     title_plain TEXT NOT NULL,
     modified TEXT NOT NULL,
-    block_count INTEGER NOT NULL
+    block_count INTEGER NOT NULL,
+    file_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    file_size_bytes INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS entity_fields (
@@ -114,16 +133,26 @@ CREATE TABLE IF NOT EXISTS links (
 );
 
 CREATE INDEX IF NOT EXISTS idx_entities_directive ON entities(directive);
+CREATE INDEX IF NOT EXISTS idx_entities_title_nocase ON entities(title_plain COLLATE NOCASE, relative_path);
 CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup ON entity_fields(field_name, value_plain);
+CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup_nocase ON entity_fields(field_name, value_plain COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_entity_fields_entity ON entity_fields(entity_id, field_index, arg_index);
 CREATE INDEX IF NOT EXISTS idx_blocks_directive ON blocks(directive);
+CREATE INDEX IF NOT EXISTS idx_block_fields_entity ON block_fields(entity_id);
 CREATE INDEX IF NOT EXISTS idx_block_fields_lookup ON block_fields(block_directive, field_name, value_plain);
+CREATE INDEX IF NOT EXISTS idx_block_fields_name_nocase ON block_fields(field_name, value_plain COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_entity_id);
 CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_entity_id);
 ";
 
 /// Current `PRAGMA user_version` for the disposable `SQLite` cache schema.
-pub(super) const INDEX_SCHEMA_VERSION: i64 = 3;
+pub(super) const INDEX_SCHEMA_VERSION: i64 = 4;
+
+/// Metadata key storing the active [`CompiledRegistry`] fingerprint in `index_meta`.
+pub(super) const RULESET_FINGERPRINT_META_KEY: &str = "ruleset_fingerprint";
+
+/// Domain separator prefix for deterministic ruleset fingerprint hashing.
+const RULESET_FINGERPRINT_DOMAIN: &[u8] = b"stratomicon-index-ruleset-fingerprint-v1\0";
 
 /// Universal query filter parameters applied when listing or searching indexed `.nom` entities.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -146,21 +175,60 @@ pub struct EntityFilter {
     pub search_query: Option<String>,
 }
 
-/// Parsed `.nom` file ready to be inserted into the disposable `SQLite` index.
+/// Lightweight indexed `.nom` path, entity ID, and directive projection without field rows.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct IndexedFileRecord {
-    /// Decoded canonical Layer 1 `NOM Base 1.0.0` AST.
-    pub(crate) file: FileNode,
-    /// Validated relative `.nom` file path within the vault.
-    pub(crate) relative_path: RelativeNomPath,
+pub(crate) struct EntityPathMetadata {
+    /// Root `<entity_directive>` name.
+    pub(crate) directive: String,
+    /// Immutable 10-character Base62 `<entity_id>`.
+    pub(crate) id: String,
+    /// Normalized relative `.nom` file path inside the vault.
+    pub(crate) relative_path: String,
 }
 
-/// Flattened block metadata item ready for bounded `SQLite` insertion.
-pub(super) struct FlattenedBlock<'a> {
-    block: &'a BlockNode,
-    block_path: String,
-    parent_path: Option<String>,
-    position: usize,
+/// Compact filesystem change-detection signature `(mtime_ns, size_bytes)` stored per indexed entity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FileStatSignature {
+    /// Last modification time in nanoseconds since the Unix epoch (`0` when unavailable).
+    pub(crate) mtime_ns: i64,
+    /// File length in bytes on disk (`0` when unavailable).
+    pub(crate) size_bytes: i64,
+}
+
+impl FileStatSignature {
+    /// Extracts a [`FileStatSignature`] from already-read filesystem [`Metadata`].
+    #[must_use]
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
+            .unwrap_or(0);
+        let size_bytes = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+        Self {
+            mtime_ns,
+            size_bytes,
+        }
+    }
+
+    /// Reads a [`FileStatSignature`] from `path` via `symlink_metadata`, defaulting to zero on failure.
+    #[must_use]
+    pub(crate) fn from_path(path: &Path) -> Self {
+        fs::symlink_metadata(path)
+            .map_or_else(|_| Self::default(), |meta| Self::from_metadata(&meta))
+    }
+}
+
+/// Discovered non-hidden `.nom` file candidate paired with its filesystem stat signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DiscoveredNomFile {
+    /// Absolute path on disk.
+    pub(super) absolute_path: PathBuf,
+    /// Validated relative `.nom` path within the vault.
+    pub(super) relative_path: RelativeNomPath,
+    /// Last-modified timestamp and byte length observed during directory discovery.
+    pub(super) stat: FileStatSignature,
 }
 
 /// Reusable prepared `INSERT` statements shared across all records inside a single transaction.
@@ -177,8 +245,9 @@ impl<'conn> InsertStatements<'conn> {
     pub(super) fn prepare(transaction: &'conn Transaction<'conn>) -> Result<Self, CoreError> {
         let entities = transaction
             .prepare(
-                "INSERT INTO entities (id, relative_path, directive, title_plain, modified, block_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO entities
+                    (id, relative_path, directive, title_plain, modified, block_count, file_mtime_ns, file_size_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .map_err(wrap_sqlite_error)?;
         let entity_fields = transaction
@@ -218,69 +287,104 @@ impl<'conn> InsertStatements<'conn> {
         })
     }
 
-    /// Inserts one complete [`FileNode`] into all universal tables using the prepared statements.
-    pub(super) fn insert_entity(
+    /// Inserts one pre-extracted [`PreparedEntityRows`] bundle into all universal tables.
+    pub(super) fn insert_prepared(
         &mut self,
-        relative_path: &RelativeNomPath,
-        file: &FileNode,
-        registry: &CompiledRegistry,
+        prepared: &PreparedEntityRows,
     ) -> Result<(), CoreError> {
-        let entity = &file.entity;
-        let block_count = i64::try_from(entity.blocks.len()).unwrap_or(i64::MAX);
         self.entities
             .execute(params![
-                entity.id,
-                relative_path.as_str(),
-                entity.directive,
-                relative_path.title(),
-                entity.modified.to_string(),
-                block_count
+                prepared.id,
+                prepared.relative_path,
+                prepared.directive,
+                prepared.title_plain,
+                prepared.modified,
+                prepared.block_count,
+                prepared.stat.mtime_ns,
+                prepared.stat.size_bytes
             ])
             .map_err(wrap_sqlite_error)?;
+        self.insert_entity_fields(&prepared.id, &prepared.entity_fields)?;
+        self.insert_blocks(&prepared.id, &prepared.blocks)?;
+        self.insert_block_fields(&prepared.id, &prepared.block_fields)?;
+        self.insert_links(&prepared.id, &prepared.links)?;
+        Ok(())
+    }
 
-        for (field_index, field) in entity
-            .fields
-            .iter()
-            .take(MAX_INDEXED_ENTITY_FIELDS)
-            .enumerate()
-        {
-            let field_idx_i64 = i64::try_from(field_index).unwrap_or(i64::MAX);
-            insert_field_arguments(&mut self.entity_fields, &entity.id, field_idx_i64, field)?;
-        }
-
-        let flattened = flatten_entity_blocks(&entity.blocks);
-        let mut indexed_block_fields: usize = 0;
-        for item in &flattened {
-            let full_plain_text = extract_block_plain_text(item.block);
-            let plain_text = truncate_utf8(&full_plain_text, MAX_INDEXED_VALUE_BYTES);
-            let modified_str = item.block.modified.map(|ts| ts.to_string());
-            let position_i64 = i64::try_from(item.position).unwrap_or(i64::MAX);
-            self.blocks
+    /// Inserts all prepared block field rows for one entity.
+    fn insert_block_fields(
+        &mut self,
+        entity_id: &str,
+        rows: &[PreparedBlockFieldRow],
+    ) -> Result<(), CoreError> {
+        for row in rows {
+            self.block_fields
                 .execute(params![
-                    entity.id,
-                    item.block_path,
-                    item.parent_path,
-                    item.block.id,
-                    item.block.directive,
-                    position_i64,
-                    modified_str,
-                    plain_text
+                    entity_id,
+                    row.block_path,
+                    row.block_directive,
+                    row.field_name,
+                    row.argument_index,
+                    row.token_kind,
+                    row.value_raw,
+                    row.value_plain
                 ])
                 .map_err(wrap_sqlite_error)?;
-            insert_single_block_fields(
-                &mut self.block_fields,
-                &entity.id,
-                &item.block_path,
-                item.block,
-                &mut indexed_block_fields,
-            )?;
         }
+        Ok(())
+    }
 
-        let extracted_links = extract_file_links(file, registry, MAX_INDEXED_LINKS_PER_FILE);
-        for link in extracted_links {
+    /// Inserts all prepared flattened block rows for one entity.
+    fn insert_blocks(
+        &mut self,
+        entity_id: &str,
+        rows: &[PreparedBlockRow],
+    ) -> Result<(), CoreError> {
+        for row in rows {
+            self.blocks
+                .execute(params![
+                    entity_id,
+                    row.block_path,
+                    row.parent_path,
+                    row.block_id,
+                    row.directive,
+                    row.position,
+                    row.modified,
+                    row.plain_text
+                ])
+                .map_err(wrap_sqlite_error)?;
+        }
+        Ok(())
+    }
+
+    /// Inserts all prepared direct entity field rows for one entity.
+    fn insert_entity_fields(
+        &mut self,
+        entity_id: &str,
+        rows: &[PreparedEntityFieldRow],
+    ) -> Result<(), CoreError> {
+        for row in rows {
+            self.entity_fields
+                .execute(params![
+                    entity_id,
+                    row.field_index,
+                    row.field_name,
+                    row.argument_index,
+                    row.token_kind,
+                    row.value_raw,
+                    row.value_plain
+                ])
+                .map_err(wrap_sqlite_error)?;
+        }
+        Ok(())
+    }
+
+    /// Inserts all extracted `Inline` and `FieldRef` link rows for one entity.
+    fn insert_links(&mut self, entity_id: &str, links: &[EntityLink]) -> Result<(), CoreError> {
+        for link in links {
             self.links
                 .execute(params![
-                    entity.id,
+                    entity_id,
                     link.source_block_path,
                     link.source_field,
                     link.link_kind.as_str(),
@@ -294,65 +398,103 @@ impl<'conn> InsertStatements<'conn> {
     }
 }
 
+/// Pre-extracted row ready for `block_fields` insertion without holding the source AST.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedBlockFieldRow {
+    pub(super) argument_index: i64,
+    pub(super) block_directive: String,
+    pub(super) block_path: String,
+    pub(super) field_name: String,
+    pub(super) token_kind: &'static str,
+    pub(super) value_plain: String,
+    pub(super) value_raw: String,
+}
+
+/// Pre-extracted row ready for `blocks` insertion without holding the source AST.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedBlockRow {
+    pub(super) block_id: String,
+    pub(super) block_path: String,
+    pub(super) directive: String,
+    pub(super) modified: Option<String>,
+    pub(super) parent_path: Option<String>,
+    pub(super) plain_text: String,
+    pub(super) position: i64,
+}
+
+/// Pre-extracted row ready for `entity_fields` insertion without holding the source AST.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedEntityFieldRow {
+    pub(super) argument_index: i64,
+    pub(super) field_index: i64,
+    pub(super) field_name: String,
+    pub(super) token_kind: &'static str,
+    pub(super) value_plain: String,
+    pub(super) value_raw: String,
+}
+
+/// Complete pre-extracted `SQLite` row payload computed in parallel per `.nom` file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedEntityRows {
+    pub(super) block_count: i64,
+    pub(super) block_fields: Vec<PreparedBlockFieldRow>,
+    pub(super) blocks: Vec<PreparedBlockRow>,
+    pub(super) directive: String,
+    pub(super) entity_fields: Vec<PreparedEntityFieldRow>,
+    pub(super) id: String,
+    pub(super) links: Vec<EntityLink>,
+    pub(super) modified: String,
+    pub(super) relative_path: String,
+    pub(super) stat: FileStatSignature,
+    pub(super) title_plain: String,
+}
+
+/// Computes a deterministic SHA-256 fingerprint of active rulesets affecting `FieldRef` link indexing.
+#[must_use]
+pub(super) fn compute_ruleset_fingerprint(registry: &CompiledRegistry) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(RULESET_FINGERPRINT_DOMAIN);
+
+    hash_usize(&mut hasher, registry.rulesets().len());
+    for meta in registry.rulesets() {
+        hash_str(&mut hasher, &meta.entity_id);
+        hash_str(&mut hasher, &meta.namespace);
+        hash_origin(&mut hasher, meta.origin);
+        hash_str(&mut hasher, &meta.ruleset_spec);
+        hash_str(&mut hasher, &meta.version);
+    }
+
+    hash_usize(&mut hasher, registry.entity_rules().len());
+    for rule in registry.entity_rules() {
+        hash_entity_rule(&mut hasher, rule);
+    }
+
+    hash_usize(&mut hasher, registry.all_block_rules().len());
+    for rule in registry.all_block_rules() {
+        hash_block_rule(&mut hasher, rule);
+    }
+
+    hash_usize(&mut hasher, registry.all_sub_block_rules().len());
+    for rule in registry.all_sub_block_rules() {
+        hash_sub_block_rule(&mut hasher, rule);
+    }
+
+    hasher.finalize_hex()
+}
+
 /// Discovers all non-hidden regular `.nom` files inside `vault_root` sorted by relative path.
-pub(super) fn discover_nom_files(
-    vault_root: &Path,
-) -> Result<Vec<(RelativeNomPath, PathBuf)>, CoreError> {
+pub(super) fn discover_nom_files(vault_root: &Path) -> Result<Vec<DiscoveredNomFile>, CoreError> {
     let mut pending = vec![vault_root.to_path_buf()];
     let mut discovered = Vec::new();
     while let Some(directory) = pending.pop() {
         scan_dir_for_nom_files(vault_root, &directory, &mut pending, &mut discovered)?;
     }
-    discovered.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+    discovered.sort_unstable_by(|left, right| {
+        left.relative_path
+            .as_str()
+            .cmp(right.relative_path.as_str())
+    });
     Ok(discovered)
-}
-
-/// Flattens Top-Level Blocks and Nested Sub-Blocks iteratively into declaration order.
-pub(super) fn flatten_entity_blocks(top_blocks: &[BlockNode]) -> Vec<FlattenedBlock<'_>> {
-    let mut flattened = Vec::with_capacity(top_blocks.len());
-    let mut stack: Vec<(Option<String>, String, usize, &BlockNode)> = Vec::new();
-    for (position, block) in top_blocks.iter().enumerate().rev() {
-        stack.push((None, block.id.clone(), position, block));
-    }
-    while let Some((parent_path, block_path, position, block)) = stack.pop() {
-        let mut child_subs = Vec::new();
-        let mut child_pos: usize = 0;
-        for member in &block.children {
-            if let BlockMember::SubBlock(sub_block) = member {
-                let sub_path = format!("{block_path}:{}", sub_block.id);
-                child_subs.push((Some(block_path.clone()), sub_path, child_pos, sub_block));
-                child_pos += 1;
-            }
-        }
-        for child in child_subs.into_iter().rev() {
-            stack.push(child);
-        }
-        flattened.push(FlattenedBlock {
-            block,
-            block_path,
-            parent_path,
-            position,
-        });
-    }
-    flattened
-}
-
-/// Reads and Layer-1-parses one `.nom` file for parallel vault indexing, skipping corrupt/oversized files.
-pub(super) fn parse_nom_file_for_index(
-    relative_path: &RelativeNomPath,
-    absolute_path: &Path,
-) -> Option<IndexedFileRecord> {
-    let metadata = fs::metadata(absolute_path).ok()?;
-    let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-    if length > MAX_FILE_BYTES {
-        return None;
-    }
-    let raw_nom = fs::read_to_string(absolute_path).ok()?;
-    let file = parse_nom_base_str(&raw_nom).ok()?;
-    Some(IndexedFileRecord {
-        file,
-        relative_path: relative_path.clone(),
-    })
 }
 
 /// Wraps a `rusqlite` error into [`CoreError::IndexFailure`].
@@ -360,110 +502,137 @@ pub(super) fn wrap_sqlite_error(error: rusqlite::Error) -> CoreError {
     CoreError::IndexFailure(Box::new(error))
 }
 
-/// Projects an [`ArgumentToken`] into bounded `(token_kind, value_raw, value_plain)` columns.
-fn index_token_columns(token: &ArgumentToken) -> (&'static str, String, String) {
-    match token {
-        ArgumentToken::BareWord(raw) => {
-            let capped = truncate_utf8(raw, MAX_INDEXED_VALUE_BYTES).to_owned();
-            ("bare", capped.clone(), capped)
-        }
-        ArgumentToken::QuotedString(text) => {
-            let raw_capped = truncate_utf8(text, MAX_INDEXED_VALUE_BYTES).to_owned();
-            let plain = to_plain_text(text);
-            let plain_capped = truncate_utf8(&plain, MAX_INDEXED_VALUE_BYTES).to_owned();
-            ("quoted", raw_capped, plain_capped)
+/// Feeds an argument slot's primitive type into `hasher`.
+fn hash_arg_slot(hasher: &mut Sha256, slot: &ArgSlotRule) {
+    hash_str(hasher, slot.primitive_type().as_str());
+}
+
+/// Feeds explicit child block references into `hasher`.
+fn hash_block_refs(hasher: &mut Sha256, refs: &[BlockRefBound]) {
+    hash_usize(hasher, refs.len());
+    for bound in refs {
+        hash_str(hasher, &bound.directive);
+    }
+}
+
+/// Feeds one compiled [`BlockRule`]'s link-relevant schema structure into `hasher`.
+fn hash_block_rule(hasher: &mut Sha256, rule: &BlockRule) {
+    hash_str(hasher, rule.directive());
+    hash_str(hasher, rule.namespace());
+    hash_target_selector(hasher, rule.applies_to());
+    hash_blocks_mode(hasher, rule.sub_blocks_mode());
+    hash_block_refs(hasher, rule.sub_block_refs());
+    hash_field_rules(hasher, rule.fields(), rule.any_field());
+}
+
+/// Feeds a [`BlocksMode`] discriminant into `hasher`.
+fn hash_blocks_mode(hasher: &mut Sha256, mode: BlocksMode) {
+    let tag = match mode {
+        BlocksMode::Closed => b"closed",
+        BlocksMode::Open => b"open\0\0",
+    };
+    hasher.update(tag);
+}
+
+/// Feeds one compiled [`EntityRule`]'s link-relevant schema structure into `hasher`.
+fn hash_entity_rule(hasher: &mut Sha256, rule: &EntityRule) {
+    hash_str(hasher, rule.directive());
+    hash_str(hasher, rule.namespace());
+    hash_blocks_mode(hasher, rule.blocks_mode());
+    hash_block_refs(hasher, rule.allow_blocks());
+    hash_field_rules(hasher, rule.fields(), rule.any_field());
+}
+
+/// Feeds named and wildcard field argument slot primitive types into `hasher`.
+fn hash_field_rules(
+    hasher: &mut Sha256,
+    fields: &[FieldRule],
+    wildcard: Option<&WildcardFieldRule>,
+) {
+    hash_usize(hasher, fields.len());
+    for field in fields {
+        hash_str(hasher, field.name());
+        hash_slot_list(hasher, field.fixed_args(), field.rest_arg());
+    }
+    if let Some(any) = wildcard {
+        hasher.update(b"\x01");
+        hash_slot_list(hasher, any.fixed_args(), any.rest_arg());
+    } else {
+        hasher.update(b"\x00");
+    }
+}
+
+/// Feeds a [`RulesetOrigin`] tag into `hasher`.
+fn hash_origin(hasher: &mut Sha256, origin: RulesetOrigin) {
+    let tag = match origin {
+        RulesetOrigin::Core => b"core\0\0\0\0",
+        RulesetOrigin::External => b"external",
+    };
+    hasher.update(tag);
+}
+
+/// Feeds fixed and variadic argument slots into `hasher`.
+fn hash_slot_list(hasher: &mut Sha256, fixed: &[ArgSlotRule], rest: Option<&ArgSlotRule>) {
+    hash_usize(hasher, fixed.len());
+    for slot in fixed {
+        hash_arg_slot(hasher, slot);
+    }
+    if let Some(rest_slot) = rest {
+        hasher.update(b"\x01");
+        hash_arg_slot(hasher, rest_slot);
+    } else {
+        hasher.update(b"\x00");
+    }
+}
+
+/// Feeds a length-prefixed UTF-8 string followed by a NUL separator into `hasher`.
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    hash_usize(hasher, value.len());
+    hasher.update(value.as_bytes());
+    hasher.update(b"\0");
+}
+
+/// Feeds one compiled [`SubBlockRule`]'s link-relevant schema structure into `hasher`.
+fn hash_sub_block_rule(hasher: &mut Sha256, rule: &SubBlockRule) {
+    hash_str(hasher, rule.directive());
+    hash_str(hasher, rule.namespace());
+    hasher.update(if rule.is_plugin_private() {
+        b"\x01"
+    } else {
+        b"\x00"
+    });
+    hash_target_selector(hasher, rule.parents());
+    hash_blocks_mode(hasher, rule.sub_blocks_mode());
+    hash_block_refs(hasher, rule.sub_block_refs());
+    hash_field_rules(hasher, rule.fields(), rule.any_field());
+}
+
+/// Feeds a [`TargetSelector`] into `hasher`.
+fn hash_target_selector(hasher: &mut Sha256, selector: &TargetSelector) {
+    match selector {
+        TargetSelector::Wildcard => hasher.update(b"*\0"),
+        TargetSelector::Explicit(targets) => {
+            hasher.update(b"E\0");
+            hash_usize(hasher, targets.len());
+            for target in targets {
+                hash_str(hasher, target);
+            }
         }
     }
 }
 
-/// Inserts bounded arguments of one block [`FieldNode`] into `block_fields`.
-fn insert_block_field_arguments(
-    field_stmt: &mut Statement<'_>,
-    entity_id: &str,
-    block_path: &str,
-    block_directive: &str,
-    field: &FieldNode,
-    indexed_count: &mut usize,
-) -> Result<(), CoreError> {
-    for (arg_index, token) in field.arguments.iter().enumerate() {
-        if *indexed_count >= MAX_INDEXED_BLOCK_FIELDS_PER_FILE {
-            return Ok(());
-        }
-        let arg_idx_i64 = i64::try_from(arg_index).unwrap_or(i64::MAX);
-        let (kind_str, value_raw, value_plain) = index_token_columns(token);
-        field_stmt
-            .execute(params![
-                entity_id,
-                block_path,
-                block_directive,
-                field.name,
-                arg_idx_i64,
-                kind_str,
-                value_raw,
-                value_plain
-            ])
-            .map_err(wrap_sqlite_error)?;
-        *indexed_count += 1;
-    }
-    Ok(())
-}
-
-/// Inserts arguments for one direct Entity [`FieldNode`] using a prepared `entity_fields` statement.
-fn insert_field_arguments(
-    stmt: &mut Statement<'_>,
-    entity_id: &str,
-    field_index: i64,
-    field: &FieldNode,
-) -> Result<(), CoreError> {
-    for (arg_index, token) in field.arguments.iter().enumerate() {
-        let arg_idx_i64 = i64::try_from(arg_index).unwrap_or(i64::MAX);
-        let (kind_str, value_raw, value_plain) = index_token_columns(token);
-        stmt.execute(params![
-            entity_id,
-            field_index,
-            field.name,
-            arg_idx_i64,
-            kind_str,
-            value_raw,
-            value_plain
-        ])
-        .map_err(wrap_sqlite_error)?;
-    }
-    Ok(())
-}
-
-/// Inserts direct fields of one block node into `block_fields` while respecting `MAX_INDEXED_BLOCK_FIELDS_PER_FILE`.
-fn insert_single_block_fields(
-    field_stmt: &mut Statement<'_>,
-    entity_id: &str,
-    block_path: &str,
-    block: &BlockNode,
-    indexed_count: &mut usize,
-) -> Result<(), CoreError> {
-    for member in &block.children {
-        if *indexed_count >= MAX_INDEXED_BLOCK_FIELDS_PER_FILE {
-            return Ok(());
-        }
-        let BlockMember::Field(field) = member else {
-            continue;
-        };
-        insert_block_field_arguments(
-            field_stmt,
-            entity_id,
-            block_path,
-            &block.directive,
-            field,
-            indexed_count,
-        )?;
-    }
-    Ok(())
+/// Feeds a canonical 8-byte little-endian count into `hasher`.
+fn hash_usize(hasher: &mut Sha256, value: usize) {
+    let encoded = u64::try_from(value).unwrap_or(u64::MAX);
+    hasher.update(&encoded.to_le_bytes());
 }
 
 /// Validates and records one discovered `.nom` file candidate enforcing [`MAX_VAULT_FILES`].
 fn record_nom_file_candidate(
     vault_root: &Path,
+    entry: &DirEntry,
     entry_path: PathBuf,
-    discovered: &mut Vec<(RelativeNomPath, PathBuf)>,
+    discovered: &mut Vec<DiscoveredNomFile>,
 ) -> Result<(), CoreError> {
     if discovered.len() >= MAX_VAULT_FILES {
         return Err(CoreError::VaultFileLimitExceeded {
@@ -477,7 +646,15 @@ fn record_nom_file_candidate(
         return Ok(());
     };
     if let Ok(validated) = RelativeNomPath::parse(relative_str) {
-        discovered.push((validated, entry_path));
+        let stat = entry.metadata().map_or_else(
+            |_| FileStatSignature::default(),
+            |meta| FileStatSignature::from_metadata(&meta),
+        );
+        discovered.push(DiscoveredNomFile {
+            absolute_path: entry_path,
+            relative_path: validated,
+            stat,
+        });
     }
     Ok(())
 }
@@ -487,7 +664,7 @@ fn scan_dir_for_nom_files(
     vault_root: &Path,
     directory: &Path,
     pending: &mut Vec<PathBuf>,
-    discovered: &mut Vec<(RelativeNomPath, PathBuf)>,
+    discovered: &mut Vec<DiscoveredNomFile>,
 ) -> Result<(), CoreError> {
     for entry_result in fs::read_dir(directory)? {
         let entry = entry_result?;
@@ -506,7 +683,7 @@ fn scan_dir_for_nom_files(
         if file_type.is_dir() {
             pending.push(path);
         } else if file_type.is_file() && name_str.ends_with(NOM_EXTENSION) {
-            record_nom_file_candidate(vault_root, path, discovered)?;
+            record_nom_file_candidate(vault_root, &entry, path, discovered)?;
         }
     }
     Ok(())

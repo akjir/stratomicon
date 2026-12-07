@@ -22,11 +22,11 @@ pub use crate::diagnostics::{
 };
 pub use crate::model::{
     ArgSlotKind, ArgSlotRule, BlockRefBound, BlocksMode, DefaultValue, FieldRule, FloatRange,
-    IntRange, LengthRange, PrimitiveType, RulesetOrigin, TargetSelector, UnknownMemberPolicy,
-    WildcardFieldRule, MAX_ACTIVE_RULESETS, MAX_DESCRIPTION_SCALARS, MAX_DIAGNOSTICS_PER_FILE,
-    MAX_ENUM_VALUES, MAX_FIELDS_PER_RULE, MAX_IDENT_LENGTH_BYTES, MAX_NAMESPACE_BYTES,
-    MAX_RULES_PER_RULESET, MAX_RULE_FILE_DEPTH, MAX_SEMVER_BYTES, MAX_STRING_LENGTH_SCALARS,
-    MAX_SUB_BLOCK_REFS_PER_RULE, MAX_URL_BYTES, RULESET_SPEC_VERSION,
+    IntRange, LengthRange, ParsePrimitiveTypeError, PrimitiveType, RulesetOrigin, TargetSelector,
+    UnknownMemberPolicy, WildcardFieldRule, MAX_ACTIVE_RULESETS, MAX_DESCRIPTION_SCALARS,
+    MAX_DIAGNOSTICS_PER_FILE, MAX_ENUM_VALUES, MAX_FIELDS_PER_RULE, MAX_IDENT_LENGTH_BYTES,
+    MAX_NAMESPACE_BYTES, MAX_RULES_PER_RULESET, MAX_RULE_FILE_DEPTH, MAX_SEMVER_BYTES,
+    MAX_STRING_LENGTH_SCALARS, MAX_SUB_BLOCK_REFS_PER_RULE, MAX_URL_BYTES, RULESET_SPEC_VERSION,
 };
 pub use crate::registry::{
     BlockRule, CompiledRegistry, CompiledRulesetMeta, EntityRule, SubBlockRule,

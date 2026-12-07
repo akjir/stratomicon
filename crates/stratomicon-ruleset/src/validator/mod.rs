@@ -6,8 +6,6 @@
 mod context;
 mod fields;
 
-use std::collections::BTreeMap;
-
 use stratomicon_library::nom_base::model::{
     BlockMember, BlockNode, EntityNode, FileNode, MAX_NESTING_DEPTH,
 };
@@ -18,10 +16,13 @@ use crate::diagnostics::{
 use crate::model::{BlockRefBound, BlocksMode, UnknownMemberPolicy};
 use crate::registry::{CompiledRegistry, EntityRule};
 use crate::validator::context::{
-    build_diagnostic, BlockNodeRuleRef, ChildBlockCodes, DiagnosticAnchor, DiagnosticSink,
-    FieldRuleScope, FieldSlotTarget, FieldTracker, RuleOriginMeta,
+    build_diagnostic, BlockNodeRuleRef, ChildBlockCodes, ChildBlockCounts, DiagnosticAnchor,
+    DiagnosticSink, FieldRuleScope, FieldSlotTarget, FieldTracker, RuleOriginMeta,
 };
 use crate::validator::fields::{check_field_cardinalities, validate_one_field};
+
+/// Initial tail buffer capacity reserved beyond `<entity_id>` for reusable canonical addresses.
+const INITIAL_ADDRESS_TAIL_CAPACITY: usize = 64;
 
 /// Evaluates a Layer-1-valid [`FileNode`] read-only against `registry` (`STRAT-RULESET-013` to `015`).
 #[must_use]
@@ -48,40 +49,31 @@ pub fn validate(file_node: &FileNode, registry: &CompiledRegistry) -> Validation
         ruleset_id: entity_rule.ruleset_id().to_owned(),
     };
     let mut sink = DiagnosticSink::new();
-    let entity_addr = entity.id.as_str();
-    let entity_span = entity.location();
+    let entity_address = entity.id.as_str();
     let entity_scope = FieldRuleScope::Entity(entity_rule);
-    let entity_meta = entity_scope.meta();
-
     let entity_anchor = DiagnosticAnchor {
-        address: entity_addr,
-        meta: entity_meta,
-        span: entity_span,
+        address: entity_address,
+        meta: entity_scope.meta(),
+        span: entity.location(),
     };
     validate_entity_limits_and_fields(entity, entity_rule, entity_anchor, entity_scope, &mut sink);
 
     // Step 3: Top-Level Blocks in declared order, followed by allow_block cardinalities.
-    let mut top_block_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for block in &entity.blocks {
-        if sink.is_truncated() {
-            break;
-        }
-        *top_block_counts
-            .entry(block.directive.as_str())
-            .or_insert(0) += 1;
-        validate_top_level_block(
-            &entity.directive,
-            entity_addr,
+    let allow_blocks = entity_rule.allow_blocks();
+    let mut top_block_counts = ChildBlockCounts::new(allow_blocks.len());
+    if !entity.blocks.is_empty() && !sink.is_truncated() {
+        validate_entity_top_blocks(
+            entity,
             entity_rule,
-            block,
             registry,
+            &mut top_block_counts,
             &mut sink,
         );
     }
-    if !sink.is_truncated() {
+    if !sink.is_truncated() && !allow_blocks.is_empty() {
         check_child_block_cardinalities(
             entity_anchor,
-            entity_rule.allow_blocks(),
+            allow_blocks,
             &top_block_counts,
             ChildBlockCodes {
                 missing: DiagnosticCode::MissingRequiredBlock,
@@ -98,38 +90,70 @@ pub fn validate(file_node: &FileNode, registry: &CompiledRegistry) -> Validation
 fn check_child_block_cardinalities(
     anchor: DiagnosticAnchor<'_>,
     bounds: &[BlockRefBound],
-    counts: &BTreeMap<&str, usize>,
+    counts: &ChildBlockCounts,
     codes: ChildBlockCodes,
     sink: &mut DiagnosticSink,
 ) {
-    for bound in bounds {
+    for (index, bound) in bounds.iter().enumerate() {
         if sink.is_truncated() {
             return;
         }
-        let count = counts.get(bound.directive.as_str()).copied().unwrap_or(0);
-        if count < bound.min {
-            sink.emit(build_diagnostic(
-                DiagnosticSeverity::Error,
-                codes.missing,
-                anchor,
-                FieldSlotTarget::NONE,
-                format!(
-                    "Child block `{}` occurred {count} time(s); minimum required is {}.",
-                    bound.directive, bound.min
-                ),
-            ));
-        } else if count > bound.max {
-            sink.emit(build_diagnostic(
-                DiagnosticSeverity::Error,
-                codes.too_many,
-                anchor,
-                FieldSlotTarget::NONE,
-                format!(
-                    "Child block `{}` occurred {count} time(s); maximum permitted is {}.",
-                    bound.directive, bound.max
-                ),
-            ));
-        }
+        check_one_child_block_bound(anchor, bound, counts.get(index), codes, sink);
+    }
+}
+
+/// Checks `entity_rule.max_blocks` against total live blocks inside `entity`.
+fn check_entity_block_limit(
+    entity: &EntityNode,
+    entity_rule: &EntityRule,
+    entity_anchor: DiagnosticAnchor<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let Some(max_blocks) = entity_rule.max_blocks() else {
+        return;
+    };
+    let live_blocks = count_total_live_blocks(&entity.blocks);
+    if live_blocks > max_blocks {
+        sink.emit(build_diagnostic(
+            DiagnosticSeverity::Error,
+            DiagnosticCode::MaxBlocksExceeded,
+            entity_anchor,
+            FieldSlotTarget::NONE,
+            format!("Entity live block count {live_blocks} exceeds max_blocks ({max_blocks})."),
+        ));
+    }
+}
+
+/// Evaluates one `allow_block` or `sub_block` cardinality bound against its observed count.
+fn check_one_child_block_bound(
+    anchor: DiagnosticAnchor<'_>,
+    bound: &BlockRefBound,
+    count: usize,
+    codes: ChildBlockCodes,
+    sink: &mut DiagnosticSink,
+) {
+    if count < bound.min {
+        sink.emit(build_diagnostic(
+            DiagnosticSeverity::Error,
+            codes.missing,
+            anchor,
+            FieldSlotTarget::NONE,
+            format!(
+                "Child block `{}` occurred {count} time(s); minimum required is {}.",
+                bound.directive, bound.min
+            ),
+        ));
+    } else if count > bound.max {
+        sink.emit(build_diagnostic(
+            DiagnosticSeverity::Error,
+            codes.too_many,
+            anchor,
+            FieldSlotTarget::NONE,
+            format!(
+                "Child block `{}` occurred {count} time(s); maximum permitted is {}.",
+                bound.directive, bound.max
+            ),
+        ));
     }
 }
 
@@ -154,8 +178,8 @@ fn emit_unknown_block_policy(
 ) {
     let severity = match policy {
         UnknownMemberPolicy::Preserve => return,
-        UnknownMemberPolicy::Warn => DiagnosticSeverity::Warning,
         UnknownMemberPolicy::Reject => DiagnosticSeverity::Error,
+        UnknownMemberPolicy::Warn => DiagnosticSeverity::Warning,
     };
     sink.emit(build_diagnostic(
         severity,
@@ -166,110 +190,28 @@ fn emit_unknown_block_policy(
     ));
 }
 
-/// Appends direct child Sub-Block references of `block` onto `stack`.
-fn push_child_sub_blocks<'a>(block: &'a BlockNode, stack: &mut Vec<&'a BlockNode>) {
-    for member in &block.children {
-        if let BlockMember::SubBlock(child) = member {
-            stack.push(child);
-        }
-    }
-}
-
-/// Recursively validates a matched Top-Level Block or Nested Sub-Block (`depth 2..=8`).
-fn validate_block_node(
-    node: &BlockNode,
-    addr: &str,
-    depth: usize,
-    rule: BlockNodeRuleRef<'_>,
-    registry: &CompiledRegistry,
-    sink: &mut DiagnosticSink,
-) {
-    if depth > MAX_NESTING_DEPTH || sink.is_truncated() {
-        return;
-    }
-    let node_span = node.location();
-    let rule_meta = rule.meta();
-    let field_scope = rule.field_scope();
-
-    let node_anchor = DiagnosticAnchor {
-        address: addr,
-        meta: rule_meta,
-        span: node_span,
-    };
-    if let Some(max_stmts) = rule.max_stmts() {
-        if node.children.len() > max_stmts {
-            sink.emit(build_diagnostic(
-                DiagnosticSeverity::Error,
-                DiagnosticCode::MaxStatementsExceeded,
-                node_anchor,
-                FieldSlotTarget::NONE,
-                format!(
-                    "Block statement count {} exceeds max_stmts ({max_stmts}).",
-                    node.children.len()
-                ),
-            ));
-        }
-    }
-
-    let mut field_tracker = FieldTracker::new(field_scope.fields().len());
-    let mut sub_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for member in &node.children {
-        if sink.is_truncated() {
-            return;
-        }
-        match member {
-            BlockMember::Field(field) => {
-                validate_one_field(field, addr, field_scope, &mut field_tracker, sink);
-            }
-            BlockMember::SubBlock(child) => {
-                *sub_counts.entry(child.directive.as_str()).or_insert(0) += 1;
-                validate_child_sub_block(node, addr, depth, rule, child, registry, sink);
-            }
-        }
-    }
-
-    if sink.is_truncated() {
-        return;
-    }
-    check_field_cardinalities(node_anchor, field_scope, &field_tracker, sink);
-    if !sink.is_truncated() {
-        check_child_block_cardinalities(
-            node_anchor,
-            rule.sub_block_refs(),
-            &sub_counts,
-            ChildBlockCodes {
-                missing: DiagnosticCode::MissingRequiredSubBlock,
-                too_many: DiagnosticCode::TooManySubBlocks,
-            },
-            sink,
-        );
-    }
-}
-
-/// Evaluates one direct child Sub-Block under `parent` per `STRAT-RULESET-014` Step 4.
-fn validate_child_sub_block(
+/// Evaluates one direct child Sub-Block once `address_buffer` holds its canonical child address.
+fn evaluate_child_sub_block(
     parent: &BlockNode,
-    parent_addr: &str,
     parent_depth: usize,
     parent_rule: BlockNodeRuleRef<'_>,
     child: &BlockNode,
     registry: &CompiledRegistry,
+    address_buffer: &mut String,
     sink: &mut DiagnosticSink,
 ) {
-    let child_addr = format!("{parent_addr}:{}", child.id);
     let parent_meta = parent_rule.meta();
-    let child_anchor = DiagnosticAnchor {
-        address: &child_addr,
-        meta: parent_meta,
-        span: child.location(),
-    };
     match parent_rule.sub_blocks_mode() {
         BlocksMode::Closed => {
             if !parent_rule.allows_sub_block(&child.directive) {
                 sink.emit(build_diagnostic(
                     DiagnosticSeverity::Error,
                     DiagnosticCode::DisallowedSubBlock,
-                    child_anchor,
+                    DiagnosticAnchor {
+                        address: address_buffer.as_str(),
+                        meta: parent_meta,
+                        span: child.location(),
+                    },
                     FieldSlotTarget::NONE,
                     format!(
                         "Sub-block `{}` is not permitted by closed parent `{}`.",
@@ -286,10 +228,10 @@ fn validate_child_sub_block(
             ) {
                 validate_block_node(
                     child,
-                    &child_addr,
-                    parent_depth + 1,
+                    parent_depth.saturating_add(1),
                     BlockNodeRuleRef::SubBlock(sub_rule),
                     registry,
+                    address_buffer,
                     sink,
                 );
             }
@@ -303,23 +245,245 @@ fn validate_child_sub_block(
             ) {
                 validate_block_node(
                     child,
-                    &child_addr,
-                    parent_depth + 1,
+                    parent_depth.saturating_add(1),
                     BlockNodeRuleRef::SubBlock(sub_rule),
                     registry,
+                    address_buffer,
                     sink,
                 );
             } else if !parent_rule.allows_sub_block(&child.directive) {
                 emit_unknown_block_policy(
                     parent_rule.unknown_sub_blocks(),
                     DiagnosticCode::UnknownSubBlock,
-                    child_anchor,
+                    DiagnosticAnchor {
+                        address: address_buffer.as_str(),
+                        meta: parent_meta,
+                        span: child.location(),
+                    },
                     &child.directive,
                     sink,
                 );
             }
         }
     }
+}
+
+/// Evaluates one Top-Level Block once `address_buffer` holds its canonical block address.
+fn evaluate_top_level_block(
+    entity_directive: &str,
+    entity_rule: &EntityRule,
+    block: &BlockNode,
+    registry: &CompiledRegistry,
+    address_buffer: &mut String,
+    sink: &mut DiagnosticSink,
+) {
+    let entity_meta = RuleOriginMeta {
+        rule_id: entity_rule.rule_id(),
+        ruleset_id: entity_rule.ruleset_id(),
+    };
+    match entity_rule.blocks_mode() {
+        BlocksMode::Closed => {
+            if !entity_rule.allows_block(&block.directive) {
+                sink.emit(build_diagnostic(
+                    DiagnosticSeverity::Error,
+                    DiagnosticCode::DisallowedBlock,
+                    DiagnosticAnchor {
+                        address: address_buffer.as_str(),
+                        meta: entity_meta,
+                        span: block.location(),
+                    },
+                    FieldSlotTarget::NONE,
+                    format!(
+                        "Block `{}` is not permitted by closed entity.",
+                        block.directive
+                    ),
+                ));
+                return;
+            }
+            if let Some(block_rule) =
+                registry.resolve_block_rule(entity_directive, &block.directive, false)
+            {
+                validate_block_node(
+                    block,
+                    2,
+                    BlockNodeRuleRef::Block(block_rule),
+                    registry,
+                    address_buffer,
+                    sink,
+                );
+            }
+        }
+        BlocksMode::Open => {
+            if let Some(block_rule) =
+                registry.resolve_block_rule(entity_directive, &block.directive, true)
+            {
+                validate_block_node(
+                    block,
+                    2,
+                    BlockNodeRuleRef::Block(block_rule),
+                    registry,
+                    address_buffer,
+                    sink,
+                );
+            } else if !entity_rule.allows_block(&block.directive) {
+                emit_unknown_block_policy(
+                    entity_rule.unknown_blocks(),
+                    DiagnosticCode::UnknownBlock,
+                    DiagnosticAnchor {
+                        address: address_buffer.as_str(),
+                        meta: entity_meta,
+                        span: block.location(),
+                    },
+                    &block.directive,
+                    sink,
+                );
+            }
+        }
+    }
+}
+
+/// Appends direct child Sub-Block references of `block` onto `stack`.
+fn push_child_sub_blocks<'a>(block: &'a BlockNode, stack: &mut Vec<&'a BlockNode>) {
+    for member in &block.children {
+        if let BlockMember::SubBlock(child) = member {
+            stack.push(child);
+        }
+    }
+}
+
+/// Increments the explicit `sub_block` count for `child_directive` when `counts` is tracking bounds.
+fn record_sub_block_count(
+    rule: BlockNodeRuleRef<'_>,
+    child_directive: &str,
+    counts: &mut ChildBlockCounts,
+) {
+    if !counts.is_tracking() {
+        return;
+    }
+    if let Some(bound_index) = rule.sub_block_index_by_directive(child_directive) {
+        counts.increment(bound_index);
+    }
+}
+
+/// Increments the explicit `allow_block` count for `block_directive` when `counts` is tracking bounds.
+fn record_top_block_count(
+    entity_rule: &EntityRule,
+    block_directive: &str,
+    counts: &mut ChildBlockCounts,
+) {
+    if !counts.is_tracking() {
+        return;
+    }
+    if let Some(bound_index) = entity_rule.allow_block_index_by_directive(block_directive) {
+        counts.increment(bound_index);
+    }
+}
+
+/// Recursively validates a matched Top-Level Block or Nested Sub-Block (`depth 2..=8`).
+fn validate_block_node(
+    node: &BlockNode,
+    depth: usize,
+    rule: BlockNodeRuleRef<'_>,
+    registry: &CompiledRegistry,
+    address_buffer: &mut String,
+    sink: &mut DiagnosticSink,
+) {
+    if depth > MAX_NESTING_DEPTH || sink.is_truncated() {
+        return;
+    }
+    let node_span = node.location();
+    let rule_meta = rule.meta();
+    let field_scope = rule.field_scope();
+
+    if let Some(max_stmts) = rule.max_stmts() {
+        if node.children.len() > max_stmts {
+            sink.emit(build_diagnostic(
+                DiagnosticSeverity::Error,
+                DiagnosticCode::MaxStatementsExceeded,
+                DiagnosticAnchor {
+                    address: address_buffer.as_str(),
+                    meta: rule_meta,
+                    span: node_span,
+                },
+                FieldSlotTarget::NONE,
+                format!(
+                    "Block statement count {} exceeds max_stmts ({max_stmts}).",
+                    node.children.len()
+                ),
+            ));
+        }
+    }
+
+    let sub_block_refs = rule.sub_block_refs();
+    let mut field_tracker = FieldTracker::new(field_scope.fields().len());
+    let mut sub_counts = ChildBlockCounts::new(sub_block_refs.len());
+    for member in &node.children {
+        if sink.is_truncated() {
+            return;
+        }
+        match member {
+            BlockMember::Field(field) => {
+                validate_one_field(
+                    field,
+                    address_buffer.as_str(),
+                    field_scope,
+                    &mut field_tracker,
+                    sink,
+                );
+            }
+            BlockMember::SubBlock(child) => {
+                record_sub_block_count(rule, &child.directive, &mut sub_counts);
+                validate_child_sub_block(node, depth, rule, child, registry, address_buffer, sink);
+            }
+        }
+    }
+
+    if sink.is_truncated() {
+        return;
+    }
+    let node_anchor = DiagnosticAnchor {
+        address: address_buffer.as_str(),
+        meta: rule_meta,
+        span: node_span,
+    };
+    check_field_cardinalities(node_anchor, field_scope, &field_tracker, sink);
+    if !sink.is_truncated() && !sub_block_refs.is_empty() {
+        check_child_block_cardinalities(
+            node_anchor,
+            sub_block_refs,
+            &sub_counts,
+            ChildBlockCodes {
+                missing: DiagnosticCode::MissingRequiredSubBlock,
+                too_many: DiagnosticCode::TooManySubBlocks,
+            },
+            sink,
+        );
+    }
+}
+
+/// Evaluates one direct child Sub-Block under `parent`, reusing `address_buffer` across descent.
+fn validate_child_sub_block(
+    parent: &BlockNode,
+    parent_depth: usize,
+    parent_rule: BlockNodeRuleRef<'_>,
+    child: &BlockNode,
+    registry: &CompiledRegistry,
+    address_buffer: &mut String,
+    sink: &mut DiagnosticSink,
+) {
+    let previous_len = address_buffer.len();
+    address_buffer.push(':');
+    address_buffer.push_str(&child.id);
+    evaluate_child_sub_block(
+        parent,
+        parent_depth,
+        parent_rule,
+        child,
+        registry,
+        address_buffer,
+        sink,
+    );
+    address_buffer.truncate(previous_len);
 }
 
 /// Validates Entity `max_stmts`/`max_blocks` limits and direct Fields (`STRAT-RULESET-014` Step 2).
@@ -331,32 +495,21 @@ fn validate_entity_limits_and_fields(
     sink: &mut DiagnosticSink,
 ) {
     if let Some(max_stmts) = entity_rule.max_stmts() {
-        let stmt_count = entity.fields.len().saturating_add(entity.blocks.len());
-        if stmt_count > max_stmts {
+        let statement_count = entity.fields.len().saturating_add(entity.blocks.len());
+        if statement_count > max_stmts {
             sink.emit(build_diagnostic(
                 DiagnosticSeverity::Error,
                 DiagnosticCode::MaxStatementsExceeded,
                 entity_anchor,
                 FieldSlotTarget::NONE,
-                format!("Entity statement count {stmt_count} exceeds max_stmts ({max_stmts})."),
+                format!(
+                    "Entity statement count {statement_count} exceeds max_stmts ({max_stmts})."
+                ),
             ));
         }
     }
     if !sink.is_truncated() {
-        if let Some(max_blocks) = entity_rule.max_blocks() {
-            let live_blocks = count_total_live_blocks(&entity.blocks);
-            if live_blocks > max_blocks {
-                sink.emit(build_diagnostic(
-                    DiagnosticSeverity::Error,
-                    DiagnosticCode::MaxBlocksExceeded,
-                    entity_anchor,
-                    FieldSlotTarget::NONE,
-                    format!(
-                        "Entity live block count {live_blocks} exceeds max_blocks ({max_blocks})."
-                    ),
-                ));
-            }
-        }
+        check_entity_block_limit(entity, entity_rule, entity_anchor, sink);
     }
 
     let mut entity_fields = FieldTracker::new(entity_rule.fields().len());
@@ -377,74 +530,56 @@ fn validate_entity_limits_and_fields(
     }
 }
 
-/// Evaluates one Top-Level Block under `entity_rule` per `STRAT-RULESET-014` Step 3.
+/// Iterates Top-Level Blocks of `entity`, reusing one shared canonical address buffer.
+fn validate_entity_top_blocks(
+    entity: &EntityNode,
+    entity_rule: &EntityRule,
+    registry: &CompiledRegistry,
+    top_block_counts: &mut ChildBlockCounts,
+    sink: &mut DiagnosticSink,
+) {
+    let mut address_buffer = String::with_capacity(
+        entity
+            .id
+            .len()
+            .saturating_add(INITIAL_ADDRESS_TAIL_CAPACITY),
+    );
+    address_buffer.push_str(&entity.id);
+    for block in &entity.blocks {
+        if sink.is_truncated() {
+            break;
+        }
+        record_top_block_count(entity_rule, &block.directive, top_block_counts);
+        validate_top_level_block(
+            &entity.directive,
+            entity_rule,
+            block,
+            registry,
+            &mut address_buffer,
+            sink,
+        );
+    }
+}
+
+/// Evaluates one Top-Level Block under `entity_rule`, reusing `address_buffer` across descent.
 fn validate_top_level_block(
     entity_directive: &str,
-    entity_addr: &str,
     entity_rule: &EntityRule,
     block: &BlockNode,
     registry: &CompiledRegistry,
+    address_buffer: &mut String,
     sink: &mut DiagnosticSink,
 ) {
-    let block_addr = format!("{entity_addr}:{}", block.id);
-    let entity_meta = RuleOriginMeta {
-        rule_id: entity_rule.rule_id(),
-        ruleset_id: entity_rule.ruleset_id(),
-    };
-    let block_anchor = DiagnosticAnchor {
-        address: &block_addr,
-        meta: entity_meta,
-        span: block.location(),
-    };
-    match entity_rule.blocks_mode() {
-        BlocksMode::Closed => {
-            if !entity_rule.allows_block(&block.directive) {
-                sink.emit(build_diagnostic(
-                    DiagnosticSeverity::Error,
-                    DiagnosticCode::DisallowedBlock,
-                    block_anchor,
-                    FieldSlotTarget::NONE,
-                    format!(
-                        "Block `{}` is not permitted by closed entity.",
-                        block.directive
-                    ),
-                ));
-                return;
-            }
-            if let Some(block_rule) =
-                registry.resolve_block_rule(entity_directive, &block.directive, false)
-            {
-                validate_block_node(
-                    block,
-                    &block_addr,
-                    2,
-                    BlockNodeRuleRef::Block(block_rule),
-                    registry,
-                    sink,
-                );
-            }
-        }
-        BlocksMode::Open => {
-            if let Some(block_rule) =
-                registry.resolve_block_rule(entity_directive, &block.directive, true)
-            {
-                validate_block_node(
-                    block,
-                    &block_addr,
-                    2,
-                    BlockNodeRuleRef::Block(block_rule),
-                    registry,
-                    sink,
-                );
-            } else if !entity_rule.allows_block(&block.directive) {
-                emit_unknown_block_policy(
-                    entity_rule.unknown_blocks(),
-                    DiagnosticCode::UnknownBlock,
-                    block_anchor,
-                    &block.directive,
-                    sink,
-                );
-            }
-        }
-    }
+    let previous_len = address_buffer.len();
+    address_buffer.push(':');
+    address_buffer.push_str(&block.id);
+    evaluate_top_level_block(
+        entity_directive,
+        entity_rule,
+        block,
+        registry,
+        address_buffer,
+        sink,
+    );
+    address_buffer.truncate(previous_len);
 }

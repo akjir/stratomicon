@@ -20,6 +20,41 @@ use crate::model::{
 };
 use crate::primitives::{parse_bool, parse_default_value, parse_float, parse_int};
 
+/// Bitflag indicating `max_args` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_MAX_ARGS: u16 = 1 << 0;
+
+/// Bitflag indicating `min_args` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_MIN_ARGS: u16 = 1 << 1;
+
+/// Bitflag indicating `type` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_TYPE: u16 = 1 << 2;
+
+/// Bitflag indicating `values` was encountered inside an `arg` Sub-Block.
+pub(super) const SEEN_ARG_VALUES: u16 = 1 << 3;
+
+/// Maximum number of distinct deferred singleton fields inside one `arg` Sub-Block.
+const MAX_DEFERRED_ARG_FIELDS: usize = 7;
+
+/// Bitflag indicating `default` was encountered inside an `arg` Sub-Block.
+const SEEN_ARG_DEFAULT: u16 = 1 << 4;
+
+/// Bitflag indicating `description` was encountered inside an `arg` Sub-Block.
+const SEEN_ARG_DESCRIPTION: u16 = 1 << 5;
+
+/// Total distinct singleton `SEEN_ARG_*` bitflags tracked in `u16`.
+const SEEN_ARG_FLAG_COUNT: u32 = 9;
+
+/// Bitflag indicating `length` was encountered inside an `arg` Sub-Block.
+const SEEN_ARG_LENGTH: u16 = 1 << 6;
+
+/// Bitflag indicating `optional` was encountered inside an `arg` Sub-Block.
+const SEEN_ARG_OPTIONAL: u16 = 1 << 7;
+
+/// Bitflag indicating `range` was encountered inside an `arg` Sub-Block.
+const SEEN_ARG_RANGE: u16 = 1 << 8;
+
+const _: () = assert!(SEEN_ARG_FLAG_COUNT <= u16::BITS);
+
 /// Raw deferred fields captured while scanning an `arg` Sub-Block before `type` is resolved.
 #[derive(Default)]
 pub(super) struct RawArgFields<'a> {
@@ -27,19 +62,49 @@ pub(super) struct RawArgFields<'a> {
     pub(super) default_field: Option<&'a FieldNode>,
     /// Optional plain-text `description` parsed during the initial field scan.
     pub(super) description: Option<String>,
-    length_field: Option<&'a FieldNode>,
     /// Captured `max_args` field for `arg rest` span reporting.
     pub(super) max_args_field: Option<&'a FieldNode>,
     /// Captured `min_args` field for `arg rest` span reporting.
     pub(super) min_args_field: Option<&'a FieldNode>,
-    optional_field: Option<&'a FieldNode>,
-    order: Vec<ArgFieldKind>,
     /// Resolved primitive slot type from `type <primitive>`.
     pub(super) primitive_type: Option<PrimitiveType>,
+    length_field: Option<&'a FieldNode>,
+    optional_field: Option<&'a FieldNode>,
+    order: [ArgFieldKind; MAX_DEFERRED_ARG_FIELDS],
+    order_len: usize,
     range_field: Option<&'a FieldNode>,
-    /// Singleton field names already encountered inside this `arg` Sub-Block.
-    pub(super) seen: BTreeSet<&'static str>,
+    seen_flags: u16,
     values_field: Option<&'a FieldNode>,
+}
+
+impl RawArgFields<'_> {
+    /// Returns true when the given `SEEN_ARG_*` singleton bitflag was already recorded.
+    #[must_use]
+    pub(super) const fn has_seen(&self, flag: u16) -> bool {
+        (self.seen_flags & flag) != 0
+    }
+
+    /// Returns deferred constraint field kinds in declared source order.
+    fn deferred_order(&self) -> &[ArgFieldKind] {
+        self.order.get(..self.order_len).unwrap_or(&[])
+    }
+
+    /// Marks `flag` as seen and returns `true` when it was not previously set.
+    fn mark_seen(&mut self, flag: u16) -> bool {
+        if (self.seen_flags & flag) != 0 {
+            return false;
+        }
+        self.seen_flags |= flag;
+        true
+    }
+
+    /// Appends one deferred constraint kind onto the fixed-capacity stack order buffer.
+    fn push_deferred(&mut self, kind: ArgFieldKind) {
+        if let Some(slot) = self.order.get_mut(self.order_len) {
+            *slot = kind;
+            self.order_len = self.order_len.saturating_add(1);
+        }
+    }
 }
 
 /// Resolved constraints accumulated while evaluating one `arg` Sub-Block.
@@ -64,8 +129,9 @@ pub(super) struct ResolvedArgConstraints {
 }
 
 /// Deferred `arg` field category tracked in source declaration order.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum ArgFieldKind {
+    #[default]
     Default,
     Length,
     MaxArgs,
@@ -73,6 +139,15 @@ enum ArgFieldKind {
     Optional,
     Range,
     Values,
+}
+
+/// Shared immutable context for resolving deferred constraints on one `arg` Sub-Block.
+#[derive(Clone, Copy)]
+struct ArgResolveContext<'a> {
+    entity_id: &'a str,
+    is_rest: bool,
+    primitive_type: PrimitiveType,
+    rule_id: &'a str,
 }
 
 /// Validates `default <value>` against slot kind, type, and active value constraints (`STRAT-RULESET-009`).
@@ -108,7 +183,7 @@ pub(super) fn parse_default_constraint(
         );
         return None;
     }
-    if field.arguments.len() != 1 {
+    let [token] = field.arguments.as_slice() else {
         push_meta_arg_error(
             sink,
             field.location(),
@@ -117,9 +192,9 @@ pub(super) fn parse_default_constraint(
             "Field default requires exactly one argument.",
         );
         return None;
-    }
+    };
     let Some(parsed) = parse_default_value(
-        &field.arguments[0],
+        token,
         primitive_type,
         resolved.int_range,
         resolved.float_range,
@@ -148,7 +223,7 @@ pub(super) fn record_raw_arg_field<'a>(
 ) {
     match field.name.as_str() {
         "type" => {
-            if !raw.seen.insert("type") {
+            if !raw.mark_seen(SEEN_ARG_TYPE) {
                 push_duplicate_field(sink, field, entity_id, Some(rule_id));
                 return;
             }
@@ -164,7 +239,7 @@ pub(super) fn record_raw_arg_field<'a>(
             }
         }
         "description" => {
-            if !raw.seen.insert("description") {
+            if !raw.mark_seen(SEEN_ARG_DESCRIPTION) {
                 push_duplicate_field(sink, field, entity_id, Some(rule_id));
                 return;
             }
@@ -172,7 +247,7 @@ pub(super) fn record_raw_arg_field<'a>(
         }
         "optional" => defer_arg_field(
             field,
-            "optional",
+            SEEN_ARG_OPTIONAL,
             ArgFieldKind::Optional,
             raw,
             entity_id,
@@ -181,7 +256,7 @@ pub(super) fn record_raw_arg_field<'a>(
         ),
         "min_args" => defer_arg_field(
             field,
-            "min_args",
+            SEEN_ARG_MIN_ARGS,
             ArgFieldKind::MinArgs,
             raw,
             entity_id,
@@ -190,7 +265,7 @@ pub(super) fn record_raw_arg_field<'a>(
         ),
         "max_args" => defer_arg_field(
             field,
-            "max_args",
+            SEEN_ARG_MAX_ARGS,
             ArgFieldKind::MaxArgs,
             raw,
             entity_id,
@@ -199,7 +274,7 @@ pub(super) fn record_raw_arg_field<'a>(
         ),
         "range" => defer_arg_field(
             field,
-            "range",
+            SEEN_ARG_RANGE,
             ArgFieldKind::Range,
             raw,
             entity_id,
@@ -208,7 +283,7 @@ pub(super) fn record_raw_arg_field<'a>(
         ),
         "length" => defer_arg_field(
             field,
-            "length",
+            SEEN_ARG_LENGTH,
             ArgFieldKind::Length,
             raw,
             entity_id,
@@ -217,7 +292,7 @@ pub(super) fn record_raw_arg_field<'a>(
         ),
         "values" => defer_arg_field(
             field,
-            "values",
+            SEEN_ARG_VALUES,
             ArgFieldKind::Values,
             raw,
             entity_id,
@@ -226,7 +301,7 @@ pub(super) fn record_raw_arg_field<'a>(
         ),
         "default" => defer_arg_field(
             field,
-            "default",
+            SEEN_ARG_DEFAULT,
             ArgFieldKind::Default,
             raw,
             entity_id,
@@ -246,82 +321,18 @@ pub(super) fn resolve_arg_constraints(
     rule_id: &str,
     sink: &mut ErrorSink,
 ) -> ResolvedArgConstraints {
+    let context = ArgResolveContext {
+        entity_id,
+        is_rest,
+        primitive_type,
+        rule_id,
+    };
     let mut resolved = ResolvedArgConstraints::default();
-    for kind in &raw.order {
+    for &kind in raw.deferred_order() {
         if sink.is_full() {
             break;
         }
-        match kind {
-            ArgFieldKind::Optional => {
-                if let Some(field) = raw.optional_field {
-                    if is_rest {
-                        push_constraint_error(
-                            sink,
-                            field.location(),
-                            entity_id,
-                            rule_id,
-                            "Field optional is forbidden on arg rest.",
-                        );
-                    } else if let Some(flag) = extract_single_bare_word(field).and_then(parse_bool)
-                    {
-                        resolved.optional = flag;
-                    } else {
-                        push_meta_arg_error(
-                            sink,
-                            single_arg_or_field_span(field),
-                            entity_id,
-                            rule_id,
-                            "Field optional must be bare true or false.",
-                        );
-                    }
-                }
-            }
-            ArgFieldKind::MinArgs => {
-                if let Some(field) = raw.min_args_field {
-                    resolved.min_args = parse_rest_bound_field(
-                        field, is_rest, "min_args", entity_id, rule_id, sink,
-                    );
-                }
-            }
-            ArgFieldKind::MaxArgs => {
-                if let Some(field) = raw.max_args_field {
-                    resolved.max_args = parse_rest_bound_field(
-                        field, is_rest, "max_args", entity_id, rule_id, sink,
-                    );
-                }
-            }
-            ArgFieldKind::Range => {
-                if let Some(field) = raw.range_field {
-                    parse_range_constraint(
-                        field,
-                        primitive_type,
-                        entity_id,
-                        rule_id,
-                        &mut resolved.int_range,
-                        &mut resolved.float_range,
-                        sink,
-                    );
-                }
-            }
-            ArgFieldKind::Length => {
-                if let Some(field) = raw.length_field {
-                    resolved.length_range =
-                        parse_length_constraint(field, primitive_type, entity_id, rule_id, sink);
-                }
-            }
-            ArgFieldKind::Values => {
-                if let Some(field) = raw.values_field {
-                    resolved.enum_values = parse_enum_values_constraint(
-                        field,
-                        primitive_type,
-                        entity_id,
-                        rule_id,
-                        sink,
-                    );
-                }
-            }
-            ArgFieldKind::Default => resolved.has_default = true,
-        }
+        resolve_one_arg_constraint(kind, raw, context, &mut resolved, sink);
     }
     resolved
 }
@@ -374,14 +385,14 @@ pub(super) fn validate_rest_bounds(
 /// Records a deferred singleton constraint field inside [`RawArgFields`].
 fn defer_arg_field<'a>(
     field: &'a FieldNode,
-    key: &'static str,
+    flag: u16,
     kind: ArgFieldKind,
     raw: &mut RawArgFields<'a>,
     entity_id: &str,
     rule_id: &str,
     sink: &mut ErrorSink,
 ) {
-    if !raw.seen.insert(key) {
+    if !raw.mark_seen(flag) {
         push_duplicate_field(sink, field, entity_id, Some(rule_id));
         return;
     }
@@ -394,7 +405,7 @@ fn defer_arg_field<'a>(
         ArgFieldKind::Range => raw.range_field = Some(field),
         ArgFieldKind::Values => raw.values_field = Some(field),
     }
-    raw.order.push(kind);
+    raw.push_deferred(kind);
 }
 
 /// Validates `values <v1> [<v2> ...]` for `enum`, forbidding it on all other types.
@@ -464,6 +475,98 @@ fn parse_enum_values_constraint(
     values
 }
 
+/// Validates `range <min> <max>` for a `float` slot.
+fn parse_float_range_constraint(
+    field: &FieldNode,
+    entity_id: &str,
+    rule_id: &str,
+    sink: &mut ErrorSink,
+) -> Option<FloatRange> {
+    let [min_token, max_token] = field.arguments.as_slice() else {
+        push_meta_arg_error(
+            sink,
+            field.location(),
+            entity_id,
+            rule_id,
+            "Field range requires exactly two bare float bounds.",
+        );
+        return None;
+    };
+    let (Some(min_value), Some(max_value)) = (
+        bare_arg(min_token).and_then(parse_float),
+        bare_arg(max_token).and_then(parse_float),
+    ) else {
+        push_meta_arg_error(
+            sink,
+            field.argument_location(0),
+            entity_id,
+            rule_id,
+            "Float range bounds must be valid bare finite floats.",
+        );
+        return None;
+    };
+    if min_value > max_value {
+        push_constraint_error(
+            sink,
+            field.location(),
+            entity_id,
+            rule_id,
+            "Range minimum must not exceed range maximum.",
+        );
+        return None;
+    }
+    Some(FloatRange {
+        max: max_value,
+        min: min_value,
+    })
+}
+
+/// Validates `range <min> <max>` for an `int` slot.
+fn parse_int_range_constraint(
+    field: &FieldNode,
+    entity_id: &str,
+    rule_id: &str,
+    sink: &mut ErrorSink,
+) -> Option<IntRange> {
+    let [min_token, max_token] = field.arguments.as_slice() else {
+        push_meta_arg_error(
+            sink,
+            field.location(),
+            entity_id,
+            rule_id,
+            "Field range requires exactly two bare integer bounds.",
+        );
+        return None;
+    };
+    let (Some(min_value), Some(max_value)) = (
+        bare_arg(min_token).and_then(parse_int),
+        bare_arg(max_token).and_then(parse_int),
+    ) else {
+        push_meta_arg_error(
+            sink,
+            field.argument_location(0),
+            entity_id,
+            rule_id,
+            "Integer range bounds must be valid bare integers.",
+        );
+        return None;
+    };
+    if min_value > max_value {
+        push_constraint_error(
+            sink,
+            field.location(),
+            entity_id,
+            rule_id,
+            "Range minimum must not exceed range maximum.",
+        );
+        return None;
+    }
+    Some(IntRange {
+        max: max_value,
+        min: min_value,
+    })
+}
+
 /// Validates `length <min> <max>` for `string`, `ident`, or `url`, forbidding it on all other types.
 fn parse_length_constraint(
     field: &FieldNode,
@@ -487,7 +590,7 @@ fn parse_length_constraint(
             return None;
         }
     };
-    if field.arguments.len() != 2 {
+    let [min_token, max_token] = field.arguments.as_slice() else {
         push_meta_arg_error(
             sink,
             field.location(),
@@ -496,10 +599,10 @@ fn parse_length_constraint(
             "Field length requires exactly two bare integer bounds.",
         );
         return None;
-    }
-    let (Some(min_val), Some(max_val)) = (
-        bare_arg(&field.arguments[0]).and_then(parse_int),
-        bare_arg(&field.arguments[1]).and_then(parse_int),
+    };
+    let (Some(min_value), Some(max_value)) = (
+        bare_arg(min_token).and_then(parse_int),
+        bare_arg(max_token).and_then(parse_int),
     ) else {
         push_meta_arg_error(
             sink,
@@ -510,7 +613,7 @@ fn parse_length_constraint(
         );
         return None;
     };
-    if max_val > i64::try_from(upper_ceiling).unwrap_or(i64::MAX) {
+    if max_value > i64::try_from(upper_ceiling).unwrap_or(i64::MAX) {
         sink.push(CompileError::new(
             CompileErrorCode::LimitExceeded,
             field.argument_location(1),
@@ -520,7 +623,7 @@ fn parse_length_constraint(
         ));
         return None;
     }
-    if min_val < lower_bound || max_val < lower_bound || min_val > max_val {
+    if min_value < lower_bound || max_value < lower_bound || min_value > max_value {
         push_constraint_error(
             sink,
             field.location(),
@@ -530,7 +633,7 @@ fn parse_length_constraint(
         );
         return None;
     }
-    let (Ok(min_usize), Ok(max_usize)) = (usize::try_from(min_val), usize::try_from(max_val))
+    let (Ok(min_usize), Ok(max_usize)) = (usize::try_from(min_value), usize::try_from(max_value))
     else {
         return None;
     };
@@ -538,6 +641,37 @@ fn parse_length_constraint(
         max: max_usize,
         min: min_usize,
     })
+}
+
+/// Validates `optional true|false` on fixed positional `arg` slots, forbidding it on `arg rest`.
+fn parse_optional_constraint(
+    field: &FieldNode,
+    is_rest: bool,
+    entity_id: &str,
+    rule_id: &str,
+    sink: &mut ErrorSink,
+) -> Option<bool> {
+    if is_rest {
+        push_constraint_error(
+            sink,
+            field.location(),
+            entity_id,
+            rule_id,
+            "Field optional is forbidden on arg rest.",
+        );
+        return None;
+    }
+    let Some(flag) = extract_single_bare_word(field).and_then(parse_bool) else {
+        push_meta_arg_error(
+            sink,
+            single_arg_or_field_span(field),
+            entity_id,
+            rule_id,
+            "Field optional must be bare true or false.",
+        );
+        return None;
+    };
+    Some(flag)
 }
 
 /// Validates `range <min> <max>` for `int` or `float`, forbidding it on all other types.
@@ -552,82 +686,14 @@ fn parse_range_constraint(
 ) {
     match primitive_type {
         PrimitiveType::Int => {
-            if field.arguments.len() != 2 {
-                push_meta_arg_error(
-                    sink,
-                    field.location(),
-                    entity_id,
-                    rule_id,
-                    "Field range requires exactly two bare integer bounds.",
-                );
-                return;
+            if let Some(parsed) = parse_int_range_constraint(field, entity_id, rule_id, sink) {
+                *int_range = Some(parsed);
             }
-            let (Some(min_val), Some(max_val)) = (
-                bare_arg(&field.arguments[0]).and_then(parse_int),
-                bare_arg(&field.arguments[1]).and_then(parse_int),
-            ) else {
-                push_meta_arg_error(
-                    sink,
-                    field.argument_location(0),
-                    entity_id,
-                    rule_id,
-                    "Integer range bounds must be valid bare integers.",
-                );
-                return;
-            };
-            if min_val > max_val {
-                push_constraint_error(
-                    sink,
-                    field.location(),
-                    entity_id,
-                    rule_id,
-                    "Range minimum must not exceed range maximum.",
-                );
-                return;
-            }
-            *int_range = Some(IntRange {
-                max: max_val,
-                min: min_val,
-            });
         }
         PrimitiveType::Float => {
-            if field.arguments.len() != 2 {
-                push_meta_arg_error(
-                    sink,
-                    field.location(),
-                    entity_id,
-                    rule_id,
-                    "Field range requires exactly two bare float bounds.",
-                );
-                return;
+            if let Some(parsed) = parse_float_range_constraint(field, entity_id, rule_id, sink) {
+                *float_range = Some(parsed);
             }
-            let (Some(min_val), Some(max_val)) = (
-                bare_arg(&field.arguments[0]).and_then(parse_float),
-                bare_arg(&field.arguments[1]).and_then(parse_float),
-            ) else {
-                push_meta_arg_error(
-                    sink,
-                    field.argument_location(0),
-                    entity_id,
-                    rule_id,
-                    "Float range bounds must be valid bare finite floats.",
-                );
-                return;
-            };
-            if min_val > max_val {
-                push_constraint_error(
-                    sink,
-                    field.location(),
-                    entity_id,
-                    rule_id,
-                    "Range minimum must not exceed range maximum.",
-                );
-                return;
-            }
-            *float_range = Some(FloatRange {
-                max: max_val,
-                min: min_val,
-            });
         }
         _ => push_constraint_error(
             sink,
@@ -669,4 +735,89 @@ fn parse_rest_bound_field(
         return None;
     };
     Some(value)
+}
+
+/// Evaluates one deferred constraint field inside an `arg` Sub-Block.
+fn resolve_one_arg_constraint(
+    kind: ArgFieldKind,
+    raw: &RawArgFields<'_>,
+    context: ArgResolveContext<'_>,
+    resolved: &mut ResolvedArgConstraints,
+    sink: &mut ErrorSink,
+) {
+    match kind {
+        ArgFieldKind::Default => resolved.has_default = true,
+        ArgFieldKind::Length => {
+            if let Some(field) = raw.length_field {
+                resolved.length_range = parse_length_constraint(
+                    field,
+                    context.primitive_type,
+                    context.entity_id,
+                    context.rule_id,
+                    sink,
+                );
+            }
+        }
+        ArgFieldKind::MaxArgs => {
+            if let Some(field) = raw.max_args_field {
+                resolved.max_args = parse_rest_bound_field(
+                    field,
+                    context.is_rest,
+                    "max_args",
+                    context.entity_id,
+                    context.rule_id,
+                    sink,
+                );
+            }
+        }
+        ArgFieldKind::MinArgs => {
+            if let Some(field) = raw.min_args_field {
+                resolved.min_args = parse_rest_bound_field(
+                    field,
+                    context.is_rest,
+                    "min_args",
+                    context.entity_id,
+                    context.rule_id,
+                    sink,
+                );
+            }
+        }
+        ArgFieldKind::Optional => {
+            if let Some(field) = raw.optional_field {
+                if let Some(flag) = parse_optional_constraint(
+                    field,
+                    context.is_rest,
+                    context.entity_id,
+                    context.rule_id,
+                    sink,
+                ) {
+                    resolved.optional = flag;
+                }
+            }
+        }
+        ArgFieldKind::Range => {
+            if let Some(field) = raw.range_field {
+                parse_range_constraint(
+                    field,
+                    context.primitive_type,
+                    context.entity_id,
+                    context.rule_id,
+                    &mut resolved.int_range,
+                    &mut resolved.float_range,
+                    sink,
+                );
+            }
+        }
+        ArgFieldKind::Values => {
+            if let Some(field) = raw.values_field {
+                resolved.enum_values = parse_enum_values_constraint(
+                    field,
+                    context.primitive_type,
+                    context.entity_id,
+                    context.rule_id,
+                    sink,
+                );
+            }
+        }
+    }
 }

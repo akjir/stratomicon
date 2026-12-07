@@ -26,16 +26,16 @@ pub use crate::identifier::{
     MAX_CONFIG_SECTION_SUFFIX_BYTES, MAX_IDENTIFIER_BYTES, MAX_PLUGIN_ID_BYTES,
 };
 pub use crate::nom_base::{
-    parse_nom_base, parse_nom_base_str, serialize_nom_base, ArgumentToken, BlockMember, BlockNode,
-    DeletedBlockRecord, EntityNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode,
-    SourceSpan, NOM_BASE_VERSION,
+    parse_nom_base, parse_nom_base_str, serialize_nom_base, serialize_nom_base_with_indent,
+    ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode, FileNode,
+    NomBaseError, NomBaseErrorCode, SourceSpan, NOM_BASE_VERSION,
 };
 pub use crate::nom_id::{
     generate_base62_id, generate_base62_id_from_seed, generate_block_id, generate_entity_id,
     generate_unique_block_id, generate_unique_entity_id, is_valid_block_id,
-    is_valid_directive_name, is_valid_entity_id, parse_node_address, NodeAddressError,
-    NOM_DEFAULT_BLOCK_ID_LEN, NOM_ENTITY_ID_LEN, NOM_MAX_ADDRESS_BYTES, NOM_MAX_ADDRESS_DEPTH,
-    NOM_MAX_BLOCK_ID_LEN, NOM_MAX_DIRECTIVE_LEN,
+    is_valid_directive_name, is_valid_entity_id, is_valid_node_address, parse_node_address,
+    NodeAddressError, NOM_DEFAULT_BLOCK_ID_LEN, NOM_ENTITY_ID_LEN, NOM_MAX_ADDRESS_BYTES,
+    NOM_MAX_ADDRESS_DEPTH, NOM_MAX_BLOCK_ID_LEN, NOM_MAX_DIRECTIVE_LEN,
 };
 pub use crate::path::{
     compose_moved_relative_path, compose_renamed_folder_relative_path,
@@ -51,7 +51,7 @@ pub use crate::sha256::{
 };
 pub use crate::time::{
     civil_from_days, days_from_civil, is_valid_nom_date, parse_utc_date_days,
-    system_time_to_unix_ms, NomUtcTimestamp, UtcTimestamp, NOM_DATE_LEN, NOM_UTC_TIMESTAMP_LEN,
-    SECONDS_PER_DAY,
+    system_time_to_unix_ms, NomUtcTimestamp, ParseTimestampError, UtcTimestamp, NOM_DATE_LEN,
+    NOM_UTC_TIMESTAMP_LEN, SECONDS_PER_DAY,
 };
 pub use crate::uri::{is_truthy_env_flag, percent_decode_utf8, truncate_utf8, PercentDecodeError};

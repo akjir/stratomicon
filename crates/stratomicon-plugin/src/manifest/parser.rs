@@ -3,9 +3,7 @@
 
 //! Top-level `STRAT-PLUGIN 0.3.0` `plugin.nom` manifest decoder built directly on `NOM Base 1.0.0`.
 
-use std::collections::HashSet;
-
-use stratomicon_library::nom_base::{parse_nom_base_str, ArgumentToken, BlockNode, FieldNode};
+use stratomicon_library::{parse_nom_base_str, ArgumentToken, BlockNode, FieldNode};
 
 use crate::error::PluginError;
 use crate::manifest::blocks;
@@ -21,6 +19,18 @@ use crate::manifest::validate;
 use crate::package::version::PluginVersion;
 use crate::sync_contract::SyncRuleSpec;
 
+/// Seen-field bitflags for top-level direct fields inside `plugin`.
+const SEEN_DESCRIPTION: u16 = 1 << 0;
+const SEEN_ID: u16 = 1 << 1;
+const SEEN_NAME: u16 = 1 << 2;
+const SEEN_ORIGIN: u16 = 1 << 3;
+const SEEN_PERMISSIONS: u16 = 1 << 4;
+const SEEN_PLUGIN_SPEC: u16 = 1 << 5;
+const SEEN_REQUIRED: u16 = 1 << 6;
+const SEEN_VERSION: u16 = 1 << 7;
+
+const _: () = assert!(SEEN_VERSION != 0);
+
 /// Internal accumulator populated while decoding a `NOM Base 1.0.0` `plugin` Entity.
 struct ManifestBuilder {
     block_handlers: Vec<BlockHandlerSpec>,
@@ -32,11 +42,12 @@ struct ManifestBuilder {
     id: Option<String>,
     name: Option<String>,
     origin: Option<PluginOrigin>,
+    parsed_version: Option<PluginVersion>,
     permissions: Vec<PluginPermission>,
     plugin_spec: Option<String>,
     required: bool,
     rulesets: Vec<RulesetDeclSpec>,
-    seen_fields: HashSet<&'static str>,
+    seen_fields: u16,
     sync: Option<SyncRuleSpec>,
     ui: Option<UiSpec>,
     ui_slots: Vec<UiSlotSpec>,
@@ -47,7 +58,7 @@ struct ManifestBuilder {
 
 impl ManifestBuilder {
     /// Creates an empty manifest builder anchored to `entity_id`.
-    fn new(entity_id: String) -> Self {
+    const fn new(entity_id: String) -> Self {
         Self {
             block_handlers: Vec::new(),
             config_sections: Vec::new(),
@@ -58,11 +69,12 @@ impl ManifestBuilder {
             id: None,
             name: None,
             origin: None,
+            parsed_version: None,
             permissions: Vec::new(),
             plugin_spec: None,
             required: false,
             rulesets: Vec::new(),
-            seen_fields: HashSet::with_capacity(8),
+            seen_fields: 0,
             sync: None,
             ui: None,
             ui_slots: Vec::new(),
@@ -76,63 +88,40 @@ impl ManifestBuilder {
     fn apply_direct_field(&mut self, field: &FieldNode) -> Result<(), PluginError> {
         let line = field.location().line;
         match field.name.as_str() {
-            "plugin_spec" => {
-                blocks::mark_unique_field(&mut self.seen_fields, "plugin_spec", line)?;
-                let raw = blocks::single_bare_arg(field)
-                    .map_err(|_| PluginError::UnsupportedPluginSpec { line })?;
-                if raw != PLUGIN_SPEC_VERSION {
-                    return Err(PluginError::UnsupportedPluginSpec { line });
-                }
-                self.plugin_spec = Some(raw.to_owned());
-                Ok(())
-            }
-            "id" => {
-                blocks::mark_unique_field(&mut self.seen_fields, "id", line)?;
-                let raw =
-                    blocks::single_bare_arg(field).map_err(|_| PluginError::InvalidIdentifier)?;
-                if !validate::is_valid_plugin_identifier(raw) {
-                    return Err(PluginError::InvalidIdentifier);
-                }
-                self.id = Some(raw.to_owned());
-                Ok(())
-            }
-            "name" => {
-                blocks::mark_unique_field(&mut self.seen_fields, "name", line)?;
-                let raw = blocks::single_quoted_arg(field)?;
-                validate::validate_non_blank_text(raw, MAX_MANIFEST_NAME_SCALARS, line)?;
-                self.name = Some(raw.to_owned());
-                Ok(())
-            }
-            "version" => {
-                blocks::mark_unique_field(&mut self.seen_fields, "version", line)?;
-                let raw =
-                    blocks::single_bare_arg(field).map_err(|_| PluginError::InvalidVersion)?;
-                let _ = PluginVersion::parse(raw)?;
-                self.version = Some(raw.to_owned());
-                Ok(())
-            }
+            "plugin_spec" | "id" | "name" | "version" => self.apply_identity_field(field),
             "origin" => {
-                blocks::mark_unique_field(&mut self.seen_fields, "origin", line)?;
-                let raw = blocks::single_bare_arg(field)?;
-                let parsed = PluginOrigin::from_str_name(raw)
-                    .ok_or(PluginError::ManifestInvalidValue { line })?;
-                self.origin = Some(parsed);
+                blocks::mark_unique_field(&mut self.seen_fields, SEEN_ORIGIN, "origin", line)?;
+                let raw = blocks::single_bare_argument(field)?;
+                self.origin = Some(
+                    PluginOrigin::from_str_name(raw)
+                        .ok_or(PluginError::ManifestInvalidValue { line })?,
+                );
                 Ok(())
             }
             "description" => {
-                blocks::mark_unique_field(&mut self.seen_fields, "description", line)?;
-                let raw = blocks::single_quoted_arg(field)?;
+                blocks::mark_unique_field(
+                    &mut self.seen_fields,
+                    SEEN_DESCRIPTION,
+                    "description",
+                    line,
+                )?;
+                let raw = blocks::single_quoted_argument(field)?;
                 validate::validate_non_empty_text(raw, MAX_MANIFEST_DESCRIPTION_SCALARS, line)?;
                 raw.clone_into(&mut self.description);
                 Ok(())
             }
             "required" => {
-                blocks::mark_unique_field(&mut self.seen_fields, "required", line)?;
-                self.required = blocks::parse_bool_arg(field)?;
+                blocks::mark_unique_field(&mut self.seen_fields, SEEN_REQUIRED, "required", line)?;
+                self.required = blocks::parse_bool_argument(field)?;
                 Ok(())
             }
             "permissions" => {
-                blocks::mark_unique_field(&mut self.seen_fields, "permissions", line)?;
+                blocks::mark_unique_field(
+                    &mut self.seen_fields,
+                    SEEN_PERMISSIONS,
+                    "permissions",
+                    line,
+                )?;
                 self.permissions = parse_permissions_field(field)?;
                 Ok(())
             }
@@ -141,6 +130,56 @@ impl ManifestBuilder {
                 line,
             }),
         }
+    }
+
+    /// Applies required identity fields (`plugin_spec`, `id`, `name`, `version`).
+    fn apply_identity_field(&mut self, field: &FieldNode) -> Result<(), PluginError> {
+        let line = field.location().line;
+        match field.name.as_str() {
+            "plugin_spec" => {
+                blocks::mark_unique_field(
+                    &mut self.seen_fields,
+                    SEEN_PLUGIN_SPEC,
+                    "plugin_spec",
+                    line,
+                )?;
+                let raw = blocks::single_bare_argument(field)
+                    .map_err(|_| PluginError::UnsupportedPluginSpec { line })?;
+                if raw != PLUGIN_SPEC_VERSION {
+                    return Err(PluginError::UnsupportedPluginSpec { line });
+                }
+                self.plugin_spec = Some(raw.to_owned());
+            }
+            "id" => {
+                blocks::mark_unique_field(&mut self.seen_fields, SEEN_ID, "id", line)?;
+                let raw = blocks::single_bare_argument(field)
+                    .map_err(|_| PluginError::InvalidIdentifier)?;
+                if !validate::is_valid_plugin_identifier(raw) {
+                    return Err(PluginError::InvalidIdentifier);
+                }
+                self.id = Some(raw.to_owned());
+            }
+            "name" => {
+                blocks::mark_unique_field(&mut self.seen_fields, SEEN_NAME, "name", line)?;
+                let raw = blocks::single_quoted_argument(field)?;
+                validate::validate_non_blank_text(raw, MAX_MANIFEST_NAME_SCALARS, line)?;
+                self.name = Some(raw.to_owned());
+            }
+            "version" => {
+                blocks::mark_unique_field(&mut self.seen_fields, SEEN_VERSION, "version", line)?;
+                let raw =
+                    blocks::single_bare_argument(field).map_err(|_| PluginError::InvalidVersion)?;
+                self.parsed_version = Some(PluginVersion::parse(raw)?);
+                self.version = Some(raw.to_owned());
+            }
+            other => {
+                return Err(PluginError::ManifestUnexpectedDirective {
+                    directive: other.to_owned(),
+                    line,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Applies one Top-Level Block (`depth == 2`) inside `plugin`.
@@ -192,8 +231,8 @@ impl ManifestBuilder {
         }
     }
 
-    /// Finalizes and validates the constructed [`PluginManifest`].
-    fn build(self, entity_line: usize) -> Result<PluginManifest, PluginError> {
+    /// Finalizes and validates the constructed [`PluginManifest`] and returns its parsed version.
+    fn build(self, entity_line: usize) -> Result<(PluginManifest, PluginVersion), PluginError> {
         let plugin_spec = self
             .plugin_spec
             .ok_or(PluginError::UnsupportedPluginSpec { line: entity_line })?;
@@ -205,6 +244,9 @@ impl ManifestBuilder {
             .ok_or(PluginError::ManifestMissingField { field: "name" })?;
         let version = self
             .version
+            .ok_or(PluginError::ManifestMissingField { field: "version" })?;
+        let parsed_version = self
+            .parsed_version
             .ok_or(PluginError::ManifestMissingField { field: "version" })?;
         let origin = self
             .origin
@@ -231,8 +273,8 @@ impl ManifestBuilder {
             version,
             wasm: self.wasm,
         };
-        manifest.validate()?;
-        Ok(manifest)
+        manifest.validate_with_parsed_version()?;
+        Ok((manifest, parsed_version))
     }
 }
 
@@ -243,6 +285,14 @@ impl ManifestBuilder {
 /// Returns [`PluginError`] when size limits, Layer 1 `NOM Base 1.0.0` parsing, manifest framing,
 /// relative paths, bounds, or semantic invariants fail.
 pub fn parse_plugin_manifest(source: &str) -> Result<PluginManifest, PluginError> {
+    parse_plugin_manifest_with_version(source).map(|(manifest, _)| manifest)
+}
+
+/// Parses a `STRAT-PLUGIN 0.3.0` `plugin.nom` file returning both the validated [`PluginManifest`]
+/// and its pre-parsed [`PluginVersion`] so callers avoid redundant version parsing.
+pub(crate) fn parse_plugin_manifest_with_version(
+    source: &str,
+) -> Result<(PluginManifest, PluginVersion), PluginError> {
     if source.len() > MAX_MANIFEST_BYTES {
         return Err(PluginError::ManifestFileTooLarge {
             length: source.len(),
@@ -276,19 +326,39 @@ fn parse_permissions_field(field: &FieldNode) -> Result<Vec<PluginPermission>, P
         });
     }
     let mut parsed = Vec::with_capacity(field.arguments.len());
-    let mut seen = HashSet::with_capacity(field.arguments.len());
+    let mut seen_mask: u16 = 0;
     for token in &field.arguments {
         let ArgumentToken::BareWord(raw) = token else {
             return Err(PluginError::ManifestInvalidValue { line });
         };
         let permission = PluginPermission::from_str_name(raw)
             .ok_or(PluginError::ManifestInvalidValue { line })?;
-        if !seen.insert(permission) {
+        let bit = permission_bit(permission);
+        if (seen_mask & bit) != 0 {
             return Err(PluginError::ManifestInvalidValue { line });
         }
+        seen_mask |= bit;
         parsed.push(permission);
     }
     Ok(parsed)
+}
+
+/// Maps each [`PluginPermission`] variant to its unique deduplication bit.
+const fn permission_bit(permission: PluginPermission) -> u16 {
+    match permission {
+        PluginPermission::ConfigRead => 1 << 0,
+        PluginPermission::ConfigWrite => 1 << 1,
+        PluginPermission::FileRead => 1 << 2,
+        PluginPermission::FileWrite => 1 << 3,
+        PluginPermission::LogManage => 1 << 4,
+        PluginPermission::LogRead => 1 << 5,
+        PluginPermission::OsLaunch => 1 << 6,
+        PluginPermission::SyncRules => 1 << 7,
+        PluginPermission::SystemFsRead => 1 << 8,
+        PluginPermission::SystemFsTrash => 1 << 9,
+        PluginPermission::SystemFsWrite => 1 << 10,
+        PluginPermission::WasmExecute => 1 << 11,
+    }
 }
 
 /// Pushes one parsed repeatable Top-Level Block onto `items` after enforcing `limit`.
@@ -325,7 +395,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::manifest::types::{
         ConfigTierPolicy, FileHandlerMode, UiRegion, WasmDependencyMode, DEFAULT_HANDLER_PRIORITY,
     };
@@ -335,6 +404,8 @@ mod tests {
     use crate::sync_contract::{
         ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, SyncHookKind, SyncStrategy,
     };
+
+    use super::*;
 
     const FULL_MANIFEST_WITH_WASM: &str = r#"NOM 1.0.0
 
@@ -493,12 +564,12 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
         ));
 
         for bad_id in ["core", "my_plugin", "0leading", "Upper"] {
-            let src = format!(
+            let source = format!(
                 "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-06T00:00:00Z {{\n    plugin_spec 0.3.0\n    id {bad_id}\n    name \"Bad\"\n    version 0.1.0\n    origin external\n}}\n"
             );
             assert!(
                 matches!(
-                    parse_plugin_manifest(&src),
+                    parse_plugin_manifest(&source),
                     Err(PluginError::InvalidIdentifier)
                 ),
                 "expected InvalidIdentifier for `{bad_id}`"
@@ -550,7 +621,7 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
 
     #[test]
     fn parser_validates_entity_block_handlers_and_core_only_vault_seeds() {
-        let core_src = r#"NOM 1.0.0
+        let core_source = r#"NOM 1.0.0
 
 plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
     plugin_spec 0.3.0
@@ -582,7 +653,8 @@ plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
     }
 }
 "#;
-        let parsed = parse_plugin_manifest(core_src).expect("valid 0.3.0 core manifest must parse");
+        let parsed =
+            parse_plugin_manifest(core_source).expect("valid 0.3.0 core manifest must parse");
         assert_eq!(parsed.entity_handlers.len(), 1);
         assert_eq!(parsed.entity_handlers[0].directive, "document");
         assert_eq!(parsed.entity_handlers[0].priority, 120);
@@ -620,9 +692,9 @@ plugin 9aCmEbRd01 2026-12-06T00:00:00Z {
     }
 }
 "#;
-        let parsed_ext =
+        let parsed_external =
             parse_plugin_manifest(external_ok).expect("prefixed external handlers must parse");
-        assert_eq!(parsed_ext.block_handlers[0].applies_to, vec!["*"]);
+        assert_eq!(parsed_external.block_handlers[0].applies_to, vec!["*"]);
     }
 
     #[test]

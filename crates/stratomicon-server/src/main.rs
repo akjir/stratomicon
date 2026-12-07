@@ -7,24 +7,17 @@
 
 use std::env;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
-use stratomicon_core::{ConfigScope, ConfigValue, RuntimeMode};
-use stratomicon_server::config::{usage_text, ServerConfig, TransportMode};
+use stratomicon_core::RuntimeMode;
+use stratomicon_server::config::{usage_text, CliParseOutcome, ServerConfig, TransportMode};
 use stratomicon_server::error::ServerError;
 use stratomicon_server::{run_http_server, run_stdio_server, ServerState};
 
+/// Runs the standalone Stratomicon HTTP/MCP server process, exiting non-zero on startup failure.
 #[tokio::main]
 async fn main() {
-    if env::args()
-        .skip(1)
-        .any(|arg| arg == "-h" || arg == "--help")
-    {
-        eprintln!("{}", usage_text());
-        return;
-    }
-
     if let Err(error) = try_run().await {
         eprintln!("[error][transport] {error}");
         process::exit(1);
@@ -32,16 +25,16 @@ async fn main() {
 }
 
 /// Resolves the bundled Core plugins directory from explicit config, binary sibling, or workspace fallback.
-fn resolve_core_plugins_dir(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+fn resolve_core_plugins_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(directory) = explicit {
         if directory.is_dir() {
-            return Some(directory.clone());
+            return Some(directory.to_path_buf());
         }
     }
 
-    if let Ok(exe_path) = env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let adjacent = exe_dir.join("plugins").join("core");
+    if let Ok(executable_path) = env::current_exe() {
+        if let Some(executable_directory) = executable_path.parent() {
+            let adjacent = executable_directory.join("plugins").join("core");
             if adjacent.is_dir() {
                 return Some(adjacent);
             }
@@ -68,10 +61,10 @@ fn resolve_effective_bind_address(
     if config.explicit_bind_address {
         return Ok(config.bind_address);
     }
-    let server_scope = ConfigScope::Module("server".to_owned());
-    if let Some(ConfigValue::String(raw_address)) = state
-        .core()
-        .get_config_option(&server_scope, "bind_address")?
+    let core = state.core().lock_core()?;
+    if let Some(raw_address) = core
+        .config_document()
+        .get_module_str("server", "bind_address")
     {
         if let Ok(parsed) = raw_address.trim().parse::<SocketAddr>() {
             return Ok(parsed);
@@ -85,21 +78,23 @@ fn resolve_effective_seed_flag(config: &ServerConfig, state: &ServerState) -> bo
     if config.explicit_seed_flag {
         return config.seed_vault_if_empty;
     }
-    let core_scope = ConfigScope::Module("core".to_owned());
-    match state
-        .core()
-        .get_config_option(&core_scope, "seed_starter_vault")
-        .ok()
-        .flatten()
-    {
-        Some(ConfigValue::Bool(flag)) => flag,
-        _ => config.seed_vault_if_empty,
-    }
+    let Ok(core) = state.core().lock_core() else {
+        return config.seed_vault_if_empty;
+    };
+    core.config_document()
+        .get_module_bool("core", "seed_starter_vault")
+        .unwrap_or(config.seed_vault_if_empty)
 }
 
 /// Initializes [`ServerState`] from CLI/environment/`config.nom` and runs the selected transport.
 async fn try_run() -> Result<(), ServerError> {
-    let config = ServerConfig::from_process()?;
+    let config = match ServerConfig::parse_process()? {
+        CliParseOutcome::Help => {
+            eprintln!("{}", usage_text());
+            return Ok(());
+        }
+        CliParseOutcome::Config(config) => config,
+    };
     let state = ServerState::new(RuntimeMode::LocalVault)
         .with_auth_token(config.auth_token.clone())
         .with_default_vault_path(config.vault_path.clone())
@@ -110,7 +105,7 @@ async fn try_run() -> Result<(), ServerError> {
         eprintln!("[info][core] Loaded configuration from config.nom.");
     }
 
-    if let Some(core_plugins_dir) = resolve_core_plugins_dir(config.core_plugins_dir.as_ref()) {
+    if let Some(core_plugins_dir) = resolve_core_plugins_dir(config.core_plugins_dir.as_deref()) {
         if !config.excluded_core_plugins.is_empty() {
             eprintln!(
                 "[info][plugin] Skipping bundled core plugins matching `app-*` because STRATOMICON_DISABLE_APP_PLUGINS is set."
@@ -126,8 +121,8 @@ async fn try_run() -> Result<(), ServerError> {
 
     let seed_if_empty = resolve_effective_seed_flag(&config, &state);
     if let Some(vault_path) = config.vault_path.as_deref() {
-        let vault_str = vault_path.to_string_lossy();
-        let snapshot = state.open_vault(Some(&vault_str), seed_if_empty)?;
+        let vault_path_text = vault_path.to_string_lossy();
+        let snapshot = state.open_vault(Some(&vault_path_text), seed_if_empty)?;
         eprintln!(
             "[info][core] Opened vault ({} entities, {} files).",
             snapshot.stats.entity_count,

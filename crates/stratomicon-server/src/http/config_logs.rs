@@ -15,7 +15,7 @@ use serde_json::Value as JsonValue;
 use stratomicon_protocol::ConfigScopeDto;
 
 use crate::error::ServerError;
-use crate::state::ServerState;
+use crate::state::{run_blocking, ServerState};
 
 /// Request wrapper for `POST /api/logs/event`.
 #[derive(Deserialize)]
@@ -126,21 +126,21 @@ pub(super) fn router() -> Router<ServerState> {
 
 /// Handles `POST /api/logs/clear`.
 async fn handle_clear_logs(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let snapshot = state.core().clear_logs()?;
+    let snapshot = run_blocking(move || Ok(state.core().clear_logs()?)).await?;
     super::log_debug("core", "Handled POST /api/logs/clear.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `GET /api/config`.
 async fn handle_get_config(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let snapshot = state.core().get_config()?;
+    let snapshot = run_blocking(move || Ok(state.core().get_config()?)).await?;
     super::log_debug("transport", "Handled GET /api/config.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `GET /api/logs`.
 async fn handle_get_logs(State(state): State<ServerState>) -> Result<Response, ServerError> {
-    let snapshot = state.core().get_logs()?;
+    let snapshot = run_blocking(move || Ok(state.core().get_logs()?)).await?;
     super::log_debug("core", "Handled GET /api/logs.");
     Ok(Json(snapshot).into_response())
 }
@@ -151,13 +151,16 @@ async fn handle_log_event(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: LogEventBody = super::parse_json_body(&body)?;
-    let response = state.core().log_event(
-        &payload.level,
-        &payload.subsystem,
-        &payload.event,
-        &payload.fields,
-        payload.message.as_deref(),
-    )?;
+    let response = run_blocking(move || {
+        Ok(state.core().log_event(
+            &payload.level,
+            &payload.subsystem,
+            &payload.event,
+            &payload.fields,
+            payload.message.as_deref(),
+        )?)
+    })
+    .await?;
     Ok(Json(response).into_response())
 }
 
@@ -167,7 +170,8 @@ async fn handle_plugin_clear_logs(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginIdOnlyBody = super::parse_json_body(&body)?;
-    let snapshot = state.core().plugin_clear_logs(&payload.plugin_id)?;
+    let snapshot =
+        run_blocking(move || Ok(state.core().plugin_clear_logs(&payload.plugin_id)?)).await?;
     Ok(Json(snapshot).into_response())
 }
 
@@ -177,11 +181,14 @@ async fn handle_plugin_get_config(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginConfigGetBody = super::parse_json_body(&body)?;
-    let value = state.core().plugin_get_config(
-        &payload.plugin_id,
-        payload.scope,
-        payload.key.as_deref(),
-    )?;
+    let value = run_blocking(move || {
+        Ok(state.core().plugin_get_config(
+            &payload.plugin_id,
+            payload.scope,
+            payload.key.as_deref(),
+        )?)
+    })
+    .await?;
     super::log_debug("plugin", "Handled POST /api/plugins/config/get.");
     Ok(Json(value).into_response())
 }
@@ -192,7 +199,8 @@ async fn handle_plugin_get_logs(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginIdOnlyBody = super::parse_json_body(&body)?;
-    let snapshot = state.core().plugin_get_logs(&payload.plugin_id)?;
+    let snapshot =
+        run_blocking(move || Ok(state.core().plugin_get_logs(&payload.plugin_id)?)).await?;
     Ok(Json(snapshot).into_response())
 }
 
@@ -202,13 +210,16 @@ async fn handle_plugin_log_event(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginLogEventBody = super::parse_json_body(&body)?;
-    let response = state.core().plugin_log_event(
-        &payload.plugin_id,
-        &payload.level,
-        &payload.event,
-        &payload.fields,
-        payload.message.as_deref(),
-    )?;
+    let response = run_blocking(move || {
+        Ok(state.core().plugin_log_event(
+            &payload.plugin_id,
+            &payload.level,
+            &payload.event,
+            &payload.fields,
+            payload.message.as_deref(),
+        )?)
+    })
+    .await?;
     Ok(Json(response).into_response())
 }
 
@@ -218,11 +229,14 @@ async fn handle_plugin_remove_config_option(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginConfigRemoveBody = super::parse_json_body(&body)?;
-    let section = state.core().plugin_remove_config_option(
-        &payload.plugin_id,
-        payload.scope,
-        &payload.key,
-    )?;
+    let section = run_blocking(move || {
+        Ok(state.core().plugin_remove_config_option(
+            &payload.plugin_id,
+            payload.scope,
+            &payload.key,
+        )?)
+    })
+    .await?;
     super::log_debug("plugin", "Handled POST /api/plugins/config/remove.");
     Ok(Json(section).into_response())
 }
@@ -233,12 +247,15 @@ async fn handle_plugin_set_config_option(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: PluginConfigSetBody = super::parse_json_body(&body)?;
-    let section = state.core().plugin_set_config_option(
-        &payload.plugin_id,
-        payload.scope,
-        &payload.key,
-        &payload.value,
-    )?;
+    let section = run_blocking(move || {
+        Ok(state.core().plugin_set_config_option(
+            &payload.plugin_id,
+            payload.scope,
+            &payload.key,
+            &payload.value,
+        )?)
+    })
+    .await?;
     super::log_debug("plugin", "Handled POST /api/plugins/config/set.");
     Ok(Json(section).into_response())
 }
@@ -249,9 +266,12 @@ async fn handle_remove_config_option(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: RemoveConfigBody = super::parse_json_body(&body)?;
-    let snapshot = state
-        .core()
-        .remove_config_option(payload.scope, &payload.key)?;
+    let snapshot = run_blocking(move || {
+        Ok(state
+            .core()
+            .remove_config_option(payload.scope, &payload.key)?)
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/config/remove.");
     Ok(Json(snapshot).into_response())
 }
@@ -262,7 +282,8 @@ async fn handle_save_raw_config(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SaveRawConfigBody = super::parse_json_body(&body)?;
-    let snapshot = state.core().save_raw_config_nom(&payload.raw_source)?;
+    let snapshot =
+        run_blocking(move || Ok(state.core().save_raw_config_nom(&payload.raw_source)?)).await?;
     super::log_debug("transport", "Handled POST /api/config/save-raw.");
     Ok(Json(snapshot).into_response())
 }
@@ -273,9 +294,12 @@ async fn handle_set_config_option(
     body: Bytes,
 ) -> Result<Response, ServerError> {
     let payload: SetConfigBody = super::parse_json_body(&body)?;
-    let snapshot = state
-        .core()
-        .set_config_option(payload.scope, &payload.key, &payload.value)?;
+    let snapshot = run_blocking(move || {
+        Ok(state
+            .core()
+            .set_config_option(payload.scope, &payload.key, &payload.value)?)
+    })
+    .await?;
     super::log_debug("transport", "Handled POST /api/config/set.");
     Ok(Json(snapshot).into_response())
 }

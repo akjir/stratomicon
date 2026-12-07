@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 
+use stratomicon_library::{constant_time_eq_bytes, is_valid_sha256_hex};
+
 use crate::error::PluginError;
 use crate::manifest::validate;
 
@@ -32,6 +34,12 @@ impl CorePluginWhitelist {
         }
     }
 
+    /// Returns the expected 64-character lowercase SHA-256 hex digest for `plugin_id`, if whitelisted.
+    #[must_use]
+    pub fn expected_hash(&self, plugin_id: &str) -> Option<&str> {
+        self.entries.get(plugin_id).map(String::as_str)
+    }
+
     /// Builds a validated [`CorePluginWhitelist`] from static `(plugin_id, sha256_hex)` pairs.
     ///
     /// # Errors
@@ -47,12 +55,6 @@ impl CorePluginWhitelist {
         Ok(whitelist)
     }
 
-    /// Returns the expected 64-character lowercase SHA-256 hex digest for `plugin_id`, if whitelisted.
-    #[must_use]
-    pub fn expected_hash(&self, plugin_id: &str) -> Option<&str> {
-        self.entries.get(plugin_id).map(String::as_str)
-    }
-
     /// Inserts one validated `(plugin_id, sha256_hex)` entry into the whitelist.
     ///
     /// # Errors
@@ -62,7 +64,7 @@ impl CorePluginWhitelist {
         if !validate::is_valid_plugin_identifier(&plugin_id) {
             return Err(PluginError::InvalidIdentifier);
         }
-        if !stratomicon_library::is_valid_sha256_hex(&sha256_hex) {
+        if !is_valid_sha256_hex(&sha256_hex) {
             return Err(PluginError::CorePluginHashMismatch);
         }
         if self.entries.contains_key(&plugin_id) {
@@ -94,10 +96,7 @@ impl CorePluginWhitelist {
         let Some(expected) = self.entries.get(plugin_id) else {
             return Err(PluginError::CorePluginNotWhitelisted);
         };
-        if stratomicon_library::constant_time_eq_bytes(
-            expected.as_bytes(),
-            actual_sha256.as_bytes(),
-        ) {
+        if constant_time_eq_bytes(expected.as_bytes(), actual_sha256.as_bytes()) {
             Ok(())
         } else {
             Err(PluginError::CorePluginHashMismatch)

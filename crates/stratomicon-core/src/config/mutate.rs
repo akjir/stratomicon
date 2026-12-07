@@ -12,6 +12,8 @@ use stratomicon_library::nom_base::{
 use stratomicon_library::{generate_unique_block_id, NomUtcTimestamp};
 use stratomicon_plugin::PluginPermission;
 
+use crate::error::CoreError;
+
 use super::codec::{compare_duplicate_scope_blocks, map_nom_base_error, StoredConfigFile};
 use super::types::{
     ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord, MAX_CONFIG_SCOPES,
@@ -21,9 +23,20 @@ use super::validation::{
     split_file_handler_value, validate_config_bounds, validate_option_entry, MAX_BLOCKS_PER_PLUGIN,
     MAX_PLUGIN_CONFIG_BYTES,
 };
-use crate::error::CoreError;
 
 impl StoredConfigFile {
+    /// Enforces `MAX_PLUGIN_CONFIG_BYTES` when `scope` targets a plugin namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin exceeds block count or serialized byte quotas.
+    pub(crate) fn enforce_quota_for_scope(&self, scope: &ConfigScope) -> Result<(), CoreError> {
+        if let ConfigScope::Plugin(plugin_id) = scope {
+            enforce_plugin_byte_quota(&self.file_node, plugin_id)?;
+        }
+        Ok(())
+    }
+
     /// Removes a single flat option from `scope`, pruning empty blocks and updating timestamps (`NOM-SYNC-005`).
     ///
     /// # Errors
@@ -44,12 +57,11 @@ impl StoredConfigFile {
         let Some(index) = self.find_block_index(&directive) else {
             return Ok(false);
         };
-        let before = self.file_node.entity.blocks[index].children.clone();
+        let previous_len = self.file_node.entity.blocks[index].children.len();
         self.file_node.entity.blocks[index]
             .children
             .retain(|member| !matches!(member, BlockMember::Field(field) if field.name == key));
-        let removed = self.file_node.entity.blocks[index].children != before;
-        if !removed {
+        if self.file_node.entity.blocks[index].children.len() == previous_len {
             return Ok(false);
         }
 
@@ -92,13 +104,14 @@ impl StoredConfigFile {
             }
         }
         if let Some(existing_index) = self.find_block_index(&directive) {
-            let preserved_subs: Vec<BlockMember> = self.file_node.entity.blocks[existing_index]
+            let preserved_sub_blocks: Vec<BlockMember> = self.file_node.entity.blocks
+                [existing_index]
                 .children
                 .iter()
                 .filter(|member| matches!(member, BlockMember::SubBlock(_)))
                 .cloned()
                 .collect();
-            new_children.extend(preserved_subs);
+            new_children.extend(preserved_sub_blocks);
             if new_children.is_empty() {
                 let _ = self.file_node.entity.blocks.remove(existing_index);
                 self.advance_entity_modified(now)?;
@@ -128,7 +141,7 @@ impl StoredConfigFile {
     /// Returns [`CoreError`] when bounds or validation fail.
     pub(crate) fn set_file_handler(
         &mut self,
-        ext_key: &str,
+        extension_key: &str,
         override_spec: Option<(&str, Option<&str>)>,
         now: NomUtcTimestamp,
     ) -> Result<(), CoreError> {
@@ -140,14 +153,15 @@ impl StoredConfigFile {
                 return Ok(());
             };
             let block = &mut self.file_node.entity.blocks[index];
-            let before = block.children.clone();
+            let previous_len = block.children.len();
             block.children.retain(|member| {
                 !matches!(
                     member,
-                    BlockMember::SubBlock(sub) if sub.directive == "handler" && sub.id == ext_key
+                    BlockMember::SubBlock(sub_block)
+                        if sub_block.directive == "handler" && sub_block.id == extension_key
                 )
             });
-            if block.children == before {
+            if block.children.len() == previous_len {
                 return Ok(());
             }
             if block.children.is_empty() {
@@ -159,7 +173,7 @@ impl StoredConfigFile {
             return Ok(());
         };
 
-        let sub_block = build_handler_sub_block(ext_key, action, plugin_id);
+        let sub_block = build_handler_sub_block(extension_key, action, plugin_id);
         self.upsert_sub_block_in_scope("file-handling", sub_block, now)?;
         validate_config_bounds(&self.file_node)
     }
@@ -207,9 +221,7 @@ impl StoredConfigFile {
 
         validate_config_bounds(&self.file_node)?;
         if enforce_external_quota {
-            if let ConfigScope::Plugin(plugin_id) = scope {
-                enforce_plugin_byte_quota(&self.file_node, plugin_id)?;
-            }
+            self.enforce_quota_for_scope(scope)?;
         }
         Ok(())
     }
@@ -245,8 +257,8 @@ impl StoredConfigFile {
             }));
         }
         for (plugin_id, policy) in policies {
-            if let Some(sub) = build_plugin_policy_sub_block(plugin_id, policy) {
-                children.push(BlockMember::SubBlock(sub));
+            if let Some(sub_block) = build_plugin_policy_sub_block(plugin_id, policy) {
+                children.push(BlockMember::SubBlock(sub_block));
             }
         }
 
@@ -326,14 +338,16 @@ impl StoredConfigFile {
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(idx, block)| (block.directive == directive).then_some(idx))
+            .filter_map(|(block_index, block)| {
+                (block.directive == directive).then_some(block_index)
+            })
             .collect();
         if indices.len() <= 1 {
             return Ok(());
         }
 
         let mut ordered_indices = indices;
-        ordered_indices.sort_by(|&left, &right| {
+        ordered_indices.sort_unstable_by(|&left, &right| {
             compare_duplicate_scope_blocks(
                 &self.file_node.entity.blocks[left],
                 &self.file_node.entity.blocks[right],
@@ -343,10 +357,10 @@ impl StoredConfigFile {
             return Ok(());
         };
         let mut merged_children = Vec::new();
-        for &idx in &ordered_indices {
+        for &block_index in &ordered_indices {
             overlay_block_children(
                 &mut merged_children,
-                &self.file_node.entity.blocks[idx].children,
+                &self.file_node.entity.blocks[block_index].children,
             );
         }
 
@@ -462,13 +476,15 @@ impl StoredConfigFile {
         now: NomUtcTimestamp,
     ) -> Result<(), CoreError> {
         let mut children = Vec::with_capacity(options.len());
-        for (ext_key, value) in options {
+        for (extension_key, value) in options {
             let ConfigValue::String(raw_handler) = value else {
                 return Err(CoreError::ConfigInvalidValue { line: 1 });
             };
             let (action, plugin_id) = split_file_handler_value(raw_handler)?;
             children.push(BlockMember::SubBlock(build_handler_sub_block(
-                ext_key, action, plugin_id,
+                extension_key,
+                action,
+                plugin_id,
             )));
         }
         self.replace_block_children_exact("file-handling", children, now)?;
@@ -478,7 +494,7 @@ impl StoredConfigFile {
     /// Updates one `file-handling` extension entry from a flat string value (`"external"`, `"none"`, `"plugin:<id>"`).
     fn set_file_handling_from_string_option(
         &mut self,
-        ext_key: &str,
+        extension_key: &str,
         value: &ConfigValue,
         now: NomUtcTimestamp,
     ) -> Result<(), CoreError> {
@@ -486,7 +502,7 @@ impl StoredConfigFile {
             return Err(CoreError::ConfigInvalidValue { line: 1 });
         };
         let (action, plugin_id) = split_file_handler_value(raw_handler)?;
-        self.set_file_handler(ext_key, Some((action, plugin_id)), now)
+        self.set_file_handler(extension_key, Some((action, plugin_id)), now)
     }
 
     /// Inserts or replaces a Nested Sub-Block inside Top-Level Block `directive`.
@@ -524,8 +540,108 @@ fn advance_block_modified(block: &mut BlockNode, now: NomUtcTimestamp) -> Result
     Ok(())
 }
 
+/// Appends deduplicated desktop host permission approval fields onto `children`.
+fn append_host_permission_fields(policy: &StoredPluginPolicy, children: &mut Vec<BlockMember>) {
+    let mut unique_tokens = BTreeSet::new();
+    for token in &policy.approved_permissions {
+        if PluginPermission::from_str_name(token).is_some_and(PluginPermission::is_host_privileged)
+        {
+            unique_tokens.insert(token.clone());
+        }
+    }
+    if unique_tokens.is_empty() {
+        return;
+    }
+    children.push(BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: unique_tokens
+            .into_iter()
+            .map(ArgumentToken::BareWord)
+            .collect(),
+        name: "approved_permissions".to_owned(),
+        span: None,
+    }));
+    if let Some(approved_at) = policy.permissions_approved_at {
+        children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
+            name: "permissions_approved_at".to_owned(),
+            span: None,
+        }));
+    }
+    if let Some(ref digest) = policy.permissions_sha256 {
+        children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::QuotedString(digest.clone())],
+            name: "permissions_sha256".to_owned(),
+            span: None,
+        }));
+    }
+}
+
+/// Appends WASM approval fields onto `children` when `policy.wasm_approved` is enabled.
+fn append_wasm_approval_fields(policy: &StoredPluginPolicy, children: &mut Vec<BlockMember>) {
+    if !policy.wasm_approved {
+        return;
+    }
+    children.push(BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::BareWord("true".to_owned())],
+        name: "wasm_approved".to_owned(),
+        span: None,
+    }));
+    if let Some(approved_at) = policy.wasm_approved_at {
+        children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
+            name: "wasm_approved_at".to_owned(),
+            span: None,
+        }));
+    }
+    if let Some(ref digest) = policy.wasm_sha256 {
+        children.push(BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::QuotedString(digest.clone())],
+            name: "wasm_sha256".to_owned(),
+            span: None,
+        }));
+    }
+}
+
+/// Overlays one [`BlockMember`] into `slots` using `O(log N)` map lookups by field name or sub-block ID.
+fn apply_overlay_member(
+    member: &BlockMember,
+    slots: &mut Vec<Option<BlockMember>>,
+    field_indices: &mut BTreeMap<String, usize>,
+    sub_block_indices: &mut BTreeMap<String, usize>,
+) {
+    match member {
+        BlockMember::Field(field) => {
+            if let Some(&existing_index) = field_indices.get(&field.name) {
+                slots[existing_index] = Some(BlockMember::Field(field.clone()));
+            } else {
+                let slot_index = slots.len();
+                field_indices.insert(field.name.clone(), slot_index);
+                slots.push(Some(BlockMember::Field(field.clone())));
+            }
+        }
+        BlockMember::SubBlock(sub_block) => {
+            let slot_index = slots.len();
+            if let Some(previous_index) = sub_block_indices.insert(sub_block.id.clone(), slot_index)
+            {
+                slots[previous_index] = None;
+            }
+            slots.push(Some(BlockMember::SubBlock(sub_block.clone())));
+        }
+    }
+}
+
 /// Builds a canonical `handler <ext> { action ...; [plugin_id ...] }` Nested Sub-Block.
-fn build_handler_sub_block(ext_key: &str, action: &str, plugin_id: Option<&str>) -> BlockNode {
+fn build_handler_sub_block(
+    extension_key: &str,
+    action: &str,
+    plugin_id: Option<&str>,
+) -> BlockNode {
     let mut children = vec![BlockMember::Field(FieldNode {
         argument_spans: Vec::new(),
         arguments: vec![ArgumentToken::BareWord(action.to_owned())],
@@ -543,7 +659,7 @@ fn build_handler_sub_block(ext_key: &str, action: &str, plugin_id: Option<&str>)
     BlockNode {
         children,
         directive: "handler".to_owned(),
-        id: ext_key.to_owned(),
+        id: extension_key.to_owned(),
         modified: None,
         span: None,
     }
@@ -561,41 +677,7 @@ fn build_plugin_policy_sub_block(
     }
     let mut children = Vec::with_capacity(7);
     if has_host_approvals {
-        let mut unique_tokens = BTreeSet::new();
-        for token in &policy.approved_permissions {
-            if PluginPermission::from_str_name(token)
-                .is_some_and(PluginPermission::is_host_privileged)
-            {
-                unique_tokens.insert(token.clone());
-            }
-        }
-        if !unique_tokens.is_empty() {
-            children.push(BlockMember::Field(FieldNode {
-                argument_spans: Vec::new(),
-                arguments: unique_tokens
-                    .into_iter()
-                    .map(ArgumentToken::BareWord)
-                    .collect(),
-                name: "approved_permissions".to_owned(),
-                span: None,
-            }));
-            if let Some(approved_at) = policy.permissions_approved_at {
-                children.push(BlockMember::Field(FieldNode {
-                    argument_spans: Vec::new(),
-                    arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
-                    name: "permissions_approved_at".to_owned(),
-                    span: None,
-                }));
-            }
-            if let Some(ref digest) = policy.permissions_sha256 {
-                children.push(BlockMember::Field(FieldNode {
-                    argument_spans: Vec::new(),
-                    arguments: vec![ArgumentToken::QuotedString(digest.clone())],
-                    name: "permissions_sha256".to_owned(),
-                    span: None,
-                }));
-            }
-        }
+        append_host_permission_fields(policy, &mut children);
     }
     if let Some(enabled) = policy.enabled {
         children.push(BlockMember::Field(FieldNode {
@@ -605,30 +687,7 @@ fn build_plugin_policy_sub_block(
             span: None,
         }));
     }
-    if policy.wasm_approved {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::BareWord("true".to_owned())],
-            name: "wasm_approved".to_owned(),
-            span: None,
-        }));
-        if let Some(approved_at) = policy.wasm_approved_at {
-            children.push(BlockMember::Field(FieldNode {
-                argument_spans: Vec::new(),
-                arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
-                name: "wasm_approved_at".to_owned(),
-                span: None,
-            }));
-        }
-        if let Some(ref digest) = policy.wasm_sha256 {
-            children.push(BlockMember::Field(FieldNode {
-                argument_spans: Vec::new(),
-                arguments: vec![ArgumentToken::QuotedString(digest.clone())],
-                name: "wasm_sha256".to_owned(),
-                span: None,
-            }));
-        }
-    }
+    append_wasm_approval_fields(policy, &mut children);
     if children.is_empty() {
         return None;
     }
@@ -671,7 +730,9 @@ fn enforce_plugin_byte_quota(file_node: &FileNode, plugin_id: &str) -> Result<()
         nom_version: NOM_BASE_VERSION.to_owned(),
     };
     let serialized = serialize_nom_base(&probe).map_err(map_nom_base_error)?;
-    let header_overhead = serialized.find('\n').map_or(0, |first_nl| first_nl + 2);
+    let header_overhead = serialized
+        .find('\n')
+        .map_or(0, |first_newline| first_newline + 2);
     let owned_bytes = serialized.len().saturating_sub(header_overhead);
     if owned_bytes > MAX_PLUGIN_CONFIG_BYTES {
         return Err(CoreError::ConfigValueTooLarge {
@@ -730,25 +791,41 @@ fn option_to_field(scope: &ConfigScope, key: &str, value: &ConfigValue) -> Optio
 
 /// Overlays `source` members onto `target` by field name / sub-block ID for duplicate scope folding.
 fn overlay_block_children(target: &mut Vec<BlockMember>, source: &[BlockMember]) {
-    for member in source {
-        match member {
-            BlockMember::Field(field) => replace_or_push_field(target, field.clone()),
-            BlockMember::SubBlock(sub) => {
-                target.retain(|existing| {
-                    !matches!(existing, BlockMember::SubBlock(prev) if prev.id == sub.id)
-                });
-                target.push(BlockMember::SubBlock(sub.clone()));
+    let mut slots: Vec<Option<BlockMember>> =
+        Vec::with_capacity(target.len().saturating_add(source.len()));
+    let mut field_indices: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sub_block_indices: BTreeMap<String, usize> = BTreeMap::new();
+
+    for member in target.drain(..) {
+        let slot_index = slots.len();
+        match &member {
+            BlockMember::Field(field) => {
+                field_indices.insert(field.name.clone(), slot_index);
+            }
+            BlockMember::SubBlock(sub_block) => {
+                sub_block_indices.insert(sub_block.id.clone(), slot_index);
             }
         }
+        slots.push(Some(member));
     }
+
+    for member in source {
+        apply_overlay_member(
+            member,
+            &mut slots,
+            &mut field_indices,
+            &mut sub_block_indices,
+        );
+    }
+
+    target.extend(slots.into_iter().flatten());
 }
 
 /// Replaces an existing Field with the same name or appends `field`.
 fn replace_or_push_field(children: &mut Vec<BlockMember>, field: FieldNode) {
-    if let Some(existing) = children
-        .iter_mut()
-        .find(|member| matches!(member, BlockMember::Field(prev) if prev.name == field.name))
-    {
+    if let Some(existing) = children.iter_mut().find(
+        |member| matches!(member, BlockMember::Field(previous) if previous.name == field.name),
+    ) {
         *existing = BlockMember::Field(field);
     } else {
         children.push(BlockMember::Field(field));
@@ -769,15 +846,15 @@ fn sort_block_members_canonical(block: &mut BlockNode) {
     for member in block.children.drain(..) {
         match member {
             BlockMember::Field(field) => fields.push(field),
-            BlockMember::SubBlock(mut sub) => {
-                sort_block_members_canonical(&mut sub);
-                sub_blocks.push(sub);
+            BlockMember::SubBlock(mut sub_block) => {
+                sort_block_members_canonical(&mut sub_block);
+                sub_blocks.push(sub_block);
             }
         }
     }
-    fields.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+    fields.sort_unstable_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
     if !preserve_sub_block_order {
-        sub_blocks.sort_by(|left, right| {
+        sub_blocks.sort_unstable_by(|left, right| {
             left.directive
                 .as_bytes()
                 .cmp(right.directive.as_bytes())
@@ -787,8 +864,8 @@ fn sort_block_members_canonical(block: &mut BlockNode) {
     for field in fields {
         block.children.push(BlockMember::Field(field));
     }
-    for sub in sub_blocks {
-        block.children.push(BlockMember::SubBlock(sub));
+    for sub_block in sub_blocks {
+        block.children.push(BlockMember::SubBlock(sub_block));
     }
 }
 
@@ -799,7 +876,7 @@ mod tests {
 
     #[test]
     fn minimal_config_serializes_as_canonical_nom_base_1_0_0_and_roundtrips() {
-        let now = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid ts");
+        let now = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid timestamp");
         let mut stored = StoredConfigFile::new_minimal(ConfigTier::Device, now);
         let initial_raw = stored.to_canonical_nom().expect("serialize minimal");
         assert!(initial_raw.starts_with("NOM 1.0.0\n\nconfig "));
@@ -836,14 +913,20 @@ mod tests {
 
         let effective = reparsed.to_effective_document();
         assert_eq!(effective.get_bool(&server_scope, "auto_start"), Some(true));
-        let fh_scope = ConfigScope::module("file-handling").expect("file-handling");
-        assert_eq!(effective.get_str(&fh_scope, "7z"), Some("external"));
-        assert_eq!(effective.get_str(&fh_scope, "pdf"), Some("plugin:pdf"));
+        let file_handling_scope = ConfigScope::module("file-handling").expect("file-handling");
+        assert_eq!(
+            effective.get_str(&file_handling_scope, "7z"),
+            Some("external")
+        );
+        assert_eq!(
+            effective.get_str(&file_handling_scope, "pdf"),
+            Some("plugin:pdf")
+        );
     }
 
     #[test]
     fn enforces_external_plugin_byte_quota_and_loopback_bind_address() {
-        let now = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid ts");
+        let now = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid timestamp");
         let mut stored = StoredConfigFile::new_minimal(ConfigTier::Device, now);
         let server_scope = ConfigScope::module("server").expect("server");
         assert!(matches!(
@@ -857,13 +940,13 @@ mod tests {
             Err(CoreError::ConfigInvalidValue { .. })
         ));
 
-        let ext_scope = ConfigScope::plugin("sample").expect("sample");
+        let external_scope = ConfigScope::plugin("sample").expect("sample");
         let big = "a".repeat(MAX_CONFIG_STRING_BYTES);
         for index in 0..3 {
             let key = format!("chunk_{index}");
             stored
                 .set_option(
-                    &ext_scope,
+                    &external_scope,
                     &key,
                     ConfigValue::String(big.clone()),
                     true,
@@ -873,7 +956,7 @@ mod tests {
         }
         assert!(matches!(
             stored.set_option(
-                &ext_scope,
+                &external_scope,
                 "chunk_overflow",
                 ConfigValue::String(big),
                 true,
@@ -918,5 +1001,16 @@ mod tests {
             Some(false)
         );
         assert_eq!(effective.get_i64(&editor_scope, "tab_width"), Some(6));
+
+        let mut consolidated = loaded;
+        let now = NomUtcTimestamp::parse_strict("2026-12-05T12:15:00Z").expect("valid timestamp");
+        assert!(!consolidated
+            .remove_option(&editor_scope, "missing_key", now)
+            .expect("removing absent option must succeed"));
+        assert!(consolidated
+            .remove_option(&editor_scope, "auto_indent", now)
+            .expect("removing present option must succeed"));
+        let post_effective = consolidated.to_effective_document();
+        assert_eq!(post_effective.get_i64(&editor_scope, "tab_width"), Some(6));
     }
 }

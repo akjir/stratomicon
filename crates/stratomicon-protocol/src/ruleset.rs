@@ -253,7 +253,7 @@ impl From<&DefaultValue> for DefaultValueDto {
             DefaultValue::Date(date) => Self::Date(date.clone()),
             DefaultValue::Enum(member) => Self::Enum(member.clone()),
             DefaultValue::Float(number) => Self::Float(*number),
-            DefaultValue::Ident(ident) => Self::Ident(ident.clone()),
+            DefaultValue::Ident(identifier) => Self::Ident(identifier.clone()),
             DefaultValue::Int(number) => Self::Int(*number),
             DefaultValue::Semver(version) => Self::Semver(version.clone()),
             DefaultValue::String(text) => Self::String(text.clone()),
@@ -463,14 +463,14 @@ pub struct RulesetMetaDto {
 }
 
 impl From<&CompiledRulesetMeta> for RulesetMetaDto {
-    fn from(meta: &CompiledRulesetMeta) -> Self {
+    fn from(metadata: &CompiledRulesetMeta) -> Self {
         Self {
-            description: meta.description.clone(),
-            entity_id: meta.entity_id.clone(),
-            namespace: meta.namespace.clone(),
-            origin: ruleset_origin_str(meta.origin),
-            ruleset_spec: meta.ruleset_spec.clone(),
-            version: meta.version.clone(),
+            description: metadata.description.clone(),
+            entity_id: metadata.entity_id.clone(),
+            namespace: metadata.namespace.clone(),
+            origin: ruleset_origin_str(metadata.origin),
+            ruleset_spec: metadata.ruleset_spec.clone(),
+            version: metadata.version.clone(),
         }
     }
 }

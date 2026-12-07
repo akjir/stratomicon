@@ -15,151 +15,221 @@ use crate::ipc::{AppState, IpcError};
 
 /// Handles the `close_vault` IPC command, cleanly unloading the active vault and external plugins.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn close_vault(state: State<'_, AppState>) -> Result<RuntimeStatusDto, IpcError> {
-    let response = state.close_vault()?;
+pub(crate) async fn close_vault(state: State<'_, AppState>) -> Result<RuntimeStatusDto, IpcError> {
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || app_state.close_vault())
+        .await
+        .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("vault", "Handled close_vault IPC request.");
     Ok(response)
 }
 
 /// Handles the `create_vault` IPC command.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn create_vault(
-    parent_path: &str,
-    vault_name: &str,
+pub(crate) async fn create_vault(
+    parent_path: String,
+    vault_name: String,
     seed_if_empty: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<VaultMutationResultDto, IpcError> {
-    let response =
-        state
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        app_state
             .core()
-            .create_vault(parent_path, vault_name, seed_if_empty.unwrap_or(false))?;
+            .create_vault(&parent_path, &vault_name, seed_if_empty.unwrap_or(false))
+            .map_err(IpcError::from)
+    })
+    .await
+    .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("vault", "Handled create_vault IPC request.");
     Ok(response)
 }
 
 /// Handles the `get_runtime_status` IPC command.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn get_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatusDto, IpcError> {
-    let response = state.core().get_runtime_status()?;
+pub(crate) async fn get_runtime_status(
+    state: State<'_, AppState>,
+) -> Result<RuntimeStatusDto, IpcError> {
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        app_state
+            .core()
+            .get_runtime_status()
+            .map_err(IpcError::from)
+    })
+    .await
+    .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("transport", "Handled get_runtime_status IPC request.");
     Ok(response)
 }
 
 /// Handles the `get_server_status` IPC command.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn get_server_status(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
-    let response = state.get_server_status()?;
+pub(crate) async fn get_server_status(
+    state: State<'_, AppState>,
+) -> Result<ServerStatusDto, IpcError> {
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || app_state.get_server_status())
+        .await
+        .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("transport", "Handled get_server_status IPC request.");
     Ok(response)
 }
 
 /// Handles the `list_vaults` IPC command.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn list_vaults(
+pub(crate) async fn list_vaults(
     state: State<'_, AppState>,
 ) -> Result<VaultRegistrySnapshotDto, IpcError> {
-    let response = state.core().list_vaults()?;
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        app_state.core().list_vaults().map_err(IpcError::from)
+    })
+    .await
+    .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("vault", "Handled list_vaults IPC request.");
     Ok(response)
 }
 
 /// Handles the `move_vault` IPC command.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn move_vault(
-    vault_id: &str,
-    new_parent_path: &str,
+pub(crate) async fn move_vault(
+    vault_id: String,
+    new_parent_path: String,
     state: State<'_, AppState>,
 ) -> Result<VaultMutationResultDto, IpcError> {
-    let response = state.core().move_vault(vault_id, new_parent_path)?;
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        app_state
+            .core()
+            .move_vault(&vault_id, &new_parent_path)
+            .map_err(IpcError::from)
+    })
+    .await
+    .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("vault", "Handled move_vault IPC request.");
     Ok(response)
 }
 
 /// Handles the `open_vault` IPC command, requiring an explicit or saved active vault path.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn open_vault(
+pub(crate) async fn open_vault(
     raw_path: Option<String>,
     seed_if_empty: Option<bool>,
     must_exist: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<VaultSnapshotDto, IpcError> {
-    if must_exist.unwrap_or(false) {
-        let explicit = raw_path
-            .as_deref()
-            .and_then(trim_non_empty)
-            .ok_or(IpcError::Core(CoreError::EmptyVaultPath))?;
-        let response = state.core().open_existing_vault(&explicit)?;
-        commands::log_debug("vault", "Handled open_vault (existing) IPC request.");
-        return Ok(response);
-    }
+    let app_state = state.inner().clone();
+    let require_existing = must_exist.unwrap_or(false);
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        if require_existing {
+            let explicit = raw_path
+                .as_deref()
+                .and_then(trim_non_empty)
+                .ok_or(IpcError::Core(CoreError::EmptyVaultPath))?;
+            return app_state
+                .core()
+                .open_existing_vault(&explicit)
+                .map_err(IpcError::from);
+        }
 
-    let preferred = state.core().preferred_startup_vault_path().ok().flatten();
-    let target_path = resolve_open_vault_target(raw_path.as_deref(), preferred.as_deref())?;
-    let response = state
-        .core()
-        .open_vault(&target_path, seed_if_empty.unwrap_or(true))?;
-    commands::log_debug("vault", "Handled open_vault IPC request.");
+        let preferred = app_state
+            .core()
+            .preferred_startup_vault_path()
+            .ok()
+            .flatten();
+        let target_path = resolve_open_vault_target(raw_path.as_deref(), preferred.as_deref())?;
+        app_state
+            .core()
+            .open_vault(&target_path, seed_if_empty.unwrap_or(true))
+            .map_err(IpcError::from)
+    })
+    .await
+    .map_err(|_| IpcError::StateUnavailable)??;
+    if require_existing {
+        commands::log_debug("vault", "Handled open_vault (existing) IPC request.");
+    } else {
+        commands::log_debug("vault", "Handled open_vault IPC request.");
+    }
     Ok(response)
 }
 
 /// Handles the `remove_vault_from_list` IPC command.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn remove_vault_from_list(
-    vault_id: &str,
+pub(crate) async fn remove_vault_from_list(
+    vault_id: String,
     state: State<'_, AppState>,
 ) -> Result<VaultRegistrySnapshotDto, IpcError> {
-    let response = state.core().remove_vault_from_list(vault_id)?;
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        app_state
+            .core()
+            .remove_vault_from_list(&vault_id)
+            .map_err(IpcError::from)
+    })
+    .await
+    .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("vault", "Handled remove_vault_from_list IPC request.");
     Ok(response)
 }
 
 /// Handles the `rename_vault` IPC command.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn rename_vault(
-    vault_id: &str,
-    new_name: &str,
+pub(crate) async fn rename_vault(
+    vault_id: String,
+    new_name: String,
     state: State<'_, AppState>,
 ) -> Result<VaultMutationResultDto, IpcError> {
-    let response = state.core().rename_vault(vault_id, new_name)?;
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        app_state
+            .core()
+            .rename_vault(&vault_id, &new_name)
+            .map_err(IpcError::from)
+    })
+    .await
+    .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("vault", "Handled rename_vault IPC request.");
     Ok(response)
 }
 
 /// Handles the `set_vault_path` IPC command.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn set_vault_path(
-    raw_path: &str,
+pub(crate) async fn set_vault_path(
+    raw_path: String,
     state: State<'_, AppState>,
 ) -> Result<RuntimeStatusDto, IpcError> {
-    let response = state.core().set_vault_path(raw_path)?;
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        app_state
+            .core()
+            .set_vault_path(&raw_path)
+            .map_err(IpcError::from)
+    })
+    .await
+    .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("transport", "Handled set_vault_path IPC request.");
     Ok(response)
 }
 
 /// Handles the `start_server` IPC command (desktop only; returns error on mobile).
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn start_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
-    let response = state.start_server()?;
+pub(crate) async fn start_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || app_state.start_server())
+        .await
+        .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("transport", "Handled start_server IPC request.");
     Ok(response)
 }
 
 /// Handles the `stop_server` IPC command (desktop only; returns error on mobile).
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn stop_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
-    let response = state.stop_server()?;
+pub(crate) async fn stop_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || app_state.stop_server())
+        .await
+        .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("transport", "Handled stop_server IPC request.");
     Ok(response)
 }

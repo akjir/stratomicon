@@ -1901,4 +1901,100 @@ mod tests {
 
         let _ = fs::remove_dir_all(&workspace);
     }
+
+    #[tokio::test]
+    async fn http_api_supports_etag_304_caching_and_rejects_encoded_slashes_in_single_segments() {
+        let frontend_dir = unique_temp_dir("etag-caching");
+        fs::create_dir_all(&frontend_dir).expect("frontend dir");
+        fs::write(frontend_dir.join("index.html"), "<!doctype html><p>v1</p>").expect("index");
+
+        let state =
+            ServerState::new(RuntimeMode::LocalVault).with_frontend_dir(Some(frontend_dir.clone()));
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let router = build_router(state);
+
+        let (index_status, index_headers, index_bytes) =
+            send_raw(&router, Method::GET, "/", &[]).await;
+        assert_eq!(index_status, StatusCode::OK);
+        assert_eq!(index_bytes, b"<!doctype html><p>v1</p>");
+        assert_eq!(
+            index_headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
+        );
+        let index_etag = index_headers
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("static index must include ETag")
+            .to_owned();
+
+        let (cached_status, cached_headers, cached_bytes) = send_raw(
+            &router,
+            Method::GET,
+            "/",
+            &[("if-none-match", index_etag.as_str())],
+        )
+        .await;
+        assert_eq!(cached_status, StatusCode::NOT_MODIFIED);
+        assert!(cached_bytes.is_empty());
+        assert_eq!(
+            cached_headers
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some(index_etag.as_str())
+        );
+
+        let weak_etag = format!("W/{index_etag}");
+        let (weak_status, _, weak_bytes) = send_raw(
+            &router,
+            Method::GET,
+            "/",
+            &[("if-none-match", weak_etag.as_str())],
+        )
+        .await;
+        assert_eq!(weak_status, StatusCode::NOT_MODIFIED);
+        assert!(weak_bytes.is_empty());
+
+        let (plugin_status, plugin_headers, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_status, StatusCode::OK);
+        let plugin_etag = plugin_headers
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("plugin asset must include ETag")
+            .to_owned();
+        let (plugin_cached_status, _, plugin_cached_bytes) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/pdf/assets/ui/pdf-viewer.js",
+            &[("if-none-match", plugin_etag.as_str())],
+        )
+        .await;
+        assert_eq!(plugin_cached_status, StatusCode::NOT_MODIFIED);
+        assert!(plugin_cached_bytes.is_empty());
+
+        let (entity_slash_status, entity_slash_body) =
+            send_json(&router, Method::GET, "/api/entities/abc%2Fdef", None, &[]).await;
+        assert_eq!(entity_slash_status, StatusCode::BAD_REQUEST);
+        assert_eq!(entity_slash_body["code"], json!("invalid_path_segment"));
+
+        let (plugin_slash_status, _, _) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/pdf%2Fevil/assets/ui/pdf-viewer.js",
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_slash_status, StatusCode::BAD_REQUEST);
+
+        let _ = fs::remove_dir_all(&frontend_dir);
+    }
 }

@@ -59,13 +59,31 @@ pub fn try_run() -> Result<(), tauri::Error> {
             bootstrap::initialize_embedded_server(app.handle());
             Ok(())
         })
-        .register_uri_scheme_protocol(PLUGIN_PROTOCOL_SCHEME, |context, request| {
-            let state = context.app_handle().state::<AppState>();
-            let origin_header = request
-                .headers()
-                .get("origin")
-                .and_then(|value| value.to_str().ok());
-            build_plugin_protocol_http_response(state.inner(), request.uri().path(), origin_header)
-        });
+        .register_asynchronous_uri_scheme_protocol(
+            PLUGIN_PROTOCOL_SCHEME,
+            |context, request, responder| {
+                let state = context.app_handle().state::<AppState>().inner().clone();
+                let uri_path = request.uri().path().to_owned();
+                let origin_header = request
+                    .headers()
+                    .get("origin")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let if_none_match = request
+                    .headers()
+                    .get("if-none-match")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                tauri::async_runtime::spawn_blocking(move || {
+                    let response = build_plugin_protocol_http_response(
+                        &state,
+                        &uri_path,
+                        origin_header.as_deref(),
+                        if_none_match.as_deref(),
+                    );
+                    responder.respond(response);
+                });
+            },
+        );
     commands::register_ipc_handlers(builder).run(context)
 }

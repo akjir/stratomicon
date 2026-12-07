@@ -26,6 +26,18 @@ pub struct PluginVersion {
 }
 
 impl PluginVersion {
+    /// Returns the numeric major version component.
+    #[must_use]
+    pub const fn major(&self) -> u64 {
+        self.major
+    }
+
+    /// Returns the numeric minor version component.
+    #[must_use]
+    pub const fn minor(&self) -> u64 {
+        self.minor
+    }
+
     /// Parses and validates a Semantic Versioning 2.0.0 string without allocating before bounds checks.
     ///
     /// # Errors
@@ -62,18 +74,6 @@ impl PluginVersion {
             patch,
             pre_release,
         })
-    }
-
-    /// Returns the numeric major version component.
-    #[must_use]
-    pub const fn major(&self) -> u64 {
-        self.major
-    }
-
-    /// Returns the numeric minor version component.
-    #[must_use]
-    pub const fn minor(&self) -> u64 {
-        self.minor
     }
 
     /// Returns the numeric patch version component.
@@ -140,7 +140,7 @@ fn compare_pre_release_lists(
 }
 
 /// Returns true when every byte in `value` is an ASCII letter, digit, or hyphen.
-fn is_valid_semver_ident_chars(value: &str) -> bool {
+fn is_valid_semver_identifier_characters(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
@@ -150,17 +150,17 @@ fn is_valid_semver_ident_chars(value: &str) -> bool {
 /// Parses `MAJOR.MINOR.PATCH` enforcing non-negative integers without leading zeros.
 fn parse_core_triplet(core: &str) -> Result<(u64, u64, u64), PluginError> {
     let mut parts = core.split('.');
-    let major_str = parts.next().ok_or(PluginError::InvalidVersion)?;
-    let minor_str = parts.next().ok_or(PluginError::InvalidVersion)?;
-    let patch_str = parts.next().ok_or(PluginError::InvalidVersion)?;
+    let major_segment = parts.next().ok_or(PluginError::InvalidVersion)?;
+    let minor_segment = parts.next().ok_or(PluginError::InvalidVersion)?;
+    let patch_segment = parts.next().ok_or(PluginError::InvalidVersion)?;
     if parts.next().is_some() {
         return Err(PluginError::InvalidVersion);
     }
 
     Ok((
-        parse_strict_u64(major_str)?,
-        parse_strict_u64(minor_str)?,
-        parse_strict_u64(patch_str)?,
+        parse_strict_u64(major_segment)?,
+        parse_strict_u64(minor_segment)?,
+        parse_strict_u64(patch_segment)?,
     ))
 }
 
@@ -181,7 +181,7 @@ fn parse_pre_release(raw: &str) -> Result<Vec<PreReleaseIdentifier>, PluginError
 
 /// Parses one pre-release identifier, enforcing no leading zeros on purely numeric values.
 fn parse_pre_release_identifier(segment: &str) -> Result<PreReleaseIdentifier, PluginError> {
-    if !is_valid_semver_ident_chars(segment) {
+    if !is_valid_semver_identifier_characters(segment) {
         return Err(PluginError::InvalidVersion);
     }
     if segment.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -211,7 +211,9 @@ fn validate_build_metadata(build: &str) -> Result<(), PluginError> {
     let mut count: usize = 0;
     for segment in build.split('.') {
         count += 1;
-        if count > MAX_VERSION_METADATA_IDENTIFIERS || !is_valid_semver_ident_chars(segment) {
+        if count > MAX_VERSION_METADATA_IDENTIFIERS
+            || !is_valid_semver_identifier_characters(segment)
+        {
             return Err(PluginError::InvalidVersion);
         }
     }

@@ -16,34 +16,54 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 
     let capacity = bytes.len().div_ceil(3).saturating_mul(4);
     let mut encoded = String::with_capacity(capacity);
-    for chunk in bytes.chunks(3) {
-        append_base64_chunk(&mut encoded, chunk);
+    let chunks = bytes.chunks_exact(3);
+    let remainder = chunks.remainder();
+
+    for chunk in chunks {
+        if let Ok(&[first, second, third]) = <&[u8; 3]>::try_from(chunk) {
+            append_full_base64_chunk(&mut encoded, first, second, third);
+        }
     }
+    append_remainder_base64_chunk(&mut encoded, remainder);
     encoded
 }
 
-/// Appends one 1-to-3 byte chunk as four RFC 4648 Base64 characters.
-fn append_base64_chunk(encoded: &mut String, chunk: &[u8]) {
-    let first = u32::from(chunk[0]);
-    let second = chunk.get(1).copied().map_or(0, u32::from);
-    let third = chunk.get(2).copied().map_or(0, u32::from);
-    let triple = (first << 16) | (second << 8) | third;
+/// Appends one full 3-byte chunk as four RFC 4648 Base64 characters.
+fn append_full_base64_chunk(encoded: &mut String, first: u8, second: u8, third: u8) {
+    let triple = (u32::from(first) << 16) | (u32::from(second) << 8) | u32::from(third);
+    push_base64_sextet(encoded, (triple >> 18) & 0x3F);
+    push_base64_sextet(encoded, (triple >> 12) & 0x3F);
+    push_base64_sextet(encoded, (triple >> 6) & 0x3F);
+    push_base64_sextet(encoded, triple & 0x3F);
+}
 
-    encoded.push(char::from(
-        BASE64_ALPHABET[((triple >> 18) & 0x3F) as usize],
-    ));
-    encoded.push(char::from(
-        BASE64_ALPHABET[((triple >> 12) & 0x3F) as usize],
-    ));
-    if chunk.len() > 1 {
-        encoded.push(char::from(BASE64_ALPHABET[((triple >> 6) & 0x3F) as usize]));
-    } else {
-        encoded.push('=');
+/// Appends the trailing 1-byte or 2-byte remainder chunk with `=` padding.
+fn append_remainder_base64_chunk(encoded: &mut String, remainder: &[u8]) {
+    match remainder {
+        [first] => {
+            let triple = u32::from(*first) << 16;
+            push_base64_sextet(encoded, (triple >> 18) & 0x3F);
+            push_base64_sextet(encoded, (triple >> 12) & 0x3F);
+            encoded.push('=');
+            encoded.push('=');
+        }
+        [first, second] => {
+            let triple = (u32::from(*first) << 16) | (u32::from(*second) << 8);
+            push_base64_sextet(encoded, (triple >> 18) & 0x3F);
+            push_base64_sextet(encoded, (triple >> 12) & 0x3F);
+            push_base64_sextet(encoded, (triple >> 6) & 0x3F);
+            encoded.push('=');
+        }
+        _ => {}
     }
-    if chunk.len() > 2 {
-        encoded.push(char::from(BASE64_ALPHABET[(triple & 0x3F) as usize]));
-    } else {
-        encoded.push('=');
+}
+
+/// Appends one 6-bit index (`0..=63`) from [`BASE64_ALPHABET`] without unchecked indexing.
+fn push_base64_sextet(encoded: &mut String, sextet: u32) {
+    if let Ok(index) = usize::try_from(sextet) {
+        if let Some(&symbol) = BASE64_ALPHABET.get(index) {
+            encoded.push(char::from(symbol));
+        }
     }
 }
 

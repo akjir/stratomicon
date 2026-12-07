@@ -3,7 +3,6 @@
 
 //! Vault lifecycle, registry management, and runtime status methods on [`CoreApi`].
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use stratomicon_plugin::PluginOrigin;
@@ -51,14 +50,13 @@ impl CoreApi {
         self.session.mark_vault_closed();
         self.logger.set_vault_context(None);
 
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
             "vault.close",
-            &BTreeMap::new(),
             None,
+            |_| {},
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::VaultClosed {
             previous_vault_path: previous_path,
         });
@@ -132,7 +130,7 @@ impl CoreApi {
         vault_id: &str,
         new_parent_path: &str,
     ) -> Result<VaultMutationResult, CoreError> {
-        let entry = self.find_registered_vault(vault_id)?;
+        let (registry_snapshot, entry) = self.find_registered_vault_with_snapshot(vault_id)?;
         let validated_parent = VaultPath::parse(new_parent_path)?;
         let destination_parent = PathBuf::from(validated_parent.as_str());
         if !destination_parent.is_dir() {
@@ -142,7 +140,7 @@ impl CoreApi {
             return Err(CoreError::VaultMoveIntoSelf);
         }
         let target_vault_path = registry::join_parent_and_name(&validated_parent, &entry.name)?;
-        self.relocate_registered_vault(vault_id, &target_vault_path, "vault.move")
+        self.relocate_registered_vault(registry_snapshot, entry, &target_vault_path, "vault.move")
     }
 
     /// Opens an existing local directory as a vault without creating missing directories or seeding starter files.
@@ -193,7 +191,6 @@ impl CoreApi {
         }
         self.logger.set_vault_context(Some(validated.as_str()));
         self.sync_logger_from_config();
-        let _ = self.sync_plugins_policy_from_config();
 
         self.plugins.clear_origin(PluginOrigin::External);
         let external_count = match self
@@ -203,6 +200,7 @@ impl CoreApi {
             Ok(count) => count,
             Err(error) => {
                 self.plugins.clear_origin(PluginOrigin::External);
+                let _ = self.sync_plugins_policy_from_config();
                 self.sync_active_rulesets_from_plugins();
                 self.logger.set_vault_context(None);
                 return Err(error.into());
@@ -231,21 +229,20 @@ impl CoreApi {
         self.vault = Some(service);
         self.session.mark_vault_open(opened_vault_path);
 
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "entities".to_owned(),
-            snapshot.stats.entity_count.to_string(),
-        );
-        fields.insert("files".to_owned(), snapshot.files.len().to_string());
-        fields.insert("external_plugins".to_owned(), external_count.to_string());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
             "vault.open",
-            &fields,
             None,
+            |fields| {
+                fields.insert(
+                    "entities".to_owned(),
+                    snapshot.stats.entity_count.to_string(),
+                );
+                fields.insert("files".to_owned(), snapshot.files.len().to_string());
+                fields.insert("external_plugins".to_owned(), external_count.to_string());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::VaultOpened {
             stats: snapshot.stats.clone(),
             vault_id: Some(registered.id),
@@ -297,7 +294,7 @@ impl CoreApi {
         vault_id: &str,
         new_name: &str,
     ) -> Result<VaultMutationResult, CoreError> {
-        let entry = self.find_registered_vault(vault_id)?;
+        let (registry_snapshot, entry) = self.find_registered_vault_with_snapshot(vault_id)?;
         let validated_name = registry::validate_vault_name(new_name)?;
         let target_vault_path = if entry.parent_path.is_empty() {
             VaultPath::parse(&validated_name)?
@@ -307,7 +304,7 @@ impl CoreApi {
             let parent = VaultPath::parse(&entry.parent_path)?;
             registry::join_parent_and_name(&parent, &validated_name)?
         };
-        self.relocate_registered_vault(vault_id, &target_vault_path, "vault.rename")
+        self.relocate_registered_vault(registry_snapshot, entry, &target_vault_path, "vault.rename")
     }
 
     /// Resolves and verifies the on-disk directory path of a registered vault for OS explorer reveal.
@@ -316,7 +313,7 @@ impl CoreApi {
     ///
     /// Returns [`CoreError::VaultNotFound`] when the vault ID or its directory is missing.
     pub fn resolve_vault_directory_path(&self, vault_id: &str) -> Result<PathBuf, CoreError> {
-        let entry = self.find_registered_vault(vault_id)?;
+        let (_, entry) = self.find_registered_vault_with_snapshot(vault_id)?;
         let directory = PathBuf::from(&entry.path);
         if !directory.is_dir() {
             return Err(CoreError::VaultNotFound);
@@ -358,28 +355,34 @@ impl CoreApi {
         self.session.vault_phase()
     }
 
-    /// Finds one registered vault entry by identifier or returns [`CoreError::VaultNotFound`].
-    fn find_registered_vault(&self, vault_id: &str) -> Result<VaultEntry, CoreError> {
-        self.list_vaults()
+    /// Reads the known-vault registry once and returns `(snapshot, matching_entry)`.
+    fn find_registered_vault_with_snapshot(
+        &self,
+        vault_id: &str,
+    ) -> Result<(VaultRegistrySnapshot, VaultEntry), CoreError> {
+        let registry_snapshot = self.list_vaults();
+        let entry = registry_snapshot
             .vaults
-            .into_iter()
-            .find(|entry| entry.id == vault_id)
-            .ok_or(CoreError::VaultNotFound)
+            .iter()
+            .find(|candidate| candidate.id == vault_id)
+            .cloned()
+            .ok_or(CoreError::VaultNotFound)?;
+        Ok((registry_snapshot, entry))
     }
 
     /// Relocates a registered vault directory on disk (rename or move), reopening it cleanly if active.
     fn relocate_registered_vault(
         &mut self,
-        vault_id: &str,
+        initial_registry: VaultRegistrySnapshot,
+        entry: VaultEntry,
         target_vault_path: &VaultPath,
         log_event_name: &str,
     ) -> Result<VaultMutationResult, CoreError> {
-        let entry = self.find_registered_vault(vault_id)?;
         let target_str = target_vault_path.as_str();
         if entry.path == target_str {
             return Ok(VaultMutationResult {
                 active_vault_changed: false,
-                registry: self.list_vaults(),
+                registry: initial_registry,
                 snapshot: None,
                 vault: entry,
             });
@@ -418,9 +421,9 @@ impl CoreApi {
                 .as_ref()
                 .map(|service| service.vault_path().as_str().to_owned())
         };
-        let updated_entry = registry::update_vault_entry_path(
+        let (updated_entry, refreshed_registry) = registry::update_vault_entry_path(
             &mut self.config,
-            vault_id,
+            &entry.id,
             target_str,
             open_path_after.as_deref(),
         )?;
@@ -431,21 +434,20 @@ impl CoreApi {
             None
         };
 
-        let mut fields = BTreeMap::new();
-        fields.insert("vault_id".to_owned(), updated_entry.id.clone());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
             log_event_name,
-            &fields,
             None,
+            |fields| {
+                fields.insert("vault_id".to_owned(), updated_entry.id.clone());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::VaultRegistryChanged);
 
         Ok(VaultMutationResult {
             active_vault_changed: is_active,
-            registry: self.list_vaults(),
+            registry: refreshed_registry,
             snapshot,
             vault: updated_entry,
         })

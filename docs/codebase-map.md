@@ -53,11 +53,11 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 
 ### `crates/stratomicon-core/src/` (DAG rank 2, passive entity-blind core behind `CoreApi`)
 - `lib.rs`: Crate root exposing only `CoreApi`, `RuntimeStatus`, and entity-neutral domain contract types (all internal modules private).
-- `api/{mod,vault,entities,files,config,plugins,ruleset,logging,events}.rs`: `CoreApi` domain facade covering vault lifecycle and Core `vault_seed` seeding, `.nom` CRUD and Layer 2 write-gate enforcement, unified vault file/folder operations, `config.nom` mediation, plugin/ruleset orchestration, diagnostic logging, and `EventBus` / `reconcile_external_file_change`.
+- `api/{mod,vault,entities,files,config,plugins,plugin_helpers,ruleset,logging,events}.rs`: `CoreApi` domain facade covering vault lifecycle and Core `vault_seed` seeding, `.nom` CRUD and Layer 2 write-gate enforcement, unified vault file/folder operations, `config.nom` mediation, plugin/ruleset orchestration, diagnostic logging, and `EventBus` / `reconcile_external_file_change`.
 - `config/{mod,types,validation,codec,mutate,legacy_migration,store}.rs`: `STRAT-CONFIG 0.8.0` data model + canonical JSON converters, header/scope/tier/bound validation, lossless `NOM Base 1.0.0` codec, sync-aware mutations and plugin quotas, one-time pre-1.0 legacy migration, and `ConfigStore` atomic persistence.
 - `logging/{mod,types,store}.rs`: Pure structured log types/formatter/secret sanitizer and stateful daily file `LogStore` (`7`-day / `5`-file retention).
 - `nom/{mod,model,inline,diagnostic,sync}.rs`: Entity-blind `NOM Base 1.0.0` domain contracts, `NOM-ADDR-001` inline link parser, structured Layer 1 diagnostics, and `NOM Sync 1.0.0` revision/tombstone advancement.
-- `storage/{mod,fs_util.rs}` + `storage/files/{mod,types,ops,folders}.rs` + `storage/index/{mod,schema,query}.rs` + `storage/vault/{mod,helpers,service,entities,folders,registry}.rs`: Atomic file writes, contained vault file and folder operations, `rayon`-parallel rule-blind `SQLite` v3 index cache, `VaultService`, and Base62 vault registry.
+- `storage/{mod,fs_util.rs}` + `storage/files/{mod,types,ops,folders}.rs` + `storage/index/{mod,schema,extract,query}.rs` + `storage/vault/{mod,helpers,service,entities,folders,registry}.rs`: Atomic file writes, contained vault file and folder operations, `rayon`-parallel single-pass rule-blind `SQLite` v4 index cache, `VaultService`, and Base62 vault registry.
 - `events.rs`, `runtime.rs`, `error.rs`: Entity-neutral reactive event bus, single-vault session state machine, and `CoreError`.
 - `tests/{common/mod,api_vault,api_entities,api_files,api_plugins,api_config_logs,entity_conformance,ruleset_conformance,state_events}.rs`: Domain-scoped `CoreApi` integration suites and Layer 1/Layer 2/event conformance suites.
 
@@ -79,7 +79,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 - `dto.rs`, `error.rs`: App-only DTOs (`WindowStateDto`, `PlatformCapabilitiesDto`, file picker DTOs), re-exports of `stratomicon-protocol` and `system_fs::dto`, and `IpcError` (`From<CoreBridgeError>`, backed by `ErrorEnvelopeDto`).
 - `ipc.rs`: `AppState` composing `CoreBridge` with desktop `SystemFsRuntime` watcher cleanup hooks and embedded desktop server management.
 - `commands/{mod,vault,entities,files,config_logs,plugins,platform_window,system_fs}.rs`: Audited invoke-handler registration (`mod.rs`) and all `#[tauri::command]` handlers grouped by domain.
-- `system_fs/{mod,desktop,android_stub,dto,shared,read_ops,write_ops,archive_ops,trash_ops,launch_ops}.rs`: Desktop-only (`cfg(not(target_os = "android"))`) permission-gated OS filesystem, `.zip`/`.tar.gz` archiving (`flate2`), `notify` watcher -> `CoreEvent::SystemFsChanged`, `trash` integration, app/terminal launcher, app-local `SystemFs*` DTOs (`dto.rs`), and isolated Android stubs (`android_stub.rs`).
+- `system_fs/{mod,desktop,android_stub,dto,runtime,shared,read_ops,write_ops,archive_ops,trash_ops,launch_ops}.rs`: Desktop-only (`cfg(not(target_os = "android"))`) permission-gated OS filesystem, `.zip`/`.tar.gz` archiving (`flate2`), coalesced `notify` watcher runtime (`runtime.rs`) -> `CoreEvent::SystemFsChanged`, `trash` integration, app/terminal launcher, app-local `SystemFs*` DTOs (`dto.rs`), and isolated Android stubs (`android_stub.rs`).
 - `platform_os.rs`, `protocol.rs`, `server_manager.rs`: Native file/folder choosers and external OS handoff, contained `stratomicon-plugin://` asset resolver + CORS HTTP response builder, and desktop-only embedded `stratomicon-server` lifecycle controller.
 
 ## 3. Frontend App Shell (`frontend/`)
@@ -110,8 +110,8 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 - `.cargo/config.toml`, `build/`, `dist/`: Relocates intermediate Cargo artifacts to `build/cargo/`, WASM builds to `build/wasm/`, and finished packages (`.apk`, `.nomp`) to `dist/<platform>/`.
 - `tests/frontend/helpers/{mock_dom,shell_harness,app_base_harness}.mjs`: Shared Mock DOM and transport harnesses.
 - `tests/frontend/*.test.mjs`: Feature-scoped frontend test suites run via `node --test tests/frontend/*.test.mjs`.
-- `scripts/verify.sh`: Unified verification runner (`--fast` for rules/fmt/node/tsc; default for full workspace gates).
-- `scripts/check-rules.py`: Automated hygiene, Rust internal module DAG and ES-module DAG cycle detection, forbidden sink, `AGENTS.md` size, and Tauri command parity checks.
+- `scripts/verify.sh`: Unified verification runner (`--fast` for rules/fmt/node/tsc; default for full workspace and excluded plugin WASM crate gates).
+- `scripts/check-rules.py`: Automated hygiene, Rust internal module DAG (`crate::`/`self::`/`super::`) and ES-module DAG cycle detection, import order, forbidden sink/macro/`#[allow]`, `AGENTS.md` size, and Tauri command parity checks across workspace crates and plugin Rust crates.
 - `scripts/install-linux.sh`, `scripts/build-android-apk.sh`, `scripts/build-plugin-wasm.sh`, `scripts/pack-plugin.sh`: Linux desktop install/update/uninstall (`~/.local` or `--system` `/usr/local`), Android APK build/signing (`dist/android/`), Core WASM build (`build/wasm/`), and deterministic `.nomp` packaging (`dist/plugins/`).
 
 ## 6. Vertical-Slice Change Checklists

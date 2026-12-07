@@ -10,7 +10,7 @@ use std::io::Error as IoError;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use stratomicon_core::CoreError;
+use stratomicon_core::{CoreError, PluginError};
 use stratomicon_protocol::{CoreBridgeError, ErrorEnvelopeDto};
 
 /// JSON-RPC 2.0 error code for internal server errors.
@@ -59,6 +59,8 @@ pub enum ServerError {
     PayloadTooLarge,
     /// Referenced MCP session identifier was not found or has been terminated.
     SessionNotFound,
+    /// Concurrent Server-Sent Events subscriber limit has been reached.
+    SseConnectionLimitExceeded,
     /// Shared core state lock was poisoned or unavailable.
     StateUnavailable,
     /// Requested static debug asset was not found.
@@ -82,6 +84,7 @@ impl ServerError {
             Self::Io(_) => "server_io_error",
             Self::PayloadTooLarge => "payload_too_large",
             Self::SessionNotFound => "mcp_session_not_found",
+            Self::SseConnectionLimitExceeded => "sse_connection_limit_exceeded",
             Self::StateUnavailable => "state_unavailable",
             Self::StaticAssetNotFound => "not_found",
             Self::VaultSwitchLockedByApp => "vault_switch_locked_by_app",
@@ -104,6 +107,9 @@ impl ServerError {
             Self::Io(_) => "Server I/O operation failed.",
             Self::PayloadTooLarge => "Request payload exceeds the maximum permitted byte limit.",
             Self::SessionNotFound => "MCP session identifier was not found.",
+            Self::SseConnectionLimitExceeded => {
+                "Maximum concurrent event stream connections reached."
+            }
             Self::StateUnavailable => "Server state is unavailable.",
             Self::StaticAssetNotFound => "Requested asset was not found.",
             Self::VaultSwitchLockedByApp => {
@@ -126,6 +132,7 @@ impl ServerError {
             | Self::Io(_)
             | Self::PayloadTooLarge
             | Self::SessionNotFound
+            | Self::SseConnectionLimitExceeded
             | Self::StateUnavailable
             | Self::StaticAssetNotFound
             | Self::VaultSwitchLockedByApp => self.public_message().to_owned(),
@@ -146,6 +153,7 @@ impl ServerError {
             Self::Io(_) | Self::StateUnavailable => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::SessionNotFound | Self::StaticAssetNotFound => StatusCode::NOT_FOUND,
+            Self::SseConnectionLimitExceeded => StatusCode::SERVICE_UNAVAILABLE,
             Self::VaultSwitchLockedByApp => StatusCode::CONFLICT,
         }
     }
@@ -170,6 +178,7 @@ impl Error for ServerError {
             | Self::InvalidPathSegment
             | Self::PayloadTooLarge
             | Self::SessionNotFound
+            | Self::SseConnectionLimitExceeded
             | Self::StateUnavailable
             | Self::StaticAssetNotFound
             | Self::VaultSwitchLockedByApp => None,
@@ -209,116 +218,133 @@ impl IntoResponse for ServerError {
     }
 }
 
-/// Maps a [`CoreError`] error code to a semantic HTTP status code.
-const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
+/// Typed JSON-RPC 2.0 error returned by MCP tool, resource, and prompt handlers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct McpRpcError {
+    /// JSON-RPC 2.0 or MCP application error code.
+    pub code: i64,
+    /// Sanitized Sentence-case diagnostic message.
+    pub message: String,
+}
+
+impl McpRpcError {
+    /// Constructs a typed MCP JSON-RPC error with `code` and sanitized `message`.
+    #[must_use]
+    pub(crate) fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Maps a [`ServerError`] from a resource or prompt call to an MCP JSON-RPC error, preserving
+    /// internal and state-unavailability failures as [`JSONRPC_INTERNAL_ERROR`].
+    #[must_use]
+    pub(crate) fn from_resource_error(error: &ServerError) -> Self {
+        let code = match error {
+            ServerError::Core(CoreError::IndexFailure(_) | CoreError::Io(_))
+            | ServerError::Io(_)
+            | ServerError::StateUnavailable => JSONRPC_INTERNAL_ERROR,
+            ServerError::BadRequest { .. }
+            | ServerError::InvalidJsonPayload
+            | ServerError::InvalidPathSegment => JSONRPC_INVALID_PARAMS,
+            _ => MCP_RESOURCE_NOT_FOUND,
+        };
+        Self::new(code, error.sanitized_message())
+    }
+}
+
+/// Maps access, lookup, and conflict [`CoreError`] variants to HTTP status codes.
+const fn core_error_access_or_resource_status(error: &CoreError) -> Option<StatusCode> {
     match error {
-        CoreError::ConfigScopeForbidden => StatusCode::FORBIDDEN,
+        CoreError::ConfigScopeForbidden => Some(StatusCode::FORBIDDEN),
         CoreError::EntityNotFound
         | CoreError::FileNotFound
         | CoreError::FolderNotFound
-        | CoreError::VaultNotFound => StatusCode::NOT_FOUND,
+        | CoreError::VaultNotFound => Some(StatusCode::NOT_FOUND),
         CoreError::DuplicateEntityId
         | CoreError::FolderAlreadyExists
         | CoreError::FolderNotEmpty
         | CoreError::TargetPathExists
-        | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
+        | CoreError::TargetPathIsFile => Some(StatusCode::CONFLICT),
+        _ => None,
+    }
+}
+
+/// Maps size-limit, runtime, and delegated plugin [`CoreError`] variants to HTTP status codes.
+const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusCode> {
+    match error {
         CoreError::ConfigFileTooLarge { .. }
         | CoreError::ConfigValueTooLarge { .. }
         | CoreError::NomFileTooLarge { .. }
         | CoreError::RawTextFileTooLarge { .. }
         | CoreError::VaultFileLimitExceeded { .. }
         | CoreError::VaultLimitExceeded { .. }
-        | CoreError::VaultPathTooLong { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-        CoreError::EventSubscriberLimitExceeded { .. } => StatusCode::SERVICE_UNAVAILABLE,
-        CoreError::IndexFailure(_) | CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        CoreError::Plugin(plugin_error) => status_code_for_plugin_error(plugin_error),
-        CoreError::ConfigControlCharacter { .. }
-        | CoreError::ConfigInvalidEscape { .. }
-        | CoreError::ConfigInvalidKey
-        | CoreError::ConfigInvalidScope
-        | CoreError::ConfigInvalidValue { .. }
-        | CoreError::ConfigMaxOptionsExceeded { .. }
-        | CoreError::ConfigMaxScopesExceeded { .. }
-        | CoreError::ConfigUnexpectedToken { .. }
-        | CoreError::ConfigUnterminatedString { .. }
-        | CoreError::EmptyVaultPath
-        | CoreError::EntityDirectiveMismatch
-        | CoreError::EntityIdMismatch
-        | CoreError::FolderMoveIntoSelf
-        | CoreError::InvalidFileHandlerSelection
-        | CoreError::InvalidFolderName
-        | CoreError::InvalidIdentifier
-        | CoreError::InvalidLogLevel
-        | CoreError::InvalidLogSubsystem
-        | CoreError::InvalidRawTextPath
-        | CoreError::InvalidRelativeFolderPath
-        | CoreError::InvalidRelativeNomPath
-        | CoreError::InvalidRelativeVaultPath
-        | CoreError::InvalidVaultName
-        | CoreError::InvalidVaultPathSegment
-        | CoreError::NomBase(_)
-        | CoreError::NullByteInVaultPath
-        | CoreError::RawTextInvalidContent
-        | CoreError::SchemaValidationFailed { .. }
-        | CoreError::UnsupportedFileHandlerExtension
-        | CoreError::VaultMoveIntoSelf
-        | CoreError::VaultNotOpen => StatusCode::BAD_REQUEST,
+        | CoreError::VaultPathTooLong { .. } => Some(StatusCode::PAYLOAD_TOO_LARGE),
+        CoreError::EventSubscriberLimitExceeded { .. } => Some(StatusCode::SERVICE_UNAVAILABLE),
+        CoreError::IndexFailure(_) | CoreError::Io(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
+        CoreError::Plugin(plugin_error) => Some(status_code_for_plugin_error(plugin_error)),
+        _ => None,
     }
 }
 
-/// Maps a [`stratomicon_core::PluginError`] variant to a semantic HTTP status code.
-const fn status_code_for_plugin_error(error: &stratomicon_core::PluginError) -> StatusCode {
+/// Maps access, lookup, and conflict [`PluginError`] variants to HTTP status codes.
+const fn plugin_error_access_or_not_found_status(error: &PluginError) -> Option<StatusCode> {
     match error {
-        stratomicon_core::PluginError::AssetNotFound
-        | stratomicon_core::PluginError::PluginNotFound
-        | stratomicon_core::PluginError::RulesetFileNotFound { .. }
-        | stratomicon_core::PluginError::SeedFileNotFound { .. } => StatusCode::NOT_FOUND,
-        stratomicon_core::PluginError::DuplicatePluginId => StatusCode::CONFLICT,
-        stratomicon_core::PluginError::CorePluginHashMismatch
-        | stratomicon_core::PluginError::CorePluginNotWhitelisted
-        | stratomicon_core::PluginError::HostPermissionApprovalRequired { .. }
-        | stratomicon_core::PluginError::PermissionDenied { .. }
-        | stratomicon_core::PluginError::PluginDisabled
-        | stratomicon_core::PluginError::RequiredPluginCannotBeDisabled
-        | stratomicon_core::PluginError::WasmApprovalRequired
-        | stratomicon_core::PluginError::WasmDisabled => StatusCode::FORBIDDEN,
-        stratomicon_core::PluginError::ArchiveTooLarge { .. }
-        | stratomicon_core::PluginError::AssetTooLarge { .. }
-        | stratomicon_core::PluginError::ManifestFileTooLarge { .. }
-        | stratomicon_core::PluginError::RulesetFileTooLarge { .. }
-        | stratomicon_core::PluginError::SeedFileTooLarge { .. }
-        | stratomicon_core::PluginError::WasmModuleTooLarge { .. }
-        | stratomicon_core::PluginError::WasmPayloadTooLarge { .. } => {
-            StatusCode::PAYLOAD_TOO_LARGE
-        }
-        stratomicon_core::PluginError::Io(_)
-        | stratomicon_core::PluginError::WasmExecutionFailed { .. }
-        | stratomicon_core::PluginError::WasmRuntimeUnavailable => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-        stratomicon_core::PluginError::InvalidArchive { .. }
-        | stratomicon_core::PluginError::InvalidCommandName
-        | stratomicon_core::PluginError::InvalidDirectiveNamespace
-        | stratomicon_core::PluginError::InvalidIdentifier
-        | stratomicon_core::PluginError::InvalidRelativePath
-        | stratomicon_core::PluginError::InvalidVersion
-        | stratomicon_core::PluginError::ManifestDuplicateBlock { .. }
-        | stratomicon_core::PluginError::ManifestDuplicateField { .. }
-        | stratomicon_core::PluginError::ManifestInvalidEntity { .. }
-        | stratomicon_core::PluginError::ManifestInvalidValue { .. }
-        | stratomicon_core::PluginError::ManifestLimitExceeded { .. }
-        | stratomicon_core::PluginError::ManifestMaxDepthExceeded { .. }
-        | stratomicon_core::PluginError::ManifestMissingField { .. }
-        | stratomicon_core::PluginError::ManifestNomBase(_)
-        | stratomicon_core::PluginError::ManifestUnexpectedDirective { .. }
-        | stratomicon_core::PluginError::OriginMismatch
-        | stratomicon_core::PluginError::RegistryLimitExceeded { .. }
-        | stratomicon_core::PluginError::RulesetInvalidUtf8 { .. }
-        | stratomicon_core::PluginError::SeedInvalidUtf8 { .. }
-        | stratomicon_core::PluginError::UnsupportedPluginSpec { .. }
-        | stratomicon_core::PluginError::WasmArtifactMissing
-        | stratomicon_core::PluginError::WasmNotDeclared => StatusCode::BAD_REQUEST,
+        PluginError::AssetNotFound
+        | PluginError::PluginNotFound
+        | PluginError::RulesetFileNotFound { .. }
+        | PluginError::SeedFileNotFound { .. } => Some(StatusCode::NOT_FOUND),
+        PluginError::DuplicatePluginId => Some(StatusCode::CONFLICT),
+        PluginError::CorePluginHashMismatch
+        | PluginError::CorePluginNotWhitelisted
+        | PluginError::HostPermissionApprovalRequired { .. }
+        | PluginError::PermissionDenied { .. }
+        | PluginError::PluginDisabled
+        | PluginError::RequiredPluginCannotBeDisabled
+        | PluginError::WasmApprovalRequired
+        | PluginError::WasmDisabled => Some(StatusCode::FORBIDDEN),
+        _ => None,
     }
+}
+
+/// Maps size-limit and runtime [`PluginError`] variants to HTTP status codes.
+const fn plugin_error_limit_or_runtime_status(error: &PluginError) -> Option<StatusCode> {
+    match error {
+        PluginError::ArchiveTooLarge { .. }
+        | PluginError::AssetTooLarge { .. }
+        | PluginError::ManifestFileTooLarge { .. }
+        | PluginError::RulesetFileTooLarge { .. }
+        | PluginError::SeedFileTooLarge { .. }
+        | PluginError::WasmModuleTooLarge { .. }
+        | PluginError::WasmPayloadTooLarge { .. } => Some(StatusCode::PAYLOAD_TOO_LARGE),
+        PluginError::Io(_)
+        | PluginError::WasmExecutionFailed { .. }
+        | PluginError::WasmRuntimeUnavailable => Some(StatusCode::INTERNAL_SERVER_ERROR),
+        _ => None,
+    }
+}
+
+/// Maps a [`CoreError`] variant to a semantic HTTP status code.
+const fn status_code_for_core_error(error: &CoreError) -> StatusCode {
+    if let Some(status) = core_error_access_or_resource_status(error) {
+        return status;
+    }
+    if let Some(status) = core_error_limit_or_runtime_status(error) {
+        return status;
+    }
+    StatusCode::BAD_REQUEST
+}
+
+/// Maps a [`PluginError`] variant to a semantic HTTP status code.
+const fn status_code_for_plugin_error(error: &PluginError) -> StatusCode {
+    if let Some(status) = plugin_error_access_or_not_found_status(error) {
+        return status;
+    }
+    if let Some(status) = plugin_error_limit_or_runtime_status(error) {
+        return status;
+    }
+    StatusCode::BAD_REQUEST
 }
 
 #[cfg(test)]
@@ -328,6 +354,136 @@ mod tests {
     use stratomicon_core::PluginError;
 
     use super::*;
+
+    fn assert_core_error_variants_classified(error: &CoreError) -> StatusCode {
+        match error {
+            CoreError::ConfigScopeForbidden => StatusCode::FORBIDDEN,
+            CoreError::EntityNotFound
+            | CoreError::FileNotFound
+            | CoreError::FolderNotFound
+            | CoreError::VaultNotFound => StatusCode::NOT_FOUND,
+            CoreError::DuplicateEntityId
+            | CoreError::FolderAlreadyExists
+            | CoreError::FolderNotEmpty
+            | CoreError::TargetPathExists
+            | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
+            CoreError::ConfigFileTooLarge { .. }
+            | CoreError::ConfigValueTooLarge { .. }
+            | CoreError::NomFileTooLarge { .. }
+            | CoreError::RawTextFileTooLarge { .. }
+            | CoreError::VaultFileLimitExceeded { .. }
+            | CoreError::VaultLimitExceeded { .. }
+            | CoreError::VaultPathTooLong { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            CoreError::EventSubscriberLimitExceeded { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            CoreError::IndexFailure(_) | CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            CoreError::Plugin(plugin_error) => {
+                assert_plugin_error_variants_classified(plugin_error)
+            }
+            CoreError::ConfigControlCharacter { .. }
+            | CoreError::ConfigInvalidEscape { .. }
+            | CoreError::ConfigInvalidKey
+            | CoreError::ConfigInvalidScope
+            | CoreError::ConfigInvalidValue { .. }
+            | CoreError::ConfigMaxOptionsExceeded { .. }
+            | CoreError::ConfigMaxScopesExceeded { .. }
+            | CoreError::ConfigUnexpectedToken { .. }
+            | CoreError::ConfigUnterminatedString { .. }
+            | CoreError::EmptyVaultPath
+            | CoreError::EntityDirectiveMismatch
+            | CoreError::EntityIdMismatch
+            | CoreError::FolderMoveIntoSelf
+            | CoreError::InvalidFileHandlerSelection
+            | CoreError::InvalidFolderName
+            | CoreError::InvalidIdentifier
+            | CoreError::InvalidLogLevel
+            | CoreError::InvalidLogSubsystem
+            | CoreError::InvalidRawTextPath
+            | CoreError::InvalidRelativeFolderPath
+            | CoreError::InvalidRelativeNomPath
+            | CoreError::InvalidRelativeVaultPath
+            | CoreError::InvalidVaultName
+            | CoreError::InvalidVaultPathSegment
+            | CoreError::NomBase(_)
+            | CoreError::NullByteInVaultPath
+            | CoreError::RawTextInvalidContent
+            | CoreError::SchemaValidationFailed { .. }
+            | CoreError::UnsupportedFileHandlerExtension
+            | CoreError::VaultMoveIntoSelf
+            | CoreError::VaultNotOpen => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    fn assert_plugin_error_variants_classified(error: &PluginError) -> StatusCode {
+        match error {
+            PluginError::AssetNotFound
+            | PluginError::PluginNotFound
+            | PluginError::RulesetFileNotFound { .. }
+            | PluginError::SeedFileNotFound { .. } => StatusCode::NOT_FOUND,
+            PluginError::DuplicatePluginId => StatusCode::CONFLICT,
+            PluginError::CorePluginHashMismatch
+            | PluginError::CorePluginNotWhitelisted
+            | PluginError::HostPermissionApprovalRequired { .. }
+            | PluginError::PermissionDenied { .. }
+            | PluginError::PluginDisabled
+            | PluginError::RequiredPluginCannotBeDisabled
+            | PluginError::WasmApprovalRequired
+            | PluginError::WasmDisabled => StatusCode::FORBIDDEN,
+            PluginError::ArchiveTooLarge { .. }
+            | PluginError::AssetTooLarge { .. }
+            | PluginError::ManifestFileTooLarge { .. }
+            | PluginError::RulesetFileTooLarge { .. }
+            | PluginError::SeedFileTooLarge { .. }
+            | PluginError::WasmModuleTooLarge { .. }
+            | PluginError::WasmPayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            PluginError::Io(_)
+            | PluginError::WasmExecutionFailed { .. }
+            | PluginError::WasmRuntimeUnavailable => StatusCode::INTERNAL_SERVER_ERROR,
+            PluginError::InvalidArchive { .. }
+            | PluginError::InvalidCommandName
+            | PluginError::InvalidDirectiveNamespace
+            | PluginError::InvalidIdentifier
+            | PluginError::InvalidRelativePath
+            | PluginError::InvalidVersion
+            | PluginError::ManifestDuplicateBlock { .. }
+            | PluginError::ManifestDuplicateField { .. }
+            | PluginError::ManifestInvalidEntity { .. }
+            | PluginError::ManifestInvalidValue { .. }
+            | PluginError::ManifestLimitExceeded { .. }
+            | PluginError::ManifestMaxDepthExceeded { .. }
+            | PluginError::ManifestMissingField { .. }
+            | PluginError::ManifestNomBase(_)
+            | PluginError::ManifestUnexpectedDirective { .. }
+            | PluginError::OriginMismatch
+            | PluginError::RegistryLimitExceeded { .. }
+            | PluginError::RulesetInvalidUtf8 { .. }
+            | PluginError::SeedInvalidUtf8 { .. }
+            | PluginError::UnsupportedPluginSpec { .. }
+            | PluginError::WasmArtifactMissing
+            | PluginError::WasmNotDeclared => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    fn assert_error_mapping_cases(cases: &[(ServerError, StatusCode, &str)]) {
+        for (error, expected_status, expected_code) in cases {
+            assert_eq!(
+                error.status_code(),
+                *expected_status,
+                "status for {error:?}"
+            );
+            assert_eq!(error.code(), *expected_code, "code for {error:?}");
+            if let ServerError::Core(core_error) = error {
+                assert_eq!(
+                    status_code_for_core_error(core_error),
+                    assert_core_error_variants_classified(core_error),
+                    "core error classification parity for {core_error:?}"
+                );
+            }
+            assert!(
+                !error.sanitized_message().contains("/secret/socket"),
+                "sanitized message must not leak OS paths"
+            );
+        }
+    }
 
     #[test]
     fn all_server_and_plugin_error_status_mappings_are_sanitized() {
@@ -406,6 +562,11 @@ mod tests {
                 "mcp_session_not_found",
             ),
             (
+                ServerError::SseConnectionLimitExceeded,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sse_connection_limit_exceeded",
+            ),
+            (
                 ServerError::StateUnavailable,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "state_unavailable",
@@ -417,14 +578,7 @@ mod tests {
             ),
         ];
 
-        for (error, expected_status, expected_code) in cases {
-            assert_eq!(error.status_code(), expected_status, "status for {error:?}");
-            assert_eq!(error.code(), expected_code, "code for {error:?}");
-            assert!(
-                !error.sanitized_message().contains("/secret/socket"),
-                "sanitized message must not leak OS paths"
-            );
-        }
+        assert_error_mapping_cases(&cases);
     }
 
     #[test]
@@ -485,5 +639,27 @@ mod tests {
             assert_eq!(error.status_code(), expected_status);
             assert_eq!(error.code(), expected_code);
         }
+    }
+
+    #[test]
+    fn mcp_rpc_error_preserves_internal_state_errors_without_collapsing_to_not_found() {
+        let state_err = McpRpcError::from_resource_error(&ServerError::StateUnavailable);
+        assert_eq!(state_err.code, JSONRPC_INTERNAL_ERROR);
+
+        let io_err =
+            McpRpcError::from_resource_error(&ServerError::Io(IoError::other("disk failure")));
+        assert_eq!(io_err.code, JSONRPC_INTERNAL_ERROR);
+
+        let core_io_err = McpRpcError::from_resource_error(&ServerError::Core(CoreError::Io(
+            IoError::new(ErrorKind::PermissionDenied, "denied"),
+        )));
+        assert_eq!(core_io_err.code, JSONRPC_INTERNAL_ERROR);
+
+        let invalid_path = McpRpcError::from_resource_error(&ServerError::InvalidPathSegment);
+        assert_eq!(invalid_path.code, JSONRPC_INVALID_PARAMS);
+
+        let missing =
+            McpRpcError::from_resource_error(&ServerError::Core(CoreError::EntityNotFound));
+        assert_eq!(missing.code, MCP_RESOURCE_NOT_FOUND);
     }
 }

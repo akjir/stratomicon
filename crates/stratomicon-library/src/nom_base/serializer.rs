@@ -7,60 +7,317 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::nom_base::model::{
-    is_forbidden_nom_scalar, is_valid_bare_word, ArgumentToken, BlockMember, BlockNode,
-    DeletedBlockRecord, EntityNode, FieldNode, FileNode, NomBaseError, NomBaseErrorCode,
-    MAX_ARGS_PER_STMT, MAX_BLOCKS_PER_FILE, MAX_DELETED_RECORDS, MAX_FILE_BYTES,
-    MAX_IDENTIFIER_LENGTH, MAX_NESTING_DEPTH, MAX_STMTS_PER_BLOCK, MAX_TOKEN_BYTES,
-    NOM_BASE_VERSION,
+    self, ArgumentToken, BlockMember, BlockNode, DeletedBlockRecord, EntityNode, FieldNode,
+    FileNode, NomBaseError, NomBaseErrorCode, MAX_ARGS_PER_STMT, MAX_BLOCKS_PER_FILE,
+    MAX_DELETED_RECORDS, MAX_FILE_BYTES, MAX_IDENTIFIER_LENGTH, MAX_NESTING_DEPTH,
+    MAX_STMTS_PER_BLOCK, MAX_TOKEN_BYTES, NOM_BASE_VERSION,
 };
-use crate::{is_valid_block_id, is_valid_directive_name, is_valid_entity_id};
+use crate::nom_id;
+use crate::time::{NomUtcTimestamp, NOM_UTC_TIMESTAMP_LEN};
 
-/// Validates a complete [`FileNode`] against all Layer 1 rules and emits canonical `NOM 1.0.0` UTF-8.
+/// Canonical indentation width in ASCII spaces per `NOM-SER-002`.
+const CANONICAL_INDENT_WIDTH: usize = 4;
+
+/// Static header emitted before trailing tombstone records.
+const DELETED_BLOCK_HEADER: &str = "\ndeleted {\n";
+
+/// Static 64-space ASCII slice covering `MAX_NESTING_DEPTH * MAX_INDENT_WIDTH` (`8 * 8`).
+const INDENT_SPACES: &str = "                                                                ";
+
+/// Maximum permitted indentation width in ASCII spaces for [`serialize_nom_base_with_indent`].
+const MAX_INDENT_WIDTH: usize = 8;
+
+/// Minimum permitted indentation width in ASCII spaces for [`serialize_nom_base_with_indent`].
+const MIN_INDENT_WIDTH: usize = 1;
+
+/// Static `NOM Base 1.0.0` version header prefix.
+const NOM_FILE_HEADER: &str = "NOM 1.0.0\n\n";
+
+/// Validates a complete [`FileNode`] against all Layer 1 rules and emits canonical `NOM 1.0.0` UTF-8
+/// using the standard 4-space indentation (`NOM-SER-002`).
 ///
 /// # Errors
 ///
 /// Returns [`NomBaseError`] at `(1, 1)` on any structural, lexical, identifier, or bound violation.
 pub fn serialize_nom_base(file: &FileNode) -> Result<String, NomBaseError> {
+    serialize_nom_base_with_indent(file, CANONICAL_INDENT_WIDTH)
+}
+
+/// Validates a complete [`FileNode`] against all Layer 1 rules and emits `NOM 1.0.0` UTF-8 using
+/// `indent_width` ASCII spaces per nesting level (clamped to `1..=8`).
+///
+/// # Errors
+///
+/// Returns [`NomBaseError`] at `(1, 1)` on any structural, lexical, identifier, or bound violation.
+pub fn serialize_nom_base_with_indent(
+    file: &FileNode,
+    indent_width: usize,
+) -> Result<String, NomBaseError> {
     if file.nom_version != NOM_BASE_VERSION {
         return Err(NomBaseError::at_origin(
             NomBaseErrorCode::UnsupportedVersion,
         ));
     }
-    validate_entity(&file.entity, &file.deleted)?;
-
-    let mut output = String::with_capacity(512);
-    output.push_str("NOM 1.0.0\n\n");
-    write_entity(&file.entity, &mut output)?;
-
-    if !file.deleted.is_empty() {
-        let mut sorted: Vec<&DeletedBlockRecord> = file.deleted.iter().collect();
-        sorted.sort_by(|left, right| left.block_id.as_bytes().cmp(right.block_id.as_bytes()));
-        write_deleted_block(&sorted, &mut output)?;
+    let effective_indent = indent_width.clamp(MIN_INDENT_WIDTH, MAX_INDENT_WIDTH);
+    let exact_bytes = validate_entity(&file.entity, &file.deleted, effective_indent)?;
+    if exact_bytes > MAX_FILE_BYTES {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
 
+    let mut output = String::with_capacity(exact_bytes);
+    output.push_str(NOM_FILE_HEADER);
+    write_entity(&file.entity, effective_indent, &mut output);
+
+    if !file.deleted.is_empty() {
+        if file.deleted.len() <= 1 || is_deleted_sorted(&file.deleted) {
+            write_deleted_block(&file.deleted, effective_indent, &mut output);
+        } else {
+            let mut sorted: Vec<&DeletedBlockRecord> = file.deleted.iter().collect();
+            sorted.sort_unstable_by(|left, right| {
+                left.block_id.as_bytes().cmp(right.block_id.as_bytes())
+            });
+            write_deleted_block(sorted, effective_indent, &mut output);
+        }
+    }
+
+    debug_assert_eq!(
+        output.len(),
+        exact_bytes,
+        "serialized byte length must match Pass 1 sizing"
+    );
     if output.len() > MAX_FILE_BYTES {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
     Ok(output)
 }
 
-/// Validates Entity invariants, block counts, uniqueness scopes, and `deleted` disjointness.
+/// Returns true when `records` are already sorted in ascending byte order by `block_id`.
+fn is_deleted_sorted(records: &[DeletedBlockRecord]) -> bool {
+    records.windows(2).all(|pair| match pair {
+        [left, right] => left.block_id.as_bytes() <= right.block_id.as_bytes(),
+        _ => true,
+    })
+}
+
+/// Appends `depth * indent_width` ASCII spaces using static slice copies.
+fn push_indent(depth: usize, indent_width: usize, output: &mut String) {
+    let total_spaces = depth.saturating_mul(indent_width);
+    if let Some(slice) = INDENT_SPACES.get(..total_spaces) {
+        output.push_str(slice);
+        return;
+    }
+    let mut remaining = total_spaces;
+    while remaining > 0 {
+        let chunk_length = remaining.min(INDENT_SPACES.len());
+        if let Some(slice) = INDENT_SPACES.get(..chunk_length) {
+            output.push_str(slice);
+        }
+        remaining -= chunk_length;
+    }
+}
+
+/// Returns the exact UTF-8 byte length of a formatted [`NomUtcTimestamp`].
+fn timestamp_byte_len(timestamp: NomUtcTimestamp) -> usize {
+    if timestamp.year <= 9_999
+        && timestamp.month <= 99
+        && timestamp.day <= 99
+        && timestamp.hour <= 99
+        && timestamp.minute <= 99
+        && timestamp.second <= 99
+    {
+        return NOM_UTC_TIMESTAMP_LEN;
+    }
+    timestamp.format_rfc3339_utc().len()
+}
+
+/// Validates one lexical argument token against `NOM-LEX-001`, `NOM-LEX-003`, and `MAX_TOKEN_BYTES`,
+/// returning its exact serialized byte length.
+fn validate_argument(argument: &ArgumentToken) -> Result<usize, NomBaseError> {
+    match argument {
+        ArgumentToken::BareWord(raw) => {
+            if raw.len() > MAX_TOKEN_BYTES {
+                return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+            }
+            if !model::is_valid_bare_word(raw) {
+                return Err(NomBaseError::at_origin(NomBaseErrorCode::UnexpectedToken));
+            }
+            Ok(raw.len())
+        }
+        ArgumentToken::QuotedString(text) => {
+            let mut raw_token_bytes: usize = 2;
+            for scalar in text.chars() {
+                if !matches!(scalar, '\n' | '\r' | '\t') && model::is_forbidden_nom_scalar(scalar) {
+                    return Err(NomBaseError::at_origin(NomBaseErrorCode::UnexpectedToken));
+                }
+                let escaped_length = match scalar {
+                    '"' | '\\' | '\n' | '\r' | '\t' => 2,
+                    other => other.len_utf8(),
+                };
+                raw_token_bytes = raw_token_bytes.saturating_add(escaped_length);
+                if raw_token_bytes > MAX_TOKEN_BYTES {
+                    return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+                }
+            }
+            Ok(raw_token_bytes)
+        }
+    }
+}
+
+/// Validates `<block_id>` length (`LimitExceeded`) and safe-ASCII charset (`InvalidIdentifier`).
+fn validate_block_id(block_id: &str) -> Result<(), NomBaseError> {
+    if block_id.len() > MAX_IDENTIFIER_LENGTH {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+    if !nom_id::is_valid_block_id(block_id) {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidIdentifier));
+    }
+    Ok(())
+}
+
+/// Validates a Top-Level Block (`body_depth == 2`) or Nested Sub-Block (`body_depth` `3..=8`),
+/// returning its exact serialized byte length.
+///
+/// Callers must validate `block.id` before invoking this function so `<block_id>` is validated once.
+fn validate_block_tree(
+    block: &BlockNode,
+    body_depth: usize,
+    indent_width: usize,
+    total_blocks: &mut usize,
+) -> Result<usize, NomBaseError> {
+    if body_depth > MAX_NESTING_DEPTH || *total_blocks >= MAX_BLOCKS_PER_FILE {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+    *total_blocks += 1;
+
+    validate_directive_name(&block.directive)?;
+    let expected_modified = body_depth == 2;
+    if block.modified.is_some() != expected_modified {
+        return Err(NomBaseError::at_origin(
+            NomBaseErrorCode::InvalidBlockHeader,
+        ));
+    }
+    if block.children.len() > MAX_STMTS_PER_BLOCK {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+
+    let header_depth = body_depth - 1;
+    let header_indent = header_depth.saturating_mul(indent_width);
+    let modified_bytes = block.modified.map_or(0, |modified| {
+        1_usize.saturating_add(timestamp_byte_len(modified))
+    });
+    let mut exact_bytes = header_indent
+        .saturating_add(block.directive.len())
+        .saturating_add(1)
+        .saturating_add(block.id.len())
+        .saturating_add(modified_bytes)
+        .saturating_add(3);
+
+    let mut child_ids = BTreeSet::new();
+    for member in &block.children {
+        match member {
+            BlockMember::Field(field) => {
+                let field_bytes = validate_field(field, body_depth, indent_width)?;
+                exact_bytes = exact_bytes.saturating_add(field_bytes);
+            }
+            BlockMember::SubBlock(sub_block) => {
+                validate_block_id(&sub_block.id)?;
+                if !child_ids.insert(sub_block.id.as_str()) {
+                    return Err(NomBaseError::at_origin(
+                        NomBaseErrorCode::DuplicateIdentifier,
+                    ));
+                }
+                let child_bytes =
+                    validate_block_tree(sub_block, body_depth + 1, indent_width, total_blocks)?;
+                exact_bytes = exact_bytes.saturating_add(child_bytes);
+            }
+        }
+    }
+
+    exact_bytes = exact_bytes.saturating_add(header_indent).saturating_add(2);
+    Ok(exact_bytes)
+}
+
+/// Validates `deleted` count, `<block_id>` syntax, internal uniqueness, and disjointness from live
+/// blocks, returning the exact serialized byte length of the `deleted` block (`0` when empty).
+fn validate_deleted_records(
+    deleted: &[DeletedBlockRecord],
+    live_top_ids: &BTreeSet<&str>,
+    indent_width: usize,
+) -> Result<usize, NomBaseError> {
+    if deleted.is_empty() {
+        return Ok(0);
+    }
+    if deleted.len() > MAX_DELETED_RECORDS {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+
+    let mut exact_bytes = DELETED_BLOCK_HEADER.len();
+    let mut seen = BTreeSet::new();
+    for record in deleted {
+        validate_block_id(&record.block_id)?;
+        if live_top_ids.contains(record.block_id.as_str()) || !seen.insert(record.block_id.as_str())
+        {
+            return Err(NomBaseError::at_origin(
+                NomBaseErrorCode::DuplicateIdentifier,
+            ));
+        }
+        let line_bytes = indent_width
+            .saturating_add(6)
+            .saturating_add(record.block_id.len())
+            .saturating_add(1)
+            .saturating_add(timestamp_byte_len(record.deleted_at))
+            .saturating_add(1);
+        exact_bytes = exact_bytes.saturating_add(line_bytes);
+    }
+
+    Ok(exact_bytes.saturating_add(2))
+}
+
+/// Validates `<directive_name>` length (`LimitExceeded`) and character set (`InvalidDirectiveName`).
+fn validate_directive_name(name: &str) -> Result<(), NomBaseError> {
+    if name.len() > MAX_IDENTIFIER_LENGTH {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+    if !nom_id::is_valid_directive_name(name) {
+        return Err(NomBaseError::at_origin(
+            NomBaseErrorCode::InvalidDirectiveName,
+        ));
+    }
+    Ok(())
+}
+
+/// Validates Entity invariants, block counts, uniqueness scopes, and `deleted` disjointness,
+/// returning the exact total serialized file length in UTF-8 bytes.
 fn validate_entity(
     entity: &EntityNode,
     deleted: &[DeletedBlockRecord],
-) -> Result<(), NomBaseError> {
+    indent_width: usize,
+) -> Result<usize, NomBaseError> {
     validate_directive_name(&entity.directive)?;
     if entity.directive == "deleted" {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidStructure));
     }
-    if !is_valid_entity_id(&entity.id) {
+    if !nom_id::is_valid_entity_id(&entity.id) {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidIdentifier));
     }
-    if entity.fields.len() + entity.blocks.len() > MAX_STMTS_PER_BLOCK {
+    if entity.fields.len().saturating_add(entity.blocks.len()) > MAX_STMTS_PER_BLOCK {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
+
+    let mut exact_bytes = NOM_FILE_HEADER
+        .len()
+        .saturating_add(entity.directive.len())
+        .saturating_add(1)
+        .saturating_add(entity.id.len())
+        .saturating_add(1)
+        .saturating_add(timestamp_byte_len(entity.modified))
+        .saturating_add(3);
+
+    let mut emitted_previous = false;
     for field in &entity.fields {
-        validate_field(field)?;
+        let field_bytes = validate_field(field, 1, indent_width)?;
+        exact_bytes = exact_bytes.saturating_add(field_bytes);
+        emitted_previous = true;
     }
 
     let mut total_blocks: usize = 0;
@@ -77,76 +334,25 @@ fn validate_entity(
                 NomBaseErrorCode::InvalidBlockHeader,
             ));
         }
-        validate_block_tree(block, 2, &mut total_blocks)?;
-    }
-
-    validate_deleted_records(deleted, &top_ids)
-}
-
-/// Validates a Top-Level Block (`body_depth == 2`) or Nested Sub-Block (`body_depth` `3..=8`).
-fn validate_block_tree(
-    block: &BlockNode,
-    body_depth: usize,
-    total_blocks: &mut usize,
-) -> Result<(), NomBaseError> {
-    if body_depth > MAX_NESTING_DEPTH || *total_blocks >= MAX_BLOCKS_PER_FILE {
-        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
-    }
-    *total_blocks += 1;
-
-    validate_directive_name(&block.directive)?;
-    validate_block_id(&block.id)?;
-    let expected_modified = body_depth == 2;
-    if block.modified.is_some() != expected_modified {
-        return Err(NomBaseError::at_origin(
-            NomBaseErrorCode::InvalidBlockHeader,
-        ));
-    }
-    if block.children.len() > MAX_STMTS_PER_BLOCK {
-        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
-    }
-
-    let mut child_ids = BTreeSet::new();
-    for member in &block.children {
-        match member {
-            BlockMember::Field(field) => validate_field(field)?,
-            BlockMember::SubBlock(sub_block) => {
-                validate_block_id(&sub_block.id)?;
-                if !child_ids.insert(sub_block.id.as_str()) {
-                    return Err(NomBaseError::at_origin(
-                        NomBaseErrorCode::DuplicateIdentifier,
-                    ));
-                }
-                validate_block_tree(sub_block, body_depth + 1, total_blocks)?;
-            }
+        if emitted_previous {
+            exact_bytes = exact_bytes.saturating_add(1);
         }
+        let block_bytes = validate_block_tree(block, 2, indent_width, &mut total_blocks)?;
+        exact_bytes = exact_bytes.saturating_add(block_bytes);
+        emitted_previous = true;
     }
-    Ok(())
+
+    exact_bytes = exact_bytes.saturating_add(2);
+    let deleted_bytes = validate_deleted_records(deleted, &top_ids, indent_width)?;
+    Ok(exact_bytes.saturating_add(deleted_bytes))
 }
 
-/// Validates `deleted` count, `<block_id>` syntax, internal uniqueness, and disjointness from live blocks.
-fn validate_deleted_records(
-    deleted: &[DeletedBlockRecord],
-    live_top_ids: &BTreeSet<&str>,
-) -> Result<(), NomBaseError> {
-    if deleted.len() > MAX_DELETED_RECORDS {
-        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
-    }
-    let mut seen = BTreeSet::new();
-    for record in deleted {
-        validate_block_id(&record.block_id)?;
-        if live_top_ids.contains(record.block_id.as_str()) || !seen.insert(record.block_id.as_str())
-        {
-            return Err(NomBaseError::at_origin(
-                NomBaseErrorCode::DuplicateIdentifier,
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Validates a Field directive name and its non-empty argument tokens.
-fn validate_field(field: &FieldNode) -> Result<(), NomBaseError> {
+/// Validates a Field directive name and its non-empty argument tokens, returning exact line bytes.
+fn validate_field(
+    field: &FieldNode,
+    depth: usize,
+    indent_width: usize,
+) -> Result<usize, NomBaseError> {
     validate_directive_name(&field.name)?;
     if field.arguments.is_empty() {
         return Err(NomBaseError::at_origin(
@@ -156,98 +362,28 @@ fn validate_field(field: &FieldNode) -> Result<(), NomBaseError> {
     if field.arguments.len() > MAX_ARGS_PER_STMT {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
+    let mut line_bytes = depth
+        .saturating_mul(indent_width)
+        .saturating_add(field.name.len())
+        .saturating_add(1);
     for argument in &field.arguments {
-        validate_argument(argument)?;
+        let argument_bytes = validate_argument(argument)?;
+        line_bytes = line_bytes.saturating_add(1).saturating_add(argument_bytes);
     }
-    Ok(())
+    Ok(line_bytes)
 }
 
-/// Validates one lexical argument token against `NOM-LEX-001`, `NOM-LEX-003`, and `MAX_TOKEN_BYTES`.
-fn validate_argument(argument: &ArgumentToken) -> Result<(), NomBaseError> {
+/// Emits a single `BareWord` or escaped `QuotedString` token (`NOM-SER-002`).
+fn write_argument(argument: &ArgumentToken, output: &mut String) {
     match argument {
-        ArgumentToken::BareWord(raw) => {
-            if raw.len() > MAX_TOKEN_BYTES {
-                return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
-            }
-            if !is_valid_bare_word(raw) {
-                return Err(NomBaseError::at_origin(NomBaseErrorCode::UnexpectedToken));
-            }
-            Ok(())
-        }
-        ArgumentToken::QuotedString(text) => {
-            let mut raw_token_bytes: usize = 2;
-            for scalar in text.chars() {
-                if !matches!(scalar, '\n' | '\r' | '\t') && is_forbidden_nom_scalar(scalar) {
-                    return Err(NomBaseError::at_origin(NomBaseErrorCode::UnexpectedToken));
-                }
-                let escaped_len = match scalar {
-                    '"' | '\\' | '\n' | '\r' | '\t' => 2,
-                    other => other.len_utf8(),
-                };
-                raw_token_bytes = raw_token_bytes.saturating_add(escaped_len);
-                if raw_token_bytes > MAX_TOKEN_BYTES {
-                    return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
-                }
-            }
-            Ok(())
-        }
+        ArgumentToken::BareWord(raw) => output.push_str(raw),
+        ArgumentToken::QuotedString(text) => write_quoted_string(text, output),
     }
-}
-
-/// Validates `<directive_name>` length (`LimitExceeded`) and character set (`InvalidDirectiveName`).
-fn validate_directive_name(name: &str) -> Result<(), NomBaseError> {
-    if name.len() > MAX_IDENTIFIER_LENGTH {
-        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
-    }
-    if !is_valid_directive_name(name) {
-        return Err(NomBaseError::at_origin(
-            NomBaseErrorCode::InvalidDirectiveName,
-        ));
-    }
-    Ok(())
-}
-
-/// Validates `<block_id>` length (`LimitExceeded`) and safe-ASCII charset (`InvalidIdentifier`).
-fn validate_block_id(block_id: &str) -> Result<(), NomBaseError> {
-    if block_id.len() > MAX_IDENTIFIER_LENGTH {
-        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
-    }
-    if !is_valid_block_id(block_id) {
-        return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidIdentifier));
-    }
-    Ok(())
-}
-
-/// Emits the root Entity block following `NOM-SER-002`.
-fn write_entity(entity: &EntityNode, output: &mut String) -> Result<(), NomBaseError> {
-    let _ = writeln!(
-        output,
-        "{} {} {} {{",
-        entity.directive, entity.id, entity.modified
-    );
-    let mut emitted_previous = false;
-    for field in &entity.fields {
-        write_field(field, 1, output)?;
-        emitted_previous = true;
-    }
-    for block in &entity.blocks {
-        if emitted_previous {
-            output.push('\n');
-        }
-        write_block(block, 1, output)?;
-        emitted_previous = true;
-    }
-    output.push_str("}\n");
-    check_output_limit(output)
 }
 
 /// Emits a Top-Level Block (`header_depth == 1`) or Nested Sub-Block (`header_depth` `2..=7`).
-fn write_block(
-    block: &BlockNode,
-    header_depth: usize,
-    output: &mut String,
-) -> Result<(), NomBaseError> {
-    push_indent(header_depth, output);
+fn write_block(block: &BlockNode, header_depth: usize, indent_width: usize, output: &mut String) {
+    push_indent(header_depth, indent_width, output);
     if let Some(modified) = block.modified {
         let _ = writeln!(output, "{} {} {} {{", block.directive, block.id, modified);
     } else {
@@ -256,89 +392,97 @@ fn write_block(
 
     for member in &block.children {
         match member {
-            BlockMember::Field(field) => write_field(field, header_depth + 1, output)?,
+            BlockMember::Field(field) => write_field(field, header_depth + 1, indent_width, output),
             BlockMember::SubBlock(sub_block) => {
-                write_block(sub_block, header_depth + 1, output)?;
+                write_block(sub_block, header_depth + 1, indent_width, output);
             }
         }
     }
 
-    push_indent(header_depth, output);
+    push_indent(header_depth, indent_width, output);
     output.push_str("}\n");
-    check_output_limit(output)
+}
+
+/// Emits the non-empty trailing `deleted` block in the caller-supplied sorted order.
+fn write_deleted_block<'a>(
+    records: impl IntoIterator<Item = &'a DeletedBlockRecord>,
+    indent_width: usize,
+    output: &mut String,
+) {
+    output.push_str(DELETED_BLOCK_HEADER);
+    for record in records {
+        push_indent(1, indent_width, output);
+        let _ = writeln!(output, "block {} {}", record.block_id, record.deleted_at);
+    }
+    output.push_str("}\n");
+}
+
+/// Emits the root Entity block following `NOM-SER-002`.
+fn write_entity(entity: &EntityNode, indent_width: usize, output: &mut String) {
+    let _ = writeln!(
+        output,
+        "{} {} {} {{",
+        entity.directive, entity.id, entity.modified
+    );
+    let mut emitted_previous = false;
+    for field in &entity.fields {
+        write_field(field, 1, indent_width, output);
+        emitted_previous = true;
+    }
+    for block in &entity.blocks {
+        if emitted_previous {
+            output.push('\n');
+        }
+        write_block(block, 1, indent_width, output);
+        emitted_previous = true;
+    }
+    output.push_str("}\n");
 }
 
 /// Emits one canonical Field statement at `depth`.
-fn write_field(field: &FieldNode, depth: usize, output: &mut String) -> Result<(), NomBaseError> {
-    push_indent(depth, output);
+fn write_field(field: &FieldNode, depth: usize, indent_width: usize, output: &mut String) {
+    push_indent(depth, indent_width, output);
     output.push_str(&field.name);
     for argument in &field.arguments {
         output.push(' ');
         write_argument(argument, output);
     }
     output.push('\n');
-    check_output_limit(output)
 }
 
-/// Emits a single `BareWord` or escaped `QuotedString` token (`NOM-SER-002`).
-fn write_argument(argument: &ArgumentToken, output: &mut String) {
-    match argument {
-        ArgumentToken::BareWord(raw) => output.push_str(raw),
-        ArgumentToken::QuotedString(text) => {
-            output.push('"');
-            for scalar in text.chars() {
-                match scalar {
-                    '"' => output.push_str("\\\""),
-                    '\\' => output.push_str("\\\\"),
-                    '\n' => output.push_str("\\n"),
-                    '\r' => output.push_str("\\r"),
-                    '\t' => output.push_str("\\t"),
-                    other => output.push(other),
-                }
+/// Emits an escaped double-quoted string by bulk-slicing escape-free runs (`NOM-SER-002`).
+fn write_quoted_string(text: &str, output: &mut String) {
+    output.push('"');
+    let mut chunk_start: usize = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        let escaped = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            _ => continue,
+        };
+        if chunk_start < index {
+            if let Some(clean_slice) = text.get(chunk_start..index) {
+                output.push_str(clean_slice);
             }
-            output.push('"');
         }
+        output.push_str(escaped);
+        chunk_start = index + 1;
     }
-}
-
-/// Emits the non-empty trailing `deleted` block sorted by ascending `<block_id>`.
-fn write_deleted_block(
-    sorted_records: &[&DeletedBlockRecord],
-    output: &mut String,
-) -> Result<(), NomBaseError> {
-    output.push_str("\ndeleted {\n");
-    for record in sorted_records {
-        let _ = writeln!(
-            output,
-            "    block {} {}",
-            record.block_id, record.deleted_at
-        );
+    if let Some(tail) = text.get(chunk_start..) {
+        output.push_str(tail);
     }
-    output.push_str("}\n");
-    check_output_limit(output)
-}
-
-/// Appends `4 * depth` ASCII spaces for canonical indentation (`NOM-SER-002`).
-fn push_indent(depth: usize, output: &mut String) {
-    for _ in 0..depth {
-        output.push_str("    ");
-    }
-}
-
-/// Fails immediately if serialized output exceeds `MAX_FILE_BYTES`.
-fn check_output_limit(output: &str) -> Result<(), NomBaseError> {
-    if output.len() > MAX_FILE_BYTES {
-        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
-    }
-    Ok(())
+    output.push('"');
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::nom_base::parser;
     use crate::NomUtcTimestamp;
 
     use super::*;
-    use crate::nom_base::parser::parse_nom_base_str;
 
     #[test]
     fn serializer_validates_in_memory_models_and_omits_empty_deleted() {
@@ -366,10 +510,13 @@ mod tests {
             rendered,
             "NOM 1.0.0\n\nconfig 4kM9pQr2Tx 2026-12-05T12:00:00Z {\n    config_spec 0.8.0\n}\n"
         );
-        assert_eq!(parse_nom_base_str(&rendered).expect("reparse"), file);
+        assert_eq!(
+            parser::parse_nom_base_str(&rendered).expect("reparse"),
+            file
+        );
 
-        let mut bad_nested_ts = file.clone();
-        bad_nested_ts.entity.blocks.push(BlockNode {
+        let mut bad_nested_timestamp = file.clone();
+        bad_nested_timestamp.entity.blocks.push(BlockNode {
             children: vec![BlockMember::SubBlock(BlockNode {
                 children: Vec::new(),
                 directive: "sub".to_owned(),
@@ -383,7 +530,7 @@ mod tests {
             span: None,
         });
         assert_eq!(
-            serialize_nom_base(&bad_nested_ts)
+            serialize_nom_base(&bad_nested_timestamp)
                 .expect_err("sub-block timestamp forbidden")
                 .code,
             NomBaseErrorCode::InvalidBlockHeader
@@ -395,6 +542,128 @@ mod tests {
         assert_eq!(
             serialize_nom_base(&bad_escape_overflow)
                 .expect_err("escaped token exceeds MAX_TOKEN_BYTES")
+                .code,
+            NomBaseErrorCode::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn serialize_nom_base_with_indent_supports_custom_widths_clamping_escapes_and_deleted() {
+        let timestamp = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid ts");
+        let file = FileNode {
+            deleted: vec![
+                DeletedBlockRecord {
+                    block_id: "z-old".to_owned(),
+                    deleted_at: timestamp,
+                },
+                DeletedBlockRecord {
+                    block_id: "a-old".to_owned(),
+                    deleted_at: timestamp,
+                },
+            ],
+            entity: EntityNode {
+                blocks: vec![BlockNode {
+                    children: vec![
+                        BlockMember::Field(FieldNode {
+                            argument_spans: Vec::new(),
+                            arguments: vec![ArgumentToken::QuotedString(
+                                "Übersicht \"a\\b\"\nline\t2\r".to_owned(),
+                            )],
+                            name: "text".to_owned(),
+                            span: None,
+                        }),
+                        BlockMember::SubBlock(BlockNode {
+                            children: vec![BlockMember::Field(FieldNode {
+                                argument_spans: Vec::new(),
+                                arguments: vec![ArgumentToken::QuotedString(
+                                    "plain clean UTF-8 日本語".to_owned(),
+                                )],
+                                name: "note".to_owned(),
+                                span: None,
+                            })],
+                            directive: "child".to_owned(),
+                            id: "sub1".to_owned(),
+                            modified: None,
+                            span: None,
+                        }),
+                    ],
+                    directive: "section".to_owned(),
+                    id: "blk1".to_owned(),
+                    modified: Some(timestamp),
+                    span: None,
+                }],
+                directive: "document".to_owned(),
+                fields: vec![FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("0.1.0".to_owned())],
+                    name: "schema".to_owned(),
+                    span: None,
+                }],
+                id: "8jKaCdOkD2".to_owned(),
+                modified: timestamp,
+                span: None,
+            },
+            nom_version: NOM_BASE_VERSION.to_owned(),
+        };
+
+        let two_space = serialize_nom_base_with_indent(&file, 2).expect("2-space serialize");
+        let expected_two_space = concat!(
+            "NOM 1.0.0\n\n",
+            "document 8jKaCdOkD2 2026-12-05T12:00:00Z {\n",
+            "  schema 0.1.0\n\n",
+            "  section blk1 2026-12-05T12:00:00Z {\n",
+            "    text \"Übersicht \\\"a\\\\b\\\"\\nline\\t2\\r\"\n",
+            "    child sub1 {\n",
+            "      note \"plain clean UTF-8 日本語\"\n",
+            "    }\n",
+            "  }\n",
+            "}\n\n",
+            "deleted {\n",
+            "  block a-old 2026-12-05T12:00:00Z\n",
+            "  block z-old 2026-12-05T12:00:00Z\n",
+            "}\n",
+        );
+        assert_eq!(two_space, expected_two_space);
+
+        let reparsed = parser::parse_nom_base_str(&two_space).expect("reparse 2-space");
+        assert_eq!(
+            serialize_nom_base(&reparsed).expect("default 4-space"),
+            serialize_nom_base_with_indent(&reparsed, 4).expect("explicit 4-space")
+        );
+
+        let clamped_low = serialize_nom_base_with_indent(&reparsed, 0).expect("clamp 0 -> 1");
+        assert!(clamped_low.contains("\n schema 0.1.0\n"));
+        let clamped_high = serialize_nom_base_with_indent(&reparsed, 99).expect("clamp 99 -> 8");
+        assert!(clamped_high.contains("\n        schema 0.1.0\n"));
+    }
+
+    #[test]
+    fn serializer_rejects_oversized_file_before_allocation() {
+        let timestamp = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid ts");
+        let chunk = "a".repeat(MAX_TOKEN_BYTES - 2);
+        let fields: Vec<FieldNode> = (0..70)
+            .map(|_| FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::QuotedString(chunk.clone())],
+                name: "payload".to_owned(),
+                span: None,
+            })
+            .collect();
+        let oversized = FileNode {
+            deleted: Vec::new(),
+            entity: EntityNode {
+                blocks: Vec::new(),
+                directive: "document".to_owned(),
+                fields,
+                id: "8jKaCdOkD2".to_owned(),
+                modified: timestamp,
+                span: None,
+            },
+            nom_version: NOM_BASE_VERSION.to_owned(),
+        };
+        assert_eq!(
+            serialize_nom_base(&oversized)
+                .expect_err("file > MAX_FILE_BYTES must fail")
                 .code,
             NomBaseErrorCode::LimitExceeded
         );

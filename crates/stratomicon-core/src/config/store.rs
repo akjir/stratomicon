@@ -5,10 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use stratomicon_library::NomUtcTimestamp;
+
+use crate::error::CoreError;
+use crate::storage::fs_util::write_utf8_atomically;
 
 use super::codec::{looks_like_nom_base_file, StoredConfigFile};
 use super::legacy_migration::parse_config_nom as parse_legacy_config_nom;
@@ -16,8 +19,6 @@ use super::types::{
     ConfigDocument, ConfigScope, ConfigSnapshot, ConfigTier, ConfigValue, StoredPluginPolicy,
     StoredVaultRecord, CONFIG_FILE_NAME, MAX_CONFIG_FILE_BYTES,
 };
-use crate::error::CoreError;
-use crate::storage::fs_util::write_utf8_atomically;
 
 /// Internal `CoreApi` coordinator combining `NOM Base 1.0.0` [`StoredConfigFile`], resolved
 /// [`ConfigDocument`], and optional atomic disk persistence.
@@ -39,6 +40,38 @@ impl ConfigStore {
             document,
             stored,
         }
+    }
+
+    /// Applies a batch of set/remove mutations to `scope` with one clone, one serialization,
+    /// one atomic disk write, and one [`ConfigDocument`] rebuild.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation, quota enforcement, bounds, or persistence fail,
+    /// leaving prior in-memory and on-disk state intact.
+    pub(crate) fn apply_plugin_mutations(
+        &mut self,
+        scope: &ConfigScope,
+        mutations: &[(String, Option<ConfigValue>)],
+        enforce_external_quota: bool,
+    ) -> Result<(), CoreError> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        let mut candidate = self.stored.clone();
+        let now = NomUtcTimestamp::now();
+        for (key, value_option) in mutations {
+            match value_option {
+                Some(value) => candidate.set_option(scope, key, value.clone(), false, now)?,
+                None => {
+                    let _ = candidate.remove_option(scope, key, now)?;
+                }
+            }
+        }
+        if enforce_external_quota {
+            candidate.enforce_quota_for_scope(scope)?;
+        }
+        self.commit_stored_quiet(candidate)
     }
 
     /// Attaches a vault-local `config.nom` path only when no explicit path has been configured yet.
@@ -68,25 +101,16 @@ impl ConfigStore {
     /// Returns [`CoreError`] when path validation, reading, parsing, or atomic saving fails.
     pub(crate) fn configure_path(&mut self, path: &Path) -> Result<ConfigSnapshot, CoreError> {
         validate_config_file_path(path)?;
-        let loaded = if path.exists() {
-            let bytes = read_bounded_config_bytes(path)?;
-            if looks_like_nom_base_file(&bytes) {
-                StoredConfigFile::parse_strict_bytes(&bytes, Some(ConfigTier::Device))?
-            } else {
-                let raw_legacy = String::from_utf8(bytes)
-                    .map_err(|_| CoreError::ConfigInvalidValue { line: 1 })?;
-                let legacy_doc = parse_legacy_config_nom(&raw_legacy)?;
-                let migrated =
-                    StoredConfigFile::from_legacy_document(&legacy_doc, NomUtcTimestamp::now())?;
-                let canonical = migrated.to_canonical_nom()?;
+        let loaded = match read_bounded_config_bytes(path) {
+            Ok(bytes) => load_or_migrate_config_bytes(path, bytes)?,
+            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                let initial =
+                    StoredConfigFile::new_minimal(ConfigTier::Device, NomUtcTimestamp::now());
+                let canonical = initial.to_canonical_nom()?;
                 write_config_atomically(path, &canonical)?;
-                migrated
+                initial
             }
-        } else {
-            let initial = StoredConfigFile::new_minimal(ConfigTier::Device, NomUtcTimestamp::now());
-            let canonical = initial.to_canonical_nom()?;
-            write_config_atomically(path, &canonical)?;
-            initial
+            Err(error) => return Err(error),
         };
 
         self.document = loaded.to_effective_document();
@@ -143,11 +167,11 @@ impl ConfigStore {
     /// Returns [`CoreError`] when validation, bounds, or disk persistence fails.
     pub(crate) fn set_file_handler(
         &mut self,
-        ext_key: &str,
+        extension_key: &str,
         override_spec: Option<(&str, Option<&str>)>,
     ) -> Result<ConfigSnapshot, CoreError> {
         let mut candidate = self.stored.clone();
-        candidate.set_file_handler(ext_key, override_spec, NomUtcTimestamp::now())?;
+        candidate.set_file_handler(extension_key, override_spec, NomUtcTimestamp::now())?;
         self.commit_stored(candidate)
     }
 
@@ -177,28 +201,25 @@ impl ConfigStore {
         value: ConfigValue,
         enforce_external_quota: bool,
     ) -> Result<ConfigSnapshot, CoreError> {
-        let mut candidate = self.stored.clone();
-        candidate.set_option(
+        self.apply_plugin_mutations(
             scope,
-            key,
-            value,
+            &[(key.to_owned(), Some(value))],
             enforce_external_quota,
-            NomUtcTimestamp::now(),
         )?;
-        self.commit_stored(candidate)
+        Ok(self.snapshot())
     }
 
-    /// Persists the structured `plugins` section (`plugin <id>` sub-blocks) atomically.
+    /// Persists the structured `plugins` section atomically without cloning a [`ConfigSnapshot`].
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when validation, bounds, or disk persistence fails.
-    pub(crate) fn set_plugin_policies(
+    pub(crate) fn set_plugin_policies_quiet(
         &mut self,
         allow_external: bool,
         wasm_enabled: bool,
         policies: &BTreeMap<String, StoredPluginPolicy>,
-    ) -> Result<ConfigSnapshot, CoreError> {
+    ) -> Result<(), CoreError> {
         let mut candidate = self.stored.clone();
         candidate.set_plugin_policies(
             allow_external,
@@ -206,7 +227,7 @@ impl ConfigStore {
             policies,
             NomUtcTimestamp::now(),
         )?;
-        self.commit_stored(candidate)
+        self.commit_stored_quiet(candidate)
     }
 
     /// Persists the ordered `vaults` section (`vault <10-char Base62>` sub-blocks) atomically.
@@ -247,14 +268,9 @@ impl ConfigStore {
         &self.stored
     }
 
-    /// Persists `candidate` atomically when a disk path is attached, then commits in-memory state.
+    /// Persists `candidate` atomically when a disk path is attached and returns a full [`ConfigSnapshot`].
     fn commit_stored(&mut self, candidate: StoredConfigFile) -> Result<ConfigSnapshot, CoreError> {
-        let raw_nom = candidate.to_canonical_nom()?;
-        if let Some(path) = self.config_path.as_deref() {
-            write_config_atomically(path, &raw_nom)?;
-        }
-        self.document = candidate.to_effective_document();
-        self.stored = candidate;
+        let raw_nom = self.commit_stored_inner(candidate)?;
         Ok(ConfigSnapshot {
             config_path: self
                 .config_path
@@ -264,21 +280,77 @@ impl ConfigStore {
             raw_nom,
         })
     }
+
+    /// Serializes, persists atomically, and updates in-memory state, returning canonical `NOM 1.0.0` text.
+    fn commit_stored_inner(&mut self, candidate: StoredConfigFile) -> Result<String, CoreError> {
+        let raw_nom = candidate.to_canonical_nom()?;
+        if let Some(path) = self.config_path.as_deref() {
+            write_config_atomically(path, &raw_nom)?;
+        }
+        self.document = candidate.to_effective_document();
+        self.stored = candidate;
+        Ok(raw_nom)
+    }
+
+    /// Persists `candidate` atomically and commits in-memory state without cloning a [`ConfigSnapshot`].
+    fn commit_stored_quiet(&mut self, candidate: StoredConfigFile) -> Result<(), CoreError> {
+        let _ = self.commit_stored_inner(candidate)?;
+        Ok(())
+    }
 }
 
-/// Reads raw `config.nom` bytes under [`MAX_CONFIG_FILE_BYTES`] without unbounded allocation.
+impl Default for ConfigStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Parses existing `STRAT-CONFIG 0.8.0` bytes or migrates legacy pre-1.0 bytes atomically on disk.
+fn load_or_migrate_config_bytes(
+    path: &Path,
+    bytes: Vec<u8>,
+) -> Result<StoredConfigFile, CoreError> {
+    if looks_like_nom_base_file(&bytes) {
+        return StoredConfigFile::parse_strict_bytes(&bytes, Some(ConfigTier::Device));
+    }
+    let raw_legacy =
+        String::from_utf8(bytes).map_err(|_| CoreError::ConfigInvalidValue { line: 1 })?;
+    let legacy_document = parse_legacy_config_nom(&raw_legacy)?;
+    let migrated =
+        StoredConfigFile::from_legacy_document(&legacy_document, NomUtcTimestamp::now())?;
+    let canonical = migrated.to_canonical_nom()?;
+    write_config_atomically(path, &canonical)?;
+    Ok(migrated)
+}
+
+/// Reads raw `config.nom` bytes under [`MAX_CONFIG_FILE_BYTES`], rejecting symlinks and non-files.
 fn read_bounded_config_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
-    let metadata = fs::metadata(path)?;
-    let file_size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-    if file_size > MAX_CONFIG_FILE_BYTES {
+    let link_metadata = fs::symlink_metadata(path)?;
+    if link_metadata.file_type().is_symlink() || !link_metadata.file_type().is_file() {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    let pre_open_size = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
+    if pre_open_size > MAX_CONFIG_FILE_BYTES {
         return Err(CoreError::ConfigFileTooLarge {
-            length: file_size,
+            length: pre_open_size,
             max_length: MAX_CONFIG_FILE_BYTES,
         });
     }
 
     let mut file = File::open(path)?;
-    let mut bytes = Vec::with_capacity(file_size);
+    let open_metadata = file.metadata()?;
+    if !open_metadata.is_file() {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
+    if open_length > MAX_CONFIG_FILE_BYTES {
+        return Err(CoreError::ConfigFileTooLarge {
+            length: open_length,
+            max_length: MAX_CONFIG_FILE_BYTES,
+        });
+    }
+
+    let mut bytes = Vec::with_capacity(open_length);
     file.by_ref()
         .take((MAX_CONFIG_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -327,22 +399,29 @@ mod tests {
 
     use stratomicon_library::is_valid_entity_id;
 
-    use super::super::types::{NomFormatOptions, DEFAULT_EDITOR_TAB_WIDTH, MAX_EDITOR_TAB_WIDTH};
+    use super::super::types::{
+        NomFormatOptions, DEFAULT_EDITOR_TAB_WIDTH, MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH,
+    };
+    use super::super::validation::MAX_PLUGIN_CONFIG_BYTES;
     use super::*;
 
-    #[test]
-    fn config_store_creates_loads_and_persists_atomic_strat_config_0_8_0() {
+    fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!(
-            "stratomicon-config-store-{}-{nanos}",
+        std::env::temp_dir().join(format!(
+            "stratomicon-{label}-{}-{nanos}",
             std::process::id()
-        ));
+        ))
+    }
+
+    #[test]
+    fn config_store_creates_loads_and_persists_atomic_strat_config_0_8_0() {
+        let temp_dir = unique_temp_dir("config-store");
         let config_path = temp_dir.join(CONFIG_FILE_NAME);
 
-        let mut store = ConfigStore::new();
+        let mut store = ConfigStore::default();
         let initial = store
             .configure_path(&config_path)
             .expect("initial config creation must succeed");
@@ -408,14 +487,7 @@ mod tests {
 
     #[test]
     fn config_store_migrates_legacy_pre_1_0_config_nom_on_load() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!(
-            "stratomicon-config-migrate-{}-{nanos}",
-            std::process::id()
-        ));
+        let temp_dir = unique_temp_dir("config-migrate");
         fs::create_dir_all(&temp_dir).expect("temp dir");
         let config_path = temp_dir.join(CONFIG_FILE_NAME);
 
@@ -469,27 +541,169 @@ mod tests {
     }
 
     #[test]
+    fn config_store_batches_plugin_mutations_atomically_and_enforces_quota() {
+        let temp_dir = unique_temp_dir("config-batch");
+        let config_path = temp_dir.join(CONFIG_FILE_NAME);
+        let mut store = ConfigStore::new();
+        let _ = store
+            .configure_path(&config_path)
+            .expect("initial config creation must succeed");
+
+        let plugin_scope = ConfigScope::plugin("sample").expect("plugin scope");
+        store
+            .apply_plugin_mutations(
+                &plugin_scope,
+                &[
+                    ("alpha".to_owned(), Some(ConfigValue::Integer(10))),
+                    ("beta".to_owned(), Some(ConfigValue::Bool(true))),
+                    (
+                        "gamma".to_owned(),
+                        Some(ConfigValue::String("ok".to_owned())),
+                    ),
+                ],
+                true,
+            )
+            .expect("batched mutations must persist");
+        assert_eq!(store.document().get_i64(&plugin_scope, "alpha"), Some(10));
+        assert_eq!(store.document().get_bool(&plugin_scope, "beta"), Some(true));
+        assert_eq!(store.document().get_str(&plugin_scope, "gamma"), Some("ok"));
+
+        // Invalid second mutation must roll back the entire batch atomically.
+        assert!(matches!(
+            store.apply_plugin_mutations(
+                &plugin_scope,
+                &[
+                    ("alpha".to_owned(), Some(ConfigValue::Integer(99))),
+                    ("INVALID KEY".to_owned(), Some(ConfigValue::Bool(false))),
+                ],
+                true,
+            ),
+            Err(CoreError::ConfigInvalidKey)
+        ));
+        assert_eq!(
+            store.document().get_i64(&plugin_scope, "alpha"),
+            Some(10),
+            "failed batch must not partially mutate state"
+        );
+
+        // Removing and updating together in one batch succeeds.
+        store
+            .apply_plugin_mutations(
+                &plugin_scope,
+                &[
+                    ("beta".to_owned(), None),
+                    ("alpha".to_owned(), Some(ConfigValue::Integer(42))),
+                ],
+                true,
+            )
+            .expect("remove + update batch must succeed");
+        assert_eq!(store.document().get_bool(&plugin_scope, "beta"), None);
+        assert_eq!(store.document().get_i64(&plugin_scope, "alpha"), Some(42));
+
+        // Exceeding external quota across batched values fails cleanly.
+        let chunk = "a".repeat(MAX_CONFIG_STRING_BYTES);
+        let overflow_batch = vec![
+            ("c0".to_owned(), Some(ConfigValue::String(chunk.clone()))),
+            ("c1".to_owned(), Some(ConfigValue::String(chunk.clone()))),
+            ("c2".to_owned(), Some(ConfigValue::String(chunk.clone()))),
+            ("c3".to_owned(), Some(ConfigValue::String(chunk.clone()))),
+            ("c4".to_owned(), Some(ConfigValue::String(chunk))),
+        ];
+        assert!(matches!(
+            store.apply_plugin_mutations(&plugin_scope, &overflow_batch, true),
+            Err(CoreError::ConfigValueTooLarge {
+                max_length: MAX_PLUGIN_CONFIG_BYTES,
+                ..
+            })
+        ));
+        assert_eq!(store.document().get_i64(&plugin_scope, "alpha"), Some(42));
+
+        // Quiet policy write updates in-memory and on-disk state.
+        let mut policies = BTreeMap::new();
+        policies.insert(
+            "sample".to_owned(),
+            StoredPluginPolicy {
+                enabled: Some(false),
+                ..StoredPluginPolicy::default()
+            },
+        );
+        store
+            .set_plugin_policies_quiet(true, false, &policies)
+            .expect("quiet policy update must succeed");
+        assert_eq!(
+            store
+                .document()
+                .get_module_bool("plugins", "allow_external"),
+            Some(true)
+        );
+        assert_eq!(
+            store.document().get_module_bool("plugins", "wasm_enabled"),
+            Some(false)
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn config_store_rejects_directories_and_symlinks_on_configure_path() {
+        let temp_dir = unique_temp_dir("config-hardened");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+
+        let mut store = ConfigStore::new();
+        assert!(matches!(
+            store.configure_path(&temp_dir),
+            Err(CoreError::InvalidVaultPathSegment)
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target_file = temp_dir.join("real.nom");
+            fs::write(&target_file, "NOM 1.0.0\n").expect("write target");
+            let live_link = temp_dir.join("live-link.nom");
+            symlink(&target_file, &live_link).expect("create live symlink");
+            assert!(matches!(
+                store.configure_path(&live_link),
+                Err(CoreError::InvalidVaultPathSegment)
+            ));
+
+            let dangling_link = temp_dir.join("dangling-link.nom");
+            symlink(temp_dir.join("nonexistent.nom"), &dangling_link)
+                .expect("create dangling symlink");
+            assert!(matches!(
+                store.configure_path(&dangling_link),
+                Err(CoreError::InvalidVaultPathSegment)
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     fn editor_format_options_defaults_and_clamps_invalid_tab_widths() {
-        let mut doc = ConfigDocument::with_defaults();
+        let mut document = ConfigDocument::with_defaults();
         let editor_scope = ConfigScope::module("editor").expect("editor scope");
         assert_eq!(
-            doc.editor_format_options(),
+            document.editor_format_options(),
             NomFormatOptions {
                 auto_format: true,
                 tab_width: 4,
             }
         );
 
-        doc.set(editor_scope.clone(), "tab_width", ConfigValue::Integer(2))
+        document
+            .set(editor_scope.clone(), "tab_width", ConfigValue::Integer(2))
             .expect("set tab_width=2");
-        doc.set(
-            editor_scope.clone(),
-            "auto_format",
-            ConfigValue::Bool(false),
-        )
-        .expect("set auto_format=false");
+        document
+            .set(
+                editor_scope.clone(),
+                "auto_format",
+                ConfigValue::Bool(false),
+            )
+            .expect("set auto_format=false");
         assert_eq!(
-            doc.editor_format_options(),
+            document.editor_format_options(),
             NomFormatOptions {
                 auto_format: false,
                 tab_width: 2,
@@ -497,20 +711,25 @@ mod tests {
         );
 
         for invalid_width in [0_i64, -4] {
-            doc.set(
-                editor_scope.clone(),
-                "tab_width",
-                ConfigValue::Integer(invalid_width),
-            )
-            .expect("set invalid non-positive width");
+            document
+                .set(
+                    editor_scope.clone(),
+                    "tab_width",
+                    ConfigValue::Integer(invalid_width),
+                )
+                .expect("set invalid non-positive width");
             assert_eq!(
-                doc.editor_format_options().tab_width,
+                document.editor_format_options().tab_width,
                 DEFAULT_EDITOR_TAB_WIDTH
             );
         }
 
-        doc.set(editor_scope, "tab_width", ConfigValue::Integer(64))
+        document
+            .set(editor_scope, "tab_width", ConfigValue::Integer(64))
             .expect("set large tab_width");
-        assert_eq!(doc.editor_format_options().tab_width, MAX_EDITOR_TAB_WIDTH);
+        assert_eq!(
+            document.editor_format_options().tab_width,
+            MAX_EDITOR_TAB_WIDTH
+        );
     }
 }

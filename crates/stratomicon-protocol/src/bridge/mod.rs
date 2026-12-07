@@ -18,59 +18,6 @@ use stratomicon_core::{
     CoreApi, CoreError, EventCallback, EventSubscriptionId, MutationSource, RuntimeMode,
 };
 
-/// Error returned when acquiring the shared [`CoreApi`] lock fails or a core operation errors.
-#[derive(Debug)]
-pub enum CoreBridgeError {
-    /// Domain error propagated from `stratomicon-core`.
-    Core(CoreError),
-    /// Shared [`CoreApi`] mutex was poisoned and cannot be locked.
-    StateUnavailable,
-}
-
-impl CoreBridgeError {
-    /// Returns a stable machine-readable error code safe to expose across transport boundaries.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::Core(error) => error.code(),
-            Self::StateUnavailable => "state_unavailable",
-        }
-    }
-
-    /// Returns a sanitized Sentence-case message safe to expose across transport boundaries.
-    #[must_use]
-    pub const fn public_message(&self) -> &'static str {
-        match self {
-            Self::Core(error) => error.public_message(),
-            Self::StateUnavailable => "Core runtime state is unavailable.",
-        }
-    }
-}
-
-impl Display for CoreBridgeError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        match self {
-            Self::Core(error) => Display::fmt(error, formatter),
-            Self::StateUnavailable => formatter.write_str("Core runtime state is unavailable."),
-        }
-    }
-}
-
-impl Error for CoreBridgeError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Core(error) => Some(error),
-            Self::StateUnavailable => None,
-        }
-    }
-}
-
-impl From<CoreError> for CoreBridgeError {
-    fn from(error: CoreError) -> Self {
-        Self::Core(error)
-    }
-}
-
 /// Shared transport-agnostic adapter delegating synchronized DTO operations to [`CoreApi`].
 #[derive(Clone)]
 pub struct CoreBridge {
@@ -137,6 +84,59 @@ impl CoreBridge {
     }
 }
 
+/// Error returned when acquiring the shared [`CoreApi`] lock fails or a core operation errors.
+#[derive(Debug)]
+pub enum CoreBridgeError {
+    /// Domain error propagated from `stratomicon-core`.
+    Core(CoreError),
+    /// Shared [`CoreApi`] mutex was poisoned and cannot be locked.
+    StateUnavailable,
+}
+
+impl CoreBridgeError {
+    /// Returns a stable machine-readable error code safe to expose across transport boundaries.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Core(error) => error.code(),
+            Self::StateUnavailable => "state_unavailable",
+        }
+    }
+
+    /// Returns a sanitized Sentence-case message safe to expose across transport boundaries.
+    #[must_use]
+    pub const fn public_message(&self) -> &'static str {
+        match self {
+            Self::Core(error) => error.public_message(),
+            Self::StateUnavailable => "Core runtime state is unavailable.",
+        }
+    }
+}
+
+impl Display for CoreBridgeError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::Core(error) => Display::fmt(error, formatter),
+            Self::StateUnavailable => formatter.write_str("Core runtime state is unavailable."),
+        }
+    }
+}
+
+impl Error for CoreBridgeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Core(error) => Some(error),
+            Self::StateUnavailable => None,
+        }
+    }
+}
+
+impl From<CoreError> for CoreBridgeError {
+    fn from(error: CoreError) -> Self {
+        Self::Core(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;
@@ -165,11 +165,11 @@ mod tests {
         });
         assert!(handle.join().is_err(), "poisoning thread must abort");
 
-        let err = bridge
+        let error = bridge
             .get_runtime_status()
             .expect_err("poisoned lock must fail");
-        assert!(matches!(err, CoreBridgeError::StateUnavailable));
-        assert!(err.source().is_none());
-        assert_eq!(err.to_string(), "Core runtime state is unavailable.");
+        assert!(matches!(error, CoreBridgeError::StateUnavailable));
+        assert!(error.source().is_none());
+        assert_eq!(error.to_string(), "Core runtime state is unavailable.");
     }
 }

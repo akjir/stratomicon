@@ -353,13 +353,14 @@ impl EventBus {
         self.next_seq.saturating_sub(1)
     }
 
-    /// Commits one domain event, stores it in the bounded ring buffer, and notifies all subscribers.
-    pub(crate) fn emit(
+    /// Commits one domain event, moves it directly into the bounded ring buffer without cloning,
+    /// and notifies all subscribers with a borrowed reference to the stored envelope.
+    pub(crate) fn emit_and_notify(
         &mut self,
         vault_epoch: u64,
         source: MutationSource,
         event: CoreEvent,
-    ) -> CoreEventEnvelope {
+    ) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let envelope = CoreEventEnvelope {
@@ -371,12 +372,13 @@ impl EventBus {
         if self.history.len() >= MAX_RETAINED_EVENTS {
             let _ = self.history.pop_front();
         }
-        self.history.push_back(envelope.clone());
+        self.history.push_back(envelope);
 
-        for subscriber in &self.subscribers {
-            (subscriber.callback)(&envelope);
+        if let Some(stored) = self.history.back() {
+            for subscriber in &self.subscribers {
+                (subscriber.callback)(stored);
+            }
         }
-        envelope
     }
 
     /// Replays all retained events with `seq > last_seq` or signals resynchronization when lagged.
@@ -407,11 +409,11 @@ impl EventBus {
         }
 
         let remaining = usize::try_from(current.saturating_sub(last_seq)).unwrap_or(0);
+        let skip = usize::try_from(last_seq.saturating_add(1).saturating_sub(oldest.seq))
+            .unwrap_or(self.history.len());
         let mut replayed = Vec::with_capacity(remaining.min(MAX_RETAINED_EVENTS));
-        for envelope in &self.history {
-            if envelope.seq > last_seq {
-                replayed.push(envelope.clone());
-            }
+        for envelope in self.history.iter().skip(skip) {
+            replayed.push(envelope.clone());
         }
         EventReplay::Events(replayed)
     }
@@ -632,7 +634,7 @@ mod tests {
         ));
 
         for _ in 0..MAX_RETAINED_EVENTS {
-            let _ = bus.emit(1, MutationSource::Core, CoreEvent::PluginsChanged);
+            bus.emit_and_notify(1, MutationSource::Core, CoreEvent::PluginsChanged);
         }
         assert_eq!(bus.current_seq(), MAX_RETAINED_EVENTS as u64);
         assert!(matches!(
@@ -640,7 +642,7 @@ mod tests {
             EventReplay::Events(ref list) if list.len() == MAX_RETAINED_EVENTS
         ));
 
-        let _ = bus.emit(1, MutationSource::Core, CoreEvent::PluginsChanged);
+        bus.emit_and_notify(1, MutationSource::Core, CoreEvent::PluginsChanged);
         assert!(matches!(
             bus.events_since(0),
             EventReplay::ResyncRequired {
@@ -653,5 +655,86 @@ mod tests {
             EventReplay::Events(ref list)
                 if list.len() == MAX_RETAINED_EVENTS && list[0].seq == 2
         ));
+    }
+
+    #[test]
+    fn emit_and_notify_and_events_since_cover_direct_offset_boundaries() {
+        let mut bus = EventBus::new();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_handle = Arc::clone(&observed);
+        let subscription_id = bus
+            .subscribe(Arc::new(move |envelope| {
+                if let Ok(mut guard) = observed_handle.lock() {
+                    guard.push(envelope.clone());
+                }
+            }))
+            .expect("subscribe must succeed");
+
+        for epoch in 1..=3 {
+            bus.emit_and_notify(epoch, MutationSource::Ui, CoreEvent::PluginsChanged);
+        }
+        assert_eq!(bus.current_seq(), 3);
+        let received = observed.lock().expect("lock observed");
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0].seq, 1);
+        assert_eq!(received[2].seq, 3);
+        assert_eq!(received[2].vault_epoch, 3);
+        assert_eq!(received[2].source, MutationSource::Ui);
+        drop(received);
+        assert!(bus.unsubscribe(subscription_id));
+
+        assert!(matches!(
+            bus.events_since(0),
+            EventReplay::Events(ref list) if list.len() == 3 && list[0].seq == 1 && list[2].seq == 3
+        ));
+        assert!(matches!(
+            bus.events_since(1),
+            EventReplay::Events(ref list) if list.len() == 2 && list[0].seq == 2 && list[1].seq == 3
+        ));
+        assert!(matches!(
+            bus.events_since(2),
+            EventReplay::Events(ref list) if list.len() == 1 && list[0].seq == 3
+        ));
+        assert_eq!(bus.events_since(3), EventReplay::Events(Vec::new()));
+        assert!(matches!(
+            bus.events_since(4),
+            EventReplay::ResyncRequired {
+                current_seq: 3,
+                reason: "sequence_ahead_of_core"
+            }
+        ));
+
+        let total_wrapped = MAX_RETAINED_EVENTS + 10;
+        for _ in 3..total_wrapped {
+            bus.emit_and_notify(4, MutationSource::Core, CoreEvent::VaultRegistryChanged);
+        }
+        let current = total_wrapped as u64;
+        assert_eq!(bus.current_seq(), current);
+        assert!(matches!(
+            bus.events_since(9),
+            EventReplay::ResyncRequired {
+                current_seq,
+                reason: "event_buffer_lagged"
+            } if current_seq == current
+        ));
+        assert!(matches!(
+            bus.events_since(10),
+            EventReplay::Events(ref list)
+                if list.len() == MAX_RETAINED_EVENTS
+                    && list[0].seq == 11
+                    && list[MAX_RETAINED_EVENTS - 1].seq == current
+        ));
+        assert!(matches!(
+            bus.events_since(11),
+            EventReplay::Events(ref list)
+                if list.len() == MAX_RETAINED_EVENTS - 1
+                    && list[0].seq == 12
+                    && list[list.len() - 1].seq == current
+        ));
+        assert!(matches!(
+            bus.events_since(current - 1),
+            EventReplay::Events(ref list) if list.len() == 1 && list[0].seq == current
+        ));
+        assert_eq!(bus.events_since(current), EventReplay::Events(Vec::new()));
     }
 }

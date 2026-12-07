@@ -360,26 +360,6 @@ impl PluginError {
 impl Display for PluginError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         match self {
-            Self::ManifestInvalidEntity { line }
-            | Self::ManifestInvalidValue { line }
-            | Self::UnsupportedPluginSpec { line } => {
-                write!(formatter, "{} (line {line})", self.public_message())
-            }
-            Self::ManifestDuplicateBlock { directive, line }
-            | Self::ManifestUnexpectedDirective { directive, line } => {
-                write!(
-                    formatter,
-                    "{} ({directive}, line {line})",
-                    self.public_message()
-                )
-            }
-            Self::ManifestDuplicateField { field, line } => {
-                write!(
-                    formatter,
-                    "{} ({field}, line {line})",
-                    self.public_message()
-                )
-            }
             Self::ArchiveTooLarge { length, max_length }
             | Self::AssetTooLarge { length, max_length }
             | Self::ManifestFileTooLarge { length, max_length }
@@ -392,34 +372,6 @@ impl Display for PluginError {
                     "{} ({length} > {max_length} bytes)",
                     self.public_message()
                 )
-            }
-            Self::InvalidArchive { reason } | Self::WasmExecutionFailed { reason } => {
-                write!(formatter, "{} ({reason})", self.public_message())
-            }
-            Self::ManifestLimitExceeded { limit } => {
-                write!(formatter, "{} (max {limit})", self.public_message())
-            }
-            Self::ManifestMaxDepthExceeded { max_depth } => {
-                write!(formatter, "{} (max {max_depth})", self.public_message())
-            }
-            Self::ManifestMissingField { field } => {
-                write!(formatter, "{} ({field})", self.public_message())
-            }
-            Self::ManifestNomBase(error) => {
-                write!(formatter, "{} ({error})", self.public_message())
-            }
-            Self::HostPermissionApprovalRequired { permission }
-            | Self::PermissionDenied { permission } => {
-                write!(formatter, "{} ({permission})", self.public_message())
-            }
-            Self::RegistryLimitExceeded { max_plugins } => {
-                write!(formatter, "{} (max {max_plugins})", self.public_message())
-            }
-            Self::RulesetFileNotFound { path }
-            | Self::RulesetInvalidUtf8 { path }
-            | Self::SeedFileNotFound { path }
-            | Self::SeedInvalidUtf8 { path } => {
-                write!(formatter, "{} ({path})", self.public_message())
             }
             Self::AssetNotFound
             | Self::CorePluginHashMismatch
@@ -440,6 +392,54 @@ impl Display for PluginError {
             | Self::WasmDisabled
             | Self::WasmNotDeclared
             | Self::WasmRuntimeUnavailable => formatter.write_str(self.public_message()),
+            Self::HostPermissionApprovalRequired { permission }
+            | Self::PermissionDenied { permission } => {
+                write!(formatter, "{} ({permission})", self.public_message())
+            }
+            Self::InvalidArchive { reason } | Self::WasmExecutionFailed { reason } => {
+                write!(formatter, "{} ({reason})", self.public_message())
+            }
+            Self::ManifestDuplicateBlock { directive, line }
+            | Self::ManifestUnexpectedDirective { directive, line } => {
+                write!(
+                    formatter,
+                    "{} ({directive}, line {line})",
+                    self.public_message()
+                )
+            }
+            Self::ManifestDuplicateField { field, line } => {
+                write!(
+                    formatter,
+                    "{} ({field}, line {line})",
+                    self.public_message()
+                )
+            }
+            Self::ManifestInvalidEntity { line }
+            | Self::ManifestInvalidValue { line }
+            | Self::UnsupportedPluginSpec { line } => {
+                write!(formatter, "{} (line {line})", self.public_message())
+            }
+            Self::ManifestLimitExceeded { limit } => {
+                write!(formatter, "{} (max {limit})", self.public_message())
+            }
+            Self::ManifestMaxDepthExceeded { max_depth } => {
+                write!(formatter, "{} (max {max_depth})", self.public_message())
+            }
+            Self::ManifestMissingField { field } => {
+                write!(formatter, "{} ({field})", self.public_message())
+            }
+            Self::ManifestNomBase(error) => {
+                write!(formatter, "{} ({error})", self.public_message())
+            }
+            Self::RegistryLimitExceeded { max_plugins } => {
+                write!(formatter, "{} (max {max_plugins})", self.public_message())
+            }
+            Self::RulesetFileNotFound { path }
+            | Self::RulesetInvalidUtf8 { path }
+            | Self::SeedFileNotFound { path }
+            | Self::SeedInvalidUtf8 { path } => {
+                write!(formatter, "{} ({path})", self.public_message())
+            }
         }
     }
 }
@@ -447,8 +447,6 @@ impl Display for PluginError {
 impl Error for PluginError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io(source) => Some(source),
-            Self::ManifestNomBase(source) => Some(source),
             Self::ArchiveTooLarge { .. }
             | Self::AssetNotFound
             | Self::AssetTooLarge { .. }
@@ -492,6 +490,8 @@ impl Error for PluginError {
             | Self::WasmNotDeclared
             | Self::WasmPayloadTooLarge { .. }
             | Self::WasmRuntimeUnavailable => None,
+            Self::Io(source) => Some(source),
+            Self::ManifestNomBase(source) => Some(source),
         }
     }
 }

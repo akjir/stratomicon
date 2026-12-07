@@ -10,7 +10,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -18,7 +18,12 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use stratomicon_core::{ConfigScope, ConfigValue, CoreApi, RuntimeMode, MAX_EVENT_SUBSCRIBERS};
-use stratomicon_server::{build_router, ServerHostMode, ServerState};
+use stratomicon_server::{
+    build_router, spawn_http_server, ServerHostMode, ServerState, MAX_SSE_CONNECTIONS,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tower::ServiceExt;
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -358,4 +363,110 @@ fn dropping_embedded_server_states_unsubscribes_core_event_listeners() {
         .subscribe_events(Arc::new(|_| {}))
         .expect("subscriber slots must not leak");
     assert!(core.unsubscribe_events(sub_id));
+}
+
+#[tokio::test]
+async fn active_sse_stream_terminates_cleanly_on_server_stop_without_hanging() {
+    let state = ServerState::new(RuntimeMode::LocalVault);
+    let handle = spawn_http_server(
+        "127.0.0.1:0".parse().expect("loopback address"),
+        state.clone(),
+    )
+    .await
+    .expect("server must bind");
+    let address = handle.local_addr();
+
+    let mut stream = TcpStream::connect(address)
+        .await
+        .expect("client must connect to SSE socket");
+    stream
+        .write_all(
+            b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n",
+        )
+        .await
+        .expect("SSE request must write");
+
+    let mut response_prefix = vec![0_u8; 256];
+    let bytes_read = timeout(Duration::from_secs(2), stream.read(&mut response_prefix))
+        .await
+        .expect("SSE headers must arrive within timeout")
+        .expect("SSE header read must succeed");
+    let header_text = String::from_utf8_lossy(&response_prefix[..bytes_read]);
+    assert!(
+        header_text.starts_with("HTTP/1.1 200 OK"),
+        "expected HTTP 200 for live SSE stream, got: {header_text}"
+    );
+
+    timeout(Duration::from_secs(2), handle.stop())
+        .await
+        .expect("server stop must cancel active SSE streams without hanging");
+
+    assert_eq!(
+        state.get_server_status().expect("status after stop").state,
+        "stopped"
+    );
+    drop(stream);
+}
+
+#[tokio::test]
+async fn sse_events_endpoint_enforces_max_concurrent_connection_cap_and_releases_on_drop() {
+    let state = ServerState::new(RuntimeMode::LocalVault);
+    let app = build_router(state);
+
+    let mut held_responses = Vec::with_capacity(MAX_SSE_CONNECTIONS);
+    for index in 0..MAX_SSE_CONNECTIONS {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/events")
+            .body(Body::empty())
+            .expect("SSE request");
+        let response = app.clone().oneshot(request).await.expect("SSE response");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "connection {index} within MAX_SSE_CONNECTIONS must succeed"
+        );
+        held_responses.push(response);
+    }
+
+    let overflow_request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/events")
+        .body(Body::empty())
+        .expect("overflow SSE request");
+    let overflow_response = app
+        .clone()
+        .oneshot(overflow_request)
+        .await
+        .expect("overflow SSE response");
+    assert_eq!(overflow_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let overflow_bytes = overflow_response
+        .into_body()
+        .collect()
+        .await
+        .expect("overflow body")
+        .to_bytes();
+    let overflow_json: Value = serde_json::from_slice(&overflow_bytes).expect("JSON error");
+    assert_eq!(
+        overflow_json["code"],
+        json!("sse_connection_limit_exceeded")
+    );
+
+    held_responses.pop();
+
+    let recovered_request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/events")
+        .body(Body::empty())
+        .expect("recovered SSE request");
+    let recovered_response = app
+        .clone()
+        .oneshot(recovered_request)
+        .await
+        .expect("recovered SSE response");
+    assert_eq!(
+        recovered_response.status(),
+        StatusCode::OK,
+        "dropping one active SSE stream must immediately free a connection slot"
+    );
 }

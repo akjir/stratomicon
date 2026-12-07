@@ -80,6 +80,29 @@ pub fn config_section_to_json(options: &BTreeMap<String, ConfigValue>) -> JsonVa
     JsonValue::Object(map)
 }
 
+/// Converts an owned [`ConfigValue`] map into a JSON object value without cloning keys or strings.
+#[must_use]
+pub(crate) fn config_section_into_json(options: BTreeMap<String, ConfigValue>) -> JsonValue {
+    let mut map = JsonMap::with_capacity(options.len());
+    for (key, value) in options {
+        map.insert(key, config_value_into_json(value));
+    }
+    JsonValue::Object(map)
+}
+
+/// Converts an owned [`ConfigValue`] into its canonical JSON value without cloning strings.
+#[must_use]
+pub(crate) fn config_value_into_json(value: ConfigValue) -> JsonValue {
+    match value {
+        ConfigValue::Bool(flag) => JsonValue::Bool(flag),
+        ConfigValue::Integer(number) => JsonValue::from(number),
+        ConfigValue::String(text) => JsonValue::String(text),
+        ConfigValue::StringList(items) => {
+            JsonValue::Array(items.into_iter().map(JsonValue::String).collect())
+        }
+    }
+}
+
 /// Converts a scoped option map into a sorted map of JSON values.
 fn config_section_to_map(options: &BTreeMap<String, ConfigValue>) -> BTreeMap<String, JsonValue> {
     let mut mapped = BTreeMap::new();
@@ -136,6 +159,7 @@ mod tests {
             ConfigValue::StringList(vec!["a".to_owned(), "b".to_owned()]),
         );
         let json = config_section_to_json(&section);
+        assert_eq!(json, config_section_into_json(section));
         assert_eq!(json["flag"], JsonValue::Bool(true));
         assert_eq!(json["count"], JsonValue::from(4));
         assert_eq!(json["label"], JsonValue::String("auto".to_owned()));

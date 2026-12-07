@@ -10,7 +10,7 @@ use stratomicon_core::{
     ConfigScope, ConfigValue, MutationSource, PluginPermission, RuntimeMode,
     DEFAULT_SERVER_BIND_ADDRESS,
 };
-use stratomicon_protocol::{build_server_status, CoreBridge};
+use stratomicon_protocol::CoreBridge;
 
 use crate::dto::{PluginDescriptorDto, RuntimeStatusDto, ServerStatusDto, SystemFsCapabilitiesDto};
 use crate::server_manager::EmbeddedServerManager;
@@ -19,9 +19,10 @@ use crate::system_fs::{self, SystemFsRuntime};
 pub use crate::error::IpcError;
 
 /// Thread-safe application state composing [`CoreBridge`], embedded server, and `SystemFsRuntime`.
+#[derive(Clone)]
 pub struct AppState {
     bridge: CoreBridge,
-    server: Mutex<EmbeddedServerManager>,
+    server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
 }
 
@@ -31,7 +32,7 @@ impl AppState {
     pub fn new(mode: RuntimeMode) -> Self {
         Self {
             bridge: CoreBridge::new(mode, MutationSource::Ui),
-            server: Mutex::new(EmbeddedServerManager::new()),
+            server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs: Arc::new(SystemFsRuntime::new()),
         }
     }
@@ -53,9 +54,7 @@ impl AppState {
             api.get_runtime_status()
         });
         drop(core);
-        for plugin_id in inactive_candidates {
-            self.system_fs.unwatch_all_for_plugin(&plugin_id);
-        }
+        self.system_fs.unwatch_all_for_plugins(&inactive_candidates);
         Ok(RuntimeStatusDto::from(status))
     }
 
@@ -71,17 +70,12 @@ impl AppState {
     ///
     /// Returns [`IpcError::StateUnavailable`] if internal locks are poisoned.
     pub fn get_server_status(&self) -> Result<ServerStatusDto, IpcError> {
-        let config_doc = {
-            let core = self.bridge.lock_core()?;
-            core.get_config().document
-        };
         let listen_address = self.lock_server()?.listen_address();
-        Ok(build_server_status(
-            &config_doc,
+        Ok(self.bridge.build_server_status_from_core(
             listen_address,
             "embedded",
             EmbeddedServerManager::is_desktop_supported(),
-        ))
+        )?)
     }
 
     /// Starts the embedded desktop server automatically if `server.auto_start` is true in `config.nom`.
@@ -181,15 +175,17 @@ impl AppState {
         allowed: bool,
     ) -> Result<Vec<PluginDescriptorDto>, IpcError> {
         let descriptors = self.bridge.set_allow_external_plugins(allowed)?;
-        for descriptor in &descriptors {
-            if !descriptor.active
-                || !descriptor
-                    .approved_host_permissions
-                    .contains(&PluginPermission::SystemFsRead.as_str())
-            {
-                self.system_fs.unwatch_all_for_plugin(&descriptor.id);
-            }
-        }
+        let revoked_plugin_ids: Vec<String> = descriptors
+            .iter()
+            .filter(|descriptor| {
+                !descriptor.active
+                    || !descriptor
+                        .approved_host_permissions
+                        .contains(&PluginPermission::SystemFsRead.as_str())
+            })
+            .map(|descriptor| descriptor.id.clone())
+            .collect();
+        self.system_fs.unwatch_all_for_plugins(&revoked_plugin_ids);
         Ok(descriptors)
     }
 
@@ -241,23 +237,22 @@ impl AppState {
     /// [`IpcError::InvalidServerBindAddress`] for invalid addresses, or
     /// [`IpcError::ServerStartFailed`] when socket binding fails.
     pub fn start_server(&self) -> Result<ServerStatusDto, IpcError> {
-        let config_doc = {
-            let core = self.bridge.lock_core()?;
-            core.get_config().document
+        let server_scope = ConfigScope::Module("server".to_owned());
+        let bind_address = match self
+            .bridge
+            .get_config_option(&server_scope, "bind_address")?
+        {
+            Some(ConfigValue::String(address)) => address,
+            _ => DEFAULT_SERVER_BIND_ADDRESS.to_owned(),
         };
-        let bind_address = config_doc
-            .get_str(&ConfigScope::Module("server".to_owned()), "bind_address")
-            .unwrap_or(DEFAULT_SERVER_BIND_ADDRESS)
-            .to_owned();
-        let listen_addr = self
+        let listen_address = self
             .lock_server()?
             .start(self.bridge.shared_core(), &bind_address)?;
-        Ok(build_server_status(
-            &config_doc,
-            Some(listen_addr),
+        Ok(self.bridge.build_server_status_from_core(
+            Some(listen_address),
             "embedded",
             EmbeddedServerManager::is_desktop_supported(),
-        ))
+        )?)
     }
 
     /// Stops the embedded HTTP/MCP server cleanly on desktop targets.

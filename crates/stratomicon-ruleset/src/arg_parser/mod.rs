@@ -16,7 +16,7 @@ use stratomicon_library::nom_base::model::{
 
 use crate::arg_parser::constraints::{
     parse_default_constraint, record_raw_arg_field, resolve_arg_constraints, validate_rest_bounds,
-    RawArgFields,
+    RawArgFields, SEEN_ARG_MAX_ARGS, SEEN_ARG_MIN_ARGS, SEEN_ARG_TYPE, SEEN_ARG_VALUES,
 };
 use crate::diagnostics::{CompileError, CompileErrorCode};
 use crate::model::{
@@ -31,6 +31,30 @@ pub(crate) use crate::arg_parser::sink::{
     single_arg_or_field_span, ErrorSink,
 };
 
+/// Bitflag indicating `cardinality` was encountered inside a `field` or `any_field` Sub-Block.
+const SEEN_FIELD_CARDINALITY: u16 = 1 << 0;
+
+/// Bitflag indicating `description` was encountered inside a `field` or `any_field` Sub-Block.
+const SEEN_FIELD_DESCRIPTION: u16 = 1 << 1;
+
+/// Total distinct singleton `SEEN_FIELD_*` bitflags tracked in `u16`.
+const SEEN_FIELD_FLAG_COUNT: u32 = 4;
+
+/// Bitflag indicating `name` was encountered inside a `field` Sub-Block.
+const SEEN_FIELD_NAME: u16 = 1 << 2;
+
+/// Bitflag indicating `unique_keys` was encountered inside an `any_field` Sub-Block.
+const SEEN_FIELD_UNIQUE_KEYS: u16 = 1 << 3;
+
+const _: () = assert!(SEEN_FIELD_FLAG_COUNT <= u16::BITS);
+
+/// Parsed `<block_id>` header identity of one `arg` Sub-Block (`1..=64` or `rest`).
+#[derive(Clone, Copy)]
+enum ArgSlotHeader {
+    Fixed(u8),
+    Rest,
+}
+
 /// Collected `arg` sub-blocks inside one `field` or `any_field` rule.
 #[derive(Default)]
 struct CollectedArgSlots {
@@ -41,81 +65,78 @@ struct CollectedArgSlots {
     seen_any_arg: bool,
 }
 
+/// Accumulated direct fields parsed while scanning a named `field` Sub-Block.
+#[derive(Default)]
+struct NamedFieldState {
+    cardinality: Option<(usize, usize)>,
+    description: Option<String>,
+    name: Option<String>,
+    seen_flags: u16,
+}
+
 /// Parsed `arg` slot with source span for cross-slot compatibility checks.
 struct ParsedArgSlot {
     slot: ArgSlotRule,
     span: SourceSpan,
 }
 
+/// Accumulated direct fields parsed while scanning a wildcard `any_field` Sub-Block.
+#[derive(Default)]
+struct WildcardFieldState {
+    cardinality: Option<(usize, usize)>,
+    description: Option<String>,
+    seen_flags: u16,
+    unique_keys: bool,
+}
+
 /// Parses and validates a named `field <id> { ... }` Sub-Block (`STRAT-RULESET-006`).
-pub(crate) fn parse_named_field_block(
-    sub: &BlockNode,
+pub(crate) fn parse_named_field_block<'a>(
+    sub_block: &'a BlockNode,
     entity_id: &str,
     rule_id: &str,
-    seen_names: &mut BTreeSet<String>,
+    seen_names: &mut BTreeSet<&'a str>,
     sink: &mut ErrorSink,
 ) -> Option<FieldRule> {
-    let mut seen = BTreeSet::new();
-    let mut name: Option<String> = None;
-    let mut cardinality: Option<(usize, usize)> = None;
-    let mut description: Option<String> = None;
+    let mut state = NamedFieldState::default();
     let mut collected = CollectedArgSlots::default();
 
-    for member in &sub.children {
+    for member in &sub_block.children {
         if sink.is_full() {
             break;
         }
         match member {
-            BlockMember::Field(field) => match field.name.as_str() {
-                "name" => {
-                    if !seen.insert("name") {
-                        push_duplicate_field(sink, field, entity_id, Some(rule_id));
-                        continue;
-                    }
-                    name = parse_field_name_value(field, entity_id, rule_id, seen_names, sink);
-                }
-                "cardinality" => {
-                    if !seen.insert("cardinality") {
-                        push_duplicate_field(sink, field, entity_id, Some(rule_id));
-                        continue;
-                    }
-                    cardinality = parse_cardinality_field(field, entity_id, rule_id, sink);
-                }
-                "description" => {
-                    if !seen.insert("description") {
-                        push_duplicate_field(sink, field, entity_id, Some(rule_id));
-                        continue;
-                    }
-                    description = parse_description_field(field, entity_id, Some(rule_id), sink);
-                }
-                _ => push_unknown_field(sink, field, entity_id, Some(rule_id)),
-            },
+            BlockMember::Field(field) => {
+                parse_named_field_directive(
+                    field, entity_id, rule_id, &mut state, seen_names, sink,
+                );
+            }
             BlockMember::SubBlock(arg_block) => {
                 collect_arg_sub_block(arg_block, entity_id, rule_id, &mut collected, sink);
             }
         }
     }
 
-    if !seen.contains("name") {
-        push_missing_field(sink, sub.location(), entity_id, Some(rule_id), "name");
+    if (state.seen_flags & SEEN_FIELD_NAME) == 0 {
+        push_missing_field(sink, sub_block.location(), entity_id, Some(rule_id), "name");
     }
-    if !seen.contains("cardinality") {
+    if (state.seen_flags & SEEN_FIELD_CARDINALITY) == 0 {
         push_missing_field(
             sink,
-            sub.location(),
+            sub_block.location(),
             entity_id,
             Some(rule_id),
             "cardinality",
         );
     }
     let (fixed_args, rest_arg) =
-        finalize_arg_slots(sub.location(), collected, entity_id, rule_id, sink)?;
+        finalize_arg_slots(sub_block.location(), collected, entity_id, rule_id, sink)?;
 
-    let (Some(name), Some((min_occurrences, max_occurrences))) = (name, cardinality) else {
+    let (Some(name), Some((min_occurrences, max_occurrences))) = (state.name, state.cardinality)
+    else {
         return None;
     };
     Some(FieldRule::from_parts(FieldRuleParts {
-        description,
+        description: state.description,
         fixed_args,
         max_occurrences,
         min_occurrences,
@@ -126,81 +147,48 @@ pub(crate) fn parse_named_field_block(
 
 /// Parses and validates a wildcard `any_field <id> { ... }` Sub-Block (`STRAT-RULESET-006`).
 pub(crate) fn parse_wildcard_field_block(
-    sub: &BlockNode,
+    sub_block: &BlockNode,
     entity_id: &str,
     rule_id: &str,
     sink: &mut ErrorSink,
 ) -> Option<WildcardFieldRule> {
-    let mut seen = BTreeSet::new();
-    let mut cardinality: Option<(usize, usize)> = None;
-    let mut unique_keys = false;
-    let mut description: Option<String> = None;
+    let mut state = WildcardFieldState::default();
     let mut collected = CollectedArgSlots::default();
 
-    for member in &sub.children {
+    for member in &sub_block.children {
         if sink.is_full() {
             break;
         }
         match member {
-            BlockMember::Field(field) => match field.name.as_str() {
-                "cardinality" => {
-                    if !seen.insert("cardinality") {
-                        push_duplicate_field(sink, field, entity_id, Some(rule_id));
-                        continue;
-                    }
-                    cardinality = parse_cardinality_field(field, entity_id, rule_id, sink);
-                }
-                "unique_keys" => {
-                    if !seen.insert("unique_keys") {
-                        push_duplicate_field(sink, field, entity_id, Some(rule_id));
-                        continue;
-                    }
-                    match extract_single_bare_word(field).and_then(parse_bool) {
-                        Some(flag) => unique_keys = flag,
-                        None => push_meta_arg_error(
-                            sink,
-                            single_arg_or_field_span(field),
-                            entity_id,
-                            rule_id,
-                            "Field unique_keys must be bare true or false.",
-                        ),
-                    }
-                }
-                "description" => {
-                    if !seen.insert("description") {
-                        push_duplicate_field(sink, field, entity_id, Some(rule_id));
-                        continue;
-                    }
-                    description = parse_description_field(field, entity_id, Some(rule_id), sink);
-                }
-                _ => push_unknown_field(sink, field, entity_id, Some(rule_id)),
-            },
+            BlockMember::Field(field) => {
+                parse_wildcard_field_directive(field, entity_id, rule_id, &mut state, sink);
+            }
             BlockMember::SubBlock(arg_block) => {
                 collect_arg_sub_block(arg_block, entity_id, rule_id, &mut collected, sink);
             }
         }
     }
 
-    if !seen.contains("cardinality") {
+    if (state.seen_flags & SEEN_FIELD_CARDINALITY) == 0 {
         push_missing_field(
             sink,
-            sub.location(),
+            sub_block.location(),
             entity_id,
             Some(rule_id),
             "cardinality",
         );
     }
     let (fixed_args, rest_arg) =
-        finalize_arg_slots(sub.location(), collected, entity_id, rule_id, sink)?;
+        finalize_arg_slots(sub_block.location(), collected, entity_id, rule_id, sink)?;
 
-    let (min_occurrences, max_occurrences) = cardinality?;
+    let (min_occurrences, max_occurrences) = state.cardinality?;
     Some(WildcardFieldRule::from_parts(WildcardFieldRuleParts {
-        description,
+        description: state.description,
         fixed_args,
         max_occurrences,
         min_occurrences,
         rest_arg,
-        unique_keys,
+        unique_keys: state.unique_keys,
     }))
 }
 
@@ -224,51 +212,17 @@ fn collect_arg_sub_block(
     }
     collected.seen_any_arg = true;
 
-    let slot_header = if arg_block.id == "rest" {
-        if collected.declared_rest.is_some() {
-            sink.push(CompileError::new(
-                CompileErrorCode::InvalidArgSlot,
-                arg_block.location(),
-                Some(entity_id.to_owned()),
-                Some(rule_id.to_owned()),
-                "Duplicate arg rest slot.",
-            ));
-            return;
-        }
-        collected.declared_rest = Some(arg_block.location());
-        None
-    } else if let Some(position) = parse_fixed_slot_id(&arg_block.id) {
-        if collected.declared_fixed.contains_key(&position) {
-            sink.push(CompileError::new(
-                CompileErrorCode::InvalidArgSlot,
-                arg_block.location(),
-                Some(entity_id.to_owned()),
-                Some(rule_id.to_owned()),
-                format!("Duplicate fixed arg slot {position}."),
-            ));
-            return;
-        }
-        collected
-            .declared_fixed
-            .insert(position, arg_block.location());
-        Some(position)
-    } else {
-        sink.push(CompileError::new(
-            CompileErrorCode::InvalidArgSlot,
-            arg_block.location(),
-            Some(entity_id.to_owned()),
-            Some(rule_id.to_owned()),
-            format!("Invalid arg slot `{}`.", arg_block.id),
-        ));
+    let Some(slot_header) = parse_arg_slot_header(arg_block, entity_id, rule_id, collected, sink)
+    else {
         return;
     };
 
     if let Some(parsed) = parse_arg_body(arg_block, slot_header, entity_id, rule_id, sink) {
         match slot_header {
-            Some(position) => {
+            ArgSlotHeader::Fixed(position) => {
                 collected.fixed_slots.insert(position, parsed);
             }
-            None => {
+            ArgSlotHeader::Rest => {
                 collected.rest_slot = Some(parsed);
             }
         }
@@ -315,53 +269,25 @@ fn finalize_arg_slots(
         return None;
     }
     let fixed_list: Vec<ParsedArgSlot> = collected.fixed_slots.into_values().collect();
-    let rest_slot = collected.rest_slot;
-
-    if let Some(rest) = rest_slot {
-        let ArgSlotKind::Rest { max_args, min_args } = rest.slot.kind() else {
-            return None;
-        };
-        if fixed_list.len().saturating_add(max_args) > MAX_ARGS_PER_STMT {
-            sink.push(CompileError::new(
-                CompileErrorCode::LimitExceeded,
-                rest.span,
-                Some(entity_id.to_owned()),
-                Some(rule_id.to_owned()),
-                "Combined fixed and rest max_args exceeds MAX_ARGS_PER_STMT (64).",
-            ));
-            return None;
-        }
-        for fixed in &fixed_list {
-            if fixed.slot.optional() {
-                push_constraint_error(
-                    sink,
-                    fixed.span,
-                    entity_id,
-                    rule_id,
-                    "Fixed arg slots must not be optional when arg rest is present.",
-                );
-            }
-        }
-        if fixed_list.is_empty() && min_args < 1 {
-            push_constraint_error(
-                sink,
-                rest.span,
-                entity_id,
-                rule_id,
-                "Field with only arg rest must declare min_args >= 1.",
-            );
-        }
-        let fixed_rules = fixed_list.into_iter().map(|item| item.slot).collect();
-        return Some((fixed_rules, Some(rest.slot)));
+    if let Some(rest) = collected.rest_slot {
+        finalize_rest_arg_slots(fixed_list, rest, entity_id, rule_id, sink)
+    } else {
+        finalize_fixed_arg_slots(fixed_list, entity_id, rule_id, sink)
     }
+}
 
-    if fixed_list.is_empty() {
-        return None;
-    }
-    if fixed_list[0].slot.optional() {
+/// Validates fixed-only `arg` slot optionality ordering (`arg 1` required, trailing optionals).
+fn finalize_fixed_arg_slots(
+    fixed_list: Vec<ParsedArgSlot>,
+    entity_id: &str,
+    rule_id: &str,
+    sink: &mut ErrorSink,
+) -> Option<(Vec<ArgSlotRule>, Option<ArgSlotRule>)> {
+    let first = fixed_list.first()?;
+    if first.slot.optional() {
         push_constraint_error(
             sink,
-            fixed_list[0].span,
+            first.span,
             entity_id,
             rule_id,
             "Fixed arg 1 must not declare optional true.",
@@ -385,10 +311,64 @@ fn finalize_arg_slots(
     Some((fixed_rules, None))
 }
 
+/// Validates combined fixed plus `arg rest` arity limits and non-optional fixed slot constraints.
+fn finalize_rest_arg_slots(
+    fixed_list: Vec<ParsedArgSlot>,
+    rest: ParsedArgSlot,
+    entity_id: &str,
+    rule_id: &str,
+    sink: &mut ErrorSink,
+) -> Option<(Vec<ArgSlotRule>, Option<ArgSlotRule>)> {
+    let ArgSlotKind::Rest { max_args, min_args } = rest.slot.kind() else {
+        return None;
+    };
+    if fixed_list.len().saturating_add(max_args) > MAX_ARGS_PER_STMT {
+        sink.push(CompileError::new(
+            CompileErrorCode::LimitExceeded,
+            rest.span,
+            Some(entity_id.to_owned()),
+            Some(rule_id.to_owned()),
+            "Combined fixed and rest max_args exceeds MAX_ARGS_PER_STMT (64).",
+        ));
+        return None;
+    }
+    for fixed in &fixed_list {
+        if fixed.slot.optional() {
+            push_constraint_error(
+                sink,
+                fixed.span,
+                entity_id,
+                rule_id,
+                "Fixed arg slots must not be optional when arg rest is present.",
+            );
+        }
+    }
+    if fixed_list.is_empty() && min_args < 1 {
+        push_constraint_error(
+            sink,
+            rest.span,
+            entity_id,
+            rule_id,
+            "Field with only arg rest must declare min_args >= 1.",
+        );
+    }
+    let fixed_rules = fixed_list.into_iter().map(|item| item.slot).collect();
+    Some((fixed_rules, Some(rest.slot)))
+}
+
+/// Marks `flag` inside `seen_flags`, returning `true` when it was not already set.
+fn mark_seen_flag(seen_flags: &mut u16, flag: u16) -> bool {
+    if (*seen_flags & flag) != 0 {
+        return false;
+    }
+    *seen_flags |= flag;
+    true
+}
+
 /// Parses and validates the body of an `arg` Sub-Block (`depth == 4`, `STRAT-RULESET-006`, `STRAT-RULESET-009`).
 fn parse_arg_body(
     arg_block: &BlockNode,
-    fixed_position: Option<u8>,
+    slot_header: ArgSlotHeader,
     entity_id: &str,
     rule_id: &str,
     sink: &mut ErrorSink,
@@ -413,16 +393,16 @@ fn parse_arg_body(
     }
 
     let Some(primitive_type) = raw.primitive_type else {
-        if !raw.seen.contains("type") {
+        if !raw.has_seen(SEEN_ARG_TYPE) {
             push_missing_field(sink, arg_block.location(), entity_id, Some(rule_id), "type");
         }
         return None;
     };
 
-    let is_rest = fixed_position.is_none();
+    let is_rest = matches!(slot_header, ArgSlotHeader::Rest);
     let resolved = resolve_arg_constraints(&raw, is_rest, primitive_type, entity_id, rule_id, sink);
 
-    if primitive_type == PrimitiveType::Enum && !raw.seen.contains("values") {
+    if primitive_type == PrimitiveType::Enum && !raw.has_seen(SEEN_ARG_VALUES) {
         push_missing_field(
             sink,
             arg_block.location(),
@@ -432,36 +412,37 @@ fn parse_arg_body(
         );
     }
 
-    let kind = if let Some(position) = fixed_position {
-        ArgSlotKind::Fixed(position)
-    } else {
-        if !raw.seen.contains("min_args") {
-            push_missing_field(
-                sink,
-                arg_block.location(),
+    let kind = match slot_header {
+        ArgSlotHeader::Fixed(position) => ArgSlotKind::Fixed(position),
+        ArgSlotHeader::Rest => {
+            if !raw.has_seen(SEEN_ARG_MIN_ARGS) {
+                push_missing_field(
+                    sink,
+                    arg_block.location(),
+                    entity_id,
+                    Some(rule_id),
+                    "min_args",
+                );
+            }
+            if !raw.has_seen(SEEN_ARG_MAX_ARGS) {
+                push_missing_field(
+                    sink,
+                    arg_block.location(),
+                    entity_id,
+                    Some(rule_id),
+                    "max_args",
+                );
+            }
+            validate_rest_bounds(
+                resolved.min_args,
+                resolved.max_args,
+                raw.min_args_field,
+                raw.max_args_field,
                 entity_id,
-                Some(rule_id),
-                "min_args",
-            );
-        }
-        if !raw.seen.contains("max_args") {
-            push_missing_field(
+                rule_id,
                 sink,
-                arg_block.location(),
-                entity_id,
-                Some(rule_id),
-                "max_args",
-            );
+            )?
         }
-        validate_rest_bounds(
-            resolved.min_args,
-            resolved.max_args,
-            raw.min_args_field,
-            raw.max_args_field,
-            entity_id,
-            rule_id,
-            sink,
-        )?
     };
 
     let default_value = if resolved.has_default
@@ -499,6 +480,54 @@ fn parse_arg_body(
     })
 }
 
+/// Parses and deduplicates the `<block_id>` header of an `arg` Sub-Block (`1..=64` or `rest`).
+fn parse_arg_slot_header(
+    arg_block: &BlockNode,
+    entity_id: &str,
+    rule_id: &str,
+    collected: &mut CollectedArgSlots,
+    sink: &mut ErrorSink,
+) -> Option<ArgSlotHeader> {
+    if arg_block.id == "rest" {
+        if collected.declared_rest.is_some() {
+            sink.push(CompileError::new(
+                CompileErrorCode::InvalidArgSlot,
+                arg_block.location(),
+                Some(entity_id.to_owned()),
+                Some(rule_id.to_owned()),
+                "Duplicate arg rest slot.",
+            ));
+            return None;
+        }
+        collected.declared_rest = Some(arg_block.location());
+        return Some(ArgSlotHeader::Rest);
+    }
+    let Some(position) = parse_fixed_slot_id(&arg_block.id) else {
+        sink.push(CompileError::new(
+            CompileErrorCode::InvalidArgSlot,
+            arg_block.location(),
+            Some(entity_id.to_owned()),
+            Some(rule_id.to_owned()),
+            format!("Invalid arg slot `{}`.", arg_block.id),
+        ));
+        return None;
+    };
+    if collected.declared_fixed.contains_key(&position) {
+        sink.push(CompileError::new(
+            CompileErrorCode::InvalidArgSlot,
+            arg_block.location(),
+            Some(entity_id.to_owned()),
+            Some(rule_id.to_owned()),
+            format!("Duplicate fixed arg slot {position}."),
+        ));
+        return None;
+    }
+    collected
+        .declared_fixed
+        .insert(position, arg_block.location());
+    Some(ArgSlotHeader::Fixed(position))
+}
+
 /// Parses `cardinality <min> <max>` inside `field` or `any_field`.
 fn parse_cardinality_field(
     field: &FieldNode,
@@ -506,7 +535,7 @@ fn parse_cardinality_field(
     rule_id: &str,
     sink: &mut ErrorSink,
 ) -> Option<(usize, usize)> {
-    if field.arguments.len() != 2 {
+    let [min_token, max_token] = field.arguments.as_slice() else {
         push_meta_arg_error(
             sink,
             field.location(),
@@ -515,10 +544,10 @@ fn parse_cardinality_field(
             "Field cardinality requires exactly two bare integer bounds.",
         );
         return None;
-    }
-    let (Some(min_val), Some(max_val)) = (
-        bare_arg(&field.arguments[0]).and_then(parse_int),
-        bare_arg(&field.arguments[1]).and_then(parse_int),
+    };
+    let (Some(min_value), Some(max_value)) = (
+        bare_arg(min_token).and_then(parse_int),
+        bare_arg(max_token).and_then(parse_int),
     ) else {
         push_meta_arg_error(
             sink,
@@ -529,7 +558,7 @@ fn parse_cardinality_field(
         );
         return None;
     };
-    if max_val > i64::try_from(MAX_STMTS_PER_BLOCK).unwrap_or(2_048) {
+    if max_value > i64::try_from(MAX_STMTS_PER_BLOCK).unwrap_or(2_048) {
         sink.push(CompileError::new(
             CompileErrorCode::LimitExceeded,
             field.argument_location(1),
@@ -539,7 +568,7 @@ fn parse_cardinality_field(
         ));
         return None;
     }
-    if min_val < 0 || max_val < 1 || min_val > max_val {
+    if min_value < 0 || max_value < 1 || min_value > max_value {
         push_constraint_error(
             sink,
             field.location(),
@@ -549,18 +578,18 @@ fn parse_cardinality_field(
         );
         return None;
     }
-    let (Ok(min), Ok(max)) = (usize::try_from(min_val), usize::try_from(max_val)) else {
+    let (Ok(min), Ok(max)) = (usize::try_from(min_value), usize::try_from(max_value)) else {
         return None;
     };
     Some((min, max))
 }
 
 /// Validates a named `field`'s `name <field_name>` directive and detects duplicate sibling names.
-fn parse_field_name_value(
-    field: &FieldNode,
+fn parse_field_name_value<'a>(
+    field: &'a FieldNode,
     entity_id: &str,
     rule_id: &str,
-    seen_names: &mut BTreeSet<String>,
+    seen_names: &mut BTreeSet<&'a str>,
     sink: &mut ErrorSink,
 ) -> Option<String> {
     let Some(raw) = extract_single_bare_word(field).filter(|value| is_valid_directive_name(value))
@@ -574,7 +603,7 @@ fn parse_field_name_value(
         );
         return None;
     };
-    if seen_names.insert(raw.to_owned()) {
+    if seen_names.insert(raw) {
         Some(raw.to_owned())
     } else {
         sink.push(CompileError::new(
@@ -590,13 +619,88 @@ fn parse_field_name_value(
 
 /// Parses a fixed `arg` `<block_id>` (`1..=64` without leading zeros).
 fn parse_fixed_slot_id(raw: &str) -> Option<u8> {
-    let bytes = raw.as_bytes();
-    if bytes.is_empty() || bytes.len() > 2 || !(b'1'..=b'9').contains(&bytes[0]) {
-        return None;
-    }
-    if !bytes[1..].iter().all(u8::is_ascii_digit) {
+    let (first, rest) = raw.as_bytes().split_first()?;
+    if raw.len() > 2 || !(b'1'..=b'9').contains(first) || !rest.iter().all(u8::is_ascii_digit) {
         return None;
     }
     let parsed = raw.parse::<u8>().ok()?;
     (1..=64).contains(&parsed).then_some(parsed)
+}
+
+/// Dispatches one direct meta-field inside a named `field` Sub-Block.
+fn parse_named_field_directive<'a>(
+    field: &'a FieldNode,
+    entity_id: &str,
+    rule_id: &str,
+    state: &mut NamedFieldState,
+    seen_names: &mut BTreeSet<&'a str>,
+    sink: &mut ErrorSink,
+) {
+    match field.name.as_str() {
+        "name" => {
+            if !mark_seen_flag(&mut state.seen_flags, SEEN_FIELD_NAME) {
+                push_duplicate_field(sink, field, entity_id, Some(rule_id));
+                return;
+            }
+            state.name = parse_field_name_value(field, entity_id, rule_id, seen_names, sink);
+        }
+        "cardinality" => {
+            if !mark_seen_flag(&mut state.seen_flags, SEEN_FIELD_CARDINALITY) {
+                push_duplicate_field(sink, field, entity_id, Some(rule_id));
+                return;
+            }
+            state.cardinality = parse_cardinality_field(field, entity_id, rule_id, sink);
+        }
+        "description" => {
+            if !mark_seen_flag(&mut state.seen_flags, SEEN_FIELD_DESCRIPTION) {
+                push_duplicate_field(sink, field, entity_id, Some(rule_id));
+                return;
+            }
+            state.description = parse_description_field(field, entity_id, Some(rule_id), sink);
+        }
+        _ => push_unknown_field(sink, field, entity_id, Some(rule_id)),
+    }
+}
+
+/// Dispatches one direct meta-field inside a wildcard `any_field` Sub-Block.
+fn parse_wildcard_field_directive(
+    field: &FieldNode,
+    entity_id: &str,
+    rule_id: &str,
+    state: &mut WildcardFieldState,
+    sink: &mut ErrorSink,
+) {
+    match field.name.as_str() {
+        "cardinality" => {
+            if !mark_seen_flag(&mut state.seen_flags, SEEN_FIELD_CARDINALITY) {
+                push_duplicate_field(sink, field, entity_id, Some(rule_id));
+                return;
+            }
+            state.cardinality = parse_cardinality_field(field, entity_id, rule_id, sink);
+        }
+        "unique_keys" => {
+            if !mark_seen_flag(&mut state.seen_flags, SEEN_FIELD_UNIQUE_KEYS) {
+                push_duplicate_field(sink, field, entity_id, Some(rule_id));
+                return;
+            }
+            match extract_single_bare_word(field).and_then(parse_bool) {
+                Some(flag) => state.unique_keys = flag,
+                None => push_meta_arg_error(
+                    sink,
+                    single_arg_or_field_span(field),
+                    entity_id,
+                    rule_id,
+                    "Field unique_keys must be bare true or false.",
+                ),
+            }
+        }
+        "description" => {
+            if !mark_seen_flag(&mut state.seen_flags, SEEN_FIELD_DESCRIPTION) {
+                push_duplicate_field(sink, field, entity_id, Some(rule_id));
+                return;
+            }
+            state.description = parse_description_field(field, entity_id, Some(rule_id), sink);
+        }
+        _ => push_unknown_field(sink, field, entity_id, Some(rule_id)),
+    }
 }

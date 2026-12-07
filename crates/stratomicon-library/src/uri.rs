@@ -3,6 +3,9 @@
 
 //! Pure, `std`-only URI percent-decoding, UTF-8 boundary truncation, and boolean env flag helpers.
 
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+
 /// Error raised when percent-decoding a URI segment or relative path fails safety validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PercentDecodeError {
@@ -13,6 +16,18 @@ pub enum PercentDecodeError {
     /// Encountered a decoded `%00` or raw NUL byte.
     NullByte,
 }
+
+impl Display for PercentDecodeError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::InvalidUtf8 => formatter.write_str("percent-decoded bytes are not valid UTF-8"),
+            Self::MalformedEscape => formatter.write_str("malformed percent-encoding escape"),
+            Self::NullByte => formatter.write_str("forbidden NUL byte in URI input"),
+        }
+    }
+}
+
+impl Error for PercentDecodeError {}
 
 /// Returns true when an optional environment variable string is an explicit truthy flag
 /// (`1`, `true`, `yes`, or `on`, ASCII case-insensitive after trimming).
@@ -34,25 +49,22 @@ pub fn is_truthy_env_flag(raw_value: Option<&str>) -> bool {
 /// Returns [`PercentDecodeError`] on malformed `%XX` escapes, NUL bytes, or invalid UTF-8.
 pub fn percent_decode_utf8(raw: &str) -> Result<String, PercentDecodeError> {
     let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') {
+        if bytes.contains(&0) {
+            return Err(PercentDecodeError::NullByte);
+        }
+        return Ok(raw.to_owned());
+    }
+
     let mut output = Vec::with_capacity(bytes.len());
     let mut index: usize = 0;
 
-    while index < bytes.len() {
-        let current = bytes[index];
+    while let Some(&current) = bytes.get(index) {
         if current == 0 {
             return Err(PercentDecodeError::NullByte);
         }
         if current == b'%' {
-            let Some(high) = bytes.get(index + 1).copied().and_then(hex_nibble) else {
-                return Err(PercentDecodeError::MalformedEscape);
-            };
-            let Some(low) = bytes.get(index + 2).copied().and_then(hex_nibble) else {
-                return Err(PercentDecodeError::MalformedEscape);
-            };
-            let decoded_byte = (high << 4) | low;
-            if decoded_byte == 0 {
-                return Err(PercentDecodeError::NullByte);
-            }
+            let decoded_byte = decode_percent_escape(bytes, index)?;
             output.push(decoded_byte);
             index += 3;
         } else {
@@ -74,7 +86,22 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     while boundary > 0 && !text.is_char_boundary(boundary) {
         boundary -= 1;
     }
-    &text[..boundary]
+    text.get(..boundary).unwrap_or_default()
+}
+
+/// Decodes one `%XX` escape sequence starting at `percent_index`, rejecting malformed hex or NUL.
+fn decode_percent_escape(bytes: &[u8], percent_index: usize) -> Result<u8, PercentDecodeError> {
+    let Some(high) = bytes.get(percent_index + 1).copied().and_then(hex_nibble) else {
+        return Err(PercentDecodeError::MalformedEscape);
+    };
+    let Some(low) = bytes.get(percent_index + 2).copied().and_then(hex_nibble) else {
+        return Err(PercentDecodeError::MalformedEscape);
+    };
+    let decoded_byte = (high << 4) | low;
+    if decoded_byte == 0 {
+        return Err(PercentDecodeError::NullByte);
+    }
+    Ok(decoded_byte)
 }
 
 /// Converts a single ASCII hexadecimal digit byte to its `0..=15` nibble value.
@@ -93,6 +120,10 @@ mod tests {
 
     #[test]
     fn percent_decode_handles_utf8_and_rejects_malformed_null_and_invalid_utf8() {
+        assert_eq!(
+            percent_decode_utf8("docs/plain-Übersicht.pdf"),
+            Ok("docs/plain-Übersicht.pdf".to_owned())
+        );
         assert_eq!(
             percent_decode_utf8("docs/my%20manual%20%C3%9C.pdf"),
             Ok("docs/my manual Ü.pdf".to_owned())
@@ -114,9 +145,23 @@ mod tests {
             Err(PercentDecodeError::NullByte)
         );
         assert_eq!(
+            percent_decode_utf8("bad%20\0.js"),
+            Err(PercentDecodeError::NullByte)
+        );
+        assert_eq!(
             percent_decode_utf8("%FF%FE"),
             Err(PercentDecodeError::InvalidUtf8)
         );
+
+        for variant in [
+            PercentDecodeError::InvalidUtf8,
+            PercentDecodeError::MalformedEscape,
+            PercentDecodeError::NullByte,
+        ] {
+            assert!(!variant.to_string().is_empty());
+            let error_ref: &dyn Error = &variant;
+            assert!(error_ref.source().is_none());
+        }
     }
 
     #[test]

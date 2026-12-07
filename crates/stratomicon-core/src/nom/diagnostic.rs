@@ -49,6 +49,31 @@ impl SourceSpan {
     }
 }
 
+/// One-based line/column and UTF-16 code-unit offsets mapped from a UTF-8 [`SourceSpan`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Utf16SpanCoordinates {
+    /// One-based exclusive end column in UTF-16 code units.
+    pub end_column: usize,
+    /// One-based end line number.
+    pub end_line: usize,
+    /// Exclusive end offset in UTF-16 code units within the raw `.nom` source.
+    pub end_offset: usize,
+    /// One-based inclusive start column in UTF-16 code units.
+    pub start_column: usize,
+    /// One-based start line number.
+    pub start_line: usize,
+    /// Inclusive start offset in UTF-16 code units within the raw `.nom` source.
+    pub start_offset: usize,
+}
+
+/// Single UTF-16 source location tracked during line/column scanning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Utf16Point {
+    column: usize,
+    line: usize,
+    offset: usize,
+}
+
 /// Builds a [`NomDiagnostic`] from a Layer 1 [`NomBaseError`] with exact UTF-16 highlight coordinates.
 #[must_use]
 pub(crate) fn build_nom_base_diagnostic(source: &str, error: &NomBaseError) -> NomDiagnostic {
@@ -63,24 +88,23 @@ pub(crate) fn build_nom_diagnostic(
     error: &CoreError,
     span: SourceSpan,
 ) -> NomDiagnostic {
-    let (start_line, start_column, start_offset, end_line, end_column, end_offset) =
-        map_span_to_utf16_coordinates(source, span);
+    let coordinates = map_span_to_utf16_coordinates(source, span);
     let base_message = error.to_string();
     let message = if base_message.contains("(line ") {
         base_message
     } else {
-        format!("{base_message} (line {start_line})")
+        format!("{base_message} (line {})", coordinates.start_line)
     };
 
     NomDiagnostic {
         code: error.code().to_owned(),
-        end_column,
-        end_line,
-        end_offset,
+        end_column: coordinates.end_column,
+        end_line: coordinates.end_line,
+        end_offset: coordinates.end_offset,
         message,
-        start_column,
-        start_line,
-        start_offset,
+        start_column: coordinates.start_column,
+        start_line: coordinates.start_line,
+        start_offset: coordinates.start_offset,
     }
 }
 
@@ -116,6 +140,55 @@ fn byte_offset_of_line(source: &str, target_line: usize) -> usize {
     source.len()
 }
 
+/// Maps a UTF-8 byte span in `source` to one-based `(line, column)` and UTF-16 offsets in one pass.
+fn map_span_to_utf16_coordinates(source: &str, span: SourceSpan) -> Utf16SpanCoordinates {
+    let bytes = source.as_bytes();
+    let start_byte = span.start.min(source.len());
+    let end_byte = span.end.clamp(start_byte, source.len());
+
+    let mut cursor = Utf16Point {
+        column: 1,
+        line: 1,
+        offset: 0,
+    };
+    let mut start_position: Option<Utf16Point> = None;
+    let mut end_position: Option<Utf16Point> = None;
+
+    for (byte_index, character) in source.char_indices() {
+        if start_position.is_none() && byte_index >= start_byte {
+            start_position = Some(cursor);
+        }
+        if end_position.is_none() && byte_index >= end_byte {
+            end_position = Some(cursor);
+        }
+        if start_position.is_some() && end_position.is_some() {
+            break;
+        }
+
+        let utf16_width = character.len_utf16();
+        cursor.offset = cursor.offset.saturating_add(utf16_width);
+        if character == '\n' {
+            cursor.line = cursor.line.saturating_add(1);
+            cursor.column = 1;
+        } else if character == '\r' && bytes.get(byte_index + 1) == Some(&b'\n') {
+            // CRLF line terminator advances UTF-16 offset without incrementing visible line column.
+        } else {
+            cursor.column = cursor.column.saturating_add(utf16_width);
+        }
+    }
+
+    let start = start_position.unwrap_or(cursor);
+    let end = end_position.unwrap_or(cursor);
+    Utf16SpanCoordinates {
+        end_column: end.column,
+        end_line: end.line,
+        end_offset: end.offset,
+        start_column: start.column,
+        start_line: start.line,
+        start_offset: start.offset,
+    }
+}
+
 /// Maps a 1-based `(line, utf8_column)` coordinate to a non-empty highlight [`SourceSpan`] when possible.
 fn span_for_line_and_utf8_column(source: &str, line: usize, column: usize) -> SourceSpan {
     let line_start = byte_offset_of_line(source, line);
@@ -147,57 +220,6 @@ fn span_for_line_and_utf8_column(source: &str, line: usize, column: usize) -> So
         None => tail.len(),
     };
     SourceSpan::new(start, start + token_len)
-}
-
-/// Maps a UTF-8 byte span in `source` to one-based `(line, column)` and UTF-16 offsets in one pass.
-fn map_span_to_utf16_coordinates(
-    source: &str,
-    span: SourceSpan,
-) -> (usize, usize, usize, usize, usize, usize) {
-    let bytes = source.as_bytes();
-    let start_byte = span.start.min(source.len());
-    let end_byte = span.end.clamp(start_byte, source.len());
-
-    let mut line: usize = 1;
-    let mut column: usize = 1;
-    let mut utf16_offset: usize = 0;
-    let mut start_position: Option<(usize, usize, usize)> = None;
-    let mut end_position: Option<(usize, usize, usize)> = None;
-
-    for (byte_index, character) in source.char_indices() {
-        if start_position.is_none() && byte_index >= start_byte {
-            start_position = Some((line, column, utf16_offset));
-        }
-        if end_position.is_none() && byte_index >= end_byte {
-            end_position = Some((line, column, utf16_offset));
-        }
-        if start_position.is_some() && end_position.is_some() {
-            break;
-        }
-
-        let utf16_width = character.len_utf16();
-        utf16_offset = utf16_offset.saturating_add(utf16_width);
-        if character == '\n' {
-            line = line.saturating_add(1);
-            column = 1;
-        } else if character == '\r' && bytes.get(byte_index + 1) == Some(&b'\n') {
-            // CRLF line terminator advances UTF-16 offset without incrementing visible line column.
-        } else {
-            column = column.saturating_add(utf16_width);
-        }
-    }
-
-    let (start_line, start_column, start_offset) =
-        start_position.unwrap_or((line, column, utf16_offset));
-    let (end_line, end_column, end_offset) = end_position.unwrap_or((line, column, utf16_offset));
-    (
-        start_line,
-        start_column,
-        start_offset,
-        end_line,
-        end_column,
-        end_offset,
-    )
 }
 
 #[cfg(test)]
@@ -232,10 +254,10 @@ mod tests {
         let span = find_entity_id_span(source, 3, "4wElC0mE1a");
         assert_eq!(&source[span.start..span.end], "4wElC0mE1a");
 
-        let empty_diag =
+        let empty_diagnostic =
             build_nom_diagnostic("", &CoreError::DuplicateEntityId, SourceSpan::new(0, 0));
-        assert_eq!(empty_diag.start_line, 1);
-        assert_eq!(empty_diag.start_column, 1);
-        assert!(empty_diag.message.contains("(line 1)"));
+        assert_eq!(empty_diagnostic.start_line, 1);
+        assert_eq!(empty_diagnostic.start_column, 1);
+        assert!(empty_diagnostic.message.contains("(line 1)"));
     }
 }

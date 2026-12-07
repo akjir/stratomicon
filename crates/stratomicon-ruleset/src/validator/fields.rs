@@ -4,10 +4,10 @@
 //! Field matching, 3-stage slot argument validation, and field occurrence cardinality checks
 //! (`STRAT-RULESET-014`).
 
-use stratomicon_library::nom_base::model::FieldNode;
+use stratomicon_library::nom_base::model::{ArgumentToken, FieldNode};
 
 use crate::diagnostics::{DiagnosticCode, DiagnosticSeverity};
-use crate::model::{ArgSlotRule, UnknownMemberPolicy};
+use crate::model::{ArgSlotRule, FieldRule, UnknownMemberPolicy, WildcardFieldRule};
 use crate::primitives::validate_slot_argument;
 use crate::validator::context::{
     build_diagnostic, DiagnosticAnchor, DiagnosticSink, FieldRuleScope, FieldSlotTarget,
@@ -25,75 +25,21 @@ pub(super) fn check_field_cardinalities(
         if sink.is_truncated() {
             return;
         }
-        let count = tracker.named_counts[index];
-        if count < field_rule.min_occurrences() {
-            sink.emit(build_diagnostic(
-                DiagnosticSeverity::Error,
-                DiagnosticCode::MissingRequiredField,
-                anchor,
-                FieldSlotTarget {
-                    arg_index: None,
-                    field_name: Some(field_rule.name().to_owned()),
-                },
-                format!(
-                    "Field `{}` occurred {count} time(s); minimum required is {}.",
-                    field_rule.name(),
-                    field_rule.min_occurrences()
-                ),
-            ));
-        } else if count > field_rule.max_occurrences() {
-            sink.emit(build_diagnostic(
-                DiagnosticSeverity::Error,
-                DiagnosticCode::TooManyFields,
-                anchor,
-                FieldSlotTarget {
-                    arg_index: None,
-                    field_name: Some(field_rule.name().to_owned()),
-                },
-                format!(
-                    "Field `{}` occurred {count} time(s); maximum permitted is {}.",
-                    field_rule.name(),
-                    field_rule.max_occurrences()
-                ),
-            ));
-        }
+        check_one_named_field_cardinality(anchor, field_rule, tracker.named_count(index), sink);
     }
 
     if sink.is_truncated() {
         return;
     }
     if let Some(wildcard) = scope.any_field() {
-        let count = tracker.wildcard_count;
-        if count < wildcard.min_occurrences() {
-            sink.emit(build_diagnostic(
-                DiagnosticSeverity::Error,
-                DiagnosticCode::MissingRequiredField,
-                anchor,
-                FieldSlotTarget::NONE,
-                format!(
-                    "Wildcard fields occurred {count} time(s); minimum required is {}.",
-                    wildcard.min_occurrences()
-                ),
-            ));
-        } else if count > wildcard.max_occurrences() {
-            sink.emit(build_diagnostic(
-                DiagnosticSeverity::Error,
-                DiagnosticCode::TooManyFields,
-                anchor,
-                FieldSlotTarget::NONE,
-                format!(
-                    "Wildcard fields occurred {count} time(s); maximum permitted is {}.",
-                    wildcard.max_occurrences()
-                ),
-            ));
-        }
+        check_wildcard_field_cardinality(anchor, wildcard, tracker.wildcard_count, sink);
     }
 }
 
 /// Executes Steps 1 to 4 of the Field Matching Algorithm (`STRAT-RULESET-014`).
 pub(super) fn validate_one_field<'a>(
     field: &'a FieldNode,
-    addr: &str,
+    address: &str,
     scope: FieldRuleScope<'_>,
     tracker: &mut FieldTracker<'a>,
     sink: &mut DiagnosticSink,
@@ -101,15 +47,17 @@ pub(super) fn validate_one_field<'a>(
     let meta = scope.meta();
     // Step 1: Named match first.
     if let Some(index) = scope.field_index_by_name(&field.name) {
-        tracker.named_counts[index] = tracker.named_counts[index].saturating_add(1);
-        let rule = &scope.fields()[index];
-        let (min_args, max_args) = rule.argument_arity_bounds();
+        tracker.increment_named(index);
+        let Some(rule) = scope.fields().get(index) else {
+            return;
+        };
+        let arity_bounds = rule.argument_arity_bounds();
         validate_field_arguments(
             field,
-            addr,
+            address,
             rule.fixed_args(),
             rule.rest_arg(),
-            (min_args, max_args),
+            arity_bounds,
             meta,
             sink,
         );
@@ -118,7 +66,7 @@ pub(super) fn validate_one_field<'a>(
 
     // Step 2: Wildcard fallback.
     let field_anchor = DiagnosticAnchor {
-        address: addr,
+        address,
         meta,
         span: field.location(),
     };
@@ -139,13 +87,13 @@ pub(super) fn validate_one_field<'a>(
         {
             return;
         }
-        let (min_args, max_args) = wildcard.argument_arity_bounds();
+        let arity_bounds = wildcard.argument_arity_bounds();
         validate_field_arguments(
             field,
-            addr,
+            address,
             wildcard.fixed_args(),
             wildcard.rest_arg(),
-            (min_args, max_args),
+            arity_bounds,
             meta,
             sink,
         );
@@ -155,8 +103,8 @@ pub(super) fn validate_one_field<'a>(
     // Step 3: Unknown field policy.
     let severity = match scope.unknown_fields() {
         UnknownMemberPolicy::Preserve => return,
-        UnknownMemberPolicy::Warn => DiagnosticSeverity::Warning,
         UnknownMemberPolicy::Reject => DiagnosticSeverity::Error,
+        UnknownMemberPolicy::Warn => DiagnosticSeverity::Warning,
     };
     sink.emit(build_diagnostic(
         severity,
@@ -170,10 +118,82 @@ pub(super) fn validate_one_field<'a>(
     ));
 }
 
+/// Evaluates occurrence cardinality bounds for one named [`FieldRule`].
+fn check_one_named_field_cardinality(
+    anchor: DiagnosticAnchor<'_>,
+    field_rule: &FieldRule,
+    count: usize,
+    sink: &mut DiagnosticSink,
+) {
+    if count < field_rule.min_occurrences() {
+        sink.emit(build_diagnostic(
+            DiagnosticSeverity::Error,
+            DiagnosticCode::MissingRequiredField,
+            anchor,
+            FieldSlotTarget {
+                arg_index: None,
+                field_name: Some(field_rule.name().to_owned()),
+            },
+            format!(
+                "Field `{}` occurred {count} time(s); minimum required is {}.",
+                field_rule.name(),
+                field_rule.min_occurrences()
+            ),
+        ));
+    } else if count > field_rule.max_occurrences() {
+        sink.emit(build_diagnostic(
+            DiagnosticSeverity::Error,
+            DiagnosticCode::TooManyFields,
+            anchor,
+            FieldSlotTarget {
+                arg_index: None,
+                field_name: Some(field_rule.name().to_owned()),
+            },
+            format!(
+                "Field `{}` occurred {count} time(s); maximum permitted is {}.",
+                field_rule.name(),
+                field_rule.max_occurrences()
+            ),
+        ));
+    }
+}
+
+/// Evaluates occurrence cardinality bounds for a wildcard [`WildcardFieldRule`].
+fn check_wildcard_field_cardinality(
+    anchor: DiagnosticAnchor<'_>,
+    wildcard: &WildcardFieldRule,
+    count: usize,
+    sink: &mut DiagnosticSink,
+) {
+    if count < wildcard.min_occurrences() {
+        sink.emit(build_diagnostic(
+            DiagnosticSeverity::Error,
+            DiagnosticCode::MissingRequiredField,
+            anchor,
+            FieldSlotTarget::NONE,
+            format!(
+                "Wildcard fields occurred {count} time(s); minimum required is {}.",
+                wildcard.min_occurrences()
+            ),
+        ));
+    } else if count > wildcard.max_occurrences() {
+        sink.emit(build_diagnostic(
+            DiagnosticSeverity::Error,
+            DiagnosticCode::TooManyFields,
+            anchor,
+            FieldSlotTarget::NONE,
+            format!(
+                "Wildcard fields occurred {count} time(s); maximum permitted is {}.",
+                wildcard.max_occurrences()
+            ),
+        ));
+    }
+}
+
 /// Validates arity and each present argument through the 3-stage gate (`STRAT-RULESET-014` Step 4).
 fn validate_field_arguments(
     field: &FieldNode,
-    addr: &str,
+    address: &str,
     fixed_args: &[ArgSlotRule],
     rest_arg: Option<&ArgSlotRule>,
     arity_bounds: (usize, usize),
@@ -183,7 +203,7 @@ fn validate_field_arguments(
     let (min_allowed, max_allowed) = arity_bounds;
     let actual = field.arguments.len();
     let field_anchor = DiagnosticAnchor {
-        address: addr,
+        address,
         meta,
         span: field.location(),
     };
@@ -221,33 +241,41 @@ fn validate_field_arguments(
         return;
     }
 
-    let check_count = actual.min(max_allowed);
-    for zero_index in 0..check_count {
+    for (zero_index, token) in field.arguments.iter().take(max_allowed).enumerate() {
         if sink.is_truncated() {
             return;
         }
-        let slot = if zero_index < fixed_args.len() {
-            &fixed_args[zero_index]
-        } else if let Some(rest) = rest_arg {
-            rest
-        } else {
+        let Some(slot) = fixed_args.get(zero_index).or(rest_arg) else {
             break;
         };
-        if let Err((code, message)) = validate_slot_argument(&field.arguments[zero_index], slot) {
-            sink.emit(build_diagnostic(
-                DiagnosticSeverity::Error,
-                code,
-                DiagnosticAnchor {
-                    address: addr,
-                    meta,
-                    span: field.argument_location(zero_index),
-                },
-                FieldSlotTarget {
-                    arg_index: Some(zero_index + 1),
-                    field_name: Some(field.name.clone()),
-                },
-                message.to_owned(),
-            ));
-        }
+        validate_one_field_argument(field, token, zero_index, slot, address, meta, sink);
+    }
+}
+
+/// Evaluates one present field argument token against its matched [`ArgSlotRule`].
+fn validate_one_field_argument(
+    field: &FieldNode,
+    token: &ArgumentToken,
+    zero_index: usize,
+    slot: &ArgSlotRule,
+    address: &str,
+    meta: RuleOriginMeta<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    if let Err((code, message)) = validate_slot_argument(token, slot) {
+        sink.emit(build_diagnostic(
+            DiagnosticSeverity::Error,
+            code,
+            DiagnosticAnchor {
+                address,
+                meta,
+                span: field.argument_location(zero_index),
+            },
+            FieldSlotTarget {
+                arg_index: Some(zero_index.saturating_add(1)),
+                field_name: Some(field.name.clone()),
+            },
+            message.to_owned(),
+        ));
     }
 }

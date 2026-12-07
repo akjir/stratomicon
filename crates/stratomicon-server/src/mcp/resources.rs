@@ -3,15 +3,26 @@
 
 //! Entity-blind MCP resource (`stratomicon://`), resource template, and prompt handlers.
 
+use std::sync::OnceLock;
+
 use serde_json::{json, Value as JsonValue};
 use stratomicon_protocol::{EntityFilterDto, OpenedVaultFileDto};
 
-use crate::error::{ServerError, JSONRPC_INVALID_PARAMS, MCP_RESOURCE_NOT_FOUND};
-use crate::security::percent_decode_relative_path;
+use crate::error::{
+    McpRpcError, ServerError, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
+    MCP_RESOURCE_NOT_FOUND,
+};
+use crate::security::{percent_decode_relative_path, percent_decode_single_segment};
 use crate::state::ServerState;
 
 /// Maximum number of indexed `.nom` entities enumerated in a single `resources/list` response.
 const MAX_LISTED_ENTITY_RESOURCES: usize = 200;
+
+/// Cached catalog of static MCP prompt definitions.
+static PROMPT_CATALOG: OnceLock<Vec<JsonValue>> = OnceLock::new();
+
+/// Cached catalog of static MCP resource URI templates.
+static RESOURCE_TEMPLATES: OnceLock<Vec<JsonValue>> = OnceLock::new();
 
 /// URI scheme prefix for all Stratomicon MCP resources.
 const RESOURCE_URI_PREFIX: &str = "stratomicon://";
@@ -21,79 +32,27 @@ pub(crate) fn get_prompt(
     state: &ServerState,
     prompt_name: &str,
     arguments: Option<&JsonValue>,
-) -> Result<JsonValue, (i64, String)> {
+) -> Result<JsonValue, McpRpcError> {
     match prompt_name {
         "draft_nom_entity" => resolve_draft_nom_prompt(state, arguments),
         "summarize_entity" => resolve_summarize_entity_prompt(state, arguments),
-        _ => Err((
+        _ => Err(McpRpcError::new(
             JSONRPC_INVALID_PARAMS,
-            "Requested MCP prompt was not found.".to_owned(),
+            "Requested MCP prompt was not found.",
         )),
     }
 }
 
-/// Returns the catalog of available MCP prompts.
+/// Returns the cached catalog of available MCP prompts.
 #[must_use]
-pub(crate) fn list_prompts() -> Vec<JsonValue> {
-    vec![
-        json!({
-            "name": "summarize_entity",
-            "description": "Load a .nom entity and its link context to produce a concise factual summary.",
-            "arguments": [
-                {
-                    "name": "entity_id",
-                    "description": "Stable path-independent 10-character Base62 .nom entity identifier.",
-                    "required": true
-                }
-            ]
-        }),
-        json!({
-            "name": "draft_nom_entity",
-            "description": "Generate canonical NOM Base 1.0.0 syntax for a new entity matching the active plugin schema.",
-            "arguments": [
-                {
-                    "name": "title",
-                    "description": "Entity filename stem (stored as the .nom filename without .nom; never as a title directive inside the file).",
-                    "required": true
-                },
-                {
-                    "name": "directive",
-                    "description": "Root entity directive declared by an active plugin ruleset (inspect stratomicon://schema).",
-                    "required": false
-                },
-                {
-                    "name": "reference_entity_id",
-                    "description": "Optional existing .nom entity ID to use as a structural reference.",
-                    "required": false
-                }
-            ]
-        }),
-    ]
+pub(crate) fn list_prompts() -> &'static [JsonValue] {
+    PROMPT_CATALOG.get_or_init(build_prompt_catalog)
 }
 
-/// Returns static resource templates supported by `resources/read`.
+/// Returns the cached catalog of static resource templates supported by `resources/read`.
 #[must_use]
-pub(crate) fn list_resource_templates() -> Vec<JsonValue> {
-    vec![
-        json!({
-            "uriTemplate": "stratomicon://entities/{entity_id}",
-            "name": "Canonical .nom entity source",
-            "description": "Exact plain-text NOM Base 1.0.0 file content addressed by path-independent entity ID.",
-            "mimeType": "text/plain"
-        }),
-        json!({
-            "uriTemplate": "stratomicon://entities/{entity_id}/detail",
-            "name": "Resolved .nom entity JSON",
-            "description": "Structured NOM Base 1.0.0 AST, outgoing links, incoming backlinks, and Layer 2 validation report.",
-            "mimeType": "application/json"
-        }),
-        json!({
-            "uriTemplate": "stratomicon://files/{relative_path}",
-            "name": "Vault file view",
-            "description": "Classified vault file text content or metadata.",
-            "mimeType": "text/plain"
-        }),
-    ]
+pub(crate) fn list_resource_templates() -> &'static [JsonValue] {
+    RESOURCE_TEMPLATES.get_or_init(build_resource_templates)
 }
 
 /// Lists concrete MCP resources including schema, runtime status, plugins, and open vault entities.
@@ -145,24 +104,19 @@ pub(crate) fn list_resources(state: &ServerState) -> Vec<JsonValue> {
 }
 
 /// Reads a single `stratomicon://` resource URI and returns MCP resource contents.
-pub(crate) fn read_resource(
-    state: &ServerState,
-    uri: &str,
-) -> Result<Vec<JsonValue>, (i64, String)> {
+pub(crate) fn read_resource(state: &ServerState, uri: &str) -> Result<Vec<JsonValue>, McpRpcError> {
     let Some(remainder) = uri.strip_prefix(RESOURCE_URI_PREFIX) else {
-        return Err((
+        return Err(McpRpcError::new(
             JSONRPC_INVALID_PARAMS,
-            "Resource URI must use the stratomicon:// scheme.".to_owned(),
+            "Resource URI must use the stratomicon:// scheme.",
         ));
     };
 
     if remainder == "config" {
-        let config = state.core().get_config().map_err(|error| {
-            (
-                MCP_RESOURCE_NOT_FOUND,
-                ServerError::from(error).sanitized_message(),
-            )
-        })?;
+        let config = state
+            .core()
+            .get_config()
+            .map_err(|error| McpRpcError::from_resource_error(&ServerError::from(error)))?;
         return Ok(vec![json!({
             "uri": uri,
             "mimeType": "text/plain",
@@ -171,29 +125,25 @@ pub(crate) fn read_resource(
     }
 
     if remainder == "schema" {
-        let schema = state.core().get_active_schema().map_err(|error| {
-            (
-                MCP_RESOURCE_NOT_FOUND,
-                ServerError::from(error).sanitized_message(),
-            )
-        })?;
+        let schema = state
+            .core()
+            .get_active_schema()
+            .map_err(|error| McpRpcError::from_resource_error(&ServerError::from(error)))?;
         return ok_json_resource(uri, &schema);
     }
 
     if remainder == "runtime/status" {
         let status = state
             .get_runtime_status()
-            .map_err(|error| (MCP_RESOURCE_NOT_FOUND, error.sanitized_message()))?;
+            .map_err(|error| McpRpcError::from_resource_error(&error))?;
         return ok_json_resource(uri, &status);
     }
 
     if remainder == "plugins" {
-        let plugins = state.core().list_plugins().map_err(|error| {
-            (
-                MCP_RESOURCE_NOT_FOUND,
-                ServerError::from(error).sanitized_message(),
-            )
-        })?;
+        let plugins = state
+            .core()
+            .list_plugins()
+            .map_err(|error| McpRpcError::from_resource_error(&ServerError::from(error)))?;
         return ok_json_resource(uri, &plugins);
     }
 
@@ -205,14 +155,76 @@ pub(crate) fn read_resource(
         return read_file_resource(state, uri, raw_file_path);
     }
 
-    Err((
+    Err(McpRpcError::new(
         MCP_RESOURCE_NOT_FOUND,
-        "Requested Stratomicon resource URI was not found.".to_owned(),
+        "Requested Stratomicon resource URI was not found.",
     ))
 }
 
-/// Extracts a string argument from an optional JSON arguments object.
-fn get_string_arg<'a>(arguments: Option<&'a JsonValue>, key: &str) -> Option<&'a str> {
+/// Builds the static catalog of available MCP prompts once.
+fn build_prompt_catalog() -> Vec<JsonValue> {
+    vec![
+        json!({
+            "name": "summarize_entity",
+            "description": "Load a .nom entity and its link context to produce a concise factual summary.",
+            "arguments": [
+                {
+                    "name": "entity_id",
+                    "description": "Stable path-independent 10-character Base62 .nom entity identifier.",
+                    "required": true
+                }
+            ]
+        }),
+        json!({
+            "name": "draft_nom_entity",
+            "description": "Generate canonical NOM Base 1.0.0 syntax for a new entity matching the active plugin schema.",
+            "arguments": [
+                {
+                    "name": "title",
+                    "description": "Entity filename stem (stored as the .nom filename without .nom; never as a title directive inside the file).",
+                    "required": true
+                },
+                {
+                    "name": "directive",
+                    "description": "Root entity directive declared by an active plugin ruleset (inspect stratomicon://schema).",
+                    "required": false
+                },
+                {
+                    "name": "reference_entity_id",
+                    "description": "Optional existing .nom entity ID to use as a structural reference.",
+                    "required": false
+                }
+            ]
+        }),
+    ]
+}
+
+/// Builds the static catalog of MCP resource URI templates once.
+fn build_resource_templates() -> Vec<JsonValue> {
+    vec![
+        json!({
+            "uriTemplate": "stratomicon://entities/{entity_id}",
+            "name": "Canonical .nom entity source",
+            "description": "Exact plain-text NOM Base 1.0.0 file content addressed by path-independent entity ID.",
+            "mimeType": "text/plain"
+        }),
+        json!({
+            "uriTemplate": "stratomicon://entities/{entity_id}/detail",
+            "name": "Resolved .nom entity JSON",
+            "description": "Structured NOM Base 1.0.0 AST, outgoing links, incoming backlinks, and Layer 2 validation report.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uriTemplate": "stratomicon://files/{relative_path}",
+            "name": "Vault file view",
+            "description": "Classified vault file text content or metadata.",
+            "mimeType": "text/plain"
+        }),
+    ]
+}
+
+/// Extracts a trimmed non-empty string argument from an optional JSON arguments object.
+fn get_string_argument<'a>(arguments: Option<&'a JsonValue>, key: &str) -> Option<&'a str> {
     arguments
         .and_then(JsonValue::as_object)
         .and_then(|object| object.get(key))
@@ -225,13 +237,9 @@ fn get_string_arg<'a>(arguments: Option<&'a JsonValue>, key: &str) -> Option<&'a
 fn ok_json_resource<T: serde::Serialize>(
     uri: &str,
     value: &T,
-) -> Result<Vec<JsonValue>, (i64, String)> {
-    let text = serde_json::to_string_pretty(value).map_err(|_| {
-        (
-            MCP_RESOURCE_NOT_FOUND,
-            "Resource serialization failed.".to_owned(),
-        )
-    })?;
+) -> Result<Vec<JsonValue>, McpRpcError> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|_| McpRpcError::new(JSONRPC_INTERNAL_ERROR, "Resource serialization failed."))?;
     Ok(vec![json!({
         "uri": uri,
         "mimeType": "application/json",
@@ -244,20 +252,18 @@ fn read_entity_resource(
     state: &ServerState,
     uri: &str,
     entity_part: &str,
-) -> Result<Vec<JsonValue>, (i64, String)> {
-    let (raw_id, as_detail) = if let Some(prefix) = entity_part.strip_suffix("/detail") {
+) -> Result<Vec<JsonValue>, McpRpcError> {
+    let (raw_entity_id, as_detail) = if let Some(prefix) = entity_part.strip_suffix("/detail") {
         (prefix, true)
     } else {
         (entity_part, false)
     };
-    let entity_id = percent_decode_relative_path(raw_id)
-        .map_err(|error| (JSONRPC_INVALID_PARAMS, error.sanitized_message()))?;
-    let detail = state.core().get_entity(&entity_id).map_err(|error| {
-        (
-            MCP_RESOURCE_NOT_FOUND,
-            ServerError::from(error).sanitized_message(),
-        )
-    })?;
+    let entity_id = percent_decode_single_segment(raw_entity_id)
+        .map_err(|error| McpRpcError::from_resource_error(&error))?;
+    let detail = state
+        .core()
+        .get_entity(&entity_id)
+        .map_err(|error| McpRpcError::from_resource_error(&ServerError::from(error)))?;
 
     if as_detail {
         ok_json_resource(uri, &detail)
@@ -275,18 +281,13 @@ fn read_file_resource(
     state: &ServerState,
     uri: &str,
     raw_file_path: &str,
-) -> Result<Vec<JsonValue>, (i64, String)> {
+) -> Result<Vec<JsonValue>, McpRpcError> {
     let relative_path = percent_decode_relative_path(raw_file_path)
-        .map_err(|error| (JSONRPC_INVALID_PARAMS, error.sanitized_message()))?;
+        .map_err(|error| McpRpcError::from_resource_error(&error))?;
     let opened = state
         .core()
         .open_vault_file(&relative_path, None)
-        .map_err(|error| {
-            (
-                MCP_RESOURCE_NOT_FOUND,
-                ServerError::from(error).sanitized_message(),
-            )
-        })?;
+        .map_err(|error| McpRpcError::from_resource_error(&ServerError::from(error)))?;
 
     match opened {
         OpenedVaultFileDto::NomEntity { detail, .. } => Ok(vec![json!({
@@ -310,39 +311,37 @@ fn read_file_resource(
 fn resolve_draft_nom_prompt(
     state: &ServerState,
     arguments: Option<&JsonValue>,
-) -> Result<JsonValue, (i64, String)> {
-    let Some(title) = get_string_arg(arguments, "title") else {
-        return Err((
+) -> Result<JsonValue, McpRpcError> {
+    let Some(title) = get_string_argument(arguments, "title") else {
+        return Err(McpRpcError::new(
             JSONRPC_INVALID_PARAMS,
-            "Prompt draft_nom_entity requires a non-empty title argument.".to_owned(),
+            "Prompt draft_nom_entity requires a non-empty title argument.",
         ));
     };
 
-    let active_schema = state.core().get_active_schema().ok();
-    let directive = get_string_arg(arguments, "directive")
-        .map(str::to_owned)
-        .or_else(|| {
-            active_schema
-                .as_ref()
-                .and_then(|schema| schema.entity_rules.first())
-                .map(|rule| rule.directive.clone())
-        })
-        .unwrap_or_else(|| "entity".to_owned());
-
-    let reference_section = if let Some(ref_id) = get_string_arg(arguments, "reference_entity_id") {
-        let ref_detail = state.core().get_entity(ref_id).map_err(|error| {
-            (
-                MCP_RESOURCE_NOT_FOUND,
-                ServerError::from(error).sanitized_message(),
-            )
-        })?;
-        format!(
-            "\nReference entity `{ref_id}`:\n```nom\n{}\n```",
-            ref_detail.raw_nom
-        )
-    } else {
-        String::new()
+    let directive = match get_string_argument(arguments, "directive") {
+        Some(explicit) => explicit.to_owned(),
+        None => state
+            .core()
+            .get_active_schema()
+            .ok()
+            .and_then(|schema| schema.entity_rules.into_iter().next())
+            .map_or_else(|| "entity".to_owned(), |rule| rule.directive),
     };
+
+    let reference_section =
+        if let Some(reference_id) = get_string_argument(arguments, "reference_entity_id") {
+            let reference_detail = state
+                .core()
+                .get_entity(reference_id)
+                .map_err(|error| McpRpcError::from_resource_error(&ServerError::from(error)))?;
+            format!(
+                "\nReference entity `{reference_id}`:\n```nom\n{}\n```",
+                reference_detail.raw_nom
+            )
+        } else {
+            String::new()
+        };
 
     let prompt_text = format!(
         "Draft a valid NOM Base 1.0.0 `{directive}` entity for file \"{title}.nom\".\n\
@@ -370,19 +369,17 @@ fn resolve_draft_nom_prompt(
 fn resolve_summarize_entity_prompt(
     state: &ServerState,
     arguments: Option<&JsonValue>,
-) -> Result<JsonValue, (i64, String)> {
-    let Some(entity_id) = get_string_arg(arguments, "entity_id") else {
-        return Err((
+) -> Result<JsonValue, McpRpcError> {
+    let Some(entity_id) = get_string_argument(arguments, "entity_id") else {
+        return Err(McpRpcError::new(
             JSONRPC_INVALID_PARAMS,
-            "Prompt summarize_entity requires a non-empty entity_id argument.".to_owned(),
+            "Prompt summarize_entity requires a non-empty entity_id argument.",
         ));
     };
-    let detail = state.core().get_entity(entity_id).map_err(|error| {
-        (
-            MCP_RESOURCE_NOT_FOUND,
-            ServerError::from(error).sanitized_message(),
-        )
-    })?;
+    let detail = state
+        .core()
+        .get_entity(entity_id)
+        .map_err(|error| McpRpcError::from_resource_error(&ServerError::from(error)))?;
 
     let prompt_text = format!(
         "Summarize Stratomicon `{}` entity `{}` ({}) concisely.\n\

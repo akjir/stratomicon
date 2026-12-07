@@ -20,11 +20,9 @@ impl CoreApi {
     ///
     /// Returns [`NomBaseError`] when Layer 1 `NOM Base 1.0.0` decoding fails.
     pub fn check_ruleset_nom(
-        &self,
         raw_nom: &str,
         expected: Option<(RulesetOrigin, &str)>,
     ) -> Result<Result<(), Vec<CompileError>>, NomBaseError> {
-        let _ = &self.rulesets;
         let parsed = parse_nom_base_str(raw_nom)?;
         Ok(check_ruleset(&parsed, expected))
     }

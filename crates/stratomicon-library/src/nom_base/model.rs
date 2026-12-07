@@ -35,105 +35,6 @@ pub const MAX_TOKEN_BYTES: usize = 65_536;
 /// Exact required `NOM Base` version header token (`NOM-COMPAT-001`).
 pub const NOM_BASE_VERSION: &str = "1.0.0";
 
-/// Typed `NOM Base 1.0.0` parse or canonical serialization error with 1-based `(line, column)` (`NOM-VAL-001`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct NomBaseError {
-    /// Normative `NOM Base` error code from Appendix A.1.
-    pub code: NomBaseErrorCode,
-    /// One-based UTF-8 byte offset within `line`.
-    pub column: usize,
-    /// One-based physical line number.
-    pub line: usize,
-}
-
-impl NomBaseError {
-    /// Constructs a [`NomBaseError`] at explicit 1-based `(line, column)`.
-    #[must_use]
-    pub const fn new(code: NomBaseErrorCode, line: usize, column: usize) -> Self {
-        Self { code, column, line }
-    }
-
-    /// Constructs a pre-scan or in-memory serializer [`NomBaseError`] at `(1, 1)`.
-    #[must_use]
-    pub const fn at_origin(code: NomBaseErrorCode) -> Self {
-        Self {
-            code,
-            column: 1,
-            line: 1,
-        }
-    }
-}
-
-impl Display for NomBaseError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        write!(
-            formatter,
-            "{} at {}:{}",
-            self.code.as_str(),
-            self.line,
-            self.column
-        )
-    }
-}
-
-impl Error for NomBaseError {}
-
-/// Single-file normative `NOM Base 1.0.0` error codes (`NOM-ERR-001`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NomBaseErrorCode {
-    /// Duplicate sibling `<block_id>`, duplicate `deleted` entry, or live/tombstone collision.
-    DuplicateIdentifier,
-    /// Attached `{`, wrong header token count, or mismatched `modified` presence.
-    InvalidBlockHeader,
-    /// Line starting with `{`, `"`, or malformed leading directive name.
-    InvalidDirectiveName,
-    /// Unsupported backslash escape outside `\"`, `\\`, `\n`, `\r`, `\t`.
-    InvalidEscapeSequence,
-    /// Quoted or malformed `<entity_id>` or `<block_id>`.
-    InvalidIdentifier,
-    /// Structural framing violation (unmatched `}`, missing/extra Entity, direct field after block, etc.).
-    InvalidStructure,
-    /// Quoted, malformed, or out-of-range `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp.
-    InvalidTimestamp,
-    /// Any `NOM-VAL-002` resource bound exceeded.
-    LimitExceeded,
-    /// Standalone Field statement with zero arguments and no opening `{`.
-    MissingDirectiveArgument,
-    /// Missing or malformed Statement 1 `NOM` header.
-    MissingVersionHeader,
-    /// `EOF` reached while `depth > 0`.
-    UnclosedBlock,
-    /// Invalid UTF-8, BOM, forbidden control/BiDi scalar, standalone `CR`, attached `"`, or stray token.
-    UnexpectedToken,
-    /// Initial `NOM` Field specifies a version other than unquoted `1.0.0` or extra arguments.
-    UnsupportedVersion,
-    /// Double-quoted string hits raw `\r`, raw `\n`, or `EOF` before closing `"`.
-    UnterminatedString,
-}
-
-impl NomBaseErrorCode {
-    /// Returns the exact normative Appendix A.1 code name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DuplicateIdentifier => "DuplicateIdentifier",
-            Self::InvalidBlockHeader => "InvalidBlockHeader",
-            Self::InvalidDirectiveName => "InvalidDirectiveName",
-            Self::InvalidEscapeSequence => "InvalidEscapeSequence",
-            Self::InvalidIdentifier => "InvalidIdentifier",
-            Self::InvalidStructure => "InvalidStructure",
-            Self::InvalidTimestamp => "InvalidTimestamp",
-            Self::LimitExceeded => "LimitExceeded",
-            Self::MissingDirectiveArgument => "MissingDirectiveArgument",
-            Self::MissingVersionHeader => "MissingVersionHeader",
-            Self::UnclosedBlock => "UnclosedBlock",
-            Self::UnexpectedToken => "UnexpectedToken",
-            Self::UnsupportedVersion => "UnsupportedVersion",
-            Self::UnterminatedString => "UnterminatedString",
-        }
-    }
-}
-
 /// Single Layer 1 Field argument preserving `BareWord` vs. `QuotedString` token form (`NOM-MODEL-003`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ArgumentToken {
@@ -305,6 +206,105 @@ pub struct FileNode {
     pub entity: EntityNode,
     /// Base format version string (exact `"1.0.0"`).
     pub nom_version: String,
+}
+
+/// Typed `NOM Base 1.0.0` parse or canonical serialization error with 1-based `(line, column)` (`NOM-VAL-001`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NomBaseError {
+    /// Normative `NOM Base` error code from Appendix A.1.
+    pub code: NomBaseErrorCode,
+    /// One-based UTF-8 byte offset within `line`.
+    pub column: usize,
+    /// One-based physical line number.
+    pub line: usize,
+}
+
+impl NomBaseError {
+    /// Constructs a [`NomBaseError`] at explicit 1-based `(line, column)`.
+    #[must_use]
+    pub const fn new(code: NomBaseErrorCode, line: usize, column: usize) -> Self {
+        Self { code, column, line }
+    }
+
+    /// Constructs a pre-scan or in-memory serializer [`NomBaseError`] at `(1, 1)`.
+    #[must_use]
+    pub const fn at_origin(code: NomBaseErrorCode) -> Self {
+        Self {
+            code,
+            column: 1,
+            line: 1,
+        }
+    }
+}
+
+impl Display for NomBaseError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        write!(
+            formatter,
+            "{} at {}:{}",
+            self.code.as_str(),
+            self.line,
+            self.column
+        )
+    }
+}
+
+impl Error for NomBaseError {}
+
+/// Single-file normative `NOM Base 1.0.0` error codes (`NOM-ERR-001`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NomBaseErrorCode {
+    /// Duplicate sibling `<block_id>`, duplicate `deleted` entry, or live/tombstone collision.
+    DuplicateIdentifier,
+    /// Attached `{`, wrong header token count, or mismatched `modified` presence.
+    InvalidBlockHeader,
+    /// Line starting with `{`, `"`, or malformed leading directive name.
+    InvalidDirectiveName,
+    /// Unsupported backslash escape outside `\"`, `\\`, `\n`, `\r`, `\t`.
+    InvalidEscapeSequence,
+    /// Quoted or malformed `<entity_id>` or `<block_id>`.
+    InvalidIdentifier,
+    /// Structural framing violation (unmatched `}`, missing/extra Entity, direct field after block, etc.).
+    InvalidStructure,
+    /// Quoted, malformed, or out-of-range `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp.
+    InvalidTimestamp,
+    /// Any `NOM-VAL-002` resource bound exceeded.
+    LimitExceeded,
+    /// Standalone Field statement with zero arguments and no opening `{`.
+    MissingDirectiveArgument,
+    /// Missing or malformed Statement 1 `NOM` header.
+    MissingVersionHeader,
+    /// `EOF` reached while `depth > 0`.
+    UnclosedBlock,
+    /// Invalid UTF-8, BOM, forbidden control/BiDi scalar, standalone `CR`, attached `"`, or stray token.
+    UnexpectedToken,
+    /// Initial `NOM` Field specifies a version other than unquoted `1.0.0` or extra arguments.
+    UnsupportedVersion,
+    /// Double-quoted string hits raw `\r`, raw `\n`, or `EOF` before closing `"`.
+    UnterminatedString,
+}
+
+impl NomBaseErrorCode {
+    /// Returns the exact normative Appendix A.1 code name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DuplicateIdentifier => "DuplicateIdentifier",
+            Self::InvalidBlockHeader => "InvalidBlockHeader",
+            Self::InvalidDirectiveName => "InvalidDirectiveName",
+            Self::InvalidEscapeSequence => "InvalidEscapeSequence",
+            Self::InvalidIdentifier => "InvalidIdentifier",
+            Self::InvalidStructure => "InvalidStructure",
+            Self::InvalidTimestamp => "InvalidTimestamp",
+            Self::LimitExceeded => "LimitExceeded",
+            Self::MissingDirectiveArgument => "MissingDirectiveArgument",
+            Self::MissingVersionHeader => "MissingVersionHeader",
+            Self::UnclosedBlock => "UnclosedBlock",
+            Self::UnexpectedToken => "UnexpectedToken",
+            Self::UnsupportedVersion => "UnsupportedVersion",
+            Self::UnterminatedString => "UnterminatedString",
+        }
+    }
 }
 
 /// One-based UTF-8 byte source coordinate attached to parsed `NOM Base` AST nodes (`NOM-VAL-001`).

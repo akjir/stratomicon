@@ -13,6 +13,9 @@ use stratomicon_core::{
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::plugins::PluginDescriptorDto;
 
+/// Maximum host permission entries accepted in one [`CoreBridge::set_plugin_host_permissions`] call.
+const MAX_HOST_PERMISSION_REQUESTS: usize = 32;
+
 impl CoreBridge {
     /// Loads bundled Core plugins from `directory` into the managed core plugin registry.
     ///
@@ -75,9 +78,11 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn list_plugins(&self) -> Result<Vec<PluginDescriptorDto>, CoreBridgeError> {
-        let core = self.lock_core()?;
-        Ok(core
-            .list_plugins()
+        let descriptors = {
+            let core = self.lock_core()?;
+            core.list_plugins()
+        };
+        Ok(descriptors
             .into_iter()
             .map(PluginDescriptorDto::from)
             .collect())
@@ -121,9 +126,10 @@ impl CoreBridge {
         &self,
         allowed: bool,
     ) -> Result<Vec<PluginDescriptorDto>, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let descriptors =
-            core.with_mutation_source(self.source, |api| api.set_allow_external_plugins(allowed))?;
+        let descriptors = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| api.set_allow_external_plugins(allowed))?
+        };
         Ok(descriptors
             .into_iter()
             .map(PluginDescriptorDto::from)
@@ -139,9 +145,10 @@ impl CoreBridge {
         &self,
         enabled: bool,
     ) -> Result<Vec<PluginDescriptorDto>, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let descriptors =
-            core.with_mutation_source(self.source, |api| api.set_global_wasm_enabled(enabled))?;
+        let descriptors = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| api.set_global_wasm_enabled(enabled))?
+        };
         Ok(descriptors
             .into_iter()
             .map(PluginDescriptorDto::from)
@@ -158,10 +165,12 @@ impl CoreBridge {
         plugin_id: &str,
         enabled: bool,
     ) -> Result<PluginDescriptorDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let descriptor = core.with_mutation_source(self.source, |api| {
-            api.set_plugin_enabled(plugin_id, enabled)
-        })?;
+        let descriptor = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.set_plugin_enabled(plugin_id, enabled)
+            })?
+        };
         Ok(PluginDescriptorDto::from(descriptor))
     }
 
@@ -170,27 +179,20 @@ impl CoreBridge {
     /// # Errors
     ///
     /// Returns [`CoreBridgeError`] when the plugin is missing, a permission token is invalid or
-    /// undeclared, or state locking/persistence fails.
+    /// undeclared, the permission list exceeds the bounded request limit, or state
+    /// locking/persistence fails.
     pub fn set_plugin_host_permissions(
         &self,
         plugin_id: &str,
         permission_names: &[String],
     ) -> Result<PluginDescriptorDto, CoreBridgeError> {
-        let mut parsed = Vec::with_capacity(permission_names.len());
-        for raw in permission_names {
-            let Some(permission) = PluginPermission::from_str_name(raw.trim()) else {
-                return Err(CoreBridgeError::Core(CoreError::Plugin(
-                    PluginError::PermissionDenied {
-                        permission: "unknown",
-                    },
-                )));
-            };
-            parsed.push(permission);
-        }
-        let mut core = self.lock_core()?;
-        let descriptor = core.with_mutation_source(self.source, |api| {
-            api.set_plugin_host_permissions(plugin_id, &parsed)
-        })?;
+        let parsed = parse_host_permissions(permission_names)?;
+        let descriptor = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.set_plugin_host_permissions(plugin_id, &parsed)
+            })?
+        };
         Ok(PluginDescriptorDto::from(descriptor))
     }
 
@@ -204,10 +206,37 @@ impl CoreBridge {
         plugin_id: &str,
         approved: bool,
     ) -> Result<PluginDescriptorDto, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        let descriptor = core.with_mutation_source(self.source, |api| {
-            api.set_plugin_wasm_approval(plugin_id, approved)
-        })?;
+        let descriptor = {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.set_plugin_wasm_approval(plugin_id, approved)
+            })?
+        };
         Ok(PluginDescriptorDto::from(descriptor))
     }
+}
+
+/// Validates request bounds and parses raw host permission names before locking core state.
+fn parse_host_permissions(
+    permission_names: &[String],
+) -> Result<Vec<PluginPermission>, CoreBridgeError> {
+    if permission_names.len() > MAX_HOST_PERMISSION_REQUESTS {
+        return Err(CoreBridgeError::Core(CoreError::Plugin(
+            PluginError::PermissionDenied {
+                permission: "limit_exceeded",
+            },
+        )));
+    }
+    let mut parsed = Vec::with_capacity(permission_names.len().min(MAX_HOST_PERMISSION_REQUESTS));
+    for raw in permission_names {
+        let Some(permission) = PluginPermission::from_str_name(raw.trim()) else {
+            return Err(CoreBridgeError::Core(CoreError::Plugin(
+                PluginError::PermissionDenied {
+                    permission: "unknown",
+                },
+            )));
+        };
+        parsed.push(permission);
+    }
+    Ok(parsed)
 }

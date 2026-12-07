@@ -7,23 +7,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
-use stratomicon_library::{
-    constant_time_eq_bytes, encode_base64, mime_type_for_path, NomUtcTimestamp,
-};
+use stratomicon_library::{encode_base64, mime_type_for_path};
 use stratomicon_plugin::{
     ActivePluginRuleset, ConfigTierPolicy, CorePluginLoadReport, CorePluginWhitelist,
-    PluginDescriptor, PluginError, PluginOrigin, PluginPermission,
+    PluginDescriptor, PluginError, PluginOrigin, PluginPermission, RulesetDeclSpec,
 };
-use stratomicon_ruleset::{
-    compile as compile_rulesets, CompiledRegistry, RulesetInput, RulesetOrigin,
-};
+use stratomicon_ruleset::CompiledRegistry;
 
+use crate::api::plugin_helpers::{
+    build_plugin_config_payload, build_stored_plugin_policies, compile_active_ruleset_entries,
+    is_stored_host_permissions_approval_valid, is_stored_wasm_approval_valid,
+    parse_wasm_config_mutation, record_single_wasm_log_entry,
+};
 use crate::api::CoreApi;
-use crate::config::{ConfigDocument, ConfigScope, ConfigStore, StoredPluginPolicy};
+use crate::config::{ConfigScope, ConfigValue};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
-use crate::logging::{LogLevel, LogSource, LogStore, LogSubsystem};
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::runtime::{
     RelativeVaultPath, EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY,
 };
@@ -32,7 +32,29 @@ use crate::storage::files::{self, MAX_PLUGIN_ASSET_BYTES};
 /// Maximum structured log entries accepted from a single WASM command response.
 const MAX_WASM_LOG_ENTRIES_PER_CALL: usize = 32;
 
+/// Compact active-plugin ruleset signature used to skip redundant ruleset recompilation on policy changes.
+#[derive(Eq, PartialEq)]
+struct ActiveRulesetSignature {
+    package_sha256: Option<String>,
+    plugin_id: String,
+    rulesets: Vec<RulesetDeclSpec>,
+}
+
 impl CoreApi {
+    /// Returns all declared and hash-pinned approved desktop host permissions for active `plugin_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing or inactive.
+    pub fn approved_host_permissions_for_active(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<PluginPermission>, CoreError> {
+        Ok(self
+            .plugins
+            .approved_host_permissions_for_active(plugin_id)?)
+    }
+
     /// Loads bundled Core plugins from `directory` into the active plugin registry.
     ///
     /// # Errors
@@ -57,16 +79,15 @@ impl CoreApi {
             .plugins
             .load_core_plugins_dir_excluding(directory, excluded_ids)?;
         self.sync_active_rulesets_from_plugins();
-        let mut fields = BTreeMap::new();
-        fields.insert("count".to_owned(), count.to_string());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Plugin),
             "plugins.core.loaded",
-            &fields,
             None,
+            |fields| {
+                fields.insert("count".to_owned(), count.to_string());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(count)
     }
@@ -88,29 +109,7 @@ impl CoreApi {
             self.plugins
                 .load_core_plugins_dir_verified(directory, whitelist, excluded_ids)?;
         self.sync_active_rulesets_from_plugins();
-        let mut loaded_fields = BTreeMap::new();
-        loaded_fields.insert("count".to_owned(), report.loaded_ids.len().to_string());
-        loaded_fields.insert("plugins".to_owned(), report.loaded_ids.join(","));
-        let mut recorded_any = self.logger.record(
-            LogLevel::Info,
-            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
-            "plugins.core.verified",
-            &loaded_fields,
-            None,
-        );
-        for rejected in &report.rejected {
-            let mut rejected_fields = BTreeMap::new();
-            rejected_fields.insert("plugin_id".to_owned(), rejected.plugin_id.clone());
-            rejected_fields.insert("reason".to_owned(), rejected.reason_code.to_owned());
-            recorded_any |= self.logger.record(
-                LogLevel::Error,
-                &LogSource::CoreSubsystem(LogSubsystem::Plugin),
-                "plugins.core.rejected",
-                &rejected_fields,
-                Some(&rejected.detail),
-            );
-        }
-        self.emit_log_update_if_recorded(recorded_any);
+        self.record_core_verification_logs(&report);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(report)
     }
@@ -121,7 +120,7 @@ impl CoreApi {
     /// permission, the host reads the bounded vault file safely and injects `"fileBytesBase64"`
     /// into the guest payload. When the plugin holds `config:read`, the host injects a read-only
     /// `"config"` snapshot. When the guest returns `"configMutations"`, the host enforces
-    /// `config:write` and applies validated changes strictly to `ConfigScope::Plugin(plugin_id)`.
+    /// `config:write` and applies validated changes atomically strictly to `ConfigScope::Plugin(plugin_id)`.
     /// Optional guest-emitted `"logs"` arrays are recorded under `PLUGIN:<plugin_id>`.
     ///
     /// # Errors
@@ -139,17 +138,16 @@ impl CoreApi {
             .invoke_command(plugin_id, command, &prepared_payload)?;
         self.apply_wasm_config_mutations(plugin_id, &response)?;
         self.apply_wasm_log_entries(plugin_id, &response);
-        let mut fields = BTreeMap::new();
-        fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
-        fields.insert("command".to_owned(), command.to_owned());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Debug,
             &LogSource::CoreSubsystem(LogSubsystem::Plugin),
             "plugin.command.invoke",
-            &fields,
             None,
+            |fields| {
+                fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                fields.insert("command".to_owned(), command.to_owned());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         Ok(response)
     }
 
@@ -183,6 +181,23 @@ impl CoreApi {
         )?;
         let mime_type = mime_type_for_path(asset_relative_path);
         Ok((bytes, mime_type))
+    }
+
+    /// Verifies that `plugin_id` is active, declares `permission`, and has explicit hash-pinned
+    /// user approval when `permission` is a desktop host-privileged capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks the manifest permission,
+    /// or has not received explicit approval for the active package hash.
+    pub fn require_plugin_host_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<(), CoreError> {
+        Ok(self
+            .plugins
+            .require_host_permission(plugin_id, permission)?)
     }
 
     /// Enables or disables external plugin activation globally, atomically rescanning the active
@@ -236,13 +251,16 @@ impl CoreApi {
         &mut self,
         enabled: bool,
     ) -> Result<Vec<PluginDescriptor>, CoreError> {
+        let previous_rulesets = self.active_ruleset_signatures();
         let previous_policy = self.plugins.policy().clone();
         self.plugins.set_global_wasm_enabled(enabled);
         if let Err(error) = self.persist_plugins_policy_to_config() {
             *self.plugins.policy_mut() = previous_policy;
             return Err(error);
         }
-        self.sync_active_rulesets_from_plugins();
+        if self.active_ruleset_signatures() != previous_rulesets {
+            self.sync_active_rulesets_from_plugins();
+        }
         self.record_plugin_policy_log("plugins.wasm.policy", None, enabled);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(self.plugins.list_plugins())
@@ -258,47 +276,19 @@ impl CoreApi {
         plugin_id: &str,
         enabled: bool,
     ) -> Result<PluginDescriptor, CoreError> {
+        let previous_rulesets = self.active_ruleset_signatures();
         let previous_policy = self.plugins.policy().clone();
         let descriptor = self.plugins.set_plugin_enabled(plugin_id, enabled)?;
         if let Err(error) = self.persist_plugins_policy_to_config() {
             *self.plugins.policy_mut() = previous_policy;
             return Err(error);
         }
-        self.sync_active_rulesets_from_plugins();
+        if self.active_ruleset_signatures() != previous_rulesets {
+            self.sync_active_rulesets_from_plugins();
+        }
         self.record_plugin_policy_log("plugin.enabled", Some(plugin_id), enabled);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(descriptor)
-    }
-
-    /// Returns all declared and hash-pinned approved desktop host permissions for active `plugin_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when the plugin is missing or inactive.
-    pub fn approved_host_permissions_for_active(
-        &self,
-        plugin_id: &str,
-    ) -> Result<Vec<PluginPermission>, CoreError> {
-        Ok(self
-            .plugins
-            .approved_host_permissions_for_active(plugin_id)?)
-    }
-
-    /// Verifies that `plugin_id` is active, declares `permission`, and has explicit hash-pinned
-    /// user approval when `permission` is a desktop host-privileged capability.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks the manifest permission,
-    /// or has not received explicit approval for the active package hash.
-    pub fn require_plugin_host_permission(
-        &self,
-        plugin_id: &str,
-        permission: PluginPermission,
-    ) -> Result<(), CoreError> {
-        Ok(self
-            .plugins
-            .require_host_permission(plugin_id, permission)?)
     }
 
     /// Grants or revokes hash-pinned desktop host permissions (`system_fs:*`, `os:launch`) for a
@@ -321,23 +311,22 @@ impl CoreApi {
             *self.plugins.policy_mut() = previous_policy;
             return Err(error);
         }
-        let mut fields = BTreeMap::new();
-        fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
-        let permission_names: Vec<&str> = descriptor
-            .approved_host_permissions
-            .iter()
-            .copied()
-            .map(PluginPermission::as_str)
-            .collect();
-        fields.insert("permissions".to_owned(), permission_names.join(","));
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Plugin),
             "plugin.host_permissions.approval",
-            &fields,
             None,
+            |fields| {
+                fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                let permission_names: Vec<&str> = descriptor
+                    .approved_host_permissions
+                    .iter()
+                    .copied()
+                    .map(PluginPermission::as_str)
+                    .collect();
+                fields.insert("permissions".to_owned(), permission_names.join(","));
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(descriptor)
     }
@@ -352,6 +341,7 @@ impl CoreApi {
         plugin_id: &str,
         approved: bool,
     ) -> Result<PluginDescriptor, CoreError> {
+        let previous_rulesets = self.active_ruleset_signatures();
         let previous_policy = self.plugins.policy().clone();
         let descriptor = self
             .plugins
@@ -360,7 +350,9 @@ impl CoreApi {
             *self.plugins.policy_mut() = previous_policy;
             return Err(error);
         }
-        self.sync_active_rulesets_from_plugins();
+        if self.active_ruleset_signatures() != previous_rulesets {
+            self.sync_active_rulesets_from_plugins();
+        }
         self.record_plugin_policy_log("plugin.wasm.approval", Some(plugin_id), approved);
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(descriptor)
@@ -388,16 +380,15 @@ impl CoreApi {
                 let count = active_entries.len();
                 self.rulesets = compiled;
                 if count > 0 {
-                    let mut fields = BTreeMap::new();
-                    fields.insert("count".to_owned(), count.to_string());
-                    let recorded = self.logger.record(
+                    self.record_log_lazy(
                         LogLevel::Debug,
                         &LogSource::CoreSubsystem(LogSubsystem::Plugin),
                         "plugins.rulesets.compiled",
-                        &fields,
                         None,
+                        |fields| {
+                            fields.insert("count".to_owned(), count.to_string());
+                        },
                     );
-                    self.emit_log_update_if_recorded(recorded);
                 }
             }
             Err((error_code, detail)) => {
@@ -413,40 +404,20 @@ impl CoreApi {
         self.refresh_open_vault_index_if_rulesets_changed(&previous);
     }
 
-    /// Re-indexes an open vault in place when active rulesets changed so `FieldRef` links stay accurate.
-    fn refresh_open_vault_index_if_rulesets_changed(&mut self, previous: &CompiledRegistry) {
-        if *previous == self.rulesets {
-            return;
-        }
-        if let Some(vault) = self.vault.as_mut() {
-            let _ = vault.refresh_index_for_ruleset_change(&self.rulesets);
-        }
-    }
-
     /// Synchronizes [`stratomicon_plugin::PluginTrustPolicy`] from `plugins` (`STRAT-CONFIG 0.8.0`).
     ///
     /// Enforces SHA-256 hash pinning whenever both persisted `wasm_sha256` and loaded
     /// `package_sha256` are present. Returns `true` when any trust policy setting changed.
     pub(super) fn sync_plugins_policy_from_config(&mut self) -> bool {
-        let plugins_scope = ConfigScope::Module("plugins".to_owned());
         let document = self.config.document();
         let allow_external = document
-            .get_bool(&plugins_scope, "allow_external")
+            .get_module_bool("plugins", "allow_external")
             .unwrap_or(false);
         let wasm_enabled = document
-            .get_bool(&plugins_scope, "wasm_enabled")
+            .get_module_bool("plugins", "wasm_enabled")
             .unwrap_or(true);
         let stored_policies = self.config.stored().read_plugin_policies();
-        let loaded_digests: BTreeMap<String, String> = self
-            .plugins
-            .list_plugins()
-            .into_iter()
-            .filter_map(|descriptor| {
-                descriptor
-                    .package_sha256
-                    .map(|digest| (descriptor.id, digest))
-            })
-            .collect();
+        let loaded_digests = self.loaded_package_digests();
 
         let mut disabled = Vec::new();
         let mut approved_external_wasm = Vec::new();
@@ -482,7 +453,21 @@ impl CoreApi {
         *self.plugins.policy() != previous
     }
 
-    /// Applies optional guest-emitted `"configMutations"` strictly to `plugin_id`'s own scope.
+    /// Captures active plugin ruleset descriptors to detect whether a policy toggle affects active rulesets.
+    fn active_ruleset_signatures(&self) -> Vec<ActiveRulesetSignature> {
+        self.plugins
+            .list_plugins()
+            .into_iter()
+            .filter(|descriptor| descriptor.active && !descriptor.rulesets.is_empty())
+            .map(|descriptor| ActiveRulesetSignature {
+                package_sha256: descriptor.package_sha256,
+                plugin_id: descriptor.id,
+                rulesets: descriptor.rulesets,
+            })
+            .collect()
+    }
+
+    /// Applies optional guest-emitted `"configMutations"` atomically to `plugin_id`'s own scope.
     fn apply_wasm_config_mutations(
         &mut self,
         plugin_id: &str,
@@ -502,16 +487,15 @@ impl CoreApi {
             .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         let own_scope = ConfigScope::plugin(plugin_id)?;
         let enforce_external_quota = !self.plugins.is_core_plugin(plugin_id);
-        let mut changed_keys = Vec::with_capacity(mutations.len());
+        let mut batch: Vec<(String, Option<ConfigValue>)> = Vec::with_capacity(mutations.len());
+        let mut changed_keys: Vec<String> = Vec::with_capacity(mutations.len());
         for entry in mutations {
-            let key = apply_single_wasm_config_mutation(
-                &mut self.config,
-                &own_scope,
-                enforce_external_quota,
-                entry,
-            )?;
-            changed_keys.push(key);
+            let (key, value_option) = parse_wasm_config_mutation(entry)?;
+            changed_keys.push(key.clone());
+            batch.push((key, value_option));
         }
+        self.config
+            .apply_plugin_mutations(&own_scope, &batch, enforce_external_quota)?;
         self.emit_event(CoreEvent::ConfigChanged {
             keys: changed_keys,
             scope: own_scope,
@@ -521,6 +505,9 @@ impl CoreApi {
 
     /// Records optional structured `"logs"` entries emitted by a WASM guest strictly under `PLUGIN:<plugin_id>`.
     fn apply_wasm_log_entries(&mut self, plugin_id: &str, response: &JsonValue) {
+        if !self.logger.is_enabled() {
+            return;
+        }
         let Some(entries) = response
             .as_object()
             .and_then(|object| object.get("logs"))
@@ -528,11 +515,25 @@ impl CoreApi {
         else {
             return;
         };
+        let source = LogSource::Plugin(plugin_id.to_owned());
         let mut recorded_any = false;
         for entry in entries.iter().take(MAX_WASM_LOG_ENTRIES_PER_CALL) {
-            recorded_any |= record_single_wasm_log_entry(&mut self.logger, plugin_id, entry);
+            recorded_any |= record_single_wasm_log_entry(&mut self.logger, &source, entry);
         }
         self.emit_log_update_if_recorded(recorded_any);
+    }
+
+    /// Collects SHA-256 package digests of all currently loaded plugins keyed by plugin ID.
+    fn loaded_package_digests(&self) -> BTreeMap<String, String> {
+        self.plugins
+            .list_plugins()
+            .into_iter()
+            .filter_map(|descriptor| {
+                descriptor
+                    .package_sha256
+                    .map(|digest| (descriptor.id, digest))
+            })
+            .collect()
     }
 
     /// Persists the active [`stratomicon_plugin::PluginTrustPolicy`] into `plugins` (`STRAT-CONFIG 0.8.0`).
@@ -546,60 +547,17 @@ impl CoreApi {
         let approved_host_map = policy.approved_host_permissions_map().clone();
 
         let existing_policies = self.config.stored().read_plugin_policies();
-        let loaded_digests: BTreeMap<String, String> = self
-            .plugins
-            .list_plugins()
-            .into_iter()
-            .filter_map(|descriptor| {
-                descriptor
-                    .package_sha256
-                    .map(|digest| (descriptor.id, digest))
-            })
-            .collect();
+        let loaded_digests = self.loaded_package_digests();
+        let next_policies = build_stored_plugin_policies(
+            disabled_ids,
+            approved_ids,
+            approved_host_map,
+            &existing_policies,
+            &loaded_digests,
+        );
 
-        let now = NomUtcTimestamp::now();
-        let mut next_policies: BTreeMap<String, StoredPluginPolicy> = BTreeMap::new();
-        for plugin_id in disabled_ids {
-            next_policies.entry(plugin_id).or_default().enabled = Some(false);
-        }
-        for plugin_id in approved_ids {
-            let previous = existing_policies.get(&plugin_id);
-            let digest = loaded_digests
-                .get(&plugin_id)
-                .cloned()
-                .or_else(|| previous.and_then(|entry| entry.wasm_sha256.clone()));
-            let approved_at = previous
-                .and_then(|entry| entry.wasm_approved_at)
-                .or(Some(now));
-            let entry = next_policies.entry(plugin_id).or_default();
-            entry.wasm_approved = true;
-            entry.wasm_sha256 = digest;
-            entry.wasm_approved_at = approved_at;
-        }
-        for (plugin_id, permissions) in approved_host_map {
-            if permissions.is_empty() {
-                continue;
-            }
-            let previous = existing_policies.get(&plugin_id);
-            let digest = loaded_digests
-                .get(&plugin_id)
-                .cloned()
-                .or_else(|| previous.and_then(|entry| entry.permissions_sha256.clone()));
-            let approved_at = previous
-                .and_then(|entry| entry.permissions_approved_at)
-                .or(Some(now));
-            let entry = next_policies.entry(plugin_id).or_default();
-            entry.approved_permissions = permissions
-                .into_iter()
-                .map(|permission| permission.as_str().to_owned())
-                .collect();
-            entry.permissions_sha256 = digest;
-            entry.permissions_approved_at = approved_at;
-        }
-
-        let _ = self
-            .config
-            .set_plugin_policies(allow_external, wasm_enabled, &next_policies)?;
+        self.config
+            .set_plugin_policies_quiet(allow_external, wasm_enabled, &next_policies)?;
         self.emit_event(CoreEvent::ConfigChanged {
             keys: vec![
                 "allow_external".to_owned(),
@@ -657,8 +615,11 @@ impl CoreApi {
 
         let vault = self.vault()?;
         let validated = RelativeVaultPath::parse(relative_path)?;
-        let absolute_path =
-            files::resolve_contained_vault_file(vault.root_directory(), &validated)?;
+        let absolute_path = files::resolve_contained_vault_file_with_root(
+            vault.canonical_root(),
+            vault.root_directory(),
+            &validated,
+        )?;
         let max_input = self.plugins.policy().sandbox_limits().max_input_bytes;
         let max_raw_file = (max_input / 4) * 3;
         let bytes = files::read_bounded_bytes(&absolute_path, max_raw_file)?;
@@ -670,203 +631,87 @@ impl CoreApi {
         Ok(JsonValue::Object(enriched))
     }
 
-    /// Records a structured diagnostic error when active plugin ruleset compilation fails.
-    fn record_ruleset_compile_failure(&mut self, error_code: &str, detail: &str) {
-        let mut fields = BTreeMap::new();
-        fields.insert("error_code".to_owned(), error_code.to_owned());
-        let recorded = self.logger.record(
-            LogLevel::Error,
-            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
-            "plugins.rulesets.compile_failed",
-            &fields,
-            Some(detail),
-        );
-        self.emit_log_update_if_recorded(recorded);
+    /// Records Core plugin verification summary and rejection diagnostics with zero allocs when disabled.
+    fn record_core_verification_logs(&mut self, report: &CorePluginLoadReport) {
+        let source = LogSource::CoreSubsystem(LogSubsystem::Plugin);
+        let mut recorded_any = false;
+        if self.logger.should_record(LogLevel::Info, &source) {
+            let mut loaded_fields = BTreeMap::new();
+            loaded_fields.insert("count".to_owned(), report.loaded_ids.len().to_string());
+            loaded_fields.insert("plugins".to_owned(), report.loaded_ids.join(","));
+            recorded_any |= self.logger.record(
+                LogLevel::Info,
+                &source,
+                "plugins.core.verified",
+                &loaded_fields,
+                None,
+            );
+        }
+        if self.logger.should_record(LogLevel::Error, &source) {
+            for rejected in &report.rejected {
+                let mut rejected_fields = BTreeMap::new();
+                rejected_fields.insert("plugin_id".to_owned(), rejected.plugin_id.clone());
+                rejected_fields.insert("reason".to_owned(), rejected.reason_code.to_owned());
+                recorded_any |= self.logger.record(
+                    LogLevel::Error,
+                    &source,
+                    "plugins.core.rejected",
+                    &rejected_fields,
+                    Some(&rejected.detail),
+                );
+            }
+        }
+        self.emit_log_update_if_recorded(recorded_any);
     }
 
     /// Records a structured diagnostic entry for a plugin policy or enablement change.
     fn record_plugin_policy_log(&mut self, event: &str, plugin_id: Option<&str>, enabled: bool) {
-        let mut fields = BTreeMap::new();
-        if let Some(id) = plugin_id {
-            fields.insert("plugin_id".to_owned(), id.to_owned());
-        }
-        fields.insert("enabled".to_owned(), enabled.to_string());
-        let recorded = self.logger.record(
+        self.record_log_lazy(
             LogLevel::Info,
             &LogSource::CoreSubsystem(LogSubsystem::Plugin),
             event,
-            &fields,
             None,
+            |fields| {
+                if let Some(id) = plugin_id {
+                    fields.insert("plugin_id".to_owned(), id.to_owned());
+                }
+                fields.insert("enabled".to_owned(), enabled.to_string());
+            },
         );
-        self.emit_log_update_if_recorded(recorded);
     }
-}
 
-/// Applies a single validated WASM-requested config mutation to `own_scope` and returns the key.
-fn apply_single_wasm_config_mutation(
-    store: &mut ConfigStore,
-    own_scope: &ConfigScope,
-    enforce_external_quota: bool,
-    entry: &JsonValue,
-) -> Result<String, CoreError> {
-    let Some(object) = entry.as_object() else {
-        return Err(CoreError::ConfigInvalidValue { line: 1 });
-    };
-    let Some(key) = object.get("key").and_then(JsonValue::as_str) else {
-        return Err(CoreError::ConfigInvalidKey);
-    };
-    if object
-        .get("remove")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false)
-    {
-        let _ = store.remove_option(own_scope, key)?;
-        return Ok(key.to_owned());
+    /// Records a structured diagnostic error when active plugin ruleset compilation fails.
+    fn record_ruleset_compile_failure(&mut self, error_code: &str, detail: &str) {
+        self.record_log_lazy(
+            LogLevel::Error,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugins.rulesets.compile_failed",
+            Some(detail),
+            |fields| {
+                fields.insert("error_code".to_owned(), error_code.to_owned());
+            },
+        );
     }
-    let raw_value = object
-        .get("value")
-        .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
-    let parsed_value = crate::config::json_to_config_value(raw_value)?;
-    let _ = store.set_option_with_quota(own_scope, key, parsed_value, enforce_external_quota)?;
-    Ok(key.to_owned())
-}
 
-/// Converts a [`ConfigDocument`] into a least-privilege read-only JSON snapshot for WASM guests (`STRAT-CONFIG-010`).
-fn build_plugin_config_payload(
-    document: &ConfigDocument,
-    plugin_id: &str,
-    is_core_plugin: bool,
-) -> JsonValue {
-    let mut modules = JsonMap::new();
-    let mut own_plugin = JsonMap::new();
-    for (scope, options) in document.sections() {
-        match scope {
-            ConfigScope::Module(module_name)
-                if is_core_plugin || matches!(module_name.as_str(), "global" | "editor") =>
-            {
-                let serialized_section = crate::api::config::config_section_to_json(options);
-                modules.insert(module_name.clone(), JsonValue::Object(serialized_section));
-            }
-            ConfigScope::Plugin(id) if id == plugin_id => {
-                own_plugin = crate::api::config::config_section_to_json(options);
-            }
-            ConfigScope::Module(_) | ConfigScope::Plugin(_) => {}
+    /// Re-indexes an open vault in place when active rulesets changed, logging index failures.
+    fn refresh_open_vault_index_if_rulesets_changed(&mut self, previous: &CompiledRegistry) {
+        if *previous == self.rulesets {
+            return;
         }
-    }
-    let mut root = JsonMap::new();
-    root.insert("modules".to_owned(), JsonValue::Object(modules));
-    root.insert("plugin".to_owned(), JsonValue::Object(own_plugin));
-    JsonValue::Object(root)
-}
-
-/// Returns true when stored desktop host permissions match any loaded plugin SHA-256 digest.
-fn is_stored_host_permissions_approval_valid(
-    policy: &StoredPluginPolicy,
-    loaded_package_sha256: Option<&String>,
-) -> bool {
-    if policy.approved_permissions.is_empty() {
-        return false;
-    }
-    match (policy.permissions_sha256.as_deref(), loaded_package_sha256) {
-        (Some(pinned), Some(actual)) => {
-            constant_time_eq_bytes(pinned.as_bytes(), actual.as_bytes())
-        }
-        (None, Some(_)) => false,
-        (_, None) => true,
-    }
-}
-
-/// Returns true when a stored `wasm_approved` policy matches any loaded plugin SHA-256 digest.
-fn is_stored_wasm_approval_valid(
-    policy: &StoredPluginPolicy,
-    loaded_package_sha256: Option<&String>,
-) -> bool {
-    if !policy.wasm_approved {
-        return false;
-    }
-    match (policy.wasm_sha256.as_deref(), loaded_package_sha256) {
-        (Some(pinned), Some(actual)) => {
-            constant_time_eq_bytes(pinned.as_bytes(), actual.as_bytes())
-        }
-        (None, Some(_)) => false,
-        (_, None) => true,
-    }
-}
-
-/// Parses and records one guest-emitted JSON log object under `LogSource::Plugin(plugin_id)`.
-fn record_single_wasm_log_entry(logger: &mut LogStore, plugin_id: &str, entry: &JsonValue) -> bool {
-    let Some(object) = entry.as_object() else {
-        return false;
-    };
-    let level = object
-        .get("level")
-        .and_then(JsonValue::as_str)
-        .and_then(LogLevel::from_str_name)
-        .unwrap_or(LogLevel::Info);
-    let event = object
-        .get("event")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("wasm.log");
-    let message = object.get("message").and_then(JsonValue::as_str);
-    let mut fields = BTreeMap::new();
-    if let Some(raw_fields) = object.get("fields").and_then(JsonValue::as_object) {
-        for (key, value) in raw_fields {
-            fields.insert(key.clone(), stringify_json_scalar(value));
-        }
-    }
-    logger.record(
-        level,
-        &LogSource::Plugin(plugin_id.to_owned()),
-        event,
-        &fields,
-        message,
-    )
-}
-
-/// Decodes and compiles a list of active plugin ruleset files into a [`CompiledRegistry`].
-fn compile_active_ruleset_entries(
-    entries: &[ActivePluginRuleset],
-) -> Result<CompiledRegistry, (&'static str, String)> {
-    if entries.is_empty() {
-        return Ok(CompiledRegistry::empty());
-    }
-    let mut parsed_nodes: Vec<FileNode> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let node = parse_nom_base_str(&entry.raw_nom).map_err(|error| {
-            (
-                "ruleset_nom_base_error",
-                format!(
-                    "Plugin '{}' ruleset '{}' failed NOM Base 1.0.0 parsing: {error}",
-                    entry.plugin_id, entry.path
-                ),
-            )
-        })?;
-        parsed_nodes.push(node);
-    }
-
-    let mut compiler_inputs: Vec<RulesetInput<'_>> = Vec::with_capacity(entries.len());
-    for (entry, file_node) in entries.iter().zip(parsed_nodes.iter()) {
-        let (origin, verified_namespace) = match entry.origin {
-            PluginOrigin::Core => (RulesetOrigin::Core, "core"),
-            PluginOrigin::External => (RulesetOrigin::External, entry.plugin_id.as_str()),
+        let refresh_result = match self.vault.as_mut() {
+            Some(vault) => vault.refresh_index_for_ruleset_change(&self.rulesets),
+            None => return,
         };
-        compiler_inputs.push(RulesetInput {
-            file_node,
-            origin,
-            verified_namespace,
-        });
-    }
-
-    compile_rulesets(&compiler_inputs).map_err(|error| ("ruleset_compile_error", error.to_string()))
-}
-
-/// Converts a JSON value into a compact single-line string for structured log fields.
-fn stringify_json_scalar(value: &JsonValue) -> String {
-    match value {
-        JsonValue::Null => "null".to_owned(),
-        JsonValue::Bool(flag) => flag.to_string(),
-        JsonValue::Number(number) => number.to_string(),
-        JsonValue::String(text) => text.clone(),
-        JsonValue::Array(_) | JsonValue::Object(_) => value.to_string(),
+        if let Err(error) = refresh_result {
+            self.record_log_lazy(
+                LogLevel::Error,
+                &LogSource::CoreSubsystem(LogSubsystem::Index),
+                "index.ruleset_refresh_failed",
+                Some(error.public_message()),
+                |fields| {
+                    fields.insert("error_code".to_owned(), error.code().to_owned());
+                },
+            );
+        }
     }
 }
