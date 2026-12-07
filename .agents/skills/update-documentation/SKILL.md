@@ -1,6 +1,6 @@
 ---
 name: update-documentation
-description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions), and root README.md/CHANGELOG.md (if present). Activate when editing docs or changing crates, .nom, plugins, config, logs, events, UI, or transport.
+description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions), spec draft/final lifecycle, and root README.md/CHANGELOG.md (if present). Activate when authoring, editing, or finalizing specs/docs, or changing crates, .nom, plugins, config, logs, events, UI, or transport.
 ---
 
 # Updating Documentation
@@ -25,8 +25,18 @@ description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions)
 | `README.md` (root, if present) | Entry point (`< 130`L): features, platforms (`Windows`, `Linux`, `Android`), build/run commands, `docs/` links (no internal symbol lists). |
 | `CHANGELOG.md` (root, if present) | Keep a Changelog user-facing release history maintained via `changelog-updater`. |
 
-## 2. Sync & Formatting
+## 2. Spec Versioning & Draft Lifecycle (`P-SPEC-DRAFT`)
+1. **New versions start as `-draft`:** Create every new specification or new version of an existing specification as `docs/specs/<name>-<X.Y.Z>-draft.md` (SemVer without leading `v`; header `**Version:** <X.Y.Z>-draft` and draft `**Status:**`). When revising an existing finalized spec (including legacy unversioned `docs/specs/<name>.md`), copy from the current final into `<name>-<next-X.Y.Z>-draft.md`. Never create a new spec version directly as a final file.
+2. **Draft-only edits (immutable finals):** Make ALL specification edits exclusively in `*-draft.md` files. Never edit a finalized spec (`<name>-<X.Y.Z>.md` or legacy `<name>.md`) in place; open a new `-draft` version or edit an existing `-draft` for the target version instead.
+3. **Cardinality:** Each spec family (`<name>`) allows **at most one** final version and **zero or more** parallel `-draft` versions with distinct `<X.Y.Z>` numbers (for example `1.4.0`, `1.4.1-draft`, and `1.5.0-draft`). Never keep both `<name>-<X.Y.Z>.md` and `<name>-<X.Y.Z>-draft.md` for the same version.
+4. **Finalization (explicit user confirmation only):**
+   - Run `/verify-spec <draft-filepath>` (`spec-verification-loop`) before finalizing normative changes.
+   - Rename `docs/specs/<name>-<X.Y.Z>-draft.md` to `docs/specs/<name>-<X.Y.Z>.md`, strip `-draft` from `**Version:** <X.Y.Z>` and any `(Working Draft)` title suffix, and update `**Status:**` to final or baseline.
+   - Remove the superseded final version (`docs/specs/<name>-<old-X.Y.Z>.md` or legacy `docs/specs/<name>.md`) so only one final remains (Git history retains older versions). Keep independent parallel `-draft` files intact (for example `1.5.0-draft` remains when `1.4.1-draft` finalizes to `1.4.1`).
+   - Update non-spec references (`AGENTS.md`, `docs/architecture.md`, `docs/codebase-map.md`, `docs/guides/*.md`, `.agents/skills/*`) and affected open `-draft` specs to reference the new final; never edit finalized sibling specs in place.
+
+## 3. Sync & Formatting
 1. Place all descriptive documentation under `docs/` (`architecture.md`, `codebase-map.md`, `specs/*.md`, `guides/*.md`, `decisions/*.md` on demand); only `AGENTS.md`, `.agents/skills/`, and root `README.md`/`CHANGELOG.md` when present stay outside `docs/`. Update only the authoritative doc per contract; cross-link siblings instead of duplicating prose.
 2. Check `wc -c AGENTS.md` (< `24,000` bytes); preserve `AGENTS.md` Sec 7 open boundaries unless user confirms.
-3. Run `/verify-spec <filepath>` (`spec-verification-loop`) after substantial normative `docs/specs/*.md` edits.
+3. Run `/verify-spec <draft-filepath>` (`spec-verification-loop`) on normative `docs/specs/*-draft.md` edits and before finalizing a draft.
 4. **Formatting (`P-LANG-RULES`):** Follow `AGENTS.md` hygiene (`##`/`###`/`####` headings, no `---` outside frontmatter, avoid `—`, `:---` tables with `\|`, GitHub alerts `> [!NOTE]`/`> [!IMPORTANT]`, backticks for paths/symbols/commands/flags/directives, copy-paste shell blocks, generic placeholders `https://cloud.example.com`/`example-user`/`vault`).

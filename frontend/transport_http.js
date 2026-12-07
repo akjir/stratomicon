@@ -21,6 +21,7 @@ import {
     normalizeIndexStats,
     normalizeLogRecordResponse,
     normalizeLogSnapshot,
+    normalizeMemoryTrimReport,
     normalizeMovedVaultFile,
     normalizeOpenedVaultFile,
     normalizePluginDescriptor,
@@ -566,6 +567,10 @@ export function createHttpTransport(configuration) {
         },
         async toggleMaximizeWindow() {
             return { ...BROWSER_WINDOW_STATE };
+        },
+        async trimMemory() {
+            const payload = await sendJson("POST", "/api/runtime/trim-memory", {});
+            return normalizeMemoryTrimReport(payload, "http");
         },
         async validateRawNom(rawSource, relativePath = null) {
             const payload = await sendJson("POST", "/api/entities/validate-raw", {

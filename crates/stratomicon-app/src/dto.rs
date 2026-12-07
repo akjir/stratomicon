@@ -10,10 +10,10 @@ pub use stratomicon_protocol::{
     ActiveSchemaDto, ConfigScopeDto, ConfigSnapshotDto, CoreEventEnvelopeDto,
     CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
     FileHandlerPreferenceDto, IndexStatsDto, LogRecordResponseDto, LogSnapshotDto,
-    MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto, RawNomSaveResultDto,
-    RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto, RuntimeStatusDto, ServerStatusDto,
-    VaultBinaryFileDto, VaultFileEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto,
-    VaultSnapshotDto,
+    MemoryTrimReportDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
+    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
+    RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultFileEntryDto,
+    VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 
 pub use crate::system_fs::dto::{

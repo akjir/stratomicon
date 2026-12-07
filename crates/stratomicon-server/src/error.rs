@@ -265,6 +265,7 @@ const fn core_error_access_or_resource_status(error: &CoreError) -> Option<Statu
         CoreError::DuplicateEntityId
         | CoreError::FolderAlreadyExists
         | CoreError::FolderNotEmpty
+        | CoreError::StaleVaultEpoch
         | CoreError::TargetPathExists
         | CoreError::TargetPathIsFile => Some(StatusCode::CONFLICT),
         _ => None,
@@ -365,6 +366,7 @@ mod tests {
             CoreError::DuplicateEntityId
             | CoreError::FolderAlreadyExists
             | CoreError::FolderNotEmpty
+            | CoreError::StaleVaultEpoch
             | CoreError::TargetPathExists
             | CoreError::TargetPathIsFile => StatusCode::CONFLICT,
             CoreError::ConfigFileTooLarge { .. }

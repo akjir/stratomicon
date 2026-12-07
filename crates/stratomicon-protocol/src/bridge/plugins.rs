@@ -7,10 +7,12 @@ use std::path::Path;
 
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
-    CoreError, CorePluginLoadReport, CorePluginWhitelist, PluginError, PluginPermission,
+    if_none_match_matches, CoreError, CorePluginLoadReport, CorePluginWhitelist, PluginError,
+    PluginPermission, MAX_PLUGIN_ASSET_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
+use crate::files::ConditionalBinaryResponse;
 use crate::plugins::PluginDescriptorDto;
 
 /// Maximum host permission entries accepted in one [`CoreBridge::set_plugin_host_permissions`] call.
@@ -55,21 +57,30 @@ impl CoreBridge {
         Ok(core.configure_core_plugins_dir_verified(directory, whitelist, excluded_ids)?)
     }
 
-    /// Executes a declared WASM plugin command under trust policy and sandbox limits.
+    /// Executes a declared WASM plugin command under trust policy and sandbox limits without
+    /// holding the core state mutex during module loading, file streaming, or guest execution.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when the plugin, command, policy, or sandbox rejects execution.
+    /// Returns [`CoreBridgeError`] when the plugin, command, policy, sandbox, or vault epoch check fails.
     pub fn invoke_plugin_command(
         &self,
         plugin_id: &str,
         command: &str,
         payload: &JsonValue,
     ) -> Result<JsonValue, CoreBridgeError> {
-        let mut core = self.lock_core()?;
-        Ok(core.with_mutation_source(self.source, |api| {
-            api.invoke_plugin_command(plugin_id, command, payload)
-        })?)
+        let prepared = {
+            let core = self.lock_core()?;
+            core.prepare_plugin_command(plugin_id, command, payload)?
+        };
+        let response = prepared.execute()?;
+        {
+            let mut core = self.lock_core()?;
+            core.with_mutation_source(self.source, |api| {
+                api.commit_plugin_command(&prepared, &response)
+            })?;
+        }
+        Ok(response)
     }
 
     /// Lists all loaded plugins with origin, risk classification, and approval status.
@@ -88,7 +99,8 @@ impl CoreBridge {
             .collect())
     }
 
-    /// Reads a validated plugin asset strictly contained within the plugin's root directory.
+    /// Reads a validated plugin asset strictly contained within the plugin's root directory or
+    /// `.nomp` archive without holding the core state mutex during disk or ZIP decompression I/O.
     ///
     /// # Errors
     ///
@@ -98,8 +110,47 @@ impl CoreBridge {
         plugin_id: &str,
         asset_path: &str,
     ) -> Result<(Vec<u8>, &'static str), CoreBridgeError> {
-        let core = self.lock_core()?;
-        Ok(core.read_plugin_asset(plugin_id, asset_path)?)
+        let (resolved, mime_type) = {
+            let core = self.lock_core()?;
+            core.resolve_plugin_asset(plugin_id, asset_path)?
+        };
+        let bytes = resolved
+            .read_bytes(MAX_PLUGIN_ASSET_BYTES)
+            .map_err(CoreError::from)?;
+        Ok((bytes, mime_type))
+    }
+
+    /// Reads a validated plugin asset off-lock with zero-read `ETag` / `304 Not Modified` short-circuiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin is missing or disabled, or the asset is missing,
+    /// escapes containment, or exceeds size bounds.
+    pub fn read_plugin_asset_conditional(
+        &self,
+        plugin_id: &str,
+        asset_path: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
+        let (resolved, content_type) = {
+            let core = self.lock_core()?;
+            core.resolve_plugin_asset(plugin_id, asset_path)?
+        };
+        let etag = resolved
+            .compute_etag(MAX_PLUGIN_ASSET_BYTES)
+            .map_err(CoreError::from)?;
+        if if_none_match_matches(if_none_match, &etag) {
+            return Ok(ConditionalBinaryResponse::NotModified { etag });
+        }
+        let body = resolved
+            .read_bytes(MAX_PLUGIN_ASSET_BYTES)
+            .map_err(CoreError::from)?;
+        Ok(ConditionalBinaryResponse::Full {
+            body,
+            content_type,
+            etag,
+            supports_ranges: false,
+        })
     }
 
     /// Verifies that `plugin_id` is active and holds an explicit hash-pinned approval for `permission`.

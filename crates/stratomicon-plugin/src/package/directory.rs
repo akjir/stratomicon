@@ -6,10 +6,12 @@
 use std::fs::{self, DirEntry, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_library::{
-    CanonicalDigestHasher, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS, PLUGIN_PACKAGE_HASH_DOMAIN,
+    encode_hex_lower, CanonicalDigestHasher, Sha256, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS,
+    PLUGIN_PACKAGE_HASH_DOMAIN,
 };
 
 use crate::error::PluginError;
@@ -53,6 +55,66 @@ pub(crate) enum PluginPackageSource {
 }
 
 impl PluginPackageSource {
+    /// Computes a lightweight quoted HTTP `ETag` validator for `raw_relative_path` without
+    /// reading or decompressing the asset body (`0` disk I/O for `.nomp`, one `stat` for folders).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the path is invalid, escapes containment, is missing, or exceeds `max_bytes`.
+    pub(crate) fn compute_asset_etag(
+        &self,
+        raw_relative_path: &str,
+        package_sha256: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<String, PluginError> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"stratomicon-plugin-asset-etag-v1\0");
+        if let Some(digest) = package_sha256 {
+            hasher.update(digest.as_bytes());
+        }
+        hasher.update(b"\0");
+        match self {
+            Self::Archive(archive) => {
+                let (crc32, uncompressed_size) =
+                    archive.entry_validator_parts(raw_relative_path, max_bytes)?;
+                hasher.update(b"archive\0");
+                hasher.update(raw_relative_path.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(&crc32.to_le_bytes());
+                hasher.update(&uncompressed_size.to_le_bytes());
+            }
+            Self::Directory(canonical_root) => {
+                let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
+                let metadata = fs::symlink_metadata(&target)?;
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(PluginError::InvalidRelativePath);
+                }
+                let size_u64 = metadata.len();
+                let size_usize = usize::try_from(size_u64).unwrap_or(usize::MAX);
+                if size_usize > max_bytes {
+                    return Err(PluginError::AssetTooLarge {
+                        length: size_usize,
+                        max_length: max_bytes,
+                    });
+                }
+                let mtime_ns = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0_u128, |duration| duration.as_nanos());
+                hasher.update(b"dir\0");
+                hasher.update(raw_relative_path.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(&mtime_ns.to_le_bytes());
+                hasher.update(&size_u64.to_le_bytes());
+            }
+            Self::Inline => return Err(PluginError::AssetNotFound),
+        }
+        let digest = hasher.finalize();
+        let prefix = digest.get(..16).unwrap_or(&digest);
+        Ok(format!("\"{}\"", encode_hex_lower(prefix)))
+    }
+
     /// Computes the canonical SHA-256 hex digest for directory and `.nomp` archive packages.
     ///
     /// Returns `Ok(None)` for synthetic in-memory inline registrations.

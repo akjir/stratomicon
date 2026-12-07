@@ -1,0 +1,1231 @@
+# Stratomicon Plugin Runtime and Package Specification (Working Draft)
+
+**Version:** 0.4.0-draft
+**Status:** Working Draft (Layer 2 Entity and Runtime Specification on top of [NOM Base 1.0.0](nom-base-spec-1.0.0.md), [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md), [STRAT-CONFIG 0.8.0](strat-config-spec-0.8.0.md), and [UI Framework 0.2.0-draft](ui-framework-0.2.0-draft.md))
+**Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
+**Entity Directive:** `plugin`
+
+This specification defines **Stratomicon Plugin (`STRAT-PLUGIN 0.4.0-draft`)**, building on `0.3.0` (`plugin_spec 0.3.0`) with **Host-Guest WASM ABI v2** (`WASM_ABI_VERSION = 2`) providing read-only streaming file host imports (`stratomicon_host::file_size` and `stratomicon_host::read_file_slice`), bounded LRU compiled-module caching and explicit cache eviction, zero-read `304 Not Modified` / HTTP `Range` (`206`/`416`) plugin asset delivery, and removal of Base64 `"fileBytesBase64"` WASM payload injection. It retains the `NOM Base 1.0.0` `plugin` manifest entity (`plugin.nom`), equal unpacked directory and `.nomp` ZIP package formats, `SemVer 2.0.0` discovery and precedence, canonical `stratomicon-plugin-sha256-v1` integrity hashing and Core whitelist verification, risk classification, trust policy and hash-pinned external WASM approval, `STRAT-RULESET 0.5.0` schema delivery and active-plugin-only recompilation, `STRAT-CONFIG 0.8.0` section tier declarations, seven-region App Shell slot integration, `.nom` entity/block Web Component handler dispatch, four-stage non-`.nom` file routing, and declarative/programmatic sync contracts.
+
+Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, and canonical serialization are defined in [NOM Base 1.0.0](nom-base-spec-1.0.0.md). Declarative meta-schema compilation and read-only validation are defined in [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md). Three-tier configuration persistence and least-privilege mediation are defined in [STRAT-CONFIG 0.8.0](strat-config-spec-0.8.0.md). App Shell chrome, layout, and frontend sandbox mechanics are defined in [UI Framework 0.2.0-draft](ui-framework-0.2.0-draft.md). Future `crates/stratomicon-sync` WebDAV transport internals and extended host capabilities beyond UI Framework and WASM ABI v2 remain outside this specification.
+
+## Table of Contents
+
+- [1. Scope, Conformance, and Runtime-Only Plugin Model](#1-scope-conformance-and-runtime-only-plugin-model)
+  - [1.1 Design Principles](#11-design-principles)
+  - [1.2 Normative Conventions, Dependencies, and Rule Identifiers (`STRAT-PLUGIN-001`)](#12-normative-conventions-dependencies-and-rule-identifiers-strat-plugin-001)
+  - [1.3 Conformance Roles (`STRAT-PLUGIN-002`)](#13-conformance-roles-strat-plugin-002)
+  - [1.4 Runtime-Only Equal Package Model: Directory and `.nomp` (`STRAT-PLUGIN-003`)](#14-runtime-only-equal-package-model-directory-and-nomp-strat-plugin-003)
+- [2. `plugin` Entity Format (`plugin.nom`)](#2-plugin-entity-format-pluginnom)
+  - [2.1 Entity Framing, Identifiers, and Direct Header Fields (`STRAT-PLUGIN-004`)](#21-entity-framing-identifiers-and-direct-header-fields-strat-plugin-004)
+  - [2.2 Top-Level Manifest Blocks (`STRAT-PLUGIN-005`)](#22-top-level-manifest-blocks-strat-plugin-005)
+  - [2.3 Normative Manifest Schema Reference and Bounds (`STRAT-PLUGIN-006`)](#23-normative-manifest-schema-reference-and-bounds-strat-plugin-006)
+- [3. Package Layout, `.nomp` Container, Discovery, and Integrity](#3-package-layout-nomp-container-discovery-and-integrity)
+  - [3.1 Canonical Package Layout and Relative Path Rules (`STRAT-PLUGIN-007`)](#31-canonical-package-layout-and-relative-path-rules-strat-plugin-007)
+  - [3.2 `.nomp` ZIP Container Subset and Security Bounds (`STRAT-PLUGIN-008`)](#32-nomp-zip-container-subset-and-security-bounds-strat-plugin-008)
+  - [3.3 Discovery, `SemVer 2.0.0` Precedence, and Origin Isolation (`STRAT-PLUGIN-009`)](#33-discovery-semver-200-precedence-and-origin-isolation-strat-plugin-009)
+  - [3.4 Canonical SHA-256 Digest and Core Plugin Whitelist (`STRAT-PLUGIN-010`)](#34-canonical-sha-256-digest-and-core-plugin-whitelist-strat-plugin-010)
+- [4. Risk Model, Trust Policy, Lifecycle, and Capabilities](#4-risk-model-trust-policy-lifecycle-and-capabilities)
+  - [4.1 Automatic Risk Levels and WASM Dependency Modes (`STRAT-PLUGIN-011`)](#41-automatic-risk-levels-and-wasm-dependency-modes-strat-plugin-011)
+  - [4.2 Trust Policy, Hash-Pinned External WASM Approval, and Lifecycle Status (`STRAT-PLUGIN-012`)](#42-trust-policy-hash-pinned-external-wasm-approval-and-lifecycle-status-strat-plugin-012)
+  - [4.3 Capability Permissions and Defense-in-Depth Enforcement (`STRAT-PLUGIN-013`)](#43-capability-permissions-and-defense-in-depth-enforcement-strat-plugin-013)
+- [5. Ecosystem Integration: Rulesets, Configuration, UI, Routing, Sync, and WASM](#5-ecosystem-integration-rulesets-configuration-ui-routing-sync-and-wasm)
+  - [5.1 `STRAT-RULESET 0.5.0` Delivery and Active-Plugin-Only Recompilation (`STRAT-PLUGIN-014`)](#51-strat-ruleset-050-delivery-and-active-plugin-only-recompilation-strat-plugin-014)
+  - [5.2 `STRAT-CONFIG 0.8.0` Ownership and Tier-Policy Declarations (`STRAT-PLUGIN-015`)](#52-strat-config-080-ownership-and-tier-policy-declarations-strat-plugin-015)
+  - [5.3 App Shell UI, Asset Delivery, and Four-Stage File Routing (`STRAT-PLUGIN-016`)](#53-app-shell-ui-asset-delivery-and-four-stage-file-routing-strat-plugin-016)
+  - [5.4 Declarative Sync Rules and Programmatic Sync Hooks (`STRAT-PLUGIN-017`)](#54-declarative-sync-rules-and-programmatic-sync-hooks-strat-plugin-017)
+  - [5.5 Sandboxed WASM Runtime and Host-Guest ABI v2 (`STRAT-PLUGIN-018`)](#55-sandboxed-wasm-runtime-and-host-guest-abi-v2-strat-plugin-018)
+  - [5.6 `.nom` Entity/Block Handlers and Core Vault Seeds (`STRAT-PLUGIN-019`)](#56-nom-entityblock-handlers-and-core-vault-seeds-strat-plugin-019)
+- [Appendix A: Error Codes and Normative Rule ID Index](#appendix-a-error-codes-and-normative-rule-id-index)
+  - [A.1 Plugin Runtime Error Codes (`STRAT-PLUGIN-ERR-001`)](#a1-plugin-runtime-error-codes-strat-plugin-err-001)
+  - [A.2 Normative Rule ID Index (`STRAT-PLUGIN-TRACE-001`)](#a2-normative-rule-id-index-strat-plugin-trace-001)
+- [Appendix B: Canonical Worked Examples and Core `plugin` Ruleset *(Informative)*](#appendix-b-canonical-worked-examples-and-core-plugin-ruleset-informative)
+  - [B.1 Mandatory Core Shell UI Plugin (`app-base`)](#b1-mandatory-core-shell-ui-plugin-app-base)
+  - [B.2 Optional Core File-Handler and WASM Plugin (`pdf`)](#b2-optional-core-file-handler-and-wasm-plugin-pdf)
+  - [B.3 External Plugin With Ruleset and Config Section Policy (`board-view`)](#b3-external-plugin-with-ruleset-and-config-section-policy-board-view)
+  - [B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)](#b4-core-plugin-manifest-ruleset-strat-ruleset-050)
+
+## 1. Scope, Conformance, and Runtime-Only Plugin Model
+
+`STRAT-PLUGIN 0.3.0` defines how Stratomicon plugins are authored, packaged, verified, enabled, isolated, and integrated with `NOM Base 1.0.0`, `STRAT-RULESET 0.5.0`, `STRAT-CONFIG 0.8.0`, the seven-region App Shell, `.nom` entity and block UI dispatch, non-`.nom` file dispatch, sync contracts, and sandboxed WebAssembly.
+
+### 1.1 Design Principles
+
+1. **First-Class `NOM Base 1.0.0` Manifests:** Every `plugin.nom` manifest is a valid `NOM 1.0.0` `plugin` Entity decoded strictly by the shared `NOM Base 1.0.0` parser (`stratomicon-library`). Bespoke pre-1.0 manifest lexers and syntax are removed without legacy compatibility shims.
+2. **Fail-Closed Security Manifests:** Unlike open user knowledge documents, `plugin.nom` uses a closed block set and rejects unknown fields, unknown blocks, duplicate singleton blocks, invalid relative paths, and unverified origin claims at parse or load time.
+3. **Runtime-Only Transport Independence:** No plugin is compiled into `stratomicon-core`, `stratomicon-server`, or `stratomicon-app` runtime logic. The plugin runtime crate (`stratomicon-plugin`) has zero dependencies on Tauri, `axum`, `SQLite`, or `stratomicon-core`.
+4. **Equal Directory and `.nomp` Parity:** Unpacked directories and packaged `.nomp` ZIP archives share one read-only virtual package interface, identical SHA-256 package digests (`stratomicon-plugin-sha256-v1`), identical `SemVer 2.0.0` precedence, and zero temporary disk extraction.
+5. **Strict Namespace Alignment:** Every `<plugin_id>` obeys `[a-z][a-z0-9-]{0,31}` with zero underscores (`_`) and MUST NOT equal `"core"`, guaranteeing collision-free ownership across `STRAT-RULESET 0.5.0` namespaces (`<plugin_id>_*`) and `STRAT-CONFIG 0.8.0` scopes (`<plugin_id>_<section>`).
+6. **Active-Plugin-Only Capability Activation:** Disabled, unapproved, or rejected plugins never serve UI assets, never route files, never contribute sync rules, never execute WASM, and never activate `STRAT-RULESET` schemas.
+
+### 1.2 Normative Conventions, Dependencies, and Rule Identifiers (`STRAT-PLUGIN-001`)
+
+Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `NOT RECOMMENDED`, `MAY`, and `OPTIONAL`) follow `NOM-META-001` in [NOM Base Section 1.2](nom-base-spec-1.0.0.md#12-normative-conventions-and-rule-identifiers-nom-meta-001). Sections marked `*(Informative)*` do not override normative rules.
+
+This specification depends normatively on:
+
+- **[NOM Base 1.0.0](nom-base-spec-1.0.0.md):** `NOM-COMPAT-001`, `NOM-MODEL-001` to `NOM-MODEL-003`, `NOM-LEX-001` to `NOM-LEX-003`, `NOM-GRAM-001`, `NOM-GRAM-002`, `NOM-ID-001`, `NOM-ID-002`, `NOM-TYPE-001`, `NOM-VAL-001`, `NOM-VAL-002`, and `NOM-ERR-001`.
+- **[STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md):** `STRAT-RULESET-003`, `STRAT-RULESET-008`, `STRAT-RULESET-010`, `STRAT-RULESET-011`, and `STRAT-RULESET-016` (for active-plugin-only ruleset compilation, token-form-aware primitive types, and namespace prefix isolation).
+- **[STRAT-CONFIG 0.8.0](strat-config-spec-0.8.0.md):** `STRAT-CONFIG-005`, `STRAT-CONFIG-007` to `STRAT-CONFIG-010`, and `STRAT-CONFIG-012` (for `plugins` trust policy storage, hash-pinned `wasm_sha256`, plugin config scope naming, tier policies, least-privilege reads, and anti-DoS byte quotas).
+- **[UI Framework v1](ui-framework.md):** Seven-region App Shell slots (`status_bar`, `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `bottom_panel`, `ribbon`, `ribbon_bottom`, `settings`, `viewport`, `titlebar`), Core-only `ribbon_bottom`, and frontend sandbox enforcement.
+- **[Diagnostic Logging v1](logging.md):** Core-only `log:read`/`log:manage`, verified `PLUGIN:<id>` attribution, and secret redaction.
+
+Cohesive normative rules carry chapter-independent identifiers of the form `STRAT-PLUGIN-*`, indexed in [Appendix A.2](#a2-normative-rule-id-index-strat-plugin-trace-001). Moving or renumbering sections MUST NOT alter locked Rule IDs, and Rule IDs MUST NOT be reassigned to unrelated semantics.
+
+### 1.3 Conformance Roles (`STRAT-PLUGIN-002`)
+
+An implementation conforms to one or more roles below and MUST satisfy every normative section assigned to each claimed role without weakening mandatory checks, error codes, security boundaries, or bounds:
+
+| Role | Responsibility | Required Normative Sections |
+| :--- | :--- | :--- |
+| **Manifest Reader** | Decode a `plugin.nom` `NOM 1.0.0` `FileNode`, verify `plugin_spec 0.3.0`, `<plugin_id>`, direct fields, closed Top-Level Blocks, path rules, namespace prefixes, and semantic cross-field invariants without disk side effects. | `NOM Base` **Base Reader** (`NOM-CONF-001`); Sections 1.2 to 1.4, 2, 3.1; Appendix A.1 |
+| **Package Loader** | Discover unpacked directories and `.nomp` ZIP archives, enforce ZIP security bounds, resolve `SemVer 2.0.0` and format precedence, compute `stratomicon-plugin-sha256-v1` digests, verify Core whitelists, and read bounded assets and rulesets without temporary extraction. | **Manifest Reader**; Section 3; Appendix A.1 |
+| **Trust and Policy Engine** | Classify plugin risk (`Low`/`Medium`/`High`), evaluate `PluginTrustPolicy` with hash-pinned external WASM approval, lock `required` Core plugins, enforce capability permissions, and apply atomic reloads. | **Package Loader**; Section 4; Appendix A.1 |
+| **Ecosystem Integrator** | Compile active-plugin-only `STRAT-RULESET 0.5.0` registries, enforce `STRAT-CONFIG 0.8.0` tier policies and mediation, route non-`.nom` vault files, serve contained UI assets, and bridge sync contracts. | **Trust and Policy Engine**; `STRAT-RULESET` **Ruleset Compiler** (`STRAT-RULESET-002`); `STRAT-CONFIG` **Plugin Config Mediator** (`STRAT-CONFIG-002`); Sections 5.1 to 5.4; Appendix A.1 |
+| **WASM Sandbox Host *(Optional)*** | Execute declared plugin commands and sync hooks inside a fuel-metered, memory-bounded `wasmi` interpreter implementing Host-Guest ABI v2 with read-only streaming file slice imports and bounded LRU compiled-module caching. | **Trust and Policy Engine**; Sections 5.4, 5.5; Appendix A.1 |
+
+### 1.4 Runtime-Only Equal Package Model: Directory and `.nomp` (`STRAT-PLUGIN-003`)
+
+Stratomicon plugins are standalone runtime artifacts built and distributed independently from Stratomicon binaries. Two package representations MUST be supported as equal first-class formats across Windows, Linux, and Android:
+
+1. **Unpacked Directory (`PluginPackageFormat::Directory`):** `<plugins-dir>/<folder>/` containing a regular, non-symlink `plugin.nom` directly at its root.
+2. **Packaged Archive (`PluginPackageFormat::Archive`):** `<plugins-dir>/<name>.nomp`, a bounded PKWARE ZIP archive (file extension `.nomp`, MIME type `application/vnd.stratomicon.plugin+zip`) containing `plugin.nom` directly at its archive root.
+3. **Virtual Package Parity:**
+   - Packing all runtime files of a valid unpacked plugin directory (with `plugin.nom` at archive root) yields a valid `.nomp` archive with the exact same `stratomicon-plugin-sha256-v1` digest.
+   - Extracting a valid `.nomp` archive into a directory yields a valid unpacked plugin directory with the exact same digest.
+   - Hosts MUST read `plugin.nom`, `rulesets/*.nom`, UI assets (`ui/*`, `assets/*`), and `.wasm` binaries directly from either a directory or a `.nomp` archive in bounded memory without extracting `.nomp` archives to temporary disk paths.
+   - Manifest validation, risk classification, trust policy, ruleset activation, config tier policies, file-handler routing, asset serving, and WASM execution MUST behave identically for both formats.
+4. **In-Memory Synthetic Format (`PluginPackageFormat::Inline`):** Test harnesses and embedded host unit tests MAY register validated in-memory `PluginManifest` values with optional in-memory WASM bytes and inline ruleset sources; `Inline` registrations have no on-disk package root and report `package_sha256 = None`.
+
+## 2. `plugin` Entity Format (`plugin.nom`)
+
+Every `plugin.nom` manifest is a valid `NOM 1.0.0` file whose root Entity directive is `plugin`.
+
+### 2.1 Entity Framing, Identifiers, and Direct Header Fields (`STRAT-PLUGIN-004`)
+
+A conforming `plugin.nom` file MUST satisfy all `NOM Base 1.0.0` rules (`NOM-COMPAT-001` through `NOM-VAL-002`) plus the following entity framing and header rules:
+
+1. **Raw Size Bound:** Raw UTF-8 input MUST NOT exceed `MAX_MANIFEST_BYTES` (`262_144` bytes / `256 KiB`), checked before Layer 1 decoding (`ManifestFileTooLarge`).
+2. **Base Version Header (`NOM-COMPAT-001`):** Statement 1 MUST be exact `NOM 1.0.0`. Any `NOM Base 1.0.0` lexical, framing, identifier, timestamp, or bound failure MUST fail with `ManifestNomBase` carrying the underlying `NomBaseError` code and 1-based `(line, column)`.
+3. **Root Entity Header:** `file_node.entity.directive` MUST equal exact `"plugin"` (`ManifestInvalidEntity` otherwise). `<entity_id>` is a valid 10-char Base62 identifier (`NOM-ID-001`) identifying the manifest entity; `<modified_utc>` is a valid UTC timestamp (`NOM-TYPE-001`).
+4. **Optional `deleted` Tombstones:** If `file_node.deleted` is non-empty, the Manifest Reader MUST accept and ignore `file_node.deleted` (`NOM-MODEL-001`).
+5. **Canonical `<plugin_id>` Syntax:** Every plugin identifier (`id` direct field) MUST satisfy all three rules (`InvalidIdentifier` on violation):
+   - Length `1..=32` ASCII bytes (`MAX_PLUGIN_ID_BYTES = 32`);
+   - Matches `[a-z][a-z0-9-]{0,31}` (lowercase ASCII letters, digits, and hyphens `-`; underscores `_` are **forbidden**);
+   - MUST NOT equal exact `"core"` (reserved exclusively as the Core ruleset namespace under `STRAT-RULESET-010` and forbidden as a plugin config prefix under `STRAT-CONFIG-005`).
+   Canonical plugin identity ALWAYS comes from the `id` direct field inside `plugin.nom`, never from the enclosing folder name or `.nomp` filename.
+6. **Direct Entity Fields (`depth == 1`):** All direct Entity Fields precede Top-Level Blocks (`NOM-GRAM-001`). Only the eight fields below are permitted; any unrecognized direct Field MUST fail with `ManifestUnexpectedDirective`, and any repeated direct Field MUST fail with `ManifestDuplicateField`:
+
+| Field Name | Cardinality | Argument Form | Normative Rule |
+| :--- | :--- | :--- | :--- |
+| `plugin_spec` | `1..=1` (Required) | 1 `BareWord` | MUST equal exact `0.3.0`. Missing field, wrong arity, wrong token form, or any other value MUST fail with `UnsupportedPluginSpec`. |
+| `id` | `1..=1` (Required) | 1 `BareWord` | Canonical `<plugin_id>` matching `[a-z][a-z0-9-]{0,31}` and `!= "core"`. Missing field fails with `ManifestMissingField("id")`; wrong arity, wrong token form, or invalid syntax fails with `InvalidIdentifier`. |
+| `name` | `1..=1` (Required) | 1 `QuotedString` | Human-readable Sentence-case display name (`1..=128` Unicode scalars, non-blank after trimming). Missing field fails with `ManifestMissingField("name")`; empty/blank or wrong form fails with `ManifestInvalidValue`; `> 128` scalars fails with `ManifestLimitExceeded`. |
+| `version` | `1..=1` (Required) | 1 `BareWord` | Strict `SemVer 2.0.0` (`1..=128` ASCII bytes, `STRAT-RULESET-008`). Missing field fails with `ManifestMissingField("version")`; wrong arity, wrong token form, or invalid `SemVer 2.0.0` syntax fails with `InvalidVersion`. |
+| `origin` | `1..=1` (Required) | 1 `BareWord` | Exact `core` or `external`. Missing field fails with `ManifestMissingField("origin")`; wrong arity, wrong token form, or other value fails with `ManifestInvalidValue`. Verified against loader provenance (`STRAT-PLUGIN-009`). |
+| `description` | `0..=1` (Optional) | 1 `QuotedString` | Concise factual English description (`1..=512` Unicode scalars when present; empty `""` or wrong form fails with `ManifestInvalidValue`; `> 512` scalars fails with `ManifestLimitExceeded`). Defaults to empty string in descriptors when omitted. |
+| `required` | `0..=1` (Optional) | 1 `BareWord` (`bool`) | Exact `true` or `false` (default `false`). Marks a bundled Core plugin as mandatory and always active. Declaring `required true` (or any other Core-only feature: `ui_slot.region == ribbon_bottom`, `vault_seed`, `log:read`, `log:manage`) with `origin external` MUST fail immediately with `OriginMismatch`; declaring `required true` with `wasm { mode required }` MUST fail with `ManifestInvalidValue`. |
+| `permissions` | `0..=1` (Optional) | `1..=16` unique `BareWord`s | Capability tokens drawn strictly from `config:read`, `config:write`, `file:read`, `file:write`, `log:manage`, `log:read`, `os:launch`, `sync:rules`, `system_fs:read`, `system_fs:trash`, `system_fs:write`, `wasm:execute`. Omit field when requesting zero permissions (`NOM-GRAM-001`). Enforce `len <= MAX_MANIFEST_PERMISSIONS` (`16`, `ManifestLimitExceeded`) before validating tokens; duplicate or unknown tokens or quoted forms fail with `ManifestInvalidValue`. |
+
+### 2.2 Top-Level Manifest Blocks (`STRAT-PLUGIN-005`)
+
+Inside `plugin <entity_id> <modified_utc> { ... }`, every Top-Level Block (`depth == 2` body, carrying unique sibling `<block_id>` and `<modified_utc>` per `NOM-MODEL-002` and `NOM-ID-002`) MUST use one of exactly ten closed directives: `ui`, `ui_slot`, `file_handler`, `entity_handler`, `block_handler`, `wasm`, `sync`, `ruleset_file`, `config_section`, or `vault_seed`.
+
+- Any unrecognized Top-Level Block directive MUST fail with `ManifestUnexpectedDirective`.
+- Any Nested Sub-Block inside any Top-Level Block (`depth == 3 > MAX_MANIFEST_DEPTH`) MUST fail with `ManifestMaxDepthExceeded`.
+- Any unrecognized Field inside a Top-Level Block MUST fail with `ManifestUnexpectedDirective`, and any repeated Field inside the same Top-Level Block MUST fail with `ManifestDuplicateField`.
+- Each Top-Level Block's `<block_id>` serves strictly as its `NOM Base 1.0.0` block identity (avoiding collisions across block types), while logical names (`ui_slot.id`, `config_section.section`, `ruleset_file.path`) are explicit direct Fields.
+
+#### 1. `ui <block_id> <modified_utc> { ... }` *(Optional Singleton, `0..=1`)*
+
+Declares the plugin's vanilla ES-module JavaScript UI entry point. A second `ui` block in the same manifest MUST fail with `ManifestDuplicateBlock`:
+
+- `entry "<relative_path>"` *(Required, `1..=1`, 1 `QuotedString`)*: Valid relative plugin path (`STRAT-PLUGIN-007`) ending in `.js` or `.mjs` (ASCII case-insensitive).
+- `styles "<relative_path>"` *(Optional, `0..=1`, 1 `QuotedString`)*: Valid relative plugin path (`STRAT-PLUGIN-007`) ending in `.css` (ASCII case-insensitive).
+- `tag_name <custom_element_tag>` *(Optional, `0..=1`, 1 `BareWord`)*: Valid lowercase custom HTML element tag matching `[a-z][a-z0-9-]*-[a-z0-9-]*[a-z0-9]` (`3..=64` bytes). REQUIRED when the manifest declares one or more `file_handler` blocks and zero `ui_slot` blocks (`ManifestMissingField("tag_name")`). Not required for plugins declaring only `entity_handler` or `block_handler` blocks (each of which declares its own `tag_name`).
+
+#### 2. `ui_slot <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=32`)*
+
+Declares a contribution to one of Stratomicon's App Shell regions (`MAX_MANIFEST_UI_SLOTS = 32`, `ManifestLimitExceeded` if exceeded):
+
+- `id <slot_id>` *(Required, `1..=1`, 1 `BareWord`)*: Valid lowercase slot identifier matching `[a-z][a-z0-9_-]{0,63}`, unique across all `ui_slot` blocks in the same manifest (`ManifestInvalidValue` on syntax failure or duplicate `id`).
+- `region <region>` *(Required, `1..=1`, 1 `BareWord`)*: One of `status_bar`, `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `bottom_panel`, `ribbon`, `ribbon_bottom` *(Core-only; declaring `ribbon_bottom` with `origin external` fails with `OriginMismatch`)*, `settings`, `viewport`, or `titlebar`.
+- `title "<label>"` *(Required, `1..=1`, 1 `QuotedString`)*: Non-blank Sentence-case display label or tooltip (`1..=128` Unicode scalars).
+- `icon <icon_token>` *(Optional, `0..=1`, 1 `BareWord`)*: Validated lowercase icon token matching `[a-z][a-z0-9_-]{0,63}`.
+- `tag_name <custom_element_tag>` *(Optional, `0..=1`, 1 `BareWord`)*: Valid lowercase custom HTML element tag (`3..=64` bytes).
+- `tabs <bool>` *(Optional, `0..=1`, 1 `BareWord`: `true` | `false`; default `false`)*: Requests shell-managed Titlebar tabs when `region == viewport` is active.
+- `default <bool>` *(Optional, `0..=1`, 1 `BareWord`: `true` | `false`; default `false`)*: Marks the preferred initial contribution for its region.
+- `order <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `0..=4_294_967_295`; default `100`)*: Deterministic sort weight (ascending).
+- `align <alignment>` *(Optional, `0..=1`, 1 `BareWord`: `left` | `right`)*: Horizontal alignment inside bar-style regions (`status_bar`, panel footers).
+
+#### 3. `file_handler <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=32`)*
+
+Declares non-`.nom` vault file-type routing (`MAX_MANIFEST_FILE_HANDLERS = 32`, `ManifestLimitExceeded` if exceeded):
+
+- `extensions "<ext1>" ["<ext2>" ...]` *(Optional, `0..=1`, `1..=64` `QuotedString`s)*: Dot-prefixed extensions (`length 2..=33`, leading `.` followed by `1..=32` ASCII characters `[a-zA-Z0-9_+-]`, normalized to lowercase `.<ext>`). Missing leading `.`, invalid characters, duplicates, or declaring `.nom` (case-insensitive) MUST fail with `ManifestInvalidValue` because `.nom` files always route natively.
+- `mime_types "<mime1>" ["<mime2>" ...]` *(Optional, `0..=1`, `1..=64` `QuotedString`s)*: Lowercase `type/subtype` strings (`3..=128` bytes, single `/`, non-empty `type` and `subtype` using ASCII `[a-z0-9.+_-]`, normalized to lowercase). Duplicates or malformed values fail with `ManifestInvalidValue`.
+- At least one of `extensions` or `mime_types` MUST be declared (`ManifestMissingField("extensions")` otherwise).
+- `priority <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `0..=4_294_967_295`; default `100`)*: Precedence weight (higher wins).
+- `mode <mode>` *(Optional, `0..=1`, 1 `BareWord`: `view` | `edit`; default `view`)*: Read-only view or editable mode.
+
+#### 4. `wasm <block_id> <modified_utc> { ... }` *(Optional Singleton, `0..=1`)*
+
+Declares a compiled `wasm32-unknown-unknown` binary module. A second `wasm` block in the same manifest MUST fail with `ManifestDuplicateBlock`:
+
+- `path "<relative_path>"` *(Required, `1..=1`, 1 `QuotedString`)*: Valid relative plugin path (`STRAT-PLUGIN-007`) ending in `.wasm` (ASCII case-insensitive) and outside excluded top-level development directories (`InvalidRelativePath` otherwise).
+- `mode <dependency_mode>` *(Required, `1..=1`, 1 `BareWord`: `optional` | `required`)*: Mandatory declaration governing graceful degradation (`optional`) or automatic disablement (`required`) when global WASM execution is off (`ManifestMissingField("mode")` if omitted).
+- `commands <cmd1> [<cmd2> ...]` *(Optional, `0..=1`, `1..=64` unique `BareWord`s)*: Declared command identifiers callable via `stratomicon_invoke`, each matching `[a-z][a-z0-9_-]{0,63}` (`InvalidCommandName` on invalid syntax; `ManifestInvalidValue` on duplicates or wrong form).
+- `hooks <hook1> [<hook2> ...]` *(Optional, `0..=1`, `1..=3` unique `BareWord`s)*: Declared sync hook kinds callable via `stratomicon_sync_hook`, drawn strictly from `on_file_read`, `on_external_change`, `on_sync_conflict`.
+
+#### 5. `sync <block_id> <modified_utc> { ... }` *(Optional Singleton, `0..=1`)*
+
+Declares file-level synchronization rules for extensions handled by this plugin (effective only when the plugin holds `sync:rules`). A second `sync` block MUST fail with `ManifestDuplicateBlock`:
+
+- `strategy <value>` *(Optional, `0..=1`, 1 `BareWord`: `binary_atomic` | `text_line_merge` | `structured_custom` | `ignore`; default `binary_atomic`)*.
+- `on_conflict <value>` *(Optional, `0..=1`, 1 `BareWord`: `keep_both` | `local_wins` | `remote_wins` | `delegate_plugin`; default `keep_both`)*.
+- `watch_external_changes <value>` *(Optional, `0..=1`, 1 `BareWord`: `reload` | `prompt` | `delegate_plugin`; default `reload`)*.
+- `memory_authority <value>` *(Optional, `0..=1`, 1 `BareWord`: `disk_first` | `memory_first` | `plugin_decide`; default `disk_first`)*.
+
+#### 6. `ruleset_file <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=16`)*
+
+Declares a `STRAT-RULESET 0.5.0` schema file bundled inside the plugin package (`MAX_MANIFEST_RULESETS = 16`, `ManifestLimitExceeded` if exceeded):
+
+- `path "<relative_path>"` *(Required, `1..=1`, 1 `QuotedString`)*: Valid relative plugin path (`STRAT-PLUGIN-007`) ending in `.nom` (ASCII case-insensitive), NOT equal to `plugin.nom`, outside excluded top-level development directories, and unique across all `ruleset_file` blocks in the same manifest (`InvalidRelativePath` on path violation; `ManifestInvalidValue` on duplicate `path`). Recommended location: `rulesets/<name>.nom`.
+
+#### 7. `config_section <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=8`)*
+
+Declares an explicit `STRAT-CONFIG 0.8.0` configuration section `<plugin_id>_<section>` and its storage tier policy (`MAX_MANIFEST_CONFIG_SECTIONS = 8`, matching `STRAT-CONFIG-012` `MAX_BLOCKS_PER_PLUGIN`, `ManifestLimitExceeded` if exceeded):
+
+- `section <section_name>` *(Required, `1..=1`, 1 `BareWord`)*: Suffix matching `[a-z][a-z0-9-]{0,30}` (`1..=31` lowercase ASCII bytes, zero `_`; combined `<plugin_id>_<section_name>` is guaranteed `<= 64` bytes), unique across all `config_section` blocks in the same manifest (`ManifestInvalidValue` on syntax or duplicate failure).
+- `tier_policy <policy>` *(Optional, `0..=1`, 1 `BareWord`: `portable` | `local_only` | `device_only`; default `portable`)*: Restricts which `STRAT-CONFIG 0.8.0` tiers may persist `<plugin_id>_<section>` (`STRAT-PLUGIN-015`).
+- `description "<text>"` *(Optional, `0..=1`, 1 `QuotedString`, `1..=512` Unicode scalars)*: Optional plain-text documentation for Settings UI and MCP schema inspection.
+
+#### 8. `entity_handler <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=32`)*
+
+Declares a vanilla Web Component renderer and editor for a `NOM Base 1.0.0` root Entity directive (`MAX_MANIFEST_ENTITY_HANDLERS = 32`, `ManifestLimitExceeded` if exceeded). Requires a `ui` block in the same manifest (`ManifestMissingField("ui")`):
+
+- `directive <name>` *(Required, `1..=1`, 1 `BareWord`)*: Lowercase target entity directive matching `[a-z][a-z0-9_-]{0,63}` and NOT equal to reserved `"NOM"`, `"deleted"`, or `"ruleset"` (`ManifestInvalidValue` on syntax, reserved name, or duplicate `directive` within the same manifest). For `origin external`, MUST begin with `<plugin_id>_` followed by `[a-z][a-z0-9_-]*` (`InvalidDirectiveNamespace`, matching `STRAT-RULESET-010`).
+- `tag_name <custom_element_tag>` *(Required, `1..=1`, 1 `BareWord`)*: Valid lowercase custom HTML element tag (`3..=64` bytes) defined by the plugin's `ui.entry` module.
+- `priority <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `0..=4_294_967_295`; default `100`)*: Precedence weight (higher wins).
+
+#### 9. `block_handler <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=64`)*
+
+Declares a vanilla Web Component renderer and editor for a `NOM Base 1.0.0` Top-Level Block directive (`MAX_MANIFEST_BLOCK_HANDLERS = 64`, `ManifestLimitExceeded` if exceeded). Requires a `ui` block in the same manifest (`ManifestMissingField("ui")`):
+
+- `directive <name>` *(Required, `1..=1`, 1 `BareWord`)*: Lowercase target block directive matching `[a-z][a-z0-9_-]{0,63}` and NOT equal to reserved `"NOM"`, `"deleted"`, or `"ruleset"`. For `origin external`, MUST begin with `<plugin_id>_` followed by `[a-z][a-z0-9_-]*` (`InvalidDirectiveNamespace`, matching `STRAT-RULESET-010`).
+- `applies_to <target1> [<target2> ...]` *(Optional, `0..=1`, `1..=64` unique `BareWord`s; default `*`)*: Target entity directive(s) where this block handler applies (either single `*` or one or more lowercase `[a-z][a-z0-9_-]{0,63}` names; mixing `*` with explicit names, duplicating targets, or declaring overlapping `(directive, applies_to)` entries within the same manifest fails with `ManifestInvalidValue`).
+- `tag_name <custom_element_tag>` *(Required, `1..=1`, 1 `BareWord`)*: Valid lowercase custom HTML element tag (`3..=64` bytes) defined by the plugin's `ui.entry` module.
+- `priority <int>` *(Optional, `0..=1`, 1 `BareWord` `int`, `0..=4_294_967_295`; default `100`)*: Precedence weight (higher wins).
+
+#### 10. `vault_seed <block_id> <modified_utc> { ... }` *(Optional Repeatable, Core-Only, `0..=32`)*
+
+Declares a canonical `NOM 1.0.0` starter file packaged inside a Core plugin for optional empty-vault seeding (`MAX_MANIFEST_VAULT_SEEDS = 32`, `ManifestLimitExceeded` if exceeded). Declaring `vault_seed` with `origin external` MUST fail immediately with `OriginMismatch`:
+
+- `source "<relative_path>"` *(Required, `1..=1`, 1 `QuotedString`)*: Valid relative plugin package path (`STRAT-PLUGIN-007`) ending in `.nom` (ASCII case-insensitive), NOT equal to `plugin.nom`, outside excluded development directories, and unique across `vault_seed` blocks (`InvalidRelativePath` or `ManifestInvalidValue`). Recommended location: `assets/starter/<path>.nom`.
+- `target "<relative_vault_path>"` *(Required, `1..=1`, 1 `QuotedString`)*: Valid vault-relative `.nom` path (`1..=256` UTF-8 bytes, no traversal, hidden segments, control/BiDi scalars, or reserved Windows filenames, ending in `.nom` with non-empty stem), unique after ASCII lowercase folding across `vault_seed` blocks (`InvalidRelativePath` or `ManifestInvalidValue`).
+
+### 2.3 Normative Manifest Schema Reference and Bounds (`STRAT-PLUGIN-006`)
+
+The table below summarizes the legal containment tree of `plugin.nom` (maximum `depth == 2`, zero nested Sub-Blocks):
+
+| `depth` | Node Directive | Cardinality | Required Fields | Optional Fields |
+| :--- | :--- | :--- | :--- | :--- |
+| `1` | `plugin` *(Entity)* | `1..=1` | `plugin_spec`, `id`, `name`, `version`, `origin` | `description`, `required`, `permissions` |
+| `2` | `ui` | `0..=1` | `entry` (plus `tag_name` if file-handler-only) | `styles`, `tag_name` |
+| `2` | `ui_slot` | `0..=32` | `id`, `region`, `title` | `icon`, `tag_name`, `tabs`, `default`, `order`, `align` |
+| `2` | `file_handler` | `0..=32` | At least one of `extensions`, `mime_types` | `extensions`, `mime_types`, `priority`, `mode` |
+| `2` | `entity_handler` | `0..=32` | `directive`, `tag_name` | `priority` |
+| `2` | `block_handler` | `0..=64` | `directive`, `tag_name` | `applies_to`, `priority` |
+| `2` | `wasm` | `0..=1` | `path`, `mode` | `commands`, `hooks` |
+| `2` | `sync` | `0..=1` | None | `strategy`, `on_conflict`, `watch_external_changes`, `memory_authority` |
+| `2` | `ruleset_file` | `0..=16` | `path` | None |
+| `2` | `config_section` | `0..=8` | `section` | `tier_policy`, `description` |
+| `2` | `vault_seed` *(Core-only)* | `0..=32` | `source`, `target` | None |
+
+Conforming implementations MUST enforce every manifest and registry resource bound below before allocating element `N + 1`:
+
+| Bound Name | Limit | Scope and Counting Rule | Violation Error |
+| :--- | :--- | :--- | :--- |
+| `MAX_MANIFEST_BYTES` | `262_144` (`256 KiB`) | Raw UTF-8 byte length of `plugin.nom`. | `ManifestFileTooLarge` |
+| `MAX_MANIFEST_DEPTH` | `2` | Maximum open-brace depth inside `plugin.nom` (`0` File, `1` `plugin`, `2` Top-Level Block). | `ManifestMaxDepthExceeded` |
+| `MAX_PLUGIN_ID_BYTES` | `32` | Maximum ASCII byte length of `<plugin_id>` (`[a-z][a-z0-9-]{0,31}`). | `InvalidIdentifier` |
+| `MAX_VERSION_BYTES` | `128` | Maximum ASCII byte length of `version` (`SemVer 2.0.0`). | `InvalidVersion` |
+| `MAX_MANIFEST_NAME_SCALARS` | `128` | Maximum Unicode scalars in `plugin.name` or `ui_slot.title`. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_DESCRIPTION_SCALARS` | `512` | Maximum Unicode scalars in `plugin.description` or `config_section.description`. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_PERMISSIONS` | `16` | Maximum capability tokens in `plugin.permissions`. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_UI_SLOTS` | `32` | Maximum `ui_slot` blocks per manifest. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_FILE_HANDLERS` | `32` | Maximum `file_handler` blocks per manifest. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_ENTITY_HANDLERS` | `32` | Maximum `entity_handler` blocks per manifest. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_BLOCK_HANDLERS` | `64` | Maximum `block_handler` blocks per manifest. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_RULESETS` | `16` | Maximum `ruleset_file` blocks per manifest. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_CONFIG_SECTIONS` | `8` | Maximum `config_section` blocks per manifest (`== MAX_BLOCKS_PER_PLUGIN`). | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_VAULT_SEEDS` | `32` | Maximum `vault_seed` blocks per Core manifest. | `ManifestLimitExceeded` |
+| `MAX_PLUGIN_ASSET_PATH_BYTES` | `256` | Maximum UTF-8 byte length of any relative manifest or asset path. | `InvalidRelativePath` |
+| `MAX_RULESET_FILE_BYTES` | `262_144` (`256 KiB`) | Maximum UTF-8 byte length of one packaged `ruleset_file` `.nom` file. | `RulesetFileTooLarge` |
+| `MAX_SEED_FILE_BYTES` | `262_144` (`256 KiB`) | Maximum UTF-8 byte length of one packaged `vault_seed` `.nom` file. | `SeedFileTooLarge` |
+| `MAX_PLUGIN_ASSET_BYTES` | `4_194_304` (`4 MiB`) | Maximum byte length of one served UI or static plugin asset. | `AssetTooLarge` |
+| `MAX_REGISTERED_PLUGINS` | `128` | Maximum total plugins registered in one `PluginRegistry`. | `RegistryLimitExceeded` |
+| `MAX_DISCOVERED_PACKAGES` | `512` | Maximum direct child entries scanned in one plugin directory (`4 * MAX_REGISTERED_PLUGINS`). | `RegistryLimitExceeded` |
+
+## 3. Package Layout, `.nomp` Container, Discovery, and Integrity
+
+### 3.1 Canonical Package Layout and Relative Path Rules (`STRAT-PLUGIN-007`)
+
+Both unpacked directories and `.nomp` archive roots share one canonical runtime layout:
+
+```text
+<package-root>/
+├── plugin.nom              # Required: NOM Base 1.0.0 `plugin` entity (`plugin_spec 0.3.0`) at exact root
+├── rulesets/               # Optional: STRAT-RULESET 0.5.0 `.nom` files declared by `ruleset_file` blocks
+│   └── <name>.nom
+├── ui/                     # Optional: vanilla ES-module JS/CSS/media referenced by `ui` block
+│   ├── <entry>.js
+│   └── <styles>.css
+├── <module>.wasm           # Optional: compiled wasm32-unknown-unknown binary referenced by `wasm` block
+├── assets/                 # Optional: static read-only icons, templates, or data files
+└── README.md / LICENSE     # Optional: human-readable metadata (ignored by runtime, included in package hash)
+```
+
+Layout and path invariants:
+
+1. **Exact Root Manifest:** `plugin.nom` MUST exist directly at `<package-root>/plugin.nom`. Nested wrapper directories inside a `.nomp` archive (such as `pdf/plugin.nom`) MUST be rejected (`InvalidArchive`).
+2. **Excluded Development Trees:** Top-level development directories `node_modules`, `target`, `tests`, and `wasm` (`PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS`), hidden dot-entries (segments starting with `.`), symlinks, and `*.nomp` files MUST be excluded identically from `.nomp` archives and from `stratomicon-plugin-sha256-v1` hashing. Unpacked development folders MAY keep Rust WASM sources under `wasm/src/` while placing compiled binaries at `<package-root>/<module>.wasm` (or another non-excluded runtime folder).
+3. **Strict Relative Path Validation (`normalize_plugin_relative_path`):** Every manifest path (`ui.entry`, `ui.styles`, `wasm.path`, `ruleset_file.path`) and every protocol asset request path MUST satisfy all rules (`InvalidRelativePath` on violation):
+   - UTF-8 byte length `1..=256`;
+   - No leading or trailing whitespace, no leading `/`, `./`, or `\`, no trailing `/` or `\`, no `\` or `:`, no empty `//` segments;
+   - No segment equal to `.` or `..`, no hidden segment starting with `.`, and no NUL (`\0`), C0/DEL/C1 control, or Unicode BiDi override/isolate scalar (`NOM-LEX-001`);
+   - For manifest-declared runtime paths (`ui.entry`, `ui.styles`, `wasm.path`, `ruleset_file.path`), the top-level path segment MUST NOT belong to `PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS` (`node_modules`, `target`, `tests`, `wasm`), guaranteeing that every declared runtime artifact is included in `.nomp` packaging and SHA-256 verification.
+4. **Symlink Containment:** When reading from an unpacked directory, implementations MUST canonicalize both the package root and the resolved target file and reject any path escaping the canonical package root or resolving to a non-regular file (`InvalidRelativePath`).
+
+### 3.2 `.nomp` ZIP Container Subset and Security Bounds (`STRAT-PLUGIN-008`)
+
+A `.nomp` package is a standard PKWARE ZIP archive restricted to a safe, cross-platform subset enforced identically across Windows, Linux, and Android:
+
+1. **Regular Non-Symlink File:** Archive paths pointing to symlinks, directories, or special files MUST be rejected (`InvalidArchive`).
+2. **Allowed Codecs Only:** Only compression methods `Stored` (`0`) and `Deflate` (`8`) are permitted. Encrypted entries (bit `0` set in general purpose flags), split or multi-disk archives, ZIP64 sentinels (`0xFFFF` / `0xFFFF_FFFF`), and unsupported compression codecs MUST fail with `InvalidArchive`.
+3. **Central Directory Validation:**
+   - Every entry path MUST be valid UTF-8 and satisfy `STRAT-PLUGIN-007` relative path rules (directory entries ending in `/` MUST have zero compressed and uncompressed sizes).
+   - POSIX symlink entries (`S_IFLNK` `0xA000` in upper 16 bits of Unix external attributes) MUST be rejected (`InvalidArchive`).
+   - Duplicate entry paths after ASCII lowercase folding MUST be rejected (`InvalidArchive`) so case-sensitive Linux and case-insensitive Windows filesystems behave identically.
+   - Root `plugin.nom` MUST exist as a regular file entry (`InvalidArchive` if absent).
+4. **Pre-Allocation and ZIP-Bomb Caps:**
+   - `MAX_ARCHIVE_FILE_BYTES`: `33_554_432` bytes (`32 MiB`) maximum `.nomp` file size, verified before reading (`ArchiveTooLarge`).
+   - `MAX_ARCHIVE_ENTRIES`: `512` maximum Central Directory entries, verified before allocating (`InvalidArchive`).
+   - Streaming reads MUST cap decompressed bytes with `Read::take(max_bytes + 1)` rather than trusting ZIP header uncompressed sizes alone, verify local file header agreement with the Central Directory, and verify exact uncompressed byte length and IEEE CRC-32 checksum on every entry read (`AssetTooLarge` or `InvalidArchive`).
+
+### 3.3 Discovery, `SemVer 2.0.0` Precedence, and Origin Isolation (`STRAT-PLUGIN-009`)
+
+Scanning a plugin directory (bundled Core directory or `<vault>/.stratomicon/plugins/`) inspects direct children in deterministic ascending path order:
+
+1. **Direct Child Classification:**
+   - Symlinks are skipped.
+   - Direct child directories containing a regular, non-symlink `plugin.nom` load as `PluginPackageFormat::Directory`.
+   - Direct child regular files ending in `.nomp` (ASCII case-insensitive, non-empty stem) load as `PluginPackageFormat::Archive`.
+   - All other files and directories lacking `plugin.nom` are ignored.
+   - Missing plugin directories yield zero plugins rather than an error.
+2. **Declared Ruleset and Seed Presence Verification:** During package discovery (Directory or `.nomp`), every `ruleset_file.path` declared in `plugin.nom` MUST exist inside the package as a regular contained file, fit within `MAX_RULESET_FILE_BYTES` (`256 KiB`), and decode as valid UTF-8 (`RulesetFileNotFound`, `RulesetFileTooLarge`, `RulesetInvalidUtf8`). Every `vault_seed.source` declared in a Core `plugin.nom` MUST similarly exist inside the package as a regular contained file, fit within `MAX_SEED_FILE_BYTES` (`256 KiB`), and decode as valid UTF-8 (`SeedFileNotFound`, `SeedFileTooLarge`, `SeedInvalidUtf8`).
+3. **Exclusion Patterns (`STRATOMICON_DISABLE_APP_PLUGINS`):** Core loading supports exact ID or trailing-`*` prefix exclusions (for example `app-*` when `STRATOMICON_DISABLE_APP_PLUGINS` is truthy), skipping matching Core plugins before duplicate checks and whitelist verification so bare App Shell skeleton mode leaves non-`app-*` Core plugins (`pdf`) and External plugins functional.
+4. **Intra-Directory Version and Format Precedence:** When multiple packages inside the same scanned directory declare the same `<plugin_id>`:
+   - **Highest `SemVer 2.0.0` wins** per SemVer 2.0.0 Section 11 (release outranks pre-release, numeric pre-release identifiers compare numerically and sort below alphanumeric identifiers, build metadata `+...` is validated syntactically and ignored for precedence), regardless of format.
+   - **Directory overrides `.nomp` on equal `SemVer 2.0.0`** (for example unpacked `pdf/` at `0.1.0` overrides `pdf-0.1.0.nomp` at `0.1.0`).
+   - **Ambiguous Winning Tie Rejection:** If two or more candidates tie for the highest `(version, format)` pair, loading MUST fail deterministically with `DuplicatePluginId`.
+5. **Strict Origin Isolation Across Scan Tiers:**
+   - **External Tier (`PluginOrigin::External`):** Any candidate declaring `origin core`, `required true`, `ui_slot.region == ribbon_bottom`, `vault_seed`, `log:read`, or `log:manage` MUST be rejected with `OriginMismatch`. An external plugin MUST NOT override any previously loaded Core plugin ID (`DuplicatePluginId`), regardless of version number.
+   - **Core Tier (`PluginOrigin::Core`):** In unverified Core loads, any candidate declaring `origin external` MUST be rejected with `OriginMismatch`. In whitelist-verified Core loads (`STRAT-PLUGIN-010`), whitelist membership and SHA-256 verification run first so an untrusted external package dropped into the Core directory is cleanly recorded as rejected (`core_plugin_not_whitelisted`) without aborting verified Core siblings; any whitelisted Core candidate declaring `origin external` MUST be rejected (`plugin_origin_mismatch`).
+
+### 3.4 Canonical SHA-256 Digest and Core Plugin Whitelist (`STRAT-PLUGIN-010`)
+
+Stratomicon computes one deterministic, format-independent SHA-256 digest in zero-dependency `stratomicon-library` (`stratomicon_library::sha256`) for both Core whitelist verification and external WASM approval pinning:
+
+1. **Domain Separation Prefix:** `stratomicon-plugin-sha256-v1\n`.
+2. **Included File Set:** All regular, non-hidden runtime files under `<package-root>/` (including `plugin.nom`, `rulesets/*`, `ui/*`, `assets/*`, `*.wasm`, and optional `README.md`/`LICENSE`), excluding `PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS` (`node_modules`, `target`, `tests`, `wasm`), hidden dot-entries, symlinks, and `*.nomp` files, sorted strictly by normalized forward-slash relative path in ascending unsigned ASCII byte order.
+3. **Per-Entry Framing:** `<relative_path_utf8>\0` + `u64_be(byte_length)` + `<raw_file_bytes>`.
+4. **Directory and `.nomp` Parity:** An unpacked directory and its `.nomp` archive packed with `./scripts/pack-plugin.sh` MUST yield the exact same 64-character lowercase hexadecimal SHA-256 digest.
+5. **Compile-Time Core Whitelist (`stratomicon-app`):** `crates/stratomicon-app/build.rs` hashes the static first-party Core plugin allowlist (`app-base`, `app-log`, `pdf`) during compilation, embeds the immutable `(plugin_id, sha256_hex)` table into `crates/stratomicon-app/src/core_plugins/whitelist.rs`, and embeds all runtime Core plugin files for atomic app-local materialization on Android and standalone installs (`crates/stratomicon-app/src/core_plugins/bundle.rs`).
+6. **Fail-Closed Verification:** `CoreApi::configure_core_plugins_dir_verified` verifies every Core candidate using constant-time byte comparison (`constant_time_eq_bytes`), rejecting unknown IDs (`core_plugin_not_whitelisted`) and tampered files (`core_plugin_hash_mismatch`) into `CorePluginLoadReport::rejected` (logged at `ERROR` under `PLUGIN`) while permitting intact whitelisted Core plugins to load.
+
+## 4. Risk Model, Trust Policy, Lifecycle, and Capabilities
+
+### 4.1 Automatic Risk Levels and WASM Dependency Modes (`STRAT-PLUGIN-011`)
+
+Every loaded plugin MUST classify automatically into one of three risk levels derived strictly from its manifest:
+
+| `RiskLevel` | Category (`risk_category`) | UI Label (`risk_label`) | Condition |
+| :--- | :--- | :--- | :--- |
+| `Low` | `declarative_only` | `Low` | No `wasm`, no `ui`, zero `ui_slot`, zero `entity_handler`, zero `block_handler`, and zero host permissions (`system_fs:*`, `os:launch`). |
+| `Medium` | `inspectable_script` | `Medium` | Declares `ui` or at least one `ui_slot`, `entity_handler`, or `block_handler` block, without `wasm` or host permissions. |
+| `High` | `opaque_wasm` | `High (WASM)` | Declares a `wasm` block without host permissions (`system_fs:*`, `os:launch`). |
+| `High` | `host_access` | `High (Host access)` | Declares at least one desktop host permission (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`) without a `wasm` block. |
+| `High` | `opaque_wasm_and_host` | `High (WASM + Host)` | Declares both a `wasm` block and at least one desktop host permission (`system_fs:*`, `os:launch`). |
+
+Every plugin declaring `wasm` MUST declare `wasm.mode`:
+
+- **`mode optional` (`WasmMode::Optional`):** Degrades gracefully when global WASM execution is off, when the `.wasm` artifact is absent, or when `wasm:execute` is omitted (`PluginStatus::ActiveWithoutWasm`), keeping declarative rulesets, config sections, file handlers, and UI active while blocking WASM calls.
+- **`mode required` (`WasmMode::Required`):** Cannot function without executable WASM and disables automatically (`PluginStatus::DisabledByWasm`) whenever global WASM is off, the `.wasm` artifact is absent, or `wasm:execute` is missing; stays inactive (`PluginStatus::PendingWasmApproval`) while an external plugin awaits WASM approval.
+- Plugins without a `wasm` block report `WasmMode::None` (`"none"`).
+- A manifest declaring both `required true` and `wasm { mode required }` is invalid (`ManifestInvalidValue`) because mandatory Core plugins MUST remain operational when global WASM execution is disabled.
+
+### 4.2 Trust Policy, Hash-Pinned External WASM Approval, and Lifecycle Status (`STRAT-PLUGIN-012`)
+
+Runtime plugin trust state persists strictly in `local_only` / `device_only` tiers of `STRAT-CONFIG 0.8.0` under the `plugins` scope (never in sync-eligible `vault_shared`, `STRAT-CONFIG-007` / `STRAT-CONFIG-008`):
+
+1. **Global WASM Kill-Switch (`plugins.wasm_enabled`, `device_only`, default `true`):** Controls sandboxed WASM execution across all plugins (Core and External).
+2. **External Plugin Opt-In (`plugins.allow_external`, `local_only`, default `false`):** External plugins discovered under `<vault>/.stratomicon/plugins/` at vault startup remain listed in `PluginStatus::DisabledByExternalPolicy` (locked in Settings, blocked from asset serving, file dispatch, ruleset activation, config access, and WASM execution) until explicitly enabled (`set_allow_external_plugins(true)`). Enabling external plugins in the App Shell displays a security warning confirmation dialog (`role="alertdialog"`) and atomically re-scans `<vault>/.stratomicon/plugins/`.
+3. **Per-Plugin Enablement (`plugins` -> `plugin <plugin_id> { enabled <bool> }`, `local_only`, default `true`):** Non-required Core plugins (such as `pdf`) and External plugins can be toggled off (`PluginStatus::Disabled`), immediately unloading UI modules, stylesheets, slots, file handlers, sync rules, rulesets, and returning `HTTP 403` on asset URLs. Mandatory Core plugins (`required true`) MUST reject disablement with `RequiredPluginCannotBeDisabled`.
+4. **Hash-Pinned External WASM Approval (`wasm_approved`, `wasm_sha256`, `wasm_approved_at`, `local_only`):**
+   - `set_external_wasm_approval` applies strictly to `PluginOrigin::External` plugins and MUST reject `PluginOrigin::Core` plugins with `OriginMismatch`.
+   - Approving an external plugin records `wasm_approved true`, `wasm_sha256 "<64-char hex>"` pinning the exact canonical `stratomicon-plugin-sha256-v1` digest of the loaded external plugin package (`package_sha256`), and `wasm_approved_at <utc_timestamp>` (`STRAT-CONFIG-008`).
+   - Pinning the full canonical package digest protects `plugin.nom`, UI scripts, `rulesets/*.nom`, AND the `.wasm` binary together: if ANY runtime file in an approved external plugin changes on disk or via sync, its computed `package_sha256` differs from `wasm_sha256`, and effective WASM approval MUST evaluate to `false` (`PendingWasmApproval`) using constant-time digest comparison until the user explicitly re-approves the new package digest.
+   - Every `PluginDescriptor` exposes an explicit `wasm_approved: bool` (`wasmApproved` on the wire) so UI controls never infer approval state from `status` alone.
+5. **Hash-Pinned Per-Plugin Desktop Host-Permission Approval (`approved_permissions`, `permissions_sha256`, `permissions_approved_at`, `local_only`):**
+   - Desktop host capabilities (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`) NEVER activate silently from `plugin.nom` alone (for either Core or External plugins). Each plugin remains `active` in Vault mode (`context.systemFs` omits unapproved methods while `getCapabilities()` returns all-false without throwing) until the user explicitly approves one or more declared host permissions in Settings -> Plugins (`set_plugin_host_permissions`).
+   - Approving `system_fs:write` implies `system_fs:read` when `system_fs:read` is declared; revoking `system_fs:read` also revokes `system_fs:write`.
+   - Approval records `approved_permissions`, `permissions_sha256 "<64-char hex>"` pinning the exact canonical `stratomicon-plugin-sha256-v1` digest of the loaded plugin package (`package_sha256`), and `permissions_approved_at <utc_timestamp>` (`STRAT-CONFIG-008`). If ANY file inside the plugin package changes on disk or via sync, `package_sha256` differs from `permissions_sha256` and effective host approvals evaluate to empty until the user re-approves the new package digest.
+   - `PluginDescriptor` exposes `approved_host_permissions`, `host_permissions_declared`, and `risk_label` (`approvedHostPermissions`, `hostPermissionsDeclared`, `riskLabel` on the wire). Changing a plugin's approved host permissions reloads that UI plugin live and cancels/cleans up any revoked desktop directory watchers.
+6. **Deterministic Lifecycle Evaluation Order:** Given `(plugin_id, origin, required, wasm_mode, has_wasm_permission, wasm_artifact_available)`, `PluginTrustPolicy::evaluate_lifecycle` MUST evaluate in exact order:
+   1. If `!required` and explicitly disabled -> `active = false`, `status = Disabled`.
+   2. Else if `origin == External` and `!allow_external` -> `active = false`, `status = DisabledByExternalPolicy`.
+   3. Else evaluate `wasm_access`:
+      - `WasmMode::None` -> `active = true`, `status = Active`.
+      - `WasmMode::Optional` -> `active = true`, `status = Active` (if `Allowed`), `PendingWasmApproval` (if external approval missing or hash-mismatched), or `ActiveWithoutWasm` (if global WASM off, artifact missing, or `wasm:execute` omitted).
+      - `WasmMode::Required` -> `active = true, status = Active` (if `Allowed`); `active = false, status = PendingWasmApproval` (if `PendingApproval`); `active = false, status = DisabledByWasm` otherwise.
+7. **Atomic Reload Rollback:** Re-scanning external plugins (`prepare_external_plugins_reload`) stages and validates all candidates before mutating the active registry. If staging or `config.nom` persistence fails, in-memory trust policy, registered plugins, and active rulesets MUST remain unchanged.
+
+### 4.3 Capability Permissions and Defense-in-Depth Enforcement (`STRAT-PLUGIN-013`)
+
+Every manifest permission MUST be enforced both in the Rust backend (`stratomicon-plugin` / `CoreApi`) and in the frontend plugin sandbox (`frontend/plugin_sandbox.js` / `frontend/shell_plugins.js`):
+
+| Permission Token | Origin Scope | Backend Gate (`CoreApi` / `PluginRegistry`) | Frontend Sandbox Gate | Capability Granted |
+| :--- | :--- | :--- | :--- | :--- |
+| `config:read` | Core or External | `plugin_get_config_*`, WASM `"config"` injection | `context.config.get` / `pluginGetConfig` | Read allowed `config.nom` scopes (`STRAT-CONFIG-010`: External limited to own `<plugin_id>_*` + public `global`/`editor`). |
+| `config:write` | Core or External | `plugin_set_config_option`, `plugin_remove_config_option`, WASM `"configMutations"` | `context.config.setOption` / `removeOption` | Mutate own `<plugin_id>_*` scope within `MAX_PLUGIN_CONFIG_BYTES` (plus host-authorized Core module owners `app-base` -> `editor`, `app-log` -> `logging`). |
+| `file:read` | Core or External | `plugin_read_vault_file_base64`, WASM ABI v2 `stratomicon_host::{file_size, read_file_slice}` streaming file input | `openVaultFile`, `listEntities`, `getEntity`, `listVaultFiles`, `readVaultFileBase64`, `resolveVaultFileUrl`, `openFileExternally` | Read vault `.nom` entities, file listings, and non-`.nom` files. |
+| `file:write` | Core or External | `plugin_copy_vault_file`, `plugin_delete_vault_file`, `plugin_delete_folder`, `plugin_move_folder`, `plugin_move_vault_file`, `plugin_rename_folder`, `plugin_save_raw_text_file` | `context.files.*`, entity/folder create/save/delete | Mutate vault files and folders inside the active vault root. |
+| `system_fs:read` | Core or External *(desktop Tauri IPC only; requires hash-pinned user approval)* | `CoreApi::require_plugin_host_permission` + `plugin_system_fs_{list_places,list_directory,stat_path,search_directory,list_recents,watch_directory,unwatch_directory,cancel_job}` | `context.systemFs.{listPlaces,listDirectory,statPath,searchDirectory,listRecents,watchDirectory,unwatchDirectory,cancelJob}` | Read desktop OS directories, metadata, search, OS recents, and live directory watches (emitting `core:fs:changed`). |
+| `system_fs:write` | Core or External *(desktop Tauri IPC only; requires hash-pinned user approval; implies `system_fs:read`)* | `CoreApi::require_plugin_host_permission` + `plugin_system_fs_{create_directory,create_file,rename_entry,move_entries,copy_entries,delete_permanently,compress_entries,set_executable}` | `context.systemFs.{createDirectory,createFile,renameEntry,moveEntries,copyEntries,deletePermanently,compressEntries,setExecutable}` | Create, rename, copy, move, permanently delete, archive (`.zip`/`.tar.gz`), and toggle POSIX executable bits on desktop OS paths. |
+| `system_fs:trash` | Core or External *(desktop Tauri IPC only; requires hash-pinned user approval)* | `CoreApi::require_plugin_host_permission` + `plugin_system_fs_{trash_entries,list_trash,restore_trash_entries,empty_trash}` | `context.systemFs.{trashEntries,listTrash,restoreTrashEntries,emptyTrash}` | Move desktop files/folders to OS Trash / Recycle Bin, list Trash entries, restore, and empty Trash. |
+| `os:launch` | Core or External *(desktop Tauri IPC only; requires hash-pinned user approval)* | `CoreApi::require_plugin_host_permission` + `plugin_system_fs_{list_open_with_apps,open_with_app,open_terminal}` | `context.systemFs.{listOpenWithApps,openWithApp,openTerminal}` | Enumerate OS applications, launch files with a selected app, and open a native terminal in a desktop directory. |
+| `sync:rules` | Core or External | `sync_rules_for`, `plugin_get_sync_rules_for`, `invoke_sync_hook` | `pluginGetSyncRulesFor` | Contribute and query file-type synchronization rules and invoke sync hooks. |
+| `wasm:execute` | Core or External *(External requires hash-pinned approval)* | `invoke_command`, `invoke_sync_hook`, `inspect_wasm_plugin_info` | `invokePluginCommand` (own `pluginId` pinned) | Execute declared sandboxed WASM commands and hooks. |
+| `log:read` | **Core-only** (`OriginMismatch` for External) | `plugin_get_logs` | `pluginGetLogs` | Read the full unified diagnostic log buffer. |
+| `log:manage` | **Core-only** (`OriginMismatch` for External) | `plugin_clear_logs` | `pluginClearLogs` | Clear memory log buffer and delete local daily log files. |
+| *(none required)* | Core or External | `record_plugin_log` (active plugin required, rate-limited, redacted); `plugin_system_fs_get_capabilities` | `context.log.*` / `pluginLogEvent`; `context.systemFs.getCapabilities` | Emit structured diagnostic logs stamped strictly `PLUGIN:<own_id>` and query read-only desktop capability flags without throwing. |
+
+`stratomicon-server` HTTP endpoints MUST NOT expose arbitrary host OS filesystem (`system_fs:*`) or OS process launch (`os:launch`) operations; desktop `context.systemFs` executes strictly over Tauri desktop IPC on Windows and Linux (returning `system_fs_unavailable` on Android and all-false capabilities in HTTP browser mode). MCP interfaces MUST remain excluded from plugin enablement, external plugin opt-in, WASM policy/approval mutations, host-permission approvals, `system_fs:*`, `os:launch`, and file-handling overrides ([Server and MCP Specification](server-mcp.md)).
+
+## 5. Ecosystem Integration: Rulesets, Configuration, UI, Routing, Sync, and WASM
+
+### 5.1 `STRAT-RULESET 0.5.0` Delivery and Active-Plugin-Only Recompilation (`STRAT-PLUGIN-014`)
+
+Plugins are the sole activation channel for `STRAT-RULESET 0.5.0` schemas (`STRAT-RULESET-003`):
+
+1. **Packaging and Reading:** A plugin declares zero to `MAX_MANIFEST_RULESETS` (`16`) schema files via `ruleset_file` blocks in `plugin.nom`. The `PluginRegistry` reads each declared `.nom` file directly from the plugin's Directory or `.nomp` archive (or inline test fixture) enforcing `MAX_RULESET_FILE_BYTES` (`256 KiB`) and valid UTF-8.
+2. **Origin and Verified Namespace Binding:** When collecting active plugin rulesets for `STRAT-RULESET` compilation, the host MUST tag every ruleset input using verified loader metadata (never trusting the ruleset file's self-declared `namespace` alone):
+   - Verified `PluginOrigin::Core` plugins receive `(RulesetOrigin::Core, "core")`.
+   - Active `PluginOrigin::External` plugins receive `(RulesetOrigin::External, plugin.id)`.
+3. **Active-Plugin-Only Recompilation Trigger:** `CoreApi` MUST recompile its active immutable `CompiledRegistry` strictly from currently **active** plugins (`active == true`) whenever active plugin membership changes: Core plugin configuration, vault open/close, external plugin reload, `set_allow_external_plugins`, `set_global_wasm_enabled`, `set_plugin_enabled`, `set_plugin_wasm_approval`, or config updates altering plugin trust policy.
+4. **Deterministic Failure Resilience:**
+   - Core plugin rulesets MUST compile cleanly; if an external plugin contributes an invalid, namespace-mismatched, or conflicting ruleset during full active compilation, `CoreApi` MUST record an `ERROR` diagnostic under `PLUGIN` (carrying the `CompileError` code and offending entity/rule metadata) and fall back cleanly to compiling verified active Core plugin rulesets alone (preserving Core schema integrity without publishing a partial broken registry per `STRAT-RULESET-011` #6).
+   - Disabling a plugin or closing a vault immediately removes its rulesets on recompilation, allowing existing `.nom` files using those directives to degrade gracefully (`NOM-EXT-001`, `STRAT-RULESET-016`).
+
+### 5.2 `STRAT-CONFIG 0.8.0` Ownership and Tier-Policy Declarations (`STRAT-PLUGIN-015`)
+
+Every plugin integrates with `STRAT-CONFIG 0.8.0` through its verified `<plugin_id>` (`STRAT-CONFIG-009`, `STRAT-CONFIG-010`):
+
+1. **Primary Section Automatic Ownership:** Every plugin automatically owns `<plugin_id>_config` with default tier policy `portable` (`device`, `vault_shared`, `vault_local`) without needing a `config_section` block in `plugin.nom`.
+2. **Additional Named Sections and Tier Restrictions:** A plugin MAY declare up to `MAX_MANIFEST_CONFIG_SECTIONS` (`8`) `config_section` blocks naming `<section>` (`<plugin_id>_<section>`), optionally restricting `tier_policy` to `local_only` (`device` and `vault_local`, forbidden in `vault_shared`) or `device_only` (`device` only, forbidden in `vault_shared` and `vault_local`). Declaring `section config` MAY restrict `<plugin_id>_config` itself from default `portable` to `local_only` or `device_only`.
+3. **Policy Query Contract:** `PluginRegistry::plugin_config_tier_policy(plugin_id, section)` returns the declared `ConfigTierPolicy` for a registered plugin's section, defaulting to `ConfigTierPolicy::Portable` when undeclared.
+4. **Quota and Mediation:** External plugin writes remain strictly bounded by `MAX_PLUGIN_CONFIG_BYTES` (`16 KiB` per tier file, `STRAT-CONFIG-012`), mediated solely through `CoreApi`, frozen `pluginContext.config`, and WASM `"config"` / `"configMutations"`.
+
+### 5.3 App Shell UI, Asset Delivery, and Four-Stage File Routing (`STRAT-PLUGIN-016`)
+
+1. **Asset Delivery Containment and Conditional Caching:** Both `stratomicon-plugin://plugins/<plugin_id>/<asset_path>` (Tauri IPC) and `GET /api/plugins/<plugin_id>/assets/<asset_path>` (`stratomicon-server`) MUST validate `<plugin_id>` (`STRAT-PLUGIN-004`) and `<asset_path>` (`STRAT-PLUGIN-007`), reject inactive or disabled plugins with `HTTP 403` (`plugin_disabled`), reject missing plugins or assets with `HTTP 404`, and cap responses at `MAX_PLUGIN_ASSET_BYTES` (`4 MiB`, `HTTP 413`). Handlers resolve asset metadata (`ResolvedPluginAsset`) before reading asset bytes so weak `ETag` (`If-None-Match`) revalidations return `304 Not Modified` with zero file-body reads, and single-range `Range: bytes=...` requests return `206 Partial Content` (or `416 Range Not Satisfiable`) with `Accept-Ranges: bytes`.
+2. **Seven-Region UI Slot Coverage:** Manifests declare optional `ui_slot` blocks targeting any of the 11 canonical regions (`status_bar`, `left_panel`, `left_panel_footer`, `right_panel`, `right_panel_footer`, `bottom_panel`, `ribbon`, Core-only `ribbon_bottom`, `settings`, `viewport`, `titlebar`). Runtime registration, active-Viewport scoping, `bottom_panel` plugin-controlled visibility and sizing, and teardown follow [UI Framework v1](ui-framework.md).
+3. **Four-Stage Non-`.nom` File Routing:**
+   1. Native `.nom` files ALWAYS resolve to `FileDispatchResult::NativeNom` and never route to plugins.
+   2. Local per-device `file-handling` overrides in `config.nom` (`STRAT-CONFIG-008`: `external`, `none`, or `plugin` targeting a matching active plugin) take precedence over automatic plugin routing.
+   3. Automatic active plugin resolution (`PluginRegistry::resolve_file_handler`) selects the winning active handler deterministically by: (a) highest numeric `priority`, (b) `PluginOrigin::Core` over `PluginOrigin::External`, and (c) lexicographically smallest `<plugin_id>`.
+   4. Unmatched files fall back to built-in UTF-8 `RawText` or `BinaryUnsupported` with OS external application handoff.
+
+### 5.4 Declarative Sync Rules and Programmatic Sync Hooks (`STRAT-PLUGIN-017`)
+
+`stratomicon-plugin` exposes transport-agnostic sync contracts prepared for a future `crates/stratomicon-sync` WebDAV synchronization engine:
+
+1. **Rule Resolution (`PluginRegistry::sync_rules_for`):** Native `.nom` files always resolve to core text defaults (`TextLineMerge`, `MemoryFirst`, `KeepBoth`, `Prompt`; `NOM Sync 1.0.0` governs `.nom` reconciliation). For non-`.nom` files, if the winning active file-handler plugin declares both `PluginPermission::SyncRules` and a `sync` block in `plugin.nom`, its `SyncRuleSpec` applies; otherwise core binary defaults (`BinaryAtomic`, `DiskFirst`, `KeepBoth`, `Reload`) apply. Plugin callers querying sync rules via `CoreApi::plugin_get_sync_rules_for` MUST hold `sync:rules`.
+2. **Programmatic Hook Delegation (`PluginRegistry::invoke_sync_hook`):** When effective rules specify `delegate_plugin` (`on_conflict`, `watch_external_changes`) or `plugin_decide` (`memory_authority`), callers construct a `SyncHookContext` and invoke `invoke_sync_hook(plugin_id, &context)`, requiring an active plugin, `sync:rules`, `wasm:execute`, declared hook membership in `wasm.hooks`, and executable WASM policy.
+3. **Typed Decision and Safe Fallback:** Guests return a `SyncDecision` (`AcceptLocal`, `AcceptRemote`, `KeepBoth`, `MergedContent(Vec<u8>)`, or `DeferToUser { reason }`). Whenever WASM is disabled, unapproved, missing, or traps, sync callers receive a typed `PluginError` and fall back deterministically to `DeferToUser` or `KeepBoth`.
+
+### 5.5 Sandboxed WASM Runtime and Host-Guest ABI v2 (`STRAT-PLUGIN-018`)
+
+Sandboxed WASM execution is encapsulated behind the `WasmEngine` trait and Cargo feature `wasm-runtime` (enabled by default). The default `WasmiEngine` executes pure-Rust `wasmi` interpretation (portable without JIT across Windows, Linux, and Android) with no arbitrary filesystem, process, or network imports.
+
+1. **Default Sandbox Limits (`WasmSandboxLimits`):**
+   - `max_module_bytes`: `8_388_608` bytes (`8 MiB`)
+   - `max_input_bytes`: `8_388_608` bytes (`8 MiB`)
+   - `max_output_bytes`: `1_048_576` bytes (`1 MiB`)
+   - `max_memory_bytes`: `16_777_216` bytes (`16 MiB`)
+   - `max_fuel`: `5_000_000` instructions per invocation
+   - `max_file_read_bytes`: `33_554_432` bytes (`32 MiB` cumulative read budget across all `read_file_slice` host calls per invocation)
+   - `MAX_WASM_FILE_SLICE_BYTES`: `65_536` bytes (`64 KiB` maximum per `read_file_slice` call)
+2. **Compiled-Module LRU Cache and Eviction:**
+   - `WasmiEngine` maintains a bounded `std`-only LRU cache (`DEFAULT_MAX_CACHED_WASM_MODULES`: `32` on desktop, `8` on Android) keyed by `(plugin_id, package_sha256, module_relative_path)` (`WasmModuleCacheKey`) so repeated invocations bypass disk/ZIP reads, SHA-256 rehashing, and WASM bytecode recompilation.
+   - Disabling a plugin, reloading or clearing plugin registries, revoking WASM trust policy, or invoking `CoreApi::trim_memory` evicts affected or all cached compiled modules immediately to reclaim RAM.
+3. **Host-Guest ABI v2 (`WASM_ABI_VERSION = 2`):** Guest modules target `wasm32-unknown-unknown`, receive strictly read-only host imports under module `"stratomicon_host"`, and export:
+   - **Host Imports (`"stratomicon_host"`):**
+     - `file_size() -> i64`: Returns the active contained vault file size in bytes (`>= 0`) when a file input is attached, or `-1` when no file input is attached.
+     - `read_file_slice(offset: i64, dst_ptr: i32, len: i32) -> i32`: Reads up to `min(len, MAX_WASM_FILE_SLICE_BYTES)` bytes starting at `offset` from the attached read-only file handle directly into guest linear memory at `dst_ptr`, returning bytes read (`>= 0`), `0` at/past EOF, or `-1` on missing file, invalid arguments, out-of-bounds guest pointer, or exceeded `max_file_read_bytes` budget.
+   - **Guest Exports:**
+     - `memory`: Guest linear memory.
+     - `stratomicon_alloc(len: i32) -> i32`: Allocates a guest input buffer.
+     - `stratomicon_dealloc(ptr: i32, len: i32)`: Releases temporary guest buffers.
+     - `stratomicon_plugin_info() -> i64`: Returns packed `(ptr << 32) | len` pointing to UTF-8 JSON `WasmPluginInfo` (`abiVersion == 2`, `pluginId`, `version`, `commands`, `hooks`). ABI v1 modules (`abiVersion != 2`) are rejected with `WasmInvalidResponse` without compatibility shims.
+     - `stratomicon_invoke(ptr: i32, len: i32) -> i64`: Accepts `WasmInvocationRequest` JSON (`abiVersion`, `command`, `payload`) and returns packed `(ptr << 32) | len` pointing to `WasmInvocationResponse` JSON (`ok`, `data`, `error`).
+     - `stratomicon_sync_hook(ptr: i32, len: i32) -> i64` *(Optional)*: Accepts `SyncHookContext` JSON and returns packed `(ptr << 32) | len` pointing to `SyncDecision` JSON.
+4. **Host-Mediated I/O Binding (`CoreApi::prepare_plugin_command` / `commit_plugin_command`):** `CoreApi` mediates payload enrichment, file binding, and response effects strictly under manifest permissions while allowing `CoreBridge` to execute the compiled WASM module off the `CoreApi` mutex lock:
+   - `file:read`: If `payload.relativePath` is provided, resolves the contained regular vault file path (`WasmFileInput::File(PathBuf)`) with TOCTOU symlink-free opening during off-lock WASM execution so guests stream arbitrary file ranges in `O(1)` RAM via `stratomicon_host::{file_size, read_file_slice}`. Full-file `"fileBytesBase64"` JSON injection is removed.
+   - `config:read`: Injects read-only `"config"` obeying `STRAT-CONFIG-010` least-privilege read scope.
+   - `config:write`: Validates and applies optional guest-returned `"configMutations"` strictly to the plugin's own scope within `MAX_PLUGIN_CONFIG_BYTES` during `commit_plugin_command` (after verifying unchanged `vault_epoch` and active `wasm:execute` policy).
+   - Structured `"logs"` arrays (up to `32` entries per call) are sanitized and recorded under `PLUGIN:<plugin_id>`.
+
+### 5.6 `.nom` Entity/Block Handlers and Core Vault Seeds (`STRAT-PLUGIN-019`)
+
+1. **Symmetrical Entity and Block Web Component Dispatch:** Both Core plugins (such as `app-base` owning unprefixed `document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`) and External plugins (owning `<plugin_id>_*` directives) register bespoke UI renderers and editors through the exact same `entity_handler` and `block_handler` manifest blocks:
+   - **`PluginRegistry::resolve_entity_handler(entity_directive)`:** Selects the winning active plugin declaring an `entity_handler` matching `entity_directive` deterministically by: (a) highest numeric `priority`, (b) `PluginOrigin::Core` over `PluginOrigin::External`, and (c) lexicographically smallest `<plugin_id>`.
+   - **`PluginRegistry::resolve_block_handler(entity_directive, block_directive)`:** Selects the winning active plugin declaring a `block_handler` matching `block_directive` whose `applies_to` includes `entity_directive` or `*`, deterministically by: (a) explicit `applies_to` match over wildcard `*`, (b) highest numeric `priority`, (c) `PluginOrigin::Core` over `PluginOrigin::External`, and (d) lexicographically smallest `<plugin_id>`.
+   - **Frontend Mount Contract:** The App Shell mounts resolved custom elements dynamically via `nom_plugin_views.js` with a frozen sandboxed `{ config, log, transport }` capability proxy and disposes them immediately on tab switch, `vault_epoch` change, or plugin disablement. Entities and blocks with no registered handler render through the workspace's `ActiveSchema`-driven generic view or lossless Layer 1 view (`NOM-EXT-001`).
+2. **Core-Only Starter Vault Seeding (`PluginRegistry::read_active_core_vault_seeds`):** Returns `(plugin_id, source, target, raw_nom)` entries strictly from active `PluginOrigin::Core` plugins in deterministic `(plugin_id, target)` order. Core validates every seed via Layer 1 `NOM Base 1.0.0` before writing into an empty vault, keeping `stratomicon-core` free of hardcoded domain files.
+
+## Appendix A: Error Codes and Normative Rule ID Index
+
+### A.1 Plugin Runtime Error Codes (`STRAT-PLUGIN-ERR-001`)
+
+Layer 1 `plugin.nom` decoding errors preserve underlying [NOM Base Appendix A.1 (`NOM-ERR-001`)](nom-base-spec-1.0.0.md#a1-base-error-codes-nom-err-001) codes inside `ManifestNomBase`. Ruleset compile errors reuse [STRAT-RULESET Appendix A.1 (`STRAT-RULESET-ERR-001`)](strat-ruleset-spec-0.5.0.md#a1-ruleset-compile-error-codes-strat-ruleset-err-001). Plugin runtime error variants and stable transport wire codes are defined below:
+
+| Variant | Wire Code | Summary Meaning | Authoritative Rules |
+| :--- | :--- | :--- | :--- |
+| `ArchiveTooLarge` | `plugin_archive_too_large` | `.nomp` archive exceeds `MAX_ARCHIVE_FILE_BYTES` (`32 MiB`). | `STRAT-PLUGIN-008` |
+| `AssetNotFound` | `plugin_asset_not_found` | Requested asset path does not exist inside the plugin package. | `STRAT-PLUGIN-007`, `STRAT-PLUGIN-016` |
+| `AssetTooLarge` | `plugin_asset_too_large` | Requested asset exceeds `MAX_PLUGIN_ASSET_BYTES` (`4 MiB`) or caller cap. | `STRAT-PLUGIN-006`, `STRAT-PLUGIN-008`, `STRAT-PLUGIN-016` |
+| `CorePluginHashMismatch` | `core_plugin_hash_mismatch` | Core plugin package SHA-256 digest does not match compile-time whitelist. | `STRAT-PLUGIN-010` |
+| `CorePluginNotWhitelisted` | `core_plugin_not_whitelisted` | Core plugin candidate ID is absent from the verified Core whitelist. | `STRAT-PLUGIN-010` |
+| `DuplicatePluginId` | `duplicate_plugin_id` | Ambiguous winning package tie or external plugin colliding with an existing plugin ID. | `STRAT-PLUGIN-009` |
+| `HostPermissionApprovalRequired` | `host_permission_approval_required` | Active plugin declared a desktop host permission (`system_fs:*` or `os:launch`) lacking hash-pinned user approval. | `STRAT-PLUGIN-012`, `STRAT-PLUGIN-013` |
+| `InvalidArchive` | `invalid_plugin_archive` | `.nomp` ZIP violates subset, codec, symlink, case-collision, root `plugin.nom`, or CRC-32 rules. | `STRAT-PLUGIN-008` |
+| `InvalidCommandName` | `invalid_plugin_command` | Requested or declared WASM command/hook name is invalid or undeclared. | `STRAT-PLUGIN-005`, `STRAT-PLUGIN-017`, `STRAT-PLUGIN-018` |
+| `InvalidDirectiveNamespace` | `invalid_plugin_directive_namespace` | External `entity_handler` or `block_handler` `directive` does not start with `<plugin_id>_`. | `STRAT-PLUGIN-005`, `STRAT-PLUGIN-019` |
+| `InvalidIdentifier` | `invalid_plugin_identifier` | `<plugin_id>` fails `[a-z][a-z0-9-]{0,31}` or equals reserved `"core"`. | `STRAT-PLUGIN-004`, `STRAT-PLUGIN-010` |
+| `InvalidRelativePath` | `invalid_plugin_relative_path` | Relative asset, UI, WASM, or ruleset path violates containment, extension, or excluded-dir rules. | `STRAT-PLUGIN-005`, `STRAT-PLUGIN-007` |
+| `InvalidVersion` | `invalid_plugin_version` | Manifest `version` fails strict `SemVer 2.0.0` or `MAX_VERSION_BYTES`. | `STRAT-PLUGIN-004`, `STRAT-PLUGIN-009` |
+| `Io` | `plugin_io_error` | Filesystem I/O failure while scanning or reading a plugin package. | `STRAT-PLUGIN-003`, `STRAT-PLUGIN-009` |
+| `ManifestDuplicateBlock` | `manifest_duplicate_block` | Duplicate singleton Top-Level Block (`ui`, `wasm`, or `sync`) in `plugin.nom`. | `STRAT-PLUGIN-005` |
+| `ManifestDuplicateField` | `manifest_duplicate_field` | Duplicate direct Field inside `plugin` or one Top-Level Block. | `STRAT-PLUGIN-004`, `STRAT-PLUGIN-005` |
+| `ManifestFileTooLarge` | `manifest_file_too_large` | Raw `plugin.nom` exceeds `MAX_MANIFEST_BYTES` (`256 KiB`). | `STRAT-PLUGIN-004`, `STRAT-PLUGIN-006` |
+| `ManifestInvalidEntity` | `manifest_invalid_entity` | Root Entity directive of `plugin.nom` is not exact `"plugin"`. | `STRAT-PLUGIN-004` |
+| `ManifestInvalidValue` | `manifest_invalid_value` | Directive argument has wrong token form, arity, enum/bool/int value, duplicate logical ID/path/section, or invalid cross-field rule. | `STRAT-PLUGIN-004`, `STRAT-PLUGIN-005`, `STRAT-PLUGIN-011` |
+| `ManifestLimitExceeded` | `manifest_limit_exceeded` | Manifest block count, permission count, or string scalar length exceeds `STRAT-PLUGIN-006` bounds. | `STRAT-PLUGIN-004`, `STRAT-PLUGIN-005`, `STRAT-PLUGIN-006` |
+| `ManifestMaxDepthExceeded` | `manifest_max_depth_exceeded` | Nested Sub-Block encountered inside a Top-Level Block (`depth > MAX_MANIFEST_DEPTH`). | `STRAT-PLUGIN-005`, `STRAT-PLUGIN-006` |
+| `ManifestMissingField` | `manifest_missing_field` | Required direct Entity Field or Top-Level Block Field omitted. | `STRAT-PLUGIN-004`, `STRAT-PLUGIN-005` |
+| `ManifestNomBase` | `manifest_nom_base_error` | Layer 1 `NOM Base 1.0.0` lexical, structural, ID, timestamp, or bound error in `plugin.nom`. | `STRAT-PLUGIN-004` |
+| `ManifestUnexpectedDirective` | `manifest_unexpected_directive` | Unrecognized Field or Top-Level Block directive in `plugin.nom`. | `STRAT-PLUGIN-004`, `STRAT-PLUGIN-005` |
+| `OriginMismatch` | `plugin_origin_mismatch` | Origin contradicts scan tier, external plugin uses Core-only features, or `set_external_wasm_approval` targets a Core plugin. | `STRAT-PLUGIN-004`, `STRAT-PLUGIN-009`, `STRAT-PLUGIN-012` |
+| `PermissionDenied` | `plugin_permission_denied` | Active plugin lacks a required capability permission for the requested action. | `STRAT-PLUGIN-013`, `STRAT-PLUGIN-017` |
+| `PluginDisabled` | `plugin_disabled` | Target plugin is currently inactive under user preference or trust policy. | `STRAT-PLUGIN-012`, `STRAT-PLUGIN-016` |
+| `PluginNotFound` | `plugin_not_found` | Requested `<plugin_id>` is not registered. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-012` |
+| `RegistryLimitExceeded` | `plugin_registry_limit_exceeded` | Registered plugin count exceeds `MAX_REGISTERED_PLUGINS` or scanned entries exceed `MAX_DISCOVERED_PACKAGES`. | `STRAT-PLUGIN-006`, `STRAT-PLUGIN-009` |
+| `RequiredPluginCannotBeDisabled` | `required_plugin_cannot_be_disabled` | Attempt to disable a mandatory (`required true`) Core plugin. | `STRAT-PLUGIN-012` |
+| `RulesetFileNotFound` | `plugin_ruleset_not_found` | Declared `ruleset_file.path` is missing from the plugin package. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-014` |
+| `RulesetFileTooLarge` | `plugin_ruleset_too_large` | Declared `ruleset_file` exceeds `MAX_RULESET_FILE_BYTES` (`256 KiB`). | `STRAT-PLUGIN-006`, `STRAT-PLUGIN-009`, `STRAT-PLUGIN-014` |
+| `RulesetInvalidUtf8` | `plugin_ruleset_invalid_utf8` | Declared `ruleset_file` does not decode as valid UTF-8. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-014` |
+| `SeedFileNotFound` | `plugin_seed_not_found` | Declared `vault_seed.source` is missing from the Core plugin package. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-019` |
+| `SeedFileTooLarge` | `plugin_seed_too_large` | Declared `vault_seed` exceeds `MAX_SEED_FILE_BYTES` (`256 KiB`). | `STRAT-PLUGIN-006`, `STRAT-PLUGIN-009`, `STRAT-PLUGIN-019` |
+| `SeedInvalidUtf8` | `plugin_seed_invalid_utf8` | Declared `vault_seed` does not decode as valid UTF-8. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-019` |
+| `UnsupportedPluginSpec` | `unsupported_plugin_spec` | Missing, wrong-form, or non-`0.3.0` `plugin_spec` Field in `plugin.nom`. | `STRAT-PLUGIN-004` |
+| `WasmApprovalRequired` | `wasm_approval_required` | External WASM plugin lacks hash-pinned user approval. | `STRAT-PLUGIN-012`, `STRAT-PLUGIN-018` |
+| `WasmArtifactMissing` | `wasm_artifact_missing` | Declared `.wasm` binary is missing from the plugin package. | `STRAT-PLUGIN-011`, `STRAT-PLUGIN-018` |
+| `WasmDisabled` | `wasm_disabled` | Global WASM execution kill-switch (`plugins.wasm_enabled`) is off. | `STRAT-PLUGIN-012`, `STRAT-PLUGIN-018` |
+| `WasmExecutionFailed` | `wasm_execution_failed` | Guest module failed validation, attempted host imports, trapped, exhausted fuel, or returned malformed ABI JSON. | `STRAT-PLUGIN-018` |
+| `WasmModuleTooLarge` | `wasm_module_too_large` | `.wasm` binary exceeds `WasmSandboxLimits::max_module_bytes`. | `STRAT-PLUGIN-018` |
+| `WasmNotDeclared` | `wasm_not_declared` | Command or hook targeted a plugin with no `wasm` block. | `STRAT-PLUGIN-018` |
+| `WasmPayloadTooLarge` | `wasm_payload_too_large` | Serialized WASM request or response exceeded `max_input_bytes` or `max_output_bytes`. | `STRAT-PLUGIN-018` |
+| `WasmRuntimeUnavailable` | `wasm_runtime_unavailable` | `wasm-runtime` Cargo feature is compiled out in this build. | `STRAT-PLUGIN-018` |
+
+### A.2 Normative Rule ID Index (`STRAT-PLUGIN-TRACE-001`)
+
+| Rule ID | Normative Rule Title | Section |
+| :--- | :--- | :--- |
+| `STRAT-PLUGIN-001` | Normative Conventions, Dependencies, and Rule Identifiers | [Section 1.2](#12-normative-conventions-dependencies-and-rule-identifiers-strat-plugin-001) |
+| `STRAT-PLUGIN-002` | Conformance Roles | [Section 1.3](#13-conformance-roles-strat-plugin-002) |
+| `STRAT-PLUGIN-003` | Runtime-Only Equal Package Model: Directory and `.nomp` | [Section 1.4](#14-runtime-only-equal-package-model-directory-and-nomp-strat-plugin-003) |
+| `STRAT-PLUGIN-004` | Entity Framing, Identifiers, and Direct Header Fields | [Section 2.1](#21-entity-framing-identifiers-and-direct-header-fields-strat-plugin-004) |
+| `STRAT-PLUGIN-005` | Top-Level Manifest Blocks | [Section 2.2](#22-top-level-manifest-blocks-strat-plugin-005) |
+| `STRAT-PLUGIN-006` | Normative Manifest Schema Reference and Bounds | [Section 2.3](#23-normative-manifest-schema-reference-and-bounds-strat-plugin-006) |
+| `STRAT-PLUGIN-007` | Canonical Package Layout and Relative Path Rules | [Section 3.1](#31-canonical-package-layout-and-relative-path-rules-strat-plugin-007) |
+| `STRAT-PLUGIN-008` | `.nomp` ZIP Container Subset and Security Bounds | [Section 3.2](#32-nomp-zip-container-subset-and-security-bounds-strat-plugin-008) |
+| `STRAT-PLUGIN-009` | Discovery, `SemVer 2.0.0` Precedence, and Origin Isolation | [Section 3.3](#33-discovery-semver-200-precedence-and-origin-isolation-strat-plugin-009) |
+| `STRAT-PLUGIN-010` | Canonical SHA-256 Digest and Core Plugin Whitelist | [Section 3.4](#34-canonical-sha-256-digest-and-core-plugin-whitelist-strat-plugin-010) |
+| `STRAT-PLUGIN-011` | Automatic Risk Levels and WASM Dependency Modes | [Section 4.1](#41-automatic-risk-levels-and-wasm-dependency-modes-strat-plugin-011) |
+| `STRAT-PLUGIN-012` | Trust Policy, Hash-Pinned External WASM Approval, and Lifecycle Status | [Section 4.2](#42-trust-policy-hash-pinned-external-wasm-approval-and-lifecycle-status-strat-plugin-012) |
+| `STRAT-PLUGIN-013` | Capability Permissions and Defense-in-Depth Enforcement | [Section 4.3](#43-capability-permissions-and-defense-in-depth-enforcement-strat-plugin-013) |
+| `STRAT-PLUGIN-014` | `STRAT-RULESET 0.5.0` Delivery and Active-Plugin-Only Recompilation | [Section 5.1](#51-strat-ruleset-050-delivery-and-active-plugin-only-recompilation-strat-plugin-014) |
+| `STRAT-PLUGIN-015` | `STRAT-CONFIG 0.8.0` Ownership and Tier-Policy Declarations | [Section 5.2](#52-strat-config-080-ownership-and-tier-policy-declarations-strat-plugin-015) |
+| `STRAT-PLUGIN-016` | App Shell UI, Asset Delivery, and Four-Stage File Routing | [Section 5.3](#53-app-shell-ui-asset-delivery-and-four-stage-file-routing-strat-plugin-016) |
+| `STRAT-PLUGIN-017` | Declarative Sync Rules and Programmatic Sync Hooks | [Section 5.4](#54-declarative-sync-rules-and-programmatic-sync-hooks-strat-plugin-017) |
+| `STRAT-PLUGIN-018` | Sandboxed WASM Runtime and Host-Guest ABI v2 | [Section 5.5](#55-sandboxed-wasm-runtime-and-host-guest-abi-v2-strat-plugin-018) |
+| `STRAT-PLUGIN-019` | `.nom` Entity/Block Handlers and Core Vault Seeds | [Section 5.6](#56-nom-entityblock-handlers-and-core-vault-seeds-strat-plugin-019) |
+| `STRAT-PLUGIN-ERR-001` | Plugin Runtime Error Codes | [Appendix A.1](#a1-plugin-runtime-error-codes-strat-plugin-err-001) |
+| `STRAT-PLUGIN-TRACE-001` | Normative Rule ID Index | [Appendix A.2](#a2-normative-rule-id-index-strat-plugin-trace-001) |
+
+## Appendix B: Canonical Worked Examples and Core `plugin` Ruleset *(Informative)*
+
+All examples below conform byte-for-byte to `NOM Base 1.0.0` Canonical Serialization (`NOM-SER-002`).
+
+### B.1 Mandatory Core Shell UI Plugin (`app-base`)
+
+```text
+NOM 1.0.0
+
+plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id app-base
+    name "Workspace"
+    version 0.1.0
+    description "Mandatory core visual workspace providing file explorer, search, tabbed .nom block and raw editing, and Obsidian-style backlinks, outgoing links, and blocks outline."
+    origin core
+    required true
+    permissions config:read config:write file:read file:write
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/app-base.js"
+        styles "ui/app-base.css"
+    }
+
+    ui_slot slot-workspace 2026-12-06T00:00:00Z {
+        id nom-workspace
+        region viewport
+        title "Workspace"
+        tabs true
+        default true
+        order 10
+    }
+
+    ui_slot slot-files 2026-12-06T00:00:00Z {
+        id files
+        region left_panel
+        title "Files"
+        icon folder
+        default true
+        order 10
+    }
+
+    ruleset_file rs-document 2026-12-06T00:00:00Z {
+        path "rulesets/document.nom"
+    }
+
+    entity_handler eh-document 2026-12-06T00:00:00Z {
+        directive document
+        tag_name stratomicon-document-view
+        priority 100
+    }
+
+    block_handler bh-text 2026-12-06T00:00:00Z {
+        directive text
+        applies_to document template
+        tag_name stratomicon-text-block
+        priority 100
+    }
+
+    vault_seed seed-welcome 2026-12-06T00:00:00Z {
+        source "assets/starter/Welcome to Stratomicon.nom"
+        target "Welcome to Stratomicon.nom"
+    }
+}
+```
+
+### B.2 Optional Core File-Handler and WASM Plugin (`pdf`)
+
+```text
+NOM 1.0.0
+
+plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id pdf
+    name "PDF viewer"
+    version 0.1.0
+    description "Displays PDF files inside the workspace and inspects PDF metadata with an optional sandboxed WASM module."
+    origin core
+    permissions config:read config:write file:read sync:rules wasm:execute
+
+    file_handler fh-pdf 2026-12-06T00:00:00Z {
+        extensions ".pdf"
+        mime_types "application/pdf"
+        priority 100
+        mode view
+    }
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/pdf-viewer.js"
+        tag_name stratomicon-pdf-viewer
+        styles "ui/pdf-viewer.css"
+    }
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "pdf_inspector.wasm"
+        mode optional
+        commands inspect_pdf
+    }
+
+    sync sync-main 2026-12-06T00:00:00Z {
+        strategy binary_atomic
+        on_conflict keep_both
+        watch_external_changes reload
+        memory_authority disk_first
+    }
+}
+```
+
+### B.3 External Plugin With Ruleset and Config Section Policy (`board-view`)
+
+```text
+NOM 1.0.0
+
+plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id board-view
+    name "Board view"
+    version 0.1.0
+    description "Displays structured cards with a bottom quick-entry panel, declarative ruleset, and device-local UI state."
+    origin external
+    permissions config:read config:write file:read
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/board-view.js"
+        styles "ui/board-view.css"
+    }
+
+    ui_slot slot-ribbon 2026-12-06T00:00:00Z {
+        id board-ribbon
+        region ribbon
+        title "Board view"
+        icon outline
+        order 40
+    }
+
+    ui_slot slot-viewport 2026-12-06T00:00:00Z {
+        id board-main
+        region viewport
+        title "Board view"
+        tabs false
+        order 40
+    }
+
+    ui_slot slot-bottom 2026-12-06T00:00:00Z {
+        id board-quick-add
+        region bottom_panel
+        title "Quick add"
+        default true
+        order 10
+    }
+
+    ruleset_file rs-board 2026-12-06T00:00:00Z {
+        path "rulesets/board.nom"
+    }
+
+    config_section cfg-ui 2026-12-06T00:00:00Z {
+        section ui
+        tier_policy device_only
+        description "Device-local bottom panel visibility and compact layout toggles."
+    }
+}
+```
+
+### B.4 Core `plugin` Manifest Ruleset (`STRAT-RULESET 0.5.0`)
+
+```text
+NOM 1.0.0
+
+ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.3.0
+    namespace core
+    description "Core STRAT-PLUGIN 0.3.0 manifest schema for plugin.nom."
+
+    entity_rule ent-plugin 2026-12-06T00:00:00Z {
+        directive plugin
+        description "Stratomicon runtime plugin manifest entity."
+        blocks closed
+        allow_block block_handler 0 64
+        allow_block config_section 0 8
+        allow_block entity_handler 0 32
+        allow_block file_handler 0 32
+        allow_block ruleset_file 0 16
+        allow_block sync 0 1
+        allow_block ui 0 1
+        allow_block ui_slot 0 32
+        allow_block vault_seed 0 32
+        allow_block wasm 0 1
+        unknown_fields reject
+        max_blocks 256
+        max_stmts 256
+        field plugin_spec {
+            name plugin_spec
+            cardinality 1 1
+            arg 1 {
+                type enum
+                values 0.3.0
+            }
+        }
+        field id {
+            name id
+            cardinality 1 1
+            arg 1 {
+                type ident
+                length 1 32
+            }
+        }
+        field name {
+            name name
+            cardinality 1 1
+            arg 1 {
+                type string
+                length 1 128
+            }
+        }
+        field version {
+            name version
+            cardinality 1 1
+            arg 1 {
+                type semver
+            }
+        }
+        field origin {
+            name origin
+            cardinality 1 1
+            arg 1 {
+                type enum
+                values core external
+            }
+        }
+        field description {
+            name description
+            cardinality 0 1
+            arg 1 {
+                type string
+                length 1 512
+            }
+        }
+        field required {
+            name required
+            cardinality 0 1
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+        field permissions {
+            name permissions
+            cardinality 0 1
+            arg rest {
+                type enum
+                values config:read config:write file:read file:write log:manage log:read os:launch sync:rules system_fs:read system_fs:trash system_fs:write wasm:execute
+                min_args 1
+                max_args 16
+            }
+        }
+    }
+
+    block_rule blk-ui 2026-12-06T00:00:00Z {
+        directive ui
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 8
+        field entry {
+            name entry
+            cardinality 1 1
+            arg 1 {
+                type string
+                length 4 256
+            }
+        }
+        field styles {
+            name styles
+            cardinality 0 1
+            arg 1 {
+                type string
+                length 5 256
+            }
+        }
+        field tag_name {
+            name tag_name
+            cardinality 0 1
+            arg 1 {
+                type ident
+                length 3 64
+            }
+        }
+    }
+
+    block_rule blk-ui-slot 2026-12-06T00:00:00Z {
+        directive ui_slot
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 16
+        field id {
+            name id
+            cardinality 1 1
+            arg 1 {
+                type ident
+                length 1 64
+            }
+        }
+        field region {
+            name region
+            cardinality 1 1
+            arg 1 {
+                type enum
+                values bottom_panel left_panel left_panel_footer ribbon ribbon_bottom right_panel right_panel_footer settings status_bar titlebar viewport
+            }
+        }
+        field title {
+            name title
+            cardinality 1 1
+            arg 1 {
+                type string
+                length 1 128
+            }
+        }
+        field icon {
+            name icon
+            cardinality 0 1
+            arg 1 {
+                type ident
+                length 1 64
+            }
+        }
+        field tag_name {
+            name tag_name
+            cardinality 0 1
+            arg 1 {
+                type ident
+                length 3 64
+            }
+        }
+        field tabs {
+            name tabs
+            cardinality 0 1
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+        field default {
+            name default
+            cardinality 0 1
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+        field order {
+            name order
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 0 4294967295
+                default 100
+            }
+        }
+        field align {
+            name align
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values left right
+            }
+        }
+    }
+
+    block_rule blk-file-handler 2026-12-06T00:00:00Z {
+        directive file_handler
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 8
+        field extensions {
+            name extensions
+            cardinality 0 1
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 2 33
+            }
+        }
+        field mime_types {
+            name mime_types
+            cardinality 0 1
+            arg rest {
+                type string
+                min_args 1
+                max_args 64
+                length 3 128
+            }
+        }
+        field priority {
+            name priority
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 0 4294967295
+                default 100
+            }
+        }
+        field mode {
+            name mode
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values edit view
+                default view
+            }
+        }
+    }
+
+    block_rule blk-wasm 2026-12-06T00:00:00Z {
+        directive wasm
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 8
+        field path {
+            name path
+            cardinality 1 1
+            arg 1 {
+                type string
+                length 6 256
+            }
+        }
+        field mode {
+            name mode
+            cardinality 1 1
+            arg 1 {
+                type enum
+                values optional required
+            }
+        }
+        field commands {
+            name commands
+            cardinality 0 1
+            arg rest {
+                type ident
+                min_args 1
+                max_args 64
+                length 1 64
+            }
+        }
+        field hooks {
+            name hooks
+            cardinality 0 1
+            arg rest {
+                type enum
+                values on_external_change on_file_read on_sync_conflict
+                min_args 1
+                max_args 3
+            }
+        }
+    }
+
+    block_rule blk-sync 2026-12-06T00:00:00Z {
+        directive sync
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 8
+        field strategy {
+            name strategy
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values binary_atomic ignore structured_custom text_line_merge
+                default binary_atomic
+            }
+        }
+        field on_conflict {
+            name on_conflict
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values delegate_plugin keep_both local_wins remote_wins
+                default keep_both
+            }
+        }
+        field watch_external_changes {
+            name watch_external_changes
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values delegate_plugin prompt reload
+                default reload
+            }
+        }
+        field memory_authority {
+            name memory_authority
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values disk_first memory_first plugin_decide
+                default disk_first
+            }
+        }
+    }
+
+    block_rule blk-ruleset-file 2026-12-06T00:00:00Z {
+        directive ruleset_file
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 4
+        field path {
+            name path
+            cardinality 1 1
+            arg 1 {
+                type string
+                length 5 256
+            }
+        }
+    }
+
+    block_rule blk-config-section 2026-12-06T00:00:00Z {
+        directive config_section
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 8
+        field section {
+            name section
+            cardinality 1 1
+            arg 1 {
+                type ident
+                length 1 31
+            }
+        }
+        field tier_policy {
+            name tier_policy
+            cardinality 0 1
+            arg 1 {
+                type enum
+                values device_only local_only portable
+                default portable
+            }
+        }
+        field description {
+            name description
+            cardinality 0 1
+            arg 1 {
+                type string
+                length 1 512
+            }
+        }
+    }
+
+    block_rule blk-entity-handler 2026-12-06T00:00:00Z {
+        directive entity_handler
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 8
+        field directive {
+            name directive
+            cardinality 1 1
+            arg 1 {
+                type ident
+                length 1 64
+            }
+        }
+        field tag_name {
+            name tag_name
+            cardinality 1 1
+            arg 1 {
+                type ident
+                length 3 64
+            }
+        }
+        field priority {
+            name priority
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 0 4294967295
+                default 100
+            }
+        }
+    }
+
+    block_rule blk-block-handler 2026-12-06T00:00:00Z {
+        directive block_handler
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 8
+        field directive {
+            name directive
+            cardinality 1 1
+            arg 1 {
+                type ident
+                length 1 64
+            }
+        }
+        field applies_to {
+            name applies_to
+            cardinality 0 1
+            arg rest {
+                type any_scalar
+                min_args 1
+                max_args 64
+            }
+        }
+        field tag_name {
+            name tag_name
+            cardinality 1 1
+            arg 1 {
+                type ident
+                length 3 64
+            }
+        }
+        field priority {
+            name priority
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 0 4294967295
+                default 100
+            }
+        }
+    }
+
+    block_rule blk-vault-seed 2026-12-06T00:00:00Z {
+        directive vault_seed
+        applies_to plugin
+        sub_blocks closed
+        unknown_fields reject
+        max_stmts 4
+        field source {
+            name source
+            cardinality 1 1
+            arg 1 {
+                type string
+                length 5 256
+            }
+        }
+        field target {
+            name target
+            cardinality 1 1
+            arg 1 {
+                type string
+                length 5 256
+            }
+        }
+    }
+}
+```

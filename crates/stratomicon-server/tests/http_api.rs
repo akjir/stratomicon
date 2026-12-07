@@ -1997,4 +1997,109 @@ mod tests {
 
         let _ = fs::remove_dir_all(&frontend_dir);
     }
+
+    #[tokio::test]
+    async fn http_api_supports_raw_vault_file_range_206_416_zero_read_304_and_trim_memory() {
+        let vault_dir = unique_temp_dir("range-and-trim");
+        fs::create_dir_all(&vault_dir).expect("vault dir");
+        fs::write(vault_dir.join("manual.pdf"), b"%PDF-1.7\n0123456789ABCDEF").expect("write pdf");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let _ = state
+            .open_vault(Some(vault_dir.to_str().expect("utf8 path")), false)
+            .expect("open vault");
+        let router = build_router(state);
+
+        let (full_status, full_headers, full_bytes) =
+            send_raw(&router, Method::GET, "/api/files/raw/manual.pdf", &[]).await;
+        assert_eq!(full_status, StatusCode::OK);
+        assert_eq!(full_bytes, b"%PDF-1.7\n0123456789ABCDEF");
+        assert_eq!(
+            full_headers
+                .get(header::ACCEPT_RANGES)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes")
+        );
+        let file_etag = full_headers
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("raw vault file must include ETag")
+            .to_owned();
+
+        let (cached_status, _, cached_bytes) = send_raw(
+            &router,
+            Method::GET,
+            "/api/files/raw/manual.pdf",
+            &[
+                ("if-none-match", file_etag.as_str()),
+                ("range", "bytes=0-3"),
+            ],
+        )
+        .await;
+        assert_eq!(cached_status, StatusCode::NOT_MODIFIED);
+        assert!(cached_bytes.is_empty());
+
+        let (partial_status, partial_headers, partial_bytes) = send_raw(
+            &router,
+            Method::GET,
+            "/api/files/raw/manual.pdf",
+            &[("range", "bytes=0-7")],
+        )
+        .await;
+        assert_eq!(partial_status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial_bytes, b"%PDF-1.7");
+        assert_eq!(
+            partial_headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-7/25")
+        );
+
+        let (unsatisfiable_status, unsatisfiable_headers, unsatisfiable_bytes) = send_raw(
+            &router,
+            Method::GET,
+            "/api/files/raw/manual.pdf",
+            &[("range", "bytes=999-1000")],
+        )
+        .await;
+        assert_eq!(unsatisfiable_status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert!(unsatisfiable_bytes.is_empty());
+        assert_eq!(
+            unsatisfiable_headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes */25")
+        );
+
+        let (invoke_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/invoke",
+            Some(json!({
+                "pluginId": "pdf",
+                "command": "inspect_pdf",
+                "payload": { "relativePath": "manual.pdf" }
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(invoke_status, StatusCode::OK);
+
+        let (trim_status, trim_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/runtime/trim-memory",
+            Some(json!({})),
+            &[],
+        )
+        .await;
+        assert_eq!(trim_status, StatusCode::OK);
+        assert_eq!(trim_body["clearedWasmModules"], json!(1));
+        assert_eq!(trim_body["trimmedIndex"], json!(true));
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
 }

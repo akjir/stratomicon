@@ -5,13 +5,16 @@
 
 use std::path::PathBuf;
 
-use stratomicon_core::ResolvedSyncRules;
+use stratomicon_core::{
+    if_none_match_matches, parse_single_byte_range, ByteRangeResult, ResolvedSyncRules,
+    MAX_HTTP_RANGE_CHUNK_BYTES,
+};
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::entities::IndexStatsDto;
 use crate::files::{
-    FileHandlerPreferenceDto, MovedVaultFileDto, OpenedVaultFileDto, RawTextFileDetailDto,
-    VaultBinaryFileDto, VaultFileEntryDto,
+    ConditionalBinaryResponse, FileHandlerPreferenceDto, MovedVaultFileDto, OpenedVaultFileDto,
+    RawTextFileDetailDto, VaultBinaryFileDto, VaultFileEntryDto,
 };
 
 impl CoreBridge {
@@ -198,7 +201,7 @@ impl CoreBridge {
         Ok(MovedVaultFileDto::from(moved))
     }
 
-    /// Reads a bounded vault file as base64 on behalf of `plugin_id` (`file:read`).
+    /// Reads a bounded vault file as base64 on behalf of `plugin_id` (`file:read`) off-lock.
     ///
     /// # Errors
     ///
@@ -208,10 +211,11 @@ impl CoreBridge {
         plugin_id: &str,
         relative_path: &str,
     ) -> Result<VaultBinaryFileDto, CoreBridgeError> {
-        let file = {
+        let handle = {
             let core = self.lock_core()?;
-            core.plugin_read_vault_file_base64(plugin_id, relative_path)?
+            core.plugin_resolve_vault_file_handle(plugin_id, relative_path)?
         };
+        let file = handle.read_base64()?;
         Ok(VaultBinaryFileDto::from(file))
     }
 
@@ -235,7 +239,7 @@ impl CoreBridge {
         Ok(RawTextFileDetailDto::from(saved))
     }
 
-    /// Reads a bounded vault file encoded as base64 for plugin previews.
+    /// Reads a bounded vault file encoded as base64 off-lock for plugin previews.
     ///
     /// # Errors
     ///
@@ -244,14 +248,15 @@ impl CoreBridge {
         &self,
         relative_path: &str,
     ) -> Result<VaultBinaryFileDto, CoreBridgeError> {
-        let file = {
+        let handle = {
             let core = self.lock_core()?;
-            core.read_vault_file_base64(relative_path)?
+            core.resolve_vault_file_handle(relative_path)?
         };
+        let file = handle.read_base64()?;
         Ok(VaultBinaryFileDto::from(file))
     }
 
-    /// Reads raw bytes and MIME content type of a bounded vault file for protocol delivery.
+    /// Reads raw bytes and MIME content type of a bounded vault file off-lock for protocol delivery.
     ///
     /// # Errors
     ///
@@ -260,8 +265,70 @@ impl CoreBridge {
         &self,
         relative_path: &str,
     ) -> Result<(Vec<u8>, &'static str), CoreBridgeError> {
-        let core = self.lock_core()?;
-        Ok(core.read_vault_file_bytes(relative_path)?)
+        let handle = {
+            let core = self.lock_core()?;
+            core.resolve_vault_file_handle(relative_path)?
+        };
+        let bytes = handle.read_bounded_bytes()?;
+        Ok((bytes, handle.content_type()))
+    }
+
+    /// Reads a contained vault file off-lock with zero-read `304 Not Modified` and bounded HTTP
+    /// `Range` (`206 Partial Content` / `416 Range Not Satisfiable`) support.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the path is unsafe or missing, or I/O fails.
+    pub fn read_vault_file_conditional(
+        &self,
+        relative_path: &str,
+        if_none_match: Option<&str>,
+        range_header: Option<&str>,
+    ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
+        let handle = {
+            let core = self.lock_core()?;
+            core.resolve_vault_file_handle(relative_path)?
+        };
+        let (etag, total_size) = handle.stat_etag()?;
+        if if_none_match_matches(if_none_match, &etag) {
+            return Ok(ConditionalBinaryResponse::NotModified { etag });
+        }
+
+        if let Some(raw_range) = range_header {
+            let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+            match parse_single_byte_range(raw_range, total_size, max_chunk) {
+                ByteRangeResult::Ignore => {}
+                ByteRangeResult::Unsatisfiable => {
+                    return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
+                }
+                ByteRangeResult::Satisfied { end, start } => {
+                    let expected_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
+                        .unwrap_or(MAX_HTTP_RANGE_CHUNK_BYTES);
+                    let body = handle.read_range(start, expected_len)?;
+                    if body.is_empty() {
+                        return Ok(ConditionalBinaryResponse::RangeNotSatisfiable { total_size });
+                    }
+                    let actual_end = start
+                        .saturating_add(u64::try_from(body.len()).unwrap_or(1).saturating_sub(1));
+                    return Ok(ConditionalBinaryResponse::Partial {
+                        body,
+                        content_type: handle.content_type(),
+                        end: actual_end,
+                        etag,
+                        start,
+                        total_size,
+                    });
+                }
+            }
+        }
+
+        let body = handle.read_bounded_bytes()?;
+        Ok(ConditionalBinaryResponse::Full {
+            body,
+            content_type: handle.content_type(),
+            etag,
+            supports_ranges: true,
+        })
     }
 
     /// Resolves and verifies the canonical filesystem path of an existing vault file.

@@ -31,6 +31,22 @@ export const BLOCK_TYPE_LABELS = new Map([
  * @typedef {import("./workspace_model.js").VaultTreeRoot} VaultTreeRoot
  */
 
+/**
+ * @typedef {object} VaultFileTreeDomCache
+ * @property {HTMLElement | null} activeElement
+ * @property {Record<string, any>} callbacks
+ * @property {string} collapsedKey
+ * @property {boolean} delegatedBound
+ * @property {Map<string, HTMLElement>} entityRowsById
+ * @property {Map<string, HTMLElement>} fileRowsByPath
+ * @property {string | null} renamingFilePath
+ * @property {string | null} renamingFolderPath
+ * @property {VaultTreeRoot | null} treeRef
+ */
+
+/** @type {WeakMap<HTMLElement, VaultFileTreeDomCache>} */
+const VAULT_TREE_DOM_CACHE = new WeakMap();
+
 const AUTO_TEXTAREA_SELECTOR = ".block-auto-textarea";
 const CARET_BOTTOM_MARGIN_PX = 16;
 const DEFAULT_TEXTAREA_BORDER_PX = 2;
@@ -269,16 +285,19 @@ export function renderQuickSwitcherList(container, candidates, selectedIndex, on
 }
 
 /**
- * Renders an Obsidian-style hierarchical folder/file tree with collapsible folders, drag targets, and inline rename.
+ * Renders an Obsidian-style hierarchical folder/file tree with delegated interaction listeners and
+ * an `O(1)` active-row update fast path when only the active selection changes.
  * @param {HTMLElement} container File tree container element.
  * @param {VaultTreeRoot} tree Root vault file tree.
  * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
  * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  */
 export function renderVaultFileTree(container, tree, viewState, callbacks) {
+    const cache = acquireVaultTreeCache(container, callbacks);
     const documentObject = container.ownerDocument;
     const hasEntries = (tree.folders?.length ?? 0) > 0 || (tree.files?.length ?? 0) > 0;
     if (!hasEntries) {
+        resetVaultTreeCacheStructure(cache);
         const empty = documentObject.createElement("p");
         empty.className = "muted-note tree-empty-note";
         empty.textContent = "No files in this vault yet.";
@@ -286,9 +305,32 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
         return;
     }
 
+    const collapsedKey = serializeCollapsedFoldersKey(viewState.collapsedFolders);
+    const renamingFilePath = viewState.renamingFilePath ?? null;
+    const renamingFolderPath = viewState.renamingFolderPath ?? null;
+    const structureUnchanged =
+        cache.treeRef === tree &&
+        cache.collapsedKey === collapsedKey &&
+        cache.renamingFilePath === renamingFilePath &&
+        cache.renamingFolderPath === renamingFolderPath &&
+        container.childNodes.length > 0;
+    if (structureUnchanged) {
+        syncVaultTreeActiveRow(cache, viewState);
+        return;
+    }
+
+    cache.entityRowsById.clear();
+    cache.fileRowsByPath.clear();
+    cache.activeElement = null;
     const fragment = documentObject.createDocumentFragment();
-    appendTreeChildren(documentObject, fragment, tree, viewState, callbacks);
+    appendTreeChildren(documentObject, fragment, tree, viewState, callbacks, cache);
     container.replaceChildren(fragment);
+
+    cache.treeRef = tree;
+    cache.collapsedKey = collapsedKey;
+    cache.renamingFilePath = renamingFilePath;
+    cache.renamingFolderPath = renamingFolderPath;
+    syncVaultTreeActiveRow(cache, viewState);
 }
 
 /**
@@ -296,19 +338,27 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
  * @param {Document} documentObject DOM document factory.
  * @param {Node} targetContainer Destination DOM node or fragment.
  * @param {VaultTreeRoot | VaultTreeFolder} treeNode Current folder or root node.
- * @param {{ activeEntityId: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
+ * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
  * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {VaultFileTreeDomCache} cache Tree DOM cache indexing rendered leaf rows for O(1) active updates.
  */
-function appendTreeChildren(documentObject, targetContainer, treeNode, viewState, callbacks) {
+function appendTreeChildren(
+    documentObject,
+    targetContainer,
+    treeNode,
+    viewState,
+    callbacks,
+    cache
+) {
     for (const folder of treeNode.folders ?? []) {
         targetContainer.appendChild(
-            buildTreeFolderElement(documentObject, folder, viewState, callbacks)
+            buildTreeFolderElement(documentObject, folder, viewState, callbacks, cache)
         );
     }
     for (const entry of treeNode.files ?? []) {
         if ("isVaultFile" in entry && entry.isVaultFile) {
             targetContainer.appendChild(
-                buildTreeVaultFileElement(documentObject, entry, viewState, callbacks)
+                buildTreeVaultFileElement(documentObject, entry, viewState, callbacks, cache)
             );
             continue;
         }
@@ -317,7 +367,8 @@ function appendTreeChildren(documentObject, targetContainer, treeNode, viewState
                 documentObject,
                 /** @type {EntitySummary} */ (entry),
                 viewState,
-                callbacks
+                callbacks,
+                cache
             )
         );
     }
@@ -457,10 +508,11 @@ function buildOutlineItem(
  * @param {Document} documentObject DOM document factory.
  * @param {EntitySummary} summary Indexed entity summary.
  * @param {{ activeEntityId: string | null, renamingFilePath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelRename?: () => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartRename?: (relativePath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {{ onCancelRename?: () => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void }} callbacks Rename callbacks.
+ * @param {VaultFileTreeDomCache} cache Tree DOM cache recording rendered rows.
  * @returns {HTMLButtonElement | HTMLDivElement}
  */
-function buildTreeFileElement(documentObject, summary, viewState, callbacks) {
+function buildTreeFileElement(documentObject, summary, viewState, callbacks, cache) {
     const displayName = summary.titlePlain || summary.id;
     const isActive = summary.id === viewState.activeEntityId;
     const badgeText = resolveEntityDirectiveBadge(summary.directive);
@@ -484,6 +536,7 @@ function buildTreeFileElement(documentObject, summary, viewState, callbacks) {
     button.setAttribute("role", "treeitem");
     button.setAttribute("data-entity-id", summary.id);
     button.setAttribute("data-relative-path", summary.relativePath);
+    button.setAttribute("data-display-name", displayName);
     button.title = summary.relativePath;
 
     const label = documentObject.createElement("span");
@@ -498,23 +551,10 @@ function buildTreeFileElement(documentObject, summary, viewState, callbacks) {
         button.appendChild(badge);
     }
 
-    attachTreeFileDragAndKeyListeners(
-        button,
-        { displayName, relativePath: summary.relativePath },
-        callbacks
-    );
-    button.addEventListener("click", (event) => {
-        if (callbacks.shouldSuppressClick?.()) {
-            return;
-        }
-        callbacks.onSelectEntity(summary.id, Boolean(event.ctrlKey || event.metaKey));
-    });
-    button.addEventListener("auxclick", (event) => {
-        if (event.button === 1) {
-            event.preventDefault();
-            callbacks.onSelectEntity(summary.id, true);
-        }
-    });
+    cache.entityRowsById.set(summary.id, button);
+    if (isActive) {
+        cache.activeElement = button;
+    }
     return button;
 }
 
@@ -522,11 +562,12 @@ function buildTreeFileElement(documentObject, summary, viewState, callbacks) {
  * Builds one collapsible folder branch containing its disclosure header (or inline rename input) and indented children.
  * @param {Document} documentObject DOM document factory.
  * @param {VaultTreeFolder} folder Folder tree node.
- * @param {{ activeEntityId: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
+ * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
  * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {VaultFileTreeDomCache} cache Tree DOM cache recording rendered rows.
  * @returns {HTMLDivElement}
  */
-function buildTreeFolderElement(documentObject, folder, viewState, callbacks) {
+function buildTreeFolderElement(documentObject, folder, viewState, callbacks, cache) {
     const isCollapsed = viewState.collapsedFolders.has(folder.path);
     const wrapper = documentObject.createElement("div");
     wrapper.className = "tree-folder-group";
@@ -557,14 +598,6 @@ function buildTreeFolderElement(documentObject, folder, viewState, callbacks) {
         nameSpan.textContent = folder.name;
         toggleButton.appendChild(nameSpan);
 
-        toggleButton.addEventListener("click", () => callbacks.onToggleFolder(folder.path));
-        toggleButton.addEventListener("keydown", (event) => {
-            if (event.key === "F2") {
-                event.preventDefault();
-                event.stopPropagation();
-                callbacks.onStartFolderRename?.(folder.path);
-            }
-        });
         wrapper.appendChild(toggleButton);
     }
 
@@ -572,7 +605,7 @@ function buildTreeFolderElement(documentObject, folder, viewState, callbacks) {
         const childrenContainer = documentObject.createElement("div");
         childrenContainer.className = "tree-folder-children";
         childrenContainer.setAttribute("role", "group");
-        appendTreeChildren(documentObject, childrenContainer, folder, viewState, callbacks);
+        appendTreeChildren(documentObject, childrenContainer, folder, viewState, callbacks, cache);
         wrapper.appendChild(childrenContainer);
     }
 
@@ -687,10 +720,11 @@ function buildTreeInlineRenameRow(documentObject, rowSpec, callbacks) {
  * @param {Document} documentObject DOM document factory.
  * @param {{ displayName?: string, extension: string, fileName: string, isInvalidNom?: boolean, relativePath: string }} fileEntry Vault file tree item.
  * @param {{ activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, renamingFilePath?: string | null }} viewState Tree visual state.
- * @param {{ onCancelRename?: () => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartRename?: (relativePath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
+ * @param {{ onCancelRename?: () => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void }} callbacks Rename callbacks.
+ * @param {VaultFileTreeDomCache} cache Tree DOM cache recording rendered rows.
  * @returns {HTMLButtonElement | HTMLDivElement}
  */
-function buildTreeVaultFileElement(documentObject, fileEntry, viewState, callbacks) {
+function buildTreeVaultFileElement(documentObject, fileEntry, viewState, callbacks, cache) {
     const displayName = fileEntry.displayName || fileEntry.fileName;
     const isInvalidNom = Boolean(fileEntry.isInvalidNom);
     const isActive =
@@ -725,6 +759,7 @@ function buildTreeVaultFileElement(documentObject, fileEntry, viewState, callbac
     button.setAttribute("role", "treeitem");
     button.setAttribute("data-vault-file-path", fileEntry.relativePath);
     button.setAttribute("data-relative-path", fileEntry.relativePath);
+    button.setAttribute("data-display-name", displayName);
     if (isInvalidNom) {
         button.setAttribute("data-invalid-nom", "true");
     }
@@ -742,48 +777,211 @@ function buildTreeVaultFileElement(documentObject, fileEntry, viewState, callbac
     badge.textContent = badgeText;
     button.appendChild(badge);
 
-    attachTreeFileDragAndKeyListeners(
-        button,
-        { displayName, relativePath: fileEntry.relativePath },
-        callbacks
-    );
-    button.addEventListener("click", (event) => {
-        if (callbacks.shouldSuppressClick?.()) {
-            return;
-        }
-        if (typeof callbacks.onSelectVaultFile === "function") {
-            callbacks.onSelectVaultFile(fileEntry.relativePath, Boolean(event.ctrlKey || event.metaKey));
-        }
-    });
-    button.addEventListener("auxclick", (event) => {
-        if (event.button === 1 && typeof callbacks.onSelectVaultFile === "function") {
-            event.preventDefault();
-            callbacks.onSelectVaultFile(fileEntry.relativePath, true);
-        }
-    });
+    cache.fileRowsByPath.set(fileEntry.relativePath, button);
+    if (isActive) {
+        cache.activeElement = button;
+    }
     return button;
 }
 
 /**
- * Wires pointer drag initiation and `F2` rename shortcut listeners onto one file tree leaf button.
- * @param {HTMLButtonElement} button File tree leaf element.
- * @param {{ displayName: string, relativePath: string }} fileDescriptor Drag and rename metadata.
- * @param {{ onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartRename?: (relativePath: string) => void }} callbacks Interaction callbacks.
+ * Returns or initializes the `WeakMap`-backed tree DOM cache and binds delegated listeners once per container.
+ * @param {HTMLElement} container File tree root container.
+ * @param {Record<string, any>} callbacks Latest tree interaction callbacks.
+ * @returns {VaultFileTreeDomCache}
  */
-function attachTreeFileDragAndKeyListeners(button, fileDescriptor, callbacks) {
-    button.addEventListener("pointerdown", (event) => {
+function acquireVaultTreeCache(container, callbacks) {
+    let cache = VAULT_TREE_DOM_CACHE.get(container);
+    if (!cache) {
+        cache = {
+            activeElement: null,
+            callbacks,
+            collapsedKey: "",
+            delegatedBound: false,
+            entityRowsById: new Map(),
+            fileRowsByPath: new Map(),
+            renamingFilePath: null,
+            renamingFolderPath: null,
+            treeRef: null,
+        };
+        VAULT_TREE_DOM_CACHE.set(container, cache);
+    } else {
+        cache.callbacks = callbacks;
+    }
+    if (!cache.delegatedBound) {
+        cache.delegatedBound = true;
+        bindDelegatedTreeListeners(container, cache);
+    }
+    return cache;
+}
+
+/**
+ * Binds four container-level delegated listeners replacing per-row click/drag/keydown closures.
+ * @param {HTMLElement} container File tree root container.
+ * @param {VaultFileTreeDomCache} cache Shared container cache holding live callbacks.
+ */
+function bindDelegatedTreeListeners(container, cache) {
+    container.addEventListener("click", (event) => {
+        const targetButton = findTreeActionButton(event.target, container);
+        if (targetButton === null) {
+            return;
+        }
+        const folderPath = targetButton.getAttribute("data-folder-path");
+        if (folderPath !== null) {
+            cache.callbacks.onToggleFolder?.(folderPath);
+            return;
+        }
+        if (cache.callbacks.shouldSuppressClick?.()) {
+            return;
+        }
+        const openInNewTab = Boolean(event.ctrlKey || event.metaKey);
+        const entityId = targetButton.getAttribute("data-entity-id");
+        if (entityId !== null) {
+            cache.callbacks.onSelectEntity?.(entityId, openInNewTab);
+            return;
+        }
+        const vaultFilePath = targetButton.getAttribute("data-vault-file-path");
+        if (vaultFilePath !== null) {
+            cache.callbacks.onSelectVaultFile?.(vaultFilePath, openInNewTab);
+        }
+    });
+
+    container.addEventListener("auxclick", (event) => {
+        if (event.button !== 1) {
+            return;
+        }
+        const targetButton = findTreeActionButton(event.target, container);
+        if (targetButton === null) {
+            return;
+        }
+        const entityId = targetButton.getAttribute("data-entity-id");
+        if (entityId !== null) {
+            event.preventDefault();
+            cache.callbacks.onSelectEntity?.(entityId, true);
+            return;
+        }
+        const vaultFilePath = targetButton.getAttribute("data-vault-file-path");
+        if (vaultFilePath !== null && typeof cache.callbacks.onSelectVaultFile === "function") {
+            event.preventDefault();
+            cache.callbacks.onSelectVaultFile(vaultFilePath, true);
+        }
+    });
+
+    container.addEventListener("pointerdown", (event) => {
         if (Number.isFinite(event.button) && event.button !== 0) {
             return;
         }
-        callbacks.onStartFileDrag?.(event, button, fileDescriptor);
+        const targetButton = findTreeActionButton(event.target, container);
+        if (targetButton === null) {
+            return;
+        }
+        const relativePath = targetButton.getAttribute("data-relative-path");
+        if (relativePath === null) {
+            return;
+        }
+        const displayName = targetButton.getAttribute("data-display-name") ?? relativePath;
+        cache.callbacks.onStartFileDrag?.(event, targetButton, { displayName, relativePath });
     });
-    button.addEventListener("keydown", (event) => {
-        if (event.key === "F2") {
+
+    container.addEventListener("keydown", (event) => {
+        if (event.key !== "F2") {
+            return;
+        }
+        const targetButton = findTreeActionButton(event.target, container);
+        if (targetButton === null) {
+            return;
+        }
+        const folderPath = targetButton.getAttribute("data-folder-path");
+        if (folderPath !== null) {
             event.preventDefault();
             event.stopPropagation();
-            callbacks.onStartRename?.(fileDescriptor.relativePath);
+            cache.callbacks.onStartFolderRename?.(folderPath);
+            return;
+        }
+        const relativePath = targetButton.getAttribute("data-relative-path");
+        if (relativePath !== null) {
+            event.preventDefault();
+            event.stopPropagation();
+            cache.callbacks.onStartRename?.(relativePath);
         }
     });
+}
+
+/**
+ * Walks ancestors from `rawTarget` up to `boundary` returning the nearest tree action `<button>`.
+ * @param {EventTarget | Node | null | undefined} rawTarget Event target node.
+ * @param {HTMLElement} boundary Tree root container boundary.
+ * @returns {HTMLButtonElement | null}
+ */
+function findTreeActionButton(rawTarget, boundary) {
+    let current = /** @type {Node | null} */ (rawTarget ?? null);
+    while (current !== null && current !== undefined && current !== boundary) {
+        if (current.nodeType === 1) {
+            const element = /** @type {HTMLElement} */ (current);
+            if (
+                element.tagName === "BUTTON" &&
+                (element.getAttribute("data-folder-path") !== null ||
+                    element.getAttribute("data-entity-id") !== null ||
+                    element.getAttribute("data-vault-file-path") !== null)
+            ) {
+                return /** @type {HTMLButtonElement} */ (element);
+            }
+        }
+        current = current.parentNode ?? null;
+    }
+    return null;
+}
+
+/**
+ * Clears cached structural references when the file tree becomes empty.
+ * @param {VaultFileTreeDomCache} cache Container tree cache.
+ */
+function resetVaultTreeCacheStructure(cache) {
+    cache.activeElement = null;
+    cache.collapsedKey = "";
+    cache.entityRowsById.clear();
+    cache.fileRowsByPath.clear();
+    cache.renamingFilePath = null;
+    cache.renamingFolderPath = null;
+    cache.treeRef = null;
+}
+
+/**
+ * Computes a deterministic string signature for the collapsed folder set.
+ * @param {Set<string>} collapsedFolders Collapsed folder path set.
+ * @returns {string}
+ */
+function serializeCollapsedFoldersKey(collapsedFolders) {
+    if (!collapsedFolders || collapsedFolders.size === 0) {
+        return "";
+    }
+    return [...collapsedFolders].sort().join("\0");
+}
+
+/**
+ * Updates `.tree-file-item-active` in `O(1)` time without rebuilding the vault file tree DOM.
+ * @param {VaultFileTreeDomCache} cache Container tree DOM cache.
+ * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null }} viewState Active selection state.
+ */
+function syncVaultTreeActiveRow(cache, viewState) {
+    /** @type {HTMLElement | null} */
+    let nextActive = null;
+    if (viewState.activeEntityId) {
+        nextActive = cache.entityRowsById.get(viewState.activeEntityId) ?? null;
+    }
+    if (nextActive === null && viewState.activeVaultFilePath) {
+        nextActive = cache.fileRowsByPath.get(viewState.activeVaultFilePath) ?? null;
+    }
+    if (nextActive === null && viewState.activeInvalidNomPath) {
+        nextActive = cache.fileRowsByPath.get(viewState.activeInvalidNomPath) ?? null;
+    }
+
+    if (cache.activeElement === nextActive) {
+        return;
+    }
+    cache.activeElement?.classList?.remove("tree-file-item-active");
+    nextActive?.classList?.add("tree-file-item-active");
+    cache.activeElement = nextActive;
 }
 
 /**

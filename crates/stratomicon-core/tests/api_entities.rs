@@ -11,9 +11,9 @@ mod common;
 use std::fs;
 
 use stratomicon_core::{
-    ArgumentToken, BlockMember, BlockNode, ConfigScope, ConfigValue, CreateEntityRequest,
-    EntityFilter, ExternalFileReconcileOutcome, FieldNode, MutationSource, OpenedVaultFile,
-    RawNomSaveResult, VaultFileChangeKind,
+    ArgumentToken, BlockMember, BlockNode, ConfigScope, ConfigValue, CoreError,
+    CreateEntityRequest, EntityFilter, ExternalFileReconcileOutcome, FieldNode, MutationSource,
+    OpenedVaultFile, RawNomSaveResult, VaultFileChangeKind,
 };
 
 #[test]
@@ -541,4 +541,75 @@ fn create_folder_and_reconcile_reject_symlink_escapes() {
     );
 
     let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn off_lock_index_rebuild_catches_up_concurrent_edits_and_rejects_stale_vault_epoch() {
+    let vault_dir = common::unique_temp_vault("off-lock-rebuild");
+    let mut core = common::core_with_app_plugins();
+    let initial_snapshot = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("open vault");
+    let initial_count = initial_snapshot.stats.entity_count;
+
+    // 1. Prepare rebuild, build staging off-lock, and concurrently create a new entity before commit.
+    let prepared = core
+        .prepare_index_rebuild()
+        .expect("prepare index rebuild must succeed");
+    let built = prepared
+        .build_staging()
+        .expect("off-lock staging build must succeed");
+    assert_eq!(built.stats().entity_count, initial_count);
+
+    let created = core
+        .create_entity(&CreateEntityRequest {
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: vec![FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord("0.1.0".to_owned())],
+                name: "doc_spec".to_owned(),
+                span: None,
+            }],
+            relative_path: Some("Concurrent Note.nom".to_owned()),
+            title: "Concurrent Note".to_owned(),
+        })
+        .expect("concurrent entity creation must succeed");
+
+    let committed_stats = core
+        .commit_index_rebuild(built)
+        .expect("commit must succeed and reconcile concurrent entity");
+    assert_eq!(committed_stats.entity_count, initial_count + 1);
+    assert!(
+        core.get_entity(&created.file.entity.id).is_ok(),
+        "concurrently created entity must remain indexed after off-lock rebuild commit"
+    );
+
+    // 2. Prepare rebuild, close vault mid-flight, verify commit rejects StaleVaultEpoch and cleans staging files.
+    let stale_prepared = core
+        .prepare_index_rebuild()
+        .expect("prepare second rebuild");
+    let stale_built = stale_prepared.build_staging().expect("build stale staging");
+    assert!(core.close_vault());
+
+    assert!(matches!(
+        core.commit_index_rebuild(stale_built),
+        Err(CoreError::StaleVaultEpoch)
+    ));
+    let metadata_dir = vault_dir.join(".stratomicon");
+    let leftover_staging = fs::read_dir(&metadata_dir)
+        .expect("read .stratomicon dir")
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("rebuild-staging-"))
+        });
+    assert!(
+        !leftover_staging,
+        "stale staging sqlite files must be deleted automatically on rejection"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
 }

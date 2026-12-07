@@ -34,17 +34,18 @@ use serde_json::Value as JsonValue;
 
 use crate::error::PluginError;
 use crate::manifest::types::{ConfigTierPolicy, PluginManifest, PluginOrigin, PluginPermission};
+use crate::manifest::validate;
 use crate::package::whitelist::{CorePluginLoadReport, CorePluginWhitelist};
 use crate::registry::types::RegisteredPlugin;
 use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
 use crate::security::PluginTrustPolicy;
 use crate::sync_contract::{ResolvedSyncRules, SyncDecision, SyncHookContext};
-use crate::wasm_runtime::{self, WasmEngine, WasmPluginInfo};
+use crate::wasm_runtime::{self, WasmEngine, WasmFileInput, WasmPluginInfo};
 
 pub use self::types::{
-    ActiveCoreVaultSeed, ActivePluginRuleset, PluginDescriptor, StagedExternalPlugins,
-    MAX_REGISTERED_PLUGINS,
+    ActiveCoreVaultSeed, ActivePluginRuleset, PluginDescriptor, PreparedWasmInvocation,
+    ResolvedPluginAsset, StagedExternalPlugins, MAX_REGISTERED_PLUGINS,
 };
 
 /// Central registry managing Core and External runtime plugins, trust policy, assets, and WASM calls.
@@ -91,9 +92,29 @@ impl PluginRegistry {
         ))
     }
 
-    /// Removes all plugins with the specified [`PluginOrigin`] (used when switching vaults).
+    /// Returns the number of compiled WASM modules currently cached in the backing [`WasmEngine`].
+    #[must_use]
+    pub fn cached_wasm_module_count(&self) -> usize {
+        self.engine.cached_module_count()
+    }
+
+    /// Drops all compiled WASM modules from the backing [`WasmEngine`] cache.
+    pub fn clear_wasm_cache(&self) {
+        self.engine.clear_cache();
+    }
+
+    /// Removes all plugins with the specified [`PluginOrigin`] and evicts their cached WASM modules.
     pub fn clear_origin(&mut self, origin: PluginOrigin) {
+        let removed_ids: Vec<String> = self
+            .plugins
+            .iter()
+            .filter(|(_, plugin)| plugin.origin == origin)
+            .map(|(plugin_id, _)| plugin_id.clone())
+            .collect();
         self.plugins.retain(|_, plugin| plugin.origin != origin);
+        for plugin_id in removed_ids {
+            self.engine.evict_plugin(&plugin_id);
+        }
     }
 
     /// Returns true when `plugin_id` is currently registered in this registry.
@@ -151,7 +172,7 @@ impl PluginRegistry {
         )
     }
 
-    /// Executes a declared WASM command on `plugin_id` under active trust policy and sandbox limits.
+    /// Executes a declared WASM command on `plugin_id` with no attached file input.
     ///
     /// # Errors
     ///
@@ -163,13 +184,49 @@ impl PluginRegistry {
         command: &str,
         payload: &JsonValue,
     ) -> Result<JsonValue, PluginError> {
+        self.invoke_command_with_file(plugin_id, command, payload, &WasmFileInput::None)
+    }
+
+    /// Executes a declared WASM ABI `v2` command on `plugin_id` with an optional invocation-scoped file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin or command is missing, disabled, policy denies WASM,
+    /// the `.wasm` artifact is absent, or sandboxed execution fails.
+    pub fn invoke_command_with_file(
+        &self,
+        plugin_id: &str,
+        command: &str,
+        payload: &JsonValue,
+        file_input: &WasmFileInput,
+    ) -> Result<JsonValue, PluginError> {
         dispatch::invoke_command(
             &self.plugins,
             &self.policy,
-            self.engine.as_ref(),
+            &self.engine,
             plugin_id,
             command,
             payload,
+            file_input,
+        )
+    }
+
+    /// Validates trust policy and builds a self-contained [`PreparedWasmInvocation`] for off-lock execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin or command is missing, disabled, or WASM is disallowed.
+    pub fn prepare_command(
+        &self,
+        plugin_id: &str,
+        command: &str,
+    ) -> Result<PreparedWasmInvocation, PluginError> {
+        dispatch::prepare_command(
+            &self.plugins,
+            &self.policy,
+            &self.engine,
+            plugin_id,
+            command,
         )
     }
 
@@ -544,9 +601,35 @@ impl PluginRegistry {
         )
     }
 
-    /// Enables or disables external plugin activation globally.
+    /// Resolves a validated active plugin asset handle for off-lock `ETag` checks and reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin is missing or disabled or the asset path is invalid.
+    pub fn resolve_plugin_asset(
+        &self,
+        plugin_id: &str,
+        raw_asset_path: &str,
+    ) -> Result<ResolvedPluginAsset, PluginError> {
+        let entry = dispatch::require_active_plugin(&self.plugins, &self.policy, plugin_id)?;
+        let normalized = validate::normalize_plugin_relative_path(raw_asset_path)?;
+        Ok(ResolvedPluginAsset {
+            asset_path: normalized,
+            package_sha256: entry.package_sha256.clone(),
+            package_source: entry.package_source.clone(),
+        })
+    }
+
+    /// Enables or disables external plugin activation globally, evicting external WASM caches when disabled.
     pub fn set_allow_external_plugins(&mut self, allowed: bool) {
         self.policy.set_allow_external_plugins(allowed);
+        if !allowed {
+            for (plugin_id, entry) in &self.plugins {
+                if entry.origin == PluginOrigin::External {
+                    self.engine.evict_plugin(plugin_id);
+                }
+            }
+        }
     }
 
     /// Grants or revokes explicit WASM approval for an external plugin and returns its updated descriptor.
@@ -570,13 +653,17 @@ impl PluginRegistry {
             self.policy.approve_external_wasm(plugin_id);
         } else {
             self.policy.revoke_external_wasm(plugin_id);
+            self.engine.evict_plugin(plugin_id);
         }
         Ok(dispatch::describe_plugin(&self.policy, existing))
     }
 
-    /// Toggles global WASM execution across all plugins (including Core plugins).
+    /// Toggles global WASM execution across all plugins (including Core plugins), clearing cache when disabled.
     pub fn set_global_wasm_enabled(&mut self, enabled: bool) {
         self.policy.set_global_wasm_enabled(enabled);
+        if !enabled {
+            self.engine.clear_cache();
+        }
     }
 
     /// Sets the explicitly approved desktop host permissions for `plugin_id` and returns its descriptor.
@@ -634,6 +721,9 @@ impl PluginRegistry {
             return Err(PluginError::RequiredPluginCannotBeDisabled);
         }
         self.policy.set_plugin_enabled(plugin_id, enabled);
+        if !enabled {
+            self.engine.evict_plugin(plugin_id);
+        }
         Ok(dispatch::describe_plugin(&self.policy, entry))
     }
 

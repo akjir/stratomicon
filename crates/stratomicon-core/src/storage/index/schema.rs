@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Universal `SQLite` v4 index schema, DDL, filter/record types, ruleset fingerprinting, and
-//! `.nom` directory discovery helpers.
+//! Universal `SQLite` v5 index schema (`FTS5` trigram search), DDL, filter/record types, ruleset
+//! fingerprinting, and `.nom` directory discovery helpers.
 
 use std::fs::{self, DirEntry, Metadata};
 use std::path::{Path, PathBuf};
@@ -40,7 +40,31 @@ pub const MAX_SEARCH_RESULTS: usize = 200;
 /// Maximum number of `.nom` files indexed in a single vault.
 pub const MAX_VAULT_FILES: usize = 10_000;
 
-/// Disposable `SQLite` cache connection pragmas applied immediately after opening the database.
+/// Maximum number of `.nom` files parsed in one parallel indexing batch to bound peak heap usage.
+#[cfg(target_os = "android")]
+pub(super) const INDEX_BATCH_SIZE: usize = 64;
+
+/// Maximum number of `.nom` files parsed in one parallel indexing batch to bound peak heap usage.
+#[cfg(not(target_os = "android"))]
+pub(super) const INDEX_BATCH_SIZE: usize = 256;
+
+/// Maximum UTF-8 bytes concatenated into one entity's `entity_search_fts.body_text` column.
+pub(super) const MAX_FTS_BODY_BYTES: usize = 128 * 1024;
+
+/// Disposable `SQLite` cache connection pragmas applied immediately after opening on Android.
+#[cfg(target_os = "android")]
+pub(super) const INDEX_CONNECTION_PRAGMAS_SQL: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -4000;
+PRAGMA mmap_size = 0;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+";
+
+/// Disposable `SQLite` cache connection pragmas applied immediately after opening on desktop.
+#[cfg(not(target_os = "android"))]
 pub(super) const INDEX_CONNECTION_PRAGMAS_SQL: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -53,6 +77,8 @@ PRAGMA foreign_keys = ON;
 /// DDL statements dropping obsolete disposable index tables during schema upgrades.
 pub(super) const INDEX_RESET_SQL: &str = "
 PRAGMA foreign_keys = OFF;
+DROP TRIGGER IF EXISTS trg_entities_after_delete;
+DROP TABLE IF EXISTS entity_search_fts;
 DROP TABLE IF EXISTS index_meta;
 DROP TABLE IF EXISTS links;
 DROP TABLE IF EXISTS block_fields;
@@ -65,7 +91,7 @@ DROP TABLE IF EXISTS documents;
 PRAGMA foreign_keys = ON;
 ";
 
-/// DDL statements initializing the universal rule-blind `SQLite` cache schema (`v4`).
+/// DDL statements initializing the universal rule-blind `SQLite` cache schema (`v5`).
 pub(super) const INDEX_SCHEMA_SQL: &str = "
 PRAGMA foreign_keys = ON;
 
@@ -132,6 +158,19 @@ CREATE TABLE IF NOT EXISTS links (
     FOREIGN KEY (source_entity_id) REFERENCES entities(id) ON DELETE CASCADE
 );
 
+CREATE VIRTUAL TABLE IF NOT EXISTS entity_search_fts USING fts5(
+    title_plain,
+    relative_path,
+    directive,
+    body_text,
+    tokenize = 'trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_entities_after_delete
+AFTER DELETE ON entities BEGIN
+    DELETE FROM entity_search_fts WHERE rowid = OLD.rowid;
+END;
+
 CREATE INDEX IF NOT EXISTS idx_entities_directive ON entities(directive);
 CREATE INDEX IF NOT EXISTS idx_entities_title_nocase ON entities(title_plain COLLATE NOCASE, relative_path);
 CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup ON entity_fields(field_name, value_plain);
@@ -146,7 +185,7 @@ CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_entity_id);
 ";
 
 /// Current `PRAGMA user_version` for the disposable `SQLite` cache schema.
-pub(super) const INDEX_SCHEMA_VERSION: i64 = 4;
+pub(super) const INDEX_SCHEMA_VERSION: i64 = 5;
 
 /// Metadata key storing the active [`CompiledRegistry`] fingerprint in `index_meta`.
 pub(super) const RULESET_FINGERPRINT_META_KEY: &str = "ruleset_fingerprint";
@@ -237,11 +276,12 @@ pub(super) struct InsertStatements<'conn> {
     blocks: Statement<'conn>,
     entities: Statement<'conn>,
     entity_fields: Statement<'conn>,
+    entity_search_fts: Statement<'conn>,
     links: Statement<'conn>,
 }
 
 impl<'conn> InsertStatements<'conn> {
-    /// Prepares all five universal index `INSERT` statements once for `transaction`.
+    /// Prepares all six universal index `INSERT` statements once for `transaction`.
     pub(super) fn prepare(transaction: &'conn Transaction<'conn>) -> Result<Self, CoreError> {
         let entities = transaction
             .prepare(
@@ -255,6 +295,13 @@ impl<'conn> InsertStatements<'conn> {
                 "INSERT INTO entity_fields
                     (entity_id, field_index, field_name, arg_index, token_kind, value_raw, value_plain)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let entity_search_fts = transaction
+            .prepare(
+                "INSERT INTO entity_search_fts
+                    (rowid, title_plain, relative_path, directive, body_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .map_err(wrap_sqlite_error)?;
         let blocks = transaction
@@ -283,17 +330,19 @@ impl<'conn> InsertStatements<'conn> {
             blocks,
             entities,
             entity_fields,
+            entity_search_fts,
             links,
         })
     }
 
-    /// Inserts one pre-extracted [`PreparedEntityRows`] bundle into all universal tables.
+    /// Inserts one pre-extracted [`PreparedEntityRows`] bundle into all universal tables and `FTS5`.
     pub(super) fn insert_prepared(
         &mut self,
         prepared: &PreparedEntityRows,
     ) -> Result<(), CoreError> {
-        self.entities
-            .execute(params![
+        let entity_rowid = self
+            .entities
+            .insert(params![
                 prepared.id,
                 prepared.relative_path,
                 prepared.directive,
@@ -302,6 +351,15 @@ impl<'conn> InsertStatements<'conn> {
                 prepared.block_count,
                 prepared.stat.mtime_ns,
                 prepared.stat.size_bytes
+            ])
+            .map_err(wrap_sqlite_error)?;
+        self.entity_search_fts
+            .execute(params![
+                entity_rowid,
+                prepared.title_plain.to_lowercase(),
+                prepared.relative_path.to_lowercase(),
+                prepared.directive.to_lowercase(),
+                prepared.fts_body_lower
             ])
             .map_err(wrap_sqlite_error)?;
         self.insert_entity_fields(&prepared.id, &prepared.entity_fields)?;
@@ -441,6 +499,7 @@ pub(super) struct PreparedEntityRows {
     pub(super) blocks: Vec<PreparedBlockRow>,
     pub(super) directive: String,
     pub(super) entity_fields: Vec<PreparedEntityFieldRow>,
+    pub(super) fts_body_lower: String,
     pub(super) id: String,
     pub(super) links: Vec<EntityLink>,
     pub(super) modified: String,

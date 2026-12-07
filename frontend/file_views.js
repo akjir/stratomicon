@@ -9,7 +9,7 @@ import {
     createScopedPluginConfigApi,
     createScopedPluginTransport,
 } from "./plugin_sandbox.js";
-import { createPluginLogApi } from "./shell_dom.js";
+import { appendPackageVersionQuery, createPluginLogApi } from "./shell_dom.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
 
@@ -93,10 +93,12 @@ export async function mountPluginHostView(container, openedFile, options) {
         return { dispose };
     }
 
-    const entryUrl =
+    const packageSha256 = options.plugin?.packageSha256 ?? null;
+    const rawEntryUrl =
         typeof options.transport?.resolvePluginAssetUrl === "function"
             ? options.transport.resolvePluginAssetUrl(openedFile.pluginId, uiEntry)
             : null;
+    const entryUrl = appendPackageVersionQuery(rawEntryUrl, packageSha256);
     if (entryUrl === null) {
         renderPluginUnavailableCard(
             container,
@@ -108,10 +110,11 @@ export async function mountPluginHostView(container, openedFile, options) {
     }
 
     if (typeof openedFile.uiStyles === "string" && documentObject.head) {
-        const stylesUrl = options.transport.resolvePluginAssetUrl(
+        const rawStylesUrl = options.transport.resolvePluginAssetUrl(
             openedFile.pluginId,
             openedFile.uiStyles
         );
+        const stylesUrl = appendPackageVersionQuery(rawStylesUrl, packageSha256);
         if (stylesUrl !== null) {
             const link = documentObject.createElement("link");
             link.setAttribute("rel", "stylesheet");

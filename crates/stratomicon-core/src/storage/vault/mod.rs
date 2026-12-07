@@ -10,6 +10,7 @@ mod folders;
 mod helpers;
 mod service;
 
+pub use self::folders::{BuiltIndexRebuild, PreparedIndexRebuild};
 pub use self::helpers::VaultSnapshot;
 pub use self::registry::{
     VaultEntry, VaultMutationResult, VaultRegistrySnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,

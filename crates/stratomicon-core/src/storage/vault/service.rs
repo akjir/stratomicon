@@ -103,6 +103,12 @@ impl VaultService {
         self.index.get_stats()
     }
 
+    /// Returns the filesystem path of the active disposable `SQLite` index file.
+    #[must_use]
+    pub(crate) fn index_database_path(&self) -> &Path {
+        self.index.database_path()
+    }
+
     /// Returns true when `relative_path` resolves to a regular non-symlink file contained inside the vault.
     #[must_use]
     pub(crate) fn is_regular_contained_file(&self, relative_path: &RelativeVaultPath) -> bool {
@@ -118,6 +124,15 @@ impl VaultService {
     #[must_use]
     pub(crate) fn root_directory(&self) -> &Path {
         self.root_directory.as_path()
+    }
+
+    /// Releases unused `SQLite` page cache memory and passively checkpoints WAL frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `SQLite` fails to execute memory trim pragmas.
+    pub(crate) fn trim_index_memory(&mut self) -> Result<(), CoreError> {
+        self.index.trim_memory()
     }
 
     /// Resolves a validated relative `.nom` path against the vault root.

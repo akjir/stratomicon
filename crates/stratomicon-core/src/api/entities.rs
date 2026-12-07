@@ -3,6 +3,8 @@
 
 //! Entity-blind `.nom` entity, folder, and disposable `SQLite` index operations on [`CoreApi`].
 
+use std::sync::Arc;
+
 use stratomicon_plugin::PluginPermission;
 
 use crate::api::CoreApi;
@@ -16,8 +18,51 @@ use crate::nom::{
 use crate::runtime::RelativeFolderPath;
 use crate::storage::files::{DeletedFolder, RenamedFolder};
 use crate::storage::index::EntityFilter;
+use crate::storage::vault::{BuiltIndexRebuild, PreparedIndexRebuild};
 
 impl CoreApi {
+    /// Atomically commits a finalized off-lock staging index rebuild after verifying the active
+    /// vault lifecycle epoch still matches, catching up any concurrent edits incrementally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`] when the vault closed or switched during rebuild,
+    /// [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] if swapping fails.
+    pub fn commit_index_rebuild(
+        &mut self,
+        mut built: BuiltIndexRebuild,
+    ) -> Result<IndexStats, CoreError> {
+        if self.session.vault_epoch() != built.vault_epoch() {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        let content_changed = self.content_revision != built.content_revision();
+        let stats = {
+            let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
+            vault.swap_built_staging_index(built.database_path(), built.staging_path())?;
+            built.mark_committed();
+            if content_changed {
+                vault.sync_index_incremental(self.rulesets.as_ref())?
+            } else {
+                built.stats().clone()
+            }
+        };
+        self.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Index),
+            "index.rebuild",
+            None,
+            |fields| {
+                fields.insert("entities".to_owned(), stats.entity_count.to_string());
+                fields.insert("blocks".to_owned(), stats.block_count.to_string());
+                fields.insert("links".to_owned(), stats.link_count.to_string());
+            },
+        );
+        self.emit_event(CoreEvent::IndexRebuilt {
+            stats: stats.clone(),
+        });
+        Ok(stats)
+    }
+
     /// Creates a new `.nom` entity in the open vault and returns its resolved detail view.
     ///
     /// # Errors
@@ -280,31 +325,31 @@ impl CoreApi {
         self.rename_folder(old_relative_path, new_name)
     }
 
+    /// Captures an immutable off-lock staging rebuild plan for the active open vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is currently open.
+    pub fn prepare_index_rebuild(&self) -> Result<PreparedIndexRebuild, CoreError> {
+        let vault = self.vault()?;
+        Ok(PreparedIndexRebuild::new(
+            self.session.vault_epoch(),
+            self.content_revision,
+            vault.root_directory().to_path_buf(),
+            vault.index_database_path().to_path_buf(),
+            Arc::clone(&self.rulesets),
+        ))
+    }
+
     /// Rebuilds the disposable `SQLite` index atomically from canonical `.nom` files.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when no vault is open or rebuilding fails.
     pub fn rebuild_index(&mut self) -> Result<IndexStats, CoreError> {
-        let stats = {
-            let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
-            vault.rebuild_index(&self.rulesets)?
-        };
-        self.record_log_lazy(
-            LogLevel::Info,
-            &LogSource::CoreSubsystem(LogSubsystem::Index),
-            "index.rebuild",
-            None,
-            |fields| {
-                fields.insert("entities".to_owned(), stats.entity_count.to_string());
-                fields.insert("blocks".to_owned(), stats.block_count.to_string());
-                fields.insert("links".to_owned(), stats.link_count.to_string());
-            },
-        );
-        self.emit_event(CoreEvent::IndexRebuilt {
-            stats: stats.clone(),
-        });
-        Ok(stats)
+        let prepared = self.prepare_index_rebuild()?;
+        let built = prepared.build_staging()?;
+        self.commit_index_rebuild(built)
     }
 
     /// Renames a folder in place inside the open vault, updating nested `.nom` index entries

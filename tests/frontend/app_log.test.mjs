@@ -599,3 +599,118 @@ test("shell host restricts ribbon_bottom strictly to verified Core plugins decla
         app.dispose();
     }
 });
+
+test("app-log virtualizes large log histories with bounded DOM rows, updates on scroll, and skips redundant filter pill rebuilds", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const bulkLines = [
+        {
+            isHeader: true,
+            level: null,
+            sourceLabel: null,
+            text: "@meta app_version=0.1.0 platform=linux vault=test-vault",
+        },
+    ];
+    for (let index = 0; index < 500; index += 1) {
+        bulkLines.push({
+            isHeader: false,
+            level: index % 20 === 0 ? "warn" : "info",
+            sourceLabel: index % 2 === 0 ? "CORE" : "NOM",
+            text: `2026-12-07T20:00:00.000Z [INFO] [CORE] bulk.entry seq=${index}`,
+        });
+    }
+
+    const plugins = [
+        {
+            id: "app-log",
+            name: "Diagnostic logs",
+            origin: "core",
+            permissions: ["config:read", "config:write", "log:read", "log:manage"],
+            required: false,
+            riskLevel: "medium",
+            status: "active",
+            ui: { entry: "ui/app-log.js", styles: "ui/app-log.css", tagName: null },
+            uiSlots: [
+                { icon: "logs", id: "log-ribbon", order: 10, region: "ribbon_bottom", title: "Diagnostic logs" },
+                { default: false, id: "log-viewer", order: 90, region: "viewport", tabs: false, title: "Diagnostic logs" },
+            ],
+        },
+    ];
+
+    const transport = createLoggingHarnessTransport(plugins);
+    transport.configModules.logging.enabled = true;
+    transport.pluginGetLogs = async () => ({
+        activeFileName: "stratomicon_2026-12-07_linux_test-vault.log",
+        activeFilePath: "/tmp/stratomicon/logs/stratomicon_2026-12-07_linux_test-vault.log",
+        enabled: true,
+        errorCount: 0,
+        headerSummary: "v0.1.0 · linux · test-vault · level=info",
+        includePlugins: true,
+        lines: bulkLines,
+        metadata: {
+            appVersion: "0.1.0",
+            includePlugins: true,
+            minimumLevel: "info",
+            platform: "linux",
+            sessionStartUtc: "2026-12-07T20:00:00.000Z",
+            vaultId: "test-vault",
+        },
+        minimumLevel: "info",
+        pluginSources: [],
+        revision: 2,
+        totalEntries: 500,
+        warningCount: 25,
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        importPluginModule: async (url) => (url === "mock-plugin://app-log/ui/app-log.js" ? appLogPlugin : null),
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const logRibbonButton = doc.getElementById("ribbon-log-button");
+        assert.ok(logRibbonButton, "log ribbon icon must render when logging is enabled");
+        logRibbonButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const consoleNode = doc.getElementById("log-viewer-console");
+        assert.ok(consoleNode, "log viewer console must mount");
+        const initialChildrenCount = consoleNode.childNodes.length;
+        assert.ok(
+            initialChildrenCount > 0 && initialChildrenCount < 80,
+            `virtualized log console must keep DOM child count bounded, got ${initialChildrenCount}`
+        );
+        assert.ok(consoleNode.textContent.includes("seq=499"), "auto-follow must show tail log line");
+        assert.equal(consoleNode.textContent.includes("seq=0\n"), false);
+
+        const corePillBefore = doc.querySelector('[data-filter-token="CORE"]');
+        assert.ok(corePillBefore, "CORE filter pill must exist");
+
+        // Scrolling to top renders leading window while staying bounded.
+        consoleNode.scrollTop = 0;
+        consoleNode.dispatchEvent({ type: "scroll" });
+        const scrolledChildrenCount = consoleNode.childNodes.length;
+        assert.ok(
+            scrolledChildrenCount > 0 && scrolledChildrenCount < 80,
+            `scrolled virtualized log console must remain bounded, got ${scrolledChildrenCount}`
+        );
+        assert.ok(consoleNode.textContent.includes("seq=0"), "scrolling to top must render initial rows");
+        assert.equal(consoleNode.textContent.includes("seq=499"), false);
+
+        // Refreshing with unchanged filter pills must preserve exact pill DOM node references.
+        doc.getElementById("log-viewer-refresh-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const corePillAfter = doc.querySelector('[data-filter-token="CORE"]');
+        assert.equal(
+            corePillAfter,
+            corePillBefore,
+            "unchanged filter pills must not rebuild DOM buttons across renders"
+        );
+    } finally {
+        app.dispose();
+    }
+});

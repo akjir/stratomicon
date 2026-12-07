@@ -5,6 +5,7 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::header::IF_NONE_MATCH;
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -119,7 +120,7 @@ async fn handle_list_plugins(State(state): State<ServerState>) -> Result<Respons
     Ok(Json(plugins).into_response())
 }
 
-/// Handles `GET /api/plugins/{plugin_id}/assets/{*asset_path}`.
+/// Handles `GET /api/plugins/{plugin_id}/assets/{*asset_path}` with zero-read `304` support.
 async fn handle_plugin_asset(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -134,10 +135,20 @@ async fn handle_plugin_asset(
         .ok_or(ServerError::InvalidPathSegment)?;
     let plugin_id = security::percent_decode_single_segment(raw_plugin_id)?;
     let asset_path = security::percent_decode_relative_path(raw_asset_path)?;
-    let (bytes, content_type) =
-        run_blocking(move || Ok(state.core().read_plugin_asset(&plugin_id, &asset_path)?)).await?;
+    let if_none_match = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let outcome = run_blocking(move || {
+        Ok(state.core().read_plugin_asset_conditional(
+            &plugin_id,
+            &asset_path,
+            if_none_match.as_deref(),
+        )?)
+    })
+    .await?;
     super::log_debug("plugin", "Handled GET /api/plugins/{plugin_id}/assets.");
-    Ok(super::build_binary_response(&headers, bytes, content_type))
+    Ok(super::build_conditional_binary_response(outcome))
 }
 
 /// Handles `POST /api/plugins/external-allowed`.

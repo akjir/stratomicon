@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod base64;
+pub mod http;
 pub mod identifier;
 pub mod nom_base;
 pub mod nom_id;
@@ -20,6 +21,9 @@ pub mod time;
 pub mod uri;
 
 pub use crate::base64::encode_base64;
+pub use crate::http::{
+    if_none_match_matches, parse_single_byte_range, ByteRangeResult, MAX_HTTP_RANGE_CHUNK_BYTES,
+};
 pub use crate::identifier::{
     is_valid_config_section_suffix, is_valid_custom_element_tag, is_valid_identifier,
     is_valid_lowercase_identifier, is_valid_namespace, is_valid_plugin_id, sanitize_slug_token,

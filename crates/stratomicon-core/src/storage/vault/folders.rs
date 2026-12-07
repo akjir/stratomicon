@@ -6,9 +6,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use stratomicon_library::{compose_renamed_folder_relative_path, is_valid_folder_name};
 use stratomicon_ruleset::CompiledRegistry;
@@ -31,6 +32,139 @@ use super::service::VaultService;
 
 /// Monotonic sequence counter disambiguating staging `SQLite` rebuild filenames within a process.
 static REBUILD_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Off-lock staging rebuild plan capturing vault paths, active rulesets, and consistency tokens.
+pub struct PreparedIndexRebuild {
+    content_revision: u64,
+    database_path: PathBuf,
+    root_directory: PathBuf,
+    rulesets: Arc<CompiledRegistry>,
+    staging_path: PathBuf,
+    vault_epoch: u64,
+}
+
+impl PreparedIndexRebuild {
+    /// Captures an immutable off-lock staging rebuild plan for an open vault.
+    pub(crate) fn new(
+        vault_epoch: u64,
+        content_revision: u64,
+        root_directory: PathBuf,
+        database_path: PathBuf,
+        rulesets: Arc<CompiledRegistry>,
+    ) -> Self {
+        let sequence = REBUILD_STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let staging_path = root_directory
+            .join(INTERNAL_METADATA_DIRECTORY)
+            .join(format!(
+                "rebuild-staging-{}-{sequence}.sqlite3",
+                process::id()
+            ));
+        Self {
+            content_revision,
+            database_path,
+            root_directory,
+            rulesets,
+            staging_path,
+            vault_epoch,
+        }
+    }
+
+    /// Executes the full parallel `.nom` scan and `SQLite` staging build completely off-lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when scanning, parsing, building, or finalizing the staging database fails,
+    /// removing any temporary staging files before returning.
+    pub fn build_staging(self) -> Result<BuiltIndexRebuild, CoreError> {
+        cleanup_sqlite_files(&self.staging_path);
+        let mut staging_index = VaultIndex::open(self.staging_path.clone())?;
+        let stats = match staging_index
+            .rebuild_from_vault_directory(&self.root_directory, self.rulesets.as_ref())
+        {
+            Ok(stats) => stats,
+            Err(error) => {
+                drop(staging_index);
+                cleanup_sqlite_files(&self.staging_path);
+                return Err(error);
+            }
+        };
+        if let Err(error) = staging_index.finalize_for_rename() {
+            cleanup_sqlite_files(&self.staging_path);
+            return Err(error);
+        }
+        Ok(BuiltIndexRebuild {
+            committed: false,
+            content_revision: self.content_revision,
+            database_path: self.database_path,
+            staging_path: self.staging_path,
+            stats,
+            vault_epoch: self.vault_epoch,
+        })
+    }
+
+    /// Returns the vault lifecycle epoch captured when this rebuild plan was prepared.
+    #[must_use]
+    pub const fn vault_epoch(&self) -> u64 {
+        self.vault_epoch
+    }
+}
+
+/// Completed off-lock staging `SQLite` database ready for atomic commit onto [`crate::CoreApi`].
+///
+/// Dropping this handle without committing automatically deletes temporary staging files on disk.
+pub struct BuiltIndexRebuild {
+    committed: bool,
+    content_revision: u64,
+    database_path: PathBuf,
+    staging_path: PathBuf,
+    stats: IndexStats,
+    vault_epoch: u64,
+}
+
+impl BuiltIndexRebuild {
+    /// Returns the vault content revision captured when this rebuild started.
+    #[must_use]
+    pub(crate) const fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
+
+    /// Returns the target live `SQLite` index path.
+    #[must_use]
+    pub(crate) fn database_path(&self) -> &Path {
+        self.database_path.as_path()
+    }
+
+    /// Marks the staging file as atomically moved into place so `Drop` skips cleanup.
+    pub(crate) const fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+
+    /// Returns the temporary staging `SQLite` path on disk.
+    #[must_use]
+    pub(crate) fn staging_path(&self) -> &Path {
+        self.staging_path.as_path()
+    }
+
+    /// Returns aggregate entity, block, and link counts produced by the staging build.
+    #[must_use]
+    pub const fn stats(&self) -> &IndexStats {
+        &self.stats
+    }
+
+    /// Returns the vault lifecycle epoch captured when this rebuild started.
+    #[must_use]
+    pub const fn vault_epoch(&self) -> u64 {
+        self.vault_epoch
+    }
+}
+
+impl Drop for BuiltIndexRebuild {
+    fn drop(&mut self) {
+        if !self.committed {
+            cleanup_sqlite_files(&self.staging_path);
+        }
+    }
+}
 
 impl VaultService {
     /// Creates a new directory inside the open vault after rejecting symlinked ancestors and
@@ -179,54 +313,48 @@ impl VaultService {
         })
     }
 
-    /// Rebuilds the disposable `SQLite` database completely in a staging file first and atomically
-    /// swaps it into place only after the rebuild succeeds, preserving the live index on failure.
+    /// Atomically replaces the live `SQLite` database with a finalized staging file and reopens it.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if rebuilding or atomically replacing the index fails.
-    pub fn rebuild_index(&mut self, registry: &CompiledRegistry) -> Result<IndexStats, CoreError> {
-        let database_path = self.index.database_path().to_path_buf();
-        let sequence = REBUILD_STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let staging_path = self
-            .root_directory
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(format!(
-                "rebuild-staging-{}-{sequence}.sqlite3",
-                process::id()
-            ));
-        cleanup_sqlite_files(&staging_path);
-
-        let mut staging_index = VaultIndex::open(staging_path.clone())?;
-        let stats = match staging_index.rebuild_from_vault_directory(&self.root_directory, registry)
-        {
-            Ok(stats) => stats,
-            Err(error) => {
-                drop(staging_index);
-                cleanup_sqlite_files(&staging_path);
-                return Err(error);
-            }
-        };
-        if let Err(error) = staging_index.finalize_for_rename() {
-            cleanup_sqlite_files(&staging_path);
-            return Err(error);
+    /// Returns [`CoreError`] when the target database path no longer matches or swapping fails.
+    pub(crate) fn swap_built_staging_index(
+        &mut self,
+        database_path: &Path,
+        staging_path: &Path,
+    ) -> Result<(), CoreError> {
+        if self.index.database_path() != database_path {
+            return Err(CoreError::StaleVaultEpoch);
         }
-
         let placeholder = VaultIndex::open_in_memory()?;
         let previous_index = std::mem::replace(&mut self.index, placeholder);
         drop(previous_index);
 
-        let _ = remove_sqlite_sidecar_files(&database_path);
-        if let Err(rename_error) = fs::rename(&staging_path, &database_path) {
-            cleanup_sqlite_files(&staging_path);
-            if let Ok(restored) = VaultIndex::open(database_path) {
+        let _ = remove_sqlite_sidecar_files(database_path);
+        if let Err(rename_error) = fs::rename(staging_path, database_path) {
+            cleanup_sqlite_files(staging_path);
+            if let Ok(restored) = VaultIndex::open(database_path.to_path_buf()) {
                 self.index = restored;
             }
             return Err(CoreError::Io(rename_error));
         }
 
-        self.index = VaultIndex::open(database_path)?;
-        Ok(stats)
+        self.index = VaultIndex::open(database_path.to_path_buf())?;
+        Ok(())
+    }
+
+    /// Incrementally synchronizes any files modified since the last index sync and returns fresh stats.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when scanning or updating the `SQLite` index fails.
+    pub(crate) fn sync_index_incremental(
+        &mut self,
+        registry: &CompiledRegistry,
+    ) -> Result<IndexStats, CoreError> {
+        self.index
+            .sync_from_vault_directory(&self.root_directory, registry)?;
+        self.index.get_stats()
     }
 
     /// Renames a folder in place inside the open vault, updating all indexed descendant `.nom` paths

@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use stratomicon_library::{encode_base64, mime_type_for_path};
+use stratomicon_library::mime_type_for_path;
 use stratomicon_plugin::{
     ActivePluginRuleset, ConfigTierPolicy, CorePluginLoadReport, CorePluginWhitelist,
-    PluginDescriptor, PluginError, PluginOrigin, PluginPermission, RulesetDeclSpec,
+    PluginDescriptor, PluginError, PluginOrigin, PluginPermission, PreparedWasmInvocation,
+    ResolvedPluginAsset, RulesetDeclSpec, WasmFileInput,
 };
 use stratomicon_ruleset::CompiledRegistry;
 
@@ -31,6 +33,45 @@ use crate::storage::files::{self, MAX_PLUGIN_ASSET_BYTES};
 
 /// Maximum structured log entries accepted from a single WASM command response.
 const MAX_WASM_LOG_ENTRIES_PER_CALL: usize = 32;
+
+/// Off-lock executable handle for a pre-validated plugin WASM ABI `v2` command invocation.
+pub struct PreparedCorePluginCommand {
+    command: String,
+    file_input: WasmFileInput,
+    invocation: PreparedWasmInvocation,
+    payload: JsonValue,
+    plugin_id: String,
+    vault_epoch: u64,
+}
+
+impl PreparedCorePluginCommand {
+    /// Returns the declared command name targeted by this invocation.
+    #[must_use]
+    pub fn command(&self) -> &str {
+        self.command.as_str()
+    }
+
+    /// Executes the pre-validated WASM command completely off-lock using ABI `v2` host file streaming.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when module loading, validation, fuel/memory caps, file streaming, or guest logic fail.
+    pub fn execute(&self) -> Result<JsonValue, CoreError> {
+        Ok(self.invocation.execute(&self.payload, &self.file_input)?)
+    }
+
+    /// Returns the canonical plugin identifier owning this invocation.
+    #[must_use]
+    pub fn plugin_id(&self) -> &str {
+        self.plugin_id.as_str()
+    }
+
+    /// Returns the vault lifecycle epoch captured when this command was prepared.
+    #[must_use]
+    pub const fn vault_epoch(&self) -> u64 {
+        self.vault_epoch
+    }
+}
 
 /// Compact active-plugin ruleset signature used to skip redundant ruleset recompilation on policy changes.
 #[derive(Eq, PartialEq)]
@@ -53,6 +94,39 @@ impl CoreApi {
         Ok(self
             .plugins
             .approved_host_permissions_for_active(plugin_id)?)
+    }
+
+    /// Applies validated `"configMutations"` and structured `"logs"` from an off-lock WASM command
+    /// response after verifying the vault lifecycle epoch and active plugin state still match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::StaleVaultEpoch`] when the vault changed mid-flight, or [`CoreError`]
+    /// when the plugin is no longer active or config mutations violate scope or quota bounds.
+    pub fn commit_plugin_command(
+        &mut self,
+        prepared: &PreparedCorePluginCommand,
+        response: &JsonValue,
+    ) -> Result<(), CoreError> {
+        if self.session.vault_epoch() != prepared.vault_epoch() {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        let plugin_id = prepared.plugin_id();
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::WasmExecute)?;
+        self.apply_wasm_config_mutations(plugin_id, response)?;
+        self.apply_wasm_log_entries(plugin_id, response);
+        self.record_log_lazy(
+            LogLevel::Debug,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugin.command.invoke",
+            None,
+            |fields| {
+                fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                fields.insert("command".to_owned(), prepared.command().to_owned());
+            },
+        );
+        Ok(())
     }
 
     /// Loads bundled Core plugins from `directory` into the active plugin registry.
@@ -114,11 +188,12 @@ impl CoreApi {
         Ok(report)
     }
 
-    /// Executes a declared plugin WASM command under the active trust policy and sandbox caps.
+    /// Executes a declared plugin WASM ABI `v2` command under the active trust policy and sandbox caps.
     ///
     /// When `payload` contains a `"relativePath"` string and the target plugin holds `file:read`
-    /// permission, the host reads the bounded vault file safely and injects `"fileBytesBase64"`
-    /// into the guest payload. When the plugin holds `config:read`, the host injects a read-only
+    /// permission, the host binds the validated regular vault file to the sandbox's ABI `v2`
+    /// `stratomicon_host::{file_size, read_file_slice}` streaming imports without copying or Base64
+    /// encoding file bytes into JSON. When the plugin holds `config:read`, the host injects a read-only
     /// `"config"` snapshot. When the guest returns `"configMutations"`, the host enforces
     /// `config:write` and applies validated changes atomically strictly to `ConfigScope::Plugin(plugin_id)`.
     /// Optional guest-emitted `"logs"` arrays are recorded under `PLUGIN:<plugin_id>`.
@@ -132,22 +207,9 @@ impl CoreApi {
         command: &str,
         payload: &JsonValue,
     ) -> Result<JsonValue, CoreError> {
-        let prepared_payload = self.prepare_plugin_command_payload(plugin_id, payload)?;
-        let response = self
-            .plugins
-            .invoke_command(plugin_id, command, &prepared_payload)?;
-        self.apply_wasm_config_mutations(plugin_id, &response)?;
-        self.apply_wasm_log_entries(plugin_id, &response);
-        self.record_log_lazy(
-            LogLevel::Debug,
-            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
-            "plugin.command.invoke",
-            None,
-            |fields| {
-                fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
-                fields.insert("command".to_owned(), command.to_owned());
-            },
-        );
+        let prepared = self.prepare_plugin_command(plugin_id, command, payload)?;
+        let response = prepared.execute()?;
+        self.commit_plugin_command(&prepared, &response)?;
         Ok(response)
     }
 
@@ -164,6 +226,31 @@ impl CoreApi {
         self.plugins.plugin_config_tier_policy(plugin_id, section)
     }
 
+    /// Validates trust policy, permissions, and optional vault file containment to produce an
+    /// off-lock [`PreparedCorePluginCommand`] handle without performing disk reads or WASM work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin, command, trust policy, permissions, or vault file path fail.
+    pub fn prepare_plugin_command(
+        &self,
+        plugin_id: &str,
+        command: &str,
+        payload: &JsonValue,
+    ) -> Result<PreparedCorePluginCommand, CoreError> {
+        let invocation = self.plugins.prepare_command(plugin_id, command)?;
+        let (prepared_payload, file_input) =
+            self.prepare_plugin_command_inputs(plugin_id, payload)?;
+        Ok(PreparedCorePluginCommand {
+            command: command.to_owned(),
+            file_input,
+            invocation,
+            payload: prepared_payload,
+            plugin_id: plugin_id.to_owned(),
+            vault_epoch: self.session.vault_epoch(),
+        })
+    }
+
     /// Reads a validated read-only plugin UI asset directly from a plugin directory or `.nomp` archive.
     ///
     /// # Errors
@@ -174,13 +261,26 @@ impl CoreApi {
         plugin_id: &str,
         asset_relative_path: &str,
     ) -> Result<(Vec<u8>, &'static str), CoreError> {
-        let bytes = self.plugins.read_plugin_asset(
-            plugin_id,
-            asset_relative_path,
-            MAX_PLUGIN_ASSET_BYTES,
-        )?;
-        let mime_type = mime_type_for_path(asset_relative_path);
+        let (resolved, mime_type) = self.resolve_plugin_asset(plugin_id, asset_relative_path)?;
+        let bytes = resolved.read_bytes(MAX_PLUGIN_ASSET_BYTES)?;
         Ok((bytes, mime_type))
+    }
+
+    /// Resolves a validated active plugin asset handle and MIME type for off-lock `ETag` and byte reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing or disabled, or the asset path is invalid.
+    pub fn resolve_plugin_asset(
+        &self,
+        plugin_id: &str,
+        asset_relative_path: &str,
+    ) -> Result<(ResolvedPluginAsset, &'static str), CoreError> {
+        let resolved = self
+            .plugins
+            .resolve_plugin_asset(plugin_id, asset_relative_path)?;
+        let mime_type = mime_type_for_path(asset_relative_path);
+        Ok((resolved, mime_type))
     }
 
     /// Verifies that `plugin_id` is active, declares `permission`, and has explicit hash-pinned
@@ -364,13 +464,13 @@ impl CoreApi {
     /// records a diagnostic `ERROR` under `PLUGIN` and falls back deterministically to compiling
     /// active verified Core plugin rulesets alone.
     pub(super) fn sync_active_rulesets_from_plugins(&mut self) {
-        let previous = self.rulesets.clone();
+        let previous = Arc::clone(&self.rulesets);
         let active_entries = match self.plugins.read_active_plugin_rulesets() {
             Ok(entries) => entries,
             Err(error) => {
                 self.record_ruleset_compile_failure(error.code(), error.public_message());
-                self.rulesets = CompiledRegistry::empty();
-                self.refresh_open_vault_index_if_rulesets_changed(&previous);
+                self.rulesets = Arc::new(CompiledRegistry::empty());
+                self.refresh_open_vault_index_if_rulesets_changed(previous.as_ref());
                 return;
             }
         };
@@ -378,7 +478,7 @@ impl CoreApi {
         match compile_active_ruleset_entries(&active_entries) {
             Ok(compiled) => {
                 let count = active_entries.len();
-                self.rulesets = compiled;
+                self.rulesets = Arc::new(compiled);
                 if count > 0 {
                     self.record_log_lazy(
                         LogLevel::Debug,
@@ -397,11 +497,13 @@ impl CoreApi {
                     .into_iter()
                     .filter(|entry| entry.origin == PluginOrigin::Core)
                     .collect();
-                self.rulesets = compile_active_ruleset_entries(&core_only)
-                    .unwrap_or_else(|_| CompiledRegistry::empty());
+                self.rulesets = Arc::new(
+                    compile_active_ruleset_entries(&core_only)
+                        .unwrap_or_else(|_| CompiledRegistry::empty()),
+                );
             }
         }
-        self.refresh_open_vault_index_if_rulesets_changed(&previous);
+        self.refresh_open_vault_index_if_rulesets_changed(previous.as_ref());
     }
 
     /// Synchronizes [`stratomicon_plugin::PluginTrustPolicy`] from `plugins` (`STRAT-CONFIG 0.8.0`).
@@ -571,15 +673,16 @@ impl CoreApi {
         Ok(())
     }
 
-    /// Enriches a command payload with host-read bounded file bytes (`file:read`) and a read-only
-    /// configuration snapshot (`config:read`) so WASM guests never access disk directly.
-    fn prepare_plugin_command_payload(
+    /// Enriches a command payload with a read-only configuration snapshot (`config:read`) and binds
+    /// an optional validated vault file path (`file:read`) for ABI `v2` host streaming without
+    /// reading file bytes on-lock.
+    fn prepare_plugin_command_inputs(
         &self,
         plugin_id: &str,
         payload: &JsonValue,
-    ) -> Result<JsonValue, CoreError> {
+    ) -> Result<(JsonValue, WasmFileInput), CoreError> {
         let Some(object) = payload.as_object() else {
-            return Ok(payload.clone());
+            return Ok((payload.clone(), WasmFileInput::None));
         };
         let mut enriched: JsonMap<String, JsonValue> = object.clone();
 
@@ -599,11 +702,8 @@ impl CoreApi {
         }
 
         let Some(relative_path) = object.get("relativePath").and_then(JsonValue::as_str) else {
-            return Ok(JsonValue::Object(enriched));
+            return Ok((JsonValue::Object(enriched), WasmFileInput::None));
         };
-        if object.contains_key("fileBytesBase64") || object.contains_key("bytesBase64") {
-            return Ok(JsonValue::Object(enriched));
-        }
         if !self
             .plugins
             .has_permission(plugin_id, PluginPermission::FileRead)
@@ -620,15 +720,10 @@ impl CoreApi {
             vault.root_directory(),
             &validated,
         )?;
-        let max_input = self.plugins.policy().sandbox_limits().max_input_bytes;
-        let max_raw_file = (max_input / 4) * 3;
-        let bytes = files::read_bounded_bytes(&absolute_path, max_raw_file)?;
-
-        enriched.insert(
-            "fileBytesBase64".to_owned(),
-            JsonValue::String(encode_base64(&bytes)),
-        );
-        Ok(JsonValue::Object(enriched))
+        Ok((
+            JsonValue::Object(enriched),
+            WasmFileInput::File(absolute_path),
+        ))
     }
 
     /// Records Core plugin verification summary and rejection diagnostics with zero allocs when disabled.
@@ -695,11 +790,11 @@ impl CoreApi {
 
     /// Re-indexes an open vault in place when active rulesets changed, logging index failures.
     fn refresh_open_vault_index_if_rulesets_changed(&mut self, previous: &CompiledRegistry) {
-        if *previous == self.rulesets {
+        if *previous == *self.rulesets {
             return;
         }
         let refresh_result = match self.vault.as_mut() {
-            Some(vault) => vault.refresh_index_for_ruleset_change(&self.rulesets),
+            Some(vault) => vault.refresh_index_for_ruleset_change(self.rulesets.as_ref()),
             None => return,
         };
         if let Err(error) = refresh_result {

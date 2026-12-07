@@ -25,6 +25,7 @@ import {
     isReservedShellEventTopic,
 } from "./plugin_sandbox.js";
 import {
+    appendPackageVersionQuery,
     canUseCoreBottomRibbon,
     createPluginLogApi,
     formatShellError,
@@ -318,6 +319,11 @@ export function createShellPluginManager(context) {
         state.activeRightViewsByPlugin.delete(pluginId);
         overlayController?.closeForOwner(pluginId);
         try {
+            handle.abortController?.abort();
+        } catch {
+            // Continue plugin disposal even if an abort listener throws.
+        }
+        try {
             runCleanup(handle.dispose);
         } catch {
             // Always run host-tracked teardown even when plugin dispose() throws.
@@ -366,10 +372,12 @@ export function createShellPluginManager(context) {
         const activeUiIds = new Set();
         const activeAnyIds = new Set();
         const hostPermKeysById = new Map();
+        const packageShaById = new Map();
         for (const plugin of pluginList) {
             if (shouldActivateUiPlugin(plugin)) {
                 activeUiIds.add(plugin.id);
                 hostPermKeysById.set(plugin.id, serializeHostPermissionsKey(plugin));
+                packageShaById.set(plugin.id, plugin.packageSha256 ?? null);
             }
             if (isPluginActive(plugin)) {
                 activeAnyIds.add(plugin.id);
@@ -383,7 +391,10 @@ export function createShellPluginManager(context) {
                 nextPermKey !== null &&
                 typeof handle.hostPermissionsKey === "string" &&
                 handle.hostPermissionsKey !== nextPermKey;
-            if (!activeUiIds.has(pluginId) || permissionsChanged) {
+            const nextPackageSha = packageShaById.get(pluginId) ?? null;
+            const packageChanged =
+                activeUiIds.has(pluginId) && (handle.packageSha256 ?? null) !== nextPackageSha;
+            if (!activeUiIds.has(pluginId) || permissionsChanged || packageChanged) {
                 removedAny = unloadPluginById(pluginId) || removedAny;
             }
         }
@@ -415,7 +426,8 @@ function attachPluginStylesheet(documentObject, transport, plugin) {
     if (typeof plugin.ui?.styles !== "string" || !documentObject.head) {
         return null;
     }
-    const styleUrl = transport?.resolvePluginAssetUrl?.(plugin.id, plugin.ui.styles) ?? null;
+    const rawStyleUrl = transport?.resolvePluginAssetUrl?.(plugin.id, plugin.ui.styles) ?? null;
+    const styleUrl = appendPackageVersionQuery(rawStyleUrl, plugin.packageSha256);
     if (!styleUrl) {
         return null;
     }
@@ -812,10 +824,11 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
     ) {
         return;
     }
-    const entryUrl =
+    const rawEntryUrl =
         typeof state.transport?.resolvePluginAssetUrl === "function"
             ? state.transport.resolvePluginAssetUrl(plugin.id, plugin.ui.entry)
             : null;
+    const entryUrl = appendPackageVersionQuery(rawEntryUrl, plugin.packageSha256);
     if (!entryUrl) {
         return;
     }
@@ -823,11 +836,21 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
     state.loadingPlugins.add(plugin.id);
     const styleLink = attachPluginStylesheet(documentObject, state.transport, plugin);
     const registrationDisposers = new Set();
+    const abortController = new AbortController();
+    const isStillEligible = () => {
+        const latest = state.pluginDescriptors.get(plugin.id);
+        return (
+            Boolean(latest) &&
+            shouldActivateUiPlugin(latest) &&
+            (latest.packageSha256 ?? null) === (plugin.packageSha256 ?? null)
+        );
+    };
     try {
         const loadedModule = /** @type {{ activate?: (context: ShellPluginContext) => Promise<{ dispose?: (() => void) | { dispose: () => void } } | null | undefined> | { dispose?: (() => void) | { dispose: () => void } } | null | undefined } | null} */ (
             await importPluginModule(entryUrl)
         );
-        if (!loadedModule || typeof loadedModule.activate !== "function") {
+        if (!isStillEligible() || !loadedModule || typeof loadedModule.activate !== "function") {
+            abortController.abort();
             removeStylesheetLink(styleLink);
             return;
         }
@@ -842,18 +865,33 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
             log: createPluginLogApi(scopedTransport, plugin.id),
             plugin,
             shell: createShellApiForPlugin(plugin, registrationDisposers),
+            signal: abortController.signal,
             systemFs: createScopedPluginSystemFsApi(state.transport, plugin),
             transport: scopedTransport,
         });
         const activated = await loadedModule.activate(pluginContext);
+        if (!isStillEligible()) {
+            abortController.abort();
+            try {
+                runCleanup(activated?.dispose ?? null);
+            } catch {
+                // Ensure host-tracked disposers still run on stale mid-load deactivation.
+            }
+            runAllTrackedDisposers(registrationDisposers);
+            removeStylesheetLink(styleLink);
+            return;
+        }
         state.loadedPlugins.set(plugin.id, {
+            abortController,
             dispose: activated?.dispose ?? null,
             hostPermissionsKey: serializeHostPermissionsKey(plugin),
             origin: plugin.origin ?? "external",
+            packageSha256: plugin.packageSha256 ?? null,
             registrationDisposers,
             styleLink,
         });
     } catch (error) {
+        abortController.abort();
         runAllTrackedDisposers(registrationDisposers);
         removeStylesheetLink(styleLink);
         setStatus(`Failed to load UI plugin ${plugin.id}: ${formatShellError(error)}`, "error");

@@ -909,3 +909,58 @@ test("reactive folder_renamed core events update file tree, active .nom path chi
         app.dispose();
     }
 });
+
+test("vault file tree reuses exact DOM nodes via O(1) active toggle and delegated listeners on entity switch", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({
+        includeBinaryFile: false,
+        includeRawTextFile: true,
+    });
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const documentList = documentObject.getElementById("document-list");
+        const welcomeBefore = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === WELCOME_ENTITY_ID);
+        const coreDocBefore = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
+        assert.ok(welcomeBefore && coreDocBefore);
+        assert.equal(welcomeBefore.classList.contains("tree-file-item-active"), true);
+        assert.equal(coreDocBefore.classList.contains("tree-file-item-active"), false);
+
+        // Clicking a sibling entity uses delegated click and updates active class without rebuilding tree DOM.
+        coreDocBefore.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const welcomeAfter = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === WELCOME_ENTITY_ID);
+        const coreDocAfter = documentList
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
+        assert.equal(welcomeAfter, welcomeBefore, "active switch must preserve exact welcome row DOM node");
+        assert.equal(coreDocAfter, coreDocBefore, "active switch must preserve exact target row DOM node");
+        assert.equal(welcomeAfter.classList.contains("tree-file-item-active"), false);
+        assert.equal(coreDocAfter.classList.contains("tree-file-item-active"), true);
+
+        // Delegated F2 keydown enters inline rename mode cleanly.
+        coreDocAfter.dispatchEvent({ key: "F2", type: "keydown" });
+        await flushMicrotasks();
+        const renameInput = documentList.querySelector(".tree-rename-input");
+        assert.ok(renameInput, "delegated F2 must enter inline file rename mode");
+    } finally {
+        app.dispose();
+    }
+});

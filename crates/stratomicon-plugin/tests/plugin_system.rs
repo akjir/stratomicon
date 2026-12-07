@@ -20,8 +20,8 @@ use stratomicon_plugin::{
     ExternalChangePolicy, FileClassifier, FileDispatchResult, MemoryAuthority, PluginError,
     PluginOrigin, PluginPermission, PluginRegistry, PluginStatus, PluginTrustPolicy, RiskLevel,
     SyncDecision, SyncFileState, SyncHookContext, SyncHookKind, SyncStrategy, WasmDependencyMode,
-    WasmEngine, WasmMode, WasmPluginInfo, WasmSandboxLimits, KNOWN_HANDLED_EXTENSIONS,
-    WASM_ABI_VERSION,
+    WasmEngine, WasmFileInput, WasmMode, WasmModuleCacheKey, WasmModuleLoader, WasmPluginInfo,
+    WasmSandboxLimits, KNOWN_HANDLED_EXTENSIONS, WASM_ABI_VERSION,
 };
 
 struct MockSyncWasmEngine;
@@ -29,9 +29,11 @@ struct MockSyncWasmEngine;
 impl WasmEngine for MockSyncWasmEngine {
     fn invoke_command(
         &self,
-        _module_bytes: &[u8],
+        _cache_key: &WasmModuleCacheKey,
+        _load_module_bytes: WasmModuleLoader<'_>,
         command: &str,
         _payload: &JsonValue,
+        _file_input: &WasmFileInput,
         _limits: &WasmSandboxLimits,
     ) -> Result<JsonValue, PluginError> {
         Ok(json!({ "mockCommand": command }))
@@ -39,7 +41,8 @@ impl WasmEngine for MockSyncWasmEngine {
 
     fn invoke_sync_hook(
         &self,
-        _module_bytes: &[u8],
+        _cache_key: &WasmModuleCacheKey,
+        _load_module_bytes: WasmModuleLoader<'_>,
         context: &SyncHookContext,
         _limits: &WasmSandboxLimits,
     ) -> Result<SyncDecision, PluginError> {
@@ -61,7 +64,8 @@ impl WasmEngine for MockSyncWasmEngine {
 
     fn plugin_info(
         &self,
-        _module_bytes: &[u8],
+        _cache_key: &WasmModuleCacheKey,
+        _load_module_bytes: WasmModuleLoader<'_>,
         _limits: &WasmSandboxLimits,
     ) -> Result<WasmPluginInfo, PluginError> {
         Ok(WasmPluginInfo {
@@ -405,10 +409,10 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         "trailer << /Root 1 0 R >>\n",
         "%%EOF\n"
     );
-    let byte_array: Vec<u8> = minimal_pdf.as_bytes().to_vec();
+    let file_input = WasmFileInput::Bytes(Arc::from(minimal_pdf.as_bytes()));
     let response = registry
-        .invoke_command("pdf", "inspect_pdf", &json!({ "bytes": byte_array }))
-        .expect("inspect_pdf command must succeed inside WASM sandbox");
+        .invoke_command_with_file("pdf", "inspect_pdf", &json!({}), &file_input)
+        .expect("inspect_pdf command must succeed inside WASM ABI v2 sandbox");
 
     assert_eq!(response["isValidPdf"], json!(true));
     assert_eq!(response["pdfVersion"], json!("1.6"));
@@ -416,9 +420,24 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
     assert_eq!(response["hasTrailer"], json!(true));
     assert_eq!(response["hasEofMarker"], json!(true));
     assert_eq!(response["byteLength"], json!(minimal_pdf.len()));
+    assert_eq!(registry.cached_wasm_module_count(), 1);
 
-    // Disabling WASM globally causes graceful degradation for the Core plugin too.
+    // Disabling a plugin evicts its compiled WASM module immediately.
+    registry
+        .set_plugin_enabled("pdf", false)
+        .expect("disabling pdf must succeed");
+    assert_eq!(registry.cached_wasm_module_count(), 0);
+    registry
+        .set_plugin_enabled("pdf", true)
+        .expect("re-enabling pdf must succeed");
+    let _ = registry
+        .invoke_command_with_file("pdf", "inspect_pdf", &json!({}), &file_input)
+        .expect("re-enabled pdf must recompile and execute");
+    assert_eq!(registry.cached_wasm_module_count(), 1);
+
+    // Disabling WASM globally clears cached modules and causes graceful degradation.
     registry.set_global_wasm_enabled(false);
+    assert_eq!(registry.cached_wasm_module_count(), 0);
     let dispatch = FileClassifier::classify(
         &registry,
         "docs/sample.pdf",
@@ -435,7 +454,7 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         }
     ));
     assert!(matches!(
-        registry.invoke_command("pdf", "inspect_pdf", &json!({ "bytes": byte_array })),
+        registry.invoke_command_with_file("pdf", "inspect_pdf", &json!({}), &file_input),
         Err(PluginError::WasmDisabled)
     ));
 
@@ -450,7 +469,7 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         .load_core_plugins_dir(&core_dir)
         .expect("core plugins must load");
     let fuel_error = fuel_registry
-        .invoke_command("pdf", "inspect_pdf", &json!({ "bytes": byte_array }))
+        .invoke_command_with_file("pdf", "inspect_pdf", &json!({}), &file_input)
         .expect_err("tight fuel budget must trap guest execution");
     assert!(matches!(
         fuel_error,

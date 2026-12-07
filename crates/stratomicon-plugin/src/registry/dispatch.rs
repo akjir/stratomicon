@@ -5,6 +5,7 @@
 //! declarative sync rules, and sandboxed WebAssembly invocation helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 
@@ -12,14 +13,16 @@ use crate::error::PluginError;
 use crate::manifest::types::{
     BlockHandlerSpec, EntityHandlerSpec, FileHandlerSpec, PluginOrigin, PluginPermission,
 };
-use crate::registry::types::{PluginDescriptor, RegisteredPlugin};
+use crate::registry::types::{
+    load_wasm_bytes_for_plan, PluginDescriptor, PreparedWasmInvocation, RegisteredPlugin,
+};
 use crate::routing::file::{self, FileHandlerCandidate, HandlerMatchRef, ResolvedFileHandler};
 use crate::routing::nom::{
     self, BlockHandlerMatchRef, EntityHandlerMatchRef, ResolvedBlockHandler, ResolvedEntityHandler,
 };
 use crate::security::{self, PluginLifecycleState, PluginTrustPolicy, WasmAccessState};
 use crate::sync_contract::{ResolvedSyncRules, SyncDecision, SyncHookContext, SyncRuleSpec};
-use crate::wasm_runtime::{WasmEngine, WasmPluginInfo};
+use crate::wasm_runtime::{WasmEngine, WasmFileInput, WasmModuleCacheKey, WasmPluginInfo};
 
 /// Returns a sorted deduplicated list of normalized non-`.nom` extensions declared by active plugins.
 #[must_use]
@@ -158,19 +161,41 @@ pub(crate) fn inspect_wasm_plugin_info(
     plugin_id: &str,
 ) -> Result<WasmPluginInfo, PluginError> {
     let entry = require_active_plugin(plugins, policy, plugin_id)?;
-    let wasm_bytes = require_executable_wasm_bytes(policy, entry)?;
-    engine.plugin_info(&wasm_bytes, policy.sandbox_limits())
+    let (cache_key, wasm_path) = require_executable_wasm_target(policy, entry)?;
+    let limits = policy.sandbox_limits();
+    let mut loader = || {
+        load_wasm_bytes_for_plan(
+            entry.inline_wasm_bytes.as_deref(),
+            &entry.package_source,
+            &wasm_path,
+            limits.max_module_bytes,
+        )
+    };
+    engine.plugin_info(&cache_key, &mut loader, limits)
 }
 
 /// Executes a declared WASM command on `plugin_id` under active trust policy and sandbox limits.
 pub(crate) fn invoke_command(
     plugins: &BTreeMap<String, RegisteredPlugin>,
     policy: &PluginTrustPolicy,
-    engine: &dyn WasmEngine,
+    engine: &Arc<dyn WasmEngine>,
     plugin_id: &str,
     command: &str,
     payload: &JsonValue,
+    file_input: &WasmFileInput,
 ) -> Result<JsonValue, PluginError> {
+    let prepared = prepare_command(plugins, policy, engine, plugin_id, command)?;
+    prepared.execute(payload, file_input)
+}
+
+/// Validates policy, permissions, and command membership and builds an off-lock [`PreparedWasmInvocation`].
+pub(crate) fn prepare_command(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    engine: &Arc<dyn WasmEngine>,
+    plugin_id: &str,
+    command: &str,
+) -> Result<PreparedWasmInvocation, PluginError> {
     let entry = require_active_plugin(plugins, policy, plugin_id)?;
     let wasm_spec = entry
         .manifest
@@ -185,8 +210,17 @@ pub(crate) fn invoke_command(
         return Err(PluginError::InvalidCommandName);
     }
 
-    let wasm_bytes = require_executable_wasm_bytes(policy, entry)?;
-    engine.invoke_command(&wasm_bytes, command, payload, policy.sandbox_limits())
+    let (cache_key, wasm_path) = require_executable_wasm_target(policy, entry)?;
+    Ok(PreparedWasmInvocation {
+        cache_key,
+        command: command.to_owned(),
+        engine: Arc::clone(engine),
+        inline_wasm_bytes: entry.inline_wasm_bytes.clone(),
+        limits: *policy.sandbox_limits(),
+        package_source: entry.package_source.clone(),
+        plugin_id: entry.manifest.id.clone(),
+        wasm_path,
+    })
 }
 
 /// Executes a declared programmatic sync hook on `plugin_id` under active trust policy and sandbox limits.
@@ -212,8 +246,17 @@ pub(crate) fn invoke_sync_hook(
         return Err(PluginError::InvalidCommandName);
     }
 
-    let wasm_bytes = require_executable_wasm_bytes(policy, entry)?;
-    engine.invoke_sync_hook(&wasm_bytes, context, policy.sandbox_limits())
+    let (cache_key, wasm_path) = require_executable_wasm_target(policy, entry)?;
+    let limits = policy.sandbox_limits();
+    let mut loader = || {
+        load_wasm_bytes_for_plan(
+            entry.inline_wasm_bytes.as_deref(),
+            &entry.package_source,
+            &wasm_path,
+            limits.max_module_bytes,
+        )
+    };
+    engine.invoke_sync_hook(&cache_key, &mut loader, context, limits)
 }
 
 /// Returns true when `entry` is currently active under the trust policy.
@@ -436,11 +479,11 @@ fn find_winning_file_handler<'a>(
     best_match
 }
 
-/// Enforces trust policy and loads validated `.wasm` binary bytes from directory or `.nomp` archive.
-fn require_executable_wasm_bytes(
+/// Enforces trust policy and builds a zero-I/O cache key + relative `.wasm` path for `entry`.
+fn require_executable_wasm_target(
     policy: &PluginTrustPolicy,
     entry: &RegisteredPlugin,
-) -> Result<Vec<u8>, PluginError> {
+) -> Result<(WasmModuleCacheKey, String), PluginError> {
     let access = evaluate_plugin_lifecycle(policy, entry).wasm_access;
     match access {
         WasmAccessState::Allowed => {}
@@ -455,26 +498,27 @@ fn require_executable_wasm_bytes(
         WasmAccessState::PendingApproval => return Err(PluginError::WasmApprovalRequired),
     }
 
-    if let Some(inline_bytes) = &entry.inline_wasm_bytes {
-        return Ok(inline_bytes.clone());
-    }
-
     let wasm_spec = entry
         .manifest
         .wasm
         .as_ref()
         .ok_or(PluginError::WasmNotDeclared)?;
-    let max_bytes = policy.sandbox_limits().max_module_bytes;
-    entry
-        .package_source
-        .read_file(&wasm_spec.path, max_bytes)
-        .map_err(|error| match error {
-            PluginError::AssetNotFound => PluginError::WasmArtifactMissing,
-            PluginError::AssetTooLarge { length, max_length } => {
-                PluginError::WasmModuleTooLarge { length, max_length }
-            }
-            other => other,
-        })
+
+    let cache_key = if let Some(inline_bytes) = &entry.inline_wasm_bytes {
+        WasmModuleCacheKey::from_inline(Some(&entry.manifest.id), inline_bytes)
+    } else if let Some(package_sha256) = &entry.package_sha256 {
+        WasmModuleCacheKey::from_package(&entry.manifest.id, package_sha256, &wasm_spec.path)
+    } else {
+        let fallback_bytes = load_wasm_bytes_for_plan(
+            None,
+            &entry.package_source,
+            &wasm_spec.path,
+            policy.sandbox_limits().max_module_bytes,
+        )?;
+        WasmModuleCacheKey::from_inline(Some(&entry.manifest.id), &fallback_bytes)
+    };
+
+    Ok((cache_key, wasm_spec.path.clone()))
 }
 
 /// Compares two matching `(plugin, block_handler, explicit_match)` candidates by `STRAT-PLUGIN-019` precedence.

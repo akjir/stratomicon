@@ -3,7 +3,7 @@
 
 //! Entity-blind `.nom` CRUD, schema introspection, folder lifecycle, and indexing on [`CoreBridge`].
 
-use stratomicon_core::{CoreApi, EntityFilter};
+use stratomicon_core::EntityFilter;
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::entities::{
@@ -221,15 +221,20 @@ impl CoreBridge {
         Ok(RenamedFolderDto::from(renamed))
     }
 
-    /// Deletes and rebuilds the disposable `SQLite` index from canonical `.nom` files.
+    /// Rebuilds the disposable `SQLite` index in a staging database off-lock and commits it atomically.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when no vault is open or rebuilding fails.
+    /// Returns [`CoreBridgeError`] when no vault is open, the vault switches mid-flight, or rebuilding fails.
     pub fn rebuild_index(&self) -> Result<IndexStatsDto, CoreBridgeError> {
+        let prepared = {
+            let core = self.lock_core()?;
+            core.prepare_index_rebuild()?
+        };
+        let built = prepared.build_staging()?;
         let stats = {
             let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, CoreApi::rebuild_index)?
+            core.with_mutation_source(self.source, |api| api.commit_index_rebuild(built))?
         };
         Ok(IndexStatsDto::from(stats))
     }

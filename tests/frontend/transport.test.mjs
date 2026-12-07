@@ -2928,3 +2928,57 @@ test("Transport adapters enforce parity for plugin-scoped file, sync-rules, conf
         );
     }
 });
+
+test("Transport adapters enforce parity for trimMemory and keep it blocked from plugin call()", async () => {
+    const trimReport = {
+        clearedWasmModules: 3,
+        trimmedIndex: true,
+    };
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command) {
+                if (command === "trim_memory") {
+                    return trimReport;
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init = {}) {
+            const parsedUrl = new URL(url);
+            if (parsedUrl.pathname === "/api/runtime/trim-memory" && init.method === "POST") {
+                return {
+                    ok: true,
+                    async json() {
+                        return trimReport;
+                    },
+                };
+            }
+            throw new Error(`Unexpected HTTP call: ${init.method} ${parsedUrl.pathname}`);
+        },
+    });
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        assert.deepEqual(await adapter.trimMemory(), trimReport);
+        await assert.rejects(
+            () => adapter.call("trim_memory", {}),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+    }
+
+    const malformedTauri = createTauriTransport({
+        core: {
+            async invoke() {
+                return { clearedWasmModules: -1, trimmedIndex: true };
+            },
+        },
+    });
+    await assert.rejects(
+        () => malformedTauri.trimMemory(),
+        (error) => error instanceof TransportError && error.code === "invalid_response"
+    );
+});

@@ -16,9 +16,10 @@ use std::sync::OnceLock;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{
-    HeaderName, HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ALLOW, AUTHORIZATION,
-    CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH, ORIGIN, VARY, WWW_AUTHENTICATE,
+    HeaderName, HeaderValue, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_HEADERS,
+    ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    IF_NONE_MATCH, ORIGIN, VARY, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -28,7 +29,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use stratomicon_library::{encode_hex_lower, sha256_bytes};
+use stratomicon_library::{encode_hex_lower, if_none_match_matches, sha256_bytes};
+use stratomicon_protocol::ConditionalBinaryResponse;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -237,26 +239,91 @@ pub(super) fn build_binary_response(
     let digest = sha256_bytes(&bytes);
     let prefix = digest.get(..ETAG_DIGEST_PREFIX_BYTES).unwrap_or(&digest);
     let etag = format!("\"{}\"", encode_hex_lower(prefix));
+    let raw_if_none_match = request_headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
 
-    if if_none_match_matches(request_headers, &etag) {
-        let mut not_modified = StatusCode::NOT_MODIFIED.into_response();
-        let headers = not_modified.headers_mut();
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        if let Ok(etag_value) = HeaderValue::from_str(&etag) {
-            headers.insert(ETAG, etag_value);
+    if if_none_match_matches(raw_if_none_match, &etag) {
+        return build_conditional_binary_response(ConditionalBinaryResponse::NotModified { etag });
+    }
+    build_conditional_binary_response(ConditionalBinaryResponse::Full {
+        body: bytes,
+        content_type,
+        etag,
+        supports_ranges: false,
+    })
+}
+
+/// Projects an off-lock [`ConditionalBinaryResponse`] into a `200`, `206`, `304`, or `416` HTTP response.
+#[must_use]
+pub(super) fn build_conditional_binary_response(outcome: ConditionalBinaryResponse) -> Response {
+    match outcome {
+        ConditionalBinaryResponse::NotModified { etag } => {
+            let mut not_modified = StatusCode::NOT_MODIFIED.into_response();
+            let headers = not_modified.headers_mut();
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if let Ok(etag_value) = HeaderValue::from_str(&etag) {
+                headers.insert(ETAG, etag_value);
+            }
+            not_modified
         }
-        return not_modified;
+        ConditionalBinaryResponse::RangeNotSatisfiable { total_size } => {
+            let mut unsatisfiable = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            let headers = unsatisfiable.headers_mut();
+            headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
+            if let Ok(range_value) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                headers.insert(CONTENT_RANGE, range_value);
+            }
+            unsatisfiable
+        }
+        ConditionalBinaryResponse::Partial {
+            body,
+            content_type,
+            end,
+            etag,
+            start,
+            total_size,
+        } => {
+            let content_length = body.len().to_string();
+            let mut response = (StatusCode::PARTIAL_CONTENT, body).into_response();
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if let Ok(range_value) =
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{total_size}"))
+            {
+                headers.insert(CONTENT_RANGE, range_value);
+            }
+            if let Ok(length_value) = HeaderValue::from_str(&content_length) {
+                headers.insert(CONTENT_LENGTH, length_value);
+            }
+            if let Ok(etag_value) = HeaderValue::from_str(&etag) {
+                headers.insert(ETAG, etag_value);
+            }
+            response
+        }
+        ConditionalBinaryResponse::Full {
+            body,
+            content_type,
+            etag,
+            supports_ranges,
+        } => {
+            let mut response = (StatusCode::OK, body).into_response();
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if supports_ranges {
+                headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            }
+            if let Ok(etag_value) = HeaderValue::from_str(&etag) {
+                headers.insert(ETAG, etag_value);
+            }
+            response
+        }
     }
-
-    let mut response = (StatusCode::OK, bytes).into_response();
-    let headers = response.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Ok(etag_value) = HeaderValue::from_str(&etag) {
-        headers.insert(ETAG, etag_value);
-    }
-    response
 }
 
 /// Emits a structured stderr debug log line when `STRATOMICON_LOG=debug` is set.
@@ -297,7 +364,9 @@ fn apply_loopback_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
     headers.insert(VARY, HeaderValue::from_static("Origin"));
     headers.insert(
         ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Mcp-Session-Id, ETag"),
+        HeaderValue::from_static(
+            "Mcp-Session-Id, ETag, Accept-Ranges, Content-Range, Content-Length",
+        ),
     );
     if let Some(allowed_origin) = origin {
         if let Ok(value) = HeaderValue::from_str(allowed_origin) {
@@ -493,24 +562,6 @@ async fn handle_static_index(
     Ok(build_binary_response(&headers, bytes, content_type))
 }
 
-/// Returns true when `If-None-Match` matches `current_etag` under RFC 9110 weak comparison.
-fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
-    let Some(raw_header) = headers
-        .get(IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    raw_header.split(',').any(|candidate| {
-        let trimmed = candidate.trim();
-        if trimmed == "*" {
-            return true;
-        }
-        let normalized = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-        normalized == current_etag
-    })
-}
-
 /// Returns true when the requested URI path requires bearer authentication if configured.
 fn is_auth_protected_path(path: &str) -> bool {
     path == "/mcp" || path == "/api" || path.starts_with("/api/")
@@ -562,7 +613,7 @@ async fn security_middleware(
         headers.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static(
-                "Authorization, Content-Type, Accept, If-None-Match, Last-Event-ID, Mcp-Session-Id, Mcp-Protocol-Version",
+                "Authorization, Content-Type, Accept, If-None-Match, Range, Last-Event-ID, Mcp-Session-Id, Mcp-Protocol-Version",
             ),
         );
         return preflight;

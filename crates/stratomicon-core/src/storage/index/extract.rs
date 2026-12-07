@@ -23,8 +23,9 @@ use crate::storage::fs_util::read_regular_file_bounded_utf8;
 
 use super::schema::{
     DiscoveredNomFile, FileStatSignature, PreparedBlockFieldRow, PreparedBlockRow,
-    PreparedEntityFieldRow, PreparedEntityRows, MAX_INDEXED_BLOCK_FIELDS_PER_FILE,
-    MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES,
+    PreparedEntityFieldRow, PreparedEntityRows, MAX_FTS_BODY_BYTES,
+    MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE,
+    MAX_INDEXED_VALUE_BYTES,
 };
 
 /// Borrowed schema context active on an entity, block, or sub-block during single-pass extraction.
@@ -155,12 +156,14 @@ pub(super) fn prepare_entity_rows(
         blocks.push(block_row);
     }
 
+    let fts_body_lower = build_fts_body_lower(&entity_fields, &blocks, &block_fields);
     PreparedEntityRows {
         block_count: i64::try_from(entity.blocks.len()).unwrap_or(i64::MAX),
         block_fields,
         blocks,
         directive: entity.directive.clone(),
         entity_fields,
+        fts_body_lower,
         id: entity.id.clone(),
         links,
         modified: entity.modified.to_string(),
@@ -168,6 +171,44 @@ pub(super) fn prepare_entity_rows(
         stat,
         title_plain: relative_path.title().to_owned(),
     }
+}
+
+/// Appends one bounded lowercased fragment to `fts_buffer` separated by a newline so distinct
+/// fields or blocks never match across boundaries in trigram `FTS5` search.
+fn append_fts_fragment(fts_buffer: &mut String, fragment: &str) {
+    let trimmed = fragment.trim();
+    if trimmed.is_empty() || fts_buffer.len() >= MAX_FTS_BODY_BYTES {
+        return;
+    }
+    if !fts_buffer.is_empty() {
+        if fts_buffer.len().saturating_add(1) >= MAX_FTS_BODY_BYTES {
+            return;
+        }
+        fts_buffer.push('\n');
+    }
+    let remaining = MAX_FTS_BODY_BYTES.saturating_sub(fts_buffer.len());
+    let lowered = trimmed.to_lowercase();
+    fts_buffer.push_str(truncate_utf8(&lowered, remaining));
+}
+
+/// Builds the bounded lowercased `entity_search_fts.body_text` document matching all field and block text.
+fn build_fts_body_lower(
+    entity_fields: &[PreparedEntityFieldRow],
+    blocks: &[PreparedBlockRow],
+    block_fields: &[PreparedBlockFieldRow],
+) -> String {
+    let mut fts_buffer = String::new();
+    for field in entity_fields {
+        append_fts_fragment(&mut fts_buffer, &field.value_plain);
+    }
+    for block in blocks {
+        append_fts_fragment(&mut fts_buffer, &block.plain_text);
+    }
+    for field in block_fields {
+        append_fts_fragment(&mut fts_buffer, &field.field_name);
+        append_fts_fragment(&mut fts_buffer, &field.value_plain);
+    }
+    fts_buffer
 }
 
 /// Appends one trimmed plain-text fragment to `plain_buffer` separated by a single ASCII space.

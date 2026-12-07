@@ -40,7 +40,7 @@ pub use crate::package::{
 };
 pub use crate::registry::{
     ActiveCoreVaultSeed, ActivePluginRuleset, PluginDescriptor, PluginRegistry,
-    StagedExternalPlugins, MAX_REGISTERED_PLUGINS,
+    PreparedWasmInvocation, ResolvedPluginAsset, StagedExternalPlugins, MAX_REGISTERED_PLUGINS,
 };
 pub use crate::routing::classifier::{
     detect_binary_label, extension_to_config_key, extract_lowercase_extension, has_nom_extension,
@@ -52,15 +52,17 @@ pub use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 pub use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
 pub use crate::security::{
     classify_risk, classify_risk_metadata, PluginLifecycleState, PluginStatus, PluginTrustPolicy,
-    RiskLevel, WasmAccessState, WasmSandboxLimits,
+    RiskLevel, WasmAccessState, WasmSandboxLimits, DEFAULT_WASM_MAX_FILE_READ_BYTES,
 };
 pub use crate::sync_contract::{
     ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, ResolvedSyncRules,
     SyncDecision, SyncFileState, SyncHookContext, SyncHookKind, SyncRuleSpec, SyncStrategy,
 };
 pub use crate::wasm_runtime::{
-    default_wasm_engine, NoopWasmEngine, WasmEngine, WasmInvocationRequest, WasmInvocationResponse,
-    WasmPluginInfo, WASM_ABI_VERSION,
+    default_wasm_engine, NoopWasmEngine, WasmEngine, WasmFileInput, WasmInvocationRequest,
+    WasmInvocationResponse, WasmModuleCacheKey, WasmModuleLoader, WasmPluginInfo,
+    DEFAULT_MAX_CACHED_WASM_MODULES, HOST_FILE_SIZE_IMPORT, HOST_IMPORT_MODULE,
+    HOST_READ_FILE_SLICE_IMPORT, MAX_WASM_FILE_SLICE_BYTES, WASM_ABI_VERSION,
 };
 
 #[cfg(feature = "wasm-runtime")]

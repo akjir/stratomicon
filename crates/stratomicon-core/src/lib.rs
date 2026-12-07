@@ -38,19 +38,22 @@ mod runtime;
 mod storage;
 
 pub use serde_json::Value as JsonValue;
-pub use stratomicon_library::{NomBaseError, NomBaseErrorCode, NomUtcTimestamp};
+pub use stratomicon_library::{
+    if_none_match_matches, parse_single_byte_range, ByteRangeResult, NomBaseError,
+    NomBaseErrorCode, NomUtcTimestamp, MAX_HTTP_RANGE_CHUNK_BYTES,
+};
 pub use stratomicon_plugin::{
     ActiveCoreVaultSeed, ActivePluginRuleset, BlockHandlerSpec, ConfigSectionSpec,
     ConfigTierPolicy, ConflictResolutionPolicy, CorePluginLoadReport, CorePluginWhitelist,
     CorePluginWhitelistEntry, EntityHandlerSpec, ExternalChangePolicy, FileDispatchResult,
     FileHandlerMode, FileHandlerSpec, MemoryAuthority, PluginDescriptor, PluginError, PluginOrigin,
     PluginPackageFormat, PluginPermission, PluginStatus, RejectedCorePlugin, ResolvedBlockHandler,
-    ResolvedEntityHandler, ResolvedSyncRules, RiskLevel, RulesetDeclSpec, SyncRuleSpec,
-    SyncStrategy, UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec, VaultSeedSpec, WasmDependencyMode,
-    WasmMode, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS,
+    ResolvedEntityHandler, ResolvedPluginAsset, ResolvedSyncRules, RiskLevel, RulesetDeclSpec,
+    SyncRuleSpec, SyncStrategy, UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec, VaultSeedSpec,
+    WasmDependencyMode, WasmMode, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS,
     MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS,
     MAX_MANIFEST_VAULT_SEEDS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
-    PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION,
+    PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION, WASM_ABI_VERSION,
 };
 pub use stratomicon_ruleset::{
     ArgSlotKind, ArgSlotRule, BlockRefBound, BlockRule, BlocksMode, CompileError, CompileErrorCode,
@@ -64,6 +67,9 @@ pub use stratomicon_ruleset::{
     RULESET_SPEC_VERSION,
 };
 
+pub use crate::api::files::ResolvedVaultFileHandle;
+pub use crate::api::plugins::PreparedCorePluginCommand;
+pub use crate::api::vault::MemoryTrimReport;
 pub use crate::api::{CoreApi, RuntimeStatus};
 pub use crate::config::{
     config_value_to_json, json_to_config_value, ConfigDocument, ConfigScope, ConfigSnapshot,
@@ -91,12 +97,13 @@ pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
 pub use crate::storage::files::{
     DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
     OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
+    MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
 };
 pub use crate::storage::index::{
     EntityFilter, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
     MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
 };
 pub use crate::storage::vault::{
-    VaultEntry, VaultMutationResult, VaultRegistrySnapshot, VaultSnapshot, MAX_KNOWN_VAULTS,
-    MAX_VAULT_NAME_BYTES,
+    BuiltIndexRebuild, PreparedIndexRebuild, VaultEntry, VaultMutationResult,
+    VaultRegistrySnapshot, VaultSnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,
 };

@@ -69,6 +69,11 @@ interface IndexStats {
     linkCount: number;
 }
 
+interface MemoryTrimReport {
+    clearedWasmModules: number;
+    trimmedIndex: boolean;
+}
+
 /** Runtime status snapshot DTO returned across Tauri IPC and HTTP. */
 interface RuntimeStatus {
     applicationName: string;
@@ -1270,6 +1275,7 @@ interface StratomiconTransport {
         handler: (event: ExternalFileDropTransportEvent) => void
     ) => () => void;
     toggleMaximizeWindow: () => Promise<WindowState>;
+    trimMemory?: () => Promise<MemoryTrimReport>;
     validateRawNom: (
         rawSource: string,
         relativePath?: string | null
@@ -1914,6 +1920,7 @@ interface ShellPluginContext {
     log: Readonly<PluginLogApi>;
     plugin: PluginDescriptor;
     shell: ShellPluginApi;
+    readonly signal: AbortSignal;
     systemFs?: Readonly<SystemFsHostApi>;
     transport: Readonly<ScopedPluginTransport>;
 }
@@ -1978,9 +1985,11 @@ interface ShellViewportEntry {
 
 /** Loaded UI plugin runtime handle stored in `ShellHostState.loadedPlugins`. */
 interface ShellLoadedPluginHandle {
+    abortController?: AbortController;
     dispose: (() => void) | { dispose: () => void } | null;
     hostPermissionsKey?: string;
     origin: string;
+    packageSha256?: string | null;
     registrationDisposers?: Set<() => void>;
     styleLink: HTMLLinkElement | null;
 }

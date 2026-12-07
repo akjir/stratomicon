@@ -74,12 +74,18 @@ pub fn try_run() -> Result<(), tauri::Error> {
                     .get("if-none-match")
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
+                let range_header = request
+                    .headers()
+                    .get("range")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
                 tauri::async_runtime::spawn_blocking(move || {
                     let response = build_plugin_protocol_http_response(
                         &state,
                         &uri_path,
                         origin_header.as_deref(),
                         if_none_match.as_deref(),
+                        range_header.as_deref(),
                     );
                     responder.respond(response);
                 });

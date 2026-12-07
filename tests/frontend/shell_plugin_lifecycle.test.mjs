@@ -612,3 +612,154 @@ test("Allow external plugins shows path, gates enablement behind security warnin
         app.dispose();
     }
 });
+
+test("shell host provides AbortSignal, hash-scoped plugin URLs, lazy handler-only activation, and idle visibilitychange trimMemory", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    doc.visibilityState = "visible";
+
+    const importedUrls = [];
+    const capturedSignals = [];
+    let trimMemoryCalls = 0;
+    let gadgetEnabled = true;
+    let gadgetHash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    const buildPlugins = () => [
+        {
+            active: gadgetEnabled,
+            blockHandlers: [],
+            description: "Hash-versioned core gadget.",
+            enabled: gadgetEnabled,
+            entityHandlers: [],
+            fileHandlers: [],
+            id: "core-gadget",
+            name: "Core gadget",
+            origin: "core",
+            packageSha256: gadgetHash,
+            permissions: [],
+            required: false,
+            riskLevel: "low",
+            status: gadgetEnabled ? "active" : "disabled",
+            ui: { entry: "ui/gadget.js", styles: "ui/gadget.css", tagName: null },
+            uiSlots: [{ id: "gadget-status", region: "status_bar", title: "Gadget" }],
+            version: "0.1.0",
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+        {
+            active: true,
+            blockHandlers: [],
+            description: "Lazy entity-handler-only plugin.",
+            enabled: true,
+            entityHandlers: [{ directives: ["custom_entity"], mode: "view", priority: 100 }],
+            fileHandlers: [],
+            id: "lazy-entity-plugin",
+            name: "Lazy entity plugin",
+            origin: "core",
+            packageSha256: "9999888877776666555544443333222211110000aaaabbbbccccddddeeeeffff",
+            permissions: [],
+            required: false,
+            riskLevel: "low",
+            status: "active",
+            ui: { entry: "ui/entity.js", styles: "ui/entity.css", tagName: "stratomicon-custom-entity" },
+            uiSlots: [],
+            version: "0.1.0",
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+    ];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return buildPlugins();
+        },
+        async setPluginEnabled(pluginId, enabled) {
+            if (pluginId === "core-gadget") {
+                gadgetEnabled = Boolean(enabled);
+                if (gadgetEnabled) {
+                    gadgetHash = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff";
+                }
+            }
+            return buildPlugins().find((entry) => entry.id === pluginId);
+        },
+        async trimMemory() {
+            trimMemoryCalls += 1;
+            return { clearedWasmModules: 1, trimmedIndex: true };
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        idleMemoryTrimDelayMs: 25,
+        async importPluginModule(url) {
+            importedUrls.push(url);
+            if (url.startsWith("mock-plugin://core-gadget/ui/gadget.js")) {
+                return {
+                    activate(context) {
+                        capturedSignals.push(context.signal);
+                        return { dispose() {} };
+                    },
+                };
+            }
+            return {};
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Hash-scoped entry and style URLs; lazy entity-handler plugin stays unimported on startup.
+        assert.deepEqual(importedUrls, ["mock-plugin://core-gadget/ui/gadget.js?v=abcdef012345"]);
+        const styleLink = doc.head.querySelector('[data-plugin-style="core-gadget"]');
+        assert.ok(styleLink, "core-gadget stylesheet link must be mounted");
+        assert.equal(
+            styleLink.getAttribute("href"),
+            "mock-plugin://core-gadget/ui/gadget.css?v=abcdef012345"
+        );
+        assert.equal(doc.head.querySelector('[data-plugin-style="lazy-entity-plugin"]'), null);
+        assert.equal(capturedSignals.length, 1);
+        assert.ok(capturedSignals[0] instanceof AbortSignal);
+        assert.equal(capturedSignals[0].aborted, false);
+
+        // Disabling plugin aborts context.signal; re-enabling with new hash loads updated ?v= URL.
+        doc.getElementById("ribbon-settings-button").dispatchEvent({ type: "click" });
+        doc.getElementById("settings-tab-plugins").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const pluginsPane = doc.getElementById("plugins-list-container");
+        pluginsPane
+            .querySelector('[data-plugin-id="core-gadget"]')
+            .querySelector('[data-action="toggle-plugin-enabled"]')
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(capturedSignals[0].aborted, true, "unloading plugin must abort context.signal");
+
+        pluginsPane
+            .querySelector('[data-plugin-id="core-gadget"]')
+            .querySelector('[data-action="toggle-plugin-enabled"]')
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(importedUrls.length, 2);
+        assert.equal(importedUrls[1], "mock-plugin://core-gadget/ui/gadget.js?v=111122223333");
+        assert.equal(capturedSignals.length, 2);
+        assert.equal(capturedSignals[1].aborted, false);
+
+        // Returning to visible before debounce cancels trimMemory; staying hidden triggers it once.
+        doc.visibilityState = "hidden";
+        doc.dispatchEvent({ type: "visibilitychange" });
+        doc.visibilityState = "visible";
+        doc.dispatchEvent({ type: "visibilitychange" });
+        await new Promise((resolve) => setTimeout(resolve, 45));
+        assert.equal(trimMemoryCalls, 0, "returning visible must cancel pending idle trimMemory");
+
+        doc.visibilityState = "hidden";
+        doc.dispatchEvent({ type: "visibilitychange" });
+        await new Promise((resolve) => setTimeout(resolve, 55));
+        assert.equal(trimMemoryCalls, 1, "staying hidden past debounce must call trimMemory once");
+    } finally {
+        app.dispose();
+    }
+});

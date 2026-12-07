@@ -65,6 +65,7 @@ struct VaultIdOnlyBody {
 pub(super) fn router() -> Router<ServerState> {
     Router::new()
         .route("/api/runtime/status", get(handle_get_runtime_status))
+        .route("/api/runtime/trim-memory", post(handle_trim_memory))
         .route("/api/runtime/vault-path", post(handle_set_vault_path))
         .route("/api/server/status", get(handle_get_server_status))
         .route("/api/server/start", post(handle_server_control_unavailable))
@@ -222,4 +223,11 @@ async fn handle_set_vault_path(
     let status = run_blocking(move || state.set_vault_path(&payload.raw_path)).await?;
     super::log_debug("transport", "Handled POST /api/runtime/vault-path.");
     Ok(Json(status).into_response())
+}
+
+/// Handles `POST /api/runtime/trim-memory`.
+async fn handle_trim_memory(State(state): State<ServerState>) -> Result<Response, ServerError> {
+    let report = run_blocking(move || Ok(state.core().trim_memory()?)).await?;
+    super::log_debug("transport", "Handled POST /api/runtime/trim-memory.");
+    Ok(Json(report).into_response())
 }

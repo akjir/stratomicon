@@ -25,7 +25,11 @@ const LEVEL_RANK = new Map([
     ["crash", 4],
 ]);
 
+const DEFAULT_VIRTUAL_VIEWPORT_PX = 600;
+const LOG_ROW_STRIDE_PX = 24;
 const SCROLL_END_PROXIMITY_PX = 24;
+const VIRTUAL_OVERSCAN_ROWS = 16;
+const VIRTUAL_WINDOW_THRESHOLD = 80;
 
 const VIEWER_LEVEL_OPTIONS = Object.freeze([
     ["debug", "Debug"],
@@ -60,7 +64,10 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
 /**
  * @typedef {{
  *   autoFollow: boolean,
+ *   filteredLines: Array<LogLineEntry>,
  *   knownPluginIds: Set<string>,
+ *   lastPillsSignature: string,
+ *   lastVirtualRange: { endIndex: number, startIndex: number, totalCount: number } | null,
  *   minimumLevel: string,
  *   searchText: string,
  *   selectedPlugins: Set<string>,
@@ -184,7 +191,10 @@ export function createLogViewerController(options) {
     /** @type {LogViewerState} */
     const viewerState = {
         autoFollow: true,
+        filteredLines: [],
         knownPluginIds: new Set(),
+        lastPillsSignature: "",
+        lastVirtualRange: null,
         minimumLevel: "debug",
         searchText: "",
         selectedPlugins: new Set(),
@@ -241,9 +251,11 @@ export function createLogViewerController(options) {
         viewerState.viewportElements = elements;
         viewerState.viewportMounted = true;
         viewerState.autoFollow = true;
+        viewerState.lastPillsSignature = "";
+        viewerState.lastVirtualRange = null;
 
         bindViewerToolbarListeners(disposers, elements, viewerState, options);
-        bindViewerFilterListeners(disposers, elements, viewerState, render);
+        bindViewerFilterListeners(disposers, options.documentObject, elements, viewerState, render);
 
         render();
         options.onMounted();
@@ -252,6 +264,9 @@ export function createLogViewerController(options) {
             options.onUnmounted();
             viewerState.viewportMounted = false;
             viewerState.viewportElements = null;
+            viewerState.filteredLines = [];
+            viewerState.lastPillsSignature = "";
+            viewerState.lastVirtualRange = null;
             disposeListenerList(disposers);
         };
     };
@@ -369,13 +384,14 @@ export function toggleSetEntry(targetSet, value) {
 }
 
 /**
- * Binds filter input, select, bulk-pill, and console auto-follow scroll listeners.
+ * Binds filter input, select, bulk-pill, and console auto-follow / virtual scroll listeners.
  * @param {Array<() => void>} disposers Disposer collection.
+ * @param {Document} documentObject DOM factory.
  * @param {LogViewerElements} elements Mounted log viewer elements.
  * @param {LogViewerState} viewerState Mutable viewer filter and scroll state.
  * @param {() => void} render Re-render callback.
  */
-function bindViewerFilterListeners(disposers, elements, viewerState, render) {
+function bindViewerFilterListeners(disposers, documentObject, elements, viewerState, render) {
     registerDomListener(disposers, elements.levelSelect, "change", () => {
         viewerState.minimumLevel = elements.levelSelect.value || "debug";
         render();
@@ -401,11 +417,16 @@ function bindViewerFilterListeners(disposers, elements, viewerState, render) {
         render();
     });
     registerDomListener(disposers, elements.consoleBody, "scroll", () => {
-        const distanceFromEnd =
-            elements.consoleBody.scrollHeight -
-            elements.consoleBody.scrollTop -
-            elements.consoleBody.clientHeight;
+        const totalHeight =
+            viewerState.filteredLines.length > VIRTUAL_WINDOW_THRESHOLD
+                ? viewerState.filteredLines.length * LOG_ROW_STRIDE_PX
+                : elements.consoleBody.scrollHeight;
+        const viewportHeight = resolveConsoleViewportHeight(elements.consoleBody);
+        const distanceFromEnd = totalHeight - elements.consoleBody.scrollTop - viewportHeight;
         viewerState.autoFollow = distanceFromEnd <= SCROLL_END_PROXIMITY_PX;
+        if (viewerState.filteredLines.length > VIRTUAL_WINDOW_THRESHOLD) {
+            renderVirtualizedConsoleWindow(documentObject, elements, viewerState, false);
+        }
     });
 }
 
@@ -414,7 +435,7 @@ function bindViewerFilterListeners(disposers, elements, viewerState, render) {
  * @param {Array<() => void>} disposers Disposer collection.
  * @param {LogViewerElements} elements Mounted log viewer elements.
  * @param {LogViewerState} viewerState Mutable viewer state.
- * @param {{ getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onRefresh: () => void, shell: ShellPluginApi }} options Toolbar dependencies.
+ * @param {{ documentObject: Document, getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onRefresh: () => void, shell: ShellPluginApi }} options Toolbar dependencies.
  */
 function bindViewerToolbarListeners(disposers, elements, viewerState, options) {
     registerDomListener(disposers, elements.refreshButton, "click", () => {
@@ -444,7 +465,14 @@ function bindViewerToolbarListeners(disposers, elements, viewerState, options) {
     });
     registerDomListener(disposers, elements.scrollBottomButton, "click", () => {
         viewerState.autoFollow = true;
-        elements.consoleBody.scrollTop = elements.consoleBody.scrollHeight;
+        if (viewerState.filteredLines.length > VIRTUAL_WINDOW_THRESHOLD) {
+            const totalHeight = viewerState.filteredLines.length * LOG_ROW_STRIDE_PX;
+            const viewportHeight = resolveConsoleViewportHeight(elements.consoleBody);
+            elements.consoleBody.scrollTop = Math.max(0, totalHeight - viewportHeight);
+            renderVirtualizedConsoleWindow(options.documentObject, elements, viewerState, true);
+        } else {
+            elements.consoleBody.scrollTop = elements.consoleBody.scrollHeight;
+        }
     });
     registerDomListener(disposers, elements.clearButton, "click", () => {
         void options.onClearLogs();
@@ -741,16 +769,19 @@ function registerDomListener(disposers, target, eventName, handler) {
 }
 
 /**
- * Renders filtered log rows into the console container and preserves auto-follow scroll.
+ * Renders filtered log rows into the console container using fixed-height row virtualization
+ * above `VIRTUAL_WINDOW_THRESHOLD` rows while preserving auto-follow scroll.
  * @param {Document} documentObject DOM factory.
  * @param {LogViewerElements} elements Mounted viewer elements.
- * @param {LogViewerState} viewerState Viewer scroll state.
+ * @param {LogViewerState} viewerState Viewer scroll and virtualization state.
  * @param {{ lines?: Array<LogLineEntry> } | null | undefined} snapshot Latest log snapshot.
  * @param {Array<LogLineEntry>} filteredLines Filtered log line entries.
  */
 function renderConsoleLines(documentObject, elements, viewerState, snapshot, filteredLines) {
+    viewerState.filteredLines = filteredLines;
     const totalLines = snapshot?.lines?.length ?? 0;
     if (filteredLines.length === 0) {
+        viewerState.lastVirtualRange = null;
         const empty = documentObject.createElement("div");
         empty.className = "log-console-empty";
         empty.textContent =
@@ -761,6 +792,17 @@ function renderConsoleLines(documentObject, elements, viewerState, snapshot, fil
         return;
     }
 
+    if (filteredLines.length > VIRTUAL_WINDOW_THRESHOLD) {
+        if (viewerState.autoFollow) {
+            const totalHeight = filteredLines.length * LOG_ROW_STRIDE_PX;
+            const viewportHeight = resolveConsoleViewportHeight(elements.consoleBody);
+            elements.consoleBody.scrollTop = Math.max(0, totalHeight - viewportHeight);
+        }
+        renderVirtualizedConsoleWindow(documentObject, elements, viewerState, true);
+        return;
+    }
+
+    viewerState.lastVirtualRange = null;
     const fragment = documentObject.createDocumentFragment();
     for (const entry of filteredLines) {
         const row = documentObject.createElement("div");
@@ -776,13 +818,22 @@ function renderConsoleLines(documentObject, elements, viewerState, snapshot, fil
 }
 
 /**
- * Re-renders subsystem and plugin source filter pill rows.
+ * Re-renders subsystem and plugin source filter pill rows only when known sources or selections change.
  * @param {Document} documentObject DOM factory.
  * @param {LogViewerElements} elements Mounted viewer elements.
  * @param {LogViewerState} viewerState Viewer source filter state.
  * @param {() => void} render Re-render callback.
  */
 function renderFilterPills(documentObject, elements, viewerState, render) {
+    const sortedPlugins = [...viewerState.knownPluginIds].sort((left, right) =>
+        left.localeCompare(right)
+    );
+    const pillsSignature = buildFilterPillsSignature(viewerState, sortedPlugins);
+    if (pillsSignature === viewerState.lastPillsSignature) {
+        return;
+    }
+    viewerState.lastPillsSignature = pillsSignature;
+
     renderTogglePillRow(
         documentObject,
         elements.subsystemPills,
@@ -794,9 +845,6 @@ function renderFilterPills(documentObject, elements, viewerState, render) {
         }
     );
 
-    const sortedPlugins = [...viewerState.knownPluginIds].sort((left, right) =>
-        left.localeCompare(right)
-    );
     if (sortedPlugins.length === 0) {
         const note = documentObject.createElement("span");
         note.className = "muted-note log-empty-plugin-note";
@@ -814,4 +862,80 @@ function renderFilterPills(documentObject, elements, viewerState, render) {
             render();
         }
     );
+}
+
+/**
+ * Computes a deterministic signature for filter pill state so redundant DOM rebuilds are skipped.
+ * @param {LogViewerState} viewerState Active viewer filter state.
+ * @param {Array<string>} sortedPlugins Sorted known plugin identifiers.
+ * @returns {string}
+ */
+function buildFilterPillsSignature(viewerState, sortedPlugins) {
+    const subsystems = [...viewerState.selectedSubsystems].sort().join(",");
+    const plugins = [...viewerState.selectedPlugins].sort().join(",");
+    return `${subsystems}|${sortedPlugins.join(",")}|${plugins}`;
+}
+
+/**
+ * Renders only the visible slice + overscan of `viewerState.filteredLines` bounded by spacer elements.
+ * @param {Document} documentObject DOM factory.
+ * @param {LogViewerElements} elements Mounted viewer elements.
+ * @param {LogViewerState} viewerState Viewer virtualization state.
+ * @param {boolean} forceRender True when line contents changed even if slice bounds match.
+ */
+function renderVirtualizedConsoleWindow(documentObject, elements, viewerState, forceRender) {
+    const lines = viewerState.filteredLines;
+    const totalCount = lines.length;
+    const viewportHeight = resolveConsoleViewportHeight(elements.consoleBody);
+    const scrollTop = Math.max(0, Number(elements.consoleBody.scrollTop) || 0);
+    const firstVisible = Math.floor(scrollTop / LOG_ROW_STRIDE_PX);
+    const visibleCount = Math.max(1, Math.ceil(viewportHeight / LOG_ROW_STRIDE_PX));
+    const startIndex = Math.max(0, firstVisible - VIRTUAL_OVERSCAN_ROWS);
+    const endIndex = Math.min(totalCount, firstVisible + visibleCount + VIRTUAL_OVERSCAN_ROWS);
+
+    const previous = viewerState.lastVirtualRange;
+    if (
+        !forceRender &&
+        previous !== null &&
+        previous.startIndex === startIndex &&
+        previous.endIndex === endIndex &&
+        previous.totalCount === totalCount
+    ) {
+        return;
+    }
+    viewerState.lastVirtualRange = { endIndex, startIndex, totalCount };
+
+    const fragment = documentObject.createDocumentFragment();
+    if (startIndex > 0) {
+        const topSpacer = documentObject.createElement("div");
+        topSpacer.className = "log-console-spacer";
+        topSpacer.setAttribute("aria-hidden", "true");
+        topSpacer.style.height = `${startIndex * LOG_ROW_STRIDE_PX}px`;
+        fragment.appendChild(topSpacer);
+    }
+    for (let index = startIndex; index < endIndex; index += 1) {
+        const entry = lines[index];
+        const row = documentObject.createElement("div");
+        row.className = classifyRowClassName(entry);
+        row.textContent = entry.text;
+        fragment.appendChild(row);
+    }
+    if (endIndex < totalCount) {
+        const bottomSpacer = documentObject.createElement("div");
+        bottomSpacer.className = "log-console-spacer";
+        bottomSpacer.setAttribute("aria-hidden", "true");
+        bottomSpacer.style.height = `${(totalCount - endIndex) * LOG_ROW_STRIDE_PX}px`;
+        fragment.appendChild(bottomSpacer);
+    }
+    elements.consoleBody.replaceChildren(fragment);
+}
+
+/**
+ * Resolves a positive console viewport height for virtualization math, defaulting cleanly in headless mocks.
+ * @param {HTMLElement} consoleBody Scrollable console container.
+ * @returns {number}
+ */
+function resolveConsoleViewportHeight(consoleBody) {
+    const measured = Number(consoleBody?.clientHeight);
+    return Number.isFinite(measured) && measured > 0 ? measured : DEFAULT_VIRTUAL_VIEWPORT_PX;
 }

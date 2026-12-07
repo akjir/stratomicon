@@ -4,7 +4,7 @@
 //! File handler routing, sync rules lookup, and non-`.nom` vault file operations on [`CoreApi`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use stratomicon_library::{encode_base64, mime_type_for_path};
 use stratomicon_plugin::{
@@ -24,6 +24,7 @@ use crate::storage::files::{
     self, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,
     RawTextFileDetail, VaultBinaryFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
 };
+use crate::storage::fs_util::{read_regular_file_range, stat_regular_file_etag};
 use crate::storage::vault::VaultService;
 
 /// Handler value clearing an explicit extension override so automatic default routing applies.
@@ -40,6 +41,86 @@ const FILE_HANDLER_PLUGIN_PREFIX: &str = "plugin:";
 
 /// `config.nom` module section storing local non-synced file handling overrides per extension (`STRAT-CONFIG 0.8.0`).
 const FILE_HANDLING_CONFIG_SECTION: &str = "file-handling";
+
+/// Self-contained validated handle to an existing regular vault file for off-lock reads.
+#[derive(Clone, Debug)]
+pub struct ResolvedVaultFileHandle {
+    canonical_path: PathBuf,
+    content_type: &'static str,
+    file_name: String,
+    relative_path: String,
+}
+
+impl ResolvedVaultFileHandle {
+    /// Returns the validated canonical on-disk path of the vault file.
+    #[must_use]
+    pub fn canonical_path(&self) -> &Path {
+        self.canonical_path.as_path()
+    }
+
+    /// Returns the inferred static MIME content type for this vault file.
+    #[must_use]
+    pub const fn content_type(&self) -> &'static str {
+        self.content_type
+    }
+
+    /// Returns the base file name segment for this vault file.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        self.file_name.as_str()
+    }
+
+    /// Reads the bounded file bytes and encodes them as Base64 off-lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the file is missing, symlinked, exceeds bounds, or fails I/O.
+    pub fn read_base64(&self) -> Result<VaultBinaryFile, CoreError> {
+        let bytes = self.read_bounded_bytes()?;
+        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        Ok(VaultBinaryFile {
+            bytes_base64: encode_base64(&bytes),
+            file_name: self.file_name.clone(),
+            mime_type: self.content_type.to_owned(),
+            relative_path: self.relative_path.clone(),
+            size_bytes,
+        })
+    }
+
+    /// Reads the bounded raw file bytes off-lock enforcing [`MAX_VAULT_BINARY_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the file is missing, symlinked, exceeds bounds, or fails I/O.
+    pub fn read_bounded_bytes(&self) -> Result<Vec<u8>, CoreError> {
+        files::read_bounded_bytes(&self.canonical_path, MAX_VAULT_BINARY_BYTES)
+    }
+
+    /// Reads at most `length` bytes starting at `start` from this regular vault file off-lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the file is missing, symlinked, or seeking/reading fails.
+    pub fn read_range(&self, start: u64, length: usize) -> Result<Vec<u8>, CoreError> {
+        read_regular_file_range(&self.canonical_path, start, length)
+    }
+
+    /// Returns the normalized vault-relative path of this file.
+    #[must_use]
+    pub fn relative_path(&self) -> &str {
+        self.relative_path.as_str()
+    }
+
+    /// Computes a lightweight weak HTTP `ETag` validator and total byte size from a single `lstat`
+    /// without reading or hashing the file body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the file is missing, symlinked, or unreadable.
+    pub fn stat_etag(&self) -> Result<(String, u64), CoreError> {
+        stat_regular_file_etag(&self.canonical_path)
+    }
+}
 
 impl CoreApi {
     /// Copies a `.nom` or non-`.nom` vault file to a new path inside the open vault without
@@ -452,9 +533,23 @@ impl CoreApi {
         plugin_id: &str,
         relative_path: &str,
     ) -> Result<VaultBinaryFile, CoreError> {
+        let handle = self.plugin_resolve_vault_file_handle(plugin_id, relative_path)?;
+        handle.read_base64()
+    }
+
+    /// Resolves a validated off-lock vault file handle on behalf of `plugin_id` after enforcing `file:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing, disabled, lacks `file:read`, or path resolution fails.
+    pub fn plugin_resolve_vault_file_handle(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<ResolvedVaultFileHandle, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileRead)?;
-        self.read_vault_file_base64(relative_path)
+        self.resolve_vault_file_handle(relative_path)
     }
 
     /// Writes a non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` after enforcing `file:write`.
@@ -482,16 +577,8 @@ impl CoreApi {
         &self,
         relative_path: &str,
     ) -> Result<VaultBinaryFile, CoreError> {
-        let (bytes, mime_type) = self.read_vault_file_bytes(relative_path)?;
-        let validated = RelativeVaultPath::parse(relative_path)?;
-        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        Ok(VaultBinaryFile {
-            bytes_base64: encode_base64(&bytes),
-            file_name: files::extract_file_name(validated.as_str()),
-            mime_type: mime_type.to_owned(),
-            relative_path: validated.as_str().to_owned(),
-            size_bytes,
-        })
+        let handle = self.resolve_vault_file_handle(relative_path)?;
+        handle.read_base64()
     }
 
     /// Reads raw bytes and inferred MIME type of a bounded file contained inside the open vault.
@@ -503,15 +590,33 @@ impl CoreApi {
         &self,
         relative_path: &str,
     ) -> Result<(Vec<u8>, &'static str), CoreError> {
+        let handle = self.resolve_vault_file_handle(relative_path)?;
+        let bytes = handle.read_bounded_bytes()?;
+        Ok((bytes, handle.content_type()))
+    }
+
+    /// Resolves and verifies a self-contained handle to an existing contained vault file for off-lock I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is unsafe, or the file does not exist.
+    pub fn resolve_vault_file_handle(
+        &self,
+        relative_path: &str,
+    ) -> Result<ResolvedVaultFileHandle, CoreError> {
         let vault = self.vault()?;
         let validated = RelativeVaultPath::parse(relative_path)?;
-        let absolute_path = files::resolve_contained_vault_file_with_root(
+        let canonical_path = files::resolve_contained_vault_file_with_root(
             vault.canonical_root(),
             vault.root_directory(),
             &validated,
         )?;
-        let bytes = files::read_bounded_bytes(&absolute_path, MAX_VAULT_BINARY_BYTES)?;
-        Ok((bytes, mime_type_for_path(validated.as_str())))
+        Ok(ResolvedVaultFileHandle {
+            canonical_path,
+            content_type: mime_type_for_path(validated.as_str()),
+            file_name: files::extract_file_name(validated.as_str()),
+            relative_path: validated.as_str().to_owned(),
+        })
     }
 
     /// Resolves and verifies the canonical on-disk path of an existing vault file for OS external open.
@@ -520,13 +625,8 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when no vault is open, the path is unsafe, or the file does not exist.
     pub fn resolve_vault_file_path(&self, relative_path: &str) -> Result<PathBuf, CoreError> {
-        let vault = self.vault()?;
-        let validated = RelativeVaultPath::parse(relative_path)?;
-        files::resolve_contained_vault_file_with_root(
-            vault.canonical_root(),
-            vault.root_directory(),
-            &validated,
-        )
+        self.resolve_vault_file_handle(relative_path)
+            .map(|handle| handle.canonical_path)
     }
 
     /// Writes an unmodified non-`.nom` UTF-8 plain-text file atomically inside the open vault.

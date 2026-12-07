@@ -671,6 +671,39 @@ export function normalizeLogSnapshot(payload, transportKind) {
 }
 
 /**
+ * Validates a memory trim report payload returned by `trimMemory`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {MemoryTrimReport}
+ */
+export function normalizeMemoryTrimReport(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid memory trim report payload.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    if (
+        typeof record.clearedWasmModules !== "number" ||
+        !Number.isInteger(record.clearedWasmModules) ||
+        record.clearedWasmModules < 0 ||
+        typeof record.trimmedIndex !== "boolean"
+    ) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid memory trim report payload.",
+            transportKind
+        );
+    }
+    return {
+        clearedWasmModules: /** @type {number} */ (record.clearedWasmModules),
+        trimmedIndex: record.trimmedIndex,
+    };
+}
+
+/**
  * Validates a moved or renamed vault file payload returned by `moveVaultFile` or `pluginMoveVaultFile`.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.

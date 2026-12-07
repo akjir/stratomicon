@@ -32,9 +32,9 @@ pub use crate::entities::{
 };
 pub use crate::events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use crate::files::{
-    DeletedFolderDto, FileHandlerPluginOptionDto, FileHandlerPreferenceDto, MovedVaultFileDto,
-    OpenedVaultFileDto, RawTextFileDetailDto, RenamedFolderDto, VaultBinaryFileDto,
-    VaultFileEntryDto,
+    ConditionalBinaryResponse, DeletedFolderDto, FileHandlerPluginOptionDto,
+    FileHandlerPreferenceDto, MovedVaultFileDto, OpenedVaultFileDto, RawTextFileDetailDto,
+    RenamedFolderDto, VaultBinaryFileDto, VaultFileEntryDto,
 };
 pub use crate::logging::{LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto};
 pub use crate::plugins::PluginDescriptorDto;
@@ -45,8 +45,8 @@ pub use crate::ruleset::{
     ValidationDiagnosticDto, ValidationReportDto, WildcardFieldRuleDto,
 };
 pub use crate::vault::{
-    build_server_status, RuntimeStatusDto, ServerStatusDto, VaultEntryDto, VaultMutationResultDto,
-    VaultRegistrySnapshotDto, VaultSnapshotDto,
+    build_server_status, MemoryTrimReportDto, RuntimeStatusDto, ServerStatusDto, VaultEntryDto,
+    VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 
 /// Sanitized JSON wire error envelope shared by Tauri IPC and HTTP REST boundaries.

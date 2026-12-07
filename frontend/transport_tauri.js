@@ -21,6 +21,7 @@ import {
     normalizeIndexStats,
     normalizeLogRecordResponse,
     normalizeLogSnapshot,
+    normalizeMemoryTrimReport,
     normalizeMovedVaultFile,
     normalizeOpenedVaultFile,
     normalizeOptionalTrimmedString,
@@ -718,6 +719,10 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         async toggleMaximizeWindow() {
             const payload = await invokeCommand("window_toggle_maximize");
             return normalizeWindowState(payload, "tauri");
+        },
+        async trimMemory() {
+            const payload = await invokeCommand("trim_memory");
+            return normalizeMemoryTrimReport(payload, "tauri");
         },
         async validateRawNom(rawSource, relativePath = null) {
             const payload = await invokeCommand("validate_raw_nom", {

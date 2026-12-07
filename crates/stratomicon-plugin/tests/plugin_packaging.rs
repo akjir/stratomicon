@@ -10,13 +10,14 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
 use serde_json::json;
 use stratomicon_plugin::{
     NompArchive, PluginError, PluginPackageFormat, PluginRegistry, PluginStatus, PluginTrustPolicy,
-    PluginVersion, MAX_ARCHIVE_ENTRIES, MAX_VERSION_BYTES, PLUGIN_PACKAGE_EXTENSION,
+    PluginVersion, WasmFileInput, MAX_ARCHIVE_ENTRIES, MAX_VERSION_BYTES, PLUGIN_PACKAGE_EXTENSION,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -330,10 +331,11 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
         assert_eq!(info.plugin_id, "pdf");
         let minimal_pdf = b"%PDF-1.7\n1 0 obj << /Type /Page >> endobj\ntrailer << >>\n%%EOF\n";
         let response = registry
-            .invoke_command(
+            .invoke_command_with_file(
                 "pdf",
                 "inspect_pdf",
-                &json!({ "bytes": minimal_pdf.to_vec() }),
+                &json!({}),
+                &WasmFileInput::Bytes(Arc::from(minimal_pdf.as_slice())),
             )
             .expect("inspect_pdf must run from .nomp archive");
         assert_eq!(response["isValidPdf"], json!(true));

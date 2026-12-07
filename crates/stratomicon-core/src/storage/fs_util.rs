@@ -5,7 +5,7 @@
 //! temporary-file writes inside `stratomicon-core`.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Error as IoError, ErrorKind, Read, Write};
+use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,6 +85,65 @@ where
     let bytes = read_regular_file_bounded_bytes(path, max_bytes, too_large_error)?;
     String::from_utf8(bytes)
         .map_err(|error| CoreError::Io(IoError::new(ErrorKind::InvalidData, error)))
+}
+
+/// Reads up to `max_length` bytes starting at `start` from a non-symlink regular file with
+/// pre-open and post-open regular-file verification.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] when `path` is missing, symlinked, not a regular file, seeking fails,
+/// or reading fails.
+pub(crate) fn read_regular_file_range(
+    path: &Path,
+    start: u64,
+    max_length: usize,
+) -> Result<Vec<u8>, CoreError> {
+    let link_metadata = fs::symlink_metadata(path)?;
+    let link_type = link_metadata.file_type();
+    if link_type.is_symlink() || !link_type.is_file() {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "Target path must be a regular non-symlink file.",
+        )));
+    }
+    let mut file = File::open(path)?;
+    let open_metadata = file.metadata()?;
+    if !open_metadata.is_file() {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "Target path must be a regular file.",
+        )));
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let max_length_u64 = u64::try_from(max_length).unwrap_or(u64::MAX);
+    let mut bytes = Vec::with_capacity(max_length.min(64 * 1024));
+    file.take(max_length_u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Reads a single `lstat` on a non-symlink regular file and returns `(weak_etag, size_bytes)`
+/// without reading or hashing the file body.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] when `path` is missing, symlinked, not a regular file, or unreadable.
+pub(crate) fn stat_regular_file_etag(path: &Path) -> Result<(String, u64), CoreError> {
+    let metadata = fs::symlink_metadata(path)?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() || !file_type.is_file() {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            "Target path must be a regular non-symlink file.",
+        )));
+    }
+    let size_bytes = metadata.len();
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map_or(0_u128, |duration| duration.as_nanos());
+    Ok((format!("W/\"{mtime_ns:x}-{size_bytes:x}\""), size_bytes))
 }
 
 /// Writes raw `bytes` atomically to `target_path` via an exclusively created (`create_new`)

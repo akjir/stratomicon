@@ -274,7 +274,8 @@ fn append_entity_field_filter(
     query.push(')');
 }
 
-/// Appends optional case-insensitive full-text search predicate across titles, paths, fields, and blocks.
+/// Appends optional case-insensitive full-text search predicate using `FTS5` trigram indexing for
+/// queries of at least three characters, falling back to escaped `LIKE` for shorter or multi-line queries.
 fn append_search_query_filter(
     filter: &EntityFilter,
     query: &mut String,
@@ -288,7 +289,16 @@ fn append_search_query_filter(
     else {
         return;
     };
-    let like_pattern = format!("%{}%", escape_like_pattern(&search.to_lowercase()));
+    let lowered = search.to_lowercase();
+    if can_use_fts5_trigram(&lowered) {
+        query.push_str(
+            " AND e.rowid IN (SELECT rowid FROM entity_search_fts WHERE entity_search_fts MATCH ?)",
+        );
+        parameters.push(SqlValue::Text(format_fts5_literal_phrase(&lowered)));
+        return;
+    }
+
+    let like_pattern = format!("%{}%", escape_like_pattern(&lowered));
     query.push_str(
         " AND (
             LOWER(e.title_plain) LIKE ? ESCAPE '\\'
@@ -350,6 +360,18 @@ fn build_entity_fields_in_query(count: usize) -> String {
     sql
 }
 
+/// Returns true when `lowered_query` can be satisfied accurately by the `FTS5` trigram index.
+fn can_use_fts5_trigram(lowered_query: &str) -> bool {
+    let mut char_count: usize = 0;
+    for character in lowered_query.chars() {
+        if matches!(character, '\0' | '\n' | '\r') {
+            return false;
+        }
+        char_count = char_count.saturating_add(1);
+    }
+    char_count >= 3
+}
+
 /// Escapes `%`, `_`, and `\` for safe parameterized `SQLite` `LIKE ... ESCAPE '\'` queries.
 fn escape_like_pattern(raw: &str) -> String {
     let mut escaped = String::with_capacity(raw.len());
@@ -360,6 +382,20 @@ fn escape_like_pattern(raw: &str) -> String {
         escaped.push(character);
     }
     escaped
+}
+
+/// Wraps a lowered substring query as a double-quoted `FTS5` literal phrase (`"` -> `""`).
+fn format_fts5_literal_phrase(lowered_query: &str) -> String {
+    let mut phrase = String::with_capacity(lowered_query.len() + 2);
+    phrase.push('"');
+    for character in lowered_query.chars() {
+        if character == '"' {
+            phrase.push('"');
+        }
+        phrase.push(character);
+    }
+    phrase.push('"');
+    phrase
 }
 
 /// Maps one batched `entity_fields` SQL row into [`EntityFieldRow`].

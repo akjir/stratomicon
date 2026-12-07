@@ -12,6 +12,48 @@ use stratomicon_core::{
 
 use crate::entities::{EntityDetailDto, NomDiagnosticDto};
 
+/// Outcome of an off-lock conditional plugin asset or vault file read supporting zero-read `304`
+/// and bounded HTTP `Range` (`206 Partial Content` / `416 Range Not Satisfiable`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConditionalBinaryResponse {
+    /// Complete resource body (`200 OK`).
+    Full {
+        /// Response body bytes.
+        body: Vec<u8>,
+        /// Static MIME `Content-Type` header value.
+        content_type: &'static str,
+        /// Quoted HTTP `ETag` validator.
+        etag: String,
+        /// True when the resource supports byte-range requests (`Accept-Ranges: bytes`).
+        supports_ranges: bool,
+    },
+    /// Client validator matched without reading or hashing the file body (`304 Not Modified`).
+    NotModified {
+        /// Matching quoted HTTP `ETag` validator.
+        etag: String,
+    },
+    /// Satisfied single byte range (`206 Partial Content`).
+    Partial {
+        /// Slice body bytes (`end - start + 1` bytes).
+        body: Vec<u8>,
+        /// Static MIME `Content-Type` header value.
+        content_type: &'static str,
+        /// Inclusive zero-based byte end offset.
+        end: u64,
+        /// Quoted HTTP `ETag` validator.
+        etag: String,
+        /// Inclusive zero-based byte start offset.
+        start: u64,
+        /// Total resource size in bytes.
+        total_size: u64,
+    },
+    /// Requested byte range fell outside resource bounds (`416 Range Not Satisfiable`).
+    RangeNotSatisfiable {
+        /// Total resource size in bytes for `Content-Range: bytes */<total_size>`.
+        total_size: u64,
+    },
+}
+
 /// Serializable outcome DTO returned after deleting a folder inside the open vault.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

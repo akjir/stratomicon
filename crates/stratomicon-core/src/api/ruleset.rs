@@ -62,8 +62,8 @@ impl CoreApi {
     /// Returns read-only Schema Introspector access to the currently active [`CompiledRegistry`]
     /// (`STRAT-RULESET-002`, `STRAT-RULESET-016`).
     #[must_use]
-    pub const fn ruleset_registry(&self) -> &CompiledRegistry {
-        &self.rulesets
+    pub fn ruleset_registry(&self) -> &CompiledRegistry {
+        self.rulesets.as_ref()
     }
 
     /// Validates a raw `NOM 1.0.0` string read-only against this [`CoreApi`]'s active rulesets

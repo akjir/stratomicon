@@ -743,3 +743,67 @@ fn desktop_host_permissions_persist_hash_pinned_and_invalidate_on_package_change
 
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn off_lock_wasm_command_streams_file_without_base64_and_rejects_stale_epoch_or_disabled_plugin() {
+    let vault_dir = common::unique_temp_vault("off-lock-wasm");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(
+        vault_dir.join("sample.pdf"),
+        "%PDF-1.7\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Type /Page >> endobj\ntrailer\n%%EOF\n",
+    )
+    .expect("write pdf");
+
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    // 1. Prepare -> off-lock execute -> commit succeeds and inspects streamed PDF pages accurately.
+    let prepared = core
+        .prepare_plugin_command(
+            "pdf",
+            "inspect_pdf",
+            &serde_json::json!({ "relativePath": "sample.pdf" }),
+        )
+        .expect("prepare pdf command");
+    let response = prepared.execute().expect("off-lock ABI v2 execution");
+    assert_eq!(response["isValidPdf"], serde_json::json!(true));
+    assert_eq!(response["pdfVersion"], serde_json::json!("1.7"));
+    assert_eq!(response["estimatedPageCount"], serde_json::json!(2));
+    core.commit_plugin_command(&prepared, &response)
+        .expect("commit matching epoch must succeed");
+
+    // 2. Disabling plugin mid-flight rejects commit.
+    let prepared_before_disable = core
+        .prepare_plugin_command(
+            "pdf",
+            "inspect_pdf",
+            &serde_json::json!({ "relativePath": "sample.pdf" }),
+        )
+        .expect("prepare before disable");
+    let response_before_disable = prepared_before_disable.execute().expect("execute off-lock");
+    let _ = core.set_plugin_enabled("pdf", false).expect("disable pdf");
+    assert!(matches!(
+        core.commit_plugin_command(&prepared_before_disable, &response_before_disable),
+        Err(CoreError::Plugin(PluginError::PluginDisabled))
+    ));
+    let _ = core.set_plugin_enabled("pdf", true).expect("re-enable pdf");
+
+    // 3. Closing vault mid-flight rejects commit with StaleVaultEpoch.
+    let prepared_before_close = core
+        .prepare_plugin_command(
+            "pdf",
+            "inspect_pdf",
+            &serde_json::json!({ "relativePath": "sample.pdf" }),
+        )
+        .expect("prepare before close");
+    let response_before_close = prepared_before_close.execute().expect("execute off-lock");
+    assert!(core.close_vault());
+    assert!(matches!(
+        core.commit_plugin_command(&prepared_before_close, &response_before_close),
+        Err(CoreError::StaleVaultEpoch)
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

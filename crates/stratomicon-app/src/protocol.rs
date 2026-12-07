@@ -8,9 +8,9 @@
 //! - `/vault/<relative_vault_path>` -> read-only vault files (for example `.pdf`) contained in vault root
 
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, is_valid_plugin_id, percent_decode_utf8, sha256_hex,
-    PercentDecodeError,
+    has_unsafe_relative_path_pattern, is_valid_plugin_id, percent_decode_utf8, PercentDecodeError,
 };
+use stratomicon_protocol::ConditionalBinaryResponse;
 use tauri::http::Response as HttpResponse;
 
 use crate::error::IpcError;
@@ -18,9 +18,6 @@ use crate::ipc::AppState;
 
 /// Custom protocol scheme registered by the Tauri v2 shell for plugin assets and vault previews.
 pub const PLUGIN_PROTOCOL_SCHEME: &str = "stratomicon-plugin";
-
-/// Number of lowercase hex characters retained from SHA-256 digests for strong `ETag` tokens.
-const PROTOCOL_ETAG_HEX_LEN: usize = 32;
 
 /// Decoded protocol route targeting either a plugin asset or a vault file.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,17 +34,6 @@ pub enum PluginProtocolRoute {
         /// Normalized relative path inside the active vault.
         relative_path: String,
     },
-}
-
-/// Sanitized HTTP response components returned by [`resolve_protocol_response`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProtocolResponsePayload {
-    /// Response body bytes.
-    pub body: Vec<u8>,
-    /// Safe MIME `Content-Type` header value.
-    pub content_type: &'static str,
-    /// HTTP status code (`200`, `400`, `404`, or `500`).
-    pub status_code: u16,
 }
 
 /// Parses and validates a custom-protocol request URI path, rejecting traversal and control bytes.
@@ -94,102 +80,46 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
     }
 }
 
-/// Resolves a `stratomicon-plugin://` URI path against [`AppState`] into a safe HTTP response payload.
-#[must_use]
-pub fn resolve_protocol_response(state: &AppState, raw_uri_path: &str) -> ProtocolResponsePayload {
-    let route = match parse_protocol_route(raw_uri_path) {
-        Ok(parsed) => parsed,
-        Err(message) => {
-            return ProtocolResponsePayload {
-                body: message.as_bytes().to_vec(),
-                content_type: "text/plain; charset=utf-8",
-                status_code: 400,
-            };
-        }
-    };
-
-    let result = match route {
-        PluginProtocolRoute::PluginAsset {
-            asset_path,
-            plugin_id,
-        } => state
-            .core()
-            .read_plugin_asset(&plugin_id, &asset_path)
-            .map_err(IpcError::from),
-        PluginProtocolRoute::VaultFile { relative_path } => state
-            .core()
-            .read_vault_file_bytes(&relative_path)
-            .map_err(IpcError::from),
-    };
-
-    match result {
-        Ok((body, content_type)) => ProtocolResponsePayload {
-            body,
-            content_type,
-            status_code: 200,
-        },
-        Err(error) => ProtocolResponsePayload {
-            body: error.public_message().as_bytes().to_vec(),
-            content_type: "text/plain; charset=utf-8",
-            status_code: status_code_for_ipc_error(&error),
-        },
-    }
-}
-
 /// Builds a sanitized HTTP response for a `stratomicon-plugin://` request with validated CORS,
-/// `Cache-Control`, strong `ETag`, and `If-None-Match` (`304 Not Modified`) handling.
+/// `Cache-Control`, zero-read `ETag` / `If-None-Match` (`304 Not Modified`), and single byte-range
+/// (`206 Partial Content` / `416 Range Not Satisfiable`) support for vault files.
 pub(crate) fn build_plugin_protocol_http_response(
     state: &AppState,
     uri_path: &str,
     raw_origin: Option<&str>,
     raw_if_none_match: Option<&str>,
+    raw_range: Option<&str>,
 ) -> HttpResponse<Vec<u8>> {
-    let resolved = resolve_protocol_response(state, uri_path);
     let allowed_origin = allowed_plugin_protocol_origin(raw_origin);
-
-    if resolved.status_code == 200 {
-        let etag = compute_protocol_etag(&resolved.body);
-        if if_none_match_matches(raw_if_none_match, &etag) {
-            let mut builder = HttpResponse::builder()
-                .status(304)
-                .header("Cache-Control", "no-cache")
-                .header("ETag", &etag)
-                .header("X-Content-Type-Options", "nosniff")
-                .header("Vary", "Origin");
-            if let Some(origin) = allowed_origin {
-                builder = builder.header("Access-Control-Allow-Origin", origin);
-            }
-            return builder
-                .body(Vec::new())
-                .unwrap_or_else(|_| HttpResponse::new(Vec::new()));
+    let route = match parse_protocol_route(uri_path) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            return build_error_http_response(400, message.as_bytes().to_vec(), allowed_origin);
         }
+    };
 
-        let mut builder = HttpResponse::builder()
-            .status(200)
-            .header("Content-Type", resolved.content_type)
-            .header("Cache-Control", "no-cache")
-            .header("ETag", &etag)
-            .header("X-Content-Type-Options", "nosniff")
-            .header("Vary", "Origin");
-        if let Some(origin) = allowed_origin {
-            builder = builder.header("Access-Control-Allow-Origin", origin);
-        }
-        return builder
-            .body(resolved.body)
-            .unwrap_or_else(|_| HttpResponse::new(Vec::new()));
-    }
+    let outcome = match route {
+        PluginProtocolRoute::PluginAsset {
+            asset_path,
+            plugin_id,
+        } => state
+            .core()
+            .read_plugin_asset_conditional(&plugin_id, &asset_path, raw_if_none_match)
+            .map_err(IpcError::from),
+        PluginProtocolRoute::VaultFile { relative_path } => state
+            .core()
+            .read_vault_file_conditional(&relative_path, raw_if_none_match, raw_range)
+            .map_err(IpcError::from),
+    };
 
-    let mut builder = HttpResponse::builder()
-        .status(resolved.status_code)
-        .header("Content-Type", resolved.content_type)
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Vary", "Origin");
-    if let Some(origin) = allowed_origin {
-        builder = builder.header("Access-Control-Allow-Origin", origin);
+    match outcome {
+        Ok(conditional) => build_conditional_http_response(conditional, allowed_origin),
+        Err(error) => build_error_http_response(
+            status_code_for_ipc_error(&error),
+            error.public_message().as_bytes().to_vec(),
+            allowed_origin,
+        ),
     }
-    builder
-        .body(resolved.body)
-        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
 /// Returns the validated Tauri `WebView` origin permitted to receive CORS headers for
@@ -203,26 +133,107 @@ fn allowed_plugin_protocol_origin(raw_origin: Option<&str>) -> Option<&'static s
     }
 }
 
-/// Computes a quoted SHA-256 prefix `ETag` header value for a `200 OK` protocol response body.
-fn compute_protocol_etag(body: &[u8]) -> String {
-    let digest = sha256_hex(body);
-    let prefix = digest.get(..PROTOCOL_ETAG_HEX_LEN).unwrap_or(&digest);
-    format!("\"{prefix}\"")
+/// Projects a [`ConditionalBinaryResponse`] into a sanitized `stratomicon-plugin://` HTTP response.
+fn build_conditional_http_response(
+    conditional: ConditionalBinaryResponse,
+    allowed_origin: Option<&'static str>,
+) -> HttpResponse<Vec<u8>> {
+    match conditional {
+        ConditionalBinaryResponse::NotModified { etag } => {
+            let mut builder = HttpResponse::builder()
+                .status(304)
+                .header("Cache-Control", "no-cache")
+                .header("ETag", etag)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Vary", "Origin");
+            if let Some(origin) = allowed_origin {
+                builder = builder.header("Access-Control-Allow-Origin", origin);
+            }
+            builder
+                .body(Vec::new())
+                .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+        }
+        ConditionalBinaryResponse::RangeNotSatisfiable { total_size } => {
+            let mut builder = HttpResponse::builder()
+                .status(416)
+                .header("Content-Range", format!("bytes */{total_size}"))
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Vary", "Origin");
+            if let Some(origin) = allowed_origin {
+                builder = builder.header("Access-Control-Allow-Origin", origin);
+            }
+            builder
+                .body(Vec::new())
+                .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+        }
+        ConditionalBinaryResponse::Partial {
+            body,
+            content_type,
+            end,
+            etag,
+            start,
+            total_size,
+        } => {
+            let mut builder = HttpResponse::builder()
+                .status(206)
+                .header("Content-Type", content_type)
+                .header("Accept-Ranges", "bytes")
+                .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
+                .header("Content-Length", body.len().to_string())
+                .header("Cache-Control", "no-cache")
+                .header("ETag", etag)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Vary", "Origin");
+            if let Some(origin) = allowed_origin {
+                builder = builder.header("Access-Control-Allow-Origin", origin);
+            }
+            builder
+                .body(body)
+                .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+        }
+        ConditionalBinaryResponse::Full {
+            body,
+            content_type,
+            etag,
+            supports_ranges,
+        } => {
+            let mut builder = HttpResponse::builder()
+                .status(200)
+                .header("Content-Type", content_type)
+                .header("Cache-Control", "no-cache")
+                .header("ETag", etag)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Vary", "Origin");
+            if supports_ranges {
+                builder = builder.header("Accept-Ranges", "bytes");
+            }
+            if let Some(origin) = allowed_origin {
+                builder = builder.header("Access-Control-Allow-Origin", origin);
+            }
+            builder
+                .body(body)
+                .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+        }
+    }
 }
 
-/// Returns true when an RFC 7232 `If-None-Match` header matches `etag` (supporting weak tags and `*`).
-fn if_none_match_matches(raw_header: Option<&str>, etag: &str) -> bool {
-    let Some(header_value) = raw_header.map(str::trim).filter(|value| !value.is_empty()) else {
-        return false;
-    };
-    if header_value == "*" {
-        return true;
+/// Builds a sanitized plain-text error response for invalid or rejected protocol requests.
+fn build_error_http_response(
+    status_code: u16,
+    body: Vec<u8>,
+    allowed_origin: Option<&'static str>,
+) -> HttpResponse<Vec<u8>> {
+    let mut builder = HttpResponse::builder()
+        .status(status_code)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Vary", "Origin");
+    if let Some(origin) = allowed_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
     }
-    header_value.split(',').any(|candidate| {
-        let trimmed = candidate.trim();
-        let normalized = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-        normalized == etag
-    })
+    builder
+        .body(body)
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
 /// Percent-decodes a URI path segment string while rejecting malformed escapes and null bytes.
@@ -252,6 +263,27 @@ mod tests {
     use stratomicon_core::RuntimeMode;
 
     use super::*;
+
+    struct TestProtocolResponse {
+        body: Vec<u8>,
+        content_type: String,
+        status_code: u16,
+    }
+
+    fn resolve_protocol_response(state: &AppState, raw_uri_path: &str) -> TestProtocolResponse {
+        let response = build_plugin_protocol_http_response(state, raw_uri_path, None, None, None);
+        let content_type = response
+            .headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        TestProtocolResponse {
+            status_code: response.status().as_u16(),
+            content_type,
+            body: response.into_body(),
+        }
+    }
 
     #[test]
     fn protocol_parser_accepts_valid_routes_and_rejects_traversal_and_null_smuggling() {
@@ -335,6 +367,7 @@ mod tests {
             "/plugins/pdf/ui/pdf-viewer.js",
             Some("tauri://localhost"),
             None,
+            None,
         );
         assert_eq!(initial.status().as_u16(), 200);
         assert_eq!(
@@ -358,6 +391,7 @@ mod tests {
             "/plugins/pdf/ui/pdf-viewer.js",
             Some("tauri://localhost"),
             Some(&etag),
+            None,
         );
         assert_eq!(cached.status().as_u16(), 304);
         assert!(cached.body().is_empty());
@@ -374,6 +408,7 @@ mod tests {
             "/plugins/pdf/ui/pdf-viewer.js",
             Some("tauri://localhost"),
             Some(&format!("\"other\", W/{etag}")),
+            None,
         );
         assert_eq!(weak_cached.status().as_u16(), 304);
         assert!(weak_cached.body().is_empty());
@@ -383,9 +418,109 @@ mod tests {
             "/plugins/pdf/ui/pdf-viewer.js",
             Some("tauri://localhost"),
             Some("\"00000000000000000000000000000000\""),
+            None,
         );
         assert_eq!(mismatched_response.status().as_u16(), 200);
         assert!(!mismatched_response.body().is_empty());
+    }
+
+    #[test]
+    fn protocol_http_response_supports_vault_file_range_206_416_and_zero_read_304() {
+        let vault_dir =
+            std::env::temp_dir().join(format!("stratomicon-protocol-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault_dir);
+        std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+        std::fs::write(vault_dir.join("sample.pdf"), b"%PDF-1.7\n0123456789ABCDEF").expect("write");
+
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let _ = state
+            .core()
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+
+        let full = build_plugin_protocol_http_response(
+            &state,
+            "/vault/sample.pdf",
+            Some("tauri://localhost"),
+            None,
+            None,
+        );
+        assert_eq!(full.status().as_u16(), 200);
+        assert_eq!(
+            full.headers()
+                .get("Accept-Ranges")
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes")
+        );
+        let etag = full
+            .headers()
+            .get("ETag")
+            .and_then(|value| value.to_str().ok())
+            .expect("vault file must emit ETag")
+            .to_owned();
+
+        let not_modified = build_plugin_protocol_http_response(
+            &state,
+            "/vault/sample.pdf",
+            Some("tauri://localhost"),
+            Some(&etag),
+            Some("bytes=0-3"),
+        );
+        assert_eq!(not_modified.status().as_u16(), 304);
+        assert!(not_modified.body().is_empty());
+
+        let partial = build_plugin_protocol_http_response(
+            &state,
+            "/vault/sample.pdf",
+            Some("tauri://localhost"),
+            None,
+            Some("bytes=0-7"),
+        );
+        assert_eq!(partial.status().as_u16(), 206);
+        assert_eq!(partial.body().as_slice(), b"%PDF-1.7");
+        assert_eq!(
+            partial
+                .headers()
+                .get("Content-Range")
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-7/25")
+        );
+
+        let suffix = build_plugin_protocol_http_response(
+            &state,
+            "/vault/sample.pdf",
+            Some("tauri://localhost"),
+            None,
+            Some("bytes=-6"),
+        );
+        assert_eq!(suffix.status().as_u16(), 206);
+        assert_eq!(suffix.body().as_slice(), b"ABCDEF");
+        assert_eq!(
+            suffix
+                .headers()
+                .get("Content-Range")
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 19-24/25")
+        );
+
+        let unsatisfiable = build_plugin_protocol_http_response(
+            &state,
+            "/vault/sample.pdf",
+            Some("tauri://localhost"),
+            None,
+            Some("bytes=100-200"),
+        );
+        assert_eq!(unsatisfiable.status().as_u16(), 416);
+        assert!(unsatisfiable.body().is_empty());
+        assert_eq!(
+            unsatisfiable
+                .headers()
+                .get("Content-Range")
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes */25")
+        );
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
     }
 
     fn compute_crc32(bytes: &[u8]) -> u32 {

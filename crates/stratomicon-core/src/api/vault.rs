@@ -20,6 +20,15 @@ use crate::storage::vault::registry::{
 };
 use crate::storage::vault::{ensure_vault_directories, VaultService, VaultSnapshot};
 
+/// Summary returned by [`CoreApi::trim_memory`] reporting reclaimed runtime cache resources.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryTrimReport {
+    /// Number of compiled WASM modules evicted from the LRU module cache.
+    pub cleared_wasm_modules: usize,
+    /// True when an open vault's `SQLite` index ran `wal_checkpoint(PASSIVE)` and `shrink_memory`.
+    pub trimmed_index: bool,
+}
+
 impl CoreApi {
     /// Cleanly unloads the currently active vault and all vault-scoped subsystems (`SQLite` index,
     /// external plugins, logger vault context, and session path), transitioning to [`CoreVaultPhase::Closed`].
@@ -341,6 +350,40 @@ impl CoreApi {
         let _ = self.close_vault();
         let _ = self.session.configure_vault_path(validated.as_str())?;
         Ok(self.get_runtime_status())
+    }
+
+    /// Releases reclaimable runtime caches (compiled WASM LRU cache and `SQLite` index page cache)
+    /// while keeping the open vault and plugin registry active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the open vault's `SQLite` index fails to run memory trim pragmas.
+    pub fn trim_memory(&mut self) -> Result<MemoryTrimReport, CoreError> {
+        let cleared_wasm_modules = self.plugins.cached_wasm_module_count();
+        self.plugins.clear_wasm_cache();
+        let trimmed_index = if let Some(vault) = self.vault.as_mut() {
+            vault.trim_index_memory()?;
+            true
+        } else {
+            false
+        };
+        self.record_log_lazy(
+            LogLevel::Debug,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "runtime.memory.trimmed",
+            None,
+            |fields| {
+                fields.insert(
+                    "cleared_wasm_modules".to_owned(),
+                    cleared_wasm_modules.to_string(),
+                );
+                fields.insert("trimmed_index".to_owned(), trimmed_index.to_string());
+            },
+        );
+        Ok(MemoryTrimReport {
+            cleared_wasm_modules,
+            trimmed_index,
+        })
     }
 
     /// Returns the monotonic vault lifecycle epoch counter.

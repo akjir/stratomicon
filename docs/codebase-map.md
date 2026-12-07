@@ -12,12 +12,12 @@ All project documentation, specifications, architecture records, guides, and fut
 - `docs/specs/nom-sync-spec-1.0.0.md`: `NOM Sync 1.0.0` revision advancement, tombstone retention/expiry, and six-step deterministic reconciliation.
 - `docs/specs/strat-ruleset-spec-0.5.0.md`: `STRAT-RULESET 0.5.0` declarative Layer 2 meta-schema, 13 regex-free primitives, namespace isolation, deterministic compilation, `check_ruleset`, pure validation, and Schema Introspection.
 - `docs/specs/strat-config-spec-0.8.0.md`: `STRAT-CONFIG 0.8.0` three-tier `config.nom` entity schema, plugin config ownership, quotas, secret hygiene, and sync merge extension.
-- `docs/specs/strat-plugin-spec-0.3.0.md`: `STRAT-PLUGIN 0.3.0` plugin runtime, `NOM 1.0.0` `plugin.nom` (`ruleset_file`, `entity_handler`, `block_handler`, Core-only `vault_seed`, `config_section`, `bottom_panel`), directory/`.nomp` packaging, SemVer precedence, SHA-256 whitelist, risk/trust policy, `STRAT-PLUGIN-019` handler resolution, file routing, sync contracts, and WASM ABI v1.
+- `docs/specs/strat-plugin-spec-0.3.0.md` + `docs/specs/strat-plugin-spec-0.4.0-draft.md`: `STRAT-PLUGIN 0.3.0` baseline and `0.4.0-draft` plugin runtime, `NOM 1.0.0` `plugin.nom` (`ruleset_file`, `entity_handler`, `block_handler`, Core-only `vault_seed`, `config_section`, `bottom_panel`), directory/`.nomp` packaging, SemVer precedence, SHA-256 whitelist, risk/trust policy, `STRAT-PLUGIN-019` handler resolution, file routing, sync contracts, LRU module cache, and WASM ABI v2 streaming file imports.
 - `docs/specs/strat-document-spec-0.1.0.md`: First-party `STRAT-DOC 0.1.0` schema (`document`, `template`, five core default blocks `text`/`heading`/`properties`/`checklist`/`callout`), client-side template instantiation (`STRAT-DOC-008`), canonical `NOM-ADDR-001` inline interlinks, and `app-base` Web Components + starter seeds.
-- `docs/specs/core-state-events.md`: Single-vault state machine, deterministic teardown, `EventBus`, embedded vault-switch lock, and IPC/SSE reactive delivery.
+- `docs/specs/core-state-events.md` + `docs/specs/core-state-events-0.2.0-draft.md`: Single-vault state machine, deterministic teardown, off-lock `CoreBridge` prepare/commit (`stale_vault_epoch`), `SQLite` v5 `FTS5` indexing, `trim_memory`, `EventBus`, embedded vault-switch lock, and IPC/SSE reactive delivery.
 - `docs/specs/logging.md`: Unified core/plugin structured logging, secret sanitization, `7`-day/`5`-file retention, Clear/Disable deletion, and `app-log`.
-- `docs/specs/ui-framework.md`: Seven-region vanilla App Shell, desktop Titlebar/Right panel chrome, active-plugin side and bottom panels, `ribbon_bottom`, `app-base`, and `app-log`.
-- `docs/specs/server-mcp.md`: `stratomicon-server` HTTP/SSE API, MCP JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, and env vars.
+- `docs/specs/ui-framework.md` + `docs/specs/ui-framework-0.2.0-draft.md`: Seven-region vanilla App Shell, desktop Titlebar/Right panel chrome, active-plugin side and bottom panels, `context.signal`, hash-scoped `?v=<sha12>` asset URLs, lazy handler plugins, `visibilitychange` `trimMemory`, `ribbon_bottom`, `app-base`, and `app-log`.
+- `docs/specs/server-mcp.md` + `docs/specs/server-mcp-0.2.0-draft.md`: `stratomicon-server` HTTP/SSE API (including `Range`/`206`/`416`, zero-read `304`, and `POST /api/runtime/trim-memory`), MCP JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, and env vars.
 - `docs/guides/plugins.md`: App Shell visual slot map, panel/scoping rules, plugin authoring walkthrough, and reference build/test/packaging guides for `pdf` and `mock-external`.
 - `docs/assets/app-shell-layout.svg`: Visual seven-region App Shell, panel ownership, Settings modal, and mobile drawer diagram embedded by `docs/guides/plugins.md` and `docs/specs/ui-framework.md`.
 
@@ -27,6 +27,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 
 ### `crates/stratomicon-library/src/` (DAG rank 0, `std`-only)
 - `base64.rs`: RFC 4648 Base64 encoding.
+- `http.rs`: RFC 9110 weak `If-None-Match` comparison and single byte `Range` parser (`MAX_HTTP_RANGE_CHUNK_BYTES`).
 - `identifier.rs`: Canonical lowercase identifier, `<plugin_id>`/`<namespace>`/`<section>` suffix, and HTML custom-element tag validation.
 - `nom_base/{mod,model,lexer,parser,serializer}.rs`: Shared rule-blind `NOM Base 1.0.0` Layer 1 AST (with span-insensitive `NOM-MODEL-003` equality and 1-based `SourceSpan`s), physical line lexer, single-pass `O(N)` parser, and canonical byte serializer.
 - `nom_id.rs`: `NOM Base 1.0.0` Base62 Entity/Vault ID and Block ID generators/validators, directive validation, and canonical node address parsing.
@@ -41,7 +42,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 - `package/{mod,archive,directory,version,whitelist}.rs`: `.nomp` ZIP archive reader, unpacked directory scanner/hasher, `SemVer` 2.0.0 parsing/comparison, and `CorePluginWhitelist` SHA-256 verification.
 - `registry/{mod,types,discovery,assets,dispatch}.rs`: `PluginRegistry` orchestrating Core/external discovery, `SemVer` 2.0.0 winner precedence, staged atomic reloads, bounded ruleset/seed/asset reads, lifecycle projection, handler dispatch, and command/hook invocation.
 - `routing/{mod,file,nom,classifier}.rs`: Known-extension catalog, `.nom` `STRAT-PLUGIN-019` entity/block handler resolution, and 4-stage file dispatch classifier.
-- `security.rs`, `sync_contract.rs`, `wasm_runtime.rs`, `error.rs`: Risk classification (`Low`/`Medium`/`High`) and `PluginTrustPolicy`, declarative sync rules and hooks, sandboxed `wasmi` ABI v1 engine, and typed `PluginError`.
+- `security.rs`, `sync_contract.rs`, `wasm_runtime.rs`, `error.rs`: Risk classification (`Low`/`Medium`/`High`) and `PluginTrustPolicy`, declarative sync rules and hooks, sandboxed `wasmi` ABI v2 streaming engine with `std`-only LRU compiled-module cache, and typed `PluginError`.
 
 ### `crates/stratomicon-ruleset/src/` (DAG rank 1, pure I/O-free `STRAT-RULESET 0.5.0` engine)
 - `lib.rs`: Crate root exposing `compile`, `check_ruleset`, `validate`, `RulesetInput`, `CompiledRegistry`, and typed rule/diagnostic models (private internal modules).
@@ -57,7 +58,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 - `config/{mod,types,validation,codec,mutate,legacy_migration,store}.rs`: `STRAT-CONFIG 0.8.0` data model + canonical JSON converters, header/scope/tier/bound validation, lossless `NOM Base 1.0.0` codec, sync-aware mutations and plugin quotas, one-time pre-1.0 legacy migration, and `ConfigStore` atomic persistence.
 - `logging/{mod,types,store}.rs`: Pure structured log types/formatter/secret sanitizer and stateful daily file `LogStore` (`7`-day / `5`-file retention).
 - `nom/{mod,model,inline,diagnostic,sync}.rs`: Entity-blind `NOM Base 1.0.0` domain contracts, `NOM-ADDR-001` inline link parser, structured Layer 1 diagnostics, and `NOM Sync 1.0.0` revision/tombstone advancement.
-- `storage/{mod,fs_util.rs}` + `storage/files/{mod,types,ops,folders}.rs` + `storage/index/{mod,schema,extract,query}.rs` + `storage/vault/{mod,helpers,service,entities,folders,registry}.rs`: Atomic file writes, contained vault file and folder operations, `rayon`-parallel single-pass rule-blind `SQLite` v4 index cache, `VaultService`, and Base62 vault registry.
+- `storage/{mod,fs_util.rs}` + `storage/files/{mod,types,ops,folders}.rs` + `storage/index/{mod,schema,extract,query}.rs` + `storage/vault/{mod,helpers,service,entities,folders,registry}.rs`: Atomic file writes, TOCTOU-safe ETag/Range file reads, contained vault file and folder operations, chunked `rayon`-parallel rule-blind `SQLite` v5 index cache (`FTS5` trigram search + `trim_memory`), `VaultService`, and Base62 vault registry.
 - `events.rs`, `runtime.rs`, `error.rs`: Entity-neutral reactive event bus, single-vault session state machine, and `CoreError`.
 - `tests/{common/mod,api_vault,api_entities,api_files,api_plugins,api_config_logs,entity_conformance,ruleset_conformance,state_events}.rs`: Domain-scoped `CoreApi` integration suites and Layer 1/Layer 2/event conformance suites.
 
@@ -111,7 +112,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 - `tests/frontend/helpers/{mock_dom,shell_harness,app_base_harness}.mjs`: Shared Mock DOM and transport harnesses.
 - `tests/frontend/*.test.mjs`: Feature-scoped frontend test suites run via `node --test tests/frontend/*.test.mjs`.
 - `scripts/verify.sh`: Unified verification runner (`--fast` for rules/fmt/node/tsc; default for full workspace and excluded plugin WASM crate gates).
-- `scripts/check-rules.py`: Automated hygiene, Rust internal module DAG (`crate::`/`self::`/`super::`) and ES-module DAG cycle detection, import order, forbidden sink/macro/`#[allow]`, `AGENTS.md` size, and Tauri command parity checks across workspace crates and plugin Rust crates.
+- `scripts/check-rules.py`: Automated hygiene, spec draft/final versioning (`P-SPEC-DRAFT`), Rust internal module DAG (`crate::`/`self::`/`super::`) and ES-module DAG cycle detection, import order, forbidden sink/macro/`#[allow]`, `AGENTS.md` size, and Tauri command parity checks across workspace crates and plugin Rust crates.
 - `scripts/install-linux.sh`, `scripts/build-android-apk.sh`, `scripts/build-plugin-wasm.sh`, `scripts/pack-plugin.sh`: Linux desktop install/update/uninstall (`~/.local` or `--system` `/usr/local`), Android APK build/signing (`dist/android/`), Core WASM build (`build/wasm/`), and deterministic `.nomp` packaging (`dist/plugins/`).
 
 ## 6. Vertical-Slice Change Checklists
@@ -127,7 +128,7 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 1. Schema default/validation in `crates/stratomicon-core/src/config/{types,validation,codec,mutate}.rs`.
 2. Core reaction in `crates/stratomicon-core/src/api/config.rs` (or `plugins.rs`/`logging.rs`) + `CoreEvent::ConfigChanged` emission.
 3. UI control in `frontend/settings_view.js`, `frontend/file_handling_view.js`, or plugin settings view (`app-base/ui/editor_settings_view.js`, `app-log/ui/log_settings_view.js`).
-4. Spec sync in `docs/specs/strat-config-spec-0.8.0.md`.
+4. Spec sync in a new `docs/specs/strat-config-spec-<X.Y.Z>-draft.md` (`P-SPEC-DRAFT`; never edit finalized specs in place).
 
 ### Adding a New `.nom` Entity or Block Type (Core or External Plugin)
 1. Author a `STRAT-RULESET 0.5.0` `.nom` ruleset file (for example `rulesets/<domain>.nom`) declaring `entity_rule`, `block_rule`, and optional `sub_block_rule` blocks (`stratomicon-core` and `stratomicon-protocol` require zero changes).

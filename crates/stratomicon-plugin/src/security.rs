@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::types::{PluginManifest, PluginOrigin, PluginPermission, WasmMode};
 
+/// Default maximum cumulative file slice bytes read via `stratomicon_host` per WASM call (32 MiB).
+pub const DEFAULT_WASM_MAX_FILE_READ_BYTES: usize = 32 * 1024 * 1024;
+
 /// Default deterministic instruction fuel budget per WASM call.
 pub const DEFAULT_WASM_MAX_FUEL: u64 = 5_000_000;
 
@@ -435,6 +438,8 @@ impl WasmAccessState {
 /// Hard resource caps enforced on every sandboxed WASM execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WasmSandboxLimits {
+    /// Maximum cumulative bytes a guest may read via `stratomicon_host::read_file_slice` per call.
+    pub max_file_read_bytes: usize,
     /// Maximum instruction fuel budget per call (prevents infinite loops).
     pub max_fuel: u64,
     /// Maximum serialized input payload size passed to the guest.
@@ -450,6 +455,7 @@ pub struct WasmSandboxLimits {
 impl Default for WasmSandboxLimits {
     fn default() -> Self {
         Self {
+            max_file_read_bytes: DEFAULT_WASM_MAX_FILE_READ_BYTES,
             max_fuel: DEFAULT_WASM_MAX_FUEL,
             max_input_bytes: DEFAULT_WASM_MAX_INPUT_BYTES,
             max_memory_bytes: DEFAULT_WASM_MAX_MEMORY_BYTES,

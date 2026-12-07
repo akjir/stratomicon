@@ -6,12 +6,14 @@
 mod config;
 mod entities;
 mod events;
-mod files;
+pub(crate) mod files;
 mod logging;
 mod plugin_helpers;
-mod plugins;
+pub(crate) mod plugins;
 mod ruleset;
-mod vault;
+pub(crate) mod vault;
+
+use std::sync::Arc;
 
 use stratomicon_plugin::{PluginRegistry, PluginTrustPolicy};
 use stratomicon_ruleset::CompiledRegistry;
@@ -37,11 +39,12 @@ const LOGS_SUBDIRECTORY: &str = "logs";
 pub struct CoreApi {
     active_source: MutationSource,
     config: ConfigStore,
+    content_revision: u64,
     events: EventBus,
     has_explicit_log_directory: bool,
     logger: LogStore,
     plugins: PluginRegistry,
-    rulesets: CompiledRegistry,
+    rulesets: Arc<CompiledRegistry>,
     session: CoreSession,
     vault: Option<VaultService>,
 }
@@ -53,11 +56,12 @@ impl CoreApi {
         Self {
             active_source: MutationSource::Core,
             config: ConfigStore::new(),
+            content_revision: 0,
             events: EventBus::new(),
             has_explicit_log_directory: false,
             logger: LogStore::new(),
             plugins: PluginRegistry::new(PluginTrustPolicy::new()),
-            rulesets: CompiledRegistry::empty(),
+            rulesets: Arc::new(CompiledRegistry::empty()),
             session: CoreSession::new(mode),
             vault: None,
         }
@@ -65,6 +69,21 @@ impl CoreApi {
 
     /// Emits a domain event tagged with the active vault epoch and mutation source without cloning.
     fn emit_event(&mut self, event: CoreEvent) {
+        if matches!(
+            event,
+            CoreEvent::EntityCreated { .. }
+                | CoreEvent::EntityUpdated { .. }
+                | CoreEvent::EntityMoved { .. }
+                | CoreEvent::EntityDeleted { .. }
+                | CoreEvent::FolderCreated { .. }
+                | CoreEvent::FolderRenamed { .. }
+                | CoreEvent::FolderDeleted { .. }
+                | CoreEvent::VaultFileChanged { .. }
+                | CoreEvent::VaultFileMoved { .. }
+                | CoreEvent::PluginsChanged
+        ) {
+            self.content_revision = self.content_revision.wrapping_add(1);
+        }
         self.events
             .emit_and_notify(self.session.vault_epoch(), self.active_source, event);
     }

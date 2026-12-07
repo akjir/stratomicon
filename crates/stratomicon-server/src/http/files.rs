@@ -5,6 +5,7 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::header::{IF_NONE_MATCH, RANGE};
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -354,7 +355,7 @@ async fn handle_plugin_save_raw_text(
     Ok(Json(saved).into_response())
 }
 
-/// Handles `GET /api/files/raw/{*relative_path}`.
+/// Handles `GET /api/files/raw/{*relative_path}` with zero-read `304` and bounded `Range` `206`/`416`.
 async fn handle_raw_vault_file(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -365,10 +366,24 @@ async fn handle_raw_vault_file(
         .strip_prefix("/api/files/raw/")
         .ok_or(ServerError::InvalidPathSegment)?;
     let relative_path = security::percent_decode_relative_path(raw_relative)?;
-    let (bytes, content_type) =
-        run_blocking(move || Ok(state.core().read_vault_file_bytes(&relative_path)?)).await?;
+    let if_none_match = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let range_header = headers
+        .get(RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let outcome = run_blocking(move || {
+        Ok(state.core().read_vault_file_conditional(
+            &relative_path,
+            if_none_match.as_deref(),
+            range_header.as_deref(),
+        )?)
+    })
+    .await?;
     super::log_debug("transport", "Handled GET /api/files/raw.");
-    Ok(super::build_binary_response(&headers, bytes, content_type))
+    Ok(super::build_conditional_binary_response(outcome))
 }
 
 /// Handles `POST /api/files/read-base64`.

@@ -696,3 +696,46 @@ fn incremental_vault_open_syncs_unchanged_added_modified_and_deleted_entities() 
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+#[test]
+fn core_api_trim_memory_clears_wasm_cache_and_trims_open_index() {
+    let vault_dir = common::unique_temp_vault("trim-memory");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(
+        vault_dir.join("doc.pdf"),
+        "%PDF-1.7\n1 0 obj << /Type /Page >> endobj\ntrailer\n%%EOF\n",
+    )
+    .expect("write pdf");
+
+    let mut core = common::core_with_app_plugins();
+    let closed_trim = core
+        .trim_memory()
+        .expect("trim_memory without open vault must succeed");
+    assert_eq!(closed_trim.cleared_wasm_modules, 0);
+    assert!(!closed_trim.trimmed_index);
+
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let _ = core
+        .invoke_plugin_command(
+            "pdf",
+            "inspect_pdf",
+            &serde_json::json!({ "relativePath": "doc.pdf" }),
+        )
+        .expect("populate compiled wasm cache");
+
+    let active_trim = core
+        .trim_memory()
+        .expect("trim_memory with open vault and warm wasm cache must succeed");
+    assert_eq!(active_trim.cleared_wasm_modules, 1);
+    assert!(active_trim.trimmed_index);
+
+    let second_trim = core
+        .trim_memory()
+        .expect("second trim_memory must report zero cached modules");
+    assert_eq!(second_trim.cleared_wasm_modules, 0);
+    assert!(second_trim.trimmed_index);
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

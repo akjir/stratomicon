@@ -128,6 +128,7 @@ macro_rules! build_tauri_invoke_handler {
             vault::set_vault_path,
             vault::start_server,
             vault::stop_server,
+            vault::trim_memory,
         ]
     };
 }

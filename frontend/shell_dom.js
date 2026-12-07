@@ -8,7 +8,26 @@
 import { createShellIcon } from "./shell_icons.js";
 
 const INTERACTIVE_DRAG_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"]);
+const PACKAGE_VERSION_HEX_PATTERN = /^[0-9a-f]{12,64}$/;
 const TRAILING_PATH_SEPARATORS_PATTERN = /[/\\]+$/;
+
+/**
+ * Appends a short `?v=<packageSha256>` cache-busting token when a valid package SHA-256 digest
+ * is present so reloaded external plugin updates bypass stale WebView ES module caches cleanly.
+ * @param {string | null | undefined} assetUrl Resolved plugin asset URL.
+ * @param {string | null | undefined} packageSha256 Optional canonical lowercase SHA-256 package digest.
+ * @returns {string | null}
+ */
+export function appendPackageVersionQuery(assetUrl, packageSha256) {
+    if (typeof assetUrl !== "string" || assetUrl.length === 0) {
+        return null;
+    }
+    if (typeof packageSha256 !== "string" || !PACKAGE_VERSION_HEX_PATTERN.test(packageSha256)) {
+        return assetUrl;
+    }
+    const separator = assetUrl.includes("?") ? "&" : "?";
+    return `${assetUrl}${separator}v=${packageSha256.slice(0, 12)}`;
+}
 
 /**
  * Builds the fallback skeleton viewport element shown when no viewport plugin is active.
@@ -537,7 +556,8 @@ export function runMount(mountFunction, container) {
 
 /**
  * Returns true when a plugin descriptor defines a shell UI entry module that should activate at startup.
- * File-handler-only Web Component plugins (such as `pdf`) stay lazy until a matching file opens.
+ * Handler-only Web Component plugins (`fileHandlers`, `entityHandlers`, or `blockHandlers` with no
+ * `uiSlots` and not `required`) stay lazy until a matching file, entity, or block opens.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @returns {boolean}
  */
@@ -551,12 +571,15 @@ export function shouldActivateUiPlugin(plugin) {
     if (Boolean(plugin.required) || (Array.isArray(plugin.uiSlots) && plugin.uiSlots.length > 0)) {
         return true;
     }
-    const isFileHandlerOnly =
+    const hasFileHandlers =
         Array.isArray(plugin.fileHandlers) &&
         plugin.fileHandlers.length > 0 &&
         typeof plugin.ui.tagName === "string" &&
         plugin.ui.tagName.length > 0;
-    return !isFileHandlerOnly;
+    const hasNomHandlers =
+        (Array.isArray(plugin.entityHandlers) && plugin.entityHandlers.length > 0) ||
+        (Array.isArray(plugin.blockHandlers) && plugin.blockHandlers.length > 0);
+    return !hasFileHandlers && !hasNomHandlers;
 }
 
 /**

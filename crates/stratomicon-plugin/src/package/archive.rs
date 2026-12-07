@@ -116,6 +116,31 @@ impl NompArchive {
         Ok(hasher.finalize_hex())
     }
 
+    /// Returns `(crc32, uncompressed_size)` for a validated regular entry without touching disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when `raw_relative_path` is invalid, missing, or exceeds `max_bytes`.
+    pub(crate) fn entry_validator_parts(
+        &self,
+        raw_relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<(u32, u32), PluginError> {
+        let validated = validate::validate_plugin_relative_path(raw_relative_path)?;
+        let entry = self
+            .entries
+            .get(validated)
+            .ok_or(PluginError::AssetNotFound)?;
+        let declared_size = usize::try_from(entry.uncompressed_size).unwrap_or(usize::MAX);
+        if declared_size > max_bytes {
+            return Err(PluginError::AssetTooLarge {
+                length: declared_size,
+                max_length: max_bytes,
+            });
+        }
+        Ok((entry.crc32, entry.uncompressed_size))
+    }
+
     /// Returns true when the normalized `relative_path` exists as a regular file inside this archive.
     #[must_use]
     pub fn has_entry(&self, relative_path: &str) -> bool {

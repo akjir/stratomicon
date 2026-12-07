@@ -197,6 +197,8 @@ pub enum CoreError {
         /// Sanitized summary of the first blocking ruleset diagnostic.
         detail: String,
     },
+    /// Active vault lifecycle epoch changed while an off-lock operation was executing.
+    StaleVaultEpoch,
     /// Target relative path already exists on disk.
     TargetPathExists,
     /// Target folder name collides with an existing regular file in the same parent directory.
@@ -445,6 +447,10 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
             "schema_validation_failed",
             "Entity failed active ruleset validation.",
         ),
+        CoreError::StaleVaultEpoch => ErrorPresentation::new(
+            "stale_vault_epoch",
+            "Vault state changed before the operation could complete.",
+        ),
         CoreError::UnsupportedFileHandlerExtension => ErrorPresentation::new(
             "unsupported_file_handler_extension",
             MSG_UNSUPPORTED_FILE_HANDLER_EXT,
@@ -663,6 +669,7 @@ mod tests {
             CoreError::RawTextFileTooLarge { .. } => "raw_text_file_too_large",
             CoreError::RawTextInvalidContent => "raw_text_invalid_content",
             CoreError::SchemaValidationFailed { .. } => "schema_validation_failed",
+            CoreError::StaleVaultEpoch => "stale_vault_epoch",
             CoreError::TargetPathExists => "target_path_exists",
             CoreError::TargetPathIsFile => "target_path_is_file",
             CoreError::UnsupportedFileHandlerExtension => "unsupported_file_handler_extension",
@@ -732,6 +739,9 @@ mod tests {
             }
             CoreError::RawTextInvalidContent => "Raw text content must not contain null bytes.",
             CoreError::SchemaValidationFailed { .. } => "Entity failed active ruleset validation.",
+            CoreError::StaleVaultEpoch => {
+                "Vault state changed before the operation could complete."
+            }
             CoreError::TargetPathExists => "Target file path already exists in the vault.",
             CoreError::TargetPathIsFile => "A file with that name already exists in this location.",
             CoreError::UnsupportedFileHandlerExtension => MSG_UNSUPPORTED_FILE_HANDLER_EXT,
@@ -810,6 +820,7 @@ mod tests {
             CoreError::SchemaValidationFailed {
                 detail: "MissingRequiredField at line 3".to_owned(),
             },
+            CoreError::StaleVaultEpoch,
             CoreError::TargetPathExists,
             CoreError::TargetPathIsFile,
             CoreError::UnsupportedFileHandlerExtension,

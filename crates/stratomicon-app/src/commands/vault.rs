@@ -8,8 +8,8 @@ use tauri::State;
 
 use crate::commands;
 use crate::dto::{
-    RuntimeStatusDto, ServerStatusDto, VaultMutationResultDto, VaultRegistrySnapshotDto,
-    VaultSnapshotDto,
+    MemoryTrimReportDto, RuntimeStatusDto, ServerStatusDto, VaultMutationResultDto,
+    VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -231,6 +231,21 @@ pub(crate) async fn stop_server(state: State<'_, AppState>) -> Result<ServerStat
         .await
         .map_err(|_| IpcError::StateUnavailable)??;
     commands::log_debug("transport", "Handled stop_server IPC request.");
+    Ok(response)
+}
+
+/// Handles the `trim_memory` IPC command, evicting cached WASM modules and shrinking `SQLite` cache.
+#[tauri::command]
+pub(crate) async fn trim_memory(
+    state: State<'_, AppState>,
+) -> Result<MemoryTrimReportDto, IpcError> {
+    let app_state = state.inner().clone();
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        app_state.core().trim_memory().map_err(IpcError::from)
+    })
+    .await
+    .map_err(|_| IpcError::StateUnavailable)??;
+    commands::log_debug("transport", "Handled trim_memory IPC request.");
     Ok(response)
 }
 

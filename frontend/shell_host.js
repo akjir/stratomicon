@@ -41,10 +41,11 @@ import { createShellViewportController } from "./shell_viewport.js";
 import { createVaultViewController } from "./vault_view.js";
 
 const COMPACT_MOBILE_BREAKPOINT_PX = 900;
+const DEFAULT_IDLE_MEMORY_TRIM_DELAY_MS = 30_000;
 
 /**
  * Creates the minimal 6-region App Shell skeleton and Plugin GUI Framework runtime.
- * @param {{ autoSaveDebounceMs?: number, documentObject: Document, globalObject: StratomiconGlobalObject, importPluginModule?: (url: string) => Promise<unknown> }} options Shell host options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown> }} options Shell host options.
  * @returns {ShellHost}
  */
 export function createShellHost(options) {
@@ -696,6 +697,47 @@ export function createShellHost(options) {
         state,
         vaultController,
     });
+
+    const idleMemoryTrimDelayMs =
+        Number.isFinite(options.idleMemoryTrimDelayMs) && options.idleMemoryTrimDelayMs >= 0
+            ? options.idleMemoryTrimDelayMs
+            : DEFAULT_IDLE_MEMORY_TRIM_DELAY_MS;
+    let idleMemoryTrimTimer = null;
+
+    const clearIdleMemoryTrimTimer = () => {
+        if (idleMemoryTrimTimer !== null) {
+            clearTimeout(idleMemoryTrimTimer);
+            idleMemoryTrimTimer = null;
+        }
+    };
+
+    const scheduleIdleMemoryTrim = () => {
+        clearIdleMemoryTrimTimer();
+        if (
+            documentObject.visibilityState !== "hidden" ||
+            typeof state.transport?.trimMemory !== "function"
+        ) {
+            return;
+        }
+        idleMemoryTrimTimer = setTimeout(() => {
+            idleMemoryTrimTimer = null;
+            if (
+                documentObject.visibilityState === "hidden" &&
+                typeof state.transport?.trimMemory === "function"
+            ) {
+                void state.transport.trimMemory().catch(() => {});
+            }
+        }, idleMemoryTrimDelayMs);
+    };
+
+    addListener(documentObject, "visibilitychange", () => {
+        if (documentObject.visibilityState === "hidden") {
+            scheduleIdleMemoryTrim();
+        } else {
+            clearIdleMemoryTrimTimer();
+        }
+    });
+    disposers.push(clearIdleMemoryTrimTimer);
 
     bindShellChromeListeners({
         addListener,

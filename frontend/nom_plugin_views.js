@@ -9,7 +9,7 @@ import {
     createScopedPluginConfigApi,
     createScopedPluginTransport,
 } from "./plugin_sandbox.js";
-import { createPluginLogApi } from "./shell_dom.js";
+import { appendPackageVersionQuery, createPluginLogApi } from "./shell_dom.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
 
@@ -32,7 +32,12 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         return null;
     }
 
-    const entryUrl = resolveAssetUrl(hostOptions.transport, match.plugin.id, entryPath);
+    const entryUrl = resolveAssetUrl(
+        hostOptions.transport,
+        match.plugin.id,
+        entryPath,
+        match.plugin.packageSha256
+    );
     if (entryUrl === null) {
         return null;
     }
@@ -42,7 +47,8 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         documentObject,
         hostOptions.transport,
         match.plugin.id,
-        match.plugin.ui?.styles ?? null
+        match.plugin.ui?.styles ?? null,
+        match.plugin.packageSha256
     );
     let disposed = false;
     /** @type {NomPluginHostElement | null} */
@@ -201,11 +207,17 @@ export function resolveEntityHandler(plugins, entityDirective) {
  * @param {string | null} stylesPath Optional relative stylesheet path inside the plugin package.
  * @returns {string | null} Reference key when managed here, or `null`.
  */
-function acquirePluginStylesheet(documentObject, transport, pluginId, stylesPath) {
+function acquirePluginStylesheet(
+    documentObject,
+    transport,
+    pluginId,
+    stylesPath,
+    packageSha256 = null
+) {
     if (typeof stylesPath !== "string" || stylesPath.length === 0 || !documentObject.head) {
         return null;
     }
-    const stylesUrl = resolveAssetUrl(transport, pluginId, stylesPath);
+    const stylesUrl = resolveAssetUrl(transport, pluginId, stylesPath, packageSha256);
     if (stylesUrl === null) {
         return null;
     }
@@ -453,15 +465,19 @@ function releasePluginStylesheet(documentObject, key) {
 }
 
 /**
- * Resolves a plugin-contained asset URL via `transport.resolvePluginAssetUrl`.
+ * Resolves a plugin-contained asset URL via `transport.resolvePluginAssetUrl` with optional hash scoping.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} transport Transport adapter.
  * @param {string} pluginId Verified plugin ID.
  * @param {string} assetPath Contained relative asset path.
+ * @param {string | null | undefined} [packageSha256] Optional package SHA-256 hex digest.
  * @returns {string | null}
  */
-function resolveAssetUrl(transport, pluginId, assetPath) {
+function resolveAssetUrl(transport, pluginId, assetPath, packageSha256 = null) {
     if (typeof transport?.resolvePluginAssetUrl !== "function") {
         return null;
     }
-    return transport.resolvePluginAssetUrl(pluginId, assetPath);
+    return appendPackageVersionQuery(
+        transport.resolvePluginAssetUrl(pluginId, assetPath),
+        packageSha256
+    );
 }

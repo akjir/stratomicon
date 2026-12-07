@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::vault::{
-    build_server_status, RuntimeStatusDto, ServerStatusDto, VaultMutationResultDto,
-    VaultRegistrySnapshotDto, VaultSnapshotDto,
+    build_server_status, MemoryTrimReportDto, RuntimeStatusDto, ServerStatusDto,
+    VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 
 impl CoreBridge {
@@ -207,5 +207,18 @@ impl CoreBridge {
             core.with_mutation_source(self.source, |api| api.set_vault_path(raw_path))?
         };
         Ok(RuntimeStatusDto::from(status))
+    }
+
+    /// Releases reclaimable WASM module cache and `SQLite` index page cache memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking fails or `SQLite` memory trim pragmas fail.
+    pub fn trim_memory(&self) -> Result<MemoryTrimReportDto, CoreBridgeError> {
+        let report = {
+            let mut core = self.lock_core()?;
+            core.trim_memory()?
+        };
+        Ok(MemoryTrimReportDto::from(report))
     }
 }

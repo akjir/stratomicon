@@ -4,17 +4,21 @@
 //! Public and internal data types and capacity bounds for [`crate::registry::PluginRegistry`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
+use crate::error::PluginError;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec, WasmMode,
 };
 use crate::package::directory::{PluginPackageFormat, PluginPackageSource};
 use crate::package::version::PluginVersion;
-use crate::security::{PluginStatus, RiskLevel};
+use crate::security::{PluginStatus, RiskLevel, WasmSandboxLimits};
 use crate::sync_contract::SyncRuleSpec;
+use crate::wasm_runtime::{WasmEngine, WasmFileInput, WasmModuleCacheKey};
 
 /// Maximum number of plugins loaded into a single registry.
 pub const MAX_REGISTERED_PLUGINS: usize = 128;
@@ -116,6 +120,126 @@ pub struct PluginDescriptor {
     pub wasm_enabled: bool,
     /// Effective WebAssembly dependency mode (`none`, `optional`, or `required`).
     pub wasm_mode: WasmMode,
+}
+
+/// Self-contained validated WASM invocation handle safe to execute completely off-lock.
+pub struct PreparedWasmInvocation {
+    pub(crate) cache_key: WasmModuleCacheKey,
+    pub(crate) command: String,
+    pub(crate) engine: Arc<dyn WasmEngine>,
+    pub(crate) inline_wasm_bytes: Option<Vec<u8>>,
+    pub(crate) limits: WasmSandboxLimits,
+    pub(crate) package_source: PluginPackageSource,
+    pub(crate) plugin_id: String,
+    pub(crate) wasm_path: String,
+}
+
+impl PreparedWasmInvocation {
+    /// Returns the declared command name targeted by this invocation.
+    #[must_use]
+    pub fn command(&self) -> &str {
+        self.command.as_str()
+    }
+
+    /// Executes the validated command inside a fresh sandboxed WASM ABI `v2` instance without
+    /// holding any registry lock, loading `.wasm` bytes only on compiled-module cache miss.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when reading on cache miss, validation, fuel, memory, or guest logic fail.
+    pub fn execute(
+        &self,
+        payload: &JsonValue,
+        file_input: &WasmFileInput,
+    ) -> Result<JsonValue, PluginError> {
+        let mut loader = || {
+            load_wasm_bytes_for_plan(
+                self.inline_wasm_bytes.as_deref(),
+                &self.package_source,
+                &self.wasm_path,
+                self.limits.max_module_bytes,
+            )
+        };
+        self.engine.invoke_command(
+            &self.cache_key,
+            &mut loader,
+            &self.command,
+            payload,
+            file_input,
+            &self.limits,
+        )
+    }
+
+    /// Returns the sandbox limits captured when this invocation was prepared.
+    #[must_use]
+    pub const fn limits(&self) -> WasmSandboxLimits {
+        self.limits
+    }
+
+    /// Returns the verified canonical plugin identifier owning this invocation.
+    #[must_use]
+    pub fn plugin_id(&self) -> &str {
+        self.plugin_id.as_str()
+    }
+}
+
+/// Self-contained read-only handle to a validated active plugin asset for off-lock `ETag` and reads.
+#[derive(Clone, Debug)]
+pub struct ResolvedPluginAsset {
+    pub(crate) asset_path: String,
+    pub(crate) package_sha256: Option<String>,
+    pub(crate) package_source: PluginPackageSource,
+}
+
+impl ResolvedPluginAsset {
+    /// Computes a lightweight quoted HTTP `ETag` validator without reading or decompressing the file body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    pub fn compute_etag(&self, max_bytes: usize) -> Result<String, PluginError> {
+        self.package_source.compute_asset_etag(
+            &self.asset_path,
+            self.package_sha256.as_deref(),
+            max_bytes,
+        )
+    }
+
+    /// Reads the contained asset bytes off-lock while enforcing `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the asset is missing, invalid, or exceeds `max_bytes`.
+    pub fn read_bytes(&self, max_bytes: usize) -> Result<Vec<u8>, PluginError> {
+        self.package_source.read_file(&self.asset_path, max_bytes)
+    }
+}
+
+/// Loads `.wasm` bytes from inline memory or backing package on compiled-module cache miss.
+pub(crate) fn load_wasm_bytes_for_plan(
+    inline_wasm_bytes: Option<&[u8]>,
+    package_source: &PluginPackageSource,
+    wasm_path: &str,
+    max_module_bytes: usize,
+) -> Result<Vec<u8>, PluginError> {
+    if let Some(inline_bytes) = inline_wasm_bytes {
+        if inline_bytes.len() > max_module_bytes {
+            return Err(PluginError::WasmModuleTooLarge {
+                length: inline_bytes.len(),
+                max_length: max_module_bytes,
+            });
+        }
+        return Ok(inline_bytes.to_vec());
+    }
+    package_source
+        .read_file(wasm_path, max_module_bytes)
+        .map_err(|error| match error {
+            PluginError::AssetNotFound => PluginError::WasmArtifactMissing,
+            PluginError::AssetTooLarge { length, max_length } => {
+                PluginError::WasmModuleTooLarge { length, max_length }
+            }
+            other => other,
+        })
 }
 
 /// Validated external plugin entries staged prior to atomic replacement in `PluginRegistry`.

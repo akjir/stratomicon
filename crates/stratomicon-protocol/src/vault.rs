@@ -7,12 +7,31 @@ use std::net::SocketAddr;
 
 use serde::Serialize;
 use stratomicon_core::{
-    ConfigDocument, RuntimeStatus, VaultEntry, VaultMutationResult, VaultRegistrySnapshot,
-    VaultSnapshot, DEFAULT_SERVER_BIND_ADDRESS,
+    ConfigDocument, MemoryTrimReport, RuntimeStatus, VaultEntry, VaultMutationResult,
+    VaultRegistrySnapshot, VaultSnapshot, DEFAULT_SERVER_BIND_ADDRESS,
 };
 
 use crate::entities::{EntitySummaryDto, IndexStatsDto};
 use crate::files::VaultFileEntryDto;
+
+/// Serializable summary returned after trimming reclaimable WASM and `SQLite` runtime caches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryTrimReportDto {
+    /// Number of compiled WASM modules evicted from the LRU module cache.
+    pub cleared_wasm_modules: usize,
+    /// True when an open vault's `SQLite` index ran `wal_checkpoint(PASSIVE)` and `shrink_memory`.
+    pub trimmed_index: bool,
+}
+
+impl From<MemoryTrimReport> for MemoryTrimReportDto {
+    fn from(report: MemoryTrimReport) -> Self {
+        Self {
+            cleared_wasm_modules: report.cleared_wasm_modules,
+            trimmed_index: report.trimmed_index,
+        }
+    }
+}
 
 /// Serializable runtime status snapshot returned across IPC and HTTP boundaries.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
