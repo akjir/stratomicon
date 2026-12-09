@@ -76,6 +76,7 @@ export function createShellHost(options) {
         return writeClipboardTextWithFallback(text, {
             documentObject,
             globalObject,
+            isDisposed: () => disposed,
             transport: state.transport,
         });
     };
@@ -779,6 +780,9 @@ export function createShellHost(options) {
             vaultController.setTransport(transport);
 
             const runtime = await transport.getRuntimeStatus();
+            if (disposed) {
+                return;
+            }
             state.lastCoreEventSeq = Number.isFinite(runtime.eventSeq) ? runtime.eventSeq : 0;
             state.activeVaultEpoch = Number.isFinite(runtime.vaultEpoch) ? runtime.vaultEpoch : 0;
             vaultController.setCoreVersion(runtime.coreVersion);
@@ -798,6 +802,9 @@ export function createShellHost(options) {
             if (typeof transport.getConfig === "function") {
                 try {
                     const config = await transport.getConfig();
+                    if (disposed) {
+                        return;
+                    }
                     eventController.applyConfigSnapshotToShell(config);
                 } catch {
                     // Preserve default shell preferences when config endpoint is unavailable.
@@ -806,19 +813,34 @@ export function createShellHost(options) {
 
             await refreshWindowState();
             await refreshPlatformCapabilities();
+            if (disposed) {
+                return;
+            }
             if (isCompactMobileViewport(globalObject, state.windowState)) {
                 setPanelOpen("left", false, { persist: false });
                 setPanelOpen("right", false, { persist: false });
             }
             const plugins = await settingsController.refreshPluginsList();
+            if (disposed) {
+                return;
+            }
             await pluginManager.loadUiPlugins(plugins);
+            if (disposed) {
+                return;
+            }
             const startupTarget = await resolveStartupVaultTarget(runtime, vaultController);
+            if (disposed) {
+                return;
+            }
             let openedVault = null;
             if (startupTarget !== null) {
                 openedVault = await openVaultPath(startupTarget.path, {
                     mustExist: startupTarget.mustExist,
                     seedIfEmpty: startupTarget.seedIfEmpty,
                 });
+            }
+            if (disposed) {
+                return;
             }
             if (openedVault === null) {
                 vaultController.setVaultPath(null);
@@ -831,6 +853,9 @@ export function createShellHost(options) {
                 }
             }
             await settingsController.refreshServerStatus();
+            if (disposed) {
+                return;
+            }
             if (typeof transport.subscribeEvents === "function") {
                 if (typeof state.coreEventUnsubscribe === "function") {
                     state.coreEventUnsubscribe();
@@ -870,6 +895,7 @@ export function createShellHost(options) {
             clearExternalDragHighlight();
             tabsController.dispose();
             vaultController.dispose();
+            settingsController.setTransport(null);
             panelResizeController.dispose();
             viewportController.dispose();
             pluginManager.unloadAllPlugins();

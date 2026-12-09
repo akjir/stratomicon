@@ -106,8 +106,10 @@ impl CoreBridge {
         Ok(LogRecordResponseDto { recorded })
     }
 
-    /// Records a structured host, transport, or UI diagnostic event lazily with zero field or
-    /// string allocations when logging is disabled or filtered below the active threshold.
+    /// Records a structured host, transport, or UI diagnostic event lazily with zero allocations
+    /// and zero [`CoreApi`] lock contention when logging is disabled or below the active threshold.
+    ///
+    /// Runs `build_fields` off-lock so caller closures cannot deadlock or poison [`CoreApi`].
     ///
     /// # Errors
     ///
@@ -123,8 +125,18 @@ impl CoreBridge {
     where
         F: FnOnce(&mut BTreeMap<String, String>),
     {
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
+        if let Some(gate) = &self.log_filter_gate {
+            if !gate.allows_core(level) {
+                return Ok(false);
+            }
+        }
+        let mut fields = BTreeMap::new();
+        build_fields(&mut fields);
         let mut core = self.lock_core()?;
-        Ok(core.log_event_lazy(level, subsystem, event, message, build_fields))
+        Ok(core.log_event(level, subsystem, event, &fields, message))
     }
 
     /// Clears diagnostic logs on behalf of a verified Core plugin holding `log:manage`.
@@ -305,5 +317,180 @@ impl CoreBridge {
             })?
         };
         Ok(ConfigSnapshotDto::from(snapshot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use serde_json::Value as JsonValue;
+    use stratomicon_core::{CoreApi, LogLevel, LogSubsystem, MutationSource, RuntimeMode};
+
+    use crate::bridge::{CoreBridge, CoreBridgeError};
+    use crate::config::ConfigScopeDto;
+
+    fn logging_module_scope() -> ConfigScopeDto {
+        ConfigScopeDto {
+            kind: "module".to_owned(),
+            name: "logging".to_owned(),
+        }
+    }
+
+    #[test]
+    fn log_event_lazy_skips_closure_lock_free_when_disabled_or_below_threshold() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        assert!(!bridge.should_log_core(LogLevel::Info));
+        assert!(!bridge.should_log_core(LogLevel::Crash));
+
+        let mut closure_calls = 0usize;
+        let disabled = bridge
+            .log_event_lazy(
+                LogLevel::Info,
+                LogSubsystem::Transport,
+                "bridge.disabled",
+                None,
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("phase".to_owned(), "disabled".to_owned());
+                },
+            )
+            .expect("disabled lazy log must return Ok(false)");
+        assert!(!disabled);
+        assert_eq!(closure_calls, 0);
+
+        let scope = logging_module_scope();
+        let _ = bridge
+            .set_config_option(scope.clone(), "enabled", &JsonValue::Bool(true))
+            .expect("enable logging");
+        let _ = bridge
+            .set_config_option(scope, "level", &JsonValue::String("info".to_owned()))
+            .expect("set info level");
+
+        assert!(!bridge.should_log_core(LogLevel::Debug));
+        assert!(bridge.should_log_core(LogLevel::Info));
+        assert!(bridge.should_log_core(LogLevel::Crash));
+
+        let filtered = bridge
+            .log_event_lazy(
+                LogLevel::Debug,
+                LogSubsystem::Transport,
+                "bridge.debug",
+                None,
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("phase".to_owned(), "debug".to_owned());
+                },
+            )
+            .expect("filtered lazy log must return Ok(false)");
+        assert!(!filtered);
+        assert_eq!(closure_calls, 0);
+    }
+
+    #[test]
+    fn log_event_lazy_records_redacted_entries_and_allows_crash_bypass() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let scope = logging_module_scope();
+        let _ = bridge
+            .set_config_option(scope.clone(), "enabled", &JsonValue::Bool(true))
+            .expect("enable logging");
+        let _ = bridge
+            .set_config_option(
+                scope.clone(),
+                "level",
+                &JsonValue::String("info".to_owned()),
+            )
+            .expect("set info level");
+        {
+            let mut core = bridge.lock_core().expect("lock core");
+            core.register_log_secret("bridge-secret-value");
+        }
+
+        let mut closure_calls = 0usize;
+        let recorded = bridge
+            .log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Transport,
+                "bridge.warn",
+                Some("token=bridge-secret-value"),
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("secret".to_owned(), "bridge-secret-value".to_owned());
+                    fields.insert("outcome".to_owned(), "warned".to_owned());
+                },
+            )
+            .expect("enabled warn log must succeed");
+        assert!(recorded);
+        assert_eq!(closure_calls, 1);
+
+        let _ = bridge
+            .set_config_option(scope, "level", &JsonValue::String("error".to_owned()))
+            .expect("set error level");
+        assert!(!bridge.should_log_core(LogLevel::Warn));
+        assert!(bridge.should_log_core(LogLevel::Crash));
+
+        let crash_recorded = bridge
+            .log_event_lazy(
+                LogLevel::Crash,
+                LogSubsystem::Core,
+                "bridge.crash",
+                Some("fatal"),
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("code".to_owned(), "panic".to_owned());
+                },
+            )
+            .expect("crash log must bypass error threshold");
+        assert!(crash_recorded);
+        assert_eq!(closure_calls, 2);
+
+        let logs = bridge.get_logs().expect("read logs");
+        assert!(logs
+            .lines
+            .iter()
+            .any(|line| line.text.contains("bridge.warn") && line.text.contains("outcome=warned")));
+        assert!(logs
+            .lines
+            .iter()
+            .any(|line| line.text.contains("bridge.crash") && line.text.contains("code=panic")));
+        assert!(logs
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("bridge-secret-value")));
+    }
+
+    #[test]
+    fn log_event_lazy_returns_state_unavailable_without_running_closure_on_poisoned_mutex() {
+        let shared = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let bridge = CoreBridge::from_shared(Arc::clone(&shared), MutationSource::Ui);
+        let _ = bridge
+            .set_config_option(logging_module_scope(), "enabled", &JsonValue::Bool(true))
+            .expect("enable logging");
+
+        let poison_target = Arc::clone(&shared);
+        let join = thread::spawn(move || {
+            let _guard = poison_target
+                .lock()
+                .expect("lock before intentional unwind");
+            panic::resume_unwind(Box::new("intentional mutex poison test"));
+        });
+        assert!(join.join().is_err());
+
+        assert!(!bridge.should_log_core(LogLevel::Error));
+        let mut closure_calls = 0usize;
+        let outcome = bridge.log_event_lazy(
+            LogLevel::Error,
+            LogSubsystem::Transport,
+            "bridge.poisoned",
+            None,
+            |fields| {
+                closure_calls += 1;
+                fields.insert("state".to_owned(), "poisoned".to_owned());
+            },
+        );
+        assert!(matches!(outcome, Err(CoreBridgeError::StateUnavailable)));
+        assert_eq!(closure_calls, 0);
     }
 }

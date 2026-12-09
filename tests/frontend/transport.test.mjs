@@ -3018,6 +3018,10 @@ test("Transport adapters enforce parity for writeClipboardText and keep it block
             (error) => error instanceof TransportError && error.code === "invalid_clipboard_text"
         );
         await assert.rejects(
+            () => adapter.writeClipboardText("bad\uD800surrogate"),
+            (error) => error instanceof TransportError && error.code === "invalid_clipboard_text"
+        );
+        await assert.rejects(
             () => adapter.writeClipboardText("x".repeat(1_048_577)),
             (error) => error instanceof TransportError && error.code === "clipboard_text_too_large"
         );

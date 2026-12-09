@@ -52,7 +52,7 @@ export function formatVaultFileSize(rawBytes) {
  * Dynamically loads and mounts a plugin's registered vanilla Web Component inside `container`.
  * @param {HTMLElement} container Host mount container.
  * @param {OpenedPluginHandledFile} openedFile `OpenedVaultFileDto` with `kind === "plugin_handled"`.
- * @param {{ importModule?: (url: string) => Promise<unknown>, onOpenExternally: (path: string) => void, plugin?: PluginDescriptor | null, transport: StratomiconTransport | Readonly<ScopedPluginTransport> }} options Host callbacks, optional verified plugin descriptor, and transport.
+ * @param {{ importModule?: (url: string) => Promise<unknown>, isCurrentEpoch?: () => boolean, isPluginActive?: (pluginId: string) => boolean, onOpenExternally?: (path: string) => void, plugin?: PluginDescriptor | null, transport: StratomiconTransport | Readonly<ScopedPluginTransport> }} options Host callbacks, staleness guards, optional verified plugin descriptor, and transport.
  * @returns {Promise<{ dispose: () => void }>}
  */
 export async function mountPluginHostView(container, openedFile, options) {
@@ -71,14 +71,37 @@ export async function mountPluginHostView(container, openedFile, options) {
         activeStyleLink = null;
     };
 
-    const dispose = () => {
-        disposed = true;
-        if (mountedElement !== null && typeof mountedElement.disconnectedCallback === "function") {
-            mountedElement.disconnectedCallback();
+    const isStale = () => {
+        if (disposed) {
+            return true;
         }
+        if (typeof options.isCurrentEpoch === "function" && !options.isCurrentEpoch()) {
+            return true;
+        }
+        if (
+            typeof options.isPluginActive === "function" &&
+            !options.isPluginActive(openedFile.pluginId)
+        ) {
+            return true;
+        }
+        return false;
+    };
+
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        const activeElement = mountedElement;
         mountedElement = null;
-        detachStylesheet();
-        container.replaceChildren();
+        try {
+            if (activeElement !== null && typeof activeElement.disconnectedCallback === "function") {
+                activeElement.disconnectedCallback();
+            }
+        } finally {
+            detachStylesheet();
+            container.replaceChildren();
+        }
     };
 
     const tagName = String(openedFile.uiTagName ?? "");
@@ -127,7 +150,7 @@ export async function mountPluginHostView(container, openedFile, options) {
 
     try {
         await importModule(entryUrl);
-        if (disposed) {
+        if (isStale()) {
             detachStylesheet();
             return { dispose };
         }
@@ -160,7 +183,7 @@ export async function mountPluginHostView(container, openedFile, options) {
         }
     } catch {
         detachStylesheet();
-        if (!disposed) {
+        if (!isStale()) {
             renderPluginUnavailableCard(
                 container,
                 openedFile,
@@ -372,6 +395,42 @@ function defaultDynamicImport(moduleUrl) {
 }
 
 /**
+ * Renders a fallback notice when a plugin UI module cannot be mounted.
+ * @param {HTMLElement} container Host container.
+ * @param {OpenedPluginHandledFile} openedFile Plugin-handled file metadata.
+ * @param {string} reason Concise Sentence-case error note.
+ * @param {((relativePath: string) => void) | undefined} onOpenExternally Optional external launcher callback.
+ */
+function renderPluginUnavailableCard(container, openedFile, reason, onOpenExternally) {
+    const documentObject = container.ownerDocument;
+    const card = documentObject.createElement("section");
+    card.className = "file-fallback-card";
+
+    const heading = documentObject.createElement("h2");
+    heading.className = "file-fallback-title";
+    heading.textContent = openedFile.fileName || openedFile.relativePath;
+    card.appendChild(heading);
+
+    const message = documentObject.createElement("p");
+    message.className = "file-fallback-notice";
+    message.textContent = reason;
+    card.appendChild(message);
+
+    if (typeof onOpenExternally === "function") {
+        const openButton = documentObject.createElement("button");
+        openButton.type = "button";
+        openButton.className = "btn btn-primary";
+        openButton.textContent = "Open externally";
+        openButton.addEventListener("click", () => {
+            onOpenExternally(openedFile.relativePath);
+        });
+        card.appendChild(openButton);
+    }
+
+    container.replaceChildren(card);
+}
+
+/**
  * Resolves the verified plugin descriptor used to scope a file-handler Web Component context.
  * @param {OpenedPluginHandledFile} openedFile Classified file payload.
  * @param {PluginDescriptor | null | undefined} explicitPlugin Verified descriptor supplied by the Shell.
@@ -399,38 +458,4 @@ function resolveFileHostPluginDescriptor(openedFile, explicitPlugin) {
         origin: "external",
         permissions: fallbackPermissions,
     };
-}
-
-/**
- * Renders a fallback notice when a plugin UI module cannot be mounted.
- * @param {HTMLElement} container Host container.
- * @param {OpenedPluginHandledFile} openedFile Plugin-handled file metadata.
- * @param {string} reason Concise Sentence-case error note.
- * @param {(relativePath: string) => void} onOpenExternally External launcher callback.
- */
-function renderPluginUnavailableCard(container, openedFile, reason, onOpenExternally) {
-    const documentObject = container.ownerDocument;
-    const card = documentObject.createElement("section");
-    card.className = "file-fallback-card";
-
-    const heading = documentObject.createElement("h2");
-    heading.className = "file-fallback-title";
-    heading.textContent = openedFile.fileName || openedFile.relativePath;
-    card.appendChild(heading);
-
-    const message = documentObject.createElement("p");
-    message.className = "file-fallback-notice";
-    message.textContent = reason;
-    card.appendChild(message);
-
-    const openButton = documentObject.createElement("button");
-    openButton.type = "button";
-    openButton.className = "btn btn-primary";
-    openButton.textContent = "Open externally";
-    openButton.addEventListener("click", () => {
-        onOpenExternally(openedFile.relativePath);
-    });
-    card.appendChild(openButton);
-
-    container.replaceChildren(card);
 }

@@ -810,7 +810,17 @@ test("Code block supports Add block bar, optional language, verbatim Display/Edi
         );
         assert.ok(restingCopyBtn.textContent.includes("Copied"));
 
-        // 6. autoSizeTextarea reserves horizontal scrollbar height for overflowing code textareas.
+        // 6. IME composing Escape inside an editing block card must not cancel inline editing.
+        activeTextEditor.dispatchEvent({ isComposing: true, key: "Escape", type: "keydown" });
+        activeTextEditor.dispatchEvent({ key: "Escape", keyCode: 229, type: "keydown" });
+        await flushMicrotasks();
+        assert.equal(
+            displayBlocks.querySelector(".block-card-editing")?.dataset.blockDirective,
+            "text",
+            "IME composing Escape must not cancel active block inline edit"
+        );
+
+        // 7. autoSizeTextarea reserves horizontal scrollbar height for overflowing code textareas.
         const horizontalTextarea = documentObject.createElement("textarea");
         documentObject.body.appendChild(horizontalTextarea);
         horizontalTextarea.scrollHeight = 90;

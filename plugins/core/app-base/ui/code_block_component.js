@@ -23,6 +23,7 @@ import { autoSizeTextarea } from "./views.js";
 const CODE_BLOCK_HOST_STATES = new WeakMap();
 const COPY_FEEDBACK_DURATION_MS = 1500;
 const MAX_CODE_LANGUAGE_SCALARS = 64;
+let nextErrorCaptionSequence = 0;
 
 /**
  * Clears active copy-feedback timers and marks `host` disposed when unmounted from the DOM.
@@ -70,19 +71,70 @@ export function renderCodeBlockView(host, pluginContext) {
 }
 
 /**
- * Applies field-level validity styling and accessibility attributes from a `NOM Base 1.0.0` string check.
+ * Applies field-level validity styling, accessible error caption text, and `aria-describedby`
+ * attributes from a `NOM Base 1.0.0` string check.
  * @param {HTMLInputElement | HTMLTextAreaElement} control Target input or textarea element.
+ * @param {HTMLDivElement} errorCaption Associated inline error caption element.
  * @param {{ message: string | null, ok: boolean }} validation Validation outcome.
  */
-function applyControlValidationState(control, validation) {
+function applyControlValidationState(control, errorCaption, validation) {
     control.classList?.toggle("input-invalid", !validation.ok);
     if (validation.ok) {
         control.removeAttribute?.("aria-invalid");
+        control.removeAttribute?.("aria-describedby");
         control.title = "";
+        errorCaption.textContent = "";
+        errorCaption.hidden = true;
         return;
     }
+    const errorMessage = validation.message ?? "Invalid value.";
     control.setAttribute?.("aria-invalid", "true");
-    control.title = validation.message ?? "Invalid value.";
+    control.setAttribute?.("aria-describedby", errorCaption.id);
+    control.title = errorMessage;
+    errorCaption.textContent = errorMessage;
+    errorCaption.hidden = false;
+}
+
+/**
+ * Builds the verbatim `body` textarea group with inline validation feedback and autosave gating.
+ * @param {Document} documentObject DOM document factory.
+ * @param {NomBlock} block Mutable code block AST.
+ * @param {NomHandlerViewContext} nom Block view context.
+ * @returns {{ bodyTextarea: HTMLTextAreaElement, group: HTMLDivElement }}
+ */
+function buildBodyFieldGroup(documentObject, block, nom) {
+    const group = documentObject.createElement("div");
+    group.className = "field-stack-compact";
+    const errorCaption = buildFieldErrorCaption(documentObject, "body");
+
+    const bodyTextarea = documentObject.createElement("textarea");
+    bodyTextarea.className = "text-area block-auto-textarea code-body-area";
+    bodyTextarea.rows = 3;
+    bodyTextarea.placeholder = "Write or paste code...";
+    bodyTextarea.setAttribute("aria-label", "Code block body");
+    bodyTextarea.setAttribute("autocapitalize", "off");
+    bodyTextarea.setAttribute("autocomplete", "off");
+    bodyTextarea.setAttribute("autocorrect", "off");
+    bodyTextarea.setAttribute("spellcheck", "false");
+    bodyTextarea.setAttribute("wrap", "off");
+    bodyTextarea.value = getBlockFieldString(block, "body", "");
+    applyControlValidationState(
+        bodyTextarea,
+        errorCaption,
+        validateNomStringControl(bodyTextarea.value)
+    );
+    bodyTextarea.addEventListener("input", () => {
+        const validation = validateNomStringControl(bodyTextarea.value);
+        applyControlValidationState(bodyTextarea, errorCaption, validation);
+        setBlockDirectField(block, "body", [{ kind: "quoted", value: bodyTextarea.value }]);
+        autoSizeTextarea(bodyTextarea);
+        if (validation.ok) {
+            nom.onDirtyChange?.();
+        }
+    });
+    attachInlineKeyHandlers(bodyTextarea, true, nom);
+    group.append(bodyTextarea, errorCaption);
+    return { bodyTextarea, group };
 }
 
 /**
@@ -97,44 +149,14 @@ function buildCodeBlockEditor(documentObject, block, nom) {
     const wrapper = documentObject.createElement("div");
     wrapper.className = "field-stack";
 
-    const languageInput = documentObject.createElement("input");
-    languageInput.type = "text";
-    languageInput.className = "text-input code-language-input";
-    languageInput.maxLength = MAX_CODE_LANGUAGE_SCALARS * 2;
-    languageInput.placeholder = "Language (optional)";
-    languageInput.setAttribute("aria-label", "Code language");
-    languageInput.setAttribute("spellcheck", "false");
-    languageInput.value = getBlockFieldString(block, "language", "");
-    applyControlValidationState(
-        languageInput,
-        validateNomStringControl(languageInput.value.trim(), MAX_CODE_LANGUAGE_SCALARS)
-    );
-    languageInput.addEventListener("input", () => {
-        updateLanguageField(block, languageInput, nom);
-    });
-    attachInlineKeyHandlers(languageInput, false, nom);
-    wrapper.appendChild(languageInput);
+    const languageField = buildLanguageFieldGroup(documentObject, block, nom);
+    const bodyField = buildBodyFieldGroup(documentObject, block, nom);
+    wrapper.append(languageField.group, bodyField.group);
 
-    const bodyTextarea = documentObject.createElement("textarea");
-    bodyTextarea.className = "text-area block-auto-textarea code-body-area";
-    bodyTextarea.rows = 3;
-    bodyTextarea.placeholder = "Write or paste code...";
-    bodyTextarea.setAttribute("aria-label", "Code block body");
-    bodyTextarea.setAttribute("spellcheck", "false");
-    bodyTextarea.value = getBlockFieldString(block, "body", "");
-    applyControlValidationState(bodyTextarea, validateNomStringControl(bodyTextarea.value));
-    bodyTextarea.addEventListener("input", () => {
-        applyControlValidationState(bodyTextarea, validateNomStringControl(bodyTextarea.value));
-        setBlockDirectField(block, "body", [{ kind: "quoted", value: bodyTextarea.value }]);
-        autoSizeTextarea(bodyTextarea);
-        nom.onDirtyChange?.();
-    });
-    attachInlineKeyHandlers(bodyTextarea, true, nom);
-    wrapper.appendChild(bodyTextarea);
-
-    const initialFocus = nom.focusHint?.field === "language" ? languageInput : bodyTextarea;
+    const initialFocus =
+        nom.focusHint?.field === "language" ? languageField.languageInput : bodyField.bodyTextarea;
     nom.onRegisterFocusTarget?.(initialFocus);
-    return { bodyTextarea, wrapper };
+    return { bodyTextarea: bodyField.bodyTextarea, wrapper };
 }
 
 /**
@@ -193,6 +215,7 @@ function buildCodeBlockPre(documentObject, bodyText, readOnly, nom) {
     preElement.className = readOnly
         ? "code-block-pre"
         : "code-block-pre inline-editable-surface";
+    preElement.tabIndex = 0;
     if (bodyText.length === 0) {
         const placeholder = documentObject.createElement("span");
         placeholder.className = "inline-placeholder";
@@ -288,6 +311,59 @@ function buildCopyButton(documentObject, bodyText, nom, hostState, renderGenerat
 }
 
 /**
+ * Builds a hidden live-region caption element surfacing field-level validation feedback on all input modes.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} fieldName Field role label used in the unique caption ID.
+ * @returns {HTMLDivElement}
+ */
+function buildFieldErrorCaption(documentObject, fieldName) {
+    nextErrorCaptionSequence += 1;
+    const caption = documentObject.createElement("div");
+    caption.id = `code-field-error-${fieldName}-${nextErrorCaptionSequence}`;
+    caption.className = "code-field-error";
+    caption.setAttribute("role", "alert");
+    caption.setAttribute("aria-live", "polite");
+    caption.hidden = true;
+    return caption;
+}
+
+/**
+ * Builds the optional `language` input group with inline validation feedback and autosave gating.
+ * @param {Document} documentObject DOM document factory.
+ * @param {NomBlock} block Mutable code block AST.
+ * @param {NomHandlerViewContext} nom Block view context.
+ * @returns {{ group: HTMLDivElement, languageInput: HTMLInputElement }}
+ */
+function buildLanguageFieldGroup(documentObject, block, nom) {
+    const group = documentObject.createElement("div");
+    group.className = "field-stack-compact";
+    const errorCaption = buildFieldErrorCaption(documentObject, "language");
+
+    const languageInput = documentObject.createElement("input");
+    languageInput.type = "text";
+    languageInput.className = "text-input code-language-input";
+    languageInput.maxLength = MAX_CODE_LANGUAGE_SCALARS * 2;
+    languageInput.placeholder = "Language (optional)";
+    languageInput.setAttribute("aria-label", "Code language");
+    languageInput.setAttribute("autocapitalize", "off");
+    languageInput.setAttribute("autocomplete", "off");
+    languageInput.setAttribute("autocorrect", "off");
+    languageInput.setAttribute("spellcheck", "false");
+    languageInput.value = getBlockFieldString(block, "language", "");
+    applyControlValidationState(
+        languageInput,
+        errorCaption,
+        validateNomStringControl(languageInput.value.trim(), MAX_CODE_LANGUAGE_SCALARS)
+    );
+    languageInput.addEventListener("input", () => {
+        updateLanguageField(block, languageInput, errorCaption, nom);
+    });
+    attachInlineKeyHandlers(languageInput, false, nom);
+    group.append(languageInput, errorCaption);
+    return { group, languageInput };
+}
+
+/**
  * Cancels any pending `"Copied"` reset timer stored on `hostState`.
  * @param {{ copyFeedbackTimerId: ReturnType<typeof setTimeout> | null }} hostState Per-host lifecycle state.
  */
@@ -363,12 +439,7 @@ async function handleCopyButtonClick(
     hostState,
     renderGeneration
 ) {
-    let copied = false;
-    try {
-        copied = await copyCodeText(documentObject, bodyText, nom);
-    } catch {
-        copied = false;
-    }
+    const copied = await copyCodeText(documentObject, bodyText, nom);
     if (!copied || !isRenderActive(button, hostState, renderGeneration)) {
         return;
     }
@@ -442,18 +513,19 @@ function scheduleCopyFeedbackReset(documentObject, button, nom, hostState, rende
  * Validates and updates or removes the optional `language` direct field on `block`.
  * @param {NomBlock} block Mutable code block AST.
  * @param {HTMLInputElement} languageInput Language input element.
+ * @param {HTMLDivElement} errorCaption Associated inline error caption element.
  * @param {NomHandlerViewContext} nom Block view context.
  */
-function updateLanguageField(block, languageInput, nom) {
+function updateLanguageField(block, languageInput, errorCaption, nom) {
     const trimmed = languageInput.value.trim();
-    applyControlValidationState(
-        languageInput,
-        validateNomStringControl(trimmed, MAX_CODE_LANGUAGE_SCALARS)
-    );
+    const validation = validateNomStringControl(trimmed, MAX_CODE_LANGUAGE_SCALARS);
+    applyControlValidationState(languageInput, errorCaption, validation);
     if (trimmed.length === 0) {
         removeBlockDirectField(block, "language");
     } else {
         setBlockDirectField(block, "language", [{ kind: "quoted", value: trimmed }]);
     }
-    nom.onDirtyChange?.();
+    if (validation.ok) {
+        nom.onDirtyChange?.();
+    }
 }

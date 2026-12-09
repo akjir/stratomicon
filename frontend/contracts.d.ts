@@ -1608,6 +1608,7 @@ interface MountNomPluginElementOptions {
     importModule?: (url: string) => Promise<unknown>;
     isCurrentEpoch?: () => boolean;
     isPluginActive?: (pluginId: string) => boolean;
+    sanitizeNomContext?: ((nomContext: NomHandlerViewContext) => NomHandlerViewContext) | null;
     transport: StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined;
 }
 
@@ -1687,7 +1688,9 @@ interface ShellFileViewsApi {
         openedFile: OpenedPluginHandledFile,
         options: {
             importModule?: (url: string) => Promise<unknown>;
-            onOpenExternally: (path: string) => void;
+            isCurrentEpoch?: () => boolean;
+            isPluginActive?: (pluginId: string) => boolean;
+            onOpenExternally?: (path: string) => void;
             plugin?: PluginDescriptor | null;
             transport: Readonly<ScopedPluginTransport> | StratomiconTransport;
         }

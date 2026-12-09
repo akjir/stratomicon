@@ -9,7 +9,6 @@
 import { hasSelectedText } from "./inline.js";
 
 const MAX_NOM_TOKEN_BYTES = 65_536;
-const TEXT_ENCODER = new TextEncoder();
 
 /**
  * Attaches keyboard commit (`Enter` or `Ctrl+Enter`) and cancel (`Escape`) handlers on an inline control,
@@ -21,7 +20,7 @@ const TEXT_ENCODER = new TextEncoder();
 export function attachInlineKeyHandlers(control, multiline, nom) {
     control.addEventListener("keydown", (rawEvent) => {
         const event = /** @type {KeyboardEvent} */ (rawEvent);
-        if (event.isComposing) {
+        if (event.isComposing || event.keyCode === 229) {
             return;
         }
         if (event.key === "Escape") {
@@ -77,7 +76,8 @@ export function preventMouseDownFocusLoss(element) {
 
 /**
  * Validates a `.nom` `QuotedString` field value against `NOM-LEX-001` forbidden scalars,
- * `NOM-VAL-002` `MAX_TOKEN_BYTES` (`65_536` serialized bytes), and an optional Unicode scalar cap.
+ * `NOM-VAL-002` `MAX_TOKEN_BYTES` (`65_536` serialized bytes), and an optional Unicode scalar cap
+ * in a single bounded, zero-allocation pass.
  * @param {string} text Candidate field text.
  * @param {number | null} [maxScalars] Optional maximum decoded Unicode scalar count.
  * @returns {{ message: string | null, ok: boolean }}
@@ -87,7 +87,7 @@ export function validateNomStringControl(text, maxScalars = null) {
         return { message: "Value must be text.", ok: false };
     }
     let scalarCount = 0;
-    let extraEscapeBytes = 0;
+    let serializedBytes = 2;
     for (let index = 0; index < text.length; index += 1) {
         const codePoint = text.codePointAt(index);
         if (codePoint === undefined) {
@@ -96,42 +96,27 @@ export function validateNomStringControl(text, maxScalars = null) {
         if (codePoint > 0xffff) {
             index += 1;
         }
-        scalarCount += 1;
         if (isForbiddenNomScalar(codePoint)) {
             return {
                 message: "Contains unsupported control, BOM, or BiDi override characters.",
                 ok: false,
             };
         }
-        if (
-            codePoint === 0x09 ||
-            codePoint === 0x0a ||
-            codePoint === 0x0d ||
-            codePoint === 0x22 ||
-            codePoint === 0x5c
-        ) {
-            extraEscapeBytes += 1;
+        scalarCount += 1;
+        if (maxScalars !== null && scalarCount > maxScalars) {
+            return { message: `Must be at most ${maxScalars} characters.`, ok: false };
         }
-    }
-    if (maxScalars !== null && scalarCount > maxScalars) {
-        return {
-            message: `Must be at most ${maxScalars} characters.`,
-            ok: false,
-        };
-    }
-    const serializedBytes = TEXT_ENCODER.encode(text).byteLength + extraEscapeBytes + 2;
-    if (serializedBytes > MAX_NOM_TOKEN_BYTES) {
-        return {
-            message: "Exceeds the 64 KiB .nom string limit.",
-            ok: false,
-        };
+        serializedBytes += nomSerializedScalarBytes(codePoint);
+        if (serializedBytes > MAX_NOM_TOKEN_BYTES) {
+            return { message: "Exceeds the 64 KiB .nom string limit.", ok: false };
+        }
     }
     return { message: null, ok: true };
 }
 
 /**
  * Returns true when `codePoint` is rejected by `NOM Base 1.0.0` (`NOM-LEX-001`) string lexing/serialization.
- * @param {number} codePoint Unicode scalar code point.
+ * @param {number} codePoint Unicode scalar or unpaired UTF-16 surrogate code point.
  * @returns {boolean}
  */
 function isForbiddenNomScalar(codePoint) {
@@ -150,5 +135,35 @@ function isForbiddenNomScalar(codePoint) {
     if (codePoint >= 0x2066 && codePoint <= 0x2069) {
         return true;
     }
+    if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
+        return true;
+    }
     return codePoint === 0xfeff;
+}
+
+/**
+ * Returns the UTF-8 byte length occupied by one decoded scalar inside a serialized `.nom` `QuotedString`.
+ * @param {number} codePoint Validated Unicode scalar value.
+ * @returns {number}
+ */
+function nomSerializedScalarBytes(codePoint) {
+    if (
+        codePoint === 0x09 ||
+        codePoint === 0x0a ||
+        codePoint === 0x0d ||
+        codePoint === 0x22 ||
+        codePoint === 0x5c
+    ) {
+        return 2;
+    }
+    if (codePoint <= 0x7f) {
+        return 1;
+    }
+    if (codePoint <= 0x7ff) {
+        return 2;
+    }
+    if (codePoint <= 0xffff) {
+        return 3;
+    }
+    return 4;
 }

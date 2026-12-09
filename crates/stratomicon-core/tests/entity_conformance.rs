@@ -667,23 +667,23 @@ fn code_block_enforces_unicode_scalar_bounds_crlf_and_layer1_forbidden_scalars()
         .expect("create initial code block entity");
 
     // Exact 64 multi-byte UTF-8 scalars (128 bytes) and CRLF code body round-trip cleanly.
-    let mut exact_unicode_lang = created.file;
-    let max_scalars_lang = "é".repeat(64);
+    let mut exact_unicode_language = created.file;
+    let max_scalars_language = "é".repeat(64);
     let crlf_snippet = "line1\r\n\tline2\r\n";
-    exact_unicode_lang.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
+    exact_unicode_language.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
         argument_spans: Vec::new(),
-        arguments: vec![ArgumentToken::QuotedString(max_scalars_lang.clone())],
+        arguments: vec![ArgumentToken::QuotedString(max_scalars_language.clone())],
         name: "language".into(),
         span: None,
     });
-    exact_unicode_lang.entity.blocks[0].children[1] = BlockMember::Field(FieldNode {
+    exact_unicode_language.entity.blocks[0].children[1] = BlockMember::Field(FieldNode {
         argument_spans: Vec::new(),
         arguments: vec![ArgumentToken::QuotedString(crlf_snippet.into())],
         name: "body".into(),
         span: None,
     });
     let saved_unicode = core
-        .save_entity(&exact_unicode_lang)
+        .save_entity(&exact_unicode_language)
         .expect("64 multi-byte UTF-8 scalars and CRLF body must save");
     assert!(saved_unicode.validation.is_conformant());
     let reloaded_unicode = core
@@ -699,7 +699,7 @@ fn code_block_enforces_unicode_scalar_bounds_crlf_and_layer1_forbidden_scalars()
         .collect();
     assert_eq!(
         reloaded_fields[0].arguments,
-        vec![ArgumentToken::QuotedString(max_scalars_lang)]
+        vec![ArgumentToken::QuotedString(max_scalars_language)]
     );
     assert_eq!(
         reloaded_fields[1].arguments,
@@ -716,7 +716,10 @@ fn code_block_enforces_unicode_scalar_bounds_crlf_and_layer1_forbidden_scalars()
             span: None,
         });
         assert!(
-            core.save_entity(&forbidden_body).is_err(),
+            matches!(
+                core.save_entity(&forbidden_body),
+                Err(CoreError::NomBase(_))
+            ),
             "forbidden NOM scalar must be rejected in code.body"
         );
     }

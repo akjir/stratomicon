@@ -80,9 +80,13 @@ export function createShellPluginManager(context) {
         const isCore = plugin.origin === "core";
         const ownedSettingsSectionIds = new Set();
         let revoked = false;
-        registrationDisposers.add(() => {
+        const revokeCapability = () => {
             revoked = true;
-        });
+        };
+        /** @type {(() => void) & { isRevocation?: boolean }} */ (
+            revokeCapability
+        ).isRevocation = true;
+        registrationDisposers.add(revokeCapability);
         const isAlive = () => !revoked && !signal?.aborted;
         const trackDisposer = (disposer) => {
             if (typeof disposer !== "function") {
@@ -205,11 +209,11 @@ export function createShellPluginManager(context) {
                 if (!isAlive()) {
                     return;
                 }
-                if (
-                    tabId !== undefined &&
-                    !isCore &&
-                    !ownedSettingsSectionIds.has(tabId)
-                ) {
+                if (tabId === undefined) {
+                    if (!isOwnerOrCore()) {
+                        return;
+                    }
+                } else if (!isCore && !ownedSettingsSectionIds.has(tabId)) {
                     return;
                 }
                 settingsController.openSettings(tabId);
@@ -226,10 +230,28 @@ export function createShellPluginManager(context) {
                 requireCoreShellAction("rebuildIndex");
                 return triggerRebuildIndex();
             },
-            registerPanelFooter: (side, spec) => trackDisposer(registerPanelFooter(side, spec)),
-            registerPanelView: (side, spec) => trackDisposer(registerPanelView(side, spec)),
-            registerRibbonAction: (spec) => trackDisposer(registerRibbonAction(spec)),
+            registerPanelFooter(side, spec) {
+                if (!isAlive()) {
+                    return () => {};
+                }
+                return trackDisposer(registerPanelFooter(side, spec));
+            },
+            registerPanelView(side, spec) {
+                if (!isAlive()) {
+                    return () => {};
+                }
+                return trackDisposer(registerPanelView(side, spec));
+            },
+            registerRibbonAction(spec) {
+                if (!isAlive()) {
+                    return () => {};
+                }
+                return trackDisposer(registerRibbonAction(spec));
+            },
             registerSettingsSection(spec) {
+                if (!isAlive()) {
+                    return () => {};
+                }
                 const rawId = typeof spec?.id === "string" ? spec.id.trim() : "";
                 const resolvedId = rawId.length > 0 ? rawId : pluginId;
                 const disposeSection = settingsController.registerPluginSection(pluginId, spec, {
@@ -241,9 +263,24 @@ export function createShellPluginManager(context) {
                     disposeSection();
                 });
             },
-            registerStatusItem: (spec) => trackDisposer(registerStatusItem(spec)),
-            registerTitlebarItem: (spec) => trackDisposer(registerTitlebarItem(spec)),
-            registerViewport: (spec) => trackDisposer(registerViewport(spec)),
+            registerStatusItem(spec) {
+                if (!isAlive()) {
+                    return () => {};
+                }
+                return trackDisposer(registerStatusItem(spec));
+            },
+            registerTitlebarItem(spec) {
+                if (!isAlive()) {
+                    return () => {};
+                }
+                return trackDisposer(registerTitlebarItem(spec));
+            },
+            registerViewport(spec) {
+                if (!isAlive()) {
+                    return () => {};
+                }
+                return trackDisposer(registerViewport(spec));
+            },
             setFocusedViewportPane(paneId) {
                 if (!isOwnerOrCore()) {
                     return false;
@@ -485,17 +522,33 @@ function buildFileViewsApi(plugin, context, isOwnerOrCore) {
         extractVaultFolderPath,
         formatVaultFileSize,
         mountPluginHostView(container, openedFile, mountOptions) {
-            if (!isOwnerOrCore() || container?.ownerDocument !== documentObject) {
+            if (!isOwnerOrCore() || !isGenuineHostContainer(container, documentObject)) {
                 return Promise.resolve({ dispose() {} });
             }
-            const targetDescriptor = state.pluginDescriptors.get(openedFile.pluginId) ?? null;
-            if (!isCore && targetDescriptor?.origin === "core") {
+            const rawPluginId = openedFile?.pluginId;
+            const targetPluginId = typeof rawPluginId === "string" ? rawPluginId : "";
+            const targetDescriptor = state.pluginDescriptors.get(targetPluginId) ?? null;
+            const hasDeclaredFileHandlers =
+                Array.isArray(targetDescriptor?.fileHandlers) &&
+                targetDescriptor.fileHandlers.length > 0;
+            if (
+                !isPluginActive(targetDescriptor) ||
+                !hasDeclaredFileHandlers ||
+                (!isCore && targetDescriptor.origin === "core")
+            ) {
                 return Promise.resolve({ dispose() {} });
             }
-            return mountPluginHostView(container, openedFile, {
+            const verifiedOpenedFile = buildVerifiedOpenedFileSnapshot(
+                openedFile,
+                targetDescriptor
+            );
+            const capturedEpoch = state.activeVaultEpoch;
+            return mountPluginHostView(container, verifiedOpenedFile, {
                 importModule: isCore
                     ? (mountOptions?.importModule ?? importPluginModule)
                     : importPluginModule,
+                isCurrentEpoch: () => isOwnerOrCore() && state.activeVaultEpoch === capturedEpoch,
+                isPluginActive: (id) => isPluginActive(state.pluginDescriptors.get(id)),
                 onOpenExternally: mountOptions?.onOpenExternally,
                 plugin: targetDescriptor,
                 transport: state.transport ?? (isCore ? mountOptions?.transport : null),
@@ -537,17 +590,24 @@ function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
 
     const getActivePlugins = () => state.pluginDescriptors.values();
     const isPluginActiveNow = (targetPluginId) =>
-        Boolean(state.pluginDescriptors.get(targetPluginId)?.active);
+        isPluginActive(state.pluginDescriptors.get(targetPluginId));
 
     const mountResolvedMatch = (container, match, nomContext, mountOptions) => {
-        if (match === null || !isOwnerOrCore() || container?.ownerDocument !== documentObject) {
+        if (
+            match === null ||
+            !isOwnerOrCore() ||
+            !isGenuineHostContainer(container, documentObject)
+        ) {
             return Promise.resolve(null);
         }
         if (!callerIsCore && match.plugin.origin === "core") {
             return Promise.resolve(null);
         }
-        const sanitizedNomContext =
-            match.plugin.origin === "core" ? nomContext : stripCorePrivilegedNomCallbacks(nomContext);
+        const sanitizeNomContext =
+            match.plugin.origin === "core" ? null : stripCorePrivilegedNomCallbacks;
+        const sanitizedNomContext = sanitizeNomContext
+            ? sanitizeNomContext(nomContext)
+            : nomContext;
         const capturedEpoch = Number.isFinite(sanitizedNomContext?.vaultEpoch)
             ? sanitizedNomContext.vaultEpoch
             : state.activeVaultEpoch;
@@ -565,6 +625,7 @@ function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
                 state.activeVaultEpoch === capturedEpoch &&
                 (callerIsCurrent === null || Boolean(callerIsCurrent())),
             isPluginActive: isPluginActiveNow,
+            sanitizeNomContext,
             transport: state.transport ?? (callerIsCore ? mountOptions?.transport : null),
         });
     };
@@ -601,6 +662,56 @@ function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
                 pluginId: match.plugin.id,
             });
         },
+    });
+}
+
+/**
+ * Builds an immutable `OpenedPluginHandledFile` snapshot with identity, UI asset paths, and WASM
+ * capability flags pinned strictly from the Shell's verified `targetDescriptor` to prevent TOCTOU
+ * getters or cross-plugin descriptor spoofing.
+ * @param {OpenedPluginHandledFile} openedFile Caller-supplied file payload.
+ * @param {PluginDescriptor} targetDescriptor Verified active plugin descriptor.
+ * @returns {Readonly<OpenedPluginHandledFile>}
+ */
+function buildVerifiedOpenedFileSnapshot(openedFile, targetDescriptor) {
+    const rawHandler = openedFile?.handler;
+    const isHandlerObject = Boolean(rawHandler && typeof rawHandler === "object");
+    const rawExtensions = isHandlerObject ? rawHandler.extensions : null;
+    const rawMimeTypes = isHandlerObject ? rawHandler.mimeTypes : null;
+    const rawMode = isHandlerObject ? rawHandler.mode : null;
+    const rawPriority = isHandlerObject ? rawHandler.priority : null;
+    const handler = isHandlerObject
+        ? Object.freeze({
+              extensions: Array.isArray(rawExtensions) ? [...rawExtensions] : [],
+              mimeTypes: Array.isArray(rawMimeTypes) ? [...rawMimeTypes] : [],
+              mode: String(rawMode ?? "view"),
+              priority: Number.isFinite(rawPriority) ? rawPriority : 100,
+          })
+        : targetDescriptor.fileHandlers[0];
+    const rawFileName = openedFile?.fileName;
+    const rawRelativePath = openedFile?.relativePath;
+    const rawSizeBytes = openedFile?.sizeBytes;
+    const rawSyncRules = openedFile?.syncRules ?? null;
+    const hasWasm = Boolean(
+        targetDescriptor.wasmDeclared ||
+            (typeof targetDescriptor.wasmMode === "string" && targetDescriptor.wasmMode !== "none")
+    );
+    const wasmEnabled = Boolean(targetDescriptor.wasmEnabled);
+    return Object.freeze({
+        fileName: typeof rawFileName === "string" ? rawFileName : "",
+        handler,
+        hasWasm,
+        kind: "plugin_handled",
+        pluginId: targetDescriptor.id,
+        relativePath: typeof rawRelativePath === "string" ? rawRelativePath : "",
+        sizeBytes: Number.isFinite(rawSizeBytes) ? rawSizeBytes : 0,
+        syncRules: rawSyncRules,
+        uiEntry: typeof targetDescriptor.ui?.entry === "string" ? targetDescriptor.ui.entry : null,
+        uiStyles:
+            typeof targetDescriptor.ui?.styles === "string" ? targetDescriptor.ui.styles : null,
+        uiTagName:
+            typeof targetDescriptor.ui?.tagName === "string" ? targetDescriptor.ui.tagName : null,
+        wasmEnabled,
     });
 }
 
@@ -842,6 +953,31 @@ function createViewportRegistrar(context, plugin) {
 }
 
 /**
+ * Returns true only when `container` is a genuine Element owned by `documentObject` without
+ * forged own-property `replaceChildren` or `removeChild` interception traps.
+ * @param {unknown} container Candidate DOM mount container.
+ * @param {Document} documentObject Verified host DOM document.
+ * @returns {boolean}
+ */
+function isGenuineHostContainer(container, documentObject) {
+    if (!container || typeof container !== "object") {
+        return false;
+    }
+    const candidate = /** @type {HTMLElement} */ (container);
+    if (candidate.nodeType !== 1 || candidate.ownerDocument !== documentObject) {
+        return false;
+    }
+    if (Object.hasOwn(candidate, "replaceChildren") || Object.hasOwn(candidate, "removeChild")) {
+        return false;
+    }
+    const elementConstructor = documentObject?.defaultView?.Element;
+    if (typeof elementConstructor === "function" && !(candidate instanceof elementConstructor)) {
+        return false;
+    }
+    return true;
+}
+
+/**
  * Dynamically imports and activates a single eligible UI plugin module under a scoped capability context.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
@@ -964,14 +1100,28 @@ function removeStylesheetLink(styleLink) {
 }
 
 /**
- * Invokes every host-tracked registration disposer in reverse order, isolating individual failures.
- * @param {Set<() => void> | undefined} registrationDisposers Tracked disposer bucket.
+ * Invokes capability revocations first and then every host-tracked registration disposer in
+ * reverse order, isolating individual failures.
+ * @param {Set<(() => void) & { isRevocation?: boolean }> | undefined} registrationDisposers Tracked disposer bucket.
  */
 function runAllTrackedDisposers(registrationDisposers) {
     if (!registrationDisposers || registrationDisposers.size === 0) {
         return;
     }
-    for (const disposer of [...registrationDisposers].reverse()) {
+    const snapshot = [...registrationDisposers];
+    for (const disposer of snapshot) {
+        if (disposer.isRevocation) {
+            try {
+                disposer();
+            } catch {
+                // Continue detaching remaining host registrations cleanly.
+            }
+        }
+    }
+    for (const disposer of snapshot.reverse()) {
+        if (disposer.isRevocation) {
+            continue;
+        }
         try {
             disposer();
         } catch {

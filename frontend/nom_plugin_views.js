@@ -76,19 +76,28 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         return false;
     };
 
+    const applySanitizer = (candidateContext) =>
+        typeof hostOptions.sanitizeNomContext === "function"
+            ? hostOptions.sanitizeNomContext(candidateContext)
+            : candidateContext;
+
     const dispose = () => {
         if (disposed) {
             return;
         }
         disposed = true;
-        if (mountedElement !== null && typeof mountedElement.disconnectedCallback === "function") {
-            mountedElement.disconnectedCallback();
-        }
-        if (mountedElement !== null && mountedElement.parentNode === container) {
-            container.removeChild(mountedElement);
-        }
+        const activeElement = mountedElement;
         mountedElement = null;
-        releaseStyle();
+        try {
+            if (activeElement !== null && typeof activeElement.disconnectedCallback === "function") {
+                activeElement.disconnectedCallback();
+            }
+        } finally {
+            if (activeElement !== null && activeElement.parentNode === container) {
+                container.removeChild(activeElement);
+            }
+            releaseStyle();
+        }
     };
 
     let loadedModule = null;
@@ -104,17 +113,26 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         return null;
     }
 
-    ensureCustomElementsRegistered(loadedModule, hostOptions.globalObject ?? globalThis, tagName);
+    /** @type {NomPluginHostElement} */
+    let element;
+    /** @type {Omit<NomPluginContext, "nom">} */
+    let baseContext;
+    try {
+        ensureCustomElementsRegistered(loadedModule, hostOptions.globalObject ?? globalThis, tagName);
 
-    const element = /** @type {NomPluginHostElement} */ (documentObject.createElement(tagName));
-    element.className = "nom-plugin-mounted-element";
-    element.setAttribute("data-plugin-id", match.plugin.id);
-    element.setAttribute("data-nom-directive", match.handler.directive);
-    container.replaceChildren(element);
-    mountedElement = element;
+        element = /** @type {NomPluginHostElement} */ (documentObject.createElement(tagName));
+        element.className = "nom-plugin-mounted-element";
+        element.setAttribute("data-plugin-id", match.plugin.id);
+        element.setAttribute("data-nom-directive", match.handler.directive);
+        container.replaceChildren(element);
+        mountedElement = element;
 
-    const baseContext = buildBasePluginContext(match, hostOptions.transport);
-    applyNomContextToElement(element, baseContext, nomContext);
+        baseContext = buildBasePluginContext(match, hostOptions.transport);
+        applyNomContextToElement(element, baseContext, applySanitizer(nomContext));
+    } catch (error) {
+        dispose();
+        throw error;
+    }
 
     return {
         directive: match.handler.directive,
@@ -126,11 +144,12 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             if (isStale() || mountedElement === null) {
                 return;
             }
+            const sanitizedNext = applySanitizer(nextNomContext);
             if (typeof mountedElement.updateNomContext === "function") {
-                mountedElement.updateNomContext(Object.freeze({ ...nextNomContext }));
+                mountedElement.updateNomContext(Object.freeze({ ...sanitizedNext }));
                 return;
             }
-            applyNomContextToElement(mountedElement, baseContext, nextNomContext);
+            applyNomContextToElement(mountedElement, baseContext, sanitizedNext);
         },
     };
 }
@@ -205,6 +224,7 @@ export function resolveEntityHandler(plugins, entityDirective) {
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} transport Transport adapter.
  * @param {string} pluginId Verified owning plugin ID.
  * @param {string | null} stylesPath Optional relative stylesheet path inside the plugin package.
+ * @param {string | null} [packageSha256] Optional verified package SHA-256 hex digest.
  * @returns {string | null} Reference key when managed here, or `null`.
  */
 function acquirePluginStylesheet(

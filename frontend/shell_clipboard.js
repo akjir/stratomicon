@@ -12,11 +12,11 @@ const NON_FALLBACK_CLIPBOARD_ERRORS = new Set([
     "clipboard_text_too_large",
     "invalid_clipboard_text",
 ]);
-const TEXT_ENCODER = new TextEncoder();
 
 /**
- * Validates a clipboard text payload against type, NUL-byte, and `1 MiB` UTF-8 byte limits
- * matching `stratomicon-app`'s `validate_clipboard_text` contract.
+ * Validates a clipboard text payload against type, NUL-byte, unpaired UTF-16 surrogate, and
+ * `1 MiB` UTF-8 byte limits matching `stratomicon-app`'s `validate_clipboard_text` contract
+ * without allocating temporary encoded buffers.
  * @param {unknown} text Candidate clipboard payload.
  * @returns {{ code: "clipboard_text_too_large" | "invalid_clipboard_text" | null, message: string | null, ok: boolean }}
  */
@@ -35,20 +35,25 @@ export function validateClipboardText(text) {
             ok: false,
         };
     }
-    if (
-        text.length * 3 > MAX_CLIPBOARD_TEXT_BYTES &&
-        TEXT_ENCODER.encode(text).byteLength > MAX_CLIPBOARD_TEXT_BYTES
-    ) {
-        return {
-            code: "clipboard_text_too_large",
-            message: "Clipboard text exceeds the maximum allowed size.",
-            ok: false,
-        };
-    }
-    if (text.includes("\0")) {
+    const scanOutcome = scanClipboardUtf8Bytes(text);
+    if (scanOutcome === -1) {
         return {
             code: "invalid_clipboard_text",
             message: "Clipboard text contains unsupported NUL characters.",
+            ok: false,
+        };
+    }
+    if (scanOutcome === -2) {
+        return {
+            code: "invalid_clipboard_text",
+            message: "Clipboard text contains invalid Unicode surrogate characters.",
+            ok: false,
+        };
+    }
+    if (scanOutcome === -3) {
+        return {
+            code: "clipboard_text_too_large",
+            message: "Clipboard text exceeds the maximum allowed size.",
             ok: false,
         };
     }
@@ -57,13 +62,16 @@ export function validateClipboardText(text) {
 
 /**
  * Copies plain text to the system clipboard using the active transport and WebView fallbacks.
- * Returns `true` when any clipboard backend confirms the write, or `false` when rejected or unavailable.
+ * Returns `true` when any clipboard backend confirms the write, or `false` when rejected,
+ * disposed mid-flight, or unavailable.
  * @param {string} text Plain text payload to copy verbatim.
- * @param {{ documentObject?: Document | null, globalObject?: StratomiconGlobalObject | null, transport?: StratomiconTransport | null } | null} [options] Host environment handles.
+ * @param {{ documentObject?: Document | null, globalObject?: StratomiconGlobalObject | null, isDisposed?: (() => boolean) | null, transport?: StratomiconTransport | null } | null} [options] Host environment handles.
  * @returns {Promise<boolean>}
  */
 export async function writeClipboardTextWithFallback(text, options = {}) {
-    if (!validateClipboardText(text).ok) {
+    const isDisposed = () =>
+        typeof options?.isDisposed === "function" && Boolean(options.isDisposed());
+    if (isDisposed() || !validateClipboardText(text).ok) {
         return false;
     }
 
@@ -75,11 +83,19 @@ export async function writeClipboardTextWithFallback(text, options = {}) {
     if (hasNativeClipboard) {
         try {
             const wroteNative = await transport.writeClipboardText(text);
+            if (isDisposed()) {
+                return false;
+            }
             if (wroteNative === true) {
                 return true;
             }
         } catch (error) {
-            if (NON_FALLBACK_CLIPBOARD_ERRORS.has(/** @type {{ code?: string } | null} */ (error)?.code ?? "")) {
+            if (
+                isDisposed() ||
+                NON_FALLBACK_CLIPBOARD_ERRORS.has(
+                    /** @type {{ code?: string } | null} */ (error)?.code ?? ""
+                )
+            ) {
                 return false;
             }
             // Fall through to Web clipboard APIs when native OS clipboard fails.
@@ -91,13 +107,46 @@ export async function writeClipboardTextWithFallback(text, options = {}) {
     if (webClipboard && typeof webClipboard.writeText === "function") {
         try {
             await webClipboard.writeText(text);
-            return true;
+            return !isDisposed();
         } catch {
+            if (isDisposed()) {
+                return false;
+            }
             // Fall through to legacy DOM copy when Async Clipboard is blocked.
         }
     }
 
+    if (isDisposed()) {
+        return false;
+    }
     return copyViaLegacyExecCommand(options?.documentObject ?? null, text);
+}
+
+/**
+ * Captures caret and selection range on an active `<input>` or `<textarea>` before temporary focus shifts.
+ * @param {HTMLElement | null} activeElement Previously focused DOM element.
+ * @returns {{ direction: "backward" | "forward" | "none", end: number, start: number } | null}
+ */
+function captureInputSelection(activeElement) {
+    const inputElement = /** @type {HTMLInputElement | HTMLTextAreaElement | null} */ (
+        activeElement
+    );
+    if (
+        !inputElement ||
+        typeof inputElement.setSelectionRange !== "function" ||
+        typeof inputElement.selectionStart !== "number" ||
+        typeof inputElement.selectionEnd !== "number"
+    ) {
+        return null;
+    }
+    const rawDirection = inputElement.selectionDirection;
+    const direction =
+        rawDirection === "forward" || rawDirection === "backward" ? rawDirection : "none";
+    return {
+        direction,
+        end: inputElement.selectionEnd,
+        start: inputElement.selectionStart,
+    };
 }
 
 /**
@@ -130,7 +179,7 @@ function captureSelectionRanges(documentObject) {
 
 /**
  * Attempts a synchronous viewport-safe `<textarea>` selection and `document.execCommand("copy")`,
- * always detaching the temporary element and restoring prior selection and focus.
+ * always detaching the temporary element and restoring prior focus and selection.
  * @param {Document | null} documentObject Target DOM document.
  * @param {string} text Verbatim plain text payload.
  * @returns {boolean}
@@ -147,7 +196,8 @@ function copyViaLegacyExecCommand(documentObject, text) {
     }
 
     const previousActive = /** @type {HTMLElement | null} */ (documentObject.activeElement ?? null);
-    const savedRanges = captureSelectionRanges(documentObject);
+    const savedInputSelection = captureInputSelection(previousActive);
+    const savedRanges = savedInputSelection === null ? captureSelectionRanges(documentObject) : null;
     /** @type {HTMLTextAreaElement | null} */
     let textarea = null;
     try {
@@ -167,8 +217,10 @@ function copyViaLegacyExecCommand(documentObject, text) {
         return false;
     } finally {
         detachElementSafely(textarea);
-        restoreSelectionRanges(documentObject, savedRanges);
-        restoreFocusSafely(previousActive);
+        restoreFocusSafely(previousActive, savedInputSelection);
+        if (savedInputSelection === null) {
+            restoreSelectionRanges(documentObject, savedRanges);
+        }
     }
 }
 
@@ -197,6 +249,8 @@ function createHiddenCopyTextarea(documentObject, text) {
         textarea.style.fontSize = "16px";
         textarea.style.opacity = "0";
         textarea.style.pointerEvents = "none";
+        textarea.style.userSelect = "text";
+        textarea.style.webkitUserSelect = "text";
     }
     return textarea;
 }
@@ -221,20 +275,51 @@ function detachElementSafely(element) {
 }
 
 /**
- * Restores keyboard focus to `previousElement` when still connected without scrolling the viewport.
- * @param {HTMLElement | null} previousElement Element that held focus before copy.
+ * Returns true when `text` has a valid UTF-16 low surrogate at `index`.
+ * @param {string} text Input string.
+ * @param {number} index Candidate code-unit offset.
+ * @returns {boolean}
  */
-function restoreFocusSafely(previousElement) {
+function hasLowSurrogateAt(text, index) {
+    return index < text.length && isLowSurrogate(text.charCodeAt(index));
+}
+
+/**
+ * Returns true when `codeUnit` is a UTF-16 low surrogate (`0xdc00..0xdfff`).
+ * @param {number} codeUnit UTF-16 code unit value.
+ * @returns {boolean}
+ */
+function isLowSurrogate(codeUnit) {
+    return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
+}
+
+/**
+ * Restores keyboard focus and optional input caret/selection range without scrolling the viewport.
+ * @param {HTMLElement | null} previousElement Element that held focus before copy.
+ * @param {{ direction: "backward" | "forward" | "none", end: number, start: number } | null} savedInputSelection Captured text-control selection.
+ */
+function restoreFocusSafely(previousElement, savedInputSelection) {
     if (
-        previousElement &&
-        previousElement.isConnected !== false &&
-        typeof previousElement.focus === "function"
+        !previousElement ||
+        previousElement.isConnected === false ||
+        typeof previousElement.focus !== "function"
     ) {
-        try {
-            previousElement.focus({ preventScroll: true });
-        } catch {
-            // Ignore focus restoration errors on detached or non-focusable nodes.
+        return;
+    }
+    try {
+        previousElement.focus({ preventScroll: true });
+        if (savedInputSelection !== null) {
+            const inputElement = /** @type {HTMLInputElement | HTMLTextAreaElement} */ (
+                previousElement
+            );
+            inputElement.setSelectionRange(
+                savedInputSelection.start,
+                savedInputSelection.end,
+                savedInputSelection.direction
+            );
         }
+    } catch {
+        // Ignore focus or selection restoration errors on detached or non-focusable nodes.
     }
 }
 
@@ -263,4 +348,37 @@ function restoreSelectionRanges(documentObject, savedRanges) {
     } catch {
         // Ignore range restoration failures if underlying nodes were detached.
     }
+}
+
+/**
+ * Counts UTF-8 byte length in a single zero-allocation pass while rejecting embedded NUL bytes
+ * (`-1`), unpaired UTF-16 surrogates (`-2`), and payloads exceeding `MAX_CLIPBOARD_TEXT_BYTES` (`-3`).
+ * @param {string} text Candidate clipboard string.
+ * @returns {number} UTF-8 byte count on success, or negative error code (`-1`, `-2`, `-3`).
+ */
+function scanClipboardUtf8Bytes(text) {
+    let utf8Bytes = 0;
+    for (let index = 0; index < text.length; index += 1) {
+        const codeUnit = text.charCodeAt(index);
+        if (codeUnit === 0) {
+            return -1;
+        }
+        const isHighSurrogate = codeUnit >= 0xd800 && codeUnit <= 0xdbff;
+        if (isHighSurrogate && !hasLowSurrogateAt(text, index + 1)) {
+            return -2;
+        }
+        if (!isHighSurrogate && isLowSurrogate(codeUnit)) {
+            return -2;
+        }
+        if (isHighSurrogate) {
+            utf8Bytes += 4;
+            index += 1;
+        } else {
+            utf8Bytes += codeUnit <= 0x7f ? 1 : codeUnit <= 0x7ff ? 2 : 3;
+        }
+        if (utf8Bytes > MAX_CLIPBOARD_TEXT_BYTES) {
+            return -3;
+        }
+    }
+    return utf8Bytes;
 }

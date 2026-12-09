@@ -84,8 +84,8 @@ pub use crate::events::{
     MAX_RETAINED_EVENTS,
 };
 pub use crate::logging::{
-    LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem, MAX_LOG_FILE_BYTES,
-    MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
+    LogFilterGate, LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem,
+    MAX_LOG_FILE_BYTES, MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
 };
 pub use crate::nom::{
     ArgumentToken, BacklinkEntry, BlockMember, BlockNode, CreateEntityRequest, DeletedBlockRecord,

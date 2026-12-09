@@ -11,6 +11,7 @@ use serde_json::Value as JsonValue;
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{ConfigScope, ConfigValue};
 use stratomicon_core::{LogLevel, LogSubsystem};
+use stratomicon_protocol::CoreBridge;
 #[cfg(not(target_os = "android"))]
 use tauri::Manager;
 use tauri::{AppHandle, State, WebviewWindow};
@@ -80,11 +81,11 @@ pub(crate) async fn open_file_externally(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let app_state = state.inner().clone();
+    let core = state.inner().core().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let absolute_path = app_state.core().resolve_vault_file_path(&relative_path)?;
+        let absolute_path = core.resolve_vault_file_path(&relative_path)?;
         let outcome = platform_os::open_path_externally(&app_handle, &absolute_path);
-        record_external_open_log(&app_state, "transport.open_file_externally", &outcome);
+        record_external_open_log(&core, "transport.open_file_externally", &outcome);
         outcome
     })
     .await
@@ -165,11 +166,11 @@ pub(crate) async fn reveal_file_in_explorer(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let app_state = state.inner().clone();
+    let core = state.inner().core().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let absolute_path = app_state.core().resolve_vault_file_path(&relative_path)?;
+        let absolute_path = core.resolve_vault_file_path(&relative_path)?;
         let outcome = platform_os::reveal_file_in_explorer(&app_handle, &absolute_path);
-        record_external_open_log(&app_state, "transport.reveal_file_in_explorer", &outcome);
+        record_external_open_log(&core, "transport.reveal_file_in_explorer", &outcome);
         outcome
     })
     .await
@@ -185,11 +186,11 @@ pub(crate) async fn reveal_vault_in_explorer(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let app_state = state.inner().clone();
+    let core = state.inner().core().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let directory = app_state.core().resolve_vault_directory_path(&vault_id)?;
+        let directory = core.resolve_vault_directory_path(&vault_id)?;
         let outcome = platform_os::reveal_directory_in_explorer(&app_handle, &directory);
-        record_external_open_log(&app_state, "transport.reveal_vault_in_explorer", &outcome);
+        record_external_open_log(&core, "transport.reveal_vault_in_explorer", &outcome);
         outcome
     })
     .await
@@ -291,11 +292,16 @@ pub(crate) async fn write_clipboard_text(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let byte_len = text.len();
-    let app_state = state.inner().clone();
+    let byte_length = text.len();
+    let core = state.inner().core().clone();
+    if let Err(error) = platform_os::validate_clipboard_text(&text) {
+        let outcome = Err(error);
+        record_clipboard_write_log(&core, byte_length, &outcome);
+        return outcome;
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        let outcome = platform_os::write_clipboard_text(&app_handle, text);
-        record_clipboard_write_log(&app_state, byte_len, &outcome);
+        let outcome = platform_os::write_validated_clipboard_text(&app_handle, text);
+        record_clipboard_write_log(&core, byte_length, &outcome);
         outcome
     })
     .await
@@ -343,18 +349,22 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
 /// Emits a structured `TRANSPORT` diagnostic log entry for native clipboard writes without logging content.
 ///
 /// Allocates zero field maps or strings when diagnostic logging is disabled or below the active threshold.
-fn record_clipboard_write_log(state: &AppState, byte_len: usize, outcome: &Result<(), IpcError>) {
+fn record_clipboard_write_log(
+    core: &CoreBridge,
+    byte_length: usize,
+    outcome: &Result<(), IpcError>,
+) {
     let (level, outcome_code, message) = match outcome {
         Ok(()) => (LogLevel::Debug, "ok", None),
         Err(error) => (LogLevel::Warn, error.code(), Some(error.public_message())),
     };
-    let _ = state.core().log_event_lazy(
+    let _ = core.log_event_lazy(
         level,
         LogSubsystem::Transport,
         "transport.write_clipboard_text",
         message,
         |fields| {
-            fields.insert("bytes".to_owned(), byte_len.to_string());
+            fields.insert("bytes".to_owned(), byte_length.to_string());
             fields.insert(
                 "platform".to_owned(),
                 platform_os::current_platform_capabilities()
@@ -369,22 +379,20 @@ fn record_clipboard_write_log(state: &AppState, byte_len: usize, outcome: &Resul
 /// Emits a structured `TRANSPORT` diagnostic log entry for external open or explorer operations.
 ///
 /// Allocates zero field maps or strings when diagnostic logging is disabled or below the active threshold.
-fn record_external_open_log(state: &AppState, event: &str, outcome: &Result<(), IpcError>) {
+fn record_external_open_log(core: &CoreBridge, event: &str, outcome: &Result<(), IpcError>) {
     let (level, outcome_code, message) = match outcome {
         Ok(()) => (LogLevel::Info, "ok", None),
         Err(error) => (LogLevel::Warn, error.code(), Some(error.public_message())),
     };
-    let _ = state
-        .core()
-        .log_event_lazy(level, LogSubsystem::Transport, event, message, |fields| {
-            fields.insert(
-                "platform".to_owned(),
-                platform_os::current_platform_capabilities()
-                    .platform()
-                    .to_owned(),
-            );
-            fields.insert("outcome".to_owned(), outcome_code.to_owned());
-        });
+    let _ = core.log_event_lazy(level, LogSubsystem::Transport, event, message, |fields| {
+        fields.insert(
+            "platform".to_owned(),
+            platform_os::current_platform_capabilities()
+                .platform()
+                .to_owned(),
+        );
+        fields.insert("outcome".to_owned(), outcome_code.to_owned());
+    });
 }
 
 #[cfg(test)]
@@ -397,11 +405,12 @@ mod tests {
     #[test]
     fn record_clipboard_write_log_honors_levels_and_omits_clipboard_content() {
         let state = AppState::new(RuntimeMode::LocalVault);
+        let core = state.core();
 
         // Disabled by default -> zero clipboard lines recorded.
-        record_clipboard_write_log(&state, 42, &Ok(()));
-        record_clipboard_write_log(&state, 99, &Err(IpcError::ClipboardTextTooLarge));
-        let disabled = state.core().get_logs().expect("get logs");
+        record_clipboard_write_log(core, 42, &Ok(()));
+        record_clipboard_write_log(core, 99, &Err(IpcError::ClipboardTextTooLarge));
+        let disabled = core.get_logs().expect("get logs");
         assert!(disabled
             .lines
             .iter()
@@ -412,12 +421,10 @@ mod tests {
             kind: "module".to_owned(),
             name: "logging".to_owned(),
         };
-        let _ = state
-            .core()
+        let _ = core
             .set_config_option(logging_scope.clone(), "enabled", &JsonValue::Bool(true))
             .expect("enable logging");
-        let _ = state
-            .core()
+        let _ = core
             .set_config_option(
                 logging_scope.clone(),
                 "level",
@@ -425,17 +432,18 @@ mod tests {
             )
             .expect("set info level");
 
-        record_clipboard_write_log(&state, 18, &Ok(()));
-        record_clipboard_write_log(&state, 1_048_577, &Err(IpcError::ClipboardTextTooLarge));
-        record_clipboard_write_log(&state, 12, &Err(IpcError::InvalidClipboardText));
+        record_clipboard_write_log(core, 18, &Ok(()));
+        record_clipboard_write_log(core, 1_048_577, &Err(IpcError::ClipboardTextTooLarge));
+        record_clipboard_write_log(core, 12, &Err(IpcError::InvalidClipboardText));
+        record_clipboard_write_log(core, 24, &Err(IpcError::ClipboardWriteFailed));
 
-        let info_logs = state.core().get_logs().expect("get info logs");
+        let info_logs = core.get_logs().expect("get info logs");
         let clipboard_lines: Vec<_> = info_logs
             .lines
             .iter()
             .filter(|line| line.text.contains("transport.write_clipboard_text"))
             .collect();
-        assert_eq!(clipboard_lines.len(), 2);
+        assert_eq!(clipboard_lines.len(), 3);
         assert_eq!(clipboard_lines[0].level, Some("warn"));
         assert!(clipboard_lines[0]
             .text
@@ -444,15 +452,17 @@ mod tests {
         assert!(clipboard_lines[1]
             .text
             .contains("outcome=invalid_clipboard_text"));
+        assert!(clipboard_lines[2]
+            .text
+            .contains("outcome=clipboard_write_failed"));
 
         // Lower threshold to `debug`: `Ok(())` entries are recorded with metadata only.
-        let _ = state
-            .core()
+        let _ = core
             .set_config_option(logging_scope, "level", &JsonValue::String("debug".into()))
             .expect("set debug level");
-        record_clipboard_write_log(&state, 64, &Ok(()));
+        record_clipboard_write_log(core, 64, &Ok(()));
 
-        let debug_logs = state.core().get_logs().expect("get debug logs");
+        let debug_logs = core.get_logs().expect("get debug logs");
         let ok_line = debug_logs
             .lines
             .iter()
@@ -462,5 +472,74 @@ mod tests {
         assert_eq!(ok_line.source_label.as_deref(), Some("TRANSPORT"));
         assert!(ok_line.text.contains("bytes=64"));
         assert!(ok_line.text.contains("outcome=ok"));
+    }
+
+    #[test]
+    fn record_external_open_log_honors_levels_and_error_codes() {
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let core = state.core();
+
+        // Disabled by default -> zero lines recorded.
+        record_external_open_log(core, "transport.open_file_externally", &Ok(()));
+        let disabled = core.get_logs().expect("get logs");
+        assert!(disabled
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("transport.open_file_externally")));
+
+        let logging_scope = ConfigScopeDto {
+            kind: "module".to_owned(),
+            name: "logging".to_owned(),
+        };
+        let _ = core
+            .set_config_option(logging_scope.clone(), "enabled", &JsonValue::Bool(true))
+            .expect("enable logging");
+        let _ = core
+            .set_config_option(
+                logging_scope.clone(),
+                "level",
+                &JsonValue::String("info".into()),
+            )
+            .expect("set info level");
+
+        record_external_open_log(core, "transport.open_file_externally", &Ok(()));
+        record_external_open_log(
+            core,
+            "transport.reveal_file_in_explorer",
+            &Err(IpcError::ExternalOpenFailed),
+        );
+        record_external_open_log(
+            core,
+            "transport.reveal_vault_in_explorer",
+            &Err(IpcError::ExternalOpenUnsupported),
+        );
+
+        let info_logs = core.get_logs().expect("get info logs");
+        assert!(info_logs.lines.iter().any(|line| {
+            line.level == Some("info")
+                && line.text.contains("transport.open_file_externally")
+                && line.text.contains("outcome=ok")
+        }));
+        assert!(info_logs.lines.iter().any(|line| {
+            line.level == Some("warn")
+                && line.text.contains("transport.reveal_file_in_explorer")
+                && line.text.contains("outcome=external_open_failed")
+        }));
+        assert!(info_logs.lines.iter().any(|line| {
+            line.level == Some("warn")
+                && line.text.contains("transport.reveal_vault_in_explorer")
+                && line.text.contains("outcome=external_open_unsupported")
+        }));
+
+        // Raising threshold to `warn` suppresses `Ok(())` info entries while retaining warnings.
+        let _ = core
+            .set_config_option(logging_scope, "level", &JsonValue::String("warn".into()))
+            .expect("set warn level");
+        record_external_open_log(core, "transport.open_file_suppressed", &Ok(()));
+        let warn_logs = core.get_logs().expect("get warn logs");
+        assert!(warn_logs
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("transport.open_file_suppressed")));
     }
 }

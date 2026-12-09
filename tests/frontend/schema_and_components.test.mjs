@@ -4,13 +4,15 @@
 /**
  * Unit and component tests for `nom_ast_helpers.js` (`STRAT-DOC-008` template instantiation,
  * Base62 ID allocation, schema scaffolding), `schema_form_view.js` (ruleset-only external plugin
- * entities and `NOM-EXT-001` preservation), and `block_components.js` (all 7 core Web Components).
+ * entities and `NOM-EXT-001` preservation), and `block_components.js` (all 8 core Web Components).
  */
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
 import { registerCoreNomComponents } from "../../plugins/core/app-base/ui/block_components.js";
+import { validateNomStringControl } from "../../plugins/core/app-base/ui/block_ui_helpers.js";
+import { validateDraftNomFile } from "../../plugins/core/app-base/ui/editor_model.js";
 import {
     allocateBase62BlockId,
     getBlockFieldBool,
@@ -887,5 +889,197 @@ test("<stratomicon-code-block> renders optional language, verbatim XSS-safe body
     assert.equal(getBlockFieldString(fromTemplate.blocks[0], "ext_note", ""), "keep-tpl-ext");
 
     // Disconnecting clears pending feedback timers cleanly without throwing.
+    codeEl.disconnectedCallback();
+});
+
+test("validateNomStringControl and validateDraftNomFile enforce exact 64 KiB serialized bytes, surrogates, and controls", () => {
+    // Exact 65,536-byte serialized QuotedString boundary (2 surrounding quote bytes + 65,534 payload bytes).
+    assert.equal(validateNomStringControl("a".repeat(65_534)).ok, true);
+    assert.equal(validateNomStringControl("a".repeat(65_535)).ok, false);
+
+    // Escape expansion (\, ", \n, \r, \t each take 2 serialized bytes).
+    assert.equal(validateNomStringControl("\\".repeat(32_767)).ok, true);
+    assert.equal(validateNomStringControl("\\".repeat(32_768)).ok, false);
+    assert.equal(validateNomStringControl("tab\tcr\r\nquote\"slash\\").ok, true);
+
+    // Multi-byte UTF-8 (2-byte, 3-byte, and 4-byte surrogate pairs) counted accurately without allocation.
+    assert.equal(validateNomStringControl("é".repeat(32_767)).ok, true);
+    assert.equal(validateNomStringControl("é".repeat(32_768)).ok, false);
+    assert.equal(validateNomStringControl("🚀".repeat(16_383)).ok, true);
+    assert.equal(validateNomStringControl("🚀".repeat(16_384)).ok, false);
+
+    // Unpaired UTF-16 surrogates, C0/C1 controls, BOM, and BiDi overrides are rejected.
+    for (const bad of ["\u0000", "\u001b[31m", "\u007f", "\u009b", "\u202e", "\u2066", "\ufeff", "\uD800", "\uDC00"]) {
+        assert.equal(validateNomStringControl(bad).ok, false, `Expected scalar ${JSON.stringify(bad)} to fail`);
+    }
+
+    // Layer 1 draft validator rejects forbidden or oversized QuotedString arguments across fields.
+    const invalidDraft = {
+        deleted: [],
+        entity: {
+            blocks: [
+                makeBlock("code", "cOdV", [
+                    { arguments: [{ kind: "quoted", value: "bad\u001b[31m" }], name: "body" },
+                ]),
+            ],
+            directive: "document",
+            fields: [],
+            id: WELCOME_ENTITY_ID,
+            modified: "2026-12-06T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+    const draftResult = validateDraftNomFile(invalidDraft);
+    assert.equal(draftResult.valid, false);
+    assert.ok(
+        draftResult.errors.some((entry) => entry.blockId === "cOdV" && entry.field === "body"),
+        "validateDraftNomFile must flag forbidden NOM scalars in QuotedString fields"
+    );
+});
+
+test("<stratomicon-code-block> guards async copy races, whitespace-only bodies, IME keys, and invalid autosave suppression", async () => {
+    const documentObject = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    };
+    registerCoreNomComponents(globalObject);
+
+    const codeEl = documentObject.createElement("stratomicon-code-block");
+    documentObject.body.appendChild(codeEl);
+
+    // 1. Whitespace-only body keeps Copy enabled and Display <pre> exposes tabIndex=0 for horizontal scroll.
+    let resolveDeferredCopy = null;
+    const whitespaceBlock = makeBlock("code", "cOdW", [
+        { arguments: [{ kind: "quoted", value: "   \t\n" }], name: "body" },
+    ]);
+    codeEl.setPluginContext({
+        nom: {
+            block: whitespaceBlock,
+            isEditing: false,
+            onCopyText() {
+                return new Promise((resolve) => {
+                    resolveDeferredCopy = resolve;
+                });
+            },
+            readOnly: true,
+        },
+    });
+    const displayPre = codeEl.querySelector(".code-block-pre");
+    assert.equal(displayPre?.tabIndex, 0, "Display-mode code <pre> must be keyboard-focusable for scrolling");
+    const firstCopyButton = codeEl.querySelector(".code-block-copy-btn");
+    assert.equal(firstCopyButton?.disabled, false, "Whitespace-only code body must remain copyable");
+
+    // Trigger async copy and disconnect BEFORE copy resolves -> stale callback must not mutate button.
+    firstCopyButton.dispatchEvent({ type: "click" });
+    codeEl.disconnectedCallback();
+    resolveDeferredCopy(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(
+        firstCopyButton.textContent.includes("Copied"),
+        false,
+        "Disconnected code block must not flip Copy button after async copy resolves"
+    );
+
+    // 2. Async copy resolving after updateNomContext() (new generation) must not mutate stale button.
+    let resolveGenerationCopy = null;
+    codeEl.setPluginContext({
+        nom: {
+            block: whitespaceBlock,
+            isEditing: false,
+            onCopyText() {
+                return new Promise((resolve) => {
+                    resolveGenerationCopy = resolve;
+                });
+            },
+            readOnly: false,
+        },
+    });
+    const staleButton = codeEl.querySelector(".code-block-copy-btn");
+    staleButton.dispatchEvent({ type: "click" });
+    codeEl.updateNomContext({
+        block: makeBlock("code", "cOdW", [
+            { arguments: [{ kind: "quoted", value: "updated();" }], name: "body" },
+        ]),
+        isEditing: false,
+        onCopyText: async () => false,
+        readOnly: false,
+    });
+    resolveGenerationCopy(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(staleButton.textContent.includes("Copied"), false);
+
+    // 3. Failed clipboard write keeps Copy label instead of showing Copied.
+    const failingCopyButton = codeEl.querySelector(".code-block-copy-btn");
+    failingCopyButton.dispatchEvent({ type: "click" });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(failingCopyButton.textContent.includes("Copied"), false);
+
+    // 4. Edit mode exposes visible error captions via aria-describedby, suppresses dirty autosave on invalid input,
+    // disables mobile autocorrect/wrap, and ignores IME composing Escape / Ctrl+Enter keystrokes.
+    let dirtyCalls = 0;
+    let cancelCalls = 0;
+    let commitCalls = 0;
+    const editableBlock = makeBlock("code", "cOdE", [
+        { arguments: [{ kind: "quoted", value: "ts" }], name: "language" },
+        { arguments: [{ kind: "quoted", value: "const n = 1;" }], name: "body" },
+    ]);
+    codeEl.updateNomContext({
+        block: editableBlock,
+        isEditing: true,
+        onCancelInline() {
+            cancelCalls += 1;
+        },
+        onCommitInline() {
+            commitCalls += 1;
+        },
+        onDirtyChange() {
+            dirtyCalls += 1;
+        },
+        readOnly: false,
+    });
+
+    const langInput = codeEl.querySelector(".code-language-input");
+    const bodyArea = codeEl.querySelector(".code-body-area");
+    assert.equal(langInput.getAttribute("autocapitalize"), "off");
+    assert.equal(langInput.getAttribute("autocorrect"), "off");
+    assert.equal(langInput.getAttribute("autocomplete"), "off");
+    assert.equal(bodyArea.getAttribute("wrap"), "off");
+    assert.equal(bodyArea.getAttribute("autocapitalize"), "off");
+
+    // Invalid language suppresses onDirtyChange and shows live error caption linked via aria-describedby.
+    langInput.value = "🚀".repeat(65);
+    langInput.dispatchEvent({ type: "input" });
+    assert.equal(dirtyCalls, 0, "Invalid language input must not trigger background autosave");
+    const langErrorId = langInput.getAttribute("aria-describedby");
+    const langErrorNode = langErrorId ? documentObject.getElementById(langErrorId) : null;
+    assert.ok(langErrorNode && langErrorNode.hidden === false && langErrorNode.textContent.includes("64"));
+
+    // Fixing language clears caption and triggers onDirtyChange.
+    langInput.value = "rust";
+    langInput.dispatchEvent({ type: "input" });
+    assert.equal(dirtyCalls, 1);
+    assert.equal(langErrorNode.hidden, true);
+    assert.equal(langInput.getAttribute("aria-describedby"), null);
+
+    // Invalid body suppresses onDirtyChange and shows visible error caption.
+    bodyArea.value = "bad\u001b[31m";
+    bodyArea.dispatchEvent({ type: "input" });
+    assert.equal(dirtyCalls, 1, "Invalid body input must not trigger background autosave");
+    const bodyErrorId = bodyArea.getAttribute("aria-describedby");
+    const bodyErrorNode = bodyErrorId ? documentObject.getElementById(bodyErrorId) : null;
+    assert.ok(bodyErrorNode && bodyErrorNode.hidden === false && bodyErrorNode.textContent.length > 0);
+
+    // IME composing Escape / Ctrl+Enter must be ignored.
+    bodyArea.dispatchEvent({ isComposing: true, key: "Escape", type: "keydown" });
+    bodyArea.dispatchEvent({ key: "Escape", keyCode: 229, type: "keydown" });
+    bodyArea.dispatchEvent({ ctrlKey: true, isComposing: true, key: "Enter", type: "keydown" });
+    langInput.dispatchEvent({ isComposing: true, key: "Enter", type: "keydown" });
+    assert.equal(cancelCalls, 0);
+    assert.equal(commitCalls, 0);
+
     codeEl.disconnectedCallback();
 });

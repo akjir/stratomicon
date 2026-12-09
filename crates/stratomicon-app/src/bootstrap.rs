@@ -435,6 +435,19 @@ mod tests {
         );
     }
 
+    fn extract_capability_permission_identifier(entry: &Value) -> &str {
+        if let Some(identifier) = entry.as_str() {
+            return identifier;
+        }
+        entry
+            .as_object()
+            .and_then(|object| object.get("identifier"))
+            .and_then(Value::as_str)
+            .expect(
+                "capability permission entry must be a string or an object with string identifier",
+            )
+    }
+
     #[test]
     fn default_capability_targets_only_windows_linux_and_android() {
         let capability: Value = serde_json::from_str(include_str!("../capabilities/default.json"))
@@ -454,10 +467,14 @@ mod tests {
         let permissions = capability["permissions"]
             .as_array()
             .expect("default capability must declare permissions");
+        let permission_identifiers: Vec<&str> = permissions
+            .iter()
+            .map(extract_capability_permission_identifier)
+            .collect();
         assert!(
-            !permissions.iter().any(|entry| entry
-                .as_str()
-                .is_some_and(|perm| perm.starts_with("clipboard-manager:"))),
+            !permission_identifiers
+                .iter()
+                .any(|permission| permission.starts_with("clipboard-manager:")),
             "default capability must never grant raw WebView clipboard-manager permissions"
         );
     }
@@ -546,18 +563,18 @@ mod tests {
         let permissions = capability["permissions"]
             .as_array()
             .expect("desktop capability must declare permissions");
-        let perm_names: Vec<&str> = permissions
+        let permission_identifiers: Vec<&str> = permissions
             .iter()
-            .map(|entry| entry.as_str().expect("permission string"))
+            .map(extract_capability_permission_identifier)
             .collect();
-        assert!(perm_names.contains(&"core:window:allow-start-dragging"));
-        assert!(perm_names.contains(&"core:window:allow-minimize"));
-        assert!(perm_names.contains(&"core:window:allow-toggle-maximize"));
-        assert!(perm_names.contains(&"core:window:allow-close"));
+        assert!(permission_identifiers.contains(&"core:window:allow-start-dragging"));
+        assert!(permission_identifiers.contains(&"core:window:allow-minimize"));
+        assert!(permission_identifiers.contains(&"core:window:allow-toggle-maximize"));
+        assert!(permission_identifiers.contains(&"core:window:allow-close"));
         assert!(
-            !perm_names
+            !permission_identifiers
                 .iter()
-                .any(|perm| perm.starts_with("clipboard-manager:")),
+                .any(|permission| permission.starts_with("clipboard-manager:")),
             "desktop capability must never grant raw WebView clipboard-manager permissions"
         );
     }

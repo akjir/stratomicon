@@ -2685,6 +2685,12 @@ code {
     height: 100%;
 }
 
+.nom-plugin-mounted-element {
+    display: block;
+    min-width: 0;
+    width: 100%;
+}
+
 @media (hover: none) {
     .workspace-tab-close {
         opacity: 1;

@@ -6,6 +6,7 @@
 mod store;
 mod types;
 
+pub use self::store::LogFilterGate;
 pub(crate) use self::store::LogStore;
 pub use self::types::{
     LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource, LogSubsystem, MAX_LOG_FILE_BYTES,

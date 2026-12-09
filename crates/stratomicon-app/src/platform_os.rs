@@ -412,23 +412,21 @@ pub fn validate_clipboard_text(text: &str) -> Result<&str, IpcError> {
     Ok(text)
 }
 
-/// Writes validated UTF-8 text to the native operating system clipboard via `tauri-plugin-clipboard-manager`.
+/// Writes pre-validated UTF-8 text to the native OS clipboard via `tauri-plugin-clipboard-manager`
+/// without re-scanning for size or NUL bytes.
 ///
-/// MUST be invoked off the main UI thread (for example inside `tauri::async_runtime::spawn_blocking`)
-/// because Android's mobile plugin bridge blocks synchronously on the Android main thread and desktop
-/// OS clipboard backends perform synchronous lock/IPC operations.
+/// Callers MUST validate `text` with [`validate_clipboard_text`] beforehand and invoke this helper
+/// off the main UI thread (for example inside `tauri::async_runtime::spawn_blocking`) because
+/// Android's mobile plugin bridge blocks synchronously on the Android main thread and desktop OS
+/// clipboard backends perform synchronous lock/IPC operations.
 ///
 /// # Errors
 ///
-/// Returns [`IpcError::ClipboardTextTooLarge`] when `text` exceeds [`MAX_CLIPBOARD_TEXT_BYTES`],
-/// [`IpcError::InvalidClipboardText`] when `text` contains NUL bytes, or
-/// [`IpcError::ClipboardWriteFailed`] when the OS clipboard rejects the write.
-pub fn write_clipboard_text<'a>(
+/// Returns [`IpcError::ClipboardWriteFailed`] when the OS clipboard rejects the write.
+pub(crate) fn write_validated_clipboard_text<'a>(
     app_handle: &AppHandle,
     text: impl Into<Cow<'a, str>>,
 ) -> Result<(), IpcError> {
-    let text = text.into();
-    let _ = validate_clipboard_text(text.as_ref())?;
     app_handle
         .clipboard()
         .write_text(text)

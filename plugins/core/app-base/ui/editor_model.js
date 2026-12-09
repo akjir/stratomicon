@@ -6,6 +6,7 @@
  * heading numbering, and Layer 1 `.nom` AST validation helpers.
  */
 
+import { validateNomStringControl } from "./block_ui_helpers.js";
 import {
     allocateBase62BlockId,
     cloneNomAst,
@@ -772,5 +773,19 @@ function validateSingleField(field, blockId, errors) {
             field: fieldName || "field",
             message: `Field "${fieldName}" must include at least one argument.`,
         });
+        return;
+    }
+    for (const token of field.arguments) {
+        if (token?.kind !== "quoted") {
+            continue;
+        }
+        const validation = validateNomStringControl(token.value);
+        if (!validation.ok) {
+            errors.push({
+                blockId,
+                field: fieldName || "field",
+                message: `Field "${fieldName}": ${validation.message}`,
+            });
+        }
     }
 }

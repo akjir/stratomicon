@@ -552,6 +552,9 @@ function attachBlockEditFrame(
         callbacks.onInlineFocusOut(card, event, () => callbacks.onCommitInline());
     });
     card.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229) {
+            return;
+        }
         if (!event.defaultPrevented && event.key === "Escape") {
             event.preventDefault();
             callbacks.onCancelInline();
@@ -661,6 +664,9 @@ function renderInlineTitle(
             callbacks.onDraftTitleChange(input.value);
         });
         input.addEventListener("keydown", (event) => {
+            if (event.isComposing || event.keyCode === 229) {
+                return;
+            }
             if (event.key === "Escape") {
                 event.preventDefault();
                 callbacks.onCancelInline();

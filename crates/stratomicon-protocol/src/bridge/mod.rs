@@ -15,13 +15,15 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use stratomicon_core::{
-    CoreApi, CoreError, EventCallback, EventSubscriptionId, MutationSource, RuntimeMode,
+    CoreApi, CoreError, EventCallback, EventSubscriptionId, LogFilterGate, LogLevel,
+    MutationSource, RuntimeMode,
 };
 
 /// Shared transport-agnostic adapter delegating synchronized DTO operations to [`CoreApi`].
 #[derive(Clone)]
 pub struct CoreBridge {
     core: Arc<Mutex<CoreApi>>,
+    log_filter_gate: Option<LogFilterGate>,
     source: MutationSource,
 }
 
@@ -29,13 +31,24 @@ impl CoreBridge {
     /// Creates a new isolated [`CoreBridge`] backed by an owned [`CoreApi`].
     #[must_use]
     pub fn new(mode: RuntimeMode, source: MutationSource) -> Self {
-        Self::from_shared(Arc::new(Mutex::new(CoreApi::new(mode))), source)
+        let api = CoreApi::new(mode);
+        let log_filter_gate = Some(api.log_filter_gate());
+        Self {
+            core: Arc::new(Mutex::new(api)),
+            log_filter_gate,
+            source,
+        }
     }
 
     /// Creates a [`CoreBridge`] sharing an existing synchronized [`CoreApi`] handle.
     #[must_use]
-    pub const fn from_shared(core: Arc<Mutex<CoreApi>>, source: MutationSource) -> Self {
-        Self { core, source }
+    pub fn from_shared(core: Arc<Mutex<CoreApi>>, source: MutationSource) -> Self {
+        let log_filter_gate = core.lock().ok().map(|api| api.log_filter_gate());
+        Self {
+            core,
+            log_filter_gate,
+            source,
+        }
     }
 
     /// Locks the underlying [`CoreApi`], mapping mutex poisoning to [`CoreBridgeError::StateUnavailable`].
@@ -53,6 +66,18 @@ impl CoreBridge {
     #[must_use]
     pub fn shared_core(&self) -> Arc<Mutex<CoreApi>> {
         Arc::clone(&self.core)
+    }
+
+    /// Returns true when core subsystem diagnostic logging currently accepts `level`,
+    /// reading the shared atomic filter gate without locking [`CoreApi`].
+    #[must_use]
+    pub fn should_log_core(&self, level: LogLevel) -> bool {
+        if self.core.is_poisoned() {
+            return false;
+        }
+        self.log_filter_gate
+            .as_ref()
+            .is_none_or(|gate| gate.allows_core(level))
     }
 
     /// Returns the [`MutationSource`] attributed to mutating calls executed through this bridge.
@@ -79,6 +104,7 @@ impl CoreBridge {
     pub fn with_source(&self, source: MutationSource) -> Self {
         Self {
             core: Arc::clone(&self.core),
+            log_filter_gate: self.log_filter_gate.clone(),
             source,
         }
     }

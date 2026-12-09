@@ -11,7 +11,7 @@ use stratomicon_plugin::{PluginError, PluginPermission};
 use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::CoreEvent;
-use crate::logging::{LogLevel, LogSnapshot, LogSource, LogSubsystem};
+use crate::logging::{LogFilterGate, LogLevel, LogSnapshot, LogSource, LogSubsystem};
 
 impl CoreApi {
     /// Clears buffered diagnostic logs and deletes local log files for the active stream.
@@ -70,15 +70,19 @@ impl CoreApi {
     where
         F: FnOnce(&mut BTreeMap<String, String>),
     {
-        let source = LogSource::CoreSubsystem(subsystem);
-        if !self.logger.should_record(level, &source) {
-            return false;
-        }
-        let mut fields = BTreeMap::new();
-        build_fields(&mut fields);
-        let recorded = self.logger.record(level, &source, event, &fields, message);
-        self.emit_log_update_if_recorded(recorded);
-        recorded
+        self.record_log_lazy(
+            level,
+            &LogSource::CoreSubsystem(subsystem),
+            event,
+            message,
+            build_fields,
+        )
+    }
+
+    /// Returns a cloned lock-free [`LogFilterGate`] tracking active core diagnostic filter thresholds.
+    #[must_use]
+    pub fn log_filter_gate(&self) -> LogFilterGate {
+        self.logger.filter_gate()
     }
 
     /// Clears diagnostic logs on behalf of a verified Core plugin holding `log:manage`.
@@ -168,14 +172,15 @@ impl CoreApi {
         event: &str,
         message: Option<&str>,
         build_fields: impl FnOnce(&mut BTreeMap<String, String>),
-    ) {
+    ) -> bool {
         if !self.logger.should_record(level, source) {
-            return;
+            return false;
         }
         let mut fields = BTreeMap::new();
         build_fields(&mut fields);
         let recorded = self.logger.record(level, source, event, &fields, message);
         self.emit_log_update_if_recorded(recorded);
+        recorded
     }
 
     /// Synchronizes [`crate::logging::LogStore`] configuration from `section "logging"` in `config.nom`.

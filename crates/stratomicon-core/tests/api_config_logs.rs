@@ -11,10 +11,12 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreApi, CoreError, CorePluginWhitelist, LogLevel, LogSubsystem,
-    PluginError, PluginStatus, RuntimeMode,
+    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CorePluginWhitelist, LogLevel,
+    LogSubsystem, PluginError, PluginStatus, RuntimeMode,
 };
 
 fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -575,4 +577,110 @@ fn config_document_exposes_active_options_directly_without_serialization() {
             .get_module_bool("server", "allow_remote_vault_switch"),
         Some(true)
     );
+}
+
+#[test]
+fn core_api_log_event_lazy_skips_closure_when_filtered_and_redacts_when_enabled() {
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let log_updates = Arc::new(AtomicUsize::new(0));
+    let log_updates_counter = Arc::clone(&log_updates);
+    let _subscription = core
+        .subscribe_events(Arc::new(move |envelope| {
+            if matches!(envelope.event, CoreEvent::LogsUpdated { .. }) {
+                log_updates_counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }))
+        .expect("subscribe to core events");
+
+    let mut closure_calls = 0usize;
+    let disabled_recorded = core.log_event_lazy(
+        LogLevel::Info,
+        LogSubsystem::Transport,
+        "lazy.disabled",
+        None,
+        |fields| {
+            closure_calls += 1;
+            fields.insert("step".to_owned(), "disabled".to_owned());
+        },
+    );
+    assert!(!disabled_recorded);
+    assert_eq!(closure_calls, 0);
+    assert_eq!(log_updates.load(Ordering::SeqCst), 0);
+
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let _ = core
+        .set_config_option(logging_scope.clone(), "enabled", ConfigValue::Bool(true))
+        .expect("enable logging");
+    let _ = core
+        .set_config_option(
+            logging_scope.clone(),
+            "level",
+            ConfigValue::String("info".to_owned()),
+        )
+        .expect("set info level");
+
+    let filtered_debug = core.log_event_lazy(
+        LogLevel::Debug,
+        LogSubsystem::Transport,
+        "lazy.debug",
+        None,
+        |fields| {
+            closure_calls += 1;
+            fields.insert("step".to_owned(), "debug".to_owned());
+        },
+    );
+    assert!(!filtered_debug);
+    assert_eq!(closure_calls, 0);
+    assert_eq!(log_updates.load(Ordering::SeqCst), 0);
+
+    core.register_log_secret("top-secret-token");
+    let enabled_recorded = core.log_event_lazy(
+        LogLevel::Info,
+        LogSubsystem::Transport,
+        "lazy.enabled",
+        Some("Bearer top-secret-token"),
+        |fields| {
+            closure_calls += 1;
+            fields.insert("authorization".to_owned(), "top-secret-token".to_owned());
+            fields.insert("outcome".to_owned(), "ok".to_owned());
+        },
+    );
+    assert!(enabled_recorded);
+    assert_eq!(closure_calls, 1);
+    assert_eq!(log_updates.load(Ordering::SeqCst), 1);
+
+    let _ = core
+        .set_config_option(
+            logging_scope,
+            "level",
+            ConfigValue::String("error".to_owned()),
+        )
+        .expect("set error level");
+    let crash_recorded = core.log_event_lazy(
+        LogLevel::Crash,
+        LogSubsystem::Core,
+        "lazy.crash",
+        Some("unrecoverable"),
+        |fields| {
+            closure_calls += 1;
+            fields.insert("reason".to_owned(), "fault".to_owned());
+        },
+    );
+    assert!(crash_recorded);
+    assert_eq!(closure_calls, 2);
+    assert_eq!(log_updates.load(Ordering::SeqCst), 2);
+
+    let snapshot = core.get_log_snapshot();
+    assert!(snapshot
+        .lines
+        .iter()
+        .any(|line| line.text.contains("lazy.enabled") && line.text.contains("outcome=ok")));
+    assert!(snapshot
+        .lines
+        .iter()
+        .any(|line| line.text.contains("lazy.crash") && line.text.contains("reason=fault")));
+    assert!(snapshot
+        .lines
+        .iter()
+        .all(|line| !line.text.contains("top-secret-token")));
 }

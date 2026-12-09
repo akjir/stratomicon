@@ -9,7 +9,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 
 use stratomicon_library::{parse_utc_date_days, sanitize_slug_token, UtcTimestamp};
 
@@ -22,8 +23,52 @@ use crate::logging::types::{
 };
 use crate::runtime::CORE_VERSION;
 
+/// Bit flag indicating diagnostic logging is enabled inside [`LogFilterGate`].
+const LOG_GATE_ENABLED_BIT: u8 = 0b1000_0000;
+
+/// Bit mask encoding the active minimum [`LogLevel::rank`] inside [`LogFilterGate`].
+const LOG_GATE_LEVEL_MASK: u8 = 0b0000_0111;
+
 /// Monotonic sequence counter disambiguating temporary atomic-write log filenames within a process.
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free atomic snapshot of active diagnostic logging filter settings shared with transport bridges.
+#[derive(Clone, Debug)]
+pub struct LogFilterGate(Arc<AtomicU8>);
+
+impl LogFilterGate {
+    /// Returns true when core subsystem logging is enabled and accepts `level`.
+    #[must_use]
+    pub fn allows_core(&self, level: LogLevel) -> bool {
+        let bits = self.0.load(Ordering::Relaxed);
+        if (bits & LOG_GATE_ENABLED_BIT) == 0 {
+            return false;
+        }
+        matches!(level, LogLevel::Crash) || level.rank() >= (bits & LOG_GATE_LEVEL_MASK)
+    }
+
+    /// Creates a new filter gate initialized from `enabled` and `minimum_level`.
+    #[must_use]
+    fn new(enabled: bool, minimum_level: LogLevel) -> Self {
+        Self(Arc::new(AtomicU8::new(Self::encode(
+            enabled,
+            minimum_level,
+        ))))
+    }
+
+    /// Encodes enabled state and minimum level rank into a single atomic byte.
+    #[must_use]
+    const fn encode(enabled: bool, minimum_level: LogLevel) -> u8 {
+        let enabled_bit = if enabled { LOG_GATE_ENABLED_BIT } else { 0 };
+        enabled_bit | (minimum_level.rank() & LOG_GATE_LEVEL_MASK)
+    }
+
+    /// Publishes updated `enabled` and `minimum_level` state for lock-free readers.
+    fn store(&self, enabled: bool, minimum_level: LogLevel) {
+        self.0
+            .store(Self::encode(enabled, minimum_level), Ordering::Relaxed);
+    }
+}
 
 /// Core-owned diagnostic logger coordinating in-memory buffers and local daily log files.
 pub struct LogStore {
@@ -34,6 +79,7 @@ pub struct LogStore {
     cleaned_disabled_stream: Option<DisabledStreamKey>,
     enabled: bool,
     error_count: usize,
+    filter_gate: LogFilterGate,
     include_plugins: bool,
     line_bytes: Vec<usize>,
     lines: Vec<String>,
@@ -59,6 +105,7 @@ impl LogStore {
             cleaned_disabled_stream: None,
             enabled: false,
             error_count: 0,
+            filter_gate: LogFilterGate::new(false, LogLevel::Info),
             include_plugins: true,
             line_bytes: Vec::new(),
             lines: Vec::new(),
@@ -136,6 +183,7 @@ impl LogStore {
         self.metadata.include_plugins = include_plugins;
 
         if !enabled {
+            self.filter_gate.store(false, minimum_level);
             if !was_enabled && self.is_stream_already_cleaned() {
                 return;
             }
@@ -144,6 +192,7 @@ impl LogStore {
         }
 
         self.enabled = true;
+        self.filter_gate.store(true, minimum_level);
         self.cleaned_disabled_stream = None;
         let now = UtcTimestamp::now();
         if !was_enabled {
@@ -177,6 +226,12 @@ impl LogStore {
                 None,
             );
         }
+    }
+
+    /// Returns a cloned lock-free [`LogFilterGate`] tracking this logger's active threshold.
+    #[must_use]
+    pub fn filter_gate(&self) -> LogFilterGate {
+        self.filter_gate.clone()
     }
 
     /// Returns true when diagnostic logging is currently enabled.
@@ -356,6 +411,7 @@ impl LogStore {
     /// Disables logging, clears memory buffers, and deletes all local log files for this stream.
     fn disable_and_delete_logs(&mut self) {
         self.enabled = false;
+        self.filter_gate.store(false, self.minimum_level);
         self.active_file = None;
         self.clear_buffer();
         if let Some(directory) = self.log_directory.as_deref() {

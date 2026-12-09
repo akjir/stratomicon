@@ -477,8 +477,9 @@ function normalizeClipboardNoticeLabel(rawLabel) {
     if (typeof rawLabel !== "string") {
         return "text";
     }
+    const scanLimit = Math.min(rawLabel.length, 256);
     let cleaned = "";
-    for (let index = 0; index < rawLabel.length; index += 1) {
+    for (let index = 0; index < scanLimit; index += 1) {
         const code = rawLabel.charCodeAt(index);
         if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
             continue;

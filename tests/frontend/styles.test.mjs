@@ -1066,7 +1066,37 @@ test("App Shell and app-base stylesheets define vertical viewport split, focus, 
 });
 
 test("app-base.css styles code blocks without clipping outer drag gutters or boxing block code", () => {
+    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
     const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    const nomMountedBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.nom-plugin-mounted-element\s*\{([^}]*)\}/,
+        ".nom-plugin-mounted-element"
+    );
+    assert.ok(
+        nomMountedBody.includes("display: block;"),
+        ".nom-plugin-mounted-element must establish block layout so custom elements do not shrink-wrap as inline"
+    );
+    assert.ok(
+        nomMountedBody.includes("min-width: 0;"),
+        ".nom-plugin-mounted-element must declare min-width: 0 for horizontal scroll containment"
+    );
+
+    for (const [label, pattern] of [
+        [".workspace-body", /(?:^|\n)\.workspace-body\s*\{([^}]*)\}/],
+        [".workspace-canvas", /(?:^|\n)\.workspace-canvas\s*\{([^}]*)\}/],
+        [".pane-stack, .blocks-stack", /(?:^|\n)\.pane-stack,\s*\n\.blocks-stack\s*\{([^}]*)\}/],
+        [".block-mount-slot, .block-card-body-slot", /(?:^|\n)\.block-mount-slot,\s*\n\.block-card-body-slot\s*\{([^}]*)\}/],
+        [".block-card", /(?:^|\n)\.block-card\s*\{([^}]*)\}/],
+        [".code-block-pre", /(?:^|\n)\.code-block-pre\s*\{([^}]*)\}/],
+    ]) {
+        const ruleBody = extractRuleBody(appBaseStyles, pattern, label);
+        assert.ok(
+            ruleBody.includes("min-width: 0;"),
+            `${label} must declare min-width: 0 so wide code lines scroll horizontally without stretching the page`
+        );
+    }
 
     const cardCodeBody = extractRuleBody(
         appBaseStyles,
@@ -1078,6 +1108,22 @@ test("app-base.css styles code blocks without clipping outer drag gutters or box
         false,
         ".block-card-code must not clip the outer block drag gutter or drop bars"
     );
+
+    const codePreBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.code-block-pre\s*\{([^}]*)\}/,
+        ".code-block-pre"
+    );
+    assert.ok(codePreBody.includes("direction: ltr;"));
+    assert.ok(codePreBody.includes("unicode-bidi: isolate;"));
+
+    const codeAreaBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.code-body-area\s*\{([^}]*)\}/,
+        ".code-body-area"
+    );
+    assert.ok(codeAreaBody.includes("direction: ltr;"));
+    assert.ok(codeAreaBody.includes("unicode-bidi: isolate;"));
 
     const codeResetBody = extractRuleBody(
         appBaseStyles,
@@ -1092,14 +1138,19 @@ test("app-base.css styles code blocks without clipping outer drag gutters or box
         ".block-card-code.block-card-highlighted",
         ".block-card-code.block-card-dragging",
         ".block-card-readonly.block-card-code:hover",
+        ".block-editor-header .pill",
+        ".outline-item-type",
         ".code-block-resting",
         ".code-block-header",
         ".code-block-language",
+        ".code-block-language.inline-editable-surface:focus-visible",
         ".code-block-copy-btn",
         ".code-block-copy-btn-copied",
         ".code-block-pre",
+        ".code-block-pre.inline-editable-surface",
         ".code-language-input",
         ".code-body-area",
+        ".code-field-error",
     ]) {
         assert.ok(appBaseStyles.includes(selector), `app-base.css must define ${selector}`);
     }

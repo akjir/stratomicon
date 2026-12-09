@@ -166,6 +166,9 @@ export function createVaultViewController(options) {
     };
 
     const refreshVaults = async () => {
+        if (state.disposed) {
+            return null;
+        }
         if (!state.transport || typeof state.transport.listVaults !== "function") {
             syncRibbonTooltip();
             renderSidebar();
@@ -173,9 +176,15 @@ export function createVaultViewController(options) {
         }
         try {
             const registry = await state.transport.listVaults();
+            if (state.disposed) {
+                return null;
+            }
             applyRegistrySnapshot(registry);
             return registry;
         } catch {
+            if (state.disposed) {
+                return null;
+            }
             syncRibbonTooltip();
             renderSidebar();
             return null;
@@ -201,18 +210,18 @@ export function createVaultViewController(options) {
         if (state.disposed || typeof vaultEntry?.id !== "string" || vaultEntry.id.length === 0) {
             return;
         }
-        const copyFn =
-            typeof onCopyText === "function"
-                ? onCopyText
-                : (text) =>
-                      writeClipboardTextWithFallback(text, {
-                          documentObject,
-                          globalObject,
-                          transport: state.transport,
-                      });
         let copied = false;
         try {
-            copied = Boolean(await copyFn(vaultEntry.id));
+            copied = Boolean(
+                typeof onCopyText === "function"
+                    ? await onCopyText(vaultEntry.id)
+                    : await writeClipboardTextWithFallback(vaultEntry.id, {
+                          documentObject,
+                          globalObject,
+                          isDisposed: () => state.disposed,
+                          transport: state.transport,
+                      })
+            );
         } catch {
             copied = false;
         }
@@ -227,6 +236,9 @@ export function createVaultViewController(options) {
     };
 
     const handleRevealVault = async (vaultEntry) => {
+        if (state.disposed) {
+            return;
+        }
         if (!state.transport || typeof state.transport.revealVaultInExplorer !== "function") {
             onNotify("Opening vaults in system explorer is unavailable.", "error");
             return;
@@ -234,23 +246,34 @@ export function createVaultViewController(options) {
         try {
             await state.transport.revealVaultInExplorer(vaultEntry.id);
         } catch (error) {
-            onNotify(formatVaultError(error), "error");
+            if (!state.disposed) {
+                onNotify(formatVaultError(error), "error");
+            }
         }
     };
 
     const handleRemoveVault = async (vaultEntry) => {
-        if (!state.transport || typeof state.transport.removeVaultFromList !== "function") {
+        if (
+            state.disposed ||
+            !state.transport ||
+            typeof state.transport.removeVaultFromList !== "function"
+        ) {
             return;
         }
         try {
             const updatedRegistry = await state.transport.removeVaultFromList(vaultEntry.id);
+            if (state.disposed) {
+                return;
+            }
             applyRegistrySnapshot(updatedRegistry);
             onNotify(`Removed ${vaultEntry.name} from vault list.`, "info");
             if (state.selectedVaultForAction?.id === vaultEntry.id) {
                 showOverviewView();
             }
         } catch (error) {
-            onNotify(formatVaultError(error), "error");
+            if (!state.disposed) {
+                onNotify(formatVaultError(error), "error");
+            }
         }
     };
 
@@ -301,7 +324,7 @@ export function createVaultViewController(options) {
         typeof state.transport?.pickFolder === "function";
 
     const browseIntoInput = async (pathInput, errorBanner, dialogTitle = null) => {
-        if (!canBrowseFolders()) {
+        if (state.disposed || !canBrowseFolders()) {
             return;
         }
         try {
@@ -309,6 +332,9 @@ export function createVaultViewController(options) {
                 pathInput.value.trim() || null,
                 dialogTitle
             );
+            if (state.disposed) {
+                return;
+            }
             if (typeof picked === "string" && picked.length > 0) {
                 pathInput.value = picked;
                 pathInput.dispatchEvent(
@@ -318,7 +344,9 @@ export function createVaultViewController(options) {
                 );
             }
         } catch (error) {
-            setInlineError(errorBanner, formatVaultError(error));
+            if (!state.disposed) {
+                setInlineError(errorBanner, formatVaultError(error));
+            }
         }
     };
 

@@ -589,6 +589,9 @@ function buildChecklistEditorRow(documentObject, block, itemField, itemIndex, no
     textInput.addEventListener("input", () => updateText(textInput.value));
     attachInlineKeyHandlers(textInput, false, nom);
     textInput.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229) {
+            return;
+        }
         if (event.key === "Enter" && event.shiftKey) {
             event.preventDefault();
             const memberIndex = block.children.indexOf(/** @type {NomBlockMember} */ (itemField));
