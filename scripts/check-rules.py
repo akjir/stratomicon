@@ -83,10 +83,8 @@ TAURI_COMMAND_RE = re.compile(
 TRANSPORT_TAURI_CALL_RE = re.compile(r"""(?:invoke|invokeTauri|dispatchTransportCall)\s*\([\s\S]{0,120}?['"]([a-z0-9_]+)['"]""")
 TRANSPORT_INVOKE_CMD_RE = re.compile(r"""invoke\s*\(\s*['"]([a-z0-9_]+)['"]""")
 SPEC_VERSIONED_RE = re.compile(
-    r"^(?P<family>[a-z0-9]+(?:-[a-z0-9]+)*)-(?P<version>\d+\.\d+\.\d+)(?P<draft>-draft)?\.md$"
+    r"^(?P<family>(?:nom|strat)-[a-z0-9]+(?:-[a-z0-9]+)*-spec)-(?P<version>\d+\.\d+\.\d+)(?P<draft>-draft)?\.md$"
 )
-SPEC_LEGACY_FINAL_RE = re.compile(r"^(?P<family>[a-z0-9]+(?:-[a-z0-9]+)*)\.md$")
-SPEC_FORBIDDEN_V_PREFIX_RE = re.compile(r"-v\d+(?:\.\d+)*(?:-draft)?\.md$")
 SPEC_VERSION_HEADER_RE = re.compile(r"^\*\*Version:\*\*\s*(.+?)\s*$")
 SPEC_STATUS_HEADER_RE = re.compile(r"^\*\*Status:\*\*\s*(.+?)\s*$")
 SPEC_TITLE_DRAFT_RE = re.compile(r"(?i)\((?:working\s+)?draft\)")
@@ -208,21 +206,16 @@ def check_agents_budget(errors: list[str]) -> None:
         )
 
 
-def parse_spec_filename(filename: str) -> tuple[str, str | None, bool] | None:
-    """Parses a docs/specs/*.md filename into (family, semver_or_none, is_draft)."""
+def parse_spec_filename(filename: str) -> tuple[str, str, bool] | None:
+    """Parses a docs/specs/*.md filename into (family, semver, is_draft)."""
     versioned = SPEC_VERSIONED_RE.match(filename)
-    if versioned is not None:
-        return (
-            versioned.group("family"),
-            versioned.group("version"),
-            versioned.group("draft") is not None,
-        )
-    if filename.endswith("-draft.md") or SPEC_FORBIDDEN_V_PREFIX_RE.search(filename):
+    if versioned is None:
         return None
-    legacy = SPEC_LEGACY_FINAL_RE.match(filename)
-    if legacy is not None:
-        return (legacy.group("family"), None, False)
-    return None
+    return (
+        versioned.group("family"),
+        versioned.group("version"),
+        versioned.group("draft") is not None,
+    )
 
 
 def extract_spec_header(lines: list[str]) -> tuple[str | None, str | None, str | None]:
@@ -278,7 +271,12 @@ def check_versioned_spec_header(
             f"{relative_path}: finalized spec title must not contain '(Working Draft)' or "
             "'(Draft)' (P-SPEC-DRAFT)"
         )
-    if status_value is not None and SPEC_STATUS_DRAFT_PREFIX_RE.match(status_value):
+    if status_value is None:
+        errors.append(
+            f"{relative_path}: finalized spec must declare a '**Status:**' header "
+            "(P-SPEC-DRAFT)"
+        )
+    elif SPEC_STATUS_DRAFT_PREFIX_RE.match(status_value):
         errors.append(
             f"{relative_path}: finalized spec must not declare draft status (P-SPEC-DRAFT)"
         )
@@ -286,7 +284,7 @@ def check_versioned_spec_header(
 
 def check_spec_family_rules(
     family: str,
-    finals: list[tuple[str, str | None]],
+    finals: list[tuple[str, str]],
     drafts: list[tuple[str, str]],
     errors: list[str],
 ) -> None:
@@ -297,7 +295,7 @@ def check_spec_family_rules(
             f"docs/specs/: spec family '{family}' has multiple final versions ({names}); "
             "only one final version is allowed (P-SPEC-DRAFT)"
         )
-    final_versions = {version for _, version in finals if version is not None}
+    final_versions = {version for _, version in finals}
     for draft_path, draft_version in sorted(drafts):
         if draft_version in final_versions:
             errors.append(
@@ -311,7 +309,7 @@ def check_spec_versioning(
 ) -> None:
     """Enforces P-SPEC-DRAFT naming, cardinality, and header metadata under docs/specs/."""
     specs_dir = root / "docs" / "specs"
-    finals_by_family: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
+    finals_by_family: dict[str, list[tuple[str, str]]] = defaultdict(list)
     drafts_by_family: dict[str, list[tuple[str, str]]] = defaultdict(list)
     families: set[str] = set()
 
@@ -322,18 +320,18 @@ def check_spec_versioning(
         parsed = parse_spec_filename(path.name)
         if parsed is None:
             errors.append(
-                f"{relative_path}: invalid spec filename; expected '<name>-<X.Y.Z>-draft.md' "
-                "or '<name>-<X.Y.Z>.md' without leading 'v' (P-SPEC-DRAFT)"
+                f"{relative_path}: invalid spec filename; expected "
+                "'<nom|strat>-<topic>-spec-<X.Y.Z>[-draft].md' without leading 'v' "
+                "(P-SPEC-DRAFT)"
             )
             continue
         family, version, is_draft = parsed
         families.add(family)
-        if is_draft and version is not None:
+        if is_draft:
             drafts_by_family[family].append((relative_path, version))
         else:
             finals_by_family[family].append((relative_path, version))
-        if version is not None:
-            check_versioned_spec_header(path, relative_path, version, is_draft, errors)
+        check_versioned_spec_header(path, relative_path, version, is_draft, errors)
 
     for family in sorted(families):
         check_spec_family_rules(

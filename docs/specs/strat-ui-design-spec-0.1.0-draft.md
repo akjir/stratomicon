@@ -1,7 +1,7 @@
 # Stratomicon UI Design Language Specification (Working Draft)
 
 **Version:** 0.1.0-draft
-**Status:** Working Draft (companion visual design specification to [UI Framework 0.2.0-draft](ui-framework-0.2.0-draft.md))
+**Status:** Working Draft (companion visual design specification to [UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md))
 **Normative Rule Prefix:** `STRAT-UI-*`
 **Baseline Scope:** App Shell theme host, Core workspace surfaces, and Core or External UI plugins across Windows, Linux, and Android
 
@@ -37,7 +37,7 @@ This specification defines Stratomicon's independent visual design language (`ST
 
 ## 1. Scope, Design Principles, and Conformance
 
-`STRAT-UI` governs visual representation, semantic styling, spatial geometry, state feedback, and block presentation across the App Shell and all Core or External UI plugins. Window slot topology, lifecycle isolation, and JavaScript host APIs remain governed by [UI Framework 0.2.0-draft](ui-framework-0.2.0-draft.md).
+`STRAT-UI` governs visual representation, semantic styling, spatial geometry, state feedback, and block presentation across the App Shell and all Core or External UI plugins. Window slot topology, lifecycle isolation, and JavaScript host APIs remain governed by [UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md).
 
 ### 1.1 Design Principles
 
@@ -57,7 +57,7 @@ Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOUL
 
 This specification depends normatively on:
 
-- **[UI Framework 0.2.0-draft](ui-framework-0.2.0-draft.md):** Seven-region shell skeleton, CSS ownership boundaries, `shell.createIcon`, `shell.nomViews`, `nom.onRegisterCardChrome`, `theme:changed` propagation, and Shadow DOM isolation.
+- **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Seven-region shell skeleton, CSS ownership boundaries, `shell.createIcon`, `shell.nomViews`, `nom.onRegisterCardChrome`, `theme:changed` propagation, and Shadow DOM isolation.
 - **[STRAT-DOC 0.2.0-draft](strat-document-spec-0.2.0-draft.md):** Core default blocks (`text`, `heading` H1 to H6 with H1 to H3 decimal numbering, `properties`, `checklist`, `callout` tones, verbatim `code`) and minimal inline markup.
 - **[STRAT-PLUGIN 0.4.0-draft](strat-plugin-spec-0.4.0-draft.md):** Plugin stylesheet scoping, `block_handler`/`entity_handler` lifecycle, and inactive-plugin fallback states.
 

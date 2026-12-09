@@ -1,8 +1,9 @@
-# Stratomicon Diagnostic Logging Specification (v1)
+# Stratomicon Diagnostic Logging Specification
+
+**Version:** 0.1.0
+**Status:** Pre-1.0 Baseline
 
 This document defines Stratomicon's unified core and plugin diagnostic logging architecture, secret sanitization, daily local file persistence, plugin attribution rules, and the Core `app-log` viewer plugin.
-
-Status: **v1**.
 
 ## 1. Architecture and Ownership
 

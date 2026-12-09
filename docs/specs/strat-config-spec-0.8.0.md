@@ -247,7 +247,7 @@ Local per-device non-`.nom` file open overrides, strictly separate from vault We
 
 #### 6. `logging` (`device_only`; writable by Core plugin `app-log`)
 
-Controls unified diagnostic logging (see [`docs/specs/logging.md`](logging.md)); mutations synchronize the live logger immediately:
+Controls unified diagnostic logging (see [`docs/specs/strat-logging-spec-0.1.0.md`](strat-logging-spec-0.1.0.md)); mutations synchronize the live logger immediately:
 
 - `enabled` (`bool`, default `false`): Enables structured diagnostic logging in memory and daily local log files, revealing the `app-log` Ribbon icon. Setting `false` immediately clears the in-memory log buffer and deletes stored local log files.
 - `include_plugins` (`bool`, default `true`): Captures rate-limited, secret-sanitized diagnostic events emitted by Core and External plugins under `PLUGIN:<plugin_id>` tags.

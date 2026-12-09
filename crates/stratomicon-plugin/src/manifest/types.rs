@@ -412,7 +412,7 @@ pub struct RulesetDeclSpec {
     pub path: String,
 }
 
-/// Canonical App Shell region targeted by a plugin UI contribution (`UI Framework v1`).
+/// Canonical App Shell region targeted by a plugin UI contribution (`UI Framework 0.1.0`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiRegion {

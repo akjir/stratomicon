@@ -1,9 +1,9 @@
-# Stratomicon Core State Machine and Reactive Event Specification (Working Draft)
+# Stratomicon Core State Machine and Reactive Event Specification
 
-**Version:** 0.2.0-draft
-**Status:** Working Draft (extends [Core State Machine and Reactive Events v1](core-state-events.md))
+**Version:** 0.1.0
+**Status:** Pre-1.0 Baseline
 
-This document defines Stratomicon's single-vault `CoreApi` state machine, deterministic vault teardown, off-lock `CoreBridge` execution with `vault_epoch` guards, `SQLite` v5 `FTS5` trigram indexing and `trim_memory`, bounded domain event bus, host-mode remote vault-switching policy, and reactive transport and UI delivery pipeline.
+This document defines Stratomicon's single-vault `CoreApi` state machine, deterministic vault teardown, bounded domain event bus, host-mode remote vault-switching policy, and reactive transport and UI delivery pipeline.
 
 ## 1. Single-Vault State Machine (`stratomicon-core`)
 
@@ -39,17 +39,6 @@ Each Stratomicon process owns one `CoreApi` instance and permits **at most one a
    - After clean teardown, open the new `VaultService` (initializing `.stratomicon/` and `.stratomicon/plugins/`), rebuild/verify its `SQLite` index, attach/register `config.nom`, set logger vault context, load `<vault>/.stratomicon/plugins/`, transition to `Open`, and increment `vault_epoch`.
    - Emit `VaultOpened { vault_id, vault_path, stats }`, `VaultRegistryChanged`, and `PluginsChanged`.
 4. **`set_vault_path(raw_path)`:** If `raw_path` matches the currently open normalized vault path, state remains unchanged. Otherwise, any active vault runs the full `close_vault` teardown before transitioning to `PathConfigured`.
-
-### Off-Lock Heavy Operations, `stale_vault_epoch`, and Runtime Memory Trimming
-
-To prevent heavy I/O, WASM execution, or full index rebuilds from stalling concurrent UI, IPC, HTTP, or MCP callers sharing `Arc<Mutex<CoreApi>>`:
-
-- **Split prepare / off-lock execute / commit (`CoreBridge`):**
-  - **WASM command invocation:** `CoreApi::prepare_plugin_command` validates permissions, trust policy, and active `vault_epoch` under the lock, returning a `PreparedCorePluginCommand` whose `execute()` runs off-lock (streaming vault files via ABI v2 host imports), followed by `CoreApi::commit_plugin_command` which re-checks `vault_epoch` and active `wasm:execute` policy before applying optional `configMutations` and logs.
-  - **Staging index rebuild:** `CoreApi::prepare_index_rebuild` captures `vault_epoch` and `content_revision` into a `PreparedIndexRebuild` (with RAII `Drop` cleanup of temporary staging files), `build_staging()` builds a fresh `SQLite` v5 index off-lock in bounded `rayon` chunks (`256` desktop / `64` Android) with an `FTS5` trigram search table (`entity_search_fts`), and `CoreApi::commit_index_rebuild` re-checks `vault_epoch`, swaps the staging database atomically, and catches up any concurrent edits via `sync_index_incremental` if `content_revision` advanced.
-  - **Binary asset and vault file reads:** `CoreApi::resolve_plugin_asset`, `resolve_vault_file_handle`, and `plugin_resolve_vault_file_handle` perform containment and permission checks under the lock, then execute `ETag` stat (`304`), byte-range reads (`206`), or full reads/Base64 encoding off-lock.
-  - **Epoch mismatch rejection:** Any off-lock commit observing a changed `vault_epoch` fails deterministically with `CoreError::StaleVaultEpoch` (wire code `"stale_vault_epoch"`, HTTP `409 Conflict`) without mutating the newly active vault.
-- **Explicit memory trimming (`CoreApi::trim_memory`):** Evicts all compiled WASM modules from `PluginRegistry` and runs `PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;` on the active `SQLite` index (when open), returning `MemoryTrimReport { cleared_wasm_modules, trimmed_index }`. Platform `SQLite` profiles cap page cache to `-16000` KiB on desktop and `-4000` KiB (`PRAGMA mmap_size = 0`, 4-thread capped `rayon` pool) on Android.
 
 ### External Change Ingestion (`MutationSource`)
 

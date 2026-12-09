@@ -98,10 +98,10 @@ Run fast inner-loop checks (rules, formatting, frontend tests, and static JS typ
 - [`STRAT-CONFIG 0.8.0` Specification](docs/specs/strat-config-spec-0.8.0.md)
 - [`STRAT-PLUGIN 0.3.0` Specification](docs/specs/strat-plugin-spec-0.3.0.md)
 - [`STRAT-DOCUMENT 0.1.0` Specification](docs/specs/strat-document-spec-0.1.0.md)
-- [Core State and Events Specification](docs/specs/core-state-events.md)
-- [Diagnostic Logging Specification](docs/specs/logging.md)
-- [UI Framework Specification](docs/specs/ui-framework.md)
-- [Server HTTP API and MCP Specification](docs/specs/server-mcp.md)
+- [`STRAT-CORE-STATE-EVENTS 0.1.0` Specification](docs/specs/strat-core-state-events-spec-0.1.0.md)
+- [`STRAT-LOGGING 0.1.0` Specification](docs/specs/strat-logging-spec-0.1.0.md)
+- [`STRAT-UI-FRAMEWORK 0.1.0` Specification](docs/specs/strat-ui-framework-spec-0.1.0.md)
+- [`STRAT-SERVER-MCP 0.1.0` Specification](docs/specs/strat-server-mcp-spec-0.1.0.md)
 - [Plugin Development and App Shell Guide](docs/guides/plugins.md)
 
 ## License

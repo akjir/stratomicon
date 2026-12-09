@@ -16,7 +16,7 @@ Run on any Stratomicon spec (`docs/specs/*-draft.md`, read-only audit on finaliz
    Later iterations MUST NOT question, reopen, or reverse any `LOCKED` entry.
 5. **Circuit Breaker (`ERR_OSCILLATION_DETECTED`):** Abort immediately at any `iteration >= 2` if a `LOCKED` decision is modified/reopened, a prior defect reappears, or `defect_count >= previous_defect_count`.
 6. **Open Boundaries (`AGENTS.md` Sec 7):** Never silently freeze open areas without explicit user confirmation.
-7. **Draft-Only Spec Edits (`P-SPEC-DRAFT`):** Under `docs/specs/`, edit ONLY `*-draft.md` files (`<name>-<X.Y.Z>-draft.md`). If `/verify-spec` targets a finalized `docs/specs/*.md` file, NEVER edit it in place: run Pass 1 read-only and report findings (Format A if `0` defects, or Format B with `READ_ONLY_FINAL_SPEC` instructing the user to branch `<name>-<next-X.Y.Z>-draft.md` before applying fixes).
+7. **Draft-Only Spec Edits (`P-SPEC-DRAFT`):** Under `docs/specs/`, edit ONLY `*-draft.md` files (`<namespace>-<topic>-spec-<X.Y.Z>-draft.md`). If `/verify-spec` targets a finalized `docs/specs/*.md` file, NEVER edit it in place: run Pass 1 read-only and report findings (Format A if `0` defects, or Format B with `READ_ONLY_FINAL_SPEC` instructing the user to branch `<family>-<next-X.Y.Z>-draft.md` before applying fixes).
 
 ## 2. Pre-Loop Alignment & Pillars
 1. **Inspect:** Range-read target (`read_file`) to establish scope, draft vs. final status (`P-SPEC-DRAFT`), and baselines (`docs/architecture.md`, sibling `docs/specs/*.md`, `AGENTS.md`).
