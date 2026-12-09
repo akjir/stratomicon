@@ -188,7 +188,8 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     core.configure_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    // Verify Schema Introspection exposes app-base's document, template, and 6 core blocks.
+    // Verify Schema Introspection exposes app-base's document, template, 6 STRAT-DOC blocks,
+    // plus optional Core mermaid's mermaid_diagram block.
     let registry = core.ruleset_registry();
     assert!(registry.entity_rule("document").is_some());
     assert!(registry.entity_rule("template").is_some());
@@ -204,6 +205,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
             "checklist",
             "code",
             "heading",
+            "mermaid_diagram",
             "properties",
             "text"
         ]
@@ -214,6 +216,29 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .map(BlockRule::directive)
         .collect();
     assert_eq!(doc_blocks, tpl_blocks);
+
+    // Excluding optional Core plugins proves app-base owns strictly the 6 STRAT-DOC blocks.
+    let mut base_only_core = CoreApi::new(RuntimeMode::LocalVault);
+    base_only_core
+        .configure_core_plugins_dir_excluding(&core_plugins_dir(), &["mermaid"])
+        .expect("core plugins excluding optional mermaid must load");
+    let base_doc_blocks: Vec<&str> = base_only_core
+        .ruleset_registry()
+        .block_rules_for_entity("document")
+        .into_iter()
+        .map(BlockRule::directive)
+        .collect();
+    assert_eq!(
+        base_doc_blocks,
+        vec![
+            "callout",
+            "checklist",
+            "code",
+            "heading",
+            "properties",
+            "text"
+        ]
+    );
 
     let snapshot = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), true)

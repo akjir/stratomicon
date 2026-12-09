@@ -9,6 +9,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import {
+    disposeAllLazyPluginRuntimes,
+    getTrackedLazyPluginIds,
+} from "../../frontend/lazy_plugin_runtime.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
@@ -761,5 +765,303 @@ test("shell host provides AbortSignal, hash-scoped plugin URLs, lazy handler-onl
         assert.equal(trimMemoryCalls, 1, "staying hidden past debounce must call trimMemory once");
     } finally {
         app.dispose();
+    }
+});
+
+test("lazy block-handler plugins invoke disposePluginRuntime on disable and trimPluginMemory on idle hide, leaving zero tracked runtimes", async () => {
+    disposeAllLazyPluginRuntimes();
+    const appBaseModule = await import("../../plugins/core/app-base/ui/app-base.js");
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = {
+        HTMLElement: doc.createElement("div").constructor,
+        addEventListener() {},
+        customElements: doc.customElements,
+        innerHeight: 860,
+        innerWidth: 1344,
+        removeEventListener() {},
+    };
+
+    let diagramEnabled = true;
+    let runtimeDisposeCalls = 0;
+    let runtimeTrimCalls = 0;
+    let renderCount = 0;
+    let lastThemeSeen = null;
+
+    const diagramDetail = {
+        backlinks: [],
+        file: {
+            deleted: [],
+            entity: {
+                blocks: [
+                    {
+                        children: [
+                            {
+                                arguments: [{ kind: "quoted", value: "flowchart TD\nA --> B" }],
+                                kind: "field",
+                                name: "body",
+                            },
+                        ],
+                        directive: "demo_diagram",
+                        id: "dIaG",
+                    },
+                ],
+                directive: "document",
+                fields: [],
+                id: "4wElC0mE1a",
+            },
+            nomVersion: "1.0.0",
+        },
+        outgoingLinks: [],
+        rawNom: 'NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-01-01T00:00:00Z {\n  demo_diagram dIaG {\n    body "flowchart TD\\nA --> B"\n  }\n}\n',
+        relativePath: "Diagram.nom",
+        rulesetErrors: [],
+        stats: { blockCount: 1, brokenLinkCount: 0, entityCount: 1, linkCount: 0 },
+        title: "Diagram",
+        validation: { diagnostics: [], hasErrors: false, hasWarnings: false },
+    };
+
+    const buildPlugins = () => [
+        {
+            active: true,
+            blockHandlers: [],
+            description: "Default workspace.",
+            enabled: true,
+            entityHandlers: [],
+            fileHandlers: [],
+            id: "app-base",
+            name: "Base workspace",
+            origin: "core",
+            permissions: ["config:read", "file:read", "file:write"],
+            required: true,
+            riskLevel: "medium",
+            status: "active",
+            ui: { entry: "ui/app-base.js", styles: "ui/app-base.css", tagName: null },
+            uiSlots: [{ id: "workspace", region: "viewport", title: "Workspace" }],
+            version: "0.1.0",
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+        {
+            active: diagramEnabled,
+            blockHandlers: [
+                {
+                    appliesTo: ["*"],
+                    directive: "demo_diagram",
+                    priority: 100,
+                    tagName: "demo-diagram-block",
+                },
+            ],
+            description: "Optional diagram block.",
+            enabled: diagramEnabled,
+            entityHandlers: [],
+            fileHandlers: [],
+            id: "demo",
+            name: "Demo diagrams",
+            origin: "core",
+            packageSha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            permissions: [],
+            required: false,
+            riskLevel: "low",
+            status: diagramEnabled ? "active" : "disabled",
+            ui: { entry: "ui/demo-diagram.js", styles: "ui/demo-diagram.css", tagName: null },
+            uiSlots: [],
+            version: "0.1.0",
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+    ];
+
+    const demoDiagramModule = {
+        disposePluginRuntime() {
+            runtimeDisposeCalls += 1;
+        },
+        registerNomComponents(scope) {
+            if (scope.customElements.get("demo-diagram-block")) {
+                return;
+            }
+            scope.customElements.define(
+                "demo-diagram-block",
+                class DemoDiagramBlock extends scope.HTMLElement {
+                    setPluginContext(context) {
+                        renderCount += 1;
+                        lastThemeSeen = context.nom.theme ?? null;
+                        const box = this.ownerDocument.createElement("div");
+                        box.className = "demo-diagram-rendered";
+                        box.textContent = `Diagram (${context.nom.theme})`;
+                        this.replaceChildren(box);
+                    }
+                }
+            );
+        },
+        trimPluginMemory() {
+            runtimeTrimCalls += 1;
+        },
+    };
+
+    const transport = createSkeletonTransport({
+        async getActiveSchema() {
+            return {
+                blockRules: diagramEnabled
+                    ? [
+                          {
+                              anyField: null,
+                              appliesTo: ["*"],
+                              description: "Demo diagram",
+                              directive: "demo_diagram",
+                              fields: [],
+                              id: "blk-demo-diagram",
+                              maxStmts: 16,
+                              namespace: "core",
+                              subBlocksMode: "closed",
+                              unknownFields: "preserve",
+                          },
+                      ]
+                    : [],
+                entityRules: [
+                    {
+                        anyField: null,
+                        description: "Document",
+                        directive: "document",
+                        fields: [],
+                        id: "ent-document",
+                        maxStmts: 64,
+                        namespace: "core",
+                        unknownFields: "preserve",
+                    },
+                ],
+                subBlockRules: [],
+            };
+        },
+        async getConfig() {
+            return {
+                configPath: "/tmp/config.nom",
+                modules: {
+                    app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+                    global: { theme: "dark" },
+                    plugins: { allow_external: false, approved_external_wasm: [], disabled: [], wasm_enabled: true },
+                },
+                plugins: {},
+                rawNom: "config {}\n",
+            };
+        },
+        async getEntity() {
+            return diagramDetail;
+        },
+        async listEntities() {
+            return [
+                {
+                    blockCount: 1,
+                    directive: "document",
+                    id: "4wElC0mE1a",
+                    relativePath: "Diagram.nom",
+                    tags: [],
+                    titlePlain: "Diagram",
+                },
+            ];
+        },
+        async listPlugins() {
+            return buildPlugins();
+        },
+        async openVault() {
+            return {
+                entities: [
+                    {
+                        blockCount: 1,
+                        directive: "document",
+                        id: "4wElC0mE1a",
+                        relativePath: "Diagram.nom",
+                        tags: [],
+                        titlePlain: "Diagram",
+                    },
+                ],
+                files: [],
+                folders: [],
+                stats: { blockCount: 1, brokenLinkCount: 0, entityCount: 1, linkCount: 0 },
+                vaultPath: "/tmp/demo-vault",
+            };
+        },
+        async setPluginEnabled(pluginId, enabled) {
+            if (pluginId === "demo") {
+                diagramEnabled = Boolean(enabled);
+            }
+            return buildPlugins().find((entry) => entry.id === pluginId);
+        },
+    });
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject,
+        idleMemoryTrimDelayMs: 15,
+        importPluginModule: async (url) => {
+            if (url.startsWith("mock-plugin://app-base/")) {
+                return appBaseModule;
+            }
+            if (url.startsWith("mock-plugin://demo/")) {
+                return demoDiagramModule;
+            }
+            return {};
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const viewportHost = doc.getElementById("viewport-host");
+        assert.ok(viewportHost.querySelector(".demo-diagram-rendered"));
+        assert.equal(lastThemeSeen, "dark");
+        assert.deepEqual(getTrackedLazyPluginIds(), ["demo"]);
+
+        // Switching theme re-renders the mounted block with the updated theme.
+        const themeSelect = doc.getElementById("settings-theme-select");
+        themeSelect.value = "light";
+        themeSelect.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        assert.equal(lastThemeSeen, "light");
+        assert.ok(renderCount >= 2);
+
+        // Background visibility hide triggers trimPluginMemory on active lazy runtimes.
+        doc.visibilityState = "hidden";
+        doc.dispatchEvent({ type: "visibilitychange" });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        assert.equal(runtimeTrimCalls, 1, "idle hide must invoke trimPluginMemory on lazy plugins");
+        doc.visibilityState = "visible";
+        doc.dispatchEvent({ type: "visibilitychange" });
+
+        // Disabling the plugin disposes its lazy runtime, removes its stylesheet, and shows the disabled-plugin card.
+        doc.getElementById("ribbon-settings-button").dispatchEvent({ type: "click" });
+        doc.getElementById("settings-tab-plugins").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        doc.getElementById("plugins-list-container")
+            .querySelector('[data-plugin-id="demo"]')
+            .querySelector('[data-action="toggle-plugin-enabled"]')
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(runtimeDisposeCalls, 1, "disabling lazy block plugin must invoke disposePluginRuntime");
+        assert.deepEqual(getTrackedLazyPluginIds(), [], "disabling plugin must leave zero tracked lazy runtimes");
+        assert.equal(doc.head.querySelector('[data-plugin-style="demo"]'), null);
+        assert.equal(viewportHost.querySelector(".demo-diagram-rendered"), null);
+
+        const notice = viewportHost.querySelector(".schema-unsupported-notice");
+        assert.ok(notice, "disabled plugin block must render a distinct unsupported notice");
+        assert.ok(notice.textContent.includes("Demo diagrams"));
+        assert.ok(notice.textContent.includes("demo"));
+        assert.ok(notice.textContent.includes("Plugin disabled"));
+
+        // Clicking Open plugin settings from the notice card opens Settings on the Plugins tab.
+        doc.getElementById("settings-close-button").dispatchEvent({ type: "click" });
+        assert.equal(doc.getElementById("settings-modal").hidden, true);
+        const openSettingsBtn = notice.querySelector(".schema-unsupported-action");
+        assert.ok(openSettingsBtn, "disabled plugin notice must include Open plugin settings button");
+        openSettingsBtn.dispatchEvent({ type: "click" });
+        assert.equal(doc.getElementById("settings-modal").hidden, false);
+        assert.equal(doc.getElementById("settings-pane-plugins").hidden, false);
+    } finally {
+        app.dispose();
+        disposeAllLazyPluginRuntimes();
     }
 });

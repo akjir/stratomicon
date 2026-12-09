@@ -13,9 +13,19 @@ import {
     renderRawTextFileView,
 } from "./file_views.js";
 import {
+    disposeAllLazyPluginRuntimes,
+    disposeExternalLazyPluginRuntimes,
+    disposeLazyPluginRuntime,
+    disposeStaleLazyPluginRuntimes,
+    trimLazyPluginRuntimes,
+} from "./lazy_plugin_runtime.js";
+import {
     mountNomPluginElement,
+    purgePluginStylesheets,
     resolveBlockHandler,
     resolveEntityHandler,
+    resolveInactiveBlockHandler,
+    resolveInactiveEntityHandler,
 } from "./nom_plugin_views.js";
 import {
     createScopedPluginConfigApi,
@@ -377,8 +387,10 @@ export function createShellPluginManager(context) {
 
     const unloadPluginById = (pluginId) => {
         const handle = state.loadedPlugins.get(pluginId);
+        const disposedLazy = disposeLazyPluginRuntime(pluginId);
+        purgePluginStylesheets(documentObject, pluginId);
         if (!handle) {
-            return false;
+            return disposedLazy;
         }
         state.loadedPlugins.delete(pluginId);
         state.activeLeftViewsByPlugin.delete(pluginId);
@@ -407,6 +419,10 @@ export function createShellPluginManager(context) {
                 removedAny = unloadPluginById(pluginId) || removedAny;
             }
         }
+        const disposedLazyIds = disposeExternalLazyPluginRuntimes();
+        for (const pluginId of disposedLazyIds) {
+            purgePluginStylesheets(documentObject, pluginId);
+        }
         if (removedAny) {
             refreshSurfacesAfterUnload();
         }
@@ -416,6 +432,11 @@ export function createShellPluginManager(context) {
         for (const pluginId of [...state.loadedPlugins.keys()]) {
             unloadPluginById(pluginId);
         }
+        for (const pluginId of [...state.pluginDescriptors.keys()]) {
+            purgePluginStylesheets(documentObject, pluginId);
+        }
+        disposeAllLazyPluginRuntimes();
+        removeOrphanPluginStylesheets(documentObject, new Set());
         state.loadedPlugins.clear();
         state.loadingPlugins.clear();
         state.activeLeftViewsByPlugin.clear();
@@ -437,6 +458,7 @@ export function createShellPluginManager(context) {
         syncPluginDescriptors(state, pluginList);
         const activeUiIds = new Set();
         const activeAnyIds = new Set();
+        const activePackageShaById = new Map();
         const hostPermKeysById = new Map();
         const packageShaById = new Map();
         for (const plugin of pluginList) {
@@ -447,6 +469,9 @@ export function createShellPluginManager(context) {
             }
             if (isPluginActive(plugin)) {
                 activeAnyIds.add(plugin.id);
+                activePackageShaById.set(plugin.id, plugin.packageSha256 ?? null);
+            } else if (typeof plugin?.id === "string" && plugin.id.length > 0) {
+                purgePluginStylesheets(documentObject, plugin.id);
             }
         }
 
@@ -464,6 +489,10 @@ export function createShellPluginManager(context) {
                 removedAny = unloadPluginById(pluginId) || removedAny;
             }
         }
+        const disposedLazyIds = disposeStaleLazyPluginRuntimes(activePackageShaById);
+        for (const pluginId of disposedLazyIds) {
+            purgePluginStylesheets(documentObject, pluginId);
+        }
         removeOrphanPluginStylesheets(documentObject, activeAnyIds);
         await loadUiPlugins(pluginList);
         if (removedAny) {
@@ -475,6 +504,7 @@ export function createShellPluginManager(context) {
         createShellApiForPlugin,
         loadUiPlugins,
         reconcileUiPlugins,
+        trimLazyPluginRuntimes,
         unloadAllPlugins,
         unloadExternalUiPlugins,
         unloadPluginById,
@@ -660,6 +690,37 @@ function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
                 handler: Object.freeze({ ...match.handler }),
                 origin: match.plugin.origin,
                 pluginId: match.plugin.id,
+            });
+        },
+        resolveInactiveBlockHandler(entityDirective, blockDirective) {
+            const match = resolveInactiveBlockHandler(
+                getActivePlugins(),
+                entityDirective,
+                blockDirective
+            );
+            if (match === null) {
+                return null;
+            }
+            return Object.freeze({
+                handler: Object.freeze({ ...match.handler }),
+                matchedWildcard: match.matchedWildcard,
+                origin: match.plugin.origin,
+                pluginId: match.plugin.id,
+                pluginName: match.plugin.name || match.plugin.id,
+                status: match.plugin.status ?? "disabled",
+            });
+        },
+        resolveInactiveEntityHandler(entityDirective) {
+            const match = resolveInactiveEntityHandler(getActivePlugins(), entityDirective);
+            if (match === null) {
+                return null;
+            }
+            return Object.freeze({
+                handler: Object.freeze({ ...match.handler }),
+                origin: match.plugin.origin,
+                pluginId: match.plugin.id,
+                pluginName: match.plugin.name || match.plugin.id,
+                status: match.plugin.status ?? "disabled",
             });
         },
     });
@@ -1144,16 +1205,24 @@ function serializeHostPermissionsKey(plugin) {
 }
 
 /**
- * Strips Core-privileged workspace callbacks (such as unguarded `onCopyText`) before passing
+ * Strips Core-privileged workspace callbacks (`onCopyText`, `onOpenPluginSettings`) before passing
  * a `.nom` view context into a non-Core handler plugin.
  * @param {NomHandlerViewContext} nomContext Caller-supplied `.nom` view context.
  * @returns {NomHandlerViewContext}
  */
 function stripCorePrivilegedNomCallbacks(nomContext) {
-    if (!nomContext || typeof nomContext !== "object" || !("onCopyText" in nomContext)) {
+    if (
+        !nomContext ||
+        typeof nomContext !== "object" ||
+        (!("onCopyText" in nomContext) && !("onOpenPluginSettings" in nomContext))
+    ) {
         return nomContext;
     }
-    const { onCopyText: _strippedCopyText, ...sanitized } = nomContext;
+    const {
+        onCopyText: _strippedCopyText,
+        onOpenPluginSettings: _strippedOpenPluginSettings,
+        ...sanitized
+    } = nomContext;
     return sanitized;
 }
 

@@ -4,7 +4,7 @@
 //! Compile-time embedded Core plugin assets and atomic runtime materialization.
 //!
 //! Ensures packaged mobile (Android) and standalone desktop builds can always materialize and
-//! SHA-256-verify the first-party Core plugins (`app-base`, `app-log`, `pdf`) inside platform
+//! SHA-256-verify the first-party Core plugins (`app-base`, `app-log`, `mermaid`, `pdf`) inside platform
 //! app-local storage without depending on workspace paths or Android virtual `AssetManager` URIs.
 
 use std::fs::{self, File};
@@ -35,7 +35,7 @@ const STAGING_DIR_PREFIX: &str = ".staging-";
 pub struct EmbeddedCorePluginFile {
     /// Raw file content embedded directly into the compiled binary.
     pub bytes: &'static [u8],
-    /// Canonical lowercase Core plugin identifier (`app-base`, `app-log`, `pdf`).
+    /// Canonical lowercase Core plugin identifier (`app-base`, `app-log`, `mermaid`, `pdf`).
     pub plugin_id: &'static str,
     /// Normalized forward-slash relative path inside the plugin package root.
     pub relative_path: &'static str,
@@ -282,6 +282,7 @@ mod tests {
     use stratomicon_core::RuntimeMode;
 
     use crate::core_plugins::build_core_plugin_whitelist;
+    use crate::core_plugins::whitelist::CORE_PLUGIN_IDS;
     use crate::ipc::AppState;
 
     use super::*;
@@ -317,9 +318,9 @@ mod tests {
         );
 
         let plugin_ids: BTreeSet<&str> = files.iter().map(|entry| entry.plugin_id).collect();
+        let expected_ids: BTreeSet<&str> = CORE_PLUGIN_IDS.iter().copied().collect();
         assert_eq!(
-            plugin_ids,
-            BTreeSet::from(["app-base", "app-log", "pdf"]),
+            plugin_ids, expected_ids,
             "embedded bundle must cover every allowlisted Core plugin"
         );
     }
@@ -351,8 +352,8 @@ mod tests {
             .expect("verified Core plugin load from materialized bundle must succeed");
         assert_eq!(
             report.loaded_ids.len(),
-            3,
-            "all three Core plugins must load"
+            CORE_PLUGIN_IDS.len(),
+            "all allowlisted Core plugins must load"
         );
         assert!(
             report.rejected.is_empty(),
@@ -364,9 +365,14 @@ mod tests {
             .core()
             .configure_core_plugins_dir_verified(&materialized, &whitelist, &["app-*"])
             .expect("excluded app-* load must succeed from materialized bundle");
+        let mut expected_non_app: Vec<String> = CORE_PLUGIN_IDS
+            .iter()
+            .filter(|id| !id.starts_with("app-"))
+            .map(|id| (*id).to_owned())
+            .collect();
+        expected_non_app.sort_unstable();
         assert_eq!(
-            excluded_report.loaded_ids,
-            vec!["pdf".to_owned()],
+            excluded_report.loaded_ids, expected_non_app,
             "app-* exclusion must still work with materialized bundle"
         );
 
@@ -395,7 +401,7 @@ mod tests {
             .core()
             .configure_core_plugins_dir_verified(&refreshed, &whitelist, &[])
             .expect("verified load must succeed after force refresh");
-        assert_eq!(recovered_report.loaded_ids.len(), 3);
+        assert_eq!(recovered_report.loaded_ids.len(), CORE_PLUGIN_IDS.len());
         assert!(recovered_report.rejected.is_empty());
 
         let _ = fs::remove_dir_all(&storage_root);

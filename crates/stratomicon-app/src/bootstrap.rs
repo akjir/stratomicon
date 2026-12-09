@@ -666,7 +666,10 @@ mod tests {
         let state = AppState::new(RuntimeMode::LocalVault);
         let report = load_verified_core_plugins(&state, &source, &whitelist, &[])
             .expect("self-healing materialized core plugin load must succeed");
-        assert_eq!(report.loaded_ids.len(), 3);
+        assert_eq!(
+            report.loaded_ids.len(),
+            crate::core_plugins::CORE_PLUGIN_IDS.len()
+        );
         assert!(report.rejected.is_empty());
 
         let _ = std::fs::remove_dir_all(&storage_root);

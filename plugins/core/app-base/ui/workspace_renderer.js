@@ -39,6 +39,8 @@ export function createWorkspaceRenderer(runtime, controllers) {
             renderActiveWorkspace(runtime, controllers, paneId, optionsObject),
         syncEntityChrome: (paneId, syncRawText) =>
             syncEntityChrome(runtime, controllers, paneId, syncRawText),
+        updateActiveWorkspaceTheme: (paneId, nextTheme) =>
+            updateActiveWorkspaceTheme(runtime, paneId, nextTheme),
     };
 }
 
@@ -406,7 +408,15 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
                 highlightedBlockId: pane.highlightedBlockId,
                 isStale,
                 nomViews: runtime.shell.nomViews ?? null,
+                onOpenPluginSettings:
+                    typeof runtime.shell.openSettings === "function"
+                        ? () => runtime.shell.openSettings("plugins")
+                        : null,
                 readOnly: !pane.editMode,
+                theme:
+                    typeof runtime.shell.getTheme === "function"
+                        ? runtime.shell.getTheme()
+                        : "dark",
                 vaultEpoch:
                     typeof runtime.shell.getVaultEpoch === "function"
                         ? runtime.shell.getVaultEpoch()
@@ -433,6 +443,20 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
     controllers.explorer.syncRightPanelViews();
     controllers.explorer.renderFileTree();
     controllers.navigation.pushTabsToShell();
+}
+
+/**
+ * Propagates a color theme change in place to mounted `.nom` plugin handlers inside `paneId`
+ * without tearing down the workspace DOM or disrupting active inline editors.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId | undefined} paneId Target pane ID (defaults to focused pane).
+ * @param {string} nextTheme Resolved color theme (`"dark"` or `"light"`).
+ */
+function updateActiveWorkspaceTheme(runtime, paneId, nextTheme) {
+    const pane = runtime.getPane(paneId);
+    if (!pane.rawMode && pane.activeDetail !== null) {
+        pane.activeDisplayView?.updateTheme?.(nextTheme);
+    }
 }
 
 /**

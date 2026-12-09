@@ -1,0 +1,26 @@
+NOM 1.0.0
+
+plugin 7mErM41dP1 2026-12-09T00:00:00Z {
+    plugin_spec 0.3.0
+    id mermaid
+    name "Mermaid diagrams"
+    version 0.1.0
+    description "Renders Mermaid diagrams inside .nom documents using an isolated offline browser sandbox."
+    origin core
+
+    ui ui-main 2026-12-09T00:00:00Z {
+        entry "ui/mermaid-block.js"
+        styles "ui/mermaid-block.css"
+    }
+
+    ruleset_file rs-mermaid 2026-12-09T00:00:00Z {
+        path "rulesets/mermaid.nom"
+    }
+
+    block_handler bh-mermaid-diagram 2026-12-09T00:00:00Z {
+        directive mermaid_diagram
+        applies_to *
+        tag_name stratomicon-mermaid-block
+        priority 100
+    }
+}

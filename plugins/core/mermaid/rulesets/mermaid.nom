@@ -1,0 +1,36 @@
+NOM 1.0.0
+
+ruleset 7mErM41dR1 2026-12-09T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace core
+    description "Optional Core Mermaid diagram building block schema."
+
+    block_rule blk-mermaid-diagram 2026-12-09T00:00:00Z {
+        directive mermaid_diagram
+        applies_to *
+        description "Mermaid diagram building block rendered from verbatim Mermaid syntax."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 16
+        field body {
+            name body
+            cardinality 1 1
+            description "Verbatim Mermaid diagram source text."
+            arg 1 {
+                type string
+                default "flowchart TD\n    A[Start] --> B[End]"
+            }
+        }
+        field caption {
+            name caption
+            cardinality 0 1
+            description "Optional short diagram caption."
+            arg 1 {
+                type string
+                length 0 256
+                default ""
+            }
+        }
+    }
+}

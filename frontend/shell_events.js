@@ -32,7 +32,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
 
 /**
  * Creates the core event, config reconciliation, and vault hydration controller.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, setStatus: (message: string, tone?: string) => void, setTheme: (theme: string) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, setStatus: (message: string, tone?: string) => void, setTheme: (theme: string) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
  * @returns {{ applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null) => Promise<VaultSnapshot | null> }}
  */
 export function createShellEventController(options) {
@@ -51,6 +51,7 @@ export function createShellEventController(options) {
 
     const clearOpenVaultState = () => {
         pluginManager.unloadExternalUiPlugins();
+        pluginManager.trimLazyPluginRuntimes?.();
         state.vaultSnapshot = null;
         vaultController.setVaultPath(null);
         settingsController.setExternalPluginsPath(null);

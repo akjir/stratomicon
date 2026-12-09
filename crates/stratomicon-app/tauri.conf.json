@@ -23,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' stratomicon-plugin: http://stratomicon-plugin.localhost; style-src 'self' 'unsafe-inline' stratomicon-plugin: http://stratomicon-plugin.localhost; img-src 'self' data: blob: stratomicon-plugin: http://stratomicon-plugin.localhost; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost blob: stratomicon-plugin: http://stratomicon-plugin.localhost; frame-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost; object-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost; base-uri 'self'; form-action 'self'"
+      "csp": "default-src 'self'; script-src 'self' stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; style-src 'self' 'unsafe-inline' stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; img-src 'self' data: blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; frame-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; object-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; base-uri 'self'; form-action 'self'"
     }
   },
   "bundle": {

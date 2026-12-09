@@ -83,7 +83,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
 /**
  * @typedef {{
  *   activeDetail: EntityDetail | null,
- *   activeDisplayView: { dispose: () => void } | null,
+ *   activeDisplayView: { dispose: () => void, updateTheme?: (nextTheme: string) => void } | null,
  *   activeInvalidNom: OpenedInvalidNomFile | null,
  *   activeLayer2Validation: ValidationReport | null,
  *   activeNomDiagnostic: NomDiagnostic | null,
@@ -382,6 +382,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   renderActiveVaultFilePane: (paneId?: ViewportPaneId) => void,
  *   renderActiveWorkspace: (paneId?: ViewportPaneId, optionsObject?: { focusInlineTarget?: boolean, scrollToError?: boolean, syncRawText?: boolean }) => void,
  *   syncEntityChrome: (paneId?: ViewportPaneId, syncRawText?: boolean) => void,
+ *   updateActiveWorkspaceTheme: (paneId: ViewportPaneId | undefined, nextTheme: string) => void,
  * }} AppBaseRendererController
  */
 

@@ -807,3 +807,145 @@ fn off_lock_wasm_command_streams_file_without_base64_and_rejects_stale_epoch_or_
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+fn assert_mermaid_descriptor(core: &CoreApi) {
+    let plugins = core.list_plugins();
+    let mut found = false;
+    for mermaid in &plugins {
+        if mermaid.id != "mermaid" {
+            continue;
+        }
+        found = true;
+        assert_eq!(mermaid.origin, PluginOrigin::Core);
+        assert!(!mermaid.required, "mermaid must be optional, not required");
+        assert!(mermaid.active);
+        assert!(mermaid.enabled);
+        assert!(mermaid.permissions.is_empty());
+        assert!(mermaid.ui_slots.is_empty());
+        assert_eq!(mermaid.rulesets.len(), 1);
+        assert_eq!(mermaid.rulesets[0].path, "rulesets/mermaid.nom");
+        assert_eq!(mermaid.block_handlers.len(), 1);
+        assert_eq!(mermaid.block_handlers[0].directive, "mermaid_diagram");
+        assert_eq!(mermaid.block_handlers[0].applies_to, vec!["*"]);
+        assert_eq!(
+            mermaid.block_handlers[0].tag_name,
+            "stratomicon-mermaid-block"
+        );
+    }
+    assert!(found, "mermaid core plugin must be discovered");
+}
+
+#[test]
+fn optional_core_mermaid_plugin_loads_compiles_schema_validates_blocks_and_unloads_cleanly() {
+    let workspace = common::unique_temp_vault("core-mermaid-plugin");
+    let vault_dir = workspace.join("vault");
+    let config_file = workspace.join("config.nom");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_config_path(&config_file)
+        .expect("configure config path");
+    core.configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .expect("load bundled core plugins");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    // 1. Mermaid loads as an optional zero-permission Core plugin with ruleset + block_handler.
+    assert_mermaid_descriptor(&core);
+
+    // 2. Compiled ActiveSchema includes mermaid_diagram alongside app-base document rules.
+    let active_schema = core.ruleset_registry();
+    let mermaid_rule = active_schema
+        .all_block_rules()
+        .iter()
+        .find(|rule| rule.directive() == "mermaid_diagram")
+        .expect("active schema must include mermaid_diagram block rule");
+    assert_eq!(mermaid_rule.namespace(), "core");
+
+    // 3. Valid mermaid_diagram block saves and validates cleanly inside a STRAT-DOC document.
+    let valid_raw = concat!(
+        "NOM 1.0.0\n\n",
+        "document 7dOcM3rM01 2026-12-09T00:00:00Z {\n",
+        "    doc_spec 0.1.0\n",
+        "    mermaid_diagram mRm1 2026-12-09T00:00:00Z {\n",
+        "        body \"flowchart TD\\n    A[Start] --> B[End]\"\n",
+        "        caption \"Architecture overview\"\n",
+        "    }\n",
+        "}\n"
+    );
+    let saved_path = vault_dir.join("Architecture.nom");
+    fs::write(&saved_path, valid_raw).expect("write architecture doc");
+    let _ = core.rebuild_index().expect("rebuild index");
+    let detail = core
+        .get_entity("7dOcM3rM01")
+        .expect("load architecture entity");
+    assert!(!detail.validation.has_errors());
+    assert!(detail.validation.diagnostics.is_empty());
+
+    // Structured write-gate rejects oversized caption (> 256 scalars).
+    let mut bad_file = detail.file.clone();
+    bad_file.entity.blocks[0].children = vec![
+        stratomicon_library::nom_base::BlockMember::Field(
+            stratomicon_library::nom_base::FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![stratomicon_library::nom_base::ArgumentToken::QuotedString(
+                    String::from("flowchart TD\nA --> B"),
+                )],
+                name: String::from("body"),
+                span: None,
+            },
+        ),
+        stratomicon_library::nom_base::BlockMember::Field(
+            stratomicon_library::nom_base::FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![stratomicon_library::nom_base::ArgumentToken::QuotedString(
+                    "x".repeat(257),
+                )],
+                name: String::from("caption"),
+                span: None,
+            },
+        ),
+    ];
+    assert!(matches!(
+        core.save_entity(&bad_file),
+        Err(CoreError::SchemaValidationFailed { .. })
+    ));
+
+    // 4. Disabling mermaid removes mermaid_diagram from ActiveSchema while preserving descriptor metadata and Layer 1 document content.
+    let disabled = core
+        .set_plugin_enabled("mermaid", false)
+        .expect("disable mermaid");
+    assert!(!disabled.active);
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.block_handlers.len(), 1);
+    assert_eq!(disabled.block_handlers[0].directive, "mermaid_diagram");
+    assert!(
+        !core
+            .ruleset_registry()
+            .all_block_rules()
+            .iter()
+            .any(|rule| rule.directive() == "mermaid_diagram"),
+        "disabling mermaid must remove mermaid_diagram from active CompiledRegistry"
+    );
+    let lossless_detail = core
+        .get_entity("7dOcM3rM01")
+        .expect("existing mermaid document must stay readable when plugin is disabled");
+    assert_eq!(
+        lossless_detail.file.entity.blocks[0].directive,
+        "mermaid_diagram"
+    );
+
+    // 5. Re-enabling mermaid restores schema cleanly.
+    let reenabled = core
+        .set_plugin_enabled("mermaid", true)
+        .expect("re-enable mermaid");
+    assert!(reenabled.active);
+    assert!(core
+        .ruleset_registry()
+        .all_block_rules()
+        .iter()
+        .any(|rule| rule.directive() == "mermaid_diagram"));
+
+    let _ = fs::remove_dir_all(&workspace);
+}

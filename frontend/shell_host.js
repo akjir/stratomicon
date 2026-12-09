@@ -732,19 +732,16 @@ export function createShellHost(options) {
 
     const scheduleIdleMemoryTrim = () => {
         clearIdleMemoryTrimTimer();
-        if (
-            documentObject.visibilityState !== "hidden" ||
-            typeof state.transport?.trimMemory !== "function"
-        ) {
+        if (documentObject.visibilityState !== "hidden") {
             return;
         }
         idleMemoryTrimTimer = setTimeout(() => {
             idleMemoryTrimTimer = null;
-            if (
-                documentObject.visibilityState === "hidden" &&
-                typeof state.transport?.trimMemory === "function"
-            ) {
-                void state.transport.trimMemory().catch(() => {});
+            if (documentObject.visibilityState === "hidden") {
+                pluginManager.trimLazyPluginRuntimes();
+                if (typeof state.transport?.trimMemory === "function") {
+                    void state.transport.trimMemory().catch(() => {});
+                }
             }
         }, idleMemoryTrimDelayMs);
     };

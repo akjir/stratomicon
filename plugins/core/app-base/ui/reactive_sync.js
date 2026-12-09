@@ -597,6 +597,27 @@ async function handlePluginsChangedEvent(runtime, controllers) {
 }
 
 /**
+ * Handles a shell `theme:changed` event by propagating the updated color theme in place to
+ * mounted `.nom` plugin handlers without tearing down active inline editors or losing focus.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {{ theme?: string } | null | undefined} [payload] Theme change payload.
+ */
+function handleThemeChangedEvent(runtime, controllers, payload) {
+    const nextTheme =
+        typeof payload?.theme === "string" && payload.theme.length > 0
+            ? payload.theme
+            : typeof runtime.shell.getTheme === "function"
+              ? runtime.shell.getTheme()
+              : "dark";
+    for (const pane of runtime.getVisiblePanes()) {
+        if (pane.activeDetail !== null && !pane.rawMode) {
+            controllers.renderer.updateActiveWorkspaceTheme(pane.paneId, nextTheme);
+        }
+    }
+}
+
+/**
  * Hides the viewport external-change conflict banner and clears conflict metadata on `paneId` (or `"all"`).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
@@ -677,6 +698,7 @@ function registerCoreEventHandlers(runtime, controllers, disposers) {
             handleIndexRebuiltEvent(runtime, controllers, payload)
         ),
         shell.on("plugins:changed", () => handlePluginsChangedEvent(runtime, controllers)),
+        shell.on("theme:changed", (payload) => handleThemeChangedEvent(runtime, controllers, payload)),
         shell.on("config:changed", (payload) => {
             const editorSection = payload?.modules?.editor;
             if (editorSection && typeof editorSection === "object") {

@@ -30,6 +30,7 @@
         "tests/**",
         "target/**",
         "crates/**",
+        "plugins/**/vendor/**",
         "plugins/**/wasm/**"
     ]
 }

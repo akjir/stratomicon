@@ -6,6 +6,11 @@
  */
 
 import {
+    disposeUnregisteredLazyModule,
+    registerLazyPluginModule,
+    registerLazyPluginMount,
+} from "./lazy_plugin_runtime.js";
+import {
     createScopedPluginConfigApi,
     createScopedPluginTransport,
 } from "./plugin_sandbox.js";
@@ -63,6 +68,7 @@ export async function mountPluginHostView(container, openedFile, options) {
     let activeStyleLink = null;
     /** @type {PluginHostElement | null} */
     let mountedElement = null;
+    let unregisterMount = () => {};
 
     const detachStylesheet = () => {
         if (activeStyleLink !== null && activeStyleLink.parentNode) {
@@ -92,6 +98,8 @@ export async function mountPluginHostView(container, openedFile, options) {
             return;
         }
         disposed = true;
+        unregisterMount();
+        unregisterMount = () => {};
         const activeElement = mountedElement;
         mountedElement = null;
         try {
@@ -149,11 +157,21 @@ export async function mountPluginHostView(container, openedFile, options) {
     }
 
     try {
-        await importModule(entryUrl);
+        const loadedModule = await importModule(entryUrl);
         if (isStale()) {
+            disposeUnregisteredLazyModule(loadedModule);
             detachStylesheet();
             return { dispose };
         }
+        registerLazyPluginModule(
+            options.plugin ?? {
+                id: openedFile.pluginId,
+                origin: "external",
+                packageSha256,
+            },
+            loadedModule
+        );
+        unregisterMount = registerLazyPluginMount(openedFile.pluginId, dispose);
         const element = /** @type {PluginHostElement} */ (documentObject.createElement(tagName));
         element.className = "plugin-mounted-element";
         container.replaceChildren(element);

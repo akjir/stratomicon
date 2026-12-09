@@ -94,7 +94,7 @@ flowchart LR
    - **Side panels (`left`, `right`):** The shell owns `#left-panel-resize-handle` and `#right-panel-resize-handle` (`180px` to `640px`, default `260px` left / `264px` right, reserving at least `280px` central Viewport width). Dragging and keyboard controls (`ArrowLeft`/`ArrowRight` by `16px`, `Shift` by `48px`, `Home`/`End`, `Enter` or double-click to reset, `Escape` to cancel) update session-only `--left-panel-width` and `--right-panel-width`. Plugins must not mutate those CSS properties directly.
    - **Bottom panel (`bottom`):** Supports both user resizing (`resizable: true`, default: top-edge `#bottom-panel-resize-handle` from `120px` to `480px`, default `220px`, keyboard `ArrowUp`/`ArrowDown` `16px`/`48px`, `Home`/`End`, `Enter`/double-click reset, `Escape` cancel, session-only `--bottom-panel-height`) **and** plugin-locked or plugin-designed sizing (`resizable: false`, hiding the handle and rendering the plugin's declared or intrinsic design height). In both modes, the App Shell clamps the height so the central Viewport preserves at least `180px` height.
 5. **Compact and Android drawer mode (`<= 900px` or Android):** Left and Right panels start collapsed on launch without mutating `config.nom`, while Bottom panel stays plugin-toggled. All three open as mutually exclusive slide-over drawers or a bottom sheet (`min(270px, calc(100vw - 42px))` for side drawers), and tapping the visible Viewport dismisses any open drawer/sheet (emitting `panel:toggled`). Resize handles and desktop window controls hide automatically.
-6. **Bottom panel implementation status:** Region 7 (`bottom_panel`) is currently unused by bundled Core plugins (`app-base`, `app-log`, `pdf`); its runtime wiring in `stratomicon-plugin` and `frontend/` follows [`docs/specs/ui-framework.md`](../specs/ui-framework.md).
+6. **Bottom panel implementation status:** Region 7 (`bottom_panel`) is currently unused by bundled Core plugins (`app-base`, `app-log`, `mermaid`, `pdf`); its runtime wiring in `stratomicon-plugin` and `frontend/` follows [`docs/specs/ui-framework.md`](../specs/ui-framework.md).
 
 ### Titlebar Modes (Tabbed vs Single-Surface) and Vertical Viewport Split
 
@@ -408,7 +408,85 @@ export async function activate(context) {
 }
 ```
 
-## 5. Reference Core Plugin: `pdf` (`plugins/core/pdf/`)
+## 5. Blueprint: Authoring `.nom` Block-Handler Plugins (Optional Core and External)
+
+Follow this reusable blueprint (codified in [`docs/decisions/0001-plugin-tiers-and-vendored-assets.md`](../decisions/0001-plugin-tiers-and-vendored-assets.md)) whenever integrating an external tool, rendering engine, or custom `.nom` building block without bloating `STRAT-DOC` (`app-base/rulesets/document.nom`).
+
+### 5.1 Three-Tier Plugin Classification
+
+1. **Tier 1 (Mandatory Core, `origin core`, `required true`):** Essential app skeleton plugins (`app-base`, `app-log`). Only Tier 1 `app-base` owns unprefixed `STRAT-DOC` directives (`document`, `template`, `text`, `heading`, `properties`, `checklist`, `callout`, `code`).
+2. **Tier 2 (Optional Core, `origin core`, `required false`):** First-party bundled extensions (`mermaid`, `pdf`) that users can enable or disable freely in **Settings -> Plugins**, remain lazy until used, and stay outside `STRAT-DOC`.
+3. **Tier 3 (External, `origin external`):** User-installed plugins under `<vault>/.stratomicon/plugins/` (unpacked directory or `.nomp` archive), gated by **Allow external plugins** and strict `<plugin_id>_*` namespace rules (`STRAT-RULESET-010`).
+
+### 5.2 Directive Naming and Portability
+
+- Every Optional Core (Tier 2) and External (Tier 3) building block or entity MUST use `<plugin_id>_<noun>` naming (for example `mermaid_diagram`, `acme_kanban`) rather than unprefixed `STRAT-DOC` names.
+- Never add optional or external blocks to `docs/specs/strat-document-spec-*.md` or `plugins/core/app-base/rulesets/document.nom`. Ship a dedicated `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`) declared via `ruleset_file` in `plugin.nom`.
+- Because Tier 2 and Tier 3 plugins share the exact same `plugin.nom`, `ruleset_file`, `block_handler`, and `.nomp` packaging format, an Optional Core plugin can be packaged with `./scripts/pack-plugin.sh` and distributed externally without changing any `.nom` document data.
+
+### 5.3 Vendoring Offline Third-Party Assets (`vendor/`)
+
+Plugins that bundle third-party browser libraries MUST work 100% offline with zero CDN fetches or build steps:
+
+1. Place verbatim upstream distribution files strictly under `<plugin-root>/vendor/` (never inside `frontend/` or `plugins/core/app-base/`). Prefer ESM split chunks over monolithic multi-megabyte bundles so every single file stays well below `MAX_PLUGIN_ASSET_BYTES` (`4 MiB`) and total runtime files stay below `MAX_ARCHIVE_ENTRIES` (`512`).
+2. Bundle the upstream license text (for example `vendor/LICENSE-<pkg>`) and a machine-readable `vendor/THIRD_PARTY_NOTICES.json` listing `name`, `version`, GPL-3.0-compatible `spdxLicense` (`0BSD`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`), `licenseFile`, `https://` `sourceUrl`, and exact lowercase SHA-256 digests for every non-manifest/non-license file in `vendor/`.
+3. Verify integrity and caps with `python3 scripts/check-rules.py` (which enforces `THIRD_PARTY_NOTICES.json` SHA-256 matches, SPDX allowlist, and size/file-count caps automatically).
+
+### 5.4 Zero-Footprint Isolated Runtime and Lazy Teardown
+
+WebViews retain imported ES modules in the main document's ES Module Map for the lifetime of the window. Any plugin bundling a heavy third-party JS runtime (above ~100 KiB):
+
+1. MUST NOT import its heavy runtime from `ui/<entry>.js` in the main App Shell realm.
+2. MUST execute the runtime inside an on-demand hidden sandboxed `<iframe>` (`sandbox="allow-scripts allow-same-origin"`, off-viewport with `visibility: hidden`, never `display: none` when SVG `getBBox()` layout measurement is required), authenticating via a per-iframe 128-bit cryptographic nonce and communicating over a private `MessageChannel` `MessagePort`.
+3. MUST export `disposePluginRuntime()` and `trimPluginMemory()` from `ui.entry`:
+   - `frontend/lazy_plugin_runtime.js` tracks lazy `file_handler`, `entity_handler`, and `block_handler` modules exporting these hooks.
+   - Disabling the plugin, reloading on `packageSha256` change, or unloading the shell invokes `disposePluginRuntime()`, closing the `MessagePort`, navigating `iframe.src = "about:blank"`, detaching the `<iframe>`, and clearing caches so WebView GC reclaims 100% of the runtime heap.
+   - Background `visibilitychange` memory trimming, vault close, and zero-mounted-block idle timers invoke `trimPluginMemory()`.
+4. MUST sanitize any markup returned from the sandbox (for example `DOMParser` `image/svg+xml` + explicit tag/attribute/CSS allowlist sanitization + `document.importNode`) before mounting into the workspace DOM without `innerHTML`.
+
+### 5.5 `NomPluginContext` Contract and Unsupported-Block Fallbacks
+
+Mounted `.nom` `entity_handler` and `block_handler` Web Components receive a frozen `NomPluginContext`:
+
+- `context.signal`: Per-mount `AbortSignal` aborted synchronously before `disconnectedCallback()` and `disposePluginRuntime()` on unmount, tab switch, `vault_epoch` change, or plugin disablement.
+- `context.resolveAssetUrl(relativePath)`: Resolves a plugin-contained asset URL pinned to `plugin.id` and `?v=<sha12>` (`packageSha256`).
+- `context.nom.theme`: Active App Shell theme (`"dark"` or `"light"`), propagated in place via `updateNomContext` when `theme:changed` fires so active inline editors preserve input DOM nodes, focus, and cursor position.
+- `context.nom.onRegisterCommitMode("ctrl-enter" | "enter")`: Synchronizes the inline editor footer `Done` button tooltip for multiline editors.
+- `data-nom-plain-input="true"`: HTML attribute on verbatim `<input>`/`<textarea>` controls suppressing prose formatting items (`Bold`, `Italic`, `Inline code`, `Insert interlink`) in right-click context menus.
+- **Zero-exfiltration sandbox & SVG encapsulation:** Isolated render `<iframe>` HTML pages MUST declare `<meta http-equiv="Content-Security-Policy">` blocking outbound network, image, media, and form fetches, guard queued renders with a monotonic runtime generation against post-dispose respawns, sanitize returned SVG/CSS on the host (normalizing CSS comments and CSS backslash escapes, scoping internal SVG `id` attributes uniquely per mount, and handling HTML5 `<br>`/`<hr>` `<foreignObject>` labels cleanly), and mount SVGs inside an open `ShadowRoot` to trap `<style>` and `@keyframes`.
+- **Disabled and unsupported blocks:** When a plugin is disabled or absent, `app-base` never loses `.nom` content (`NOM-EXT-001`). Instead, `schema_form_view.js` queries `shell.nomViews.resolveInactiveBlockHandler` / `resolveInactiveEntityHandler` and displays a distinct dashed notice banner identifying the disabled plugin (name, ID, status badge, and one-click **Open plugin settings** button) or missing `<plugin_id>` prefix above the preserved raw fields.
+
+### 5.6 Reference Optional Core Block Plugin: `mermaid` (`plugins/core/mermaid/`)
+
+First-party optional Core plugin (`origin core`, `required false`, zero manifest permissions, zero WASM, zero `ui_slot`s) implementing this blueprint for [Mermaid](https://mermaid.js.org/):
+
+```text
+plugins/core/mermaid/
+├── plugin.nom                  # Manifest: rulesets/mermaid.nom + block_handler mermaid_diagram
+├── README.md                   # Schema and offline vendor reproduction instructions
+├── rulesets/
+│   └── mermaid.nom             # STRAT-RULESET 0.5.0: mermaid_diagram (body, optional caption)
+├── ui/
+│   ├── mermaid-block.js        # <stratomicon-mermaid-block> (Shadow DOM SVG + disposePluginRuntime/trimPluginMemory)
+│   ├── mermaid-block.css       # Theme-token styles (.mermaid-block-*)
+│   ├── mermaid_engine.js       # On-demand hidden iframe + MessageChannel + monotonic generation guard + LRU cache
+│   ├── mermaid_svg_sanitize.js # Pure DOMParser SVG/CSS sanitizer (escape decoding, HTML5 <br>, per-mount ID scoping)
+│   ├── mermaid-sandbox.html    # Isolated render realm HTML (strict zero-exfiltration CSP, zero inline scripts)
+│   └── mermaid-sandbox.js      # Lazy vendor/mermaid.esm.min.mjs loader + DOMPurify tag restrictions inside iframe realm
+└── vendor/
+    ├── THIRD_PARTY_NOTICES.json # SHA-256 manifest for all 110 vendored ESM files
+    ├── LICENSE-mermaid          # MIT license for mermaid@12.4.1
+    ├── mermaid.esm.min.mjs
+    └── chunks/mermaid.esm.min/
+```
+
+Package `mermaid` as a standalone `.nomp` archive using:
+
+```bash
+./scripts/pack-plugin.sh plugins/core/mermaid
+```
+
+## 6. Reference Core Plugin: `pdf` (`plugins/core/pdf/`)
 
 Reference first-party optional Core plugin demonstrating the complete file-handler Web Component and WASM pipeline:
 `plugin.nom` -> `stratomicon-plugin` -> `wasmi` sandbox -> `stratomicon-core` -> Tauri IPC / `stratomicon-plugin://` -> `transport.js` -> vanilla Web Component.
@@ -474,7 +552,7 @@ Bundle the runtime files (`plugin.nom`, `ui/`, `pdf_inspector.wasm`) into a stan
 ./scripts/pack-plugin.sh plugins/core/pdf
 ```
 
-## 6. Reference External Example Plugin: `mock-external` (`plugins/examples/mock-external/`)
+## 7. Reference External Example Plugin: `mock-external` (`plugins/examples/mock-external/`)
 
 Minimal pure vanilla JS external plugin example (with `STRAT-PLUGIN 0.3.0` `plugin.nom` and a bundled `STRAT-RULESET 0.5.0` schema in `rulesets/config.nom`) for verifying Stratomicon's external plugin discovery, locked startup state, security warning confirmation dialog, active-plugin ruleset compilation, scoped config persistence, and clean teardown.
 

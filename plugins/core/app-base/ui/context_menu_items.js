@@ -811,6 +811,8 @@ function formatBlockDisplayText(block, entityLookup, headingNumber) {
  */
 function isPlainUnformattedInput(inputElement) {
     if (
+        inputElement.dataset?.nomPlainInput === "true" ||
+        inputElement.getAttribute?.("data-nom-plain-input") === "true" ||
         inputElement.classList?.contains("code-body-area") ||
         inputElement.classList?.contains("code-language-input") ||
         inputElement.classList?.contains("inline-title-input") ||

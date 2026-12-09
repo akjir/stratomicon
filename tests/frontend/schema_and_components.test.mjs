@@ -25,6 +25,7 @@ import {
     scaffoldBlockFromRule,
     scaffoldEntityRequest,
 } from "../../plugins/core/app-base/ui/nom_ast_helpers.js";
+import { resolveContextMenuItems } from "../../plugins/core/app-base/ui/context_menu_items.js";
 import {
     renderGenericBlockView,
     renderGenericEntityView,
@@ -1082,4 +1083,134 @@ test("<stratomicon-code-block> guards async copy races, whitespace-only bodies, 
     assert.equal(commitCalls, 0);
 
     codeEl.disconnectedCallback();
+});
+
+test("schema_form_view renders distinct unsupported notices for disabled plugins, uninstalled prefixed blocks, and unknown blocks while keeping schema-valid blocks clean", () => {
+    const doc = createMockDocument();
+    let settingsOpened = 0;
+
+    // 1. Installed but disabled plugin block shows plugin display name, ID, status badge, action button, and lossless fields.
+    const disabledHost = doc.createElement("div");
+    renderGenericBlockView(disabledHost, {
+        block: makeBlock("mermaid_diagram", "mRm1", [
+            { arguments: [{ kind: "quoted", value: "flowchart TD\nA --> B" }], name: "body" },
+        ]),
+        blockRule: null,
+        inactiveHandler: {
+            handler: { appliesTo: ["*"], directive: "mermaid_diagram", priority: 100, tagName: "stratomicon-mermaid-block" },
+            matchedWildcard: true,
+            origin: "core",
+            pluginId: "mermaid",
+            pluginName: "Mermaid diagrams",
+            status: "disabled",
+        },
+        isEditing: false,
+        onOpenPluginSettings() {
+            settingsOpened += 1;
+        },
+        readOnly: true,
+    });
+    const disabledNotice = disabledHost.querySelector(".schema-unsupported-notice");
+    assert.ok(disabledNotice, "disabled plugin block must render unsupported notice");
+    assert.equal(disabledNotice.getAttribute("data-unsupported-reason"), "disabled");
+    assert.ok(disabledNotice.textContent.includes("Plugin disabled"));
+    assert.ok(disabledNotice.textContent.includes("Mermaid diagrams"));
+    assert.ok(disabledNotice.textContent.includes("mermaid"));
+    assert.ok(disabledHost.textContent.includes("flowchart TD"));
+    const settingsBtn = disabledNotice.querySelector(".schema-unsupported-action");
+    assert.ok(settingsBtn);
+    let bubbleStopped = false;
+    settingsBtn.dispatchEvent({
+        stopPropagation() {
+            bubbleStopped = true;
+        },
+        type: "click",
+    });
+    assert.equal(bubbleStopped, true, "Open plugin settings button must stop click propagation");
+    assert.equal(settingsOpened, 1);
+
+    // 2. Uninstalled plugin with <plugin_id>_<noun> prefix identifies the plugin prefix.
+    const prefixedHost = doc.createElement("div");
+    renderGenericBlockView(prefixedHost, {
+        block: makeBlock("acme_kanban", "kNb1", [
+            { arguments: [{ kind: "quoted", value: "Sprint 1" }], name: "title" },
+        ]),
+        blockRule: null,
+        inactiveHandler: null,
+        isEditing: false,
+        readOnly: true,
+    });
+    const prefixedNotice = prefixedHost.querySelector(".schema-unsupported-notice");
+    assert.ok(prefixedNotice);
+    assert.equal(prefixedNotice.getAttribute("data-unsupported-reason"), "missing_plugin");
+    assert.ok(prefixedNotice.textContent.includes("Unsupported block"));
+    assert.ok(prefixedNotice.textContent.includes('plugin prefix "acme"'));
+    assert.ok(prefixedHost.textContent.includes("Sprint 1"));
+
+    // 3. Uninstalled unprefixed block shows generic unsupported notice.
+    const unknownHost = doc.createElement("div");
+    renderGenericBlockView(unknownHost, {
+        block: makeBlock("customchart", "cHr1", [
+            { arguments: [{ kind: "quoted", value: "data" }], name: "source" },
+        ]),
+        blockRule: null,
+        inactiveHandler: null,
+        isEditing: false,
+        readOnly: true,
+    });
+    const unknownNotice = unknownHost.querySelector(".schema-unsupported-notice");
+    assert.ok(unknownNotice);
+    assert.ok(unknownNotice.textContent.includes("Unsupported block"));
+    assert.ok(unknownNotice.textContent.includes("customchart"));
+
+    // 4. Active ruleset-only block (blockRule !== null) renders cleanly without unsupported warning.
+    const validHost = doc.createElement("div");
+    renderGenericBlockView(validHost, {
+        block: makeBlock("acme_note", "nOt1", [
+            { arguments: [{ kind: "quoted", value: "Schema-driven content" }], name: "summary" },
+        ]),
+        blockRule: {
+            anyField: null,
+            appliesTo: ["*"],
+            description: "Acme note",
+            directive: "acme_note",
+            fields: [],
+            id: "blk-acme-note",
+            maxStmts: 16,
+            namespace: "acme",
+            subBlocksMode: "closed",
+            unknownFields: "preserve",
+        },
+        inactiveHandler: null,
+        isEditing: false,
+        readOnly: true,
+    });
+    assert.equal(
+        validHost.querySelector(".schema-unsupported-notice"),
+        null,
+        "Active ruleset-only block must not show an unsupported warning"
+    );
+});
+
+test("context menu suppresses inline prose formatting actions for data-nom-plain-input controls", () => {
+    const doc = createMockDocument();
+    const textarea = doc.createElement("textarea");
+    textarea.setAttribute("data-nom-plain-input", "true");
+    textarea.value = "flowchart TD";
+    const items = resolveContextMenuItems(textarea, {
+        actions: {
+            applyInlineFormat() {},
+            copyText() {},
+        },
+        pane: { editMode: true },
+        paneId: "left",
+        selectedText: "flowchart",
+        state: {},
+    });
+    const labels = items.map((item) => item.label);
+    assert.equal(labels.includes("Bold"), false);
+    assert.equal(labels.includes("Italic"), false);
+    assert.equal(labels.includes("Insert interlink"), false);
+    assert.equal(labels.includes("Copy"), true);
+    assert.equal(labels.includes("Select all"), true);
 });

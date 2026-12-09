@@ -1,0 +1,61 @@
+# ADR 0001: Three-Tier Plugin Ownership, Block Naming, and Vendored Assets
+
+**Date:** 2026-12-09
+**Status:** Accepted
+
+## Context
+
+Stratomicon separates rule-blind `.nom` storage (`stratomicon-core`) from concrete schemas (`STRAT-RULESET 0.5.0`) and UI renderers (`STRAT-PLUGIN 0.3.0`). Integrating third-party tools such as Mermaid diagrams as bundled Core plugins creates three architectural risks if left uncodified:
+
+1. **Specification bloat:** Adding tool-specific blocks to `STRAT-DOC` ([strat-document-spec-0.1.0.md](../specs/strat-document-spec-0.1.0.md)) or `plugins/core/app-base/rulesets/document.nom` couples the universal document format to third-party ecosystems.
+2. **Directive lock-in:** Unprefixed directives under `namespace core` cannot move cleanly to `origin external` without breaking existing `.nom` files under `STRAT-RULESET-010`.
+3. **Runtime footprint and supply-chain drift:** Heavy third-party JS libraries loaded directly into the main App Shell JS realm stay pinned in the WebView ES Module Map even after disabling a plugin, and unverified vendored files violate license hygiene and `P-MINIMAL-DEPS`.
+
+## Decision
+
+### 1. Three-Tier Plugin and Specification Ownership Model
+
+Every Stratomicon plugin belongs to exactly one of three tiers:
+
+| Tier | Manifest Provenance | Toggleable | Spec Ownership | Third-Party `vendor/` |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tier 1: Mandatory Core (`app-*`)** | `origin core`, `required true` | No (`RequiredPluginCannotBeDisabled`) | Owns baseline specs (`STRAT-DOC`, `logging`, workspace shell) | Forbidden |
+| **Tier 2: Optional Core** | `origin core`, `required false` | Yes (Settings -> Plugins) | Excluded from `STRAT-DOC`; documented in `plugins/core/<id>/README.md` and `docs/guides/plugins.md` | Permitted with explicit user approval and `vendor/` manifest |
+| **Tier 3: External** | `origin external` | Yes (opt-in trust policy) | Self-contained outside Stratomicon core specs | Permitted (`vendor/` convention recommended) |
+
+Optional Core plugins (`pdf`, `mermaid`, and future first-party integrations) MUST NOT add domain entities or blocks to `STRAT-DOC` or `plugins/core/app-base/`.
+
+### 2. Directive Naming Blueprint (`<plugin_id>_<noun>`)
+
+All Optional Core plugins and External plugins defining `.nom` entities or Top-Level Blocks MUST name directives using `<plugin_id>_<noun>` (for example `mermaid_diagram`, `acme_card`):
+
+- Visually distinguishes optional or third-party blocks from universal `STRAT-DOC` blocks.
+- Preserves lossless portability between Tier 2 (Optional Core) and Tier 3 (External) without vault migration under `STRAT-RULESET-010`.
+- Allows the App Shell and `app-base` to surface the probable owning plugin prefix when a `.nom` file is opened on a device where the providing plugin is not installed.
+
+### 3. Zero-Footprint Plugin Unloading and Isolated Heavy Runtimes
+
+- Handler-only plugins (`file_handler`, `entity_handler`, `block_handler` with zero `ui_slot`) MUST remain lazy at startup (`shouldActivateUiPlugin === false`).
+- Plugins wrapping large third-party JS runtimes (such as Mermaid) MUST NOT import the heavy library into the main App Shell ES Module Map. They MUST isolate the engine inside an on-demand hidden `<iframe>` realm declaring a strict zero-exfiltration `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'; img-src 'none'; media-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'`), communicating over an authenticated `MessageChannel` `MessagePort`, and exporting `disposePluginRuntime()` and `trimPluginMemory()`.
+- Rendered untrusted SVGs MUST pass host `DOMParser` sanitization (normalizing CSS comments and CSS backslash escapes before stripping external URLs and `@import`/`@font-face`, supporting HTML5 `<br>`/`<hr>` `<foreignObject>` labels via safe inert `text/html` fallback, and scoping internal SVG `id` attributes uniquely per mount) and mount inside an open `ShadowRoot` so SVG `<style>` and `@keyframes` cannot leak into the App Shell Light DOM.
+- Disabling any plugin (Core Optional or External), reloading on package-hash change, closing a vault, triggering background `trimMemory`, or idling with zero mounted instances MUST synchronously abort active mounts BEFORE running `disposePluginRuntime()`, guard queued renders with a monotonic runtime generation against post-dispose iframe respawns, and tear down the isolated realm (`port.close()`, `iframe.src = "about:blank"`, DOM removal) so WebView garbage collection reclaims 100% of the third-party heap.
+
+### 4. Vendored Third-Party Asset Governance (`vendor/`)
+
+- Vendored third-party runtime assets are permitted ONLY under `plugins/core/<id>/vendor/` (after explicit user approval per `P-MINIMAL-DEPS`) and `plugins/examples/<id>/vendor/`. They are forbidden under `frontend/` and `crates/`.
+- Every `vendor/` directory MUST contain `THIRD_PARTY_NOTICES.json` recording package name, exact pinned SemVer version, GPL-3.0-compatible SPDX license (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, or `MPL-2.0`), bundled license file path, upstream `https://` source URL, and exact SHA-256 hex digest for every vendored artifact.
+- `scripts/check-rules.py` enforces manifest completeness, SHA-256 integrity, SPDX license allowlist, per-file `MAX_PLUGIN_ASSET_BYTES` (`4 MiB`), and package entry cap (`<= 512`) while exempting verified `vendor/` files from first-party GPL-3.0 SPDX headers and first-party JS sink regex checks.
+- `jsconfig.json` excludes `plugins/**/vendor/**` from static JSDoc/TS checking.
+
+### 5. Unsupported and Disabled-Plugin Block Presentation
+
+When no active `block_handler` (or `entity_handler`) claims a node and no active `STRAT-RULESET` rule governs it:
+
+- The App Shell exposes read-only inactive-handler metadata (`shell.nomViews.resolveInactiveBlockHandler` / `resolveInactiveEntityHandler`) from discovered plugin descriptors without activating the plugin.
+- `app-base` renders a visually distinct notice banner identifying the exact inactive plugin and status (with a direct **Open plugin settings** button), or the `<plugin_id>_` directive prefix when uninstalled, while preserving all raw Layer 1 `.nom` fields losslessly below (`NOM-EXT-001`).
+
+## Consequences
+
+- `STRAT-DOC` stays minimal, stable, and independent of external ecosystems.
+- Disabling Optional Core or External plugins returns Stratomicon to its baseline lean runtime memory footprint.
+- Future Core Optional and External block plugins follow one codified, machine-verified blueprint.

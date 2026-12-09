@@ -10,9 +10,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+    disposeAllLazyPluginRuntimes,
+    disposeLazyPluginRuntime,
+    getTrackedLazyPluginIds,
+    trimLazyPluginRuntimes,
+} from "../../frontend/lazy_plugin_runtime.js";
+import {
     mountNomPluginElement,
+    purgePluginStylesheets,
     resolveBlockHandler,
     resolveEntityHandler,
+    resolveInactiveBlockHandler,
+    resolveInactiveEntityHandler,
 } from "../../frontend/nom_plugin_views.js";
 import { MockElement, createMockDocument } from "./helpers/mock_dom.mjs";
 
@@ -282,4 +291,254 @@ test("mountNomPluginElement mounts custom Web Components, updates context, ref-c
         1,
         "Disposing handler must preserve shell-managed plugin stylesheet"
     );
+});
+
+test("resolveInactiveBlockHandler and resolveInactiveEntityHandler match inactive plugins with STRAT-PLUGIN-019 precedence", () => {
+    const activeCore = makePlugin("active-core", {
+        active: true,
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "mermaid_diagram", priority: 500, tagName: "core-active-mermaid" },
+        ],
+        entityHandlers: [{ directive: "board", priority: 500, tagName: "core-active-board" }],
+        origin: "core",
+    });
+    const disabledExtWildcard = makePlugin("ext-mermaid", {
+        active: false,
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "mermaid_diagram", priority: 200, tagName: "ext-mermaid-block" },
+        ],
+        enabled: false,
+        name: "External Mermaid",
+        origin: "external",
+        status: "disabled_by_external_policy",
+    });
+    const disabledCoreWildcard = makePlugin("mermaid", {
+        active: false,
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "mermaid_diagram", priority: 100, tagName: "stratomicon-mermaid-block" },
+        ],
+        enabled: false,
+        name: "Mermaid diagrams",
+        origin: "core",
+        status: "disabled",
+    });
+    const disabledExplicit = makePlugin("doc-mermaid", {
+        active: false,
+        blockHandlers: [
+            { appliesTo: ["document"], directive: "mermaid_diagram", priority: 10, tagName: "doc-mermaid-block" },
+        ],
+        enabled: false,
+        name: "Document Mermaid",
+        origin: "external",
+        status: "disabled",
+    });
+    const disabledEntity = makePlugin("kanban", {
+        active: false,
+        enabled: false,
+        entityHandlers: [{ directive: "board", priority: 100, tagName: "kanban-board-view" }],
+        name: "Kanban boards",
+        origin: "external",
+        status: "disabled_by_wasm",
+    });
+
+    const pool = [activeCore, disabledExtWildcard, disabledCoreWildcard, disabledExplicit, disabledEntity];
+
+    // Active plugins are excluded; explicit entity match beats wildcard.
+    const explicitBlockMatch = resolveInactiveBlockHandler(pool, "document", "mermaid_diagram");
+    assert.equal(explicitBlockMatch?.plugin.id, "doc-mermaid");
+    assert.equal(explicitBlockMatch?.matchedWildcard, false);
+
+    // Non-document entity falls back to highest-priority wildcard inactive plugin.
+    const wildcardBlockMatch = resolveInactiveBlockHandler(pool, "template", "mermaid_diagram");
+    assert.equal(wildcardBlockMatch?.plugin.id, "ext-mermaid");
+    assert.equal(wildcardBlockMatch?.plugin.status, "disabled_by_external_policy");
+    assert.equal(wildcardBlockMatch?.matchedWildcard, true);
+
+    // Inactive entity handler excludes active plugins and resolves inactive descriptor.
+    const entityMatch = resolveInactiveEntityHandler(pool, "board");
+    assert.equal(entityMatch?.plugin.id, "kanban");
+    assert.equal(entityMatch?.plugin.status, "disabled_by_wasm");
+
+    assert.equal(resolveInactiveBlockHandler([activeCore], "document", "mermaid_diagram"), null);
+    assert.equal(resolveInactiveEntityHandler([activeCore], "board"), null);
+});
+
+test("mountNomPluginElement provides AbortSignal, resolveAssetUrl, lazy runtime teardown hooks, and re-acquires purged stylesheets", async () => {
+    disposeAllLazyPluginRuntimes();
+    const documentObject = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    };
+    const packageSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const plugin = makePlugin("lazy-mermaid", {
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "lazy_diagram", priority: 100, tagName: "lazy-diagram-block" },
+        ],
+        origin: "core",
+        packageSha256,
+    });
+    const match = resolveBlockHandler([plugin], "document", "lazy_diagram");
+    assert.ok(match);
+
+    let receivedContext = null;
+    let runtimeDisposeCount = 0;
+    let runtimeTrimCount = 0;
+    let signalAbortedBeforeDisconnect = false;
+
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+    const lazyModule = {
+        disposePluginRuntime() {
+            runtimeDisposeCount += 1;
+        },
+        registerNomComponents(scope) {
+            if (scope.customElements.get("lazy-diagram-block")) {
+                return;
+            }
+            scope.customElements.define(
+                "lazy-diagram-block",
+                class LazyDiagramBlock extends scope.HTMLElement {
+                    setPluginContext(context) {
+                        receivedContext = context;
+                    }
+
+                    disconnectedCallback() {
+                        signalAbortedBeforeDisconnect = Boolean(receivedContext?.signal?.aborted);
+                    }
+                }
+            );
+        },
+        trimPluginMemory() {
+            runtimeTrimCount += 1;
+        },
+    };
+
+    const container = documentObject.createElement("div");
+    const handle = await mountNomPluginElement(
+        container,
+        match,
+        { block: { children: [], directive: "lazy_diagram", id: "dIaG" }, readOnly: true },
+        {
+            globalObject,
+            importModule: async () => lazyModule,
+            isCurrentEpoch: () => true,
+            isPluginActive: () => true,
+            transport,
+        }
+    );
+
+    assert.ok(handle);
+    assert.ok(receivedContext?.signal instanceof AbortSignal);
+    assert.equal(receivedContext.signal.aborted, false);
+    assert.equal(
+        receivedContext.resolveAssetUrl("ui/sandbox.html"),
+        "mock-plugin://lazy-mermaid/ui/sandbox.html?v=0123456789ab"
+    );
+    assert.equal(receivedContext.resolveAssetUrl(""), null);
+    assert.deepEqual(getTrackedLazyPluginIds(), ["lazy-mermaid"]);
+
+    // Trim invokes trimPluginMemory without unloading the runtime.
+    trimLazyPluginRuntimes();
+    assert.equal(runtimeTrimCount, 1);
+    assert.deepEqual(getTrackedLazyPluginIds(), ["lazy-mermaid"]);
+
+    // Disposing mounted element aborts per-mount signal BEFORE disconnectedCallback.
+    handle.dispose();
+    assert.equal(receivedContext.signal.aborted, true);
+    assert.equal(signalAbortedBeforeDisconnect, true);
+
+    // Purging stylesheets and disposing lazy runtime synchronously aborts active mounts BEFORE disposePluginRuntime.
+    const eventOrder = [];
+    let orderedDisposeCount = 0;
+    const orderedLazyModule = {
+        disposePluginRuntime() {
+            eventOrder.push("disposePluginRuntime");
+            orderedDisposeCount += 1;
+        },
+        registerNomComponents(scope) {
+            if (scope.customElements.get("lazy-ordered-block")) {
+                return;
+            }
+            scope.customElements.define(
+                "lazy-ordered-block",
+                class LazyOrderedBlock extends scope.HTMLElement {
+                    setPluginContext(context) {
+                        this._ctx = context;
+                        context.signal?.addEventListener("abort", () => eventOrder.push("signalAbort"), {
+                            once: true,
+                        });
+                    }
+
+                    disconnectedCallback() {
+                        eventOrder.push("disconnectedCallback");
+                    }
+                }
+            );
+        },
+        trimPluginMemory() {
+            runtimeTrimCount += 1;
+        },
+    };
+    const orderedMatch = resolveBlockHandler(
+        [
+            makePlugin("lazy-ordered", {
+                blockHandlers: [
+                    { appliesTo: ["*"], directive: "lazy_diagram", priority: 100, tagName: "lazy-ordered-block" },
+                ],
+                origin: "core",
+                packageSha256,
+            }),
+        ],
+        "document",
+        "lazy_diagram"
+    );
+    const handle2 = await mountNomPluginElement(
+        container,
+        orderedMatch,
+        { block: { children: [], directive: "lazy_diagram", id: "dIa2" }, readOnly: true },
+        {
+            globalObject,
+            importModule: async () => orderedLazyModule,
+            isCurrentEpoch: () => true,
+            isPluginActive: () => true,
+            transport,
+        }
+    );
+    assert.equal(documentObject.head.querySelectorAll('[data-plugin-style="lazy-ordered"]').length, 1);
+    purgePluginStylesheets(documentObject, "lazy-ordered");
+    assert.equal(documentObject.head.querySelectorAll('[data-plugin-style="lazy-ordered"]').length, 0);
+    assert.equal(disposeLazyPluginRuntime("lazy-ordered"), true);
+    assert.equal(orderedDisposeCount, 1);
+    assert.deepEqual(
+        eventOrder,
+        ["signalAbort", "disconnectedCallback", "disposePluginRuntime"],
+        "disposeLazyPluginRuntime must synchronously abort and disconnect active mounts BEFORE disposePluginRuntime"
+    );
+    assert.equal(disposeLazyPluginRuntime("lazy-mermaid"), true);
+    assert.equal(runtimeDisposeCount, 1);
+    assert.deepEqual(getTrackedLazyPluginIds(), []);
+
+    // Re-mounting after purge re-attaches stylesheet cleanly instead of reusing detached ref.
+    const handle3 = await mountNomPluginElement(
+        container,
+        match,
+        { block: { children: [], directive: "lazy_diagram", id: "dIa3" }, readOnly: true },
+        {
+            globalObject,
+            importModule: async () => lazyModule,
+            isCurrentEpoch: () => true,
+            isPluginActive: () => true,
+            transport,
+        }
+    );
+    assert.equal(documentObject.head.querySelectorAll('[data-plugin-style="lazy-mermaid"]').length, 1);
+
+    handle2?.dispose();
+    handle3?.dispose();
+    disposeAllLazyPluginRuntimes();
 });

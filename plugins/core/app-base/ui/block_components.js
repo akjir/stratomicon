@@ -119,16 +119,21 @@ function createNomComponentClass(BaseElement, renderer, onDispose) {
 
         /**
          * Receives an updated `.nom` handler view context without recreating the element.
+         * Skips DOM teardown on theme-only updates because `app-base` components use CSS variables.
          * @param {Readonly<NomHandlerViewContext>} nextNomContext Updated `.nom` context.
          */
         updateNomContext(nextNomContext) {
             if (this._pluginContext === null) {
                 return;
             }
+            const previousNom = this._pluginContext.nom;
             this._pluginContext = Object.freeze({
                 ...this._pluginContext,
                 nom: nextNomContext,
             });
+            if (isThemeOnlyContextChange(previousNom, nextNomContext)) {
+                return;
+            }
             this._renderCurrent();
         }
 
@@ -147,6 +152,32 @@ function createNomComponentClass(BaseElement, renderer, onDispose) {
             renderer(this, this._pluginContext);
         }
     };
+}
+
+/**
+ * Returns true when `nextNom` differs from `previousNom` exclusively in its `theme` property.
+ * @param {Readonly<NomHandlerViewContext> | null | undefined} previousNom Previous `.nom` context.
+ * @param {Readonly<NomHandlerViewContext> | null | undefined} nextNom Updated `.nom` context.
+ * @returns {boolean}
+ */
+function isThemeOnlyContextChange(previousNom, nextNom) {
+    if (!previousNom || !nextNom || typeof previousNom !== "object" || typeof nextNom !== "object") {
+        return false;
+    }
+    const previousKeys = Object.keys(previousNom);
+    const nextKeys = Object.keys(nextNom);
+    if (previousKeys.length !== nextKeys.length) {
+        return false;
+    }
+    for (const key of previousKeys) {
+        if (key === "theme") {
+            continue;
+        }
+        if (!Object.hasOwn(nextNom, key) || !Object.is(previousNom[key], nextNom[key])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**

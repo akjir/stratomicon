@@ -1511,6 +1511,16 @@ interface NomPluginHostElement extends HTMLElement {
     updateNomContext?: (nomContext: Readonly<NomHandlerViewContext>) => void;
 }
 
+/** Metadata describing a discovered but currently inactive `.nom` entity or block handler. */
+interface InactiveNomHandlerMatch {
+    handler: Readonly<EntityHandlerSpec | BlockHandlerSpec>;
+    matchedWildcard?: boolean;
+    origin: string;
+    pluginId: string;
+    pluginName: string;
+    status: string;
+}
+
 /** Shared `.nom` AST, schema, validation, and edit callback context delivered to `.nom` handlers. */
 interface NomHandlerViewContext {
     activeSchema?: ActiveSchema | null;
@@ -1533,6 +1543,7 @@ interface NomHandlerViewContext {
     globalObject?: StratomiconGlobalObject | null;
     headerMetaContainer?: HTMLElement | null;
     headingNumberLabel?: string | null;
+    inactiveHandler?: Readonly<InactiveNomHandlerMatch> | null;
     isEditing?: boolean;
     mountBlock?: (
         container: HTMLElement,
@@ -1559,7 +1570,9 @@ interface NomHandlerViewContext {
     onMutateBlock?: (updatedBlock: NomBlock) => void;
     onMutateFile?: (updatedFile: NomFile) => void;
     onNavigateEntity?: (entityId: string, blockPath?: string | null) => void;
+    onOpenPluginSettings?: (() => void) | null;
     onQuickRemoveTag?: (tagToRemove: string) => void;
+    onRegisterCommitMode?: (mode: "ctrl-enter" | "enter") => void;
     onRegisterFocusTarget?: (element: HTMLElement | null) => void;
     onRegisterFormatHandler?: (
         applyFormat: (formatKind: "bold" | "code" | "italic" | "link") => void
@@ -1572,6 +1585,7 @@ interface NomHandlerViewContext {
         inputElement: HTMLInputElement | HTMLTextAreaElement,
         onValueChange: (nextValue: string) => void
     ) => void;
+    theme?: string;
     vaultEpoch?: number | null;
     [key: string]: unknown;
 }
@@ -1583,6 +1597,8 @@ interface NomPluginContext {
     log: Readonly<PluginLogApi>;
     nom: Readonly<NomHandlerViewContext>;
     pluginId: string;
+    resolveAssetUrl: (assetPath: string) => string | null;
+    readonly signal: AbortSignal;
     transport: Readonly<ScopedPluginTransport>;
 }
 
@@ -1653,6 +1669,13 @@ interface ShellNomViewsApi {
         origin: string;
         pluginId: string;
     }> | null;
+    resolveInactiveBlockHandler?: (
+        entityDirective: string,
+        blockDirective: string
+    ) => Readonly<InactiveNomHandlerMatch> | null;
+    resolveInactiveEntityHandler?: (
+        entityDirective: string
+    ) => Readonly<InactiveNomHandlerMatch> | null;
 }
 
 /** Mounted plugin custom element contract supporting context injection and teardown. */
@@ -2100,6 +2123,7 @@ interface ShellPluginManager {
     ) => ShellPluginApi;
     loadUiPlugins: (plugins: PluginDescriptor[]) => Promise<void>;
     reconcileUiPlugins: (plugins: PluginDescriptor[]) => Promise<void>;
+    trimLazyPluginRuntimes: () => void;
     unloadAllPlugins: () => void;
     unloadExternalUiPlugins: () => void;
     unloadPluginById: (pluginId: string) => boolean;

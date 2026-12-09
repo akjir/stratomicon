@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import hashlib
+import json
 import pathlib
 import re
 import sys
@@ -46,6 +48,14 @@ CORE_LIB_CRATES = (
 )
 MAX_AGENTS_MD_BYTES = 24_000
 ADVISORY_PROD_LINE_LIMIT = 900
+APPROVED_VENDOR_SPDX_LICENSES = frozenset(
+    {"0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "MPL-2.0"}
+)
+MAX_PLUGIN_ARCHIVE_ENTRIES = 512
+MAX_PLUGIN_ASSET_BYTES = 4_194_304
+PLUGIN_EXCLUDED_TOP_DIRS = frozenset({"node_modules", "target", "tests", "wasm"})
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+VENDOR_MANIFEST_FILENAME = "THIRD_PARTY_NOTICES.json"
 
 RUST_DEBUG_MACRO_RE = re.compile(r"\b(?:println|eprintln|dbg)!")
 RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
@@ -118,12 +128,36 @@ def strip_js_comments_and_strings(line: str) -> str:
     return line
 
 
+def is_plugin_vendor_path(rel: str) -> bool:
+    """Returns true when `rel` lies inside `plugins/{core,examples}/<id>/vendor/`."""
+    parts = rel.split("/")
+    return (
+        len(parts) >= 5
+        and parts[0] == "plugins"
+        and parts[1] in {"core", "examples"}
+        and bool(parts[2])
+        and parts[3] == "vendor"
+    )
+
+
+def is_safe_vendor_relative_path(raw_path: object) -> bool:
+    """Returns true when `raw_path` is a clean forward-slash relative path inside `vendor/`."""
+    if not isinstance(raw_path, str) or not raw_path or raw_path.strip() != raw_path:
+        return False
+    if raw_path.startswith(("/", "\\")) or raw_path.endswith(("/", "\\")) or "\\" in raw_path:
+        return False
+    segments = raw_path.split("/")
+    return all(seg and seg not in {".", ".."} and not seg.startswith(".") for seg in segments)
+
+
 def check_file_hygiene(files: list[pathlib.Path], errors: list[str]) -> None:
     """Enforces LF line endings, trailing EOF newline, and zero trailing whitespace."""
     for path in files:
         if path.suffix not in TEXT_EXTENSIONS:
             continue
         rel = path.relative_to(ROOT).as_posix()
+        if is_plugin_vendor_path(rel):
+            continue
         raw = path.read_bytes()
         if not raw:
             continue
@@ -144,6 +178,8 @@ def check_license_headers(files: list[pathlib.Path], errors: list[str]) -> None:
         if suffix not in SLASH_HEADER_EXTENSIONS and suffix not in HASH_HEADER_EXTENSIONS:
             continue
         rel = path.relative_to(ROOT).as_posix()
+        if is_plugin_vendor_path(rel):
+            continue
         text = path.read_text(encoding="utf-8")
         if suffix in SLASH_HEADER_EXTENSIONS:
             valid = text.startswith(SPDX_SLASH_HEADER + "\n")
@@ -451,6 +487,7 @@ def check_js_rules(files: list[pathlib.Path], errors: list[str], advisories: lis
         p
         for p in files
         if p.suffix == ".js"
+        and not is_plugin_vendor_path(p.relative_to(ROOT).as_posix())
         and (
             p.relative_to(ROOT).as_posix().startswith("frontend/")
             or p.relative_to(ROOT).as_posix().startswith("plugins/core/")
@@ -524,6 +561,207 @@ def find_cycles(
                 iter_stack.pop()
 
 
+def collect_vendor_package_files(
+    package: object,
+    index: int,
+    vendor_root: pathlib.Path,
+    manifest_rel: str,
+    declared_hashes: dict[str, str],
+    license_files: set[str],
+    errors: list[str],
+) -> None:
+    """Validates one entry in `THIRD_PARTY_NOTICES.json` and records its declared file digests."""
+    if not isinstance(package, dict):
+        errors.append(f"{manifest_rel}: packages[{index}] must be a JSON object")
+        return
+    name = package.get("name")
+    version = package.get("version")
+    spdx_license = package.get("spdxLicense")
+    license_file = package.get("licenseFile")
+    source_url = package.get("sourceUrl")
+    file_map = package.get("files")
+
+    if not isinstance(name, str) or not name.strip():
+        errors.append(f"{manifest_rel}: packages[{index}].name must be a non-empty string")
+    if not isinstance(version, str) or not version.strip():
+        errors.append(f"{manifest_rel}: packages[{index}].version must be a non-empty string")
+    if spdx_license not in APPROVED_VENDOR_SPDX_LICENSES:
+        errors.append(
+            f"{manifest_rel}: packages[{index}].spdxLicense {spdx_license!r} is not in "
+            "approved GPL-3.0-compatible allowlist"
+        )
+    if not isinstance(source_url, str) or not source_url.startswith("https://"):
+        errors.append(f"{manifest_rel}: packages[{index}].sourceUrl must start with https://")
+    if not is_safe_vendor_relative_path(license_file):
+        errors.append(f"{manifest_rel}: packages[{index}].licenseFile is invalid")
+    else:
+        license_path = vendor_root / str(license_file)
+        if not license_path.is_file() or license_path.is_symlink():
+            errors.append(f"{manifest_rel}: missing licenseFile '{license_file}'")
+        else:
+            license_files.add(str(license_file))
+    if not isinstance(file_map, dict) or not file_map:
+        errors.append(f"{manifest_rel}: packages[{index}].files must be a non-empty object")
+        return
+    for rel_vendor_file, expected_sha in sorted(file_map.items()):
+        if not is_safe_vendor_relative_path(rel_vendor_file):
+            errors.append(f"{manifest_rel}: invalid vendor file path {rel_vendor_file!r}")
+            continue
+        if not isinstance(expected_sha, str) or not SHA256_HEX_RE.match(expected_sha):
+            errors.append(
+                f"{manifest_rel}: invalid SHA-256 digest for '{rel_vendor_file}' "
+                "(expected 64 lowercase hex characters)"
+            )
+            continue
+        if rel_vendor_file in declared_hashes:
+            errors.append(f"{manifest_rel}: duplicate vendor file declaration '{rel_vendor_file}'")
+            continue
+        declared_hashes[rel_vendor_file] = expected_sha
+
+
+def count_plugin_runtime_files(plugin_root: pathlib.Path, files: list[pathlib.Path]) -> int:
+    """Counts non-excluded runtime package files inside `plugin_root`."""
+    count = 0
+    for path in files:
+        try:
+            rel_parts = path.relative_to(plugin_root).parts
+        except ValueError:
+            continue
+        if not rel_parts or rel_parts[0] in PLUGIN_EXCLUDED_TOP_DIRS:
+            continue
+        if any(segment.startswith(".") for segment in rel_parts):
+            continue
+        if path.name.lower().endswith(".nomp"):
+            continue
+        count += 1
+    return count
+
+
+def verify_vendor_file_digests(
+    vendor_root: pathlib.Path,
+    vendor_entries: list[pathlib.Path],
+    declared_hashes: dict[str, str],
+    license_files: set[str],
+    manifest_rel: str,
+    errors: list[str],
+) -> None:
+    """Verifies every vendored artifact matches its declared SHA-256 digest and size ceiling."""
+    actual_rel_paths = {path.relative_to(vendor_root).as_posix() for path in vendor_entries}
+    for actual_rel in sorted(actual_rel_paths):
+        if actual_rel == VENDOR_MANIFEST_FILENAME or actual_rel in license_files:
+            continue
+        if actual_rel not in declared_hashes:
+            errors.append(
+                f"{manifest_rel}: untracked file in vendor/ '{actual_rel}' "
+                "(must be pinned in THIRD_PARTY_NOTICES.json)"
+            )
+
+    for rel_vendor_file, expected_sha in sorted(declared_hashes.items()):
+        target_path = vendor_root / rel_vendor_file
+        if not target_path.is_file() or target_path.is_symlink():
+            errors.append(f"{manifest_rel}: declared vendor file missing '{rel_vendor_file}'")
+            continue
+        raw = target_path.read_bytes()
+        if len(raw) > MAX_PLUGIN_ASSET_BYTES:
+            errors.append(
+                f"{manifest_rel}: vendor file '{rel_vendor_file}' is {len(raw)} bytes "
+                f"(exceeds MAX_PLUGIN_ASSET_BYTES={MAX_PLUGIN_ASSET_BYTES})"
+            )
+            continue
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != expected_sha:
+            errors.append(
+                f"{manifest_rel}: SHA-256 mismatch for '{rel_vendor_file}' "
+                f"(expected {expected_sha}, got {actual_sha})"
+            )
+
+
+def validate_plugin_vendor_directory(
+    plugin_root: pathlib.Path,
+    vendor_root: pathlib.Path,
+    vendor_entries: list[pathlib.Path],
+    all_files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path,
+) -> None:
+    """Validates one plugin `vendor/` directory against ADR 0001 manifest, hash, and archive caps."""
+    manifest_path = vendor_root / VENDOR_MANIFEST_FILENAME
+    manifest_rel = manifest_path.relative_to(root).as_posix()
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        errors.append(f"{manifest_rel}: missing required vendor manifest (ADR 0001)")
+        return
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        errors.append(f"{manifest_rel}: invalid JSON vendor manifest ({error})")
+        return
+    packages = parsed.get("packages") if isinstance(parsed, dict) else None
+    if not isinstance(packages, list) or not packages:
+        errors.append(f"{manifest_rel}: 'packages' must be a non-empty JSON array")
+        return
+
+    declared_hashes: dict[str, str] = {}
+    license_files: set[str] = set()
+    for index, package in enumerate(packages):
+        collect_vendor_package_files(
+            package,
+            index,
+            vendor_root,
+            manifest_rel,
+            declared_hashes,
+            license_files,
+            errors,
+        )
+    verify_vendor_file_digests(
+        vendor_root,
+        vendor_entries,
+        declared_hashes,
+        license_files,
+        manifest_rel,
+        errors,
+    )
+
+    runtime_file_count = count_plugin_runtime_files(plugin_root, all_files)
+    if runtime_file_count > MAX_PLUGIN_ARCHIVE_ENTRIES:
+        plugin_rel = plugin_root.relative_to(root).as_posix()
+        errors.append(
+            f"{plugin_rel}: {runtime_file_count} runtime files exceed "
+            f"MAX_ARCHIVE_ENTRIES ({MAX_PLUGIN_ARCHIVE_ENTRIES})"
+        )
+
+
+def check_vendored_assets(
+    files: list[pathlib.Path], errors: list[str], root: pathlib.Path = ROOT
+) -> None:
+    """Enforces ADR 0001 containment, SPDX license allowlist, SHA-256 pinning, and bounds for vendor/."""
+    vendor_entries_by_plugin: dict[tuple[str, str], list[pathlib.Path]] = defaultdict(list)
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        dir_parts = rel.split("/")[:-1]
+        if "vendor" not in dir_parts:
+            continue
+        if not is_plugin_vendor_path(rel):
+            errors.append(
+                f"{rel}: vendored assets are permitted only under "
+                "plugins/{core,examples}/<id>/vendor/ (ADR 0001)"
+            )
+            continue
+        parts = rel.split("/")
+        vendor_entries_by_plugin[(parts[1], parts[2])].append(path)
+
+    for (tier, plugin_id), entries in sorted(vendor_entries_by_plugin.items()):
+        plugin_root = root / "plugins" / tier / plugin_id
+        vendor_root = plugin_root / "vendor"
+        validate_plugin_vendor_directory(
+            plugin_root,
+            vendor_root,
+            entries,
+            files,
+            errors,
+            root,
+        )
+
+
 def check_tauri_command_parity(files: list[pathlib.Path], errors: list[str]) -> None:
     """Verifies every Tauri IPC command invoked by frontend/transport*.js exists in stratomicon-app."""
     app_commands: set[str] = set()
@@ -571,6 +809,7 @@ def main() -> int:
     check_spec_versioning(files, errors)
     check_file_hygiene(files, errors)
     check_license_headers(files, errors)
+    check_vendored_assets(files, errors)
     check_rust_rules(files, errors, advisories)
     check_js_rules(files, errors, advisories)
     check_tauri_command_parity(files, errors)

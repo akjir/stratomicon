@@ -6,10 +6,15 @@
  */
 
 import {
+    disposeUnregisteredLazyModule,
+    registerLazyPluginModule,
+    registerLazyPluginMount,
+} from "./lazy_plugin_runtime.js";
+import {
     createScopedPluginConfigApi,
     createScopedPluginTransport,
 } from "./plugin_sandbox.js";
-import { appendPackageVersionQuery, createPluginLogApi } from "./shell_dom.js";
+import { appendPackageVersionQuery, createPluginLogApi, isPluginActive } from "./shell_dom.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
 
@@ -50,9 +55,11 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         match.plugin.ui?.styles ?? null,
         match.plugin.packageSha256
     );
+    const mountAbortController = new AbortController();
     let disposed = false;
     /** @type {NomPluginHostElement | null} */
     let mountedElement = null;
+    let unregisterMount = () => {};
 
     const releaseStyle = () => {
         if (styleKey !== null) {
@@ -86,6 +93,13 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             return;
         }
         disposed = true;
+        unregisterMount();
+        unregisterMount = () => {};
+        try {
+            mountAbortController.abort();
+        } catch {
+            // Continue element disposal even if an abort listener throws.
+        }
         const activeElement = mountedElement;
         mountedElement = null;
         try {
@@ -104,14 +118,20 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     try {
         loadedModule = await importModule(entryUrl);
     } catch {
+        mountAbortController.abort();
         releaseStyle();
         return null;
     }
 
     if (isStale()) {
+        mountAbortController.abort();
+        disposeUnregisteredLazyModule(loadedModule);
         releaseStyle();
         return null;
     }
+
+    registerLazyPluginModule(match.plugin, loadedModule);
+    unregisterMount = registerLazyPluginMount(match.plugin.id, dispose);
 
     /** @type {NomPluginHostElement} */
     let element;
@@ -127,7 +147,7 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         container.replaceChildren(element);
         mountedElement = element;
 
-        baseContext = buildBasePluginContext(match, hostOptions.transport);
+        baseContext = buildBasePluginContext(match, hostOptions.transport, mountAbortController.signal);
         applyNomContextToElement(element, baseContext, applySanitizer(nomContext));
     } catch (error) {
         dispose();
@@ -152,6 +172,31 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             applyNomContextToElement(mountedElement, baseContext, sanitizedNext);
         },
     };
+}
+
+/**
+ * Removes all handler-managed stylesheet links and reference counts for `pluginId` from `documentObject`.
+ * @param {Document | null | undefined} documentObject Target DOM document.
+ * @param {string} pluginId Verified plugin identifier.
+ */
+export function purgePluginStylesheets(documentObject, pluginId) {
+    if (!documentObject || typeof pluginId !== "string" || pluginId.length === 0) {
+        return;
+    }
+    const refMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
+    if (!refMap) {
+        return;
+    }
+    const keyPrefix = `${pluginId}\0`;
+    for (const [key, entry] of [...refMap.entries()]) {
+        if (!key.startsWith(keyPrefix)) {
+            continue;
+        }
+        if (entry.link.parentNode) {
+            entry.link.parentNode.removeChild(entry.link);
+        }
+        refMap.delete(key);
+    }
 }
 
 /**
@@ -218,6 +263,68 @@ export function resolveEntityHandler(plugins, entityDirective) {
 }
 
 /**
+ * Resolves the highest-precedence inactive plugin `block_handler` for `(entityDirective, blockDirective)`
+ * following `STRAT-PLUGIN-019` precedence so fallback UI can name the disabled owning plugin.
+ * @param {Iterable<PluginDescriptor>} plugins Discovered plugin descriptors (active and inactive).
+ * @param {string} entityDirective Enclosing root `<entity_directive>`.
+ * @param {string} blockDirective Target Top-Level `<block_directive>`.
+ * @returns {ResolvedNomBlockHandlerMatch | null}
+ */
+export function resolveInactiveBlockHandler(plugins, entityDirective, blockDirective) {
+    if (typeof blockDirective !== "string" || blockDirective.length === 0) {
+        return null;
+    }
+    /** @type {Array<{ explicit: boolean, handler: BlockHandlerSpec, plugin: PluginDescriptor }>} */
+    const candidates = [];
+    for (const plugin of plugins) {
+        if (!plugin || isPluginActive(plugin) || !Array.isArray(plugin.blockHandlers)) {
+            continue;
+        }
+        collectMatchingBlockHandlers(plugin, entityDirective, blockDirective, candidates);
+    }
+    if (candidates.length === 0) {
+        return null;
+    }
+    candidates.sort(compareBlockCandidates);
+    const best = candidates[0];
+    return {
+        handler: best.handler,
+        matchedWildcard: !best.explicit,
+        plugin: best.plugin,
+    };
+}
+
+/**
+ * Resolves the highest-precedence inactive plugin `entity_handler` for `entityDirective`
+ * following `STRAT-PLUGIN-019` precedence so fallback UI can name the disabled owning plugin.
+ * @param {Iterable<PluginDescriptor>} plugins Discovered plugin descriptors (active and inactive).
+ * @param {string} entityDirective Target root `<entity_directive>`.
+ * @returns {ResolvedNomEntityHandlerMatch | null}
+ */
+export function resolveInactiveEntityHandler(plugins, entityDirective) {
+    if (typeof entityDirective !== "string" || entityDirective.length === 0) {
+        return null;
+    }
+    /** @type {Array<{ handler: EntityHandlerSpec, plugin: PluginDescriptor }>} */
+    const candidates = [];
+    for (const plugin of plugins) {
+        if (!plugin || isPluginActive(plugin) || !Array.isArray(plugin.entityHandlers)) {
+            continue;
+        }
+        collectMatchingEntityHandlers(plugin, entityDirective, candidates);
+    }
+    if (candidates.length === 0) {
+        return null;
+    }
+    candidates.sort(compareEntityCandidates);
+    const best = candidates[0];
+    return {
+        handler: best.handler,
+        plugin: best.plugin,
+    };
+}
+
+/**
  * Attaches or reference-counts a plugin handler stylesheet on `documentObject.head`, skipping
  * attachment when the plugin stylesheet is already managed by the App Shell plugin loader.
  * @param {Document} documentObject Target DOM document.
@@ -252,6 +359,9 @@ function acquirePluginStylesheet(
     const key = `${pluginId}\0${stylesUrl}`;
     const existing = refMap.get(key);
     if (existing) {
+        if (existing.link.parentNode !== documentObject.head) {
+            documentObject.head.appendChild(existing.link);
+        }
         existing.count += 1;
         return key;
     }
@@ -287,15 +397,28 @@ function applyNomContextToElement(element, baseContext, nomContext) {
  * Builds the plugin-scoped capability context pinned strictly to the handler's own verified descriptor.
  * @param {ResolvedNomHandlerMatch} match Resolved handler and verified plugin descriptor.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} transport Host transport adapter.
+ * @param {AbortSignal} signal Per-mount abort signal aborted before element teardown.
  * @returns {Omit<NomPluginContext, "nom">}
  */
-function buildBasePluginContext(match, transport) {
+function buildBasePluginContext(match, transport, signal) {
     const scopedTransport = createScopedPluginTransport(transport, match.plugin);
     return {
         config: createScopedPluginConfigApi(scopedTransport, match.plugin),
         handler: Object.freeze({ ...match.handler }),
         log: createPluginLogApi(scopedTransport, match.plugin.id),
         pluginId: match.plugin.id,
+        resolveAssetUrl(assetPath) {
+            if (typeof assetPath !== "string" || assetPath.length === 0) {
+                return null;
+            }
+            return resolveAssetUrl(
+                scopedTransport,
+                match.plugin.id,
+                assetPath,
+                match.plugin.packageSha256
+            );
+        },
+        signal,
         transport: scopedTransport,
     };
 }

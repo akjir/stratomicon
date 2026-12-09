@@ -122,13 +122,18 @@ pub(crate) fn build_plugin_protocol_http_response(
     }
 }
 
-/// Returns the validated Tauri `WebView` origin permitted to receive CORS headers for
-/// `stratomicon-plugin://` assets, rejecting external web origins.
+/// Returns the validated Tauri `WebView` or plugin-protocol self-origin permitted to receive CORS
+/// headers for `stratomicon-plugin://` assets, rejecting external web origins and opaque `"null"`.
 fn allowed_plugin_protocol_origin(raw_origin: Option<&str>) -> Option<&'static str> {
     match raw_origin.map(str::trim) {
         Some("tauri://localhost") => Some("tauri://localhost"),
         Some("http://tauri.localhost") => Some("http://tauri.localhost"),
         Some("https://tauri.localhost") => Some("https://tauri.localhost"),
+        Some("stratomicon-plugin://localhost") => Some("stratomicon-plugin://localhost"),
+        Some("http://stratomicon-plugin.localhost") => Some("http://stratomicon-plugin.localhost"),
+        Some("https://stratomicon-plugin.localhost") => {
+            Some("https://stratomicon-plugin.localhost")
+        }
         _ => None,
     }
 }
@@ -704,19 +709,21 @@ mod tests {
     }
 
     #[test]
-    fn plugin_protocol_cors_allows_only_tauri_webview_origins() {
-        assert_eq!(
-            allowed_plugin_protocol_origin(Some("tauri://localhost")),
-            Some("tauri://localhost")
-        );
-        assert_eq!(
-            allowed_plugin_protocol_origin(Some("http://tauri.localhost")),
-            Some("http://tauri.localhost")
-        );
-        assert_eq!(
-            allowed_plugin_protocol_origin(Some("https://tauri.localhost")),
-            Some("https://tauri.localhost")
-        );
+    fn plugin_protocol_cors_allows_only_tauri_webview_and_plugin_self_origins() {
+        for allowed in [
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "stratomicon-plugin://localhost",
+            "http://stratomicon-plugin.localhost",
+            "https://stratomicon-plugin.localhost",
+        ] {
+            assert_eq!(
+                allowed_plugin_protocol_origin(Some(allowed)),
+                Some(allowed),
+                "expected CORS allow for `{allowed}`"
+            );
+        }
         for blocked in [
             None,
             Some(""),
@@ -724,6 +731,8 @@ mod tests {
             Some("null"),
             Some("https://evil.example"),
             Some("http://tauri.localhost.evil.com"),
+            Some("http://stratomicon-plugin.localhost.evil.com"),
+            Some("stratomicon-plugin://evil.example"),
             Some("http://127.0.0.1:3847"),
         ] {
             assert_eq!(
@@ -731,6 +740,77 @@ mod tests {
                 None,
                 "expected CORS rejection for `{blocked:?}`"
             );
+        }
+    }
+
+    #[test]
+    fn plugin_protocol_serves_mermaid_sandbox_module_with_plugin_self_origin_cors() {
+        let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("core");
+        let state = AppState::new(RuntimeMode::LocalVault);
+        state
+            .core()
+            .configure_core_plugins_dir(&core_plugins)
+            .expect("core plugins must load");
+
+        for iframe_origin in [
+            "stratomicon-plugin://localhost",
+            "http://stratomicon-plugin.localhost",
+            "https://stratomicon-plugin.localhost",
+        ] {
+            let response = build_plugin_protocol_http_response(
+                &state,
+                "/plugins/mermaid/ui/mermaid-sandbox.js",
+                Some(iframe_origin),
+                None,
+                None,
+            );
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("Access-Control-Allow-Origin")
+                    .and_then(|value| value.to_str().ok()),
+                Some(iframe_origin),
+                "sandbox iframe origin `{iframe_origin}` must receive CORS header for ES modules"
+            );
+        }
+    }
+
+    #[test]
+    fn tauri_csp_allows_all_three_plugin_protocol_origins_across_asset_directives() {
+        let config_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let raw = std::fs::read_to_string(&config_path).expect("read tauri.conf.json");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse tauri.conf.json");
+        let csp = parsed["app"]["security"]["csp"]
+            .as_str()
+            .expect("tauri.conf.json must declare app.security.csp");
+        for directive in [
+            "script-src",
+            "style-src",
+            "img-src",
+            "connect-src",
+            "frame-src",
+            "object-src",
+        ] {
+            let segment = csp
+                .split(';')
+                .map(str::trim)
+                .find(|part| part.starts_with(directive))
+                .expect("CSP directive must exist");
+            for origin in [
+                "stratomicon-plugin:",
+                "http://stratomicon-plugin.localhost",
+                "https://stratomicon-plugin.localhost",
+            ] {
+                assert!(
+                    segment.contains(origin),
+                    "CSP `{directive}` must allow `{origin}`, got `{segment}`"
+                );
+            }
         }
     }
 }

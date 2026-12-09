@@ -21,7 +21,7 @@ use stratomicon_library::{
 };
 
 /// Static allowlist of first-party Core plugin identifiers authorized to run with Core privileges.
-const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &["app-base", "app-log", "pdf"];
+const ALLOWED_CORE_PLUGIN_IDS: &[&str] = &["app-base", "app-log", "mermaid", "pdf"];
 
 /// Relative path from this crate root to the bundled Core plugins workspace directory.
 const CORE_PLUGINS_DIRECTORY: &str = "../../plugins/core";
@@ -104,7 +104,15 @@ fn generate_core_plugin_artifacts() -> Result<(), IoError> {
     let core_root = Path::new(CORE_PLUGINS_DIRECTORY);
     println!("cargo:rerun-if-changed={}", core_root.display());
 
-    let mut whitelist_code = String::from(
+    let mut whitelist_code =
+        String::from("/// Compile-time allowlisted first-party Core plugin identifiers.\n");
+    whitelist_code.push_str("#[cfg(test)]\n");
+    whitelist_code.push_str("pub(crate) const CORE_PLUGIN_IDS: &[&str] = &[\n");
+    for plugin_id in ALLOWED_CORE_PLUGIN_IDS {
+        let _ = writeln!(whitelist_code, "    \"{plugin_id}\",");
+    }
+    whitelist_code.push_str("];\n\n");
+    whitelist_code.push_str(
         "/// Compile-time pinned `(plugin_id, sha256_hex)` whitelist for verified Core plugins.\n",
     );
     whitelist_code.push_str("pub const CORE_PLUGIN_WHITELIST_ENTRIES: &[(&str, &str)] = &[\n");

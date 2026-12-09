@@ -34,11 +34,11 @@ manifest_path = os.path.join(plugin_dir, "plugin.nom")
 with open(manifest_path, "r", encoding="utf-8") as handle:
     manifest_text = handle.read()
 
-spec_match = re.search(r'(?m)^\s*plugin_spec\s+0\.2\.0\s*$', manifest_text)
+spec_match = re.search(r'(?m)^\s*plugin_spec\s+0\.3\.0\s*$', manifest_text)
 id_match = re.search(r'(?m)^\s*id\s+([a-z][a-z0-9-]{0,31})\s*$', manifest_text)
 version_match = re.search(r'(?m)^\s*version\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*$', manifest_text)
 if not spec_match or not id_match or not version_match:
-    sys.stderr.write("Could not extract STRAT-PLUGIN 0.2.0 plugin_spec, id, and version from plugin.nom\n")
+    sys.stderr.write("Could not extract STRAT-PLUGIN 0.3.0 plugin_spec, id, and version from plugin.nom\n")
     sys.exit(1)
 
 plugin_id = id_match.group(1)

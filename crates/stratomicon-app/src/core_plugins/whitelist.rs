@@ -28,14 +28,14 @@ mod tests {
     #[test]
     fn compiled_core_plugin_whitelist_matches_live_workspace_core_plugins() {
         let whitelist = build_core_plugin_whitelist().expect("compiled whitelist must be valid");
-        assert_eq!(whitelist.len(), 3);
+        assert_eq!(whitelist.len(), CORE_PLUGIN_IDS.len());
 
         let core_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("plugins")
             .join("core");
-        for plugin_id in ["app-base", "app-log", "pdf"] {
+        for &plugin_id in CORE_PLUGIN_IDS {
             let live_hash = compute_directory_package_sha256(&core_dir.join(plugin_id))
                 .expect("live core plugin directory must hash");
             assert!(

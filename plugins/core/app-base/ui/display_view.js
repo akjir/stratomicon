@@ -43,10 +43,10 @@ import {
  * @param {{ blocksContainer: HTMLElement, headerMetaContainer?: HTMLElement | null, titleContainer: HTMLElement, validationContainer?: HTMLElement | null }} containers Display DOM targets.
  * @param {EntityDetail} detail Persisted `.nom` entity detail payload from core.
  * @param {NomFile} draftFile Mutable working draft `.nom` file AST.
- * @param {{ activeSchema?: ActiveSchema | null, createIcon?: ShellPluginApi["createIcon"] | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, readOnly?: boolean, vaultEpoch?: number | null }} viewState Active display UI state.
+ * @param {{ activeSchema?: ActiveSchema | null, createIcon?: ShellPluginApi["createIcon"] | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, onOpenPluginSettings?: (() => void) | null, readOnly?: boolean, theme?: string, vaultEpoch?: number | null }} viewState Active display UI state.
  * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
  * @param {AppBaseDisplayCallbacks} callbacks Interactive inline-edit and persistence callbacks.
- * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null> }}
+ * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null>, updateTheme: (nextTheme: string) => void }}
  */
 export function renderDisplayWorkspace(
     containers,
@@ -62,6 +62,7 @@ export function renderDisplayWorkspace(
     const editingTarget = readOnly ? null : viewState.editingTarget;
     const activeFile = !readOnly && draftFile ? draftFile : detail.file;
     const activeEntity = activeFile.entity;
+    let currentTheme = viewState.theme ?? "dark";
 
     if (headerMetaContainer !== null) {
         headerMetaContainer.hidden = true;
@@ -81,7 +82,7 @@ export function renderDisplayWorkspace(
     renderValidationBanner(documentObject, containers.validationContainer ?? null, detail);
 
     let disposed = false;
-    /** @type {Array<{ dispose: () => void }>} */
+    /** @type {Array<{ handle: MountedNomPluginViewHandle, nomContext: NomHandlerViewContext }>} */
     const mountedHandles = [];
     /** @type {Array<Promise<void>>} */
     const pendingMounts = [];
@@ -101,13 +102,32 @@ export function renderDisplayWorkspace(
             return;
         }
         disposed = true;
-        for (const handle of mountedHandles) {
-            handle.dispose();
+        for (const entry of mountedHandles) {
+            entry.handle.dispose();
         }
         mountedHandles.length = 0;
         if (headerMetaContainer !== null) {
             headerMetaContainer.hidden = true;
             headerMetaContainer.replaceChildren();
+        }
+    };
+
+    const updateTheme = (nextTheme) => {
+        if (
+            disposed ||
+            typeof nextTheme !== "string" ||
+            nextTheme.length === 0 ||
+            nextTheme === currentTheme
+        ) {
+            return;
+        }
+        currentTheme = nextTheme;
+        for (const entry of [...mountedHandles]) {
+            entry.nomContext = {
+                ...entry.nomContext,
+                theme: nextTheme,
+            };
+            entry.handle.update?.(entry.nomContext);
         }
     };
 
@@ -122,6 +142,7 @@ export function renderDisplayWorkspace(
             documentObject,
             editingTarget,
             entityLookup,
+            getCurrentTheme: () => currentTheme,
             headingNumberMap,
             isRenderStale,
             mountedHandles,
@@ -134,15 +155,17 @@ export function renderDisplayWorkspace(
         return mountTask.then(() => null);
     };
 
+    const entityRule = findEntityRule(viewState.activeSchema, activeEntity.directive);
     /** @type {NomHandlerViewContext} */
     const entityNomContext = {
         activeSchema: viewState.activeSchema ?? null,
+        createIcon: viewState.createIcon ?? null,
         detail,
         diagnostics: detail.validation?.diagnostics ?? [],
         editingTarget,
         entities: Array.from(entityLookup.values()),
         entityLookup,
-        entityRule: findEntityRule(viewState.activeSchema, activeEntity.directive),
+        entityRule,
         file: activeFile,
         globalObject: viewState.globalObject ?? null,
         headerMetaContainer,
@@ -161,7 +184,20 @@ export function renderDisplayWorkspace(
         onStartInlineTags: callbacks.onStartInlineTags,
         readOnly,
         registerInlineField: callbacks.registerInlineField,
+        theme: viewState.theme ?? "dark",
         vaultEpoch: viewState.vaultEpoch ?? null,
+    };
+
+    const renderGenericEntityFallback = () => {
+        const inactiveHandler =
+            entityRule === null
+                ? viewState.nomViews?.resolveInactiveEntityHandler?.(activeEntity.directive) ?? null
+                : null;
+        renderGenericEntityView(containers.blocksContainer, {
+            ...entityNomContext,
+            inactiveHandler,
+            onOpenPluginSettings: viewState.onOpenPluginSettings ?? null,
+        });
     };
 
     const hasEntityHandler = Boolean(
@@ -178,14 +214,19 @@ export function renderDisplayWorkspace(
                     return;
                 }
                 if (handle !== null) {
-                    mountedHandles.push(handle);
+                    const entry = { handle, nomContext: entityNomContext };
+                    mountedHandles.push(entry);
+                    if (currentTheme !== entityNomContext.theme) {
+                        entry.nomContext = { ...entry.nomContext, theme: currentTheme };
+                        handle.update?.(entry.nomContext);
+                    }
                     return;
                 }
-                renderGenericEntityView(containers.blocksContainer, entityNomContext);
+                renderGenericEntityFallback();
             });
         pendingMounts.push(entityMountPromise);
     } else {
-        renderGenericEntityView(containers.blocksContainer, entityNomContext);
+        renderGenericEntityFallback();
     }
 
     const ready = awaitAllMounts(pendingMounts).then(() => {
@@ -199,6 +240,7 @@ export function renderDisplayWorkspace(
         dispose,
         focusTarget,
         ready,
+        updateTheme,
     };
 }
 
@@ -312,7 +354,7 @@ function buildHeaderToolButton(documentObject, label, disabled, onClick, isDange
  * @param {Document} documentObject DOM document factory.
  * @param {string} blockDirective Target block directive.
  * @param {AppBaseDisplayCallbacks} callbacks Inline commit and cancel callbacks.
- * @returns {{ footer: HTMLDivElement, formatSlot: HTMLDivElement }}
+ * @returns {{ doneButton: HTMLButtonElement, footer: HTMLDivElement, formatSlot: HTMLDivElement }}
  */
 function buildInlineEditorFooter(documentObject, blockDirective, callbacks) {
     const footer = documentObject.createElement("div");
@@ -347,7 +389,7 @@ function buildInlineEditorFooter(documentObject, blockDirective, callbacks) {
     buttons.appendChild(doneButton);
 
     footer.appendChild(buttons);
-    return { footer, formatSlot };
+    return { doneButton, footer, formatSlot };
 }
 
 /**
@@ -386,9 +428,10 @@ function filterBlockDiagnostics(diagnostics, entityId, blockId) {
  *   documentObject: Document,
  *   editingTarget: AppBaseInlineTarget | null,
  *   entityLookup: Map<string, EntitySummary>,
+ *   getCurrentTheme: () => string,
  *   headingNumberMap: Map<string, string | null>,
  *   isRenderStale: () => boolean,
- *   mountedHandles: Array<{ dispose: () => void }>,
+ *   mountedHandles: Array<{ handle: MountedNomPluginViewHandle, nomContext: NomHandlerViewContext }>,
  *   readOnly: boolean,
  *   registerFocusTarget: (element: HTMLElement | null) => void,
  *   slotContainer: HTMLElement,
@@ -407,6 +450,7 @@ async function mountDisplayBlockCard(parameters) {
         documentObject,
         editingTarget,
         entityLookup,
+        getCurrentTheme,
         headingNumberMap,
         isRenderStale,
         mountedHandles,
@@ -432,6 +476,8 @@ async function mountDisplayBlockCard(parameters) {
     const bodySlot = documentObject.createElement("div");
     bodySlot.className = "block-card-body-slot";
 
+    /** @type {HTMLButtonElement | null} */
+    let doneButton = null;
     /** @type {HTMLDivElement | null} */
     let formatSlot = null;
     if (isBlockEditing) {
@@ -446,6 +492,7 @@ async function mountDisplayBlockCard(parameters) {
         );
         card.appendChild(bodySlot);
         const footerBundle = buildInlineEditorFooter(documentObject, block.directive, callbacks);
+        doneButton = footerBundle.doneButton;
         formatSlot = footerBundle.formatSlot;
         card.appendChild(footerBundle.footer);
     } else {
@@ -460,6 +507,7 @@ async function mountDisplayBlockCard(parameters) {
         card.appendChild(bodySlot);
     }
 
+    const blockRule = findBlockRule(viewState.activeSchema, activeEntity.directive, block.directive);
     const blockDiagnostics = filterBlockDiagnostics(
         detail.validation?.diagnostics ?? [],
         activeEntity.id,
@@ -470,7 +518,7 @@ async function mountDisplayBlockCard(parameters) {
         activeSchema: viewState.activeSchema ?? null,
         block,
         blockIndex,
-        blockRule: findBlockRule(viewState.activeSchema, activeEntity.directive, block.directive),
+        blockRule,
         createIcon: viewState.createIcon ?? null,
         detail,
         diagnostics: blockDiagnostics,
@@ -488,6 +536,11 @@ async function mountDisplayBlockCard(parameters) {
         onDirtyChange: callbacks.onDirtyChange,
         onMutateBlock: (updatedBlock) => callbacks.onMutateBlock(blockIndex, updatedBlock),
         onNavigateEntity: callbacks.onNavigateLink,
+        onRegisterCommitMode: (mode) => {
+            if (doneButton !== null) {
+                doneButton.title = mode === "ctrl-enter" ? "Done (Ctrl+Enter)" : "Done (Enter)";
+            }
+        },
         onRegisterFocusTarget: registerFocusTarget,
         onRegisterFormatHandler: (applyFormat) => {
             if (formatSlot !== null && typeof applyFormat === "function") {
@@ -498,6 +551,7 @@ async function mountDisplayBlockCard(parameters) {
         onStartEdit: (focusHint) => callbacks.onStartInlineBlock(block.id, focusHint ?? null),
         readOnly,
         registerInlineField: callbacks.registerInlineField,
+        theme: getCurrentTheme(),
         vaultEpoch: viewState.vaultEpoch ?? null,
     };
 
@@ -519,12 +573,32 @@ async function mountDisplayBlockCard(parameters) {
             return;
         }
         if (handle !== null) {
-            mountedHandles.push(handle);
+            const entry = { handle, nomContext: blockNomContext };
+            mountedHandles.push(entry);
+            const latestTheme = getCurrentTheme();
+            if (latestTheme !== blockNomContext.theme) {
+                entry.nomContext = { ...entry.nomContext, theme: latestTheme };
+                handle.update?.(entry.nomContext);
+            }
             return;
         }
     }
     if (!isRenderStale()) {
-        renderGenericBlockView(bodySlot, blockNomContext);
+        if (blockRule === null) {
+            card.classList.add("block-card-unsupported");
+        }
+        const inactiveHandler =
+            blockRule === null
+                ? viewState.nomViews?.resolveInactiveBlockHandler?.(
+                      activeEntity.directive,
+                      block.directive
+                  ) ?? null
+                : null;
+        renderGenericBlockView(bodySlot, {
+            ...blockNomContext,
+            inactiveHandler,
+            onOpenPluginSettings: viewState.onOpenPluginSettings ?? null,
+        });
     }
 }
 
