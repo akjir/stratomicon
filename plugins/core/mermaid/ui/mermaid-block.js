@@ -250,7 +250,7 @@ function buildCopyButton(documentObject, sourceText, nom, state, renderGeneratio
         button.classList?.toggle("mermaid-block-copy-btn-copied", copied);
         button.replaceChildren();
         if (typeof nom.createIcon === "function") {
-            button.appendChild(nom.createIcon(copied ? "check" : "copy", "ui-icon-xs"));
+            button.appendChild(nom.createIcon(copied ? "check" : "copy", "mermaid-block-copy-icon"));
         }
         const label = documentObject.createElement("span");
         label.textContent = copied ? "Copied" : "Copy";
@@ -295,6 +295,7 @@ function buildCopyButton(documentObject, sourceText, nom, state, renderGeneratio
 function buildEditorView(documentObject, block, state, renderGeneration) {
     const pluginContext = state.pluginContext;
     const nom = pluginContext.nom;
+    nom.onRegisterCardChrome?.("default");
     nom.onRegisterCommitMode?.("ctrl-enter");
 
     const wrapper = documentObject.createElement("div");
@@ -438,6 +439,7 @@ function buildLivePreviewBox(documentObject) {
  */
 function buildRestingView(documentObject, block, state, renderGeneration) {
     const nom = state.pluginContext.nom;
+    nom.onRegisterCardChrome?.("framed");
     const readOnly = Boolean(nom.readOnly);
     const sourceText = getBlockFieldString(block, "body", "");
     const captionText = getBlockFieldString(block, "caption", "").trim();

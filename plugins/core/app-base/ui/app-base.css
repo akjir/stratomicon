@@ -950,6 +950,32 @@ body.is-dragging-block {
     padding-top: 8px;
 }
 
+.block-card-framed:not(.block-card-editing) {
+    background: var(--surface-alt);
+    border-color: var(--border);
+    padding: 0;
+}
+
+.block-card-framed:not(.block-card-editing):hover:not(.block-card-highlighted):not(.block-card-dragging),
+.block-card-readonly.block-card-framed:hover:not(.block-card-highlighted) {
+    background: var(--surface-alt);
+    border-color: var(--border);
+}
+
+.block-card-framed.block-card-highlighted {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.block-card-framed.block-card-dragging {
+    border-color: var(--accent);
+    box-shadow: var(--shadow-popover);
+}
+
+.block-card-framed:not(.block-card-editing) .block-drag-gutter {
+    padding-top: 8px;
+}
+
 .block-card-resting.block-card-heading {
     background: transparent;
     border-color: transparent;

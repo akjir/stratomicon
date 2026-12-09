@@ -666,6 +666,7 @@ test("<stratomicon-mermaid-block> renders SVG, copies source, live-previews edit
         doc.body.appendChild(element);
 
         const copied = [];
+        let cardChrome = null;
         let commitMode = null;
         let dirtyCalls = 0;
         let commitCalls = 0;
@@ -694,6 +695,9 @@ test("<stratomicon-mermaid-block> renders SVG, copies source, live-previews edit
                 onDirtyChange() {
                     dirtyCalls += 1;
                 },
+                onRegisterCardChrome(chrome) {
+                    cardChrome = chrome;
+                },
                 onRegisterCommitMode(mode) {
                     commitMode = mode;
                 },
@@ -706,7 +710,8 @@ test("<stratomicon-mermaid-block> renders SVG, copies source, live-previews edit
         });
         await flushMicrotasks();
 
-        // Resting view mounts sanitized SVG and caption.
+        // Resting view mounts sanitized SVG, requests framed code-block card chrome, and renders caption.
+        assert.equal(cardChrome, "framed");
         assert.ok(element.querySelector("svg"));
         assert.ok(element.querySelector(".mermaid-block-caption")?.textContent.includes("System flow"));
 
@@ -738,6 +743,9 @@ test("<stratomicon-mermaid-block> renders SVG, copies source, live-previews edit
             onDirtyChange() {
                 dirtyCalls += 1;
             },
+            onRegisterCardChrome(chrome) {
+                cardChrome = chrome;
+            },
             onRegisterCommitMode(mode) {
                 commitMode = mode;
             },
@@ -746,6 +754,7 @@ test("<stratomicon-mermaid-block> renders SVG, copies source, live-previews edit
         });
         await flushMicrotasks();
 
+        assert.equal(cardChrome, "default");
         assert.equal(commitMode, "ctrl-enter");
         const sourceArea = element.querySelector(".mermaid-source-area");
         const captionInput = element.querySelector(".mermaid-caption-input");
@@ -803,6 +812,9 @@ test("<stratomicon-mermaid-block> renders SVG, copies source, live-previews edit
             },
             onDirtyChange() {
                 dirtyCalls += 1;
+            },
+            onRegisterCardChrome(chrome) {
+                cardChrome = chrome;
             },
             onRegisterCommitMode(mode) {
                 commitMode = mode;
@@ -1091,6 +1103,11 @@ test("end-to-end Shell + app-base + mermaid plugin: renders diagram, disables wi
 
         const viewportHost = doc.getElementById("viewport-host");
         assert.ok(viewportHost.querySelector("stratomicon-mermaid-block")?.querySelector("svg"));
+        assert.equal(
+            viewportHost.querySelector(".block-card")?.classList.contains("block-card-framed"),
+            true,
+            "resting mermaid block card must opt into framed code-block card chrome"
+        );
         assert.ok(viewportHost.textContent.includes("MERMAID(dark):"));
         assert.deepEqual(getTrackedLazyPluginIds(), ["mermaid"]);
 
@@ -1215,4 +1232,27 @@ test("mermaid plugin first-party UI files forbid innerHTML, console logs, and di
             `mermaid-sandbox.js dompurifyConfig must forbid ${forbiddenTag}`
         );
     }
+
+    // Mermaid resting card CSS matches code block framing (single border, identical header/chip surfaces).
+    const mermaidCss = fs.readFileSync(path.join(mermaidUiDir, "mermaid-block.css"), "utf8");
+    const restingMatch = mermaidCss.match(/\.mermaid-block-resting\s*\{([^}]*)\}/);
+    assert.ok(restingMatch, "mermaid-block.css must define .mermaid-block-resting");
+    assert.equal(
+        /\bborder\s*:/.test(restingMatch[1]),
+        false,
+        ".mermaid-block-resting must not render a second inner border inside .block-card-framed"
+    );
+    assert.equal(
+        /\bbackground\s*:/.test(restingMatch[1]),
+        false,
+        ".mermaid-block-resting must inherit var(--surface-alt) from .block-card-framed"
+    );
+    assert.ok(
+        restingMatch[1].includes("border-radius: calc(var(--radius) - 1px);"),
+        ".mermaid-block-resting must match .code-block-resting inner corner radius"
+    );
+    const headerMatch = mermaidCss.match(/\.mermaid-block-header\s*\{([^}]*)\}/);
+    assert.ok(headerMatch && headerMatch[1].includes("background: var(--surface);"));
+    const labelMatch = mermaidCss.match(/\.mermaid-block-label\s*\{([^}]*)\}/);
+    assert.ok(labelMatch && labelMatch[1].includes("background: var(--surface-alt);"));
 });

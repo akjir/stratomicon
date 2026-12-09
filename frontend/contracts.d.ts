@@ -1572,6 +1572,7 @@ interface NomHandlerViewContext {
     onNavigateEntity?: (entityId: string, blockPath?: string | null) => void;
     onOpenPluginSettings?: (() => void) | null;
     onQuickRemoveTag?: (tagToRemove: string) => void;
+    onRegisterCardChrome?: (chrome: "default" | "framed") => void;
     onRegisterCommitMode?: (mode: "ctrl-enter" | "enter") => void;
     onRegisterFocusTarget?: (element: HTMLElement | null) => void;
     onRegisterFormatHandler?: (

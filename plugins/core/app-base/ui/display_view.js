@@ -536,6 +536,9 @@ async function mountDisplayBlockCard(parameters) {
         onDirtyChange: callbacks.onDirtyChange,
         onMutateBlock: (updatedBlock) => callbacks.onMutateBlock(blockIndex, updatedBlock),
         onNavigateEntity: callbacks.onNavigateLink,
+        onRegisterCardChrome: (chrome) => {
+            card.classList.toggle("block-card-framed", !isBlockEditing && chrome === "framed");
+        },
         onRegisterCommitMode: (mode) => {
             if (doneButton !== null) {
                 doneButton.title = mode === "ctrl-enter" ? "Done (Ctrl+Enter)" : "Done (Enter)";

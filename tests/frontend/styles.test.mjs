@@ -1138,6 +1138,10 @@ test("app-base.css styles code blocks without clipping outer drag gutters or box
         ".block-card-code.block-card-highlighted",
         ".block-card-code.block-card-dragging",
         ".block-card-readonly.block-card-code:hover",
+        ".block-card-framed:not(.block-card-editing)",
+        ".block-card-framed.block-card-highlighted",
+        ".block-card-framed.block-card-dragging",
+        ".block-card-readonly.block-card-framed:hover",
         ".block-editor-header .pill",
         ".outline-item-type",
         ".code-block-resting",
@@ -1154,4 +1158,18 @@ test("app-base.css styles code blocks without clipping outer drag gutters or box
     ]) {
         assert.ok(appBaseStyles.includes(selector), `app-base.css must define ${selector}`);
     }
+
+    const cardFramedBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.block-card-framed:not\(\.block-card-editing\)\s*\{([^}]*)\}/,
+        ".block-card-framed:not(.block-card-editing)"
+    );
+    assert.ok(cardFramedBody.includes("background: var(--surface-alt);"));
+    assert.ok(cardFramedBody.includes("border-color: var(--border);"));
+    assert.ok(cardFramedBody.includes("padding: 0;"));
+    assert.equal(
+        cardFramedBody.includes("overflow: hidden"),
+        false,
+        ".block-card-framed must not clip the outer block drag gutter or drop bars"
+    );
 });
