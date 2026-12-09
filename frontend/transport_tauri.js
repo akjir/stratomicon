@@ -5,6 +5,7 @@
  * Tauri v2 IPC and event-channel transport adapter for desktop and mobile WebView runtimes.
  */
 
+import { validateClipboardText } from "./shell_clipboard.js";
 import {
     TransportError,
     buildPluginProtocolOrigin,
@@ -730,6 +731,14 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 relativePath,
             });
             return normalizeRawNomValidation(payload, "tauri");
+        },
+        async writeClipboardText(text) {
+            const validation = validateClipboardText(text);
+            if (!validation.ok) {
+                throw new TransportError(validation.code, validation.message, "tauri");
+            }
+            await invokeCommand("write_clipboard_text", { text });
+            return true;
         },
     };
 

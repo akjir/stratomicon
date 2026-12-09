@@ -56,6 +56,7 @@ import {
     setActiveTabRawMode,
 } from "./workspace_model.js";
 
+const MAX_CLIPBOARD_NOTICE_LABEL_LENGTH = 64;
 const QUICK_SWITCHER_LIMIT = 14;
 
 /**
@@ -172,42 +173,48 @@ function closeQuickSwitcher(runtime) {
  * @returns {Promise<void>}
  */
 async function copyInterlinkToken(runtime, controllers, token) {
-    try {
-        if (runtime.globalObject.navigator?.clipboard?.writeText) {
-            await runtime.globalObject.navigator.clipboard.writeText(token);
-            controllers.save.setNotice(`Copied ${token}.`, "success");
-            return;
-        }
-    } catch {
-        // Fall through to status bar display when clipboard access is unavailable.
+    if (runtime.disposed || typeof token !== "string" || token.length === 0) {
+        return;
+    }
+    const copied = await writeTextToClipboard(runtime, token);
+    if (runtime.disposed) {
+        return;
+    }
+    if (copied) {
+        controllers.save.setNotice(`Copied ${token}.`, "success");
+        return;
     }
     controllers.save.setNotice(`Interlink token: ${token}`);
 }
 
 /**
  * Copies plain text to the system clipboard and posts a concise status notice.
+ * Returns `true` when the clipboard write succeeded.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} text Plain text payload to copy.
  * @param {string} [label] Concise noun phrase describing copied content.
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>}
  */
 async function copyPlainText(runtime, controllers, text, label = "text") {
+    if (runtime.disposed) {
+        return false;
+    }
     const normalized = typeof text === "string" ? text : "";
     if (normalized.length === 0) {
-        return;
+        return false;
     }
-    try {
-        if (runtime.globalObject.navigator?.clipboard?.writeText) {
-            await runtime.globalObject.navigator.clipboard.writeText(normalized);
-            controllers.save.setNotice(`Copied ${label}.`, "success");
-            return;
-        }
-    } catch {
-        controllers.save.setNotice("Clipboard access is unavailable.", "error");
-        return;
+    const safeLabel = normalizeClipboardNoticeLabel(label);
+    const copied = await writeTextToClipboard(runtime, normalized);
+    if (runtime.disposed) {
+        return copied;
+    }
+    if (copied) {
+        controllers.save.setNotice(`Copied ${safeLabel}.`, "success");
+        return true;
     }
     controllers.save.setNotice("Clipboard access is unavailable.", "error");
+    return false;
 }
 
 /**
@@ -277,58 +284,6 @@ async function createFromTemplate(runtime, controllers, templateDetail, paneId) 
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
-}
-
-/**
- * Activates and renders a newly created `.nom` entity in `targetPane`.
- * @param {AppBaseRuntime} runtime Shared workspace runtime.
- * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {import("./workspace_model.js").AppBasePaneRuntime} targetPane Destination viewport pane.
- * @param {EntityDetail} created Created entity detail returned by core.
- * @param {{ focusTitle: boolean }} options Focus preference after creation.
- * @returns {Promise<void>}
- */
-async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created, options) {
-    const { shell, state } = runtime;
-    shell.activateViewport("nom-workspace");
-    openEntityInWorkspace(state.workspace, created.file.entity.id, {
-        blockId: null,
-        paneId: targetPane.paneId,
-    });
-    setActiveTabEditMode(state.workspace, true, targetPane.paneId);
-    setActiveTabRawMode(state.workspace, false, targetPane.paneId);
-
-    targetPane.activeDetail = created;
-    targetPane.activeInvalidNom = null;
-    targetPane.activeNomDiagnostic = null;
-    targetPane.activeLayer2Validation = created.validation ?? null;
-    targetPane.activeRulesetErrors = created.rulesetErrors ?? [];
-    targetPane.activeVaultFile = null;
-    targetPane.rawTextEditor = null;
-    controllers.renderer.disposeActivePluginHost(targetPane.paneId);
-    controllers.save.clearRawValidationTimer(targetPane.paneId);
-    targetPane.draftFile = cloneNomFile(created.file);
-    targetPane.draftTitle = options.focusTitle
-        ? created.title || extractTitleFromRelativePath(created.relativePath)
-        : null;
-    targetPane.inlineOriginFile = cloneNomFile(created.file);
-    targetPane.inlineAutoSaved = false;
-    state.stats = created.stats;
-    targetPane.editMode = true;
-    targetPane.rawMode = false;
-    const firstBlock = created.file.entity.blocks[0] ?? null;
-    targetPane.inlineTarget = options.focusTitle
-        ? { kind: "title" }
-        : firstBlock
-          ? { blockId: firstBlock.id, focusHint: null, kind: "block" }
-          : null;
-    uncollapseAncestorFolders(state, created.relativePath);
-    await controllers.save.refreshCatalogAndStats();
-    controllers.save.refreshStatsBar();
-    controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
-        focusInlineTarget: true,
-        syncRawText: true,
-    });
 }
 
 /**
@@ -459,6 +414,82 @@ async function handleMoveEntitySubmit(runtime, controllers, event, paneId) {
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
+}
+
+/**
+ * Activates and renders a newly created `.nom` entity in `targetPane`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {import("./workspace_model.js").AppBasePaneRuntime} targetPane Destination viewport pane.
+ * @param {EntityDetail} created Created entity detail returned by core.
+ * @param {{ focusTitle: boolean }} options Focus preference after creation.
+ * @returns {Promise<void>}
+ */
+async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created, options) {
+    const { shell, state } = runtime;
+    shell.activateViewport("nom-workspace");
+    openEntityInWorkspace(state.workspace, created.file.entity.id, {
+        blockId: null,
+        paneId: targetPane.paneId,
+    });
+    setActiveTabEditMode(state.workspace, true, targetPane.paneId);
+    setActiveTabRawMode(state.workspace, false, targetPane.paneId);
+
+    targetPane.activeDetail = created;
+    targetPane.activeInvalidNom = null;
+    targetPane.activeNomDiagnostic = null;
+    targetPane.activeLayer2Validation = created.validation ?? null;
+    targetPane.activeRulesetErrors = created.rulesetErrors ?? [];
+    targetPane.activeVaultFile = null;
+    targetPane.rawTextEditor = null;
+    controllers.renderer.disposeActivePluginHost(targetPane.paneId);
+    controllers.save.clearRawValidationTimer(targetPane.paneId);
+    targetPane.draftFile = cloneNomFile(created.file);
+    targetPane.draftTitle = options.focusTitle
+        ? created.title || extractTitleFromRelativePath(created.relativePath)
+        : null;
+    targetPane.inlineOriginFile = cloneNomFile(created.file);
+    targetPane.inlineAutoSaved = false;
+    state.stats = created.stats;
+    targetPane.editMode = true;
+    targetPane.rawMode = false;
+    const firstBlock = created.file.entity.blocks[0] ?? null;
+    targetPane.inlineTarget = options.focusTitle
+        ? { kind: "title" }
+        : firstBlock
+          ? { blockId: firstBlock.id, focusHint: null, kind: "block" }
+          : null;
+    uncollapseAncestorFolders(state, created.relativePath);
+    await controllers.save.refreshCatalogAndStats();
+    controllers.save.refreshStatsBar();
+    controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
+        focusInlineTarget: true,
+        syncRawText: true,
+    });
+}
+
+/**
+ * Sanitizes a clipboard notice noun phrase by stripping ASCII/C1 control characters and bounding length.
+ * @param {unknown} rawLabel Caller-supplied label noun phrase.
+ * @returns {string}
+ */
+function normalizeClipboardNoticeLabel(rawLabel) {
+    if (typeof rawLabel !== "string") {
+        return "text";
+    }
+    let cleaned = "";
+    for (let index = 0; index < rawLabel.length; index += 1) {
+        const code = rawLabel.charCodeAt(index);
+        if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+            continue;
+        }
+        cleaned += rawLabel[index];
+        if (cleaned.length >= MAX_CLIPBOARD_NOTICE_LABEL_LENGTH) {
+            break;
+        }
+    }
+    const trimmed = cleaned.trim();
+    return trimmed.length > 0 ? trimmed : "text";
 }
 
 /**
@@ -968,4 +999,30 @@ function updateQuickSwitcherList(runtime, controllers) {
             });
         }
     );
+}
+
+/**
+ * Writes text to the system clipboard via `shell.copyText` (falling back to Web Clipboard in standalone tests).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} text Verbatim text payload.
+ * @returns {Promise<boolean>}
+ */
+async function writeTextToClipboard(runtime, text) {
+    if (typeof runtime.shell?.copyText === "function") {
+        try {
+            return Boolean(await runtime.shell.copyText(text));
+        } catch {
+            return false;
+        }
+    }
+    const writeText = runtime.globalObject?.navigator?.clipboard?.writeText;
+    if (typeof writeText === "function") {
+        try {
+            await writeText.call(runtime.globalObject.navigator.clipboard, text);
+            return true;
+        } catch {
+            // Fall through and report unavailable clipboard.
+        }
+    }
+    return false;
 }

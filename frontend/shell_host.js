@@ -16,6 +16,7 @@
 import { createContextMenu } from "./context_menu.js";
 import { createPanelResizeController } from "./panel_resize.js";
 import { createShellSettingsController } from "./settings_view.js";
+import { writeClipboardTextWithFallback } from "./shell_clipboard.js";
 import {
     createDefaultWindowState,
     createInitialShellState,
@@ -66,6 +67,18 @@ export function createShellHost(options) {
     const contextMenu = createContextMenu({ documentObject, globalObject });
     const overlayController = createShellOverlayController({ documentObject, globalObject });
     const state = createInitialShellState(documentObject);
+    let disposed = false;
+
+    const copyText = (text) => {
+        if (disposed) {
+            return Promise.resolve(false);
+        }
+        return writeClipboardTextWithFallback(text, {
+            documentObject,
+            globalObject,
+            transport: state.transport,
+        });
+    };
 
     const emit = (eventName, payload) => {
         const listeners = state.eventListeners.get(eventName);
@@ -102,6 +115,9 @@ export function createShellHost(options) {
     };
 
     const setStatus = (message, tone = "info", undoHandler = null) => {
+        if (disposed) {
+            return;
+        }
         if (elements.statusMessage) {
             elements.statusMessage.textContent = String(message ?? "");
         }
@@ -555,6 +571,7 @@ export function createShellHost(options) {
         documentObject,
         elements,
         globalObject,
+        onCopyText: copyText,
         onLanguageChange: (languageCode) => {
             if (typeof state.transport?.setConfigOption === "function") {
                 void state.transport
@@ -652,6 +669,7 @@ export function createShellHost(options) {
         activateViewport: viewportController.activateViewport,
         autoSaveDebounceMs: options.autoSaveDebounceMs,
         contextMenu,
+        copyText,
         disposeViewportPanes: viewportController.disposeViewportPanes,
         documentObject,
         elements,
@@ -837,6 +855,10 @@ export function createShellHost(options) {
             }
         },
         dispose() {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
             if (typeof state.coreEventUnsubscribe === "function") {
                 state.coreEventUnsubscribe();
                 state.coreEventUnsubscribe = null;
@@ -847,13 +869,13 @@ export function createShellHost(options) {
             }
             clearExternalDragHighlight();
             tabsController.dispose();
-            vaultController.closeQuickSwitcher();
-            vaultController.closeVaultManager({ force: true });
+            vaultController.dispose();
             panelResizeController.dispose();
             viewportController.dispose();
             pluginManager.unloadAllPlugins();
             overlayController.dispose();
             contextMenu.dispose();
+            state.transport = null;
             state.eventListeners.clear();
             for (const disposeListener of disposers) {
                 disposeListener();

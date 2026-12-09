@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Native OS file/folder choosers and external application handoff backed by Tauri v2 plugins.
+//! Native OS file/folder choosers, clipboard writes, and external application handoff backed by Tauri v2 plugins.
 //!
 //! # Platform Support
 //!
-//! - **Windows, Linux, and Android:** Directly supported via `tauri-plugin-dialog` (Win32
-//!   `IFileDialog`, Linux XDG Desktop Portal / GTK, Android Storage Access Framework) and
-//!   `tauri-plugin-opener` (Windows `ShellExecute`, Linux XDG Desktop Portal / `xdg-open`, Android
-//!   `Intent.ACTION_VIEW` via `FileProvider`). Upstream `tauri-plugin-dialog` 2.x gates native
-//!   folder selection (`blocking_pick_folder`) behind `#[cfg(desktop)]`; on Android, single-file,
-//!   multi-file, and save choosers plus external opening compile and run natively while
-//!   [`pick_folder`] returns [`IpcError::FolderPickerUnavailable`].
-//! - **iOS:** Architecturally considered through Tauri v2's cross-platform `tauri-plugin-dialog`
-//!   and `tauri-plugin-opener` abstraction (`UIDocumentPickerViewController` /
+//! - **Windows, Linux, and Android:** Directly supported via `tauri-plugin-clipboard-manager`
+//!   (Windows Win32 clipboard, Linux X11/Wayland clipboard, Android `ClipboardManager`),
+//!   `tauri-plugin-dialog` (Win32 `IFileDialog`, Linux XDG Desktop Portal / GTK, Android Storage
+//!   Access Framework), and `tauri-plugin-opener` (Windows `ShellExecute`, Linux XDG Desktop
+//!   Portal / `xdg-open`, Android `Intent.ACTION_VIEW` via `FileProvider`). Upstream
+//!   `tauri-plugin-dialog` 2.x gates native folder selection (`blocking_pick_folder`) behind
+//!   `#[cfg(desktop)]`; on Android, single-file, multi-file, and save choosers, clipboard writes,
+//!   and external opening compile and run natively while [`pick_folder`] returns
+//!   [`IpcError::FolderPickerUnavailable`].
+//! - **iOS:** Architecturally considered through Tauri v2's cross-platform
+//!   `tauri-plugin-clipboard-manager`, `tauri-plugin-dialog`, and `tauri-plugin-opener`
+//!   abstraction (`UIPasteboard`, `UIDocumentPickerViewController`, and
 //!   `UIDocumentInteractionController`, avoiding desktop-only `std::process::Command` shell-outs).
 //!   Not directly supported or tested because no iOS device or toolchain is available for
 //!   verification.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -25,6 +29,7 @@ use stratomicon_library::is_forbidden_control_or_bidi;
 use tauri::AppHandle;
 #[cfg(desktop)]
 use tauri::Manager;
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_plugin_opener::OpenerExt;
 
@@ -35,6 +40,9 @@ use crate::dto::{
 use crate::error::IpcError;
 
 pub use crate::dto::{FilePickerFilterDto, FilePickerOptionsDto, PlatformCapabilitiesDto};
+
+/// Maximum UTF-8 byte length accepted for a single native OS clipboard text write (`1 MiB`).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1_048_576;
 
 /// Maximum byte length accepted for a suggested default file name in native file dialogs.
 pub const MAX_DEFAULT_FILE_NAME_BYTES: usize = 255;
@@ -384,6 +392,47 @@ pub fn save_file(
     Ok(dialog
         .blocking_save_file()
         .and_then(normalize_dialog_file_path))
+}
+
+/// Validates plain text for native OS clipboard writes, enforcing UTF-8 size bounds and rejecting NUL bytes.
+///
+/// Preserves newlines, tabs, quotes, and source-code characters verbatim so code blocks copy cleanly.
+///
+/// # Errors
+///
+/// Returns [`IpcError::ClipboardTextTooLarge`] when `text` exceeds [`MAX_CLIPBOARD_TEXT_BYTES`] or
+/// [`IpcError::InvalidClipboardText`] when `text` contains an embedded NUL byte.
+pub fn validate_clipboard_text(text: &str) -> Result<&str, IpcError> {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err(IpcError::ClipboardTextTooLarge);
+    }
+    if text.as_bytes().contains(&b'\0') {
+        return Err(IpcError::InvalidClipboardText);
+    }
+    Ok(text)
+}
+
+/// Writes validated UTF-8 text to the native operating system clipboard via `tauri-plugin-clipboard-manager`.
+///
+/// MUST be invoked off the main UI thread (for example inside `tauri::async_runtime::spawn_blocking`)
+/// because Android's mobile plugin bridge blocks synchronously on the Android main thread and desktop
+/// OS clipboard backends perform synchronous lock/IPC operations.
+///
+/// # Errors
+///
+/// Returns [`IpcError::ClipboardTextTooLarge`] when `text` exceeds [`MAX_CLIPBOARD_TEXT_BYTES`],
+/// [`IpcError::InvalidClipboardText`] when `text` contains NUL bytes, or
+/// [`IpcError::ClipboardWriteFailed`] when the OS clipboard rejects the write.
+pub fn write_clipboard_text<'a>(
+    app_handle: &AppHandle,
+    text: impl Into<Cow<'a, str>>,
+) -> Result<(), IpcError> {
+    let text = text.into();
+    let _ = validate_clipboard_text(text.as_ref())?;
+    app_handle
+        .clipboard()
+        .write_text(text)
+        .map_err(|_| IpcError::ClipboardWriteFailed)
 }
 
 /// Constructs a sanitized [`FileDialogBuilder`] from frontend options for open and save dialogs.
@@ -932,5 +981,66 @@ mod tests {
         let empty: FilePickerOptionsDto =
             serde_json::from_str("{}").expect("empty object must deserialize with defaults");
         assert_eq!(empty, FilePickerOptionsDto::default());
+    }
+
+    #[test]
+    fn validate_clipboard_text_accepts_verbatim_code_and_rejects_oversized_or_nul() {
+        assert_eq!(validate_clipboard_text("").expect("empty text"), "");
+        let multiline_code =
+            "fn main() {\r\n\tprintln!(\"[[4wElC0mE1a]] \u{200E} Hello, Stratomicon!\");\r\n}\n";
+        assert_eq!(
+            validate_clipboard_text(multiline_code).expect("multiline source code"),
+            multiline_code
+        );
+
+        let below_limit = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES - 1);
+        assert_eq!(
+            validate_clipboard_text(&below_limit).expect("below limit must pass"),
+            below_limit.as_str()
+        );
+        let exact_limit = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES);
+        assert_eq!(
+            validate_clipboard_text(&exact_limit).expect("exact limit must pass"),
+            exact_limit.as_str()
+        );
+        // 2-byte UTF-8 scalar repeating exactly 1 MiB passes; adding one more crosses 1 MiB.
+        let exact_utf8_limit = "é".repeat(MAX_CLIPBOARD_TEXT_BYTES / 2);
+        assert_eq!(exact_utf8_limit.len(), MAX_CLIPBOARD_TEXT_BYTES);
+        assert_eq!(
+            validate_clipboard_text(&exact_utf8_limit).expect("exact multibyte UTF-8 limit"),
+            exact_utf8_limit.as_str()
+        );
+        let over_utf8_limit = format!("{exact_utf8_limit}é");
+        assert_eq!(
+            validate_clipboard_text(&over_utf8_limit)
+                .expect_err("multibyte UTF-8 over 1 MiB must fail")
+                .code(),
+            "clipboard_text_too_large"
+        );
+
+        let over_limit = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
+        assert_eq!(
+            validate_clipboard_text(&over_limit)
+                .expect_err("oversized must fail")
+                .code(),
+            "clipboard_text_too_large"
+        );
+        // Size bound takes precedence over NUL scan to avoid scanning arbitrarily large payloads.
+        let oversized_with_nul = format!("\0{}", "x".repeat(MAX_CLIPBOARD_TEXT_BYTES));
+        assert_eq!(
+            validate_clipboard_text(&oversized_with_nul)
+                .expect_err("oversized payload with NUL must report size limit first")
+                .code(),
+            "clipboard_text_too_large"
+        );
+
+        for invalid in ["\0", "\0leading", "hello\0world", "trailing\0"] {
+            assert_eq!(
+                validate_clipboard_text(invalid)
+                    .expect_err("embedded NUL byte must fail")
+                    .code(),
+                "invalid_clipboard_text"
+            );
+        }
     }
 }

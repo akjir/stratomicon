@@ -1280,6 +1280,7 @@ interface StratomiconTransport {
         rawSource: string,
         relativePath?: string | null
     ) => Promise<RawNomValidation>;
+    writeClipboardText?: (text: string) => Promise<boolean>;
 }
 
 /** Capability-scoped transport proxy exposed to UI plugins and file-handler Web Components. */
@@ -1516,6 +1517,7 @@ interface NomHandlerViewContext {
     block?: NomBlock | null;
     blockIndex?: number;
     blockRule?: BlockRule | null;
+    createIcon?: ((iconName: string, extraClass?: string) => SVGElement) | null;
     detail?: EntityDetail | null;
     diagnostics?: ValidationDiagnostic[];
     editingTarget?: {
@@ -1544,6 +1546,7 @@ interface NomHandlerViewContext {
     onCancelInline?: () => void;
     onCommitInline?: () => void;
     onCommitInlineTags?: (rawTags: string, fromBlur?: boolean) => void;
+    onCopyText?: (text: string, label?: string) => Promise<boolean>;
     onCreateFromTemplate?: (templateDetail: EntityDetail) => Promise<void> | void;
     onDirtyChange?: () => void;
     onInlineFocusOut?: (
@@ -1794,6 +1797,7 @@ interface ShellPluginApi {
     activatePanelView: (side: "left" | "right", viewId: string) => boolean;
     activateViewport: (viewportId: string) => boolean;
     closeSettings: () => void;
+    copyText?: (text: string) => Promise<boolean>;
     createIcon: (iconName: string, extraClass?: string) => SVGElement;
     emit: (eventName: string, payload?: unknown) => void;
     fileViews: Readonly<ShellFileViewsApi>;
@@ -2073,6 +2077,7 @@ interface ShellSettingsController {
 interface ShellVaultController {
     closeQuickSwitcher: () => void;
     closeVaultManager: (closeOptions?: { force?: boolean }) => void;
+    dispose: () => void;
     openQuickSwitcher: () => void;
     openVaultManager: () => void;
     refreshVaults: () => Promise<VaultRegistrySnapshot | null>;
@@ -2087,7 +2092,8 @@ interface ShellVaultController {
 interface ShellPluginManager {
     createShellApiForPlugin: (
         plugin: PluginDescriptor,
-        registrationDisposers?: Set<() => void>
+        registrationDisposers?: Set<() => void>,
+        signal?: AbortSignal | null
     ) => ShellPluginApi;
     loadUiPlugins: (plugins: PluginDescriptor[]) => Promise<void>;
     reconcileUiPlugins: (plugins: PluginDescriptor[]) => Promise<void>;
@@ -2103,6 +2109,7 @@ interface ShellPluginManagerContext {
     activateViewport: (viewportId: string) => boolean;
     autoSaveDebounceMs?: number;
     contextMenu: ContextMenuController;
+    copyText?: (text: string) => Promise<boolean>;
     disposeViewportPanes?: () => void;
     documentObject: Document;
     elements: Record<string, any>;

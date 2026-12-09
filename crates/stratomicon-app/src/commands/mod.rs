@@ -85,6 +85,7 @@ macro_rules! build_tauri_invoke_handler {
             platform_window::window_minimize,
             platform_window::window_start_dragging,
             platform_window::window_toggle_maximize,
+            platform_window::write_clipboard_text,
             plugins::invoke_plugin_command,
             plugins::list_plugins,
             plugins::set_allow_external_plugins,

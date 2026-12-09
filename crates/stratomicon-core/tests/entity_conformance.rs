@@ -188,7 +188,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
     core.configure_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins must load");
 
-    // Verify Schema Introspection exposes app-base's document, template, and 5 core blocks.
+    // Verify Schema Introspection exposes app-base's document, template, and 6 core blocks.
     let registry = core.ruleset_registry();
     assert!(registry.entity_rule("document").is_some());
     assert!(registry.entity_rule("template").is_some());
@@ -199,7 +199,14 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .collect();
     assert_eq!(
         doc_blocks,
-        vec!["callout", "checklist", "heading", "properties", "text"]
+        vec![
+            "callout",
+            "checklist",
+            "code",
+            "heading",
+            "properties",
+            "text"
+        ]
     );
     let tpl_blocks: Vec<&str> = registry
         .block_rules_for_entity("template")
@@ -514,6 +521,205 @@ fn document_and_template_tags_persist_to_nom_and_survive_index_rebuild() {
         .expect("clearing tags must save cleanly");
     assert!(cleared.validation.is_conformant());
     assert!(!cleared.raw_nom.contains("tags "));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+fn sample_code_blocks_request(multiline_snippet: &str) -> CreateEntityRequest {
+    CreateEntityRequest {
+        blocks: vec![
+            BlockNode {
+                children: vec![
+                    BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::QuotedString("C++".into())],
+                        name: "language".into(),
+                        span: None,
+                    }),
+                    BlockMember::Field(FieldNode {
+                        argument_spans: Vec::new(),
+                        arguments: vec![ArgumentToken::QuotedString(multiline_snippet.into())],
+                        name: "body".into(),
+                        span: None,
+                    }),
+                ],
+                directive: "code".into(),
+                id: "cOd1".into(),
+                modified: None,
+                span: None,
+            },
+            BlockNode {
+                children: vec![BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::QuotedString("echo ok".into())],
+                    name: "body".into(),
+                    span: None,
+                })],
+                directive: "code".into(),
+                id: "cOd2".into(),
+                modified: None,
+                span: None,
+            },
+        ],
+        directive: "document".into(),
+        fields: vec![FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::BareWord("0.1.0".into())],
+            name: "doc_spec".into(),
+            span: None,
+        }],
+        relative_path: Some("Code snippets.nom".into()),
+        title: "Code snippets".into(),
+    }
+}
+
+#[test]
+fn code_block_validates_optional_language_verbatim_multiline_roundtrip_and_sqlite_rebuild_parity() {
+    let vault_dir = unique_temp_dir("code-block-parity");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("empty vault must open");
+
+    let multiline_snippet =
+        "int main() {\n\tconst char *msg = \"**bold** \\\\ <script>\";\n\treturn 0;\n}";
+    let created = core
+        .create_entity(&sample_code_blocks_request(multiline_snippet))
+        .expect("document with valid code blocks must create");
+    assert!(
+        created.validation.is_conformant(),
+        "valid code blocks must pass Layer 2 validation: {:?}",
+        created.validation.diagnostics
+    );
+
+    // Rebuild SQLite index and verify exact lossless round-trip and FTS search parity.
+    let _ = core.rebuild_index().expect("rebuild sqlite index");
+    let reloaded = core
+        .get_entity(&created.file.entity.id)
+        .expect("entity with code blocks must reload after rebuild");
+    assert_eq!(reloaded.file.entity.blocks.len(), 2);
+    assert_eq!(reloaded.file.entity.blocks[0].directive, "code");
+    let first_fields: Vec<&FieldNode> = reloaded.file.entity.blocks[0]
+        .children
+        .iter()
+        .filter_map(|member| match member {
+            BlockMember::Field(field) => Some(field),
+            BlockMember::SubBlock(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        first_fields[0].arguments,
+        vec![ArgumentToken::QuotedString("C++".into())]
+    );
+    assert_eq!(
+        first_fields[1].arguments,
+        vec![ArgumentToken::QuotedString(multiline_snippet.into())]
+    );
+    assert_eq!(reloaded.file.entity.blocks[1].children.len(), 1);
+
+    let search_hits = core
+        .list_entities(&EntityFilter {
+            search_query: Some("main()".into()),
+            ..EntityFilter::default()
+        })
+        .expect("FTS search across code body");
+    assert_eq!(search_hits.len(), 1);
+    assert_eq!(search_hits[0].id, created.file.entity.id);
+
+    // Structured write-gate must reject language longer than 64 Unicode scalars.
+    let mut too_long_language = reloaded.file.clone();
+    too_long_language.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::QuotedString("x".repeat(65))],
+        name: "language".into(),
+        span: None,
+    });
+    assert!(matches!(
+        core.save_entity(&too_long_language),
+        Err(CoreError::SchemaValidationFailed { .. })
+    ));
+
+    // Structured write-gate must reject a code block missing required `body`.
+    let mut missing_body = reloaded.file;
+    missing_body.entity.blocks[1].children.clear();
+    assert!(matches!(
+        core.save_entity(&missing_body),
+        Err(CoreError::SchemaValidationFailed { .. })
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn code_block_enforces_unicode_scalar_bounds_crlf_and_layer1_forbidden_scalars() {
+    let vault_dir = unique_temp_dir("code-block-bounds");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.configure_core_plugins_dir(&core_plugins_dir())
+        .expect("core plugins must load");
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("empty vault must open");
+
+    let created = core
+        .create_entity(&sample_code_blocks_request("fn main() {}"))
+        .expect("create initial code block entity");
+
+    // Exact 64 multi-byte UTF-8 scalars (128 bytes) and CRLF code body round-trip cleanly.
+    let mut exact_unicode_lang = created.file;
+    let max_scalars_lang = "é".repeat(64);
+    let crlf_snippet = "line1\r\n\tline2\r\n";
+    exact_unicode_lang.entity.blocks[0].children[0] = BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::QuotedString(max_scalars_lang.clone())],
+        name: "language".into(),
+        span: None,
+    });
+    exact_unicode_lang.entity.blocks[0].children[1] = BlockMember::Field(FieldNode {
+        argument_spans: Vec::new(),
+        arguments: vec![ArgumentToken::QuotedString(crlf_snippet.into())],
+        name: "body".into(),
+        span: None,
+    });
+    let saved_unicode = core
+        .save_entity(&exact_unicode_lang)
+        .expect("64 multi-byte UTF-8 scalars and CRLF body must save");
+    assert!(saved_unicode.validation.is_conformant());
+    let reloaded_unicode = core
+        .get_entity(&saved_unicode.file.entity.id)
+        .expect("reload CRLF code block");
+    let reloaded_fields: Vec<&FieldNode> = reloaded_unicode.file.entity.blocks[0]
+        .children
+        .iter()
+        .filter_map(|member| match member {
+            BlockMember::Field(field) => Some(field),
+            BlockMember::SubBlock(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        reloaded_fields[0].arguments,
+        vec![ArgumentToken::QuotedString(max_scalars_lang)]
+    );
+    assert_eq!(
+        reloaded_fields[1].arguments,
+        vec![ArgumentToken::QuotedString(crlf_snippet.into())]
+    );
+
+    // Layer 1 serializer rejects forbidden control/BOM scalars in code.body.
+    for forbidden in ["bad\0nul", "ansi\x1b[31m", "\u{FEFF}bom"] {
+        let mut forbidden_body = reloaded_unicode.file.clone();
+        forbidden_body.entity.blocks[1].children[0] = BlockMember::Field(FieldNode {
+            argument_spans: Vec::new(),
+            arguments: vec![ArgumentToken::QuotedString(forbidden.into())],
+            name: "body".into(),
+            span: None,
+        });
+        assert!(
+            core.save_entity(&forbidden_body).is_err(),
+            "forbidden NOM scalar must be rejected in code.body"
+        );
+    }
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

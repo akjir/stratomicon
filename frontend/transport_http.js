@@ -5,6 +5,7 @@
  * HTTP and SSE frontend-to-core transport adapter for embedded or standalone `stratomicon-server`.
  */
 
+import { validateClipboardText } from "./shell_clipboard.js";
 import {
     TransportError,
     dispatchTransportCall,
@@ -578,6 +579,13 @@ export function createHttpTransport(configuration) {
                 relativePath,
             });
             return normalizeRawNomValidation(payload, "http");
+        },
+        async writeClipboardText(text) {
+            const validation = validateClipboardText(text);
+            if (!validation.ok) {
+                throw new TransportError(validation.code, validation.message, "http");
+            }
+            return false;
         },
     };
 

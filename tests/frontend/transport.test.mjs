@@ -2982,3 +2982,49 @@ test("Transport adapters enforce parity for trimMemory and keep it blocked from 
         (error) => error instanceof TransportError && error.code === "invalid_response"
     );
 });
+
+test("Transport adapters enforce parity for writeClipboardText and keep it blocked from plugin call()", async () => {
+    const writtenPayloads = [];
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, payload) {
+                if (command === "write_clipboard_text") {
+                    writtenPayloads.push(payload);
+                    return null;
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init = {}) {
+            throw new Error(`Unexpected HTTP call: ${init.method} ${url}`);
+        },
+    });
+
+    assert.equal(await tauriAdapter.writeClipboardText("fn main() {}\n"), true);
+    assert.deepEqual(writtenPayloads, [{ text: "fn main() {}\n" }]);
+    assert.equal(await httpAdapter.writeClipboardText("fn main() {}\n"), false);
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        await assert.rejects(
+            () => adapter.writeClipboardText(/** @type {any} */ (42)),
+            (error) => error instanceof TransportError && error.code === "invalid_clipboard_text"
+        );
+        await assert.rejects(
+            () => adapter.writeClipboardText("bad\0nul"),
+            (error) => error instanceof TransportError && error.code === "invalid_clipboard_text"
+        );
+        await assert.rejects(
+            () => adapter.writeClipboardText("x".repeat(1_048_577)),
+            (error) => error instanceof TransportError && error.code === "clipboard_text_too_large"
+        );
+        await assert.rejects(
+            () => adapter.call("write_clipboard_text", { text: "blocked" }),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+    }
+    assert.equal(writtenPayloads.length, 1, "Invalid clipboard payloads must fail before Tauri IPC");
+});

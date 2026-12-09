@@ -106,6 +106,27 @@ impl CoreBridge {
         Ok(LogRecordResponseDto { recorded })
     }
 
+    /// Records a structured host, transport, or UI diagnostic event lazily with zero field or
+    /// string allocations when logging is disabled or filtered below the active threshold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn log_event_lazy<F>(
+        &self,
+        level: LogLevel,
+        subsystem: LogSubsystem,
+        event: &str,
+        message: Option<&str>,
+        build_fields: F,
+    ) -> Result<bool, CoreBridgeError>
+    where
+        F: FnOnce(&mut BTreeMap<String, String>),
+    {
+        let mut core = self.lock_core()?;
+        Ok(core.log_event_lazy(level, subsystem, event, message, build_fields))
+    }
+
     /// Clears diagnostic logs on behalf of a verified Core plugin holding `log:manage`.
     ///
     /// # Errors

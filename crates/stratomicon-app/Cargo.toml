@@ -23,6 +23,7 @@ stratomicon-core.workspace = true
 stratomicon-library.workspace = true
 stratomicon-protocol.workspace = true
 tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 

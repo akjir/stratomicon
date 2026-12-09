@@ -16,7 +16,7 @@ const CORE_SUBSYSTEMS = Object.freeze([
     "TRANSPORT",
     "UI",
 ]);
-
+const DEFAULT_VIRTUAL_VIEWPORT_PX = 600;
 const LEVEL_RANK = new Map([
     ["debug", 0],
     ["info", 1],
@@ -24,13 +24,8 @@ const LEVEL_RANK = new Map([
     ["error", 3],
     ["crash", 4],
 ]);
-
-const DEFAULT_VIRTUAL_VIEWPORT_PX = 600;
 const LOG_ROW_STRIDE_PX = 24;
 const SCROLL_END_PROXIMITY_PX = 24;
-const VIRTUAL_OVERSCAN_ROWS = 16;
-const VIRTUAL_WINDOW_THRESHOLD = 80;
-
 const VIEWER_LEVEL_OPTIONS = Object.freeze([
     ["debug", "Debug"],
     ["info", "Info"],
@@ -38,6 +33,8 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
     ["error", "Error"],
     ["crash", "Crash"],
 ]);
+const VIRTUAL_OVERSCAN_ROWS = 16;
+const VIRTUAL_WINDOW_THRESHOLD = 80;
 
 /**
  * @typedef {{
@@ -448,6 +445,7 @@ function bindViewerToolbarListeners(disposers, elements, viewerState, options) {
         void copyTextToClipboard(
             options.globalObject,
             options.shell,
+            viewerState,
             text,
             "Copied filtered diagnostic logs to clipboard."
         );
@@ -459,6 +457,7 @@ function bindViewerToolbarListeners(disposers, elements, viewerState, options) {
         void copyTextToClipboard(
             options.globalObject,
             options.shell,
+            viewerState,
             text,
             "Copied complete diagnostic logs to clipboard."
         );
@@ -537,6 +536,18 @@ function buildFilterControlsColumn(documentObject) {
 
     leftColumn.append(levelLabel, levelSelect, searchLabel, searchInput);
     return { leftColumn, levelSelect, searchInput };
+}
+
+/**
+ * Computes a deterministic signature for filter pill state so redundant DOM rebuilds are skipped.
+ * @param {LogViewerState} viewerState Active viewer filter state.
+ * @param {Array<string>} sortedPlugins Sorted known plugin identifiers.
+ * @returns {string}
+ */
+function buildFilterPillsSignature(viewerState, sortedPlugins) {
+    const subsystems = [...viewerState.selectedSubsystems].sort().join(",");
+    const plugins = [...viewerState.selectedPlugins].sort().join(",");
+    return `${subsystems}|${sortedPlugins.join(",")}|${plugins}`;
 }
 
 /**
@@ -723,23 +734,51 @@ function collectFilteredLines(viewerState, snapshot) {
 }
 
 /**
- * Copies diagnostic log text to the browser clipboard and updates shell status.
+ * Copies diagnostic log text to the system clipboard and updates shell status when still mounted.
  * @param {StratomiconGlobalObject} globalObject Host window/global scope.
  * @param {ShellPluginApi} shell Host shell API.
+ * @param {LogViewerState} viewerState Active viewer lifecycle state.
  * @param {string} text Formatted log text to copy.
  * @param {string} successMessage Status message shown after copying.
  */
-async function copyTextToClipboard(globalObject, shell, text, successMessage) {
+async function copyTextToClipboard(globalObject, shell, viewerState, text, successMessage) {
+    if (!viewerState.viewportMounted) {
+        return;
+    }
+    if (typeof text !== "string" || text.length === 0) {
+        shell.setStatus("No diagnostic log entries to copy.", "info");
+        return;
+    }
+    if (typeof shell?.copyText === "function") {
+        let copied = false;
+        try {
+            copied = Boolean(await shell.copyText(text));
+        } catch {
+            copied = false;
+        }
+        if (!viewerState.viewportMounted) {
+            return;
+        }
+        shell.setStatus(
+            copied ? successMessage : "Could not copy diagnostic logs to clipboard.",
+            copied ? "success" : "warn"
+        );
+        return;
+    }
     const clipboard = globalObject?.navigator?.clipboard;
     if (!clipboard || typeof clipboard.writeText !== "function") {
-        shell.setStatus("Clipboard API is unavailable in this environment.", "warn");
+        shell.setStatus("Could not copy diagnostic logs to clipboard.", "warn");
         return;
     }
     try {
         await clipboard.writeText(text);
-        shell.setStatus(successMessage, "success");
+        if (viewerState.viewportMounted) {
+            shell.setStatus(successMessage, "success");
+        }
     } catch (error) {
-        shell.setStatus(formatLogError(error), "error");
+        if (viewerState.viewportMounted) {
+            shell.setStatus(formatLogError(error), "error");
+        }
     }
 }
 
@@ -862,18 +901,6 @@ function renderFilterPills(documentObject, elements, viewerState, render) {
             render();
         }
     );
-}
-
-/**
- * Computes a deterministic signature for filter pill state so redundant DOM rebuilds are skipped.
- * @param {LogViewerState} viewerState Active viewer filter state.
- * @param {Array<string>} sortedPlugins Sorted known plugin identifiers.
- * @returns {string}
- */
-function buildFilterPillsSignature(viewerState, sortedPlugins) {
-    const subsystems = [...viewerState.selectedSubsystems].sort().join(",");
-    const plugins = [...viewerState.selectedPlugins].sort().join(",");
-    return `${subsystems}|${sortedPlugins.join(",")}|${plugins}`;
 }
 
 /**

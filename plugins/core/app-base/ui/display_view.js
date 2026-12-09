@@ -8,12 +8,14 @@
  */
 
 import { buildBlockReorderHandle } from "./block_drag.js";
+import { preventMouseDownFocusLoss } from "./block_ui_helpers.js";
 import {
     MAX_HEADING_LEVEL,
     MIN_HEADING_LEVEL,
     computeHeadingNumbers,
     extractTitleFromRelativePath,
 } from "./editor_model.js";
+import { hasSelectedText } from "./inline.js";
 import {
     findBlockRule,
     findEntityRule,
@@ -41,7 +43,7 @@ import {
  * @param {{ blocksContainer: HTMLElement, headerMetaContainer?: HTMLElement | null, titleContainer: HTMLElement, validationContainer?: HTMLElement | null }} containers Display DOM targets.
  * @param {EntityDetail} detail Persisted `.nom` entity detail payload from core.
  * @param {NomFile} draftFile Mutable working draft `.nom` file AST.
- * @param {{ activeSchema?: ActiveSchema | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, readOnly?: boolean, vaultEpoch?: number | null }} viewState Active display UI state.
+ * @param {{ activeSchema?: ActiveSchema | null, createIcon?: ShellPluginApi["createIcon"] | null, draftTitle?: string | null, editingTarget: AppBaseInlineTarget | null, globalObject?: StratomiconGlobalObject | null, highlightedBlockId: string | null, isStale?: () => boolean, nomViews?: Readonly<ShellNomViewsApi> | null, readOnly?: boolean, vaultEpoch?: number | null }} viewState Active display UI state.
  * @param {Map<string, EntitySummary>} entityLookup Indexed entity lookup map.
  * @param {AppBaseDisplayCallbacks} callbacks Interactive inline-edit and persistence callbacks.
  * @returns {{ dispose: () => void, focusTarget: HTMLElement | null, ready: Promise<HTMLElement | null> }}
@@ -337,7 +339,7 @@ function buildInlineEditorFooter(documentObject, blockDirective, callbacks) {
     doneButton.className = "btn btn-xs btn-primary";
     doneButton.textContent = "Done";
     doneButton.title =
-        blockDirective === "text" || blockDirective === "callout"
+        blockDirective === "text" || blockDirective === "callout" || blockDirective === "code"
             ? "Done (Ctrl+Enter)"
             : "Done (Enter)";
     preventMouseDownFocusLoss(doneButton);
@@ -449,6 +451,9 @@ async function mountDisplayBlockCard(parameters) {
     } else {
         if (!readOnly) {
             card.addEventListener("click", () => {
+                if (hasSelectedText(documentObject, viewState.globalObject ?? null)) {
+                    return;
+                }
                 callbacks.onStartInlineBlock(block.id, null);
             });
         }
@@ -466,6 +471,7 @@ async function mountDisplayBlockCard(parameters) {
         block,
         blockIndex,
         blockRule: findBlockRule(viewState.activeSchema, activeEntity.directive, block.directive),
+        createIcon: viewState.createIcon ?? null,
         detail,
         diagnostics: blockDiagnostics,
         entities: Array.from(entityLookup.values()),
@@ -478,6 +484,7 @@ async function mountDisplayBlockCard(parameters) {
         onApplyFormat: callbacks.onApplyFormat,
         onCancelInline: callbacks.onCancelInline,
         onCommitInline: callbacks.onCommitInline,
+        onCopyText: callbacks.onCopyText,
         onDirtyChange: callbacks.onDirtyChange,
         onMutateBlock: (updatedBlock) => callbacks.onMutateBlock(blockIndex, updatedBlock),
         onNavigateEntity: callbacks.onNavigateLink,
@@ -611,16 +618,6 @@ function createBlockCardShell(
         );
     }
     return card;
-}
-
-/**
- * Prevents a button mousedown from blurring an active inline editor input before click runs.
- * @param {HTMLElement} element Button element.
- */
-function preventMouseDownFocusLoss(element) {
-    element.addEventListener("mousedown", (event) => {
-        event.preventDefault();
-    });
 }
 
 /**

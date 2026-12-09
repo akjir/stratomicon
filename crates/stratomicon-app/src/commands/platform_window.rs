@@ -3,12 +3,14 @@
 
 //! Native platform capabilities, OS file dialogs, external handoff, and desktop window IPC commands.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 #[cfg(test)]
 use serde_json::Value as JsonValue;
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{ConfigScope, ConfigValue};
+use stratomicon_core::{LogLevel, LogSubsystem};
 #[cfg(not(target_os = "android"))]
 use tauri::Manager;
 use tauri::{AppHandle, State, WebviewWindow};
@@ -282,6 +284,26 @@ pub(crate) fn window_toggle_maximize(
     build_window_state(&window, state.inner())
 }
 
+/// Handles the `write_clipboard_text` IPC command writing bounded UTF-8 text to the native OS clipboard.
+#[tauri::command]
+pub(crate) async fn write_clipboard_text(
+    text: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), IpcError> {
+    let byte_len = text.len();
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = platform_os::write_clipboard_text(&app_handle, text);
+        record_clipboard_write_log(&app_state, byte_len, &outcome);
+        outcome
+    })
+    .await
+    .map_err(|_| IpcError::ClipboardWriteFailed)??;
+    commands::log_debug("transport", "Handled write_clipboard_text IPC request.");
+    Ok(())
+}
+
 /// Builds a [`WindowStateDto`] reflecting live desktop window decorations and maximize state.
 fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDto {
     #[cfg(not(target_os = "android"))]
@@ -318,31 +340,127 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
     }
 }
 
-/// Emits a structured `TRANSPORT` diagnostic log entry for external open or explorer operations.
-fn record_external_open_log(state: &AppState, event: &str, outcome: &Result<(), IpcError>) {
-    let mut fields = BTreeMap::new();
-    fields.insert(
-        "platform".to_owned(),
-        platform_os::current_platform_capabilities()
-            .platform()
-            .to_owned(),
-    );
-    match outcome {
-        Ok(()) => {
-            fields.insert("outcome".to_owned(), "ok".to_owned());
-            let _ = state
-                .core()
-                .log_event("info", "transport", event, &fields, None);
-        }
-        Err(error) => {
-            fields.insert("outcome".to_owned(), error.code().to_owned());
-            let _ = state.core().log_event(
-                "warn",
-                "transport",
-                event,
-                &fields,
-                Some(error.public_message()),
+/// Emits a structured `TRANSPORT` diagnostic log entry for native clipboard writes without logging content.
+///
+/// Allocates zero field maps or strings when diagnostic logging is disabled or below the active threshold.
+fn record_clipboard_write_log(state: &AppState, byte_len: usize, outcome: &Result<(), IpcError>) {
+    let (level, outcome_code, message) = match outcome {
+        Ok(()) => (LogLevel::Debug, "ok", None),
+        Err(error) => (LogLevel::Warn, error.code(), Some(error.public_message())),
+    };
+    let _ = state.core().log_event_lazy(
+        level,
+        LogSubsystem::Transport,
+        "transport.write_clipboard_text",
+        message,
+        |fields| {
+            fields.insert("bytes".to_owned(), byte_len.to_string());
+            fields.insert(
+                "platform".to_owned(),
+                platform_os::current_platform_capabilities()
+                    .platform()
+                    .to_owned(),
             );
-        }
+            fields.insert("outcome".to_owned(), outcome_code.to_owned());
+        },
+    );
+}
+
+/// Emits a structured `TRANSPORT` diagnostic log entry for external open or explorer operations.
+///
+/// Allocates zero field maps or strings when diagnostic logging is disabled or below the active threshold.
+fn record_external_open_log(state: &AppState, event: &str, outcome: &Result<(), IpcError>) {
+    let (level, outcome_code, message) = match outcome {
+        Ok(()) => (LogLevel::Info, "ok", None),
+        Err(error) => (LogLevel::Warn, error.code(), Some(error.public_message())),
+    };
+    let _ = state
+        .core()
+        .log_event_lazy(level, LogSubsystem::Transport, event, message, |fields| {
+            fields.insert(
+                "platform".to_owned(),
+                platform_os::current_platform_capabilities()
+                    .platform()
+                    .to_owned(),
+            );
+            fields.insert("outcome".to_owned(), outcome_code.to_owned());
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use stratomicon_core::RuntimeMode;
+    use stratomicon_protocol::ConfigScopeDto;
+
+    use super::*;
+
+    #[test]
+    fn record_clipboard_write_log_honors_levels_and_omits_clipboard_content() {
+        let state = AppState::new(RuntimeMode::LocalVault);
+
+        // Disabled by default -> zero clipboard lines recorded.
+        record_clipboard_write_log(&state, 42, &Ok(()));
+        record_clipboard_write_log(&state, 99, &Err(IpcError::ClipboardTextTooLarge));
+        let disabled = state.core().get_logs().expect("get logs");
+        assert!(disabled
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("transport.write_clipboard_text")));
+
+        // Enable at default `info` level: debug `Ok(())` suppressed, warn errors recorded.
+        let logging_scope = ConfigScopeDto {
+            kind: "module".to_owned(),
+            name: "logging".to_owned(),
+        };
+        let _ = state
+            .core()
+            .set_config_option(logging_scope.clone(), "enabled", &JsonValue::Bool(true))
+            .expect("enable logging");
+        let _ = state
+            .core()
+            .set_config_option(
+                logging_scope.clone(),
+                "level",
+                &JsonValue::String("info".into()),
+            )
+            .expect("set info level");
+
+        record_clipboard_write_log(&state, 18, &Ok(()));
+        record_clipboard_write_log(&state, 1_048_577, &Err(IpcError::ClipboardTextTooLarge));
+        record_clipboard_write_log(&state, 12, &Err(IpcError::InvalidClipboardText));
+
+        let info_logs = state.core().get_logs().expect("get info logs");
+        let clipboard_lines: Vec<_> = info_logs
+            .lines
+            .iter()
+            .filter(|line| line.text.contains("transport.write_clipboard_text"))
+            .collect();
+        assert_eq!(clipboard_lines.len(), 2);
+        assert_eq!(clipboard_lines[0].level, Some("warn"));
+        assert!(clipboard_lines[0]
+            .text
+            .contains("outcome=clipboard_text_too_large"));
+        assert!(clipboard_lines[0].text.contains("bytes=1048577"));
+        assert!(clipboard_lines[1]
+            .text
+            .contains("outcome=invalid_clipboard_text"));
+
+        // Lower threshold to `debug`: `Ok(())` entries are recorded with metadata only.
+        let _ = state
+            .core()
+            .set_config_option(logging_scope, "level", &JsonValue::String("debug".into()))
+            .expect("set debug level");
+        record_clipboard_write_log(&state, 64, &Ok(()));
+
+        let debug_logs = state.core().get_logs().expect("get debug logs");
+        let ok_line = debug_logs
+            .lines
+            .iter()
+            .rfind(|line| line.text.contains("transport.write_clipboard_text"))
+            .expect("debug ok line must be recorded");
+        assert_eq!(ok_line.level, Some("debug"));
+        assert_eq!(ok_line.source_label.as_deref(), Some("TRANSPORT"));
+        assert!(ok_line.text.contains("bytes=64"));
+        assert!(ok_line.text.contains("outcome=ok"));
     }
 }

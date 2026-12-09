@@ -71,6 +71,7 @@ function buildDisplayWorkspaceCallbacks(runtime, controllers, pane, detail) {
                 `[[${detail.file.entity.id}:${blockId}]]`
             );
         },
+        onCopyText: (text, label = "text") => controllers.explorer.copyPlainText(text, label),
         onCreateFromTemplate: (templateDetail) => {
             void controllers.explorer.createFromTemplate(templateDetail, paneId);
         },
@@ -395,6 +396,10 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
             pane.draftFile,
             {
                 activeSchema: state.activeSchema,
+                createIcon:
+                    typeof runtime.shell.createIcon === "function"
+                        ? runtime.shell.createIcon
+                        : null,
                 draftTitle: pane.draftTitle,
                 editingTarget: pane.editMode ? pane.inlineTarget : null,
                 globalObject: runtime.globalObject,

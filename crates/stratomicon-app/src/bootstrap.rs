@@ -450,6 +450,16 @@ mod tests {
         names.sort_unstable();
 
         assert_eq!(names, vec!["android", "linux", "windows"]);
+
+        let permissions = capability["permissions"]
+            .as_array()
+            .expect("default capability must declare permissions");
+        assert!(
+            !permissions.iter().any(|entry| entry
+                .as_str()
+                .is_some_and(|perm| perm.starts_with("clipboard-manager:"))),
+            "default capability must never grant raw WebView clipboard-manager permissions"
+        );
     }
 
     #[test]
@@ -544,6 +554,12 @@ mod tests {
         assert!(perm_names.contains(&"core:window:allow-minimize"));
         assert!(perm_names.contains(&"core:window:allow-toggle-maximize"));
         assert!(perm_names.contains(&"core:window:allow-close"));
+        assert!(
+            !perm_names
+                .iter()
+                .any(|perm| perm.starts_with("clipboard-manager:")),
+            "desktop capability must never grant raw WebView clipboard-manager permissions"
+        );
     }
 
     #[test]

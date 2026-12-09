@@ -1837,6 +1837,53 @@ plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
         .is_empty());
 }
 
+fn assert_app_base_default_handlers(registry: &PluginRegistry) {
+    assert_eq!(
+        registry.resolve_entity_handler("document").map(|handler| (
+            handler.plugin_id,
+            handler.tag_name,
+            handler.ui_entry
+        )),
+        Some((
+            "app-base".to_owned(),
+            "stratomicon-document-view".to_owned(),
+            "ui/app-base.js".to_owned(),
+        ))
+    );
+    assert_eq!(
+        registry
+            .resolve_block_handler("document", "text")
+            .map(|handler| (handler.plugin_id, handler.tag_name, handler.explicit_match)),
+        Some((
+            "app-base".to_owned(),
+            "stratomicon-text-block".to_owned(),
+            true,
+        ))
+    );
+    assert_eq!(
+        registry
+            .resolve_block_handler("template", "callout")
+            .map(|handler| handler.tag_name),
+        Some("stratomicon-callout-block".to_owned())
+    );
+    assert_eq!(
+        registry
+            .resolve_block_handler("document", "code")
+            .map(|handler| (handler.plugin_id, handler.tag_name, handler.explicit_match)),
+        Some((
+            "app-base".to_owned(),
+            "stratomicon-code-block".to_owned(),
+            true,
+        ))
+    );
+    assert_eq!(
+        registry
+            .resolve_block_handler("template", "code")
+            .map(|handler| handler.tag_name),
+        Some("stratomicon-code-block".to_owned())
+    );
+}
+
 #[test]
 fn strat_plugin_0_3_0_resolves_entity_and_block_handlers_and_core_seeds_deterministically() {
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
@@ -1844,24 +1891,7 @@ fn strat_plugin_0_3_0_resolves_entity_and_block_handlers_and_core_seeds_determin
         .load_core_plugins_dir(&core_plugins_dir())
         .expect("bundled core plugins must load under plugin_spec 0.3.0");
 
-    let doc_handler = registry
-        .resolve_entity_handler("document")
-        .expect("app-base must resolve document entity_handler");
-    assert_eq!(doc_handler.plugin_id, "app-base");
-    assert_eq!(doc_handler.tag_name, "stratomicon-document-view");
-    assert_eq!(doc_handler.ui_entry, "ui/app-base.js");
-
-    let text_handler = registry
-        .resolve_block_handler("document", "text")
-        .expect("app-base must resolve text block_handler on document");
-    assert_eq!(text_handler.plugin_id, "app-base");
-    assert_eq!(text_handler.tag_name, "stratomicon-text-block");
-    assert!(text_handler.explicit_match);
-
-    let tpl_callout = registry
-        .resolve_block_handler("template", "callout")
-        .expect("app-base must resolve callout block_handler on template");
-    assert_eq!(tpl_callout.tag_name, "stratomicon-callout-block");
+    assert_app_base_default_handlers(&registry);
 
     let core_seeds = registry
         .read_active_core_vault_seeds()

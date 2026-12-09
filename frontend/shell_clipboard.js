@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Unified App Shell clipboard writer and payload validator with deterministic native-to-Web fallback:
+ * Tauri IPC (`write_clipboard_text`) -> `navigator.clipboard.writeText` -> `document.execCommand("copy")`.
+ */
+
+export const MAX_CLIPBOARD_TEXT_BYTES = 1_048_576;
+
+const NON_FALLBACK_CLIPBOARD_ERRORS = new Set([
+    "clipboard_text_too_large",
+    "invalid_clipboard_text",
+]);
+const TEXT_ENCODER = new TextEncoder();
+
+/**
+ * Validates a clipboard text payload against type, NUL-byte, and `1 MiB` UTF-8 byte limits
+ * matching `stratomicon-app`'s `validate_clipboard_text` contract.
+ * @param {unknown} text Candidate clipboard payload.
+ * @returns {{ code: "clipboard_text_too_large" | "invalid_clipboard_text" | null, message: string | null, ok: boolean }}
+ */
+export function validateClipboardText(text) {
+    if (typeof text !== "string") {
+        return {
+            code: "invalid_clipboard_text",
+            message: "Clipboard text must be a string.",
+            ok: false,
+        };
+    }
+    if (text.length > MAX_CLIPBOARD_TEXT_BYTES) {
+        return {
+            code: "clipboard_text_too_large",
+            message: "Clipboard text exceeds the maximum allowed size.",
+            ok: false,
+        };
+    }
+    if (
+        text.length * 3 > MAX_CLIPBOARD_TEXT_BYTES &&
+        TEXT_ENCODER.encode(text).byteLength > MAX_CLIPBOARD_TEXT_BYTES
+    ) {
+        return {
+            code: "clipboard_text_too_large",
+            message: "Clipboard text exceeds the maximum allowed size.",
+            ok: false,
+        };
+    }
+    if (text.includes("\0")) {
+        return {
+            code: "invalid_clipboard_text",
+            message: "Clipboard text contains unsupported NUL characters.",
+            ok: false,
+        };
+    }
+    return { code: null, message: null, ok: true };
+}
+
+/**
+ * Copies plain text to the system clipboard using the active transport and WebView fallbacks.
+ * Returns `true` when any clipboard backend confirms the write, or `false` when rejected or unavailable.
+ * @param {string} text Plain text payload to copy verbatim.
+ * @param {{ documentObject?: Document | null, globalObject?: StratomiconGlobalObject | null, transport?: StratomiconTransport | null } | null} [options] Host environment handles.
+ * @returns {Promise<boolean>}
+ */
+export async function writeClipboardTextWithFallback(text, options = {}) {
+    if (!validateClipboardText(text).ok) {
+        return false;
+    }
+
+    const transport = options?.transport ?? null;
+    const hasNativeClipboard =
+        transport !== null &&
+        transport.kind !== "http" &&
+        typeof transport.writeClipboardText === "function";
+    if (hasNativeClipboard) {
+        try {
+            const wroteNative = await transport.writeClipboardText(text);
+            if (wroteNative === true) {
+                return true;
+            }
+        } catch (error) {
+            if (NON_FALLBACK_CLIPBOARD_ERRORS.has(/** @type {{ code?: string } | null} */ (error)?.code ?? "")) {
+                return false;
+            }
+            // Fall through to Web clipboard APIs when native OS clipboard fails.
+        }
+    }
+
+    const globalObject = options?.globalObject ?? null;
+    const webClipboard = globalObject?.navigator?.clipboard;
+    if (webClipboard && typeof webClipboard.writeText === "function") {
+        try {
+            await webClipboard.writeText(text);
+            return true;
+        } catch {
+            // Fall through to legacy DOM copy when Async Clipboard is blocked.
+        }
+    }
+
+    return copyViaLegacyExecCommand(options?.documentObject ?? null, text);
+}
+
+/**
+ * Captures cloned ranges from the active document selection so legacy copy restores user highlights.
+ * @param {Document} documentObject Target DOM document.
+ * @returns {Array<Range> | null}
+ */
+function captureSelectionRanges(documentObject) {
+    if (typeof documentObject.getSelection !== "function") {
+        return null;
+    }
+    try {
+        const selection = documentObject.getSelection();
+        if (!selection || !Number.isFinite(selection.rangeCount) || selection.rangeCount <= 0) {
+            return null;
+        }
+        /** @type {Array<Range>} */
+        const ranges = [];
+        for (let index = 0; index < selection.rangeCount; index += 1) {
+            const range = selection.getRangeAt(index);
+            if (range && typeof range.cloneRange === "function") {
+                ranges.push(range.cloneRange());
+            }
+        }
+        return ranges;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Attempts a synchronous viewport-safe `<textarea>` selection and `document.execCommand("copy")`,
+ * always detaching the temporary element and restoring prior selection and focus.
+ * @param {Document | null} documentObject Target DOM document.
+ * @param {string} text Verbatim plain text payload.
+ * @returns {boolean}
+ */
+function copyViaLegacyExecCommand(documentObject, text) {
+    if (
+        !documentObject ||
+        typeof documentObject.createElement !== "function" ||
+        typeof documentObject.execCommand !== "function" ||
+        !documentObject.body ||
+        typeof documentObject.body.appendChild !== "function"
+    ) {
+        return false;
+    }
+
+    const previousActive = /** @type {HTMLElement | null} */ (documentObject.activeElement ?? null);
+    const savedRanges = captureSelectionRanges(documentObject);
+    /** @type {HTMLTextAreaElement | null} */
+    let textarea = null;
+    try {
+        textarea = createHiddenCopyTextarea(documentObject, text);
+        documentObject.body.appendChild(textarea);
+        if (typeof textarea.focus === "function") {
+            textarea.focus({ preventScroll: true });
+        }
+        if (typeof textarea.select === "function") {
+            textarea.select();
+        }
+        if (typeof textarea.setSelectionRange === "function") {
+            textarea.setSelectionRange(0, text.length);
+        }
+        return Boolean(documentObject.execCommand("copy"));
+    } catch {
+        return false;
+    } finally {
+        detachElementSafely(textarea);
+        restoreSelectionRanges(documentObject, savedRanges);
+        restoreFocusSafely(previousActive);
+    }
+}
+
+/**
+ * Creates a visually hidden, viewport-safe read-only `<textarea>` that avoids scroll jumps and mobile zoom.
+ * @param {Document} documentObject Target DOM document.
+ * @param {string} text Verbatim plain text payload.
+ * @returns {HTMLTextAreaElement}
+ */
+function createHiddenCopyTextarea(documentObject, text) {
+    const textarea = documentObject.createElement("textarea");
+    textarea.value = text;
+    textarea.readOnly = true;
+    textarea.tabIndex = -1;
+    if (typeof textarea.setAttribute === "function") {
+        textarea.setAttribute("aria-hidden", "true");
+    }
+    if (textarea.style) {
+        textarea.style.position = "fixed";
+        textarea.style.left = "0";
+        textarea.style.top = "0";
+        textarea.style.width = "1px";
+        textarea.style.height = "1px";
+        textarea.style.padding = "0";
+        textarea.style.border = "0";
+        textarea.style.fontSize = "16px";
+        textarea.style.opacity = "0";
+        textarea.style.pointerEvents = "none";
+    }
+    return textarea;
+}
+
+/**
+ * Safely detaches a temporary DOM node when mounted.
+ * @param {HTMLElement | null} element Temporary DOM element.
+ */
+function detachElementSafely(element) {
+    if (!element) {
+        return;
+    }
+    try {
+        if (typeof element.remove === "function") {
+            element.remove();
+        } else if (element.parentNode && typeof element.parentNode.removeChild === "function") {
+            element.parentNode.removeChild(element);
+        }
+    } catch {
+        // Ignore teardown failures on detached mock nodes.
+    }
+}
+
+/**
+ * Restores keyboard focus to `previousElement` when still connected without scrolling the viewport.
+ * @param {HTMLElement | null} previousElement Element that held focus before copy.
+ */
+function restoreFocusSafely(previousElement) {
+    if (
+        previousElement &&
+        previousElement.isConnected !== false &&
+        typeof previousElement.focus === "function"
+    ) {
+        try {
+            previousElement.focus({ preventScroll: true });
+        } catch {
+            // Ignore focus restoration errors on detached or non-focusable nodes.
+        }
+    }
+}
+
+/**
+ * Restores previously captured document selection ranges after legacy `<textarea>` copy.
+ * @param {Document} documentObject Target DOM document.
+ * @param {Array<Range> | null} savedRanges Cloned ranges captured before copy.
+ */
+function restoreSelectionRanges(documentObject, savedRanges) {
+    if (!savedRanges || typeof documentObject.getSelection !== "function") {
+        return;
+    }
+    try {
+        const selection = documentObject.getSelection();
+        if (
+            !selection ||
+            typeof selection.removeAllRanges !== "function" ||
+            typeof selection.addRange !== "function"
+        ) {
+            return;
+        }
+        selection.removeAllRanges();
+        for (const range of savedRanges) {
+            selection.addRange(range);
+        }
+    } catch {
+        // Ignore range restoration failures if underlying nodes were detached.
+    }
+}

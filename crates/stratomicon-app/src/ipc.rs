@@ -1032,6 +1032,8 @@ mod tests {
     #[test]
     fn platform_ipc_errors_serialize_stable_codes_and_sentence_case_messages() {
         let cases = [
+            (IpcError::ClipboardTextTooLarge, "clipboard_text_too_large"),
+            (IpcError::ClipboardWriteFailed, "clipboard_write_failed"),
             (IpcError::ExternalOpenFailed, "external_open_failed"),
             (
                 IpcError::ExternalOpenUnsupported,
@@ -1042,6 +1044,7 @@ mod tests {
                 IpcError::FolderPickerUnavailable,
                 "folder_picker_unavailable",
             ),
+            (IpcError::InvalidClipboardText, "invalid_clipboard_text"),
         ];
 
         for (error, expected_code) in cases {

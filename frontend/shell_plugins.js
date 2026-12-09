@@ -47,11 +47,13 @@ import { assertValidShellTabsState } from "./shell_tabs.js";
 export function createShellPluginManager(context) {
     const {
         contextMenu,
+        copyText,
         documentObject,
         elements,
         emit,
         ensureActiveViewport,
         getActivePluginId,
+        globalObject,
         isModalOpen,
         isPanelAvailable,
         on,
@@ -73,10 +75,15 @@ export function createShellPluginManager(context) {
         vaultController,
     } = context;
 
-    const createShellApiForPlugin = (plugin, registrationDisposers = new Set()) => {
+    const createShellApiForPlugin = (plugin, registrationDisposers = new Set(), signal = null) => {
         const pluginId = plugin.id;
         const isCore = plugin.origin === "core";
         const ownedSettingsSectionIds = new Set();
+        let revoked = false;
+        registrationDisposers.add(() => {
+            revoked = true;
+        });
+        const isAlive = () => !revoked && !signal?.aborted;
         const trackDisposer = (disposer) => {
             if (typeof disposer !== "function") {
                 return () => {};
@@ -93,9 +100,9 @@ export function createShellPluginManager(context) {
             registrationDisposers.add(wrapped);
             return wrapped;
         };
-        const isOwnerOrCore = () => isCore || getActivePluginId() === pluginId;
+        const isOwnerOrCore = () => isAlive() && (isCore || getActivePluginId() === pluginId);
         const requireCoreShellAction = (actionName) => {
-            if (!isCore) {
+            if (!isAlive() || !isCore) {
                 throw new Error(
                     `Only verified Core plugins may invoke host shell action ${actionName}.`
                 );
@@ -123,6 +130,9 @@ export function createShellPluginManager(context) {
                 return context.activatePanelView(side, viewId);
             },
             activateViewport(viewportId) {
+                if (!isAlive()) {
+                    return false;
+                }
                 const target = state.viewports.find((entry) => entry.id === viewportId) ?? null;
                 if (!target || (!isCore && target.pluginId !== pluginId)) {
                     return false;
@@ -135,15 +145,28 @@ export function createShellPluginManager(context) {
                 }
                 settingsController.closeSettings();
             },
+            copyText(text) {
+                if (!isOwnerOrCore() || typeof copyText !== "function") {
+                    return Promise.resolve(false);
+                }
+                const userActivation = globalObject?.navigator?.userActivation;
+                if (!isCore && userActivation && !userActivation.isActive) {
+                    return Promise.resolve(false);
+                }
+                return copyText(text);
+            },
             createIcon: (iconName, extraClass = "") =>
                 createShellIcon(documentObject, iconName, extraClass),
             emit(eventName, payload) {
+                if (!isAlive()) {
+                    return;
+                }
                 if (isReservedShellEventTopic(eventName)) {
                     throw new Error(`Plugins may not emit reserved shell event topic ${String(eventName)}.`);
                 }
                 emit(eventName, payload);
             },
-            fileViews: buildFileViewsApi(plugin, state, settingsController, emit),
+            fileViews: buildFileViewsApi(plugin, context, isOwnerOrCore),
             getActivePanelViewId(side) {
                 const activePluginId = getActivePluginId();
                 if (activePluginId === null) {
@@ -171,11 +194,17 @@ export function createShellPluginManager(context) {
             isPanelAvailable: (side) => isPanelAvailable(side),
             isPanelOpen: (side) => (side === "left" ? state.leftPanelOpen : state.rightPanelOpen),
             isViewportSplit: () => state.viewportSplit,
-            nomViews: buildNomViewsApi(context),
+            nomViews: buildNomViewsApi(context, plugin, isOwnerOrCore),
             on(eventName, handler) {
+                if (!isAlive()) {
+                    return () => {};
+                }
                 return trackDisposer(on(eventName, handler));
             },
             openSettings(tabId) {
+                if (!isAlive()) {
+                    return;
+                }
                 if (
                     tabId !== undefined &&
                     !isCore &&
@@ -234,7 +263,7 @@ export function createShellPluginManager(context) {
                 setStatus(message, tone, undoHandler);
             },
             setTabsState(nextTabsState) {
-                if (getActivePluginId() !== pluginId) {
+                if (!isAlive() || getActivePluginId() !== pluginId) {
                     return;
                 }
                 assertValidShellTabsState(nextTabsState);
@@ -246,7 +275,7 @@ export function createShellPluginManager(context) {
                 setTheme(nextTheme);
             },
             setTitlebarTitle(title, paneId = null) {
-                if (getActivePluginId() !== pluginId) {
+                if (!isAlive() || getActivePluginId() !== pluginId) {
                     return;
                 }
                 const useRightPane =
@@ -441,31 +470,45 @@ function attachPluginStylesheet(documentObject, transport, plugin) {
 
 /**
  * Builds the frozen `shell.fileViews` helper object, ensuring mounted file-handler Web Components
- * receive strictly their own verified plugin descriptor and scoped transport.
+ * receive strictly their own verified plugin descriptor and scoped transport, while blocking forged
+ * containers or Core handler hijacking by non-Core callers.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
- * @param {ShellHostState} state Shared shell host state.
- * @param {ShellSettingsController} settingsController Shell settings controller.
- * @param {(eventName: string, payload?: unknown) => void} emit Shell event emitter.
+ * @param {ShellPluginManagerContext} context Shell plugin manager context.
+ * @param {() => boolean} isOwnerOrCore Active-owner or Core authorization predicate.
  * @returns {Readonly<ShellFileViewsApi>}
  */
-function buildFileViewsApi(plugin, state, settingsController, emit) {
+function buildFileViewsApi(plugin, context, isOwnerOrCore) {
+    const { documentObject, emit, importPluginModule, settingsController, state } = context;
+    const isCore = plugin.origin === "core";
     /** @type {ShellFileViewsApi} */
     const fileViewsApi = {
         extractVaultFolderPath,
         formatVaultFileSize,
         mountPluginHostView(container, openedFile, mountOptions) {
+            if (!isOwnerOrCore() || container?.ownerDocument !== documentObject) {
+                return Promise.resolve({ dispose() {} });
+            }
             const targetDescriptor = state.pluginDescriptors.get(openedFile.pluginId) ?? null;
+            if (!isCore && targetDescriptor?.origin === "core") {
+                return Promise.resolve({ dispose() {} });
+            }
             return mountPluginHostView(container, openedFile, {
-                ...mountOptions,
+                importModule: isCore
+                    ? (mountOptions?.importModule ?? importPluginModule)
+                    : importPluginModule,
+                onOpenExternally: mountOptions?.onOpenExternally,
                 plugin: targetDescriptor,
-                transport: state.transport ?? mountOptions.transport,
+                transport: state.transport ?? (isCore ? mountOptions?.transport : null),
             });
         },
         renderBinaryUnsupportedView,
         renderRawTextFileView,
     };
-    if (plugin.origin === "core") {
+    if (isCore) {
         fileViewsApi.setAlwaysOpenExternally = async (extension, enabled) => {
+            if (!isOwnerOrCore()) {
+                return [];
+            }
             if (!state.transport || typeof state.transport.setFileHandler !== "function") {
                 throw new Error("File handling preferences are unavailable.");
             }
@@ -481,61 +524,59 @@ function buildFileViewsApi(plugin, state, settingsController, emit) {
 
 /**
  * Builds the frozen `shell.nomViews` capability helper resolving and mounting `STRAT-PLUGIN 0.3.0`
- * `entity_handler` and `block_handler` Web Components with strict per-plugin scoping.
+ * `entity_handler` and `block_handler` Web Components with strict per-plugin scoping, container
+ * document verification, and Core privilege isolation.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
+ * @param {PluginDescriptor} callerPlugin Calling plugin descriptor.
+ * @param {() => boolean} isOwnerOrCore Active-owner or Core authorization predicate.
  * @returns {Readonly<ShellNomViewsApi>}
  */
-function buildNomViewsApi(context) {
-    const { globalObject, importPluginModule, state } = context;
+function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
+    const { documentObject, globalObject, importPluginModule, state } = context;
+    const callerIsCore = callerPlugin.origin === "core";
 
     const getActivePlugins = () => state.pluginDescriptors.values();
     const isPluginActiveNow = (targetPluginId) =>
         Boolean(state.pluginDescriptors.get(targetPluginId)?.active);
 
+    const mountResolvedMatch = (container, match, nomContext, mountOptions) => {
+        if (match === null || !isOwnerOrCore() || container?.ownerDocument !== documentObject) {
+            return Promise.resolve(null);
+        }
+        if (!callerIsCore && match.plugin.origin === "core") {
+            return Promise.resolve(null);
+        }
+        const sanitizedNomContext =
+            match.plugin.origin === "core" ? nomContext : stripCorePrivilegedNomCallbacks(nomContext);
+        const capturedEpoch = Number.isFinite(sanitizedNomContext?.vaultEpoch)
+            ? sanitizedNomContext.vaultEpoch
+            : state.activeVaultEpoch;
+        const callerIsCurrent =
+            typeof mountOptions?.isCurrentEpoch === "function"
+                ? mountOptions.isCurrentEpoch
+                : null;
+        return mountNomPluginElement(container, match, sanitizedNomContext, {
+            globalObject: callerIsCore ? (mountOptions?.globalObject ?? globalObject) : globalObject,
+            importModule: callerIsCore
+                ? (mountOptions?.importModule ?? importPluginModule)
+                : importPluginModule,
+            isCurrentEpoch: () =>
+                isOwnerOrCore() &&
+                state.activeVaultEpoch === capturedEpoch &&
+                (callerIsCurrent === null || Boolean(callerIsCurrent())),
+            isPluginActive: isPluginActiveNow,
+            transport: state.transport ?? (callerIsCore ? mountOptions?.transport : null),
+        });
+    };
+
     return Object.freeze({
         mountBlockView(container, entityDirective, blockDirective, nomContext, mountOptions = {}) {
             const match = resolveBlockHandler(getActivePlugins(), entityDirective, blockDirective);
-            if (match === null) {
-                return Promise.resolve(null);
-            }
-            const capturedEpoch = Number.isFinite(nomContext?.vaultEpoch)
-                ? nomContext.vaultEpoch
-                : state.activeVaultEpoch;
-            const callerIsCurrent =
-                typeof mountOptions.isCurrentEpoch === "function"
-                    ? mountOptions.isCurrentEpoch
-                    : null;
-            return mountNomPluginElement(container, match, nomContext, {
-                globalObject: mountOptions.globalObject ?? globalObject,
-                importModule: mountOptions.importModule ?? importPluginModule,
-                isCurrentEpoch: () =>
-                    state.activeVaultEpoch === capturedEpoch &&
-                    (callerIsCurrent === null || Boolean(callerIsCurrent())),
-                isPluginActive: isPluginActiveNow,
-                transport: state.transport ?? mountOptions.transport,
-            });
+            return mountResolvedMatch(container, match, nomContext, mountOptions);
         },
         mountEntityView(container, entityDirective, nomContext, mountOptions = {}) {
             const match = resolveEntityHandler(getActivePlugins(), entityDirective);
-            if (match === null) {
-                return Promise.resolve(null);
-            }
-            const capturedEpoch = Number.isFinite(nomContext?.vaultEpoch)
-                ? nomContext.vaultEpoch
-                : state.activeVaultEpoch;
-            const callerIsCurrent =
-                typeof mountOptions.isCurrentEpoch === "function"
-                    ? mountOptions.isCurrentEpoch
-                    : null;
-            return mountNomPluginElement(container, match, nomContext, {
-                globalObject: mountOptions.globalObject ?? globalObject,
-                importModule: mountOptions.importModule ?? importPluginModule,
-                isCurrentEpoch: () =>
-                    state.activeVaultEpoch === capturedEpoch &&
-                    (callerIsCurrent === null || Boolean(callerIsCurrent())),
-                isPluginActive: isPluginActiveNow,
-                transport: state.transport ?? mountOptions.transport,
-            });
+            return mountResolvedMatch(container, match, nomContext, mountOptions);
         },
         resolveBlockHandler(entityDirective, blockDirective) {
             const match = resolveBlockHandler(getActivePlugins(), entityDirective, blockDirective);
@@ -804,7 +845,7 @@ function createViewportRegistrar(context, plugin) {
  * Dynamically imports and activates a single eligible UI plugin module under a scoped capability context.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
- * @param {(pluginDescriptor: PluginDescriptor, disposers: Set<() => void>) => ShellPluginApi} createShellApiForPlugin Shell API factory.
+ * @param {(pluginDescriptor: PluginDescriptor, disposers: Set<() => void>, signal?: AbortSignal | null) => ShellPluginApi} createShellApiForPlugin Shell API factory.
  * @returns {Promise<void>}
  */
 async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
@@ -864,7 +905,7 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
             importPluginModule,
             log: createPluginLogApi(scopedTransport, plugin.id),
             plugin,
-            shell: createShellApiForPlugin(plugin, registrationDisposers),
+            shell: createShellApiForPlugin(plugin, registrationDisposers, abortController.signal),
             signal: abortController.signal,
             systemFs: createScopedPluginSystemFsApi(state.transport, plugin),
             transport: scopedTransport,
@@ -901,24 +942,6 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
 }
 
 /**
- * Invokes every host-tracked registration disposer in reverse order, isolating individual failures.
- * @param {Set<() => void> | undefined} registrationDisposers Tracked disposer bucket.
- */
-function runAllTrackedDisposers(registrationDisposers) {
-    if (!registrationDisposers || registrationDisposers.size === 0) {
-        return;
-    }
-    for (const disposer of [...registrationDisposers].reverse()) {
-        try {
-            disposer();
-        } catch {
-            // Continue detaching remaining host registrations cleanly.
-        }
-    }
-    registrationDisposers.clear();
-}
-
-/**
  * Removes an exact item reference from an array in place when present.
  * @param {Array<any>} targetList Mutable array of registered entries.
  * @param {any} entry Item reference to remove.
@@ -941,6 +964,24 @@ function removeStylesheetLink(styleLink) {
 }
 
 /**
+ * Invokes every host-tracked registration disposer in reverse order, isolating individual failures.
+ * @param {Set<() => void> | undefined} registrationDisposers Tracked disposer bucket.
+ */
+function runAllTrackedDisposers(registrationDisposers) {
+    if (!registrationDisposers || registrationDisposers.size === 0) {
+        return;
+    }
+    for (const disposer of [...registrationDisposers].reverse()) {
+        try {
+            disposer();
+        } catch {
+            // Continue detaching remaining host registrations cleanly.
+        }
+    }
+    registrationDisposers.clear();
+}
+
+/**
  * Computes a deterministic key representing a plugin's currently approved host permissions.
  * @param {PluginDescriptor | null | undefined} plugin Plugin descriptor DTO.
  * @returns {string}
@@ -950,6 +991,20 @@ function serializeHostPermissionsKey(plugin) {
         ? [...plugin.approvedHostPermissions].sort()
         : [];
     return list.join(",");
+}
+
+/**
+ * Strips Core-privileged workspace callbacks (such as unguarded `onCopyText`) before passing
+ * a `.nom` view context into a non-Core handler plugin.
+ * @param {NomHandlerViewContext} nomContext Caller-supplied `.nom` view context.
+ * @returns {NomHandlerViewContext}
+ */
+function stripCorePrivilegedNomCallbacks(nomContext) {
+    if (!nomContext || typeof nomContext !== "object" || !("onCopyText" in nomContext)) {
+        return nomContext;
+    }
+    const { onCopyText: _strippedCopyText, ...sanitized } = nomContext;
+    return sanitized;
 }
 
 /**

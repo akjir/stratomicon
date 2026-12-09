@@ -11,6 +11,7 @@
  */
 
 import { createStratomiconBrandLogo } from "./brand_logo.js";
+import { writeClipboardTextWithFallback } from "./shell_clipboard.js";
 import { createShellIcon } from "./shell_icons.js";
 
 const DEFAULT_LANGUAGE_CODE = "en";
@@ -20,7 +21,7 @@ export { createStratomiconBrandLogo };
 
 /**
  * Creates the Vault Switcher and Manage Vaults controller bound to App Shell skeleton elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, contextMenu: ContextMenuController, documentObject: Document, elements: Record<string, any>, globalObject: StratomiconGlobalObject, onLanguageChange: (languageCode: string) => void, onNotify: (message: string, tone?: string) => void, onOpenVault: (rawPath: string | null, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, onVaultActivated: (snapshot: VaultSnapshot, statusMessage?: string) => Promise<VaultSnapshot | void> }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, contextMenu: ContextMenuController, documentObject: Document, elements: Record<string, any>, globalObject: StratomiconGlobalObject, onCopyText?: (text: string) => Promise<boolean>, onLanguageChange: (languageCode: string) => void, onNotify: (message: string, tone?: string) => void, onOpenVault: (rawPath: string | null, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, onVaultActivated: (snapshot: VaultSnapshot, statusMessage?: string) => Promise<VaultSnapshot | void> }} options Controller dependencies.
  * @returns {ShellVaultController}
  */
 export function createVaultViewController(options) {
@@ -30,6 +31,7 @@ export function createVaultViewController(options) {
         documentObject,
         elements,
         globalObject,
+        onCopyText,
         onLanguageChange,
         onNotify,
         onOpenVault,
@@ -40,6 +42,7 @@ export function createVaultViewController(options) {
         activeVaultId: null,
         activeVaultPath: null,
         coreVersion: "0.1.0",
+        disposed: false,
         folderPickerAvailable: false,
         language: DEFAULT_LANGUAGE_CODE,
         modalView: "overview",
@@ -195,15 +198,30 @@ export function createVaultViewController(options) {
     };
 
     const handleCopyVaultId = async (vaultEntry) => {
-        const clipboard = globalObject?.navigator?.clipboard;
-        if (clipboard && typeof clipboard.writeText === "function") {
-            try {
-                await clipboard.writeText(vaultEntry.id);
-                onNotify(`Copied vault ID: ${vaultEntry.id}`, "success");
-                return;
-            } catch {
-                // Fall back to status notification below when clipboard permission is unavailable.
-            }
+        if (state.disposed || typeof vaultEntry?.id !== "string" || vaultEntry.id.length === 0) {
+            return;
+        }
+        const copyFn =
+            typeof onCopyText === "function"
+                ? onCopyText
+                : (text) =>
+                      writeClipboardTextWithFallback(text, {
+                          documentObject,
+                          globalObject,
+                          transport: state.transport,
+                      });
+        let copied = false;
+        try {
+            copied = Boolean(await copyFn(vaultEntry.id));
+        } catch {
+            copied = false;
+        }
+        if (state.disposed) {
+            return;
+        }
+        if (copied) {
+            onNotify(`Copied vault ID: ${vaultEntry.id}`, "success");
+            return;
         }
         onNotify(`Vault ID: ${vaultEntry.id}`, "info");
     };
@@ -588,6 +606,12 @@ export function createVaultViewController(options) {
     return {
         closeQuickSwitcher,
         closeVaultManager,
+        dispose() {
+            state.disposed = true;
+            state.transport = null;
+            closeQuickSwitcher();
+            closeVaultManager({ force: true });
+        },
         openQuickSwitcher,
         openVaultManager,
         refreshVaults,

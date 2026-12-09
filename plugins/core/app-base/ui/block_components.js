@@ -3,9 +3,18 @@
 
 /**
  * First-party `STRAT-PLUGIN 0.3.0` Web Components for `app-base`: `document`, `template`,
- * and the five core default building blocks (`text`, `heading`, `properties`, `checklist`, `callout`).
+ * and the six core default building blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`).
  */
 
+import {
+    attachInlineKeyHandlers,
+    bindInlineEditTrigger,
+    preventMouseDownFocusLoss,
+} from "./block_ui_helpers.js";
+import {
+    disposeCodeBlockHost,
+    renderCodeBlockView,
+} from "./code_block_component.js";
 import {
     MAX_HEADING_LEVEL,
     MAX_NUMBERED_HEADING_LEVEL,
@@ -48,7 +57,7 @@ const HEADING_NUMBERING_NOTE = "Numbering applies to H1 to H3.";
 const TEMPLATE_KNOWN_FIELDS = new Set(["description", "tags", "target_entity", "template_spec"]);
 
 /**
- * Registers all seven `app-base` `STRAT-PLUGIN 0.3.0` `.nom` Web Components in `globalObject.customElements`.
+ * Registers all eight `app-base` `STRAT-PLUGIN 0.3.0` `.nom` Web Components in `globalObject.customElements`.
  * @param {StratomiconGlobalObject} [globalObject] Host window or test global scope.
  */
 export function registerCoreNomComponents(globalObject = globalThis) {
@@ -57,7 +66,7 @@ export function registerCoreNomComponents(globalObject = globalThis) {
     if (!registry || typeof registry.define !== "function" || typeof BaseElement !== "function") {
         return;
     }
-    /** @type {Array<[string, (host: HTMLElement, context: NomPluginContext) => void]>} */
+    /** @type {Array<[string, (host: HTMLElement, context: NomPluginContext) => void, ((host: HTMLElement) => void)?]>} */
     const definitions = [
         ["stratomicon-document-view", renderDocumentEntityView],
         ["stratomicon-template-view", renderTemplateEntityView],
@@ -66,14 +75,19 @@ export function registerCoreNomComponents(globalObject = globalThis) {
         ["stratomicon-properties-block", renderPropertiesBlockView],
         ["stratomicon-checklist-block", renderChecklistBlockView],
         ["stratomicon-callout-block", renderCalloutBlockView],
+        ["stratomicon-code-block", renderCodeBlockView, disposeCodeBlockHost],
     ];
-    for (const [tagName, renderer] of definitions) {
+    for (const [tagName, renderer, onDispose] of definitions) {
         if (typeof registry.get === "function" && registry.get(tagName)) {
             continue;
         }
         registry.define(
             tagName,
-            createNomComponentClass(/** @type {typeof HTMLElement} */ (BaseElement), renderer)
+            createNomComponentClass(
+                /** @type {typeof HTMLElement} */ (BaseElement),
+                renderer,
+                onDispose
+            )
         );
     }
 }
@@ -83,9 +97,10 @@ export function registerCoreNomComponents(globalObject = globalThis) {
  * `setPluginContext` / `updateNomContext` / `disconnectedCallback` contract.
  * @param {typeof HTMLElement} BaseElement Environment `HTMLElement` base constructor.
  * @param {(host: HTMLElement, context: NomPluginContext) => void} renderer Pure DOM renderer.
+ * @param {(host: HTMLElement) => void} [onDispose] Optional host cleanup hook invoked on disconnect.
  * @returns {CustomElementConstructor}
  */
-function createNomComponentClass(BaseElement, renderer) {
+function createNomComponentClass(BaseElement, renderer, onDispose) {
     return class StratomiconNomElement extends BaseElement {
         constructor() {
             super();
@@ -117,8 +132,9 @@ function createNomComponentClass(BaseElement, renderer) {
             this._renderCurrent();
         }
 
-        /** Clears retained references on host unmount. */
+        /** Clears retained references and component-scoped resources on host unmount. */
         disconnectedCallback() {
+            onDispose?.(this);
             this._pluginContext = null;
             this.replaceChildren();
         }
@@ -312,50 +328,6 @@ function renderCalloutBlockView(host, pluginContext) {
 }
 
 /**
- * Attaches keyboard commit (`Enter` or `Ctrl+Enter`) and cancel (`Escape`) handlers on an input.
- * @param {HTMLInputElement | HTMLTextAreaElement} control Input or textarea element.
- * @param {boolean} multiline True when `Ctrl+Enter` commits instead of plain `Enter`.
- * @param {NomHandlerViewContext} nom Block view context.
- */
-function attachInlineKeyHandlers(control, multiline, nom) {
-    control.addEventListener("keydown", (rawEvent) => {
-        const event = /** @type {KeyboardEvent} */ (rawEvent);
-        if (event.key === "Escape") {
-            event.preventDefault();
-            nom.onCancelInline?.();
-            return;
-        }
-        const isCommitCombo = multiline
-            ? event.key === "Enter" && (event.ctrlKey || event.metaKey)
-            : event.key === "Enter" && !event.shiftKey;
-        if (isCommitCombo) {
-            event.preventDefault();
-            nom.onCommitInline?.();
-        }
-    });
-}
-
-/**
- * Attaches click and Enter/F2 triggers to activate inline editing on a resting block surface.
- * @param {HTMLElement} element Interactive resting surface.
- * @param {() => void} onActivate Activation callback.
- */
-function bindInlineEditTrigger(element, onActivate) {
-    element.tabIndex = 0;
-    element.addEventListener("click", (event) => {
-        event.stopPropagation();
-        onActivate();
-    });
-    element.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === "F2") {
-            event.preventDefault();
-            event.stopPropagation();
-            onActivate();
-        }
-    });
-}
-
-/**
  * Builds the inline editor for a `callout` block (`tone`, optional `heading`, `body`), preserving
  * all unrecognized extra fields and sub-blocks untouched.
  * @param {Document} documentObject DOM document factory.
@@ -496,7 +468,11 @@ function buildCalloutBlockResting(documentObject, block, nom) {
     }
     box.appendChild(body);
     if (!readOnly) {
-        bindInlineEditTrigger(box, () => nom.onStartEdit?.({ field: "body" }));
+        bindInlineEditTrigger(
+            box,
+            () => nom.onStartEdit?.({ field: "body" }),
+            nom.globalObject ?? null
+        );
     }
     return box;
 }
@@ -895,7 +871,7 @@ function buildHeadingBlockResting(documentObject, block, nom) {
     }
 
     if (!readOnly) {
-        bindInlineEditTrigger(heading, () => nom.onStartEdit?.(null));
+        bindInlineEditTrigger(heading, () => nom.onStartEdit?.(null), nom.globalObject ?? null);
     }
     return heading;
 }
@@ -1273,7 +1249,11 @@ function buildRestingChecklistRow(
         );
     }
     if (!readOnly) {
-        bindInlineEditTrigger(labelSpan, () => nom.onStartEdit?.({ entryIndex: itemIndex, field: "text" }));
+        bindInlineEditTrigger(
+            labelSpan,
+            () => nom.onStartEdit?.({ entryIndex: itemIndex, field: "text" }),
+            nom.globalObject ?? null
+        );
     }
     listItem.appendChild(labelSpan);
     return listItem;
@@ -1425,7 +1405,7 @@ function buildTextBlockResting(documentObject, block, nom) {
         );
     }
     if (!readOnly) {
-        bindInlineEditTrigger(surface, () => nom.onStartEdit?.(null));
+        bindInlineEditTrigger(surface, () => nom.onStartEdit?.(null), nom.globalObject ?? null);
     }
     return surface;
 }
@@ -1500,16 +1480,6 @@ function mountEntityBlockSlots(documentObject, blocksHost, blocks, nom) {
         blocksHost.appendChild(slot);
         void nom.mountBlock?.(slot, blocks[blockIndex], blockIndex);
     }
-}
-
-/**
- * Prevents toolbar or button clicks from blurring an active inline input before click executes.
- * @param {HTMLElement} element Button element.
- */
-function preventMouseDownFocusLoss(element) {
-    element.addEventListener("mousedown", (event) => {
-        event.preventDefault();
-    });
 }
 
 /**

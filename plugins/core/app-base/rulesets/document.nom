@@ -1,10 +1,10 @@
 NOM 1.0.0
 
-ruleset 4dOcRmRs01 2026-12-06T00:00:00Z {
+ruleset 4dOcRmRs01 2026-12-09T00:00:00Z {
     ruleset_spec 0.5.0
     version 0.1.0
     namespace core
-    description "Core STRAT-DOC 0.1.0 schema defining document, template, and default building blocks."
+    description "Core STRAT-DOC schema defining document, template, and default building blocks."
 
     entity_rule ent-document 2026-12-06T00:00:00Z {
         directive document
@@ -230,6 +230,34 @@ ruleset 4dOcRmRs01 2026-12-06T00:00:00Z {
             name body
             cardinality 1 1
             description "Callout body supporting inline formatting and interlinks."
+            arg 1 {
+                type string
+                default ""
+            }
+        }
+    }
+
+    block_rule blk-code 2026-12-09T00:00:00Z {
+        directive code
+        applies_to document template
+        description "Verbatim monospace code block with optional language label."
+        sub_blocks closed
+        unknown_fields preserve
+        max_stmts 16
+        field language {
+            name language
+            cardinality 0 1
+            description "Optional programming or markup language label."
+            arg 1 {
+                type string
+                length 0 64
+                default ""
+            }
+        }
+        field body {
+            name body
+            cardinality 1 1
+            description "Verbatim code snippet rendered without inline formatting or interlink parsing."
             arg 1 {
                 type string
                 default ""

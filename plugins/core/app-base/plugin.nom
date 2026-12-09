@@ -1,6 +1,6 @@
 NOM 1.0.0
 
-plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
+plugin 4bAsE1mN9p 2026-12-09T00:00:00Z {
     plugin_spec 0.3.0
     id app-base
     name "Workspace"
@@ -138,6 +138,13 @@ plugin 4bAsE1mN9p 2026-12-06T00:00:00Z {
         directive callout
         applies_to document template
         tag_name stratomicon-callout-block
+        priority 100
+    }
+
+    block_handler bh-code 2026-12-09T00:00:00Z {
+        directive code
+        applies_to document template
+        tag_name stratomicon-code-block
         priority 100
     }
 

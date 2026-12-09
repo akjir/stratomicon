@@ -21,6 +21,7 @@ import {
 export const BLOCK_TYPE_LABELS = new Map([
     ["callout", "Callout"],
     ["checklist", "Checklist"],
+    ["code", "Code"],
     ["heading", "Heading"],
     ["properties", "Properties"],
     ["text", "Text"],
@@ -90,8 +91,14 @@ export function autoSizeTextarea(textarea) {
         return;
     }
 
+    const horizontalScrollbarHeight =
+        Number.isFinite(textarea.offsetHeight) &&
+        textarea.offsetHeight > 0 &&
+        Number.isFinite(textarea.clientHeight)
+            ? Math.max(0, textarea.offsetHeight - textarea.clientHeight - verticalBorderWidth)
+            : 0;
     const nextHeight = Math.max(
-        Math.ceil(measuredScrollHeight + verticalBorderWidth),
+        Math.ceil(measuredScrollHeight + verticalBorderWidth + horizontalScrollbarHeight),
         MIN_TEXTAREA_HEIGHT_PX
     );
     textarea.style.height = `${nextHeight}px`;
@@ -145,6 +152,10 @@ export function createFormattingToolbar(documentObject, onFormat) {
  * @returns {string}
  */
 export function formatBlockTypeLabel(block) {
+    if (block.directive === "code") {
+        const language = getBlockFieldString(block, "language", "").trim();
+        return language.length > 0 ? `Code (${language})` : "Code";
+    }
     if (block.directive === "heading") {
         const level = getBlockFieldInt(block, "level", 2);
         if (

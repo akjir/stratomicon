@@ -396,7 +396,7 @@ function buildInputMenuItems(inputElement, context) {
             selectAllItem,
         ];
     }
-    if (isPlainFilenameOrPathInput(inputElement)) {
+    if (isPlainUnformattedInput(inputElement)) {
         return selectedText.length > 0
             ? [
                   {
@@ -574,9 +574,10 @@ function buildReadOnlyBlockMenuItems(blockId, linkElement, context) {
         }
     }
     if (blockDisplayText.length > 0) {
+        const isCodeBlock = block.directive === "code";
         items.push({
-            label: "Copy text",
-            onSelect: () => actions.copyText(blockDisplayText, "text"),
+            label: isCodeBlock ? "Copy code" : "Copy text",
+            onSelect: () => actions.copyText(blockDisplayText, isCodeBlock ? "code" : "text"),
         });
     }
     items.push(
@@ -758,6 +759,9 @@ function findClosestAncestor(startNode, predicate) {
  * @returns {string}
  */
 function formatBlockDisplayText(block, entityLookup, headingNumber) {
+    if (block.directive === "code") {
+        return getBlockFieldString(block, "body", "");
+    }
     if (block.directive === "text") {
         return inlineToDisplayText(getBlockFieldString(block, "body", ""), entityLookup);
     }
@@ -800,29 +804,15 @@ function formatBlockDisplayText(block, entityLookup, headingNumber) {
 }
 
 /**
- * Selects the default quick-add block directive allowed by `activeSchema` for `entityDirective`.
- * @param {ActiveSchema | null | undefined} activeSchema Active compiled ruleset schema.
- * @param {string} entityDirective Active root entity directive.
- * @returns {string | null}
- */
-function resolveQuickAddBlockDirective(activeSchema, entityDirective) {
-    const allowedRules = findBlockRulesForEntity(activeSchema, entityDirective);
-    if (allowedRules.length === 0) {
-        return null;
-    }
-    if (allowedRules.some((rule) => rule.directive === "heading")) {
-        return "heading";
-    }
-    return allowedRules[0].directive;
-}
-
-/**
- * Returns true when `inputElement` edits a plain filename or relative vault path rather than `.nom` inline text.
+ * Returns true when `inputElement` edits plain unformatted text (filename, relative vault path,
+ * or verbatim code block fields) rather than inline-formatted `.nom` prose.
  * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Target input element.
  * @returns {boolean}
  */
-function isPlainFilenameOrPathInput(inputElement) {
+function isPlainUnformattedInput(inputElement) {
     if (
+        inputElement.classList?.contains("code-body-area") ||
+        inputElement.classList?.contains("code-language-input") ||
         inputElement.classList?.contains("inline-title-input") ||
         inputElement.classList?.contains("tree-rename-input") ||
         inputElement.classList?.contains("move-path-input")
@@ -866,4 +856,21 @@ function isTextInputElement(node) {
         node.getAttribute?.("type") ?? /** @type {HTMLInputElement} */ (node).type ?? "text"
     ).toLowerCase();
     return !NON_TEXT_INPUT_TYPES.has(inputType);
+}
+
+/**
+ * Selects the default quick-add block directive allowed by `activeSchema` for `entityDirective`.
+ * @param {ActiveSchema | null | undefined} activeSchema Active compiled ruleset schema.
+ * @param {string} entityDirective Active root entity directive.
+ * @returns {string | null}
+ */
+function resolveQuickAddBlockDirective(activeSchema, entityDirective) {
+    const allowedRules = findBlockRulesForEntity(activeSchema, entityDirective);
+    if (allowedRules.length === 0) {
+        return null;
+    }
+    if (allowedRules.some((rule) => rule.directive === "heading")) {
+        return "heading";
+    }
+    return allowedRules[0].directive;
 }

@@ -493,7 +493,7 @@ test("schema_form_view renders and edits external ruleset-only entities, typed f
     );
 });
 
-test("block_components registers all 7 STRAT-PLUGIN 0.3.0 core Web Components with NOM-EXT-001 and template instantiation", () => {
+test("block_components registers all 8 STRAT-PLUGIN 0.3.0 core Web Components with NOM-EXT-001 and template instantiation", () => {
     const documentObject = createMockDocument();
     const globalObject = {
         HTMLElement: MockElement,
@@ -509,6 +509,7 @@ test("block_components registers all 7 STRAT-PLUGIN 0.3.0 core Web Components wi
         "stratomicon-properties-block",
         "stratomicon-checklist-block",
         "stratomicon-callout-block",
+        "stratomicon-code-block",
     ];
     for (const tagName of expectedTags) {
         assert.ok(
@@ -679,4 +680,212 @@ test("block_components registers all 7 STRAT-PLUGIN 0.3.0 core Web Components wi
     checkEl.querySelector('input[type="checkbox"]').dispatchEvent({ type: "change" });
     assert.ok(mutatedChecklist);
     assert.equal(getBlockFieldInt(h2Block, "level", 0), 2);
+});
+
+test("<stratomicon-code-block> renders optional language, verbatim XSS-safe body, copy button feedback, and inline editor", async () => {
+    const documentObject = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    };
+    registerCoreNomComponents(globalObject);
+
+    // 1. Resting code block with language renders language label, verbatim code, and Copy button.
+    const codeEl = documentObject.createElement("stratomicon-code-block");
+    documentObject.body.appendChild(codeEl);
+    const copiedEntries = [];
+    let startEditHint = null;
+    const rawSnippet = "const x = \"**bold** `inline` [[4wElC0mE1a]] <script>alert(1)</script>\";\nconsole.log(x);";
+    const blockWithLang = makeBlock("code", "cOd1", [
+        { arguments: [{ kind: "quoted", value: "C++" }], name: "language" },
+        { arguments: [{ kind: "quoted", value: rawSnippet }], name: "body" },
+        { arguments: [{ kind: "quoted", value: "keep-ext" }], name: "ext_extra" },
+    ]);
+    codeEl.setPluginContext({
+        nom: {
+            block: blockWithLang,
+            createIcon(iconName) {
+                const icon = documentObject.createElement("span");
+                icon.setAttribute("data-icon", iconName);
+                return icon;
+            },
+            isEditing: false,
+            async onCopyText(text, label) {
+                copiedEntries.push({ label, text });
+                return true;
+            },
+            onStartEdit(hint) {
+                startEditHint = hint;
+            },
+            readOnly: false,
+        },
+    });
+
+    const languageBadge = codeEl.querySelector(".code-block-language");
+    assert.equal(languageBadge?.textContent, "C++");
+    const preNode = codeEl.querySelector(".code-block-pre");
+    assert.equal(preNode?.tagName, "PRE");
+    const codeNode = preNode?.querySelector(".code-block-content");
+    assert.equal(codeNode?.tagName, "CODE");
+    assert.equal(codeNode?.textContent, rawSnippet);
+    assert.equal(codeEl.querySelector("strong"), null, "Code block must not parse bold inline syntax");
+    assert.equal(codeEl.querySelector(".nom-link"), null, "Code block must not parse interlinks");
+    assert.equal(codeEl.querySelector("script"), null, "Code block must render tags verbatim via textContent");
+
+    const copyButton = codeEl.querySelector(".code-block-copy-btn");
+    assert.ok(copyButton, "Code block must expose Copy button");
+    assert.equal(copyButton.disabled, false);
+    assert.equal(copyButton.querySelector('[data-icon="copy"]') !== null, true);
+
+    // Clicking Copy stops propagation (does not trigger inline edit) and updates to Copied feedback.
+    let cardClicked = false;
+    codeEl.addEventListener("click", () => {
+        cardClicked = true;
+    });
+    let mouseDownPrevented = false;
+    copyButton.dispatchEvent({
+        preventDefault() {
+            mouseDownPrevented = true;
+        },
+        type: "mousedown",
+    });
+    assert.equal(mouseDownPrevented, true, "Copy button mousedown must prevent focus loss on other editors");
+    copyButton.dispatchEvent({ type: "click" });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(copiedEntries, [{ label: "code", text: rawSnippet }]);
+    assert.equal(cardClicked, false, "Copy button must not bubble click into block card edit trigger");
+    assert.equal(startEditHint, null, "Copy button must not start inline edit");
+    assert.ok(copyButton.textContent.includes("Copied"));
+    assert.equal(copyButton.querySelector('[data-icon="check"]') !== null, true);
+
+    // Drag-selecting text inside resting code block suppresses click-to-edit.
+    documentObject.getSelection = () => ({ toString: () => "const x" });
+    preNode.dispatchEvent({ type: "click" });
+    assert.equal(startEditHint, null, "Non-empty selection must suppress resting code edit trigger");
+    documentObject.getSelection = () => ({ toString: () => "" });
+
+    // Clicking language label in Edit resting mode opens inline edit focused on language.
+    languageBadge.dispatchEvent({ type: "click" });
+    assert.deepEqual(startEditHint, { field: "language" });
+
+    // 2. Resting code block without language omits .code-block-language and disables Copy when body is empty.
+    codeEl.updateNomContext({
+        block: makeBlock("code", "cOd2", [
+            { arguments: [{ kind: "quoted", value: "" }], name: "body" },
+        ]),
+        isEditing: false,
+        readOnly: true,
+    });
+    assert.equal(codeEl.querySelector(".code-block-language"), null);
+    assert.equal(codeEl.querySelector(".code-block-copy-btn")?.disabled, true);
+    assert.ok(codeEl.textContent.includes("Empty code block"));
+
+    // 3. Edit mode updates language (omitting blank), updates body, omits inline formatting/autocomplete,
+    // and preserves unrecognized NOM-EXT-001 fields.
+    let registeredInlineField = false;
+    let registeredFormatHandler = false;
+    let committed = false;
+    let canceled = false;
+    codeEl.updateNomContext({
+        block: blockWithLang,
+        focusHint: { field: "language" },
+        isEditing: true,
+        onCancelInline() {
+            canceled = true;
+        },
+        onCommitInline() {
+            committed = true;
+        },
+        onDirtyChange() {},
+        onRegisterFormatHandler() {
+            registeredFormatHandler = true;
+        },
+        readOnly: false,
+        registerInlineField() {
+            registeredInlineField = true;
+        },
+    });
+    assert.equal(registeredInlineField, false, "Code block must not register [[ autocomplete");
+    assert.equal(registeredFormatHandler, false, "Code block must not register inline formatting toolbar");
+    const langInput = codeEl.querySelector(".code-language-input");
+    const bodyArea = codeEl.querySelector(".code-body-area");
+    assert.ok(langInput && bodyArea);
+    assert.equal(langInput.value, "C++");
+
+    langInput.value = "   ";
+    langInput.dispatchEvent({ type: "input" });
+    assert.equal(
+        blockWithLang.children.some((member) => member.kind === "field" && member.name === "language"),
+        false,
+        "Blank language input must omit optional language field"
+    );
+
+    langInput.value = "  rust  ";
+    langInput.dispatchEvent({ type: "input" });
+    assert.equal(getBlockFieldString(blockWithLang, "language", ""), "rust");
+
+    // 64 multi-byte non-BMP Unicode scalars pass; 65 scalars or forbidden ANSI/BOM mark .input-invalid.
+    langInput.value = "🚀".repeat(64);
+    langInput.dispatchEvent({ type: "input" });
+    assert.equal(langInput.classList.contains("input-invalid"), false);
+    langInput.value = "🚀".repeat(65);
+    langInput.dispatchEvent({ type: "input" });
+    assert.equal(langInput.classList.contains("input-invalid"), true);
+    assert.equal(langInput.getAttribute("aria-invalid"), "true");
+    langInput.value = "rust";
+    langInput.dispatchEvent({ type: "input" });
+    assert.equal(langInput.classList.contains("input-invalid"), false);
+
+    bodyArea.value = "ansi\u001b[31mred";
+    bodyArea.dispatchEvent({ type: "input" });
+    assert.equal(bodyArea.classList.contains("input-invalid"), true);
+
+    bodyArea.value = "fn main() {}\n";
+    bodyArea.dispatchEvent({ type: "input" });
+    assert.equal(bodyArea.classList.contains("input-invalid"), false);
+    assert.equal(getBlockFieldString(blockWithLang, "body", ""), "fn main() {}\n");
+    assert.equal(getBlockFieldString(blockWithLang, "ext_extra", ""), "keep-ext");
+
+    bodyArea.dispatchEvent({ ctrlKey: true, key: "Enter", type: "keydown" });
+    assert.equal(committed, true);
+    bodyArea.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(canceled, true);
+
+    // 4. Template instantiation (STRAT-DOC-008) clones code blocks losslessly with fresh IDs.
+    const schema = createDefaultActiveSchema();
+    const codeTemplateFile = {
+        deleted: [],
+        entity: {
+            blocks: [
+                makeBlock("code", "tpl-code", [
+                    { arguments: [{ kind: "quoted", value: "bash" }], name: "language" },
+                    { arguments: [{ kind: "quoted", value: "set -euo pipefail\necho hi" }], name: "body" },
+                    { arguments: [{ kind: "quoted", value: "keep-tpl-ext" }], name: "ext_note" },
+                ]),
+            ],
+            directive: "template",
+            fields: [
+                { arguments: [{ kind: "bare", value: "0.1.0" }], name: "template_spec" },
+                { arguments: [{ kind: "bare", value: "document" }], name: "target_entity" },
+            ],
+            id: TASK_TEMPLATE_ENTITY_ID,
+        },
+        nomVersion: "1.0.0",
+    };
+    const fromTemplate = instantiateTemplateRequest(
+        { file: codeTemplateFile },
+        schema,
+        "Script guide"
+    );
+    assert.equal(fromTemplate.blocks.length, 1);
+    assert.equal(fromTemplate.blocks[0].directive, "code");
+    assert.ok(isValidBlockId(fromTemplate.blocks[0].id));
+    assert.notEqual(fromTemplate.blocks[0].id, "tpl-code");
+    assert.equal(getBlockFieldString(fromTemplate.blocks[0], "language", ""), "bash");
+    assert.equal(getBlockFieldString(fromTemplate.blocks[0], "body", ""), "set -euo pipefail\necho hi");
+    assert.equal(getBlockFieldString(fromTemplate.blocks[0], "ext_note", ""), "keep-tpl-ext");
+
+    // Disconnecting clears pending feedback timers cleanly without throwing.
+    codeEl.disconnectedCallback();
 });

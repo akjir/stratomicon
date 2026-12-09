@@ -1064,3 +1064,43 @@ test("App Shell and app-base stylesheets define vertical viewport split, focus, 
         );
     }
 });
+
+test("app-base.css styles code blocks without clipping outer drag gutters or boxing block code", () => {
+    const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
+
+    const cardCodeBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.block-card-code\s*\{([^}]*)\}/,
+        ".block-card-code"
+    );
+    assert.equal(
+        cardCodeBody.includes("overflow: hidden"),
+        false,
+        ".block-card-code must not clip the outer block drag gutter or drop bars"
+    );
+
+    const codeResetBody = extractRuleBody(
+        appBaseStyles,
+        /(?:^|\n)\.blocks-stack\s+\.code-block-pre\s+code\s*\{([^}]*)\}/,
+        ".blocks-stack .code-block-pre code"
+    );
+    assert.ok(codeResetBody.includes("background: transparent;"));
+    assert.ok(codeResetBody.includes("border: none;"));
+    assert.ok(codeResetBody.includes("padding: 0;"));
+
+    for (const selector of [
+        ".block-card-code.block-card-highlighted",
+        ".block-card-code.block-card-dragging",
+        ".block-card-readonly.block-card-code:hover",
+        ".code-block-resting",
+        ".code-block-header",
+        ".code-block-language",
+        ".code-block-copy-btn",
+        ".code-block-copy-btn-copied",
+        ".code-block-pre",
+        ".code-language-input",
+        ".code-body-area",
+    ]) {
+        assert.ok(appBaseStyles.includes(selector), `app-base.css must define ${selector}`);
+    }
+});

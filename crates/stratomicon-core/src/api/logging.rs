@@ -57,6 +57,30 @@ impl CoreApi {
         recorded
     }
 
+    /// Records a structured host or core subsystem diagnostic event lazily with zero field or
+    /// string allocations when logging is disabled or filtered out by the active threshold.
+    pub fn log_event_lazy<F>(
+        &mut self,
+        level: LogLevel,
+        subsystem: LogSubsystem,
+        event: &str,
+        message: Option<&str>,
+        build_fields: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut BTreeMap<String, String>),
+    {
+        let source = LogSource::CoreSubsystem(subsystem);
+        if !self.logger.should_record(level, &source) {
+            return false;
+        }
+        let mut fields = BTreeMap::new();
+        build_fields(&mut fields);
+        let recorded = self.logger.record(level, &source, event, &fields, message);
+        self.emit_log_update_if_recorded(recorded);
+        recorded
+    }
+
     /// Clears diagnostic logs on behalf of a verified Core plugin holding `log:manage`.
     ///
     /// # Errors

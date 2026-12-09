@@ -14,6 +14,10 @@ use stratomicon_protocol::{CoreBridgeError, ErrorEnvelopeDto};
 /// Typed boundary error returned by Tauri IPC commands with sanitized JSON serialization.
 #[derive(Debug)]
 pub enum IpcError {
+    /// Clipboard text payload exceeded the maximum allowed UTF-8 byte length.
+    ClipboardTextTooLarge,
+    /// Writing text to the native operating system clipboard failed.
+    ClipboardWriteFailed,
     /// Core domain validation, parsing, or storage failure.
     Core(CoreError),
     /// Launching the operating system default application failed.
@@ -24,6 +28,8 @@ pub enum IpcError {
     FilePickerUnavailable,
     /// Native OS folder selection dialog is unavailable on this system.
     FolderPickerUnavailable,
+    /// Clipboard text payload contains unsupported embedded NUL characters.
+    InvalidClipboardText,
     /// Configured `server.bind_address` is not a valid IP:port socket address.
     InvalidServerBindAddress,
     /// Launching a desktop application or terminal emulator failed.
@@ -55,11 +61,14 @@ impl IpcError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::ClipboardTextTooLarge => "clipboard_text_too_large",
+            Self::ClipboardWriteFailed => "clipboard_write_failed",
             Self::Core(error) => error.code(),
             Self::ExternalOpenFailed => "external_open_failed",
             Self::ExternalOpenUnsupported => "external_open_unsupported",
             Self::FilePickerUnavailable => "file_picker_unavailable",
             Self::FolderPickerUnavailable => "folder_picker_unavailable",
+            Self::InvalidClipboardText => "invalid_clipboard_text",
             Self::InvalidServerBindAddress => "invalid_server_bind_address",
             Self::OsLaunchFailed => "os_launch_failed",
             Self::ServerStartFailed => "server_start_failed",
@@ -79,6 +88,8 @@ impl IpcError {
     #[must_use]
     pub const fn public_message(&self) -> &'static str {
         match self {
+            Self::ClipboardTextTooLarge => "Clipboard text exceeds the maximum allowed size.",
+            Self::ClipboardWriteFailed => "Could not write text to the system clipboard.",
             Self::Core(error) => error.public_message(),
             Self::ExternalOpenFailed => "Could not open file with the default system application.",
             Self::ExternalOpenUnsupported => {
@@ -90,6 +101,7 @@ impl IpcError {
             Self::FolderPickerUnavailable => {
                 "Native folder picker is unavailable on this system. Enter a directory path manually."
             }
+            Self::InvalidClipboardText => "Clipboard text contains unsupported NUL characters.",
             Self::InvalidServerBindAddress => {
                 "Server bind address must be a valid IP:port socket address."
             }
@@ -121,11 +133,13 @@ impl IpcError {
     #[must_use]
     pub fn sanitized_message(&self) -> String {
         match self {
-            Self::Core(error) => error.to_string(),
-            Self::ExternalOpenFailed
+            Self::ClipboardTextTooLarge
+            | Self::ClipboardWriteFailed
+            | Self::ExternalOpenFailed
             | Self::ExternalOpenUnsupported
             | Self::FilePickerUnavailable
             | Self::FolderPickerUnavailable
+            | Self::InvalidClipboardText
             | Self::InvalidServerBindAddress
             | Self::OsLaunchFailed
             | Self::ServerStartFailed
@@ -138,6 +152,7 @@ impl IpcError {
             | Self::SystemFsOperationFailed
             | Self::SystemFsUnavailable
             | Self::SystemFsUnsupported => self.public_message().to_owned(),
+            Self::Core(error) => error.to_string(),
         }
     }
 }
@@ -151,11 +166,13 @@ impl Display for IpcError {
 impl Error for IpcError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Core(error) => Some(error),
-            Self::ExternalOpenFailed
+            Self::ClipboardTextTooLarge
+            | Self::ClipboardWriteFailed
+            | Self::ExternalOpenFailed
             | Self::ExternalOpenUnsupported
             | Self::FilePickerUnavailable
             | Self::FolderPickerUnavailable
+            | Self::InvalidClipboardText
             | Self::InvalidServerBindAddress
             | Self::OsLaunchFailed
             | Self::ServerStartFailed
@@ -168,6 +185,7 @@ impl Error for IpcError {
             | Self::SystemFsOperationFailed
             | Self::SystemFsUnavailable
             | Self::SystemFsUnsupported => None,
+            Self::Core(error) => Some(error),
         }
     }
 }

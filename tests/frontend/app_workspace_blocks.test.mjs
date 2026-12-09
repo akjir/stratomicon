@@ -14,6 +14,7 @@ import {
     getBlockFieldString,
     getBlockFieldsByName,
 } from "../../plugins/core/app-base/ui/nom_ast_helpers.js";
+import { autoSizeTextarea } from "../../plugins/core/app-base/ui/views.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     WELCOME_ENTITY_ID,
@@ -649,6 +650,175 @@ test("heading building blocks render H1 to H6 borderlessly with numbering, inlin
         linkInHeading.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Code block supports Add block bar, optional language, verbatim Display/Edit copy button, outline label, and plain context menus", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const nativeClipboardWrites = [];
+    const transport = createFakeTransport();
+    transport.writeClipboardText = async (text) => {
+        nativeClipboardWrites.push(text);
+        return true;
+    };
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 860,
+            innerWidth: 1344,
+            navigator: {},
+            removeEventListener() {},
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const modeButton = documentObject.getElementById("mode-toggle-button");
+        const displayBlocks = documentObject.getElementById("display-blocks");
+        const outlineList = documentObject.getElementById("block-outline-list");
+
+        // 1. Switch to Edit mode and add a Code block via the Add block bar.
+        modeButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const addCodeButton = documentObject.querySelector('[data-display-add-block="code"]');
+        assert.ok(addCodeButton, "Add block bar must expose a Code block button");
+        addCodeButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const editingCard = displayBlocks.querySelector(".block-card-editing");
+        assert.ok(editingCard, "Adding a code block must open it inline");
+        assert.equal(
+            editingCard.querySelector(".format-toolbar"),
+            null,
+            "Code block editor must not show inline formatting toolbar"
+        );
+        const langInput = editingCard.querySelector(".code-language-input");
+        const bodyArea = editingCard.querySelector(".code-body-area");
+        assert.ok(langInput && bodyArea, "Code block editor must show language input and body textarea");
+
+        // Context menu inside code textarea must omit inline formatting actions.
+        bodyArea.dispatchEvent({ clientX: 240, clientY: 180, type: "contextmenu" });
+        const inputMenuLabels = documentObject.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item")
+            .map((item) => item.textContent);
+        assert.equal(inputMenuLabels.includes("Bold"), false);
+        assert.equal(inputMenuLabels.includes("Insert interlink"), false);
+        assert.equal(inputMenuLabels.includes("Select all"), true);
+
+        const rustSnippet = "fn main() {\n    println!(\"**not bold** [[4wElC0mE1a]]\");\n}";
+        langInput.value = "rust";
+        langInput.dispatchEvent({ type: "input" });
+        bodyArea.value = rustSnippet;
+        bodyArea.dispatchEvent({ type: "input" });
+        bodyArea.dispatchEvent({ ctrlKey: true, key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        const savedEntity = await transport.getEntity(WELCOME_ENTITY_ID);
+        const codeBlock = savedEntity.file.entity.blocks[savedEntity.file.entity.blocks.length - 1];
+        assert.equal(codeBlock.directive, "code");
+        assert.equal(getBlockFieldString(codeBlock, "language", ""), "rust");
+        assert.equal(getBlockFieldString(codeBlock, "body", ""), rustSnippet);
+
+        // 2. Outline displays `Code (rust)` and Copy button works in Edit resting mode without opening edit.
+        assert.ok(outlineList.textContent.includes("Code (rust)"));
+        const codeCard = displayBlocks.querySelector('.block-card-code');
+        assert.ok(codeCard);
+        assert.equal(codeCard.querySelector(".code-block-language")?.textContent, "rust");
+        const renderedCodeNode = codeCard.querySelector(".code-block-content");
+        assert.equal(renderedCodeNode?.tagName, "CODE");
+        assert.equal(renderedCodeNode?.textContent, rustSnippet);
+
+        const editRestingCopyBtn = codeCard.querySelector(".code-block-copy-btn");
+        editRestingCopyBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.deepEqual(nativeClipboardWrites, [rustSnippet]);
+        assert.equal(
+            displayBlocks.querySelector(".block-card-editing"),
+            null,
+            "Clicking Copy in Edit resting mode must not open inline edit"
+        );
+        assert.ok(editRestingCopyBtn.textContent.includes("Copied"));
+
+        // 3. Switch back to Display mode: Copy button and context menu both copy verbatim code.
+        modeButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const displayCodeCard = displayBlocks.querySelector('.block-card-code');
+        const displayCopyBtn = displayCodeCard.querySelector(".code-block-copy-btn");
+        displayCopyBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.deepEqual(nativeClipboardWrites, [rustSnippet, rustSnippet]);
+
+        displayCodeCard.dispatchEvent({ clientX: 300, clientY: 220, type: "contextmenu" });
+        const displayMenuItems = documentObject.body
+            .querySelector(".context-menu")
+            .querySelectorAll(".context-menu-item");
+        const copyCodeMenuItem = displayMenuItems.find((item) => item.textContent === "Copy code");
+        assert.ok(copyCodeMenuItem, "Read-only code block context menu must expose Copy code");
+        copyCodeMenuItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.deepEqual(nativeClipboardWrites, [rustSnippet, rustSnippet, rustSnippet]);
+
+        // 4. Clearing optional language omits the language badge and shows plain `Code` in outline.
+        modeButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const editableCodeCard = displayBlocks.querySelector('.block-card-code');
+        editableCodeCard.querySelector(".code-block-language").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const editingLangInput = displayBlocks.querySelector(".code-language-input");
+        editingLangInput.value = "   ";
+        editingLangInput.dispatchEvent({ type: "input" });
+        editingLangInput.dispatchEvent({ key: "Enter", type: "keydown" });
+        await flushMicrotasks();
+
+        const clearedCodeCard = displayBlocks.querySelector('.block-card-code');
+        assert.equal(clearedCodeCard.querySelector(".code-block-language"), null);
+        const outlineLabels = outlineList
+            .querySelectorAll(".outline-item-type")
+            .map((node) => node.textContent);
+        assert.equal(outlineLabels.includes("Code"), true);
+        assert.equal(outlineLabels.includes("Code (rust)"), false);
+
+        // 5. Clicking Copy on a resting code block while editing another block preserves focus and editor state.
+        const textCard = displayBlocks.querySelector(".block-card-text");
+        textCard.querySelector(".block-text-body").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const activeTextEditor = displayBlocks.querySelector(".block-card-editing");
+        assert.equal(activeTextEditor?.dataset.blockDirective, "text");
+
+        const restingCopyBtn = displayBlocks.querySelector(".code-block-copy-btn");
+        let mouseDownPrevented = false;
+        restingCopyBtn.dispatchEvent({
+            preventDefault() {
+                mouseDownPrevented = true;
+            },
+            type: "mousedown",
+        });
+        assert.equal(mouseDownPrevented, true);
+        restingCopyBtn.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            displayBlocks.querySelector(".block-card-editing")?.dataset.blockDirective,
+            "text",
+            "Copying a resting code block must not close another actively edited block"
+        );
+        assert.ok(restingCopyBtn.textContent.includes("Copied"));
+
+        // 6. autoSizeTextarea reserves horizontal scrollbar height for overflowing code textareas.
+        const horizontalTextarea = documentObject.createElement("textarea");
+        documentObject.body.appendChild(horizontalTextarea);
+        horizontalTextarea.scrollHeight = 90;
+        horizontalTextarea.clientHeight = 76;
+        horizontalTextarea.offsetHeight = 94;
+        autoSizeTextarea(horizontalTextarea);
+        assert.equal(horizontalTextarea.style.height, "108px");
+        horizontalTextarea.remove();
     } finally {
         app.dispose();
     }
