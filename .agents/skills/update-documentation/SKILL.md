@@ -19,6 +19,7 @@ description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions)
 | `docs/specs/core-state-events.md` | Single-vault state (`CoreVaultPhase`, `vault_epoch`, `close_vault`), `EventBus`, `CoreEventEnvelope`, IPC/SSE replay, `reconcile_external_file_change`. |
 | `docs/specs/logging.md` | Structured log format, tags, redaction, `7`-day/`5`-file retention, Clear/Disable deletion, `app-log` contract. |
 | `docs/specs/ui-framework.md` | 7-region vanilla App Shell, active-plugin side/bottom-panel scoping, `ribbon_bottom`, `app-base`, `stratomicon-plugin://`, `transport.js`. |
+| `docs/specs/ui-design-0.1.0-draft.md` | Independent visual design language (`STRAT-UI-*`): three-tier CSS tokens, Dark/Light neutral surface planes and semantic signals, WCAG contrast matrix, typography, concentric geometry, depth/z-index tiers, states, motion, monochrome icons, shared primitives, and entity-blind `.nom` block card archetypes (Framed Block Card standard). |
 | `docs/specs/server-mcp.md` | `stratomicon-server` HTTP/SSE API, MCP JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, env vars. |
 | `docs/guides/plugins.md` | Reference plugin layouts, WASM build/test commands, `.nomp` packaging, and manual verification guides (`pdf`, `mock-external`). |
 | `docs/decisions/` (on demand) | Architecture Decision Records (ADRs) created when open design boundaries lock. |
