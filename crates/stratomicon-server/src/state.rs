@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Thread-safe server state composing [`CoreBridge`] with HTTP/MCP host policies and sessions.
+//! Thread-safe server state composing [`CoreBridge`] with HTTP/MCP host policies and SSE fan-out.
 
-use std::collections::BTreeMap;
 use std::env;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::fs;
@@ -12,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{CoreApi, CoreVaultPhase, EventSubscriptionId, MutationSource, RuntimeMode};
 use stratomicon_library::constant_time_eq_bytes;
@@ -25,9 +23,6 @@ use tokio::sync::{broadcast, watch};
 use crate::error::ServerError;
 use crate::events::{EventStreamSetup, PreparedSseEvent, SseConnectionGuard};
 
-/// Maximum concurrent active MCP sessions tracked in memory.
-pub const MAX_MCP_SESSIONS: usize = 1024;
-
 /// Maximum concurrent Server-Sent Events (`/api/events`) client streams permitted per server.
 pub const MAX_SSE_CONNECTIONS: usize = 64;
 
@@ -36,9 +31,6 @@ const DEFAULT_FALLBACK_VAULT_DIR: &str = "stratomicon-server-vault";
 
 /// Capacity of the internal Tokio broadcast channel fanning out core events to SSE subscribers.
 const EVENT_BROADCAST_CAPACITY: usize = 512;
-
-/// Idle time-to-live for tracked Streamable HTTP MCP sessions before automatic eviction.
-const MCP_SESSION_TTL: Duration = Duration::from_hours(1);
 
 /// Identifies whether `stratomicon-server` runs standalone or embedded inside `stratomicon-app`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,8 +136,6 @@ impl ServerState {
                 latest_event_sequence,
                 latest_vault_epoch,
                 listen_address: Mutex::new(None),
-                mcp_sessions: Mutex::new(BTreeMap::new()),
-                session_counter: AtomicU64::new(1),
                 shutdown_sender,
             }),
         }
@@ -206,16 +196,6 @@ impl ServerState {
         &self.bridge
     }
 
-    /// Allocates and registers a bounded Streamable HTTP MCP session identifier, evicting expired
-    /// sessions (and the oldest active session if still at capacity).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ServerError::StateUnavailable`] when the session lock is poisoned.
-    pub fn create_mcp_session(&self) -> Result<String, ServerError> {
-        self.create_mcp_session_at(Instant::now())
-    }
-
     /// Creates a new local vault directory under `parent_path`, opens it, and registers it.
     ///
     /// # Errors
@@ -266,15 +246,6 @@ impl ServerState {
             self.inner.host_mode.as_str(),
             true,
         )?)
-    }
-
-    /// Checks whether a Streamable HTTP MCP session identifier is active and unexpired.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ServerError::StateUnavailable`] if the session lock is poisoned.
-    pub fn has_mcp_session(&self, session_id: &str) -> Result<bool, ServerError> {
-        self.has_mcp_session_at(session_id, Instant::now())
     }
 
     /// Returns true when Streamable HTTP MCP endpoints are enabled by `config.nom`.
@@ -353,23 +324,6 @@ impl ServerState {
             api.open_vault(&target_path, seed_if_empty)
         })?;
         Ok(VaultSnapshotDto::from(snapshot))
-    }
-
-    /// Removes an active Streamable HTTP MCP session identifier, returning true if it existed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ServerError::StateUnavailable`] if the session lock is poisoned.
-    pub fn remove_mcp_session(&self, session_id: &str) -> Result<bool, ServerError> {
-        let mut sessions = self
-            .inner
-            .mcp_sessions
-            .lock()
-            .map_err(|_| ServerError::StateUnavailable)?;
-        let now = Instant::now();
-        Ok(sessions.remove(session_id).is_some_and(|(last_seen, _)| {
-            now.saturating_duration_since(last_seen) < MCP_SESSION_TTL
-        }))
     }
 
     /// Renames a registered vault directory on disk while preserving its stable vault ID.
@@ -542,29 +496,6 @@ impl ServerState {
         Ok(SseConnectionGuard::new(Arc::clone(counter)))
     }
 
-    /// Internal deterministic session allocation helper parameterized by `now` for clock-injected tests.
-    fn create_mcp_session_at(&self, now: Instant) -> Result<String, ServerError> {
-        let mut sessions = self
-            .inner
-            .mcp_sessions
-            .lock()
-            .map_err(|_| ServerError::StateUnavailable)?;
-        evict_expired_and_oldest_session(&mut sessions, now);
-
-        let sequence = self.inner.session_counter.fetch_add(1, Ordering::Relaxed);
-        let timestamp_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0_u128, |duration| duration.as_nanos());
-        let session_id = format!(
-            "smcp-{:x}-{:x}-{:x}",
-            std::process::id(),
-            timestamp_nanos,
-            sequence
-        );
-        sessions.insert(session_id.clone(), (now, sequence));
-        Ok(session_id)
-    }
-
     /// Enforces the host-mode active-vault switching policy (allowed standalone; opt-in embedded).
     fn ensure_remote_vault_switch_allowed(&self, core: &CoreApi) -> Result<(), ServerError> {
         if self.inner.host_mode == ServerHostMode::Standalone {
@@ -581,31 +512,13 @@ impl ServerState {
         }
     }
 
-    /// Internal deterministic session lookup helper refreshing sliding TTL or pruning expired entries.
-    fn has_mcp_session_at(&self, session_id: &str, now: Instant) -> Result<bool, ServerError> {
-        let mut sessions = self
-            .inner
-            .mcp_sessions
-            .lock()
-            .map_err(|_| ServerError::StateUnavailable)?;
-        let Some(entry) = sessions.get_mut(session_id) else {
-            return Ok(false);
-        };
-        if now.saturating_duration_since(entry.0) >= MCP_SESSION_TTL {
-            sessions.remove(session_id);
-            return Ok(false);
-        }
-        entry.0 = now;
-        Ok(true)
-    }
-
     /// Locks the managed core API instance, mapping mutex poisoning to [`ServerError::StateUnavailable`].
     fn lock_core(&self) -> Result<MutexGuard<'_, CoreApi>, ServerError> {
         Ok(self.bridge.lock_core()?)
     }
 }
 
-/// Internal heap-allocated server state shared across concurrent HTTP handlers and MCP sessions.
+/// Internal heap-allocated server state shared across concurrent HTTP handlers and SSE streams.
 struct ServerStateInner {
     active_sse_connections: Arc<AtomicUsize>,
     core: Arc<Mutex<CoreApi>>,
@@ -615,8 +528,6 @@ struct ServerStateInner {
     latest_event_sequence: Arc<AtomicU64>,
     latest_vault_epoch: Arc<AtomicU64>,
     listen_address: Mutex<Option<SocketAddr>>,
-    mcp_sessions: Mutex<BTreeMap<String, (Instant, u64)>>,
-    session_counter: AtomicU64,
     shutdown_sender: watch::Sender<bool>,
 }
 
@@ -645,22 +556,6 @@ where
     tokio::task::spawn_blocking(operation)
         .await
         .map_err(|_| ServerError::StateUnavailable)?
-}
-
-/// Removes expired MCP sessions and evicts the least-recently-used session if still at capacity.
-fn evict_expired_and_oldest_session(sessions: &mut BTreeMap<String, (Instant, u64)>, now: Instant) {
-    sessions
-        .retain(|_, (last_seen, _)| now.saturating_duration_since(*last_seen) < MCP_SESSION_TTL);
-    if sessions.len() < MAX_MCP_SESSIONS {
-        return;
-    }
-    let oldest_key = sessions
-        .iter()
-        .min_by_key(|(_, &(last_seen, sequence))| (last_seen, sequence))
-        .map(|(session_id, _)| session_id.clone());
-    if let Some(session_id) = oldest_key {
-        sessions.remove(&session_id);
-    }
 }
 
 /// Resolves an explicit vault path or falls back to configured default, active path, or temp vault.
@@ -747,51 +642,6 @@ mod tests {
         assert!(!configured.verify_auth_token(Some("wrong")));
         assert!(configured.verify_auth_token(Some("top-secret")));
         assert!(configured.canonical_frontend_dir().is_some());
-    }
-
-    #[test]
-    fn mcp_sessions_evict_expired_and_oldest_entries_at_capacity() {
-        let state = ServerState::new(RuntimeMode::LocalVault);
-        let start = Instant::now();
-        let first_session = state
-            .create_mcp_session_at(start)
-            .expect("first session created");
-        assert!(state
-            .has_mcp_session_at(&first_session, start + Duration::from_mins(1))
-            .expect("active session lookup"));
-
-        let after_ttl = start + MCP_SESSION_TTL + Duration::from_mins(2);
-        assert!(
-            !state
-                .has_mcp_session_at(&first_session, after_ttl)
-                .expect("expired session lookup"),
-            "session must expire after MCP_SESSION_TTL"
-        );
-
-        let fill_time = after_ttl + Duration::from_secs(1);
-        let mut created = Vec::with_capacity(MAX_MCP_SESSIONS);
-        for _ in 0..MAX_MCP_SESSIONS {
-            created.push(
-                state
-                    .create_mcp_session_at(fill_time)
-                    .expect("session within capacity"),
-            );
-        }
-        let newest = state
-            .create_mcp_session_at(fill_time + Duration::from_secs(1))
-            .expect("oldest session must be evicted when at capacity");
-        assert!(
-            !state
-                .has_mcp_session_at(&created[0], fill_time + Duration::from_secs(1))
-                .expect("oldest session lookup"),
-            "oldest active session must be evicted at MAX_MCP_SESSIONS"
-        );
-        assert!(
-            state
-                .has_mcp_session_at(&newest, fill_time + Duration::from_secs(1))
-                .expect("newest session lookup"),
-            "newest session must remain active"
-        );
     }
 
     #[test]

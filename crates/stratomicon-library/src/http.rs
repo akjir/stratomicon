@@ -1,11 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Pure, zero-dependency HTTP `If-None-Match` (RFC 9110 weak comparison) and single byte-range
-//! (`Range: bytes=...`) parsers shared by `stratomicon-protocol`, `stratomicon-app`, and `stratomicon-server`.
+//! Pure, zero-dependency RFC 9110 HTTP header parsers (`If-None-Match`, byte `Range`,
+//! `Content-Type`, `Accept`, field-value validation, and Base64 sentinel decoding) shared by
+//! `stratomicon-protocol`, `stratomicon-app`, and `stratomicon-server`.
+
+use std::borrow::Cow;
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+
+use crate::base64::decode_base64_strict;
 
 /// Default maximum byte length served in a single `206 Partial Content` response slice (2 MiB).
 pub const MAX_HTTP_RANGE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Exact lowercase prefix introducing an RFC 4648 Base64-encoded HTTP header sentinel.
+const BASE64_SENTINEL_PREFIX: &str = "=?base64?";
+
+/// Exact closing delimiter terminating an RFC 4648 Base64-encoded HTTP header sentinel.
+const BASE64_SENTINEL_SUFFIX: &str = "?=";
+
+/// Maximum integer quality weight (`1.000` scaled by `1000`) for RFC 9110 `Accept` matching.
+const MAX_ACCEPT_QUALITY_MILLIS: u16 = 1000;
 
 /// Parsed outcome of a single RFC 9110 HTTP `Range: bytes=...` header against a resource of `total_size` bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +37,101 @@ pub enum ByteRangeResult {
     },
     /// Well-formed single byte range falls outside `[0, total_size)` (`416 Range Not Satisfiable`).
     Unsatisfiable,
+}
+
+/// Typed failure returned by [`decode_base64_header_sentinel`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeaderSentinelError {
+    /// Raw header contained a byte outside RFC 9110 field-value characters (`0x09`, `0x20..=0x7E`).
+    InvalidCharacters,
+    /// Header began with `=?base64?` but failed delimiter, RFC 4648 Base64, or UTF-8 validation.
+    MalformedSentinel,
+    /// Raw header exceeded the caller-supplied byte length limit.
+    ValueTooLarge,
+}
+
+impl Display for HeaderSentinelError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        let message = match self {
+            Self::InvalidCharacters => "HTTP header value contains forbidden bytes.",
+            Self::MalformedSentinel => "HTTP header Base64 sentinel encoding is malformed.",
+            Self::ValueTooLarge => "HTTP header value exceeds the maximum permitted byte length.",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl Error for HeaderSentinelError {}
+
+/// Best matched RFC 9110 `Accept` specificity and quality weight for `application/json`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct AcceptMatchState {
+    quality: u16,
+    specificity: u8,
+}
+
+impl AcceptMatchState {
+    /// Updates the winning match using RFC 9110 specificity precedence (and max `q` on ties).
+    fn record(&mut self, specificity: u8, quality: u16) {
+        if specificity > self.specificity {
+            self.specificity = specificity;
+            self.quality = quality;
+        } else if specificity == self.specificity && quality > self.quality {
+            self.quality = quality;
+        }
+    }
+}
+
+/// Evaluates one or more RFC 9110 `Accept` header values and returns true when `application/json`
+/// is acceptable (`q > 0`).
+///
+/// An empty slice represents an omitted `Accept` header, which accepts any representation per
+/// RFC 9110 Section 12.5.1. More-specific ranges (`application/json`) override wildcards
+/// (`application/*`, `*/*`), including explicit `q=0` exclusions.
+#[must_use]
+pub fn accepts_json_media_type(accept_headers: &[&str]) -> bool {
+    if accept_headers.is_empty() {
+        return true;
+    }
+
+    let mut matched = AcceptMatchState::default();
+    for &header_value in accept_headers {
+        evaluate_accept_header_value(header_value, &mut matched);
+    }
+    matched.specificity > 0 && matched.quality > 0
+}
+
+/// Validates RFC 9110 field characters and length bounds, then decodes an optional
+/// `=?base64?<RFC4648-UTF-8>?=` sentinel header value without allocating on plain ASCII values.
+///
+/// # Errors
+///
+/// Returns [`HeaderSentinelError`] when `raw` exceeds `max_header_bytes`, contains forbidden
+/// bytes, or starts with exact lowercase `=?base64?` with malformed framing, Base64, or UTF-8.
+pub fn decode_base64_header_sentinel(
+    raw: &[u8],
+    max_header_bytes: usize,
+) -> Result<Cow<'_, str>, HeaderSentinelError> {
+    if raw.len() > max_header_bytes {
+        return Err(HeaderSentinelError::ValueTooLarge);
+    }
+    if !is_valid_http_field_value(raw) {
+        return Err(HeaderSentinelError::InvalidCharacters);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| HeaderSentinelError::InvalidCharacters)?;
+    let trimmed = trim_http_ows(text);
+
+    let Some(after_prefix) = trimmed.strip_prefix(BASE64_SENTINEL_PREFIX) else {
+        return Ok(Cow::Borrowed(trimmed));
+    };
+    let Some(base64_body) = after_prefix.strip_suffix(BASE64_SENTINEL_SUFFIX) else {
+        return Err(HeaderSentinelError::MalformedSentinel);
+    };
+    let decoded_bytes = decode_base64_strict(base64_body, max_header_bytes)
+        .map_err(|_| HeaderSentinelError::MalformedSentinel)?;
+    let decoded_text =
+        String::from_utf8(decoded_bytes).map_err(|_| HeaderSentinelError::MalformedSentinel)?;
+    Ok(Cow::Owned(decoded_text))
 }
 
 /// Evaluates an RFC 9110 `If-None-Match` header against `current_etag` using weak comparison
@@ -43,6 +154,39 @@ pub fn if_none_match_matches(raw_header: Option<&str>, current_etag: &str) -> bo
         let candidate_opaque = trimmed.strip_prefix("W/").unwrap_or(trimmed);
         candidate_opaque == current_opaque
     })
+}
+
+/// Returns true when `raw_content_type` is an RFC 9110 `application/json` media type with
+/// optional valid parameters and, if a `charset` parameter is present, case-insensitive `utf-8`.
+#[must_use]
+pub fn is_json_content_type(raw_content_type: &str) -> bool {
+    let trimmed = trim_http_ows(raw_content_type);
+    if trimmed.is_empty() || !is_valid_http_field_value(trimmed.as_bytes()) {
+        return false;
+    }
+
+    let (media_type, mut remainder) = split_unquoted_delimiter(trimmed, b';');
+    if !trim_http_ows(media_type).eq_ignore_ascii_case("application/json") {
+        return false;
+    }
+
+    let mut seen_charset = false;
+    while let Some(rest) = remainder {
+        let (parameter, next) = split_unquoted_delimiter(rest, b';');
+        remainder = next;
+        if !validate_json_content_type_parameter(parameter, &mut seen_charset) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns true iff every byte in `raw` is a legal RFC 9110 visible ASCII or whitespace field byte
+/// (`0x09` HTAB, `0x20` SP, or `0x21..=0x7E` VCHAR).
+#[must_use]
+pub fn is_valid_http_field_value(raw: &[u8]) -> bool {
+    raw.iter()
+        .all(|&byte| byte == b'\t' || (0x20..=0x7E).contains(&byte))
 }
 
 /// Parses a single RFC 9110 `Range: bytes=...` header against a resource of `total_size` bytes,
@@ -83,6 +227,147 @@ pub fn parse_single_byte_range(
     let max_end_for_chunk = start.saturating_add(max_span - 1);
     let end = unbounded_end.min(max_end_for_chunk).min(total_size - 1);
     ByteRangeResult::Satisfied { end, start }
+}
+
+/// Trims leading and trailing RFC 9110 optional whitespace (`SP` `0x20` and `HTAB` `0x09`).
+#[must_use]
+pub fn trim_http_ows(raw: &str) -> &str {
+    raw.trim_matches([' ', '\t'])
+}
+
+/// Evaluates all comma-separated media ranges in a single `Accept` header value.
+fn evaluate_accept_header_value(header_value: &str, matched: &mut AcceptMatchState) {
+    let mut remainder = Some(header_value);
+    while let Some(current) = remainder {
+        let (entry, next) = split_unquoted_delimiter(current, b',');
+        remainder = next;
+        evaluate_accept_media_range(entry, matched);
+    }
+}
+
+/// Evaluates one RFC 9110 media range entry (`type/subtype; param=...; q=...`) for `application/json`.
+fn evaluate_accept_media_range(raw_entry: &str, matched: &mut AcceptMatchState) {
+    let trimmed = trim_http_ows(raw_entry);
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let (raw_media_range, parameters) = split_unquoted_delimiter(trimmed, b';');
+    let base_specificity = match_json_media_range_specificity(trim_http_ows(raw_media_range));
+    if base_specificity == 0 {
+        return;
+    }
+
+    let Some((specificity, quality)) = parse_accept_parameters(base_specificity, parameters) else {
+        return;
+    };
+    matched.record(specificity, quality);
+}
+
+/// Returns true when `raw` is a non-empty RFC 9110 HTTP token (`1*tchar`).
+fn is_rfc9110_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Returns RFC 9110 specificity for `application/json` (`3` exact, `2` `application/*`, `1` `*/*`, `0` none).
+fn match_json_media_range_specificity(media_range: &str) -> u8 {
+    let Some((media_type, media_subtype)) = media_range.split_once('/') else {
+        return 0;
+    };
+    if media_type.eq_ignore_ascii_case("application") && media_subtype.eq_ignore_ascii_case("json")
+    {
+        return 3;
+    }
+    if media_type.eq_ignore_ascii_case("application") && media_subtype == "*" {
+        return 2;
+    }
+    if media_type == "*" && media_subtype == "*" {
+        return 1;
+    }
+    0
+}
+
+/// Validates RFC 9110 media-range parameters, single `q` weight, and `accept-ext` parameters.
+fn parse_accept_parameters(base_specificity: u8, mut remainder: Option<&str>) -> Option<(u8, u16)> {
+    let mut specificity = base_specificity;
+    let mut quality = MAX_ACCEPT_QUALITY_MILLIS;
+    let mut seen_q = false;
+    let mut seen_charset = false;
+
+    while let Some(rest) = remainder {
+        let (parameter, next) = split_unquoted_delimiter(rest, b';');
+        remainder = next;
+        let trimmed = trim_http_ows(parameter);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen_q {
+            if !validate_accept_extension_parameter(trimmed) {
+                return None;
+            }
+            continue;
+        }
+        let (name, value) = trimmed.split_once('=')?;
+        if name.eq_ignore_ascii_case("q") {
+            quality = parse_rfc9110_qvalue(value)?;
+            seen_q = true;
+            continue;
+        }
+        if !validate_accept_media_parameter(name, value, &mut seen_charset) {
+            return None;
+        }
+        if base_specificity == 3 {
+            specificity = 4;
+        }
+    }
+    Some((specificity, quality))
+}
+
+/// Parses an RFC 9110 `qvalue` (`0(\.[0-9]{0,3})?` or `1(\.0{0,3})?`) into fixed-point `0..=1000`.
+fn parse_rfc9110_qvalue(raw: &str) -> Option<u16> {
+    if raw == "1" {
+        return Some(MAX_ACCEPT_QUALITY_MILLIS);
+    }
+    if let Some(fraction) = raw.strip_prefix("1.") {
+        if fraction.len() <= 3 && fraction.bytes().all(|byte| byte == b'0') {
+            return Some(MAX_ACCEPT_QUALITY_MILLIS);
+        }
+        return None;
+    }
+    if raw == "0" {
+        return Some(0);
+    }
+    let fraction = raw.strip_prefix("0.")?;
+    if fraction.len() > 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let mut scaled: u16 = 0;
+    let mut multiplier: u16 = 100;
+    for byte in fraction.bytes() {
+        scaled += u16::from(byte - b'0') * multiplier;
+        multiplier /= 10;
+    }
+    Some(scaled)
 }
 
 /// Parses a strict ASCII unsigned decimal integer without signs or whitespace.
@@ -131,8 +416,127 @@ fn resolve_unclamped_bounds(
     Ok((start, requested_end.min(total_size - 1)))
 }
 
+/// Splits `input` at the first occurrence of ASCII `delimiter` outside RFC 9110 quoted strings.
+fn split_unquoted_delimiter(input: &str, delimiter: u8) -> (&str, Option<&str>) {
+    let bytes = input.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            in_quotes = true;
+        } else if byte == delimiter {
+            let head = input.get(..index).unwrap_or(input);
+            let tail = input.get(index + 1..).unwrap_or_default();
+            return (head, Some(tail));
+        }
+    }
+    (input, None)
+}
+
+/// Extracts an unquoted RFC 9110 token or unescapes a valid RFC 9110 Section 5.6.4 quoted string.
+fn unquote_http_parameter_value(raw_value: &str) -> Option<Cow<'_, str>> {
+    let Some(after_open) = raw_value.strip_prefix('"') else {
+        return is_rfc9110_token(raw_value).then_some(Cow::Borrowed(raw_value));
+    };
+    let inner = after_open.strip_suffix('"')?;
+    if !inner.as_bytes().contains(&b'\\') {
+        let valid_qdtext = inner
+            .bytes()
+            .all(|byte| byte != b'"' && (byte == b'\t' || (0x20..=0x7E).contains(&byte)));
+        return valid_qdtext.then_some(Cow::Borrowed(inner));
+    }
+
+    let mut unescaped = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for byte in inner.bytes() {
+        let is_field_byte = byte == b'\t' || (0x20..=0x7E).contains(&byte);
+        if escaped {
+            if !is_field_byte {
+                return None;
+            }
+            unescaped.push(char::from(byte));
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' || !is_field_byte {
+            return None;
+        } else {
+            unescaped.push(char::from(byte));
+        }
+    }
+    (!escaped).then_some(Cow::Owned(unescaped))
+}
+
+/// Validates a single RFC 9110 Section 12.5.1 `accept-ext` parameter following `q=...`.
+fn validate_accept_extension_parameter(trimmed: &str) -> bool {
+    if let Some((name, value)) = trimmed.split_once('=') {
+        if name.eq_ignore_ascii_case("q") || !is_rfc9110_token(name) {
+            return false;
+        }
+        return unquote_http_parameter_value(value).is_some();
+    }
+    is_rfc9110_token(trimmed) && !trimmed.eq_ignore_ascii_case("q")
+}
+
+/// Validates a pre-`q` media-range parameter against the server's UTF-8 `application/json` output.
+fn validate_accept_media_parameter(name: &str, value: &str, seen_charset: &mut bool) -> bool {
+    if !is_rfc9110_token(name) {
+        return false;
+    }
+    let Some(unquoted) = unquote_http_parameter_value(value) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("charset") {
+        if *seen_charset {
+            return false;
+        }
+        *seen_charset = true;
+        return unquoted.eq_ignore_ascii_case("utf-8");
+    }
+    false
+}
+
+/// Validates a single `; name=value` parameter on an `application/json` `Content-Type` header.
+fn validate_json_content_type_parameter(raw_parameter: &str, seen_charset: &mut bool) -> bool {
+    let trimmed = trim_http_ows(raw_parameter);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some((name, value)) = trimmed.split_once('=') else {
+        return false;
+    };
+    if !is_rfc9110_token(name) {
+        return false;
+    }
+    let Some(unquoted_value) = unquote_http_parameter_value(value) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("charset") {
+        if *seen_charset {
+            return false;
+        }
+        *seen_charset = true;
+        return unquoted_value.eq_ignore_ascii_case("utf-8");
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::*;
 
     #[test]
@@ -211,5 +615,183 @@ mod tests {
                 "expected Ignore for `{ignored}`"
             );
         }
+    }
+
+    #[test]
+    fn http_field_value_and_ows_trimming_enforce_rfc_9110_boundaries() {
+        assert!(is_valid_http_field_value(b""));
+        assert!(is_valid_http_field_value(b" \t2026-07-28 !~ "));
+        for invalid in [
+            b"bad\rvalue".as_slice(),
+            b"bad\nvalue".as_slice(),
+            b"bad\0value".as_slice(),
+            b"bad\x7fvalue".as_slice(),
+            "utf8-ü".as_bytes(),
+        ] {
+            assert!(
+                !is_valid_http_field_value(invalid),
+                "expected invalid RFC 9110 field value for `{invalid:?}`"
+            );
+        }
+        assert_eq!(trim_http_ows(" \t tools/list \t "), "tools/list");
+        assert_eq!(trim_http_ows("\r\ntools/list\n"), "\r\ntools/list\n");
+    }
+
+    #[test]
+    fn json_content_type_and_accept_negotiation_follow_rfc_9110_rules() {
+        for valid in [
+            "application/json",
+            "APPLICATION/JSON",
+            "application/json; charset=utf-8",
+            "application/json; charset=\"UTF-8\"",
+            "application/json; charset=\"utf\\-8\"",
+            "application/json; profile=\"https://example.com/a\\\"b\"",
+            "application/json; note=\"a\\\\b\"",
+            "application/json ; version=1 ; CHARSET=utf-8",
+        ] {
+            assert!(
+                is_json_content_type(valid),
+                "expected JSON content type for `{valid}`"
+            );
+        }
+        for invalid in [
+            "",
+            "text/plain",
+            "application/json-patch+json",
+            "application/json; charset=latin1",
+            "application/json; charset=\"iso-8859-1\"",
+            "application/json; charset=utf-8; charset=UTF-8",
+            "application/json; charset = utf-8",
+            "application/json; charset = \"utf-8\"",
+            "application/json; version = 1",
+            "application/json; charset=",
+            "application/json; =utf-8",
+            "application/json; charset=\"utf-8",
+            "application/json; note=\"trailing\\",
+        ] {
+            assert!(
+                !is_json_content_type(invalid),
+                "expected rejection for content type `{invalid}`"
+            );
+        }
+
+        assert!(accepts_json_media_type(&[]));
+        assert!(accepts_json_media_type(&[
+            "application/json, text/event-stream"
+        ]));
+        assert!(accepts_json_media_type(&[
+            "text/event-stream",
+            "application/json"
+        ]));
+        assert!(accepts_json_media_type(&["application/json"]));
+        assert!(accepts_json_media_type(&[
+            "application/json; charset=utf-8"
+        ]));
+        assert!(accepts_json_media_type(&[
+            "application/json; charset=\"utf\\-8\"; q=0.5"
+        ]));
+        assert!(accepts_json_media_type(&["application/*"]));
+        assert!(accepts_json_media_type(&["*/*"]));
+        assert!(accepts_json_media_type(&[
+            "text/plain;q=0.9, application/json;q=0.1"
+        ]));
+        assert!(accepts_json_media_type(&[
+            "application/json;q=0.5;p=\"a,b\""
+        ]));
+        assert!(accepts_json_media_type(&["application/json;q=0.5;ext"]));
+        assert!(accepts_json_media_type(&[
+            "application/json;q=0, application/json;q=0.5"
+        ]));
+
+        for rejected in [
+            vec![""],
+            vec!["text/plain"],
+            vec!["text/event-stream"],
+            vec!["application/xml, text/event-stream"],
+            vec!["application/json;q=0"],
+            vec!["application/json;q=0.000, */*;q=1"],
+            vec!["application/*;q=0, */*;q=1"],
+            vec!["*/*;q=0"],
+            vec!["application/json;q=1.5"],
+            vec!["application/json;q=abc"],
+            vec!["application/json; q=0; q=1"],
+            vec!["application/json; p=\"unterminated; q=0"],
+            vec!["application/json; ="],
+            vec!["application/json; bad name=bad value"],
+            vec!["application/json; p=\"foo\"bar"],
+            vec!["application / json"],
+            vec!["application / *"],
+            vec!["* / *"],
+            vec!["application/json; q = 0.5"],
+            vec!["application/json; charset=latin1"],
+            vec!["application/json; charset=utf-8; q=0, application/json; q=1"],
+            vec!["application/json; q=0, application/json; version=2; q=1"],
+        ] {
+            assert!(
+                !accepts_json_media_type(&rejected),
+                "expected 406 rejection for Accept `{rejected:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn base64_header_sentinel_decoder_handles_ascii_utf8_literals_and_errors() {
+        assert_eq!(
+            decode_base64_header_sentinel(b"  get_entity\t", 256).expect("plain ASCII"),
+            Cow::Borrowed("get_entity")
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"=?base64?SGVsbG8sIOS4lueVjA==?=", 256)
+                .expect("UTF-8 sentinel"),
+            Cow::Owned::<str>("Hello, 世界".to_owned())
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"=?base64?IHBhZGRlZCA=?=", 256)
+                .expect("padded whitespace sentinel"),
+            Cow::Owned::<str>(" padded ".to_owned())
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"=?base64??=", 256).expect("empty sentinel"),
+            Cow::Owned::<str>(String::new())
+        );
+        let literal_sentinel = "=?base64?Zm9v?=";
+        let encoded_literal = format!(
+            "=?base64?{}?=",
+            crate::base64::encode_base64(literal_sentinel.as_bytes())
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(encoded_literal.as_bytes(), 256)
+                .expect("double-encoded literal sentinel"),
+            Cow::Owned::<str>(literal_sentinel.to_owned())
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"=?BASE64?Zm9v?=", 256)
+                .expect("uppercase marker is literal, not decoded"),
+            Cow::Borrowed("=?BASE64?Zm9v?=")
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"=?base64?Zm9v", 256),
+            Err(HeaderSentinelError::MalformedSentinel)
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"=?base64?=", 256),
+            Err(HeaderSentinelError::MalformedSentinel)
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"=?base64?Zh==?=", 256),
+            Err(HeaderSentinelError::MalformedSentinel)
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"=?base64?/w==?=", 256),
+            Err(HeaderSentinelError::MalformedSentinel)
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"bad\nvalue", 256),
+            Err(HeaderSentinelError::InvalidCharacters)
+        );
+        assert_eq!(
+            decode_base64_header_sentinel(b"0123456789", 9),
+            Err(HeaderSentinelError::ValueTooLarge)
+        );
     }
 }

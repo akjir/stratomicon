@@ -20,11 +20,12 @@ description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions)
 | `docs/specs/strat-logging-spec-0.1.0.md` | Structured log format, tags, redaction, `7`-day/`5`-file retention, Clear/Disable deletion, `app-log` contract. |
 | `docs/specs/strat-ui-framework-spec-0.1.0.md` | 7-region vanilla App Shell, active-plugin side/bottom-panel scoping, `ribbon_bottom`, `app-base`, `stratomicon-plugin://`, `transport.js` (active draft: `0.2.0-draft`). |
 | `docs/specs/strat-ui-design-spec-0.1.0-draft.md` | Independent visual design language (`STRAT-UI-*`): three-tier CSS tokens, Dark/Light neutral surface planes and semantic signals, WCAG contrast matrix, typography, concentric geometry, depth/z-index tiers, states, motion, monochrome icons, shared primitives, and entity-blind `.nom` block card archetypes (Framed Block Card standard). |
-| `docs/specs/strat-server-mcp-spec-0.1.0.md` | `stratomicon-server` HTTP/SSE API, MCP JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, env vars (active draft: `0.2.0-draft`). |
+| `docs/specs/strat-server-mcp-spec-0.2.0.md` | `stratomicon-server` HTTP/SSE API, stateless MCP `2026-07-28` JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, env vars. |
 | `docs/guides/plugins.md` | Reference plugin layouts, WASM build/test commands, `.nomp` packaging, and manual verification guides (`pdf`, `mock-external`). |
 | `docs/decisions/` (on demand) | Architecture Decision Records (ADRs) created when open design boundaries lock. |
 | `README.md` (root, if present) | Entry point (`< 130`L): features, platforms (`Windows`, `Linux`, `Android`), build/run commands, `docs/` links (no internal symbol lists). |
 | `CHANGELOG.md` (root, if present) | Keep a Changelog user-facing release history maintained via `changelog-updater`. |
+| `stratomicon.code-workspace` | VS Code workspace settings, `rust-analyzer` linked projects and non-glob exclusions, tasks, and debug launches; sync when crates, Core plugins, excluded WASM crates, `vendor/` dirs, scripts, binaries, or CLI/env flags change (enforced by `scripts/check-rules.py`). |
 
 ## 2. Spec Versioning & Draft Lifecycle (`P-SPEC-DRAFT`)
 1. **Uniform naming and `-draft` creation:** Every file in `docs/specs/` MUST match `docs/specs/<namespace>-<topic>-spec-<X.Y.Z>[-draft].md` (`<namespace>` is `nom` or `strat`, SemVer without leading `v`). Create every new specification or new version of an existing specification as `docs/specs/<namespace>-<topic>-spec-<X.Y.Z>-draft.md` (header `**Version:** <X.Y.Z>-draft` and draft `**Status:**`). When revising an existing finalized spec, copy from the current final into `<namespace>-<topic>-spec-<next-X.Y.Z>-draft.md`. Never create a new spec version directly as a final file.

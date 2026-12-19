@@ -59,6 +59,48 @@ async fn send_json(
     Ok((status, json_value))
 }
 
+async fn send_mcp_tool_call(
+    app: &axum::Router,
+    id: u64,
+    tool_name: &str,
+    arguments: Value,
+    token: Option<&str>,
+) -> Result<(StatusCode, Value), Box<dyn Error>> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(CONTENT_TYPE, "application/json")
+        .header(
+            axum::http::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", tool_name);
+    if let Some(bearer) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let request = builder.body(Body::from(payload.to_string()))?;
+    let response = app.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let json_value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Ok((status, json_value))
+}
+
 async fn read_sse_until(
     mut body: Body,
     expected_substring: &str,
@@ -127,19 +169,11 @@ async fn assert_embedded_vault_switches_blocked(
         );
     }
 
-    let (mcp_status, mcp_reply) = send_json(
+    let (mcp_status, mcp_reply) = send_mcp_tool_call(
         app,
-        Method::POST,
-        "/mcp",
-        Some(json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "open_vault",
-                "arguments": { "rawPath": vault_two_str, "seedIfEmpty": true }
-            }
-        })),
+        1,
+        "open_vault",
+        json!({ "rawPath": vault_two_str, "seedIfEmpty": true }),
         None,
     )
     .await?;
@@ -307,19 +341,11 @@ async fn sse_events_endpoint_streams_live_events_replays_history_and_enforces_au
         .as_str()
         .expect("entity id");
 
-    let (mcp_status, _) = send_json(
+    let (mcp_status, _) = send_mcp_tool_call(
         &app,
-        Method::POST,
-        "/mcp",
-        Some(json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "create_folder",
-                "arguments": { "relativePath": "mcp-folder" }
-            }
-        })),
+        2,
+        "create_folder",
+        json!({ "relativePath": "mcp-folder" }),
         Some(token),
     )
     .await

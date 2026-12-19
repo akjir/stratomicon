@@ -1,0 +1,618 @@
+{
+    "folders": [
+        {
+            "name": "Stratomicon",
+            "path": "."
+        }
+    ],
+    "settings": {
+        "editor.detectIndentation": true,
+        "editor.insertSpaces": true,
+        "editor.rulers": [
+            100
+        ],
+        "editor.tabSize": 4,
+        "files.encoding": "utf8",
+        "files.eol": "\n",
+        "files.exclude": {
+            "**/__pycache__": true,
+            "build": true,
+            "crates/stratomicon-app/gen": true,
+            "plugins/**/wasm/target": true,
+            "target": true
+        },
+        "files.insertFinalNewline": true,
+        "files.readonlyExclude": {
+            "plugins/**/vendor/THIRD_PARTY_NOTICES.json": true
+        },
+        "files.readonlyInclude": {
+            "plugins/**/vendor/**": true
+        },
+        "files.trimFinalNewlines": true,
+        "files.trimTrailingWhitespace": true,
+        "files.watcherExclude": {
+            "**/__pycache__/**": true,
+            "**/build/**": true,
+            "**/crates/stratomicon-app/gen/**": true,
+            "**/dist/**": true,
+            "**/plugins/**/vendor/**": true,
+            "**/plugins/**/wasm/target/**": true,
+            "**/target/**": true
+        },
+        "javascript.format.semicolons": "insert",
+        "javascript.preferences.importModuleSpecifier": "relative",
+        "javascript.preferences.importModuleSpecifierEnding": "js",
+        "javascript.preferences.quoteStyle": "double",
+        "javascript.updateImportsOnFileMove.enabled": "prompt",
+        "javascript.validate.enable": true,
+        "outline.collapseItems": "alwaysCollapse",
+        "rust-analyzer.cargo.buildScripts.enable": true,
+        "rust-analyzer.cargo.targetDir": true,
+        "rust-analyzer.check.allTargets": true,
+        "rust-analyzer.check.command": "clippy",
+        "rust-analyzer.files.exclude": [
+            "build",
+            "crates/stratomicon-app/gen",
+            "dist",
+            "plugins/core/mermaid/vendor",
+            "plugins/core/pdf/wasm/target",
+            "target"
+        ],
+        "rust-analyzer.imports.granularity.group": "module",
+        "rust-analyzer.imports.group.enable": true,
+        "rust-analyzer.imports.prefix": "crate",
+        "rust-analyzer.linkedProjects": [
+            "Cargo.toml",
+            "plugins/core/pdf/wasm/Cargo.toml"
+        ],
+        "rust-analyzer.procMacro.enable": true,
+        "search.exclude": {
+            "**/__pycache__/**": true,
+            "**/build/**": true,
+            "**/crates/stratomicon-app/gen/**": true,
+            "**/dist/**": true,
+            "**/plugins/**/vendor/**": true,
+            "**/plugins/**/wasm/target/**": true,
+            "**/target/**": true,
+            "Cargo.lock": true
+        },
+        "typescript.preferences.quoteStyle": "double",
+        "typescript.validate.enable": true,
+        "[markdown]": {
+            "editor.wordWrap": "on",
+            "files.trimTrailingWhitespace": true
+        },
+        "[rust]": {
+            "editor.defaultFormatter": "rust-lang.rust-analyzer",
+            "editor.formatOnSave": true,
+            "editor.tabSize": 4
+        }
+    },
+    "extensions": {
+        "recommendations": [
+            "rust-lang.rust-analyzer",
+            "tamasfe.even-better-toml",
+            "vadimcn.vscode-lldb",
+            "tauri-apps.tauri-vscode",
+            "timonwong.shellcheck",
+            "bierner.markdown-mermaid"
+        ]
+    },
+    "tasks": {
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "Verify: Full suite",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": {
+                    "kind": "test",
+                    "isDefault": true
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc",
+                    "$tsc"
+                ]
+            },
+            {
+                "label": "Verify: Fast loop",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--fast"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$tsc"
+                ]
+            },
+            {
+                "label": "Check: Rules and hygiene",
+                "type": "shell",
+                "command": "python3",
+                "windows": {
+                    "command": "python"
+                },
+                "args": [
+                    "scripts/check-rules.py",
+                    "--show-advisories"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Check: Rust clippy",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Check: Frontend JS types",
+                "type": "shell",
+                "command": "tsc",
+                "args": [
+                    "--noEmit",
+                    "-p",
+                    "jsconfig.json"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$tsc"
+                ]
+            },
+            {
+                "label": "Test: Rust workspace",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "test",
+                    "--workspace"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Test: Rust crate",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "test",
+                    "-p",
+                    "${input:rustCrate}"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Test: Rust PDF plugin WASM",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "test",
+                    "--manifest-path",
+                    "plugins/core/pdf/wasm/Cargo.toml"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Test: Frontend (Node)",
+                "type": "shell",
+                "command": "node",
+                "args": [
+                    "--test",
+                    "tests/frontend"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Build: Desktop app",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "build",
+                    "-p",
+                    "stratomicon-app"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": {
+                    "kind": "build",
+                    "isDefault": true
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Build: Standalone server",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "build",
+                    "-p",
+                    "stratomicon-server"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Build: Core PDF plugin WASM",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/build-plugin-wasm.sh"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Build: Android APK (debug)",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/build-android-apk.sh",
+                    "--debug"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Pack: Core plugin (.nomp)",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/pack-plugin.sh",
+                    "${input:corePluginDir}"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Run: Desktop app",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "run",
+                    "-p",
+                    "stratomicon-app"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "dedicated"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Run: Desktop app (bare App Shell)",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "run",
+                    "-p",
+                    "stratomicon-app"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}",
+                    "env": {
+                        "STRATOMICON_DISABLE_APP_PLUGINS": "1"
+                    }
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "dedicated"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
+                "label": "Run: Standalone HTTP/MCP server",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "run",
+                    "-p",
+                    "stratomicon-server",
+                    "--",
+                    "--bind",
+                    "127.0.0.1:3847",
+                    "--frontend-dir",
+                    "frontend"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "dedicated"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            }
+        ],
+        "inputs": [
+            {
+                "id": "rustCrate",
+                "type": "pickString",
+                "description": "Select a Rust workspace crate to test",
+                "options": [
+                    "stratomicon-library",
+                    "stratomicon-plugin",
+                    "stratomicon-ruleset",
+                    "stratomicon-core",
+                    "stratomicon-protocol",
+                    "stratomicon-server",
+                    "stratomicon-app"
+                ],
+                "default": "stratomicon-core"
+            },
+            {
+                "id": "corePluginDir",
+                "type": "pickString",
+                "description": "Select a Core plugin directory to pack into dist/plugins/",
+                "options": [
+                    "plugins/core/app-base",
+                    "plugins/core/app-log",
+                    "plugins/core/mermaid",
+                    "plugins/core/pdf"
+                ],
+                "default": "plugins/core/pdf"
+            }
+        ]
+    },
+    "launch": {
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "name": "Debug: Desktop app",
+                "type": "lldb",
+                "request": "launch",
+                "cargo": {
+                    "args": [
+                        "build",
+                        "--bin=stratomicon",
+                        "--package=stratomicon-app"
+                    ],
+                    "filter": {
+                        "name": "stratomicon",
+                        "kind": "bin"
+                    }
+                },
+                "args": [],
+                "cwd": "${workspaceFolder}",
+                "sourceLanguages": [
+                    "rust"
+                ]
+            },
+            {
+                "name": "Debug: Desktop app (bare App Shell)",
+                "type": "lldb",
+                "request": "launch",
+                "cargo": {
+                    "args": [
+                        "build",
+                        "--bin=stratomicon",
+                        "--package=stratomicon-app"
+                    ],
+                    "filter": {
+                        "name": "stratomicon",
+                        "kind": "bin"
+                    }
+                },
+                "args": [],
+                "env": {
+                    "STRATOMICON_DISABLE_APP_PLUGINS": "1"
+                },
+                "cwd": "${workspaceFolder}",
+                "sourceLanguages": [
+                    "rust"
+                ]
+            },
+            {
+                "name": "Debug: Standalone HTTP/MCP server",
+                "type": "lldb",
+                "request": "launch",
+                "cargo": {
+                    "args": [
+                        "build",
+                        "--bin=stratomicon-server",
+                        "--package=stratomicon-server"
+                    ],
+                    "filter": {
+                        "name": "stratomicon-server",
+                        "kind": "bin"
+                    }
+                },
+                "args": [
+                    "--bind",
+                    "127.0.0.1:3847",
+                    "--frontend-dir",
+                    "frontend"
+                ],
+                "env": {
+                    "STRATOMICON_LOG": "debug"
+                },
+                "cwd": "${workspaceFolder}",
+                "sourceLanguages": [
+                    "rust"
+                ]
+            },
+            {
+                "name": "Debug: Standalone MCP server (stdio)",
+                "type": "lldb",
+                "request": "launch",
+                "cargo": {
+                    "args": [
+                        "build",
+                        "--bin=stratomicon-server",
+                        "--package=stratomicon-server"
+                    ],
+                    "filter": {
+                        "name": "stratomicon-server",
+                        "kind": "bin"
+                    }
+                },
+                "args": [
+                    "--stdio"
+                ],
+                "env": {
+                    "STRATOMICON_LOG": "debug"
+                },
+                "cwd": "${workspaceFolder}",
+                "sourceLanguages": [
+                    "rust"
+                ]
+            },
+            {
+                "name": "Debug: Active frontend test (Node)",
+                "type": "node",
+                "request": "launch",
+                "program": "${file}",
+                "runtimeArgs": [
+                    "--test"
+                ],
+                "cwd": "${workspaceFolder}",
+                "console": "integratedTerminal",
+                "skipFiles": [
+                    "<node_internals>/**"
+                ]
+            },
+            {
+                "name": "Debug: All frontend tests (Node)",
+                "type": "node-terminal",
+                "request": "launch",
+                "command": "node --test tests/frontend",
+                "cwd": "${workspaceFolder}"
+            }
+        ]
+    }
+}

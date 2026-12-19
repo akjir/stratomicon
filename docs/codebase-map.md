@@ -18,7 +18,7 @@ All project documentation, specifications, architecture records, guides, and fut
 - `docs/specs/strat-logging-spec-0.1.0.md`: Unified core/plugin structured logging, secret sanitization, `7`-day/`5`-file retention, Clear/Disable deletion, and `app-log`.
 - `docs/specs/strat-ui-framework-spec-0.1.0.md` + `docs/specs/strat-ui-framework-spec-0.2.0-draft.md`: Seven-region vanilla App Shell, desktop Titlebar/Right panel chrome, active-plugin side and bottom panels, `context.signal`, hash-scoped `?v=<sha12>` asset URLs, lazy handler plugins, `visibilitychange` `trimMemory`, `ribbon_bottom`, `app-base`, and `app-log`.
 - `docs/specs/strat-ui-design-spec-0.1.0-draft.md`: Independent visual design language (`STRAT-UI-*`): three-tier CSS token model, Dark/Light neutral surface planes and paired semantic signals, WCAG contrast matrix, typography, concentric corner geometry, depth planes and z-index stacking tiers, spacing, deterministic states, motion, monochrome icons, shared primitives, and entity-blind `.nom` block card archetypes (including the Framed Block Card standard).
-- `docs/specs/strat-server-mcp-spec-0.1.0.md` + `docs/specs/strat-server-mcp-spec-0.2.0-draft.md`: `stratomicon-server` HTTP/SSE API (including `Range`/`206`/`416`, zero-read `304`, and `POST /api/runtime/trim-memory`), MCP JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, and env vars.
+- `docs/specs/strat-server-mcp-spec-0.2.0.md`: `stratomicon-server` HTTP/SSE API (including `Range`/`206`/`416`, zero-read `304`, and `POST /api/runtime/trim-memory`), modern-only stateless MCP `2026-07-28` JSON-RPC 2.0 over Streamable HTTP (`POST /mcp`) and bounded `stdio`, DNS rebinding (`Host`/`Origin`) and Bearer auth controls, CLI flags, and env vars.
 - `docs/guides/plugins.md`: App Shell visual slot map, panel/scoping rules, `.nom` block-handler plugin blueprint (`vendor/`, zero-footprint iframe teardown, disabled-block fallback), and reference guides for `mermaid`, `pdf`, and `mock-external`.
 - `docs/decisions/0001-plugin-tiers-and-vendored-assets.md`: ADR codifying the three-tier plugin classification, `<plugin_id>_<noun>` directive naming, `vendor/` governance, zero-footprint heavy runtime isolation, and unsupported/disabled block UI.
 - `docs/assets/app-shell-layout.svg`: Visual seven-region App Shell, panel ownership, Settings modal, and mobile drawer diagram embedded by `docs/guides/plugins.md` and `docs/specs/strat-ui-framework-spec-0.1.0.md`.
@@ -28,8 +28,8 @@ All project documentation, specifications, architecture records, guides, and fut
 Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon-ruleset` -> `stratomicon-core` -> `stratomicon-protocol` -> `stratomicon-server` / `stratomicon-app`. Shared dependency versions and internal crate paths live under `[workspace.dependencies]` in root `Cargo.toml`.
 
 ### `crates/stratomicon-library/src/` (DAG rank 0, `std`-only)
-- `base64.rs`: RFC 4648 Base64 encoding.
-- `http.rs`: RFC 9110 weak `If-None-Match` comparison and single byte `Range` parser (`MAX_HTTP_RANGE_CHUNK_BYTES`).
+- `base64.rs`: Strict RFC 4648 Base64 encoding and canonical-padding decoding (`decode_base64_strict`, `Base64DecodeError`).
+- `http.rs`: RFC 9110 weak `If-None-Match` comparison, single byte `Range` parser (`MAX_HTTP_RANGE_CHUNK_BYTES`), `Content-Type` / `Accept` negotiation, field-value/OWS helpers, and MCP `=?base64?...?=` header sentinel decoding (`decode_base64_header_sentinel`).
 - `identifier.rs`: Canonical lowercase identifier, `<plugin_id>`/`<namespace>`/`<section>` suffix, and HTML custom-element tag validation.
 - `nom_base/{mod,model,lexer,parser,serializer}.rs`: Shared rule-blind `NOM Base 1.0.0` Layer 1 AST (with span-insensitive `NOM-MODEL-003` equality and 1-based `SourceSpan`s), physical line lexer, single-pass `O(N)` parser, and canonical byte serializer.
 - `nom_id.rs`: `NOM Base 1.0.0` Base62 Entity/Vault ID and Block ID generators/validators, directive validation, and canonical node address parsing.
@@ -69,12 +69,13 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 - `bridge/{mod,vault,entities,files,plugins,config_logs}.rs`: Shared thread-safe `CoreBridge` wrapping `Arc<Mutex<CoreApi>>` with `MutationSource` attribution and DTO projection used by both `stratomicon-app` and `stratomicon-server`.
 - `config.rs`, `entities.rs`, `events.rs`, `files.rs`, `logging.rs`, `plugins.rs`, `ruleset.rs`, `vault.rs`: Shared wire DTOs (`ConfigScopeDto`, `EntityDetailDto`, `ActiveSchemaDto`, `CoreEventEnvelopeDto`, `OpenedVaultFileDto`, `LogSnapshotDto`, `PluginDescriptorDto`, `VaultSnapshotDto`, `ServerStatusDto`, etc.).
 
-### `crates/stratomicon-server/src/` (DAG rank 4, `axum` HTTP/SSE + MCP server)
-- `main.rs`, `lib.rs`, `config.rs`, `security.rs`, `error.rs`: CLI entry, loopback CORS/Bearer auth, and `ServerError` (`From<CoreBridgeError>`).
-- `state.rs`: Thread-safe `ServerState` composing `CoreBridge` with host-mode remote vault-switch guards, MCP session tracking, and SSE broadcast.
+### `crates/stratomicon-server/src/` (DAG rank 4, `axum` HTTP/SSE + MCP `2026-07-28` server)
+- `main.rs`, `lib.rs`, `config.rs`, `security.rs`, `error.rs`: CLI entry, loopback `Host`/`Origin` DNS-rebinding guards, CORS/Bearer auth, and `ServerError` (`From<CoreBridgeError>`).
+- `state.rs`: Thread-safe `ServerState` composing `CoreBridge` with host-mode remote vault-switch guards and SSE broadcast (stateless MCP; no session store).
 - `events.rs`: Bounded SSE stream bridge (`/api/events`).
-- `http/{mod,vaults,entities,files,plugins,config_logs}.rs`: Router assembly, auth/CORS middleware, `/health`, `/api/events`, `/mcp`, static frontend hosting, and domain REST route handlers.
-- `mcp/{mod,tools,resources}.rs`, `stdio.rs`: MCP JSON-RPC 2.0 dispatcher, 22 tools, `stratomicon://` resources/templates (`stratomicon://schema`, `stratomicon://entities/{entity_id}`), prompts (`summarize_entity`, `draft_nom_entity`), and bounded stdio loop.
+- `http/{mod,vaults,entities,files,plugins,config_logs}.rs`: Router assembly, loopback `Host`/`Origin`/auth/CORS middleware, `/health`, `/api/events`, stateless Streamable HTTP `POST /mcp`, static frontend hosting, and domain REST route handlers.
+- `mcp/{mod,protocol,tools,resources}.rs`, `stdio.rs`: Stateless MCP `2026-07-28` JSON-RPC 2.0 dispatcher, `_meta`/Streamable HTTP header & `CacheableResult` builders (`protocol.rs`), 22 lexicographically sorted tools, `stratomicon://` resources/templates (`stratomicon://schema`, `stratomicon://entities/{entity_id}`), prompts (`draft_nom_entity`, `summarize_entity`), and bounded stdio loop.
+- `tests/{http_api,mcp_protocol,mcp_conformance_2026_07_28,reactive_events}.rs`: REST/security, MCP end-to-end, MCP `2026-07-28` standard conformance, and SSE/embedded lifecycle test suites.
 
 ### `crates/stratomicon-app/src/` (DAG rank 5, Tauri v2 shell for Windows, Linux, Android)
 - Crate root `build.rs` plus `src/core_plugins/{mod,bundle,whitelist}.rs`: Compile-time SHA-256 Core plugin whitelist, embedded Core plugin bundle generator, and atomic app-local materialization for Android and standalone installs.
@@ -113,10 +114,11 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 
 - `platforms/android/`: Tracked Android source overlay (`AndroidManifest.xml`, `MainActivity.kt`, `res/xml/file_paths.xml`, `res/values*/{colors,themes}.xml`) synced into disposable `crates/stratomicon-app/gen/android/` during APK builds.
 - `.cargo/config.toml`, `build/`, `dist/`: Relocates intermediate Cargo artifacts to `build/cargo/`, WASM builds to `build/wasm/`, and finished packages (`.apk`, `.nomp`) to `dist/<platform>/`.
+- `stratomicon.code-workspace`: VS Code workspace configuration (hygiene settings, `rust-analyzer` linked projects and exclusions, JS ESM preferences, verification/build/run tasks, and CodeLLDB/Node debug launches); kept synchronized with workspace crates, Core plugins, excluded Rust manifests, `vendor/` dirs, binaries, and scripts.
 - `tests/frontend/helpers/{mock_dom,shell_harness,app_base_harness}.mjs`: Shared Mock DOM and transport harnesses.
 - `tests/frontend/*.test.mjs`: Feature-scoped frontend test suites run via `node --test tests/frontend/*.test.mjs`.
 - `scripts/verify.sh`: Unified verification runner (`--fast` for rules/fmt/node/tsc; default for full workspace and excluded plugin WASM crate gates).
-- `scripts/check-rules.py`: Automated hygiene, spec draft/final versioning (`P-SPEC-DRAFT`), `plugins/{core,examples}/<id>/vendor/` `THIRD_PARTY_NOTICES.json` SHA-256 and SPDX verification, Rust internal module DAG (`crate::`/`self::`/`super::`) and ES-module DAG cycle detection, import order, forbidden sink/macro/`#[allow]`, `AGENTS.md` size, and Tauri command parity checks across workspace crates and plugin Rust crates.
+- `scripts/check-rules.py`: Automated hygiene, spec draft/final versioning (`P-SPEC-DRAFT`), `plugins/{core,examples}/<id>/vendor/` `THIRD_PARTY_NOTICES.json` SHA-256 and SPDX verification, Rust internal module DAG (`crate::`/`self::`/`super::`) and ES-module DAG cycle detection, import order, forbidden sink/macro/`#[allow]`, `AGENTS.md` size, Tauri command parity, and `stratomicon.code-workspace` parity checks across workspace crates and plugin Rust crates.
 - `scripts/install-linux.sh`, `scripts/build-android-apk.sh`, `scripts/build-plugin-wasm.sh`, `scripts/pack-plugin.sh`: Linux desktop install/update/uninstall (`~/.local` or `--system` `/usr/local`), Android APK build/signing (`dist/android/`), Core WASM build (`build/wasm/`), and deterministic `.nomp` packaging (`dist/plugins/`).
 
 ## 6. Vertical-Slice Change Checklists
@@ -139,3 +141,4 @@ Strict unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stra
 2. Declare `ruleset_file` in `plugin.nom` (`STRAT-PLUGIN 0.3.0`). Ruleset-only plugins work immediately via `app-base`'s `ActiveSchema`-driven generic view (`schema_form_view.js`).
 3. Optionally declare `entity_handler` / `block_handler` blocks in `plugin.nom` and implement vanilla Web Components (`setPluginContext` / `updateNomContext` / `disconnectedCallback`) loaded via `shell.nomViews`.
 4. Add unit and integration tests covering `ActiveSchema` scaffolding, Layer 2 validation, `NOM-EXT-001` extra-field preservation, and component interactions.
+5. For bundled Core plugins (or new workspace crates, excluded WASM crates, `vendor/` dirs, binaries, or scripts), sync `stratomicon.code-workspace` (`rust-analyzer.linkedProjects`, `rust-analyzer.files.exclude`, `tasks`, and `launch`) and verify with `scripts/verify.sh`.

@@ -1253,8 +1253,22 @@ mod tests {
             &router,
             Method::POST,
             "/mcp",
-            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })),
-            &[],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            })),
+            &[
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "tools/list"),
+            ],
         )
         .await;
         assert_eq!(mcp_status, StatusCode::OK);

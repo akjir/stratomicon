@@ -17,15 +17,17 @@ mod stdio;
 pub use stratomicon_protocol::{CoreEventDto, CoreEventEnvelopeDto};
 
 pub use crate::config::{
-    CliParseOutcome, ServerConfig, TransportMode, DEFAULT_BIND_ADDRESS, MAX_AUTH_TOKEN_BYTES,
+    api_token_from_env, validate_auth_token, CliParseOutcome, ServerConfig, TransportMode,
+    DEFAULT_BIND_ADDRESS, MAX_AUTH_TOKEN_BYTES,
 };
 pub use crate::error::ServerError;
 pub use crate::http::{
     build_router, run_http_server, spawn_http_server, RunningServerHandle, MAX_HTTP_BODY_BYTES,
 };
 pub use crate::mcp::{
-    handle_mcp_raw_message, handle_mcp_value, McpOutcome, MAX_MCP_BATCH_SIZE,
-    MAX_MCP_MESSAGE_BYTES, MCP_PROTOCOL_VERSION,
+    handle_mcp_http_message, handle_mcp_raw_message, handle_mcp_value, McpHttpHeaderContext,
+    McpOutcome, MAX_MCP_HEADER_VALUE_BYTES, MAX_MCP_MESSAGE_BYTES, MAX_MCP_META_ENTRIES,
+    MAX_MCP_META_KEY_BYTES, MCP_PROTOCOL_VERSION,
 };
-pub use crate::state::{ServerHostMode, ServerState, MAX_MCP_SESSIONS, MAX_SSE_CONNECTIONS};
+pub use crate::state::{ServerHostMode, ServerState, MAX_SSE_CONNECTIONS};
 pub use crate::stdio::{run_stdio_loop, run_stdio_server};

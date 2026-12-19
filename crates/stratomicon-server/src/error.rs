@@ -10,26 +10,33 @@ use std::io::Error as IoError;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde_json::{json, Value as JsonValue};
 use stratomicon_core::{CoreError, PluginError};
 use stratomicon_protocol::{CoreBridgeError, ErrorEnvelopeDto};
 
 /// JSON-RPC 2.0 error code for internal server errors.
 pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 
-/// JSON-RPC 2.0 error code for invalid method parameters.
+/// JSON-RPC 2.0 error code for invalid method parameters (including resource-not-found per MCP `2026-07-28`).
 pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
 /// JSON-RPC 2.0 error code for malformed JSON-RPC request objects.
 pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
 
-/// JSON-RPC 2.0 error code for unrecognized method names.
+/// JSON-RPC 2.0 error code for unrecognized or unimplemented method names.
 pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 
 /// JSON-RPC 2.0 error code for invalid JSON payloads.
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 
-/// MCP application-defined error code for missing resource URIs.
-pub const MCP_RESOURCE_NOT_FOUND: i64 = -32002;
+/// MCP `2026-07-28` error code for missing, malformed, or mismatched Streamable HTTP headers.
+pub const MCP_HEADER_MISMATCH: i64 = -32020;
+
+/// MCP `2026-07-28` reserved error code for missing required client capabilities.
+pub const MCP_MISSING_REQUIRED_CLIENT_CAPABILITY: i64 = -32021;
+
+/// MCP `2026-07-28` error code for unsupported requested protocol versions.
+pub const MCP_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 /// Typed server boundary error serialized safely across HTTP and MCP responses.
 #[derive(Debug)]
@@ -47,7 +54,9 @@ pub enum ServerError {
     Core(CoreError),
     /// Opening files in desktop applications is not supported in server mode.
     ExternalOpenUnsupported,
-    /// Cross-origin request failed local loopback `Origin` verification.
+    /// Incoming `Host` header failed local loopback DNS-rebinding protection (`421`).
+    ForbiddenHost,
+    /// Cross-origin request failed local loopback `Origin` verification (`403`).
     ForbiddenOrigin,
     /// Request JSON body could not be parsed or missed required fields.
     InvalidJsonPayload,
@@ -55,16 +64,18 @@ pub enum ServerError {
     InvalidPathSegment,
     /// I/O error outside core vault persistence (for example TCP listener or stdio).
     Io(IoError),
-    /// Request payload exceeded configured server byte limit.
+    /// Incoming `Accept` header excludes `application/json` (`406`).
+    NotAcceptable,
+    /// Request payload exceeded configured server byte limit (`413`).
     PayloadTooLarge,
-    /// Referenced MCP session identifier was not found or has been terminated.
-    SessionNotFound,
-    /// Concurrent Server-Sent Events subscriber limit has been reached.
+    /// Concurrent Server-Sent Events subscriber limit has been reached (`503`).
     SseConnectionLimitExceeded,
-    /// Shared core state lock was poisoned or unavailable.
+    /// Shared core state lock was poisoned or unavailable (`500`).
     StateUnavailable,
-    /// Requested static debug asset was not found.
+    /// Requested static debug asset or disabled MCP route was not found (`404`).
     StaticAssetNotFound,
+    /// Incoming `Content-Type` header is missing, non-JSON, or uses a non-UTF-8 charset (`415`).
+    UnsupportedMediaType,
     /// Remote HTTP or MCP active-vault switching is disabled while the desktop app owns the process.
     VaultSwitchLockedByApp,
 }
@@ -78,15 +89,17 @@ impl ServerError {
             Self::BadRequest { code, .. } => code,
             Self::Core(error) => error.code(),
             Self::ExternalOpenUnsupported => "external_open_unsupported",
+            Self::ForbiddenHost => "forbidden_host",
             Self::ForbiddenOrigin => "forbidden_origin",
             Self::InvalidJsonPayload => "invalid_json_payload",
             Self::InvalidPathSegment => "invalid_path_segment",
             Self::Io(_) => "server_io_error",
+            Self::NotAcceptable => "not_acceptable",
             Self::PayloadTooLarge => "payload_too_large",
-            Self::SessionNotFound => "mcp_session_not_found",
             Self::SseConnectionLimitExceeded => "sse_connection_limit_exceeded",
             Self::StateUnavailable => "state_unavailable",
             Self::StaticAssetNotFound => "not_found",
+            Self::UnsupportedMediaType => "unsupported_media_type",
             Self::VaultSwitchLockedByApp => "vault_switch_locked_by_app",
         }
     }
@@ -101,17 +114,21 @@ impl ServerError {
             Self::ExternalOpenUnsupported => {
                 "Opening files externally is not supported in server mode."
             }
+            Self::ForbiddenHost => "Request host is not permitted by local loopback policy.",
             Self::ForbiddenOrigin => "Request origin is not permitted by local loopback policy.",
             Self::InvalidJsonPayload => "Request body must contain valid JSON matching the schema.",
             Self::InvalidPathSegment => "Request path contains an invalid or forbidden segment.",
             Self::Io(_) => "Server I/O operation failed.",
+            Self::NotAcceptable => "Request Accept header must permit application/json.",
             Self::PayloadTooLarge => "Request payload exceeds the maximum permitted byte limit.",
-            Self::SessionNotFound => "MCP session identifier was not found.",
             Self::SseConnectionLimitExceeded => {
                 "Maximum concurrent event stream connections reached."
             }
             Self::StateUnavailable => "Server state is unavailable.",
             Self::StaticAssetNotFound => "Requested asset was not found.",
+            Self::UnsupportedMediaType => {
+                "Request Content-Type must be application/json with UTF-8 encoding."
+            }
             Self::VaultSwitchLockedByApp => {
                 "Active vault switching via HTTP or MCP is disabled while the desktop app is running."
             }
@@ -126,15 +143,17 @@ impl ServerError {
             Self::AuthRequired
             | Self::BadRequest { .. }
             | Self::ExternalOpenUnsupported
+            | Self::ForbiddenHost
             | Self::ForbiddenOrigin
             | Self::InvalidJsonPayload
             | Self::InvalidPathSegment
             | Self::Io(_)
+            | Self::NotAcceptable
             | Self::PayloadTooLarge
-            | Self::SessionNotFound
             | Self::SseConnectionLimitExceeded
             | Self::StateUnavailable
             | Self::StaticAssetNotFound
+            | Self::UnsupportedMediaType
             | Self::VaultSwitchLockedByApp => self.public_message().to_owned(),
         }
     }
@@ -149,11 +168,14 @@ impl ServerError {
             }
             Self::Core(error) => status_code_for_core_error(error),
             Self::ExternalOpenUnsupported => StatusCode::NOT_IMPLEMENTED,
+            Self::ForbiddenHost => StatusCode::MISDIRECTED_REQUEST,
             Self::ForbiddenOrigin => StatusCode::FORBIDDEN,
             Self::Io(_) | Self::StateUnavailable => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::NotAcceptable => StatusCode::NOT_ACCEPTABLE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::SessionNotFound | Self::StaticAssetNotFound => StatusCode::NOT_FOUND,
             Self::SseConnectionLimitExceeded => StatusCode::SERVICE_UNAVAILABLE,
+            Self::StaticAssetNotFound => StatusCode::NOT_FOUND,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::VaultSwitchLockedByApp => StatusCode::CONFLICT,
         }
     }
@@ -173,14 +195,16 @@ impl Error for ServerError {
             Self::AuthRequired
             | Self::BadRequest { .. }
             | Self::ExternalOpenUnsupported
+            | Self::ForbiddenHost
             | Self::ForbiddenOrigin
             | Self::InvalidJsonPayload
             | Self::InvalidPathSegment
+            | Self::NotAcceptable
             | Self::PayloadTooLarge
-            | Self::SessionNotFound
             | Self::SseConnectionLimitExceeded
             | Self::StateUnavailable
             | Self::StaticAssetNotFound
+            | Self::UnsupportedMediaType
             | Self::VaultSwitchLockedByApp => None,
         }
     }
@@ -221,37 +245,72 @@ impl IntoResponse for ServerError {
 /// Typed JSON-RPC 2.0 error returned by MCP tool, resource, and prompt handlers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct McpRpcError {
-    /// JSON-RPC 2.0 or MCP application error code.
+    /// JSON-RPC 2.0 or MCP `2026-07-28` error code.
     pub code: i64,
+    /// Optional structured JSON error `data` object.
+    pub data: Option<JsonValue>,
     /// Sanitized Sentence-case diagnostic message.
     pub message: String,
 }
 
 impl McpRpcError {
-    /// Constructs a typed MCP JSON-RPC error with `code` and sanitized `message`.
+    /// Constructs a typed MCP JSON-RPC error with `code`, sanitized `message`, and no `data`.
     #[must_use]
     pub(crate) fn new(code: i64, message: impl Into<String>) -> Self {
         Self {
             code,
+            data: None,
             message: message.into(),
         }
     }
 
-    /// Maps a [`ServerError`] from a resource or prompt call to an MCP JSON-RPC error, preserving
-    /// internal and state-unavailability failures as [`JSONRPC_INTERNAL_ERROR`].
+    /// Constructs a typed MCP JSON-RPC error carrying structured `data`.
     #[must_use]
-    pub(crate) fn from_resource_error(error: &ServerError) -> Self {
-        let code = match error {
-            ServerError::Core(CoreError::IndexFailure(_) | CoreError::Io(_))
-            | ServerError::Io(_)
-            | ServerError::StateUnavailable => JSONRPC_INTERNAL_ERROR,
-            ServerError::BadRequest { .. }
-            | ServerError::InvalidJsonPayload
-            | ServerError::InvalidPathSegment => JSONRPC_INVALID_PARAMS,
-            _ => MCP_RESOURCE_NOT_FOUND,
+    pub(crate) fn with_data(code: i64, message: impl Into<String>, data: JsonValue) -> Self {
+        Self {
+            code,
+            data: Some(data),
+            message: message.into(),
+        }
+    }
+
+    /// Maps a [`ServerError`] from a prompt call to `-32603` (internal) or `-32602` (invalid params).
+    #[must_use]
+    pub(crate) fn from_prompt_error(error: &ServerError) -> Self {
+        let code = if is_internal_mcp_server_error(error) {
+            JSONRPC_INTERNAL_ERROR
+        } else {
+            JSONRPC_INVALID_PARAMS
         };
         Self::new(code, error.sanitized_message())
     }
+
+    /// Maps a [`ServerError`] from a resource call to `-32603` (internal) or `-32602` with optional
+    /// `data: { "uri": ... }` per MCP `2026-07-28` (never emitting retired `-32002`).
+    #[must_use]
+    pub(crate) fn from_resource_error(error: &ServerError, requested_uri: Option<&str>) -> Self {
+        if is_internal_mcp_server_error(error) {
+            return Self::new(JSONRPC_INTERNAL_ERROR, error.sanitized_message());
+        }
+        match requested_uri {
+            Some(uri) => Self::with_data(
+                JSONRPC_INVALID_PARAMS,
+                error.sanitized_message(),
+                json!({ "uri": uri }),
+            ),
+            None => Self::new(JSONRPC_INVALID_PARAMS, error.sanitized_message()),
+        }
+    }
+}
+
+/// Returns true when `error` represents an internal storage, index, or lock failure (`-32603`).
+const fn is_internal_mcp_server_error(error: &ServerError) -> bool {
+    matches!(
+        error,
+        ServerError::Core(CoreError::IndexFailure(_) | CoreError::Io(_))
+            | ServerError::Io(_)
+            | ServerError::StateUnavailable
+    )
 }
 
 /// Maps access, lookup, and conflict [`CoreError`] variants to HTTP status codes.
@@ -489,7 +548,7 @@ mod tests {
 
     #[test]
     fn all_server_and_plugin_error_status_mappings_are_sanitized() {
-        let cases = [
+        assert_error_mapping_cases(&[
             (
                 ServerError::AuthRequired,
                 StatusCode::UNAUTHORIZED,
@@ -533,6 +592,17 @@ mod tests {
                 StatusCode::NOT_IMPLEMENTED,
                 "external_open_unsupported",
             ),
+        ]);
+    }
+
+    #[test]
+    fn transport_and_http_negotiation_errors_map_to_expected_statuses() {
+        assert_error_mapping_cases(&[
+            (
+                ServerError::ForbiddenHost,
+                StatusCode::MISDIRECTED_REQUEST,
+                "forbidden_host",
+            ),
             (
                 ServerError::ForbiddenOrigin,
                 StatusCode::FORBIDDEN,
@@ -554,14 +624,14 @@ mod tests {
                 "server_io_error",
             ),
             (
+                ServerError::NotAcceptable,
+                StatusCode::NOT_ACCEPTABLE,
+                "not_acceptable",
+            ),
+            (
                 ServerError::PayloadTooLarge,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",
-            ),
-            (
-                ServerError::SessionNotFound,
-                StatusCode::NOT_FOUND,
-                "mcp_session_not_found",
             ),
             (
                 ServerError::SseConnectionLimitExceeded,
@@ -578,9 +648,12 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "not_found",
             ),
-        ];
-
-        assert_error_mapping_cases(&cases);
+            (
+                ServerError::UnsupportedMediaType,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+            ),
+        ]);
     }
 
     #[test]
@@ -644,24 +717,47 @@ mod tests {
     }
 
     #[test]
-    fn mcp_rpc_error_preserves_internal_state_errors_without_collapsing_to_not_found() {
-        let state_err = McpRpcError::from_resource_error(&ServerError::StateUnavailable);
+    fn mcp_rpc_error_maps_internal_and_not_found_per_mcp_2026_07_28() {
+        let state_err = McpRpcError::from_resource_error(
+            &ServerError::StateUnavailable,
+            Some("stratomicon://runtime/status"),
+        );
         assert_eq!(state_err.code, JSONRPC_INTERNAL_ERROR);
+        assert!(state_err.data.is_none());
 
-        let io_err =
-            McpRpcError::from_resource_error(&ServerError::Io(IoError::other("disk failure")));
+        let io_err = McpRpcError::from_resource_error(
+            &ServerError::Io(IoError::other("disk failure")),
+            Some("stratomicon://config"),
+        );
         assert_eq!(io_err.code, JSONRPC_INTERNAL_ERROR);
 
-        let core_io_err = McpRpcError::from_resource_error(&ServerError::Core(CoreError::Io(
-            IoError::new(ErrorKind::PermissionDenied, "denied"),
-        )));
+        let core_io_err = McpRpcError::from_resource_error(
+            &ServerError::Core(CoreError::Io(IoError::new(
+                ErrorKind::PermissionDenied,
+                "denied",
+            ))),
+            None,
+        );
         assert_eq!(core_io_err.code, JSONRPC_INTERNAL_ERROR);
 
-        let invalid_path = McpRpcError::from_resource_error(&ServerError::InvalidPathSegment);
+        let invalid_path = McpRpcError::from_resource_error(
+            &ServerError::InvalidPathSegment,
+            Some("stratomicon://files/.."),
+        );
         assert_eq!(invalid_path.code, JSONRPC_INVALID_PARAMS);
+        assert_eq!(
+            invalid_path.data,
+            Some(json!({ "uri": "stratomicon://files/.." }))
+        );
 
-        let missing =
-            McpRpcError::from_resource_error(&ServerError::Core(CoreError::EntityNotFound));
-        assert_eq!(missing.code, MCP_RESOURCE_NOT_FOUND);
+        let missing = McpRpcError::from_resource_error(
+            &ServerError::Core(CoreError::EntityNotFound),
+            Some("stratomicon://entities/missing000"),
+        );
+        assert_eq!(missing.code, JSONRPC_INVALID_PARAMS);
+        assert_eq!(
+            missing.data,
+            Some(json!({ "uri": "stratomicon://entities/missing000" }))
+        );
     }
 }

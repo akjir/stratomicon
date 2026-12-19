@@ -35,6 +35,13 @@ pub fn extract_bearer_token(header_value: &str) -> Option<&str> {
     Some(candidate)
 }
 
+/// Returns true only when `host` is a valid loopback HTTP `Host` authority (`localhost`,
+/// `127.0.0.1`, or `[::1]`) with an optional valid `u16` port and no path or credentials.
+#[must_use]
+pub fn is_allowed_loopback_host(host: &str) -> bool {
+    is_allowed_loopback_authority(host)
+}
+
 /// Returns true only when `origin` is a valid HTTP(S) loopback origin without path or credentials.
 #[must_use]
 pub fn is_allowed_loopback_origin(origin: &str) -> bool {
@@ -46,38 +53,7 @@ pub fn is_allowed_loopback_origin(origin: &str) -> bool {
         return false;
     };
 
-    if !is_valid_loopback_authority_chars(authority) {
-        return false;
-    }
-
-    let (host, port_part) = if let Some(rest) = authority.strip_prefix("[::1]") {
-        if rest.is_empty() {
-            ("[::1]", None)
-        } else if let Some(port) = rest.strip_prefix(':') {
-            ("[::1]", Some(port))
-        } else {
-            return false;
-        }
-    } else if let Some((raw_host, raw_port)) = authority.split_once(':') {
-        (raw_host, Some(raw_port))
-    } else {
-        (authority, None)
-    };
-
-    let valid_host =
-        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
-    if !valid_host {
-        return false;
-    }
-
-    match port_part {
-        None => true,
-        Some(raw_port) => {
-            !raw_port.is_empty()
-                && raw_port.bytes().all(|byte| byte.is_ascii_digit())
-                && raw_port.parse::<u16>().is_ok()
-        }
-    }
+    is_allowed_loopback_authority(authority)
 }
 
 /// Percent-decodes a relative URI path while rejecting traversal, hidden segments, and null bytes.
@@ -174,6 +150,42 @@ pub(crate) fn resolve_contained_static_file_from_canonical(
     Ok((bytes, mime_type_for_path(&decoded)))
 }
 
+/// Validates a bare `host[:port]` authority against the strict local loopback allowlist.
+fn is_allowed_loopback_authority(authority: &str) -> bool {
+    if !is_valid_loopback_authority_chars(authority) {
+        return false;
+    }
+
+    let (host, port_part) = if let Some(rest) = authority.strip_prefix("[::1]") {
+        if rest.is_empty() {
+            ("[::1]", None)
+        } else if let Some(port) = rest.strip_prefix(':') {
+            ("[::1]", Some(port))
+        } else {
+            return false;
+        }
+    } else if let Some((raw_host, raw_port)) = authority.split_once(':') {
+        (raw_host, Some(raw_port))
+    } else {
+        (authority, None)
+    };
+
+    let valid_host =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
+    if !valid_host {
+        return false;
+    }
+
+    match port_part {
+        None => true,
+        Some(raw_port) => {
+            !raw_port.is_empty()
+                && raw_port.bytes().all(|byte| byte.is_ascii_digit())
+                && raw_port.parse::<u16>().is_ok()
+        }
+    }
+}
+
 /// Checks in a single byte pass that an origin authority is non-empty and free of forbidden bytes.
 fn is_valid_loopback_authority_chars(authority: &str) -> bool {
     !authority.is_empty()
@@ -220,6 +232,40 @@ mod tests {
             "stratomicon-security-{label}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn loopback_host_validator_accepts_loopback_authorities_and_rejects_foreign_hosts() {
+        for allowed in [
+            "localhost",
+            "LOCALHOST:3847",
+            "127.0.0.1",
+            "127.0.0.1:3847",
+            "[::1]",
+            "[::1]:3847",
+        ] {
+            assert!(
+                is_allowed_loopback_host(allowed),
+                "expected allowed loopback Host `{allowed}`"
+            );
+        }
+        for rejected in [
+            "",
+            "evil.example.com",
+            "evil.example.com:3847",
+            "localhost.evil.com",
+            "127.0.0.1:99999",
+            "127.0.0.1:",
+            "http://127.0.0.1:3847",
+            "user@127.0.0.1:3847",
+            "127.0.0.1:3847/path",
+            " 127.0.0.1:3847",
+        ] {
+            assert!(
+                !is_allowed_loopback_host(rejected),
+                "expected rejected Host `{rejected}`"
+            );
+        }
     }
 
     #[test]

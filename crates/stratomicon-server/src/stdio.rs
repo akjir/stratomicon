@@ -70,7 +70,7 @@ pub async fn run_stdio_server(state: ServerState) -> Result<(), ServerError> {
 
 /// Resolves end-of-stream state after reading zero bytes from `fill_buf`.
 const fn finish_eof(output: &[u8], oversized: bool) -> BoundedLine {
-    if oversized {
+    if oversized || output.len() > MAX_MCP_MESSAGE_BYTES {
         BoundedLine::Oversized
     } else if output.is_empty() {
         BoundedLine::Eof
@@ -93,9 +93,10 @@ where
         BoundedLine::Eof => Ok(LoopStep::Stop),
         BoundedLine::Oversized => {
             let error_payload = jsonrpc_error(
-                JsonValue::Null,
+                None,
                 JSONRPC_INVALID_REQUEST,
                 "MCP message exceeds maximum permitted byte size.",
+                None,
             );
             write_json_line(writer, &error_payload).await
         }
@@ -136,16 +137,22 @@ where
         let (consumed, found_newline) = scan_chunk_for_newline(available, output, &mut oversized);
         reader.consume(consumed);
         if found_newline {
-            return Ok(if oversized {
-                BoundedLine::Oversized
-            } else {
-                BoundedLine::Line
-            });
+            if !oversized && output.last() == Some(&b'\r') {
+                output.pop();
+            }
+            if oversized || output.len() > MAX_MCP_MESSAGE_BYTES {
+                output.clear();
+                return Ok(BoundedLine::Oversized);
+            }
+            return Ok(BoundedLine::Line);
         }
     }
 }
 
 /// Copies up to the next `\n` from `chunk` into `output`, setting `oversized` when limits are exceeded.
+///
+/// Permits one extra byte (`MAX_MCP_MESSAGE_BYTES + 1`) until `\n` is observed so a Windows CRLF
+/// (`\r\n`) terminator after an exact `MAX_MCP_MESSAGE_BYTES` payload is stripped cleanly.
 fn scan_chunk_for_newline(
     chunk: &[u8],
     output: &mut Vec<u8>,
@@ -157,7 +164,8 @@ fn scan_chunk_for_newline(
     };
 
     if !*oversized {
-        let remaining = MAX_MCP_MESSAGE_BYTES.saturating_sub(output.len());
+        let max_buffered_bytes = MAX_MCP_MESSAGE_BYTES.saturating_add(1);
+        let remaining = max_buffered_bytes.saturating_sub(output.len());
         if slice.len() > remaining {
             *oversized = true;
             output.clear();
@@ -242,7 +250,9 @@ mod tests {
         let state = ServerState::new(RuntimeMode::LocalVault);
         let mut raw_stream = vec![b'x'; MAX_MCP_MESSAGE_BYTES + 16];
         raw_stream.push(b'\n');
-        raw_stream.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        raw_stream.extend_from_slice(
+            br#"{"jsonrpc":"2.0","id":7,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        );
         raw_stream.push(b'\n');
 
         let mut output = Vec::new();
@@ -255,17 +265,30 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let first: JsonValue = serde_json::from_str(lines[0]).expect("line 1 JSON");
         assert_eq!(first["error"]["code"], serde_json::json!(-32600));
+        assert!(
+            first.get("id").is_none(),
+            "oversized frame error must omit id"
+        );
         let second: JsonValue = serde_json::from_str(lines[1]).expect("line 2 JSON");
         assert_eq!(second["id"], serde_json::json!(7));
-        assert_eq!(second["result"], serde_json::json!({}));
+        assert_eq!(
+            second["result"]["resultType"],
+            serde_json::json!("complete")
+        );
+        assert_eq!(
+            second["result"]["supportedVersions"],
+            serde_json::json!(["2026-07-28"])
+        );
     }
 
     #[tokio::test]
     async fn stdio_loop_exits_cleanly_on_broken_pipe() {
         let state = ServerState::new(RuntimeMode::LocalVault);
-        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let input = br#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#.to_vec();
+        let mut framed = input;
+        framed.push(b'\n');
         let result =
-            run_stdio_loop(&state, BufReader::new(input.as_slice()), BrokenPipeWriter).await;
+            run_stdio_loop(&state, BufReader::new(framed.as_slice()), BrokenPipeWriter).await;
         assert!(
             result.is_ok(),
             "downstream BrokenPipe must terminate stdio loop cleanly without error: {result:?}"

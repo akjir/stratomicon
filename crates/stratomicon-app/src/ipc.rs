@@ -630,11 +630,53 @@ mod tests {
     }
 
     #[cfg(not(target_os = "android"))]
-    #[test]
-    fn desktop_app_starts_stops_embedded_server_shares_live_core_and_enforces_config_nom() {
+    fn send_embedded_mcp_create_entity(listen: &str) {
         use std::io::{Read, Write};
         use std::net::TcpStream;
 
+        let mcp_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_entity",
+                "arguments": {
+                    "directive": "document",
+                    "relativePath": "notes/Created via embedded MCP.nom",
+                    "title": "Created via embedded MCP",
+                    "fields": [
+                        { "name": "doc_spec", "arguments": [{ "kind": "bare", "value": "0.1.0" }] }
+                    ],
+                    "blocks": []
+                },
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        })
+        .to_string();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {listen}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: create_entity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mcp_body}",
+            mcp_body.len()
+        );
+        let mut stream = TcpStream::connect(listen).expect("TCP connect to embedded server");
+        stream
+            .write_all(request.as_bytes())
+            .expect("HTTP request write");
+        let mut raw_reply = String::new();
+        stream
+            .read_to_string(&mut raw_reply)
+            .expect("HTTP reply read");
+        assert!(
+            raw_reply.starts_with("HTTP/1.1 200 OK"),
+            "expected HTTP 200 from embedded MCP server: {raw_reply}"
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_app_starts_stops_embedded_server_shares_live_core_and_enforces_config_nom() {
         let temp_vault = unique_temp_vault("embedded-server");
         let config_path = temp_vault.join(".stratomicon").join("config.nom");
         let state = AppState::new(RuntimeMode::LocalVault);
@@ -684,41 +726,7 @@ mod tests {
             .as_deref()
             .expect("listen address must be present");
 
-        // Send a real MCP tools/call over TCP to create a .nom entity and confirm AppState sees it live.
-        let mcp_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "create_entity",
-                "arguments": {
-                    "directive": "document",
-                    "relativePath": "notes/Created via embedded MCP.nom",
-                    "title": "Created via embedded MCP",
-                    "fields": [
-                        { "name": "doc_spec", "arguments": [{ "kind": "bare", "value": "0.1.0" }] }
-                    ],
-                    "blocks": []
-                }
-            }
-        })
-        .to_string();
-        let request = format!(
-            "POST /mcp HTTP/1.1\r\nHost: {listen}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mcp_body}",
-            mcp_body.len()
-        );
-        let mut stream = TcpStream::connect(listen).expect("TCP connect to embedded server");
-        stream
-            .write_all(request.as_bytes())
-            .expect("HTTP request write");
-        let mut raw_reply = String::new();
-        stream
-            .read_to_string(&mut raw_reply)
-            .expect("HTTP reply read");
-        assert!(
-            raw_reply.starts_with("HTTP/1.1 200 OK"),
-            "expected HTTP 200 from embedded MCP server: {raw_reply}"
-        );
+        send_embedded_mcp_create_entity(listen);
 
         // Live shared CoreApi proof: AppState immediately sees the entity created via HTTP MCP.
         let entities = state

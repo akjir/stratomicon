@@ -20,9 +20,11 @@ pub mod sha256;
 pub mod time;
 pub mod uri;
 
-pub use crate::base64::encode_base64;
+pub use crate::base64::{decode_base64_strict, encode_base64, Base64DecodeError};
 pub use crate::http::{
-    if_none_match_matches, parse_single_byte_range, ByteRangeResult, MAX_HTTP_RANGE_CHUNK_BYTES,
+    accepts_json_media_type, decode_base64_header_sentinel, if_none_match_matches,
+    is_json_content_type, is_valid_http_field_value, parse_single_byte_range, trim_http_ows,
+    ByteRangeResult, HeaderSentinelError, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 pub use crate::identifier::{
     is_valid_config_section_suffix, is_valid_custom_element_tag, is_valid_identifier,

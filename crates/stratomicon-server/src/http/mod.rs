@@ -12,13 +12,14 @@ mod vaults;
 use std::env;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
+use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::to_bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{
-    HeaderName, HeaderValue, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_HEADERS,
+    HeaderName, HeaderValue, ACCEPT, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_HEADERS,
     ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
-    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HOST,
     IF_NONE_MATCH, ORIGIN, VARY, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -29,16 +30,19 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use stratomicon_library::{encode_hex_lower, if_none_match_matches, sha256_bytes};
+use stratomicon_library::{
+    accepts_json_media_type, encode_hex_lower, if_none_match_matches, is_json_content_type,
+    is_valid_http_field_value, sha256_bytes,
+};
 use stratomicon_protocol::ConditionalBinaryResponse;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::LOG_LEVEL_ENV_VAR;
 use crate::error::ServerError;
 use crate::events::SseEventStream;
-use crate::mcp::{self, McpOutcome};
+use crate::mcp::{self, McpHttpHeaderContext, McpOutcome};
 use crate::security;
 use crate::state::{run_blocking, ServerState};
 
@@ -57,11 +61,17 @@ const ETAG_DIGEST_PREFIX_BYTES: usize = 16;
 /// Standard Server-Sent Events header carrying the last sequence ID seen by a reconnecting client.
 const LAST_EVENT_ID_HEADER: HeaderName = HeaderName::from_static("last-event-id");
 
-/// Custom HTTP header carrying the Streamable HTTP MCP session identifier.
-const MCP_SESSION_HEADER: HeaderName = HeaderName::from_static("mcp-session-id");
+/// Maximum number of `Accept` header entries inspected on a single `POST /mcp` request.
+const MAX_ACCEPT_HEADER_VALUES: usize = 16;
+
+/// Maximum time allowed to read a single `POST /mcp` HTTP request body before aborting.
+const MCP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Security header disabling MIME type sniffing on served vault and plugin assets.
 const NOSNIFF_HEADER: HeaderName = HeaderName::from_static("x-content-type-options");
+
+/// Maximum time `RunningServerHandle::stop` waits for stalled connections before aborting.
+const SERVER_STOP_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 /// Reverse-proxy header disabling response buffering for Server-Sent Events streams.
 const SSE_BUFFERING_HEADER: HeaderName = HeaderName::from_static("x-accel-buffering");
@@ -89,15 +99,22 @@ impl RunningServerHandle {
         self.local_address
     }
 
-    /// Signals graceful shutdown (cancelling live SSE streams) and awaits server termination so
-    /// the TCP port is released promptly.
+    /// Signals graceful shutdown (cancelling live SSE streams and in-flight MCP body reads) and
+    /// awaits server termination with a bounded grace period so the TCP port is released promptly.
     pub async fn stop(mut self) {
         self.state.signal_shutdown();
         if let Some(sender) = self.shutdown_sender.take() {
             let _ = sender.send(());
         }
-        if let Some(handle) = self.join_handle.take() {
-            let _ = handle.await;
+        if let Some(mut handle) = self.join_handle.take() {
+            if tokio::time::timeout(SERVER_STOP_GRACE_PERIOD, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+                self.state.set_listen_address(None);
+            }
         }
     }
 }
@@ -128,12 +145,6 @@ struct HealthResponse {
     vault_open: bool,
 }
 
-/// Result produced by the blocking MCP `POST /mcp` handler step.
-struct McpPostResult {
-    new_session_id: Option<String>,
-    outcome: McpOutcome,
-}
-
 /// Builds the complete `axum` router for `/health`, `/api/*`, `/mcp`, and optional frontend assets.
 #[must_use = "serve or mount the configured Stratomicon HTTP/MCP router"]
 pub fn build_router(state: ServerState) -> Router {
@@ -147,9 +158,7 @@ pub fn build_router(state: ServerState) -> Router {
         .merge(plugins::router())
         .route(
             "/mcp",
-            post(handle_mcp_post)
-                .delete(handle_mcp_delete)
-                .get(handle_mcp_get),
+            post(handle_mcp_post).fallback(handle_mcp_method_not_allowed),
         )
         .route("/", get(handle_static_index))
         .fallback(get(handle_static_asset))
@@ -364,9 +373,7 @@ fn apply_loopback_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
     headers.insert(VARY, HeaderValue::from_static("Origin"));
     headers.insert(
         ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(
-            "Mcp-Session-Id, ETag, Accept-Ranges, Content-Range, Content-Length",
-        ),
+        HeaderValue::from_static("ETag, Accept-Ranges, Content-Range, Content-Length"),
     );
     if let Some(allowed_origin) = origin {
         if let Ok(value) = HeaderValue::from_str(allowed_origin) {
@@ -375,60 +382,21 @@ fn apply_loopback_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
     }
 }
 
-/// Converts a completed [`McpPostResult`] into an HTTP `200 OK` or `202 Accepted` response.
-fn build_mcp_post_response(result: McpPostResult) -> Response {
-    let McpOutcome::Response { payload, .. } = result.outcome else {
-        log_debug("mcp", "Handled MCP notification with 202 Accepted.");
-        return StatusCode::ACCEPTED.into_response();
-    };
-    let mut response = (StatusCode::OK, Json(payload)).into_response();
-    if let Some(session_id) = result.new_session_id {
-        if let Ok(header_value) = HeaderValue::from_str(&session_id) {
-            response
-                .headers_mut()
-                .insert(MCP_SESSION_HEADER, header_value);
+/// Converts a completed [`McpOutcome`] into an HTTP `200`/`400`/`404` JSON or `202 Accepted` response.
+fn build_mcp_post_response(outcome: McpOutcome) -> Response {
+    match outcome {
+        McpOutcome::NoResponse => {
+            log_debug("mcp", "Handled MCP notification with 202 Accepted.");
+            StatusCode::ACCEPTED.into_response()
         }
-    }
-    log_debug("mcp", "Handled MCP JSON-RPC HTTP request.");
-    response
-}
-
-/// Runs the blocking MCP `POST /mcp` policy checks, JSON-RPC dispatch, and session creation.
-fn execute_mcp_post_blocking(
-    state: &ServerState,
-    session_header: Option<Result<String, ServerError>>,
-    body: &[u8],
-) -> Result<McpPostResult, ServerError> {
-    if !state.is_mcp_enabled()? {
-        return Err(ServerError::StaticAssetNotFound);
-    }
-    if body.len() > MAX_HTTP_BODY_BYTES {
-        return Err(ServerError::PayloadTooLarge);
-    }
-    if let Some(session_result) = session_header {
-        let session_id = session_result?;
-        if !state.has_mcp_session(&session_id)? {
-            return Err(ServerError::SessionNotFound);
-        }
-    }
-
-    let outcome = mcp::handle_mcp_raw_message(state, body);
-    let initialize_succeeded = matches!(
-        outcome,
         McpOutcome::Response {
-            initialize_succeeded: true,
-            ..
+            http_status,
+            payload,
+        } => {
+            log_debug("mcp", "Handled stateless MCP 2026-07-28 HTTP request.");
+            (http_status, Json(payload)).into_response()
         }
-    );
-    let new_session_id = if initialize_succeeded {
-        Some(state.create_mcp_session()?)
-    } else {
-        None
-    };
-    Ok(McpPostResult {
-        new_session_id,
-        outcome,
-    })
+    }
 }
 
 /// Handles `GET /api/events` as a bounded Server-Sent Events stream with optional replay.
@@ -464,41 +432,11 @@ async fn handle_health(State(state): State<ServerState>) -> Result<Response, Ser
     .into_response())
 }
 
-/// Handles `DELETE /mcp` by terminating an existing Streamable HTTP MCP session.
-async fn handle_mcp_delete(
+/// Handles unsupported HTTP methods on `/mcp` (`GET`, `DELETE`, `PUT`, `PATCH`, `HEAD`) with
+/// `404 Not Found` when MCP is disabled or `405 Method Not Allowed` (`Allow: POST`) when enabled.
+async fn handle_mcp_method_not_allowed(
     State(state): State<ServerState>,
-    headers: HeaderMap,
 ) -> Result<Response, ServerError> {
-    let session_id = headers
-        .get(&MCP_SESSION_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-
-    run_blocking(move || {
-        if !state.is_mcp_enabled()? {
-            return Err(ServerError::StaticAssetNotFound);
-        }
-        let Some(session_id) = session_id else {
-            return Err(ServerError::BadRequest {
-                code: "missing_mcp_session_id",
-                message: "Mcp-Session-Id header is required to terminate a session.",
-            });
-        };
-        if !state.remove_mcp_session(&session_id)? {
-            return Err(ServerError::SessionNotFound);
-        }
-        Ok(())
-    })
-    .await?;
-
-    log_debug("mcp", "Terminated MCP HTTP session.");
-    Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-/// Handles `GET /mcp` by returning `405 Method Not Allowed` per MCP Streamable HTTP spec.
-async fn handle_mcp_get(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let mcp_enabled = run_blocking(move || state.is_mcp_enabled()).await?;
     if !mcp_enabled {
         return Err(ServerError::StaticAssetNotFound);
@@ -506,25 +444,51 @@ async fn handle_mcp_get(State(state): State<ServerState>) -> Result<Response, Se
     let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
     response
         .headers_mut()
-        .insert(ALLOW, HeaderValue::from_static("POST, DELETE"));
+        .insert(ALLOW, HeaderValue::from_static("POST"));
     Ok(response)
 }
 
-/// Handles `POST /mcp` Streamable HTTP JSON-RPC 2.0 requests and notifications.
+/// Handles stateless `POST /mcp` Streamable HTTP MCP `2026-07-28` requests and notifications.
 async fn handle_mcp_post(
     State(state): State<ServerState>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Result<Response, ServerError> {
-    let session_header = headers.get(&MCP_SESSION_HEADER).map(|value| {
-        value
-            .to_str()
-            .map(|text| text.trim().to_owned())
-            .map_err(|_| ServerError::SessionNotFound)
-    });
-    let result =
-        run_blocking(move || execute_mcp_post_blocking(&state, session_header, &body)).await?;
-    Ok(build_mcp_post_response(result))
+    let enable_check_state = state.clone();
+    let mcp_enabled = run_blocking(move || enable_check_state.is_mcp_enabled()).await?;
+    if !mcp_enabled {
+        return Err(ServerError::StaticAssetNotFound);
+    }
+
+    validate_mcp_content_type(request.headers())?;
+    validate_mcp_accept_header(request.headers())?;
+    check_declared_content_length(request.headers())?;
+
+    let header_context = McpHttpHeaderContext::from_header_map(request.headers());
+    let mut shutdown_receiver = state.subscribe_shutdown();
+    let body = tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_receiver) => {
+            return Err(ServerError::StateUnavailable);
+        }
+        read_result = tokio::time::timeout(
+            MCP_BODY_READ_TIMEOUT,
+            to_bytes(request.into_body(), MAX_HTTP_BODY_BYTES),
+        ) => {
+            let inner = read_result.map_err(|_| ServerError::BadRequest {
+                code: "request_timeout",
+                message: "Timed out while reading MCP HTTP request body.",
+            })?;
+            inner.map_err(|error| classify_body_read_error(&error))?
+        }
+    };
+    if body.len() > MAX_HTTP_BODY_BYTES {
+        return Err(ServerError::PayloadTooLarge);
+    }
+
+    let outcome =
+        run_blocking(move || Ok(mcp::handle_mcp_http_message(&state, &header_context, &body)))
+            .await?;
+    Ok(build_mcp_post_response(outcome))
 }
 
 /// Handles fallback `GET /{*path}` for optional local static frontend debugging.
@@ -562,6 +526,31 @@ async fn handle_static_index(
     Ok(build_binary_response(&headers, bytes, content_type))
 }
 
+/// Rejects requests whose declared `Content-Length` already exceeds [`MAX_HTTP_BODY_BYTES`].
+fn check_declared_content_length(headers: &HeaderMap) -> Result<(), ServerError> {
+    let Some(raw_length) = headers.get(CONTENT_LENGTH) else {
+        return Ok(());
+    };
+    let max_bytes = u64::try_from(MAX_HTTP_BODY_BYTES).unwrap_or(u64::MAX);
+    if let Ok(text) = raw_length.to_str() {
+        if let Ok(declared_bytes) = text.trim().parse::<u64>() {
+            if declared_bytes > max_bytes {
+                return Err(ServerError::PayloadTooLarge);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Classifies `axum::body::to_bytes` failures into `413 Payload Too Large` vs `400 Bad Request`.
+fn classify_body_read_error(error: &axum::Error) -> ServerError {
+    if error.to_string().contains("length limit") {
+        ServerError::PayloadTooLarge
+    } else {
+        ServerError::InvalidJsonPayload
+    }
+}
+
 /// Returns true when the requested URI path requires bearer authentication if configured.
 fn is_auth_protected_path(path: &str) -> bool {
     path == "/mcp" || path == "/api" || path.starts_with("/api/")
@@ -591,12 +580,15 @@ fn parse_sse_since_sequence(headers: &HeaderMap, raw_query: Option<&str>) -> Opt
     None
 }
 
-/// Enforces loopback `Origin` validation, CORS preflight, and optional bearer token authentication.
+/// Enforces loopback `Host`/`Origin` DNS-rebinding protection, CORS preflight, and optional bearer auth.
 async fn security_middleware(
     State(state): State<ServerState>,
     request: Request,
     next: Next,
 ) -> Response {
+    if let Err(error) = validate_request_host(request.uri(), request.headers()) {
+        return error.into_response();
+    }
     let validated_origin = match validate_request_origin(request.headers()) {
         Ok(origin) => origin,
         Err(error) => return error.into_response(),
@@ -608,12 +600,12 @@ async fn security_middleware(
         apply_loopback_cors_headers(headers, validated_origin.as_deref());
         headers.insert(
             ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+            HeaderValue::from_static("GET, POST, OPTIONS"),
         );
         headers.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static(
-                "Authorization, Content-Type, Accept, If-None-Match, Range, Last-Event-ID, Mcp-Session-Id, Mcp-Protocol-Version",
+                "Authorization, Content-Type, Accept, If-None-Match, Range, Last-Event-ID, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
             ),
         );
         return preflight;
@@ -645,11 +637,73 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Validates optional `Accept` headers on `POST /mcp` against RFC 9110 `application/json` matching.
+fn validate_mcp_accept_header(headers: &HeaderMap) -> Result<(), ServerError> {
+    let mut accept_values = Vec::new();
+    for raw_value in headers.get_all(ACCEPT) {
+        if accept_values.len() >= MAX_ACCEPT_HEADER_VALUES {
+            return Err(ServerError::NotAcceptable);
+        }
+        if !is_valid_http_field_value(raw_value.as_bytes()) {
+            return Err(ServerError::NotAcceptable);
+        }
+        let text = raw_value.to_str().map_err(|_| ServerError::NotAcceptable)?;
+        accept_values.push(text);
+    }
+    if !accepts_json_media_type(&accept_values) {
+        return Err(ServerError::NotAcceptable);
+    }
+    Ok(())
+}
+
+/// Validates a single RFC 9110 `Content-Type: application/json` (optional UTF-8 charset) header.
+fn validate_mcp_content_type(headers: &HeaderMap) -> Result<(), ServerError> {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let Some(first) = values.next() else {
+        return Err(ServerError::UnsupportedMediaType);
+    };
+    if values.next().is_some() {
+        return Err(ServerError::UnsupportedMediaType);
+    }
+    let text = first
+        .to_str()
+        .map_err(|_| ServerError::UnsupportedMediaType)?;
+    if !is_json_content_type(text) {
+        return Err(ServerError::UnsupportedMediaType);
+    }
+    Ok(())
+}
+
+/// Validates the optional `Host` header and absolute-form URI authority against loopback policy.
+fn validate_request_host(uri: &Uri, headers: &HeaderMap) -> Result<(), ServerError> {
+    if let Some(authority) = uri.authority() {
+        if !security::is_allowed_loopback_host(authority.as_str()) {
+            return Err(ServerError::ForbiddenHost);
+        }
+    }
+    let mut values = headers.get_all(HOST).iter();
+    let Some(raw_host) = values.next() else {
+        return Ok(());
+    };
+    if values.next().is_some() {
+        return Err(ServerError::ForbiddenHost);
+    }
+    let host_text = raw_host.to_str().map_err(|_| ServerError::ForbiddenHost)?;
+    if !security::is_allowed_loopback_host(host_text) {
+        return Err(ServerError::ForbiddenHost);
+    }
+    Ok(())
+}
+
 /// Validates the optional `Origin` header against the strict local loopback allowlist.
 fn validate_request_origin(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
-    let Some(raw_origin) = headers.get(ORIGIN) else {
+    let mut values = headers.get_all(ORIGIN).iter();
+    let Some(raw_origin) = values.next() else {
         return Ok(None);
     };
+    if values.next().is_some() {
+        return Err(ServerError::ForbiddenOrigin);
+    }
     let origin_text = raw_origin
         .to_str()
         .map_err(|_| ServerError::ForbiddenOrigin)?;
@@ -657,4 +711,13 @@ fn validate_request_origin(headers: &HeaderMap) -> Result<Option<String>, Server
         return Err(ServerError::ForbiddenOrigin);
     }
     Ok(Some(origin_text.to_owned()))
+}
+
+/// Resolves as soon as the server shutdown watch flips to `true` or its sender drops.
+async fn wait_for_shutdown(shutdown_receiver: &mut watch::Receiver<bool>) {
+    while !*shutdown_receiver.borrow_and_update() {
+        if shutdown_receiver.changed().await.is_err() {
+            return;
+        }
+    }
 }

@@ -17,6 +17,7 @@ import json
 import pathlib
 import re
 import sys
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKIP_DIRS = {".git", "target", "node_modules", ".cargo", "gen", "build", "dist", "__pycache__"}
@@ -34,6 +35,7 @@ TEXT_EXTENSIONS = {
     ".json",
     ".ts",
     ".kt",
+    ".code-workspace",
 }
 SPDX_SLASH_HEADER = "// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright (C) 2026 Stefan Stark\n"
 SPDX_HASH_HEADER = "# SPDX-License-Identifier: GPL-3.0-or-later\n# Copyright (C) 2026 Stefan Stark\n"
@@ -56,6 +58,7 @@ MAX_PLUGIN_ASSET_BYTES = 4_194_304
 PLUGIN_EXCLUDED_TOP_DIRS = frozenset({"node_modules", "target", "tests", "wasm"})
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 VENDOR_MANIFEST_FILENAME = "THIRD_PARTY_NOTICES.json"
+CODE_WORKSPACE_FILENAME = "stratomicon.code-workspace"
 
 RUST_DEBUG_MACRO_RE = re.compile(r"\b(?:println|eprintln|dbg)!")
 RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
@@ -789,6 +792,433 @@ def check_tauri_command_parity(files: list[pathlib.Path], errors: list[str]) -> 
         )
 
 
+def load_toml_table(
+    path: pathlib.Path,
+    errors: list[str],
+    root: pathlib.Path,
+) -> dict[str, object] | None:
+    """Loads a TOML file and appends an error on read or syntax failure."""
+    relative_path = path.relative_to(root).as_posix()
+    try:
+        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        errors.append(f"{relative_path}: invalid TOML ({error})")
+        return None
+    if not isinstance(parsed, dict):
+        errors.append(f"{relative_path}: expected top-level TOML table")
+        return None
+    return parsed
+
+
+def extract_crate_binaries(
+    member_root: pathlib.Path,
+    member_table: dict[str, object],
+    package_name: str,
+) -> set[str]:
+    """Collects explicit and default Cargo binary target names for one crate."""
+    binary_names: set[str] = set()
+    declared_binaries = member_table.get("bin")
+    if isinstance(declared_binaries, list):
+        for entry in declared_binaries:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                binary_names.add(entry["name"])
+    if not binary_names and (member_root / "src" / "main.rs").is_file():
+        binary_names.add(package_name)
+    return binary_names
+
+
+def collect_workspace_crates(
+    members: object,
+    root: pathlib.Path,
+    errors: list[str],
+) -> dict[str, set[str]]:
+    """Loads package names and binary targets for all Cargo workspace member crates."""
+    workspace_crates: dict[str, set[str]] = {}
+    if not isinstance(members, list):
+        return workspace_crates
+    for member in members:
+        if not isinstance(member, str):
+            continue
+        member_root = root / member
+        member_table = load_toml_table(member_root / "Cargo.toml", errors, root)
+        if member_table is None:
+            continue
+        package_table = member_table.get("package")
+        package_name = package_table.get("name") if isinstance(package_table, dict) else None
+        if isinstance(package_name, str) and package_name:
+            workspace_crates[package_name] = extract_crate_binaries(
+                member_root, member_table, package_name
+            )
+    return workspace_crates
+
+
+def parse_cargo_workspace(
+    root: pathlib.Path,
+    errors: list[str],
+) -> tuple[dict[str, set[str]], list[str], list[str]]:
+    """Extracts workspace crates, binary targets, and excluded Rust manifests from Cargo.toml."""
+    root_table = load_toml_table(root / "Cargo.toml", errors, root)
+    workspace_table = root_table.get("workspace") if isinstance(root_table, dict) else None
+    if not isinstance(workspace_table, dict):
+        return {}, [], []
+
+    workspace_crates = collect_workspace_crates(workspace_table.get("members"), root, errors)
+    excluded_manifests: list[str] = []
+    excluded_target_dirs: list[str] = []
+    excludes = workspace_table.get("exclude")
+    if isinstance(excludes, list):
+        for exclude in excludes:
+            if not isinstance(exclude, str):
+                continue
+            normalized = exclude.strip("/")
+            if (root / normalized / "Cargo.toml").is_file():
+                excluded_manifests.append(f"{normalized}/Cargo.toml")
+                excluded_target_dirs.append(f"{normalized}/target")
+    return workspace_crates, sorted(excluded_manifests), sorted(excluded_target_dirs)
+
+
+def discover_core_plugins_and_vendors(
+    files: list[pathlib.Path],
+    root: pathlib.Path,
+) -> tuple[list[str], list[str]]:
+    """Discovers bundled Core plugin directories and vendored plugin asset directories."""
+    core_plugin_directories: set[str] = set()
+    vendor_directories: set[str] = set()
+    for path in files:
+        relative_path = path.relative_to(root).as_posix()
+        parts = relative_path.split("/")
+        if (
+            len(parts) == 4
+            and parts[0] == "plugins"
+            and parts[1] == "core"
+            and parts[3] == "plugin.nom"
+        ):
+            core_plugin_directories.add(f"plugins/core/{parts[2]}")
+        if is_plugin_vendor_path(relative_path):
+            vendor_directories.add("/".join(parts[:4]))
+    return sorted(core_plugin_directories), sorted(vendor_directories)
+
+
+def check_option_set_parity(
+    input_id: str,
+    actual_options: list[str] | None,
+    expected_values: set[str],
+    errors: list[str],
+) -> None:
+    """Verifies a workspace task pickString input matches the live set of workspace targets."""
+    if actual_options is None:
+        errors.append(
+            f"{CODE_WORKSPACE_FILENAME}: missing tasks.inputs entry '{input_id}'"
+        )
+        return
+    actual_values = set(actual_options)
+    for missing_item in sorted(expected_values - actual_values):
+        errors.append(
+            f"{CODE_WORKSPACE_FILENAME}: tasks.inputs '{input_id}' missing '{missing_item}'"
+        )
+    for stale_item in sorted(actual_values - expected_values):
+        errors.append(
+            f"{CODE_WORKSPACE_FILENAME}: tasks.inputs '{input_id}' has stale entry '{stale_item}'"
+        )
+
+
+def check_linked_projects(
+    linked_projects: object,
+    excluded_manifests: list[str],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Verifies rust-analyzer.linkedProjects includes Cargo.toml and every excluded Rust manifest."""
+    if not isinstance(linked_projects, list) or not all(
+        isinstance(item, str) for item in linked_projects
+    ):
+        errors.append(
+            f"{CODE_WORKSPACE_FILENAME}: 'rust-analyzer.linkedProjects' must be a string array"
+        )
+        return
+    expected_linked = {"Cargo.toml", *excluded_manifests}
+    actual_linked = set(linked_projects)
+    for missing_manifest in sorted(expected_linked - actual_linked):
+        errors.append(
+            f"{CODE_WORKSPACE_FILENAME}: rust-analyzer.linkedProjects missing '{missing_manifest}'"
+        )
+    for manifest_path in linked_projects:
+        if not (root / manifest_path).is_file():
+            errors.append(
+                f"{CODE_WORKSPACE_FILENAME}: rust-analyzer.linkedProjects references missing file '{manifest_path}'"
+            )
+
+
+def check_analyzer_excludes(
+    excluded_paths: object,
+    excluded_target_dirs: list[str],
+    vendor_directories: list[str],
+    errors: list[str],
+) -> None:
+    """Verifies rust-analyzer.files.exclude covers every vendored plugin and excluded crate target."""
+    if not isinstance(excluded_paths, list) or not all(
+        isinstance(item, str) for item in excluded_paths
+    ):
+        errors.append(
+            f"{CODE_WORKSPACE_FILENAME}: 'rust-analyzer.files.exclude' must be a string array"
+        )
+        return
+    actual_excluded = set(excluded_paths)
+    expected_dynamic_excludes = set(vendor_directories) | set(excluded_target_dirs)
+    for missing_directory in sorted(expected_dynamic_excludes - actual_excluded):
+        errors.append(
+            f"{CODE_WORKSPACE_FILENAME}: rust-analyzer.files.exclude missing '{missing_directory}'"
+        )
+    for excluded_entry in sorted(actual_excluded):
+        parts = excluded_entry.split("/")
+        is_vendor_entry = (
+            len(parts) == 4
+            and parts[0] == "plugins"
+            and parts[1] in {"core", "examples"}
+            and parts[3] == "vendor"
+        )
+        if is_vendor_entry and excluded_entry not in vendor_directories:
+            errors.append(
+                f"{CODE_WORKSPACE_FILENAME}: rust-analyzer.files.exclude references stale vendor dir '{excluded_entry}'"
+            )
+
+
+def check_workspace_settings(
+    settings: object,
+    excluded_manifests: list[str],
+    excluded_target_dirs: list[str],
+    vendor_directories: list[str],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Verifies rust-analyzer linkedProjects and non-glob file exclusions match workspace state."""
+    if not isinstance(settings, dict):
+        errors.append(f"{CODE_WORKSPACE_FILENAME}: 'settings' must be a JSON object")
+        return
+    check_linked_projects(
+        settings.get("rust-analyzer.linkedProjects"), excluded_manifests, root, errors
+    )
+    check_analyzer_excludes(
+        settings.get("rust-analyzer.files.exclude"),
+        excluded_target_dirs,
+        vendor_directories,
+        errors,
+    )
+
+
+def extract_cargo_target_flags(arguments: list[object]) -> tuple[str | None, str | None]:
+    """Extracts literal --package/-p and --bin names from a Cargo argument list."""
+    package_name: str | None = None
+    binary_name: str | None = None
+    for index, raw_argument in enumerate(arguments):
+        if not isinstance(raw_argument, str) or "${" in raw_argument:
+            continue
+        next_argument = arguments[index + 1] if index + 1 < len(arguments) else None
+        next_literal = (
+            next_argument
+            if isinstance(next_argument, str) and "${" not in next_argument
+            else None
+        )
+        if raw_argument.startswith("--package="):
+            package_name = raw_argument.split("=", 1)[1]
+        elif raw_argument in {"-p", "--package"} and next_literal is not None:
+            package_name = next_literal
+        elif raw_argument.startswith("--bin="):
+            binary_name = raw_argument.split("=", 1)[1]
+        elif raw_argument == "--bin" and next_literal is not None:
+            binary_name = next_literal
+    return package_name, binary_name
+
+
+def validate_task_arguments(
+    task: dict[str, object],
+    workspace_crates: dict[str, set[str]],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Checks literal script/manifest paths and Cargo package flags inside one VS Code task."""
+    label = task.get("label") if isinstance(task.get("label"), str) else "<unnamed>"
+    arguments = task.get("args")
+    if not isinstance(arguments, list):
+        return
+    for raw_argument in arguments:
+        if not isinstance(raw_argument, str) or "${" in raw_argument:
+            continue
+        is_tracked_file = (
+            raw_argument.startswith("scripts/")
+            or raw_argument.endswith(".toml")
+            or raw_argument == "jsconfig.json"
+        )
+        if is_tracked_file and not (root / raw_argument).is_file():
+            errors.append(
+                f"{CODE_WORKSPACE_FILENAME}: task '{label}' references missing file '{raw_argument}'"
+            )
+    if task.get("command") != "cargo":
+        return
+    package_name, binary_name = extract_cargo_target_flags(arguments)
+    if package_name is not None and package_name not in workspace_crates:
+        errors.append(
+            f"{CODE_WORKSPACE_FILENAME}: task '{label}' references unknown crate '{package_name}'"
+        )
+    elif (
+        package_name is not None
+        and binary_name is not None
+        and binary_name not in workspace_crates[package_name]
+    ):
+        errors.append(
+            f"{CODE_WORKSPACE_FILENAME}: task '{label}' references unknown binary "
+            f"'{binary_name}' in crate '{package_name}'"
+        )
+
+
+def check_workspace_tasks(
+    tasks_section: object,
+    workspace_crates: dict[str, set[str]],
+    core_plugin_directories: list[str],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Verifies VS Code task inputs and task argument references match the repository."""
+    if not isinstance(tasks_section, dict):
+        errors.append(f"{CODE_WORKSPACE_FILENAME}: 'tasks' must be a JSON object")
+        return
+
+    input_options_by_id: dict[str, list[str]] = {}
+    inputs = tasks_section.get("inputs")
+    if isinstance(inputs, list):
+        for item in inputs:
+            if not isinstance(item, dict):
+                continue
+            input_id = item.get("id")
+            options = item.get("options")
+            if (
+                isinstance(input_id, str)
+                and isinstance(options, list)
+                and all(isinstance(option, str) for option in options)
+            ):
+                input_options_by_id[input_id] = options
+
+    check_option_set_parity(
+        "rustCrate", input_options_by_id.get("rustCrate"), set(workspace_crates.keys()), errors
+    )
+    check_option_set_parity(
+        "corePluginDir",
+        input_options_by_id.get("corePluginDir"),
+        set(core_plugin_directories),
+        errors,
+    )
+
+    tasks = tasks_section.get("tasks")
+    if isinstance(tasks, list):
+        for task in tasks:
+            if isinstance(task, dict):
+                validate_task_arguments(task, workspace_crates, root, errors)
+
+
+def validate_launch_configuration(
+    configuration: dict[str, object],
+    workspace_crates: dict[str, set[str]],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Checks Cargo package/binary names and literal directory arguments in one launch config."""
+    name = (
+        configuration.get("name")
+        if isinstance(configuration.get("name"), str)
+        else "<unnamed>"
+    )
+    cargo_section = configuration.get("cargo")
+    cargo_args = cargo_section.get("args") if isinstance(cargo_section, dict) else None
+    if isinstance(cargo_args, list):
+        package_name, binary_name = extract_cargo_target_flags(cargo_args)
+        if package_name is not None and package_name not in workspace_crates:
+            errors.append(
+                f"{CODE_WORKSPACE_FILENAME}: launch '{name}' references unknown crate '{package_name}'"
+            )
+        elif (
+            package_name is not None
+            and binary_name is not None
+            and binary_name not in workspace_crates[package_name]
+        ):
+            errors.append(
+                f"{CODE_WORKSPACE_FILENAME}: launch '{name}' references unknown binary "
+                f"'{binary_name}' in crate '{package_name}'"
+            )
+
+    launch_arguments = configuration.get("args")
+    if not isinstance(launch_arguments, list):
+        return
+    for index, raw_argument in enumerate(launch_arguments):
+        if raw_argument != "--frontend-dir" or index + 1 >= len(launch_arguments):
+            continue
+        directory_argument = launch_arguments[index + 1]
+        if (
+            isinstance(directory_argument, str)
+            and "${" not in directory_argument
+            and not (root / directory_argument).is_dir()
+        ):
+            errors.append(
+                f"{CODE_WORKSPACE_FILENAME}: launch '{name}' references missing directory '{directory_argument}'"
+            )
+
+
+def check_workspace_launch(
+    launch_section: object,
+    workspace_crates: dict[str, set[str]],
+    root: pathlib.Path,
+    errors: list[str],
+) -> None:
+    """Verifies VS Code debug launch configurations reference valid crates, binaries, and paths."""
+    if not isinstance(launch_section, dict):
+        errors.append(f"{CODE_WORKSPACE_FILENAME}: 'launch' must be a JSON object")
+        return
+    configurations = launch_section.get("configurations")
+    if isinstance(configurations, list):
+        for configuration in configurations:
+            if isinstance(configuration, dict):
+                validate_launch_configuration(configuration, workspace_crates, root, errors)
+
+
+def check_code_workspace(
+    files: list[pathlib.Path],
+    errors: list[str],
+    root: pathlib.Path = ROOT,
+) -> None:
+    """Verifies stratomicon.code-workspace stays synchronized with crates, plugins, vendor dirs, and scripts."""
+    workspace_path = root / CODE_WORKSPACE_FILENAME
+    if not workspace_path.is_file():
+        return
+    try:
+        parsed = json.loads(workspace_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        errors.append(f"{CODE_WORKSPACE_FILENAME}: invalid JSON ({error})")
+        return
+    if not isinstance(parsed, dict):
+        errors.append(f"{CODE_WORKSPACE_FILENAME}: top-level value must be a JSON object")
+        return
+
+    workspace_crates, excluded_manifests, excluded_target_dirs = parse_cargo_workspace(
+        root, errors
+    )
+    core_plugin_directories, vendor_directories = discover_core_plugins_and_vendors(files, root)
+    check_workspace_settings(
+        parsed.get("settings"),
+        excluded_manifests,
+        excluded_target_dirs,
+        vendor_directories,
+        root,
+        errors,
+    )
+    check_workspace_tasks(
+        parsed.get("tasks"),
+        workspace_crates,
+        core_plugin_directories,
+        root,
+        errors,
+    )
+    check_workspace_launch(parsed.get("launch"), workspace_crates, root, errors)
+
+
 def main() -> int:
     """Runs all automated Stratomicon rule checks and reports findings."""
     parser = argparse.ArgumentParser(description="Check Stratomicon engineering rules.")
@@ -811,6 +1241,7 @@ def main() -> int:
     check_rust_rules(files, errors, advisories)
     check_js_rules(files, errors, advisories)
     check_tauri_command_parity(files, errors)
+    check_code_workspace(files, errors)
 
     if args.show_advisories and advisories:
         print(f"Advisories ({len(advisories)}):")

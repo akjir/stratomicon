@@ -181,10 +181,7 @@ impl ServerConfig {
                     false,
                 ),
             };
-        let auth_token = match env_utf8_trimmed(env_lookup, API_TOKEN_ENV_VAR)? {
-            Some(raw_value) => Some(validate_auth_token(&raw_value)?),
-            None => None,
-        };
+        let auth_token = api_token_from_lookup(env_lookup)?;
         let transport = match env_utf8_trimmed(env_lookup, SERVER_TRANSPORT_ENV_VAR)? {
             Some(raw_value) => raw_value.parse::<TransportMode>()?,
             None => TransportMode::Http,
@@ -310,6 +307,47 @@ pub const fn usage_text() -> &'static str {
 }
 
 /// Applies parsed CLI flag overrides onto `config`, returning `true` when help was requested.
+/// Reads and validates the optional bearer token from `STRATOMICON_API_TOKEN`.
+///
+/// # Errors
+///
+/// Returns [`ServerError`] when `STRATOMICON_API_TOKEN` is invalid UTF-8, exceeds bounds,
+/// or contains non-printable ASCII characters.
+pub fn api_token_from_env() -> Result<Option<String>, ServerError> {
+    api_token_from_lookup(&|key| env::var_os(key))
+}
+
+/// Validates that an optional bearer token is non-empty, printable ASCII, and within bounds.
+///
+/// # Errors
+///
+/// Returns [`ServerError`] when the token is empty, exceeds [`MAX_AUTH_TOKEN_BYTES`], or
+/// contains non-printable ASCII characters.
+pub fn validate_auth_token(raw_token: &str) -> Result<String, ServerError> {
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_AUTH_TOKEN_BYTES
+        || trimmed.bytes().any(|byte| byte <= 0x20 || byte >= 0x7F)
+    {
+        return Err(ServerError::BadRequest {
+            code: "invalid_auth_token",
+            message: "Authentication token must be printable ASCII within the allowed length.",
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Reads and validates the optional bearer token from `env_lookup`.
+fn api_token_from_lookup<F>(env_lookup: &F) -> Result<Option<String>, ServerError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    match env_utf8_trimmed(env_lookup, API_TOKEN_ENV_VAR)? {
+        Some(raw_value) => Ok(Some(validate_auth_token(&raw_value)?)),
+        None => Ok(None),
+    }
+}
+
 fn apply_cli_arguments(
     config: &mut ServerConfig,
     arguments: &[OsString],
@@ -547,21 +585,6 @@ const fn unknown_cli_argument_error() -> ServerError {
         code: "unknown_cli_argument",
         message: "Unrecognized command-line argument.",
     }
-}
-
-/// Validates that an optional bearer token is non-empty, printable ASCII, and within bounds.
-fn validate_auth_token(raw_token: &str) -> Result<String, ServerError> {
-    let trimmed = raw_token.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_AUTH_TOKEN_BYTES
-        || trimmed.bytes().any(|byte| byte <= 0x20 || byte >= 0x7F)
-    {
-        return Err(ServerError::BadRequest {
-            code: "invalid_auth_token",
-            message: "Authentication token must be printable ASCII within the allowed length.",
-        });
-    }
-    Ok(trimmed.to_owned())
 }
 
 #[cfg(test)]

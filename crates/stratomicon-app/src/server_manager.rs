@@ -213,4 +213,86 @@ mod tests {
         assert!(manager.listen_address().is_none());
         drop(stream);
     }
+
+    #[test]
+    fn embedded_server_resolves_localhost_bind_address_and_rejects_invalid_hosts() {
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let mut manager = EmbeddedServerManager::new();
+        let listen = manager
+            .start(Arc::clone(&core), "localhost:0")
+            .expect("embedded server must resolve localhost:0");
+        assert!(
+            listen.ip().is_loopback(),
+            "resolved localhost must be loopback: {listen}"
+        );
+        manager.stop().expect("stop localhost server");
+
+        assert!(matches!(
+            manager.start(Arc::clone(&core), "example.com:3847"),
+            Err(IpcError::InvalidServerBindAddress)
+        ));
+        assert!(matches!(
+            manager.start(Arc::clone(&core), "localhost:notaport"),
+            Err(IpcError::InvalidServerBindAddress)
+        ));
+        assert!(matches!(
+            manager.start(core, "   "),
+            Err(IpcError::InvalidServerBindAddress)
+        ));
+    }
+
+    #[test]
+    fn embedded_server_enforces_configured_bearer_token() {
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let mut manager = EmbeddedServerManager::new();
+        assert!(matches!(
+            manager.start_with_token(Arc::clone(&core), "127.0.0.1:0", Some("bad token")),
+            Err(IpcError::ServerStartFailed)
+        ));
+
+        let listen = manager
+            .start_with_token(core, "127.0.0.1:0", Some("embedded-secret-token"))
+            .expect("embedded server must start with valid bearer token");
+
+        let unauthorized = send_http_get(listen, "/api/status", None);
+        assert!(
+            unauthorized.starts_with("HTTP/1.1 401"),
+            "missing bearer token must be rejected with 401: {unauthorized}"
+        );
+
+        let wrong_token = send_http_get(listen, "/api/status", Some("wrong-token"));
+        assert!(
+            wrong_token.starts_with("HTTP/1.1 401"),
+            "wrong bearer token must be rejected with 401: {wrong_token}"
+        );
+
+        let authorized = send_http_get(listen, "/api/status", Some("embedded-secret-token"));
+        assert!(
+            authorized.starts_with("HTTP/1.1 200 OK"),
+            "valid bearer token must succeed with 200: {authorized}"
+        );
+
+        manager.stop().expect("stop authenticated server");
+    }
+
+    fn send_http_get(listen: SocketAddr, path: &str, bearer_token: Option<&str>) -> String {
+        let mut stream = TcpStream::connect(listen).expect("connect to embedded HTTP server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let auth_header = bearer_token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {listen}\r\n{auth_header}Connection: close\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .expect("write HTTP request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("read HTTP response");
+        response
+    }
 }

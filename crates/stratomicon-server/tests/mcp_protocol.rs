@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Integration tests for Stratomicon's Model Context Protocol (MCP) server over
-//! Streamable HTTP (`/mcp`) and stdio transports.
+//! Integration tests for Stratomicon's stateless Model Context Protocol (MCP) `2026-07-28` server
+//! over Streamable HTTP (`POST /mcp`) and `stdio` transports.
 
 #![forbid(unsafe_code)]
 
@@ -16,11 +16,11 @@ mod tests {
     use axum::http::{header, HeaderMap, Method, Request, StatusCode};
     use axum::Router;
     use http_body_util::BodyExt;
-    use serde_json::{json, Value};
+    use serde_json::{json, Map as JsonMap, Value};
     use stratomicon_core::RuntimeMode;
     use stratomicon_server::{
         build_router, handle_mcp_raw_message, run_stdio_loop, McpOutcome, ServerState,
-        MAX_MCP_BATCH_SIZE, MAX_MCP_MESSAGE_BYTES, MCP_PROTOCOL_VERSION,
+        MAX_MCP_MESSAGE_BYTES, MCP_PROTOCOL_VERSION,
     };
     use tokio::io::BufReader;
     use tower::ServiceExt;
@@ -43,6 +43,27 @@ mod tests {
             .join("core")
     }
 
+    fn default_meta() -> Value {
+        json!({
+            "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+                "name": "stratomicon-test-client",
+                "version": "1.0.0"
+            }
+        })
+    }
+
+    fn mcp_request(id: Value, method: &str, mut params: JsonMap<String, Value>) -> Value {
+        params.insert("_meta".to_owned(), default_meta());
+        let mut envelope = JsonMap::with_capacity(4);
+        envelope.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
+        envelope.insert("id".to_owned(), id);
+        envelope.insert("method".to_owned(), Value::String(method.to_owned()));
+        envelope.insert("params".to_owned(), Value::Object(params));
+        Value::Object(envelope)
+    }
+
     fn expect_mcp_response(outcome: McpOutcome, context: &str) -> Value {
         let payload = match outcome {
             McpOutcome::Response { payload, .. } => Some(payload),
@@ -54,14 +75,21 @@ mod tests {
     async fn post_mcp(
         router: &Router,
         payload: &Value,
-        headers: &[(&str, &str)],
+        method: &str,
+        mcp_name: Option<&str>,
+        extra_headers: &[(&str, &str)],
     ) -> (StatusCode, HeaderMap, Value) {
         let mut builder = Request::builder()
             .method(Method::POST)
             .uri("/mcp")
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, "application/json");
-        for &(name, value) in headers {
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", MCP_PROTOCOL_VERSION)
+            .header("mcp-method", method);
+        if let Some(name) = mcp_name {
+            builder = builder.header("mcp-name", name);
+        }
+        for &(name, value) in extra_headers {
             builder = builder.header(name, value);
         }
         let request = builder
@@ -88,124 +116,129 @@ mod tests {
         (status, response_headers, body)
     }
 
-    async fn initialize_http_session(router: &Router) -> String {
-        let (init_status, init_headers, init_body) = post_mcp(
-            router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": { "name": "test-client", "version": "1.0.0" }
-                }
-            }),
-            &[("origin", "http://127.0.0.1:3847")],
-        )
-        .await;
-        assert_eq!(init_status, StatusCode::OK);
-        assert_eq!(
-            init_body["result"]["protocolVersion"],
-            json!(MCP_PROTOCOL_VERSION)
-        );
-        assert_eq!(
-            init_body["result"]["serverInfo"]["name"],
-            json!("stratomicon-server")
-        );
-        init_headers
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
-            .expect("initialize must return Mcp-Session-Id header")
-            .to_owned()
+    async fn assert_unsupported_mcp_methods_return_405(router: &Router) {
+        for forbidden_method in [Method::GET, Method::DELETE, Method::PUT, Method::PATCH] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(forbidden_method.clone())
+                        .uri("/mcp")
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("/mcp must respond");
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "expected 405 for {forbidden_method} /mcp"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ALLOW)
+                    .and_then(|value| value.to_str().ok()),
+                Some("POST"),
+                "405 response on /mcp must advertise Allow: POST"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn mcp_streamable_http_handles_session_lifecycle_and_security_guards() {
+    async fn mcp_streamable_http_enforces_stateless_discovery_methods_and_security_guards() {
+        assert_eq!(MCP_PROTOCOL_VERSION, "2026-07-28");
         let state = ServerState::new(RuntimeMode::LocalVault);
         let router = build_router(state);
+        assert_unsupported_mcp_methods_return_405(&router).await;
 
-        let get_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/mcp")
-                    .body(Body::empty())
-                    .expect("GET request"),
-            )
-            .await
-            .expect("GET /mcp must respond");
-        assert_eq!(get_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-
-        let (evil_status, _, _) = post_mcp(
+        let (evil_origin_status, _, _) = post_mcp(
             &router,
-            &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+            &mcp_request(json!(1), "server/discover", JsonMap::new()),
+            "server/discover",
+            None,
             &[("origin", "https://evil.example.com")],
         )
         .await;
-        assert_eq!(evil_status, StatusCode::FORBIDDEN);
+        assert_eq!(evil_origin_status, StatusCode::FORBIDDEN);
 
-        let session_id = initialize_http_session(&router).await;
-
-        let (notif_status, _, notif_body) = post_mcp(
+        let (evil_host_status, _, evil_host_body) = post_mcp(
             &router,
-            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(1), "server/discover", JsonMap::new()),
+            "server/discover",
+            None,
+            &[("host", "evil.example.com:3847")],
         )
         .await;
-        assert_eq!(notif_status, StatusCode::ACCEPTED);
-        assert_eq!(notif_body, Value::Null);
+        assert_eq!(evil_host_status, StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(evil_host_body["code"], json!("forbidden_host"));
+
+        let (discover_status, discover_headers, discover_body) = post_mcp(
+            &router,
+            &mcp_request(json!(1), "server/discover", JsonMap::new()),
+            "server/discover",
+            None,
+            &[
+                ("origin", "http://127.0.0.1:3847"),
+                ("mcp-session-id", "ignored-legacy-session"),
+            ],
+        )
+        .await;
+        assert_eq!(discover_status, StatusCode::OK);
+        assert!(
+            discover_headers.get("mcp-session-id").is_none(),
+            "2026-07-28 server must never emit Mcp-Session-Id"
+        );
+        assert_eq!(discover_body["result"]["resultType"], json!("complete"));
+        assert_eq!(discover_body["result"]["ttlMs"], json!(300_000));
+        assert_eq!(discover_body["result"]["cacheScope"], json!("public"));
+        assert_eq!(
+            discover_body["result"]["supportedVersions"],
+            json!(["2026-07-28"])
+        );
+        assert_eq!(
+            discover_body["result"]["capabilities"],
+            json!({ "prompts": {}, "resources": {}, "tools": {} })
+        );
+        assert_eq!(
+            discover_body["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            json!("stratomicon-server")
+        );
 
         let (tools_status, _, tools_body) = post_mcp(
             &router,
-            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(2), "tools/list", JsonMap::new()),
+            "tools/list",
+            None,
+            &[],
         )
         .await;
         assert_eq!(tools_status, StatusCode::OK);
+        assert_eq!(tools_body["result"]["resultType"], json!("complete"));
+        assert_eq!(tools_body["result"]["ttlMs"], json!(300_000));
+        assert_eq!(tools_body["result"]["cacheScope"], json!("public"));
         let tool_names: Vec<&str> = tools_body["result"]["tools"]
             .as_array()
             .expect("tools array")
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert!(tool_names.contains(&"open_vault"));
-        assert!(tool_names.contains(&"create_entity"));
-        assert!(tool_names.contains(&"get_active_schema"));
-        assert!(tool_names.contains(&"move_vault_file"));
-        assert!(tool_names.contains(&"rename_folder"));
-        assert!(tool_names.contains(&"invoke_plugin_command"));
+        assert_eq!(tool_names.len(), 22);
+        let mut sorted_names = tool_names.clone();
+        sorted_names.sort_unstable();
+        assert_eq!(
+            tool_names, sorted_names,
+            "tools/list must return tools sorted ascending by name"
+        );
         assert!(
             !tool_names.contains(&"set_plugin_wasm_approval")
                 && !tool_names.contains(&"set_global_wasm_enabled")
+                && !tool_names.contains(&"set_plugin_host_permissions")
                 && !tool_names.contains(&"reveal_file_in_explorer")
                 && !tool_names.contains(&"plugin_move_vault_file")
                 && !tool_names.contains(&"plugin_rename_folder"),
             "privileged trust toggles and desktop explorer commands must not be exposed to MCP agents"
         );
-
-        let delete_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::DELETE)
-                    .uri("/mcp")
-                    .header("mcp-session-id", &session_id)
-                    .body(Body::empty())
-                    .expect("DELETE request"),
-            )
-            .await
-            .expect("DELETE /mcp must respond");
-        assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
-
-        let (stale_status, _, _) = post_mcp(
-            &router,
-            &json!({ "jsonrpc": "2.0", "id": 13, "method": "ping" }),
-            &[("mcp-session-id", &session_id)],
-        )
-        .await;
-        assert_eq!(stale_status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -217,61 +250,65 @@ mod tests {
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("core plugins must load");
         let router = build_router(state);
-        let session_id = initialize_http_session(&router).await;
 
+        let mut get_missing_params = JsonMap::new();
+        get_missing_params.insert("name".to_owned(), json!("get_entity"));
+        get_missing_params.insert("arguments".to_owned(), json!({ "entityId": "4wElC0mE1a" }));
         let (err_tool_status, _, err_tool_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": { "name": "get_entity", "arguments": { "entityId": "4wElC0mE1a" } }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(3), "tools/call", get_missing_params),
+            "tools/call",
+            Some("get_entity"),
+            &[],
         )
         .await;
         assert_eq!(err_tool_status, StatusCode::OK);
+        assert_eq!(err_tool_body["result"]["resultType"], json!("complete"));
         assert_eq!(err_tool_body["result"]["isError"], json!(true));
         assert_eq!(
             err_tool_body["result"]["structuredContent"]["code"],
             json!("vault_not_open")
         );
 
+        let mut open_params = JsonMap::new();
+        open_params.insert("name".to_owned(), json!("open_vault"));
+        open_params.insert(
+            "arguments".to_owned(),
+            json!({ "rawPath": vault_str, "seedIfEmpty": true }),
+        );
         let (open_status, _, open_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": { "name": "open_vault", "arguments": { "rawPath": vault_str, "seedIfEmpty": true } }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(4), "tools/call", open_params),
+            "tools/call",
+            Some("open_vault"),
+            &[],
         )
         .await;
         assert_eq!(open_status, StatusCode::OK);
+        assert_eq!(open_body["result"]["resultType"], json!("complete"));
         assert_eq!(open_body["result"]["isError"], json!(false));
 
+        let mut create_params = JsonMap::new();
+        create_params.insert("name".to_owned(), json!("create_entity"));
+        create_params.insert(
+            "arguments".to_owned(),
+            json!({
+                "directive": "document",
+                "relativePath": "notes/MCP Note.nom",
+                "title": "MCP Note",
+                "fields": [
+                    { "name": "doc_spec", "arguments": [{ "kind": "bare", "value": "0.1.0" }] },
+                    { "name": "template", "arguments": [{ "kind": "bare", "value": "8tPlT4sK1b" }] }
+                ],
+                "blocks": []
+            }),
+        );
         let (create_status, _, create_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {
-                    "name": "create_entity",
-                    "arguments": {
-                        "directive": "document",
-                        "relativePath": "notes/MCP Note.nom",
-                        "title": "MCP Note",
-                        "fields": [
-                            { "name": "doc_spec", "arguments": [{ "kind": "bare", "value": "0.1.0" }] },
-                            { "name": "template", "arguments": [{ "kind": "bare", "value": "8tPlT4sK1b" }] }
-                        ],
-                        "blocks": []
-                    }
-                }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(5), "tools/call", create_params),
+            "tools/call",
+            Some("create_entity"),
+            &[],
         )
         .await;
         assert_eq!(create_status, StatusCode::OK);
@@ -284,18 +321,18 @@ mod tests {
             .expect("created entity ID")
             .to_owned();
 
+        let mut move_params = JsonMap::new();
+        move_params.insert("name".to_owned(), json!("move_entity"));
+        move_params.insert(
+            "arguments".to_owned(),
+            json!({ "entityId": created_id, "newRelativePath": "archive/MCP Renamed.nom" }),
+        );
         let (move_status, _, move_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": {
-                    "name": "move_entity",
-                    "arguments": { "entityId": created_id, "newRelativePath": "archive/MCP Renamed.nom" }
-                }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(6), "tools/call", move_params),
+            "tools/call",
+            Some("move_entity"),
+            &[],
         )
         .await;
         assert_eq!(move_status, StatusCode::OK);
@@ -308,18 +345,23 @@ mod tests {
             json!("MCP Renamed")
         );
 
-        verify_mcp_resources_and_prompts(&router, &session_id, &created_id).await;
+        verify_mcp_resources_and_prompts(&router, &created_id).await;
         let _ = fs::remove_dir_all(&temp_vault);
     }
 
-    async fn verify_mcp_resources_and_prompts(router: &Router, session_id: &str, created_id: &str) {
+    async fn verify_mcp_resources_and_prompts(router: &Router, created_id: &str) {
         let (res_list_status, _, res_list_body) = post_mcp(
             router,
-            &json!({ "jsonrpc": "2.0", "id": 7, "method": "resources/list" }),
-            &[("mcp-session-id", session_id)],
+            &mcp_request(json!(7), "resources/list", JsonMap::new()),
+            "resources/list",
+            None,
+            &[],
         )
         .await;
         assert_eq!(res_list_status, StatusCode::OK);
+        assert_eq!(res_list_body["result"]["resultType"], json!("complete"));
+        assert_eq!(res_list_body["result"]["ttlMs"], json!(0));
+        assert_eq!(res_list_body["result"]["cacheScope"], json!("private"));
         assert!(res_list_body["result"]["resources"]
             .as_array()
             .expect("resources array")
@@ -333,42 +375,52 @@ mod tests {
 
         let (tpl_status, _, tpl_body) = post_mcp(
             router,
-            &json!({ "jsonrpc": "2.0", "id": 8, "method": "resources/templates/list" }),
-            &[("mcp-session-id", session_id)],
+            &mcp_request(json!(8), "resources/templates/list", JsonMap::new()),
+            "resources/templates/list",
+            None,
+            &[],
         )
         .await;
         assert_eq!(tpl_status, StatusCode::OK);
-        assert!(!tpl_body["result"]["resourceTemplates"]
-            .as_array()
-            .expect("resourceTemplates")
-            .is_empty());
+        assert_eq!(tpl_body["result"]["ttlMs"], json!(300_000));
+        assert_eq!(tpl_body["result"]["cacheScope"], json!("public"));
+        assert_eq!(
+            tpl_body["result"]["resourceTemplates"]
+                .as_array()
+                .expect("resourceTemplates")
+                .len(),
+            3
+        );
 
+        let entity_uri = format!("stratomicon://entities/{created_id}");
+        let mut read_raw_params = JsonMap::new();
+        read_raw_params.insert("uri".to_owned(), json!(entity_uri));
         let (read_raw_status, _, read_raw_body) = post_mcp(
             router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 9,
-                "method": "resources/read",
-                "params": { "uri": format!("stratomicon://entities/{created_id}") }
-            }),
-            &[("mcp-session-id", session_id)],
+            &mcp_request(json!(9), "resources/read", read_raw_params),
+            "resources/read",
+            Some(&entity_uri),
+            &[],
         )
         .await;
         assert_eq!(read_raw_status, StatusCode::OK);
+        assert_eq!(read_raw_body["result"]["resultType"], json!("complete"));
+        assert_eq!(read_raw_body["result"]["ttlMs"], json!(0));
+        assert_eq!(read_raw_body["result"]["cacheScope"], json!("private"));
         assert!(read_raw_body["result"]["contents"][0]["text"]
             .as_str()
             .expect("raw .nom text")
             .contains(created_id));
 
+        let detail_uri = format!("stratomicon://entities/{created_id}/detail");
+        let mut read_detail_params = JsonMap::new();
+        read_detail_params.insert("uri".to_owned(), json!(detail_uri));
         let (read_detail_status, _, read_detail_body) = post_mcp(
             router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "resources/read",
-                "params": { "uri": format!("stratomicon://entities/{created_id}/detail") }
-            }),
-            &[("mcp-session-id", session_id)],
+            &mcp_request(json!(10), "resources/read", read_detail_params),
+            "resources/read",
+            Some(&detail_uri),
+            &[],
         )
         .await;
         assert_eq!(read_detail_status, StatusCode::OK);
@@ -383,55 +435,59 @@ mod tests {
             json!("archive/MCP Renamed.nom")
         );
         assert_eq!(detail_json["title"], json!("MCP Renamed"));
-        verify_mcp_prompts(router, session_id, created_id).await;
+        verify_mcp_prompts(router, created_id).await;
     }
 
-    async fn verify_mcp_prompts(router: &Router, session_id: &str, created_id: &str) {
+    async fn verify_mcp_prompts(router: &Router, created_id: &str) {
         let (prompts_status, _, prompts_body) = post_mcp(
             router,
-            &json!({ "jsonrpc": "2.0", "id": 11, "method": "prompts/list" }),
-            &[("mcp-session-id", session_id)],
+            &mcp_request(json!(11), "prompts/list", JsonMap::new()),
+            "prompts/list",
+            None,
+            &[],
         )
         .await;
         assert_eq!(prompts_status, StatusCode::OK);
-        assert!(prompts_body["result"]["prompts"]
+        assert_eq!(prompts_body["result"]["ttlMs"], json!(300_000));
+        assert_eq!(prompts_body["result"]["cacheScope"], json!("public"));
+        let prompt_names: Vec<&str> = prompts_body["result"]["prompts"]
             .as_array()
             .expect("prompts")
             .iter()
-            .any(|entry| entry["name"] == "summarize_entity"));
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert_eq!(prompt_names, vec!["draft_nom_entity", "summarize_entity"]);
 
+        let mut summarize_params = JsonMap::new();
+        summarize_params.insert("name".to_owned(), json!("summarize_entity"));
+        summarize_params.insert("arguments".to_owned(), json!({ "entity_id": created_id }));
         let (prompt_get_status, _, prompt_get_body) = post_mcp(
             router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 12,
-                "method": "prompts/get",
-                "params": {
-                    "name": "summarize_entity",
-                    "arguments": { "entity_id": created_id }
-                }
-            }),
-            &[("mcp-session-id", session_id)],
+            &mcp_request(json!(12), "prompts/get", summarize_params),
+            "prompts/get",
+            Some("summarize_entity"),
+            &[],
         )
         .await;
         assert_eq!(prompt_get_status, StatusCode::OK);
+        assert_eq!(prompt_get_body["result"]["resultType"], json!("complete"));
         assert!(prompt_get_body["result"]["messages"][0]["content"]["text"]
             .as_str()
             .expect("prompt text")
             .contains("archive/MCP Renamed.nom"));
 
+        let mut draft_params = JsonMap::new();
+        draft_params.insert("name".to_owned(), json!("draft_nom_entity"));
+        draft_params.insert(
+            "arguments".to_owned(),
+            json!({ "title": "Clean syntax note" }),
+        );
         let (draft_status, _, draft_body) = post_mcp(
             router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 13,
-                "method": "prompts/get",
-                "params": {
-                    "name": "draft_nom_entity",
-                    "arguments": { "title": "Clean syntax note" }
-                }
-            }),
-            &[("mcp-session-id", session_id)],
+            &mcp_request(json!(13), "prompts/get", draft_params),
+            "prompts/get",
+            Some("draft_nom_entity"),
+            &[],
         )
         .await;
         assert_eq!(draft_status, StatusCode::OK);
@@ -449,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_dispatcher_enforces_jsonrpc_bounds_batch_limits_and_error_codes() {
+    fn mcp_dispatcher_rejects_batches_null_ids_and_enforces_2026_07_28_error_codes() {
         let state = ServerState::new(RuntimeMode::LocalVault);
 
         let parse_err = expect_mcp_response(
@@ -457,6 +513,10 @@ mod tests {
             "malformed JSON must return JSON-RPC parse error",
         );
         assert_eq!(parse_err["error"]["code"], json!(-32700));
+        assert!(
+            parse_err.get("id").is_none(),
+            "parse error must omit id rather than emitting id: null"
+        );
 
         let oversized = vec![b' '; MAX_MCP_MESSAGE_BYTES + 1];
         let oversized_err = expect_mcp_response(
@@ -464,32 +524,34 @@ mod tests {
             "oversized message must return Invalid Request",
         );
         assert_eq!(oversized_err["error"]["code"], json!(-32600));
+        assert!(oversized_err.get("id").is_none());
 
-        let batch_n: Vec<Value> = (0..MAX_MCP_BATCH_SIZE)
-            .map(|index| json!({ "jsonrpc": "2.0", "id": index, "method": "ping" }))
-            .collect();
-        let batch_ok = expect_mcp_response(
-            handle_mcp_raw_message(&state, Value::Array(batch_n).to_string().as_bytes()),
-            "valid batch of N pings must respond",
-        );
-        assert_eq!(
-            batch_ok.as_array().expect("batch array").len(),
-            MAX_MCP_BATCH_SIZE
-        );
-
-        let batch_over: Vec<Value> = (0..=MAX_MCP_BATCH_SIZE)
-            .map(|index| json!({ "jsonrpc": "2.0", "id": index, "method": "ping" }))
-            .collect();
+        let batch = json!([mcp_request(json!(1), "server/discover", JsonMap::new())]);
         let batch_err = expect_mcp_response(
-            handle_mcp_raw_message(&state, Value::Array(batch_over).to_string().as_bytes()),
-            "oversized batch must return Invalid Request",
+            handle_mcp_raw_message(&state, batch.to_string().as_bytes()),
+            "batch arrays must be rejected in MCP 2026-07-28",
         );
         assert_eq!(batch_err["error"]["code"], json!(-32600));
+        assert!(batch_err.get("id").is_none());
+
+        let null_id_err = expect_mcp_response(
+            handle_mcp_raw_message(
+                &state,
+                mcp_request(Value::Null, "server/discover", JsonMap::new())
+                    .to_string()
+                    .as_bytes(),
+            ),
+            "null request id must fail with -32600",
+        );
+        assert_eq!(null_id_err["error"]["code"], json!(-32600));
+        assert!(null_id_err.get("id").is_none());
 
         let unknown_err = expect_mcp_response(
             handle_mcp_raw_message(
                 &state,
-                br#"{"jsonrpc":"2.0","id":"u1","method":"unknown/method"}"#,
+                mcp_request(json!("u1"), "unknown/method", JsonMap::new())
+                    .to_string()
+                    .as_bytes(),
             ),
             "unknown method must return -32601",
         );
@@ -498,17 +560,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_stdio_loop_processes_framed_requests_notifications_and_errors_cleanly() {
+    async fn mcp_stdio_loop_processes_stateless_requests_cancellations_and_errors_cleanly() {
         let state = ServerState::new(RuntimeMode::LocalVault);
-        let input = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n",
-            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
-            "not-json\n",
-            "\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_runtime_status\",\"arguments\":{}}}\n"
-        );
+        let discover = mcp_request(json!(1), "server/discover", JsonMap::new()).to_string();
+        let cancel = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 1, "reason": "user aborted" }
+        })
+        .to_string();
+        let legacy_init = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {} }
+        })
+        .to_string();
+        let mut status_params = JsonMap::new();
+        status_params.insert("name".to_owned(), json!("get_runtime_status"));
+        status_params.insert("arguments".to_owned(), json!({}));
+        let call_status = mcp_request(json!(3), "tools/call", status_params).to_string();
 
+        let input = format!("{discover}\n{cancel}\n{legacy_init}\nnot-json\n\n{call_status}\n");
         let reader = BufReader::new(input.as_bytes());
         let mut output = Vec::new();
         run_stdio_loop(&state, reader, &mut output)
@@ -525,17 +598,27 @@ mod tests {
 
         let r1: Value = serde_json::from_str(lines[0]).expect("line 1 JSON");
         assert_eq!(r1["id"], json!(1));
-        assert_eq!(r1["result"]["protocolVersion"], json!("2024-11-05"));
+        assert_eq!(r1["result"]["resultType"], json!("complete"));
+        assert_eq!(r1["result"]["supportedVersions"], json!(["2026-07-28"]));
 
         let r2: Value = serde_json::from_str(lines[1]).expect("line 2 JSON");
         assert_eq!(r2["id"], json!(2));
-        assert_eq!(r2["result"], json!({}));
+        assert_eq!(r2["error"]["code"], json!(-32602));
+        assert!(
+            r2["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("2026-07-28"),
+            "legacy initialize failure must mention 2026-07-28: {r2}"
+        );
 
         let r3: Value = serde_json::from_str(lines[2]).expect("line 3 JSON");
         assert_eq!(r3["error"]["code"], json!(-32700));
+        assert!(r3.get("id").is_none());
 
         let r4: Value = serde_json::from_str(lines[3]).expect("line 4 JSON");
         assert_eq!(r4["id"], json!(3));
+        assert_eq!(r4["result"]["resultType"], json!("complete"));
         assert_eq!(r4["result"]["isError"], json!(false));
         assert_eq!(
             r4["result"]["structuredContent"]["applicationName"],
@@ -552,41 +635,40 @@ mod tests {
 
         let state = ServerState::new(RuntimeMode::LocalVault);
         let router = build_router(state);
-        let session_id = initialize_http_session(&router).await;
         let vault_str = temp_vault.to_str().expect("utf8 path");
 
+        let mut open_params = JsonMap::new();
+        open_params.insert("name".to_owned(), json!("open_vault"));
+        open_params.insert(
+            "arguments".to_owned(),
+            json!({ "rawPath": vault_str, "seedIfEmpty": false }),
+        );
         let (open_status, _, open_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "tools/call",
-                "params": {
-                    "name": "open_vault",
-                    "arguments": { "rawPath": vault_str, "seedIfEmpty": false }
-                }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(10), "tools/call", open_params),
+            "tools/call",
+            Some("open_vault"),
+            &[],
         )
         .await;
         assert_eq!(open_status, StatusCode::OK);
         assert_eq!(open_body["result"]["isError"], json!(false));
 
+        let mut move_params = JsonMap::new();
+        move_params.insert("name".to_owned(), json!("move_vault_file"));
+        move_params.insert(
+            "arguments".to_owned(),
+            json!({
+                "oldRelativePath": "docs/notes.txt",
+                "newRelativePath": "archive/renamed.txt"
+            }),
+        );
         let (move_status, _, move_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 11,
-                "method": "tools/call",
-                "params": {
-                    "name": "move_vault_file",
-                    "arguments": {
-                        "oldRelativePath": "docs/notes.txt",
-                        "newRelativePath": "archive/renamed.txt"
-                    }
-                }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(11), "tools/call", move_params),
+            "tools/call",
+            Some("move_vault_file"),
+            &[],
         )
         .await;
         assert_eq!(move_status, StatusCode::OK);
@@ -611,41 +693,37 @@ mod tests {
 
         let state = ServerState::new(RuntimeMode::LocalVault);
         let router = build_router(state);
-        let session_id = initialize_http_session(&router).await;
         let vault_str = temp_vault.to_str().expect("utf8 path");
 
+        let mut open_params = JsonMap::new();
+        open_params.insert("name".to_owned(), json!("open_vault"));
+        open_params.insert(
+            "arguments".to_owned(),
+            json!({ "rawPath": vault_str, "seedIfEmpty": false }),
+        );
         let (open_status, _, open_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 20,
-                "method": "tools/call",
-                "params": {
-                    "name": "open_vault",
-                    "arguments": { "rawPath": vault_str, "seedIfEmpty": false }
-                }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(20), "tools/call", open_params),
+            "tools/call",
+            Some("open_vault"),
+            &[],
         )
         .await;
         assert_eq!(open_status, StatusCode::OK);
         assert_eq!(open_body["result"]["isError"], json!(false));
 
+        let mut rename_params = JsonMap::new();
+        rename_params.insert("name".to_owned(), json!("rename_folder"));
+        rename_params.insert(
+            "arguments".to_owned(),
+            json!({ "oldRelativePath": "docs", "newName": "guides" }),
+        );
         let (rename_status, _, rename_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 21,
-                "method": "tools/call",
-                "params": {
-                    "name": "rename_folder",
-                    "arguments": {
-                        "oldRelativePath": "docs",
-                        "newName": "guides"
-                    }
-                }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(21), "tools/call", rename_params),
+            "tools/call",
+            Some("rename_folder"),
+            &[],
         )
         .await;
         assert_eq!(rename_status, StatusCode::OK);
@@ -657,21 +735,18 @@ mod tests {
         assert!(temp_vault.join("guides").join("notes.txt").is_file());
         assert!(!temp_vault.join("docs").exists());
 
+        let mut folder_err_params = JsonMap::new();
+        folder_err_params.insert("name".to_owned(), json!("rename_folder"));
+        folder_err_params.insert(
+            "arguments".to_owned(),
+            json!({ "oldRelativePath": "guides", "newName": "archive" }),
+        );
         let (folder_err_status, _, folder_err_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 22,
-                "method": "tools/call",
-                "params": {
-                    "name": "rename_folder",
-                    "arguments": {
-                        "oldRelativePath": "guides",
-                        "newName": "archive"
-                    }
-                }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(22), "tools/call", folder_err_params),
+            "tools/call",
+            Some("rename_folder"),
+            &[],
         )
         .await;
         assert_eq!(folder_err_status, StatusCode::OK);
@@ -681,21 +756,18 @@ mod tests {
             json!("folder_already_exists")
         );
 
+        let mut file_err_params = JsonMap::new();
+        file_err_params.insert("name".to_owned(), json!("rename_folder"));
+        file_err_params.insert(
+            "arguments".to_owned(),
+            json!({ "oldRelativePath": "guides", "newName": "README" }),
+        );
         let (file_err_status, _, file_err_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 23,
-                "method": "tools/call",
-                "params": {
-                    "name": "rename_folder",
-                    "arguments": {
-                        "oldRelativePath": "guides",
-                        "newName": "README"
-                    }
-                }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(23), "tools/call", file_err_params),
+            "tools/call",
+            Some("rename_folder"),
+            &[],
         )
         .await;
         assert_eq!(file_err_status, StatusCode::OK);
@@ -720,17 +792,16 @@ mod tests {
             .open_vault(Some(vault_str), true)
             .expect("vault must open");
         let router = build_router(state);
-        let session_id = initialize_http_session(&router).await;
 
+        let mut zero_params = JsonMap::new();
+        zero_params.insert("name".to_owned(), json!("list_entities"));
+        zero_params.insert("arguments".to_owned(), json!({ "limit": 0 }));
         let (zero_status, _, zero_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 30,
-                "method": "tools/call",
-                "params": { "name": "list_entities", "arguments": { "limit": 0 } }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(30), "tools/call", zero_params),
+            "tools/call",
+            Some("list_entities"),
+            &[],
         )
         .await;
         assert_eq!(zero_status, StatusCode::OK);
@@ -744,46 +815,47 @@ mod tests {
             "limit 0 must clamp to minimum 1"
         );
 
+        let mut huge_params = JsonMap::new();
+        huge_params.insert("name".to_owned(), json!("list_entities"));
+        huge_params.insert("arguments".to_owned(), json!({ "limit": 99_999 }));
         let (huge_status, _, huge_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 31,
-                "method": "tools/call",
-                "params": { "name": "list_entities", "arguments": { "limit": 99_999 } }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(31), "tools/call", huge_params),
+            "tools/call",
+            Some("list_entities"),
+            &[],
         )
         .await;
         assert_eq!(huge_status, StatusCode::OK);
         assert_eq!(huge_body["result"]["isError"], json!(false));
 
+        let slash_uri = "stratomicon://entities/abc%2Fdef";
+        let mut slash_params = JsonMap::new();
+        slash_params.insert("uri".to_owned(), json!(slash_uri));
         let (slash_status, _, slash_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 32,
-                "method": "resources/read",
-                "params": { "uri": "stratomicon://entities/abc%2Fdef" }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(32), "resources/read", slash_params),
+            "resources/read",
+            Some(slash_uri),
+            &[],
         )
         .await;
         assert_eq!(slash_status, StatusCode::OK);
         assert_eq!(slash_body["error"]["code"], json!(-32602));
+        assert_eq!(slash_body["error"]["data"]["uri"], json!(slash_uri));
 
+        let mut prompt_params = JsonMap::new();
+        prompt_params.insert("name".to_owned(), json!("draft_nom_entity"));
+        prompt_params.insert(
+            "arguments".to_owned(),
+            json!({ "title": "Explicit Directive", "directive": "custom_card" }),
+        );
         let (prompt_status, _, prompt_body) = post_mcp(
             &router,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 33,
-                "method": "prompts/get",
-                "params": {
-                    "name": "draft_nom_entity",
-                    "arguments": { "title": "Explicit Directive", "directive": "custom_card" }
-                }
-            }),
-            &[("mcp-session-id", &session_id)],
+            &mcp_request(json!(33), "prompts/get", prompt_params),
+            "prompts/get",
+            Some("draft_nom_entity"),
+            &[],
         )
         .await;
         assert_eq!(prompt_status, StatusCode::OK);
@@ -810,10 +882,14 @@ mod tests {
         });
         assert!(poison_handle.join().is_err());
 
+        let mut params = JsonMap::new();
+        params.insert("uri".to_owned(), json!("stratomicon://runtime/status"));
         let poisoned_reply = expect_mcp_response(
             handle_mcp_raw_message(
                 &poisoned_state,
-                br#"{"jsonrpc":"2.0","id":34,"method":"resources/read","params":{"uri":"stratomicon://runtime/status"}}"#,
+                mcp_request(json!(34), "resources/read", params)
+                    .to_string()
+                    .as_bytes(),
             ),
             "poisoned resource read must respond",
         );
