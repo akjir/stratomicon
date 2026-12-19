@@ -125,6 +125,14 @@ export class MockNode {
     }
 
     /**
+     * Returns the parent element when `parentNode` is an element node, or `null`.
+     * @returns {MockElement | null}
+     */
+    get parentElement() {
+        return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+    }
+
+    /**
      * Returns true when this node is attached under its owning document root.
      * @returns {boolean}
      */
@@ -264,13 +272,17 @@ export class MockElement extends MockNode {
         this.capturedPointers = [];
         this.checked = false;
         this.clientHeight = 200;
+        this.clientWidth = 200;
         this.dataset = {};
         this.disabled = false;
         this.hidden = false;
         this.listeners = new Map();
+        this.placeholder = "";
         this.readOnly = false;
         this.releasedPointers = [];
+        this.scrollLeft = 0;
         this.scrollTop = 0;
+        this.scrollWidth = 200;
         this.selectionEnd = 0;
         this.selectionStart = 0;
         this.style = createMockStyleDeclaration();
@@ -282,6 +294,14 @@ export class MockElement extends MockNode {
         this._explicitScrollHeight = null;
         this._rect = rect ? { ...rect } : { ...DEFAULT_ELEMENT_RECT };
         this.classList = new MockClassList(this);
+    }
+
+    /**
+     * Returns direct element children in document order.
+     * @returns {Array<MockElement>}
+     */
+    get children() {
+        return this.childNodes.filter((child) => child.nodeType === 1);
     }
 
     /**
@@ -429,7 +449,13 @@ export class MockElement extends MockNode {
      * @returns {string | null}
      */
     getAttribute(name) {
-        return this.attributes.get(name) ?? null;
+        if (this.attributes.has(name)) {
+            return this.attributes.get(name);
+        }
+        if (name === "class" && this._className.length > 0) {
+            return this._className;
+        }
+        return null;
     }
 
     /**
@@ -438,6 +464,14 @@ export class MockElement extends MockNode {
      */
     getBoundingClientRect() {
         return { ...this._rect };
+    }
+
+    /**
+     * Updates this element's mocked bounding client rect for geometry tests.
+     * @param {object} rect Partial bounding client rect fields.
+     */
+    setBoundingRect(rect) {
+        this._rect = { ...this._rect, ...rect };
     }
 
     /**
@@ -795,11 +829,28 @@ export async function waitMs(milliseconds) {
  * @param {boolean | { capture?: boolean }} captureOrOptions Capture flag or listener options.
  */
 function addListenerToMap(listenerMap, type, handler, captureOrOptions) {
+    const signal =
+        typeof captureOrOptions === "object" && captureOrOptions !== null
+            ? captureOrOptions.signal
+            : null;
+    if (signal?.aborted) {
+        return;
+    }
     const key = buildListenerKey(type, captureOrOptions);
     if (!listenerMap.has(key)) {
         listenerMap.set(key, []);
     }
-    listenerMap.get(key).push(handler);
+    const entries = listenerMap.get(key);
+    if (!entries.includes(handler)) {
+        entries.push(handler);
+    }
+    if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener(
+            "abort",
+            () => removeListenerFromMap(listenerMap, type, handler, captureOrOptions),
+            { once: true }
+        );
+    }
 }
 
 /**
@@ -916,12 +967,17 @@ function createDispatchedEvent(target, rawEvent) {
             this.defaultPrevented = true;
         },
         shiftKey: false,
+        stopImmediatePropagation() {
+            this._stopped = true;
+            this._immediateStopped = true;
+        },
         stopPropagation() {
             this._stopped = true;
         },
         target,
         type: rawEvent.type,
         ...rawEvent,
+        _immediateStopped: false,
         _stopped: false,
     };
 }
@@ -940,6 +996,9 @@ function invokeListeners(target, key, event) {
     event.currentTarget = target;
     for (const listener of [...listeners]) {
         listener(event);
+        if (event._immediateStopped) {
+            break;
+        }
     }
 }
 

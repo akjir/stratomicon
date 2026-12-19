@@ -1401,10 +1401,15 @@ test("inline parser handles minimal formatting, all interlink forms, and adversa
 
 test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, console logs, and direct Tauri leaks", () => {
     const frontendDirectory = path.join(REPOSITORY_ROOT, "frontend");
+    const uiKitDirectory = path.join(frontendDirectory, "stratomicon-ui");
     const appBaseDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "app-base", "ui");
     const mermaidDirectory = path.join(REPOSITORY_ROOT, "plugins", "core", "mermaid", "ui");
     const javascriptFiles = fs
         .readdirSync(frontendDirectory)
+        .filter((fileName) => fileName.endsWith(".js"))
+        .sort();
+    const uiKitFiles = fs
+        .readdirSync(uiKitDirectory)
         .filter((fileName) => fileName.endsWith(".js"))
         .sort();
     const appBaseFiles = fs
@@ -1426,6 +1431,9 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
     assert.ok(javascriptFiles.includes("plugins_view.js"));
     assert.ok(javascriptFiles.includes("vault_view.js"));
     assert.ok(javascriptFiles.includes("app.js"));
+    assert.ok(uiKitFiles.includes("index.js"));
+    assert.ok(uiKitFiles.includes("components.js"));
+    assert.ok(uiKitFiles.includes("theme_helpers.js"));
 
     assert.ok(appBaseFiles.includes("app-base.js"));
     assert.ok(appBaseFiles.includes("block_drag.js"));
@@ -1438,6 +1446,11 @@ test("frontend hygiene: all shell and core plugin JS modules forbid innerHTML, c
             allowTauri: fileName === "transport.js" || fileName === "transport_tauri.js",
             label: `frontend/${fileName}`,
             path: path.join(frontendDirectory, fileName),
+        })),
+        ...uiKitFiles.map((fileName) => ({
+            allowTauri: false,
+            label: `frontend/stratomicon-ui/${fileName}`,
+            path: path.join(uiKitDirectory, fileName),
         })),
         ...appBaseFiles.map((fileName) => ({
             allowTauri: false,

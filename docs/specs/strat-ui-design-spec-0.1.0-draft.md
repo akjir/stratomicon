@@ -58,6 +58,7 @@ Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOUL
 This specification depends normatively on:
 
 - **[UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md):** Seven-region shell skeleton, CSS ownership boundaries, `shell.createIcon`, `shell.nomViews`, `nom.onRegisterCardChrome`, `theme:changed` propagation, and Shadow DOM isolation.
+- **[UI Kit 0.1.0-draft](strat-ui-kit-spec-0.1.0-draft.md):** Built-in `stratomicon-ui` (`context.ui`) safe-DOM components, `.skit-*` shared stylesheet ownership, Tier 2 token readers, and plugin style scoping.
 - **[STRAT-DOC 0.2.0-draft](strat-document-spec-0.2.0-draft.md):** Core default blocks (`text`, `heading` H1 to H6 with H1 to H3 decimal numbering, `properties`, `checklist`, `callout` tones, verbatim `code`) and minimal inline markup.
 - **[STRAT-PLUGIN 0.4.0-draft](strat-plugin-spec-0.4.0-draft.md):** Plugin stylesheet scoping, `block_handler`/`entity_handler` lifecycle, and inactive-plugin fallback states.
 
@@ -338,7 +339,7 @@ Archetype 5 is the **mandatory visual standard** for all framed building blocks 
 
 ### 9.2 Stylesheet Ownership, Shadow DOM, and Live Theme Sync (`STRAT-UI-016`)
 
-1. **Strict Ownership Boundaries:** The Theme Host stylesheet (`frontend/styles.css`) defines only Tier 1/2 tokens, App Shell chrome, host fallback surfaces, and shared primitives. Each Core and External plugin MUST place all plugin-specific selectors inside its declared `ui.styles` stylesheet using a unique plugin prefix and MUST NOT depend on internal selectors owned by another plugin.
+1. **Strict Ownership Boundaries:** The Theme Host stylesheet (`frontend/styles.css`) defines Tier 1/2 tokens, App Shell chrome, host fallback surfaces, and host shell primitives; the built-in UI kit stylesheet (`frontend/stratomicon-ui/stratomicon-ui.css`, linked immediately after `styles.css`) owns shared `.skit-*` plugin UI kit component rules consuming Tier 2 tokens exclusively within `z-index <= 1200` ([UI Kit 0.1.0-draft](strat-ui-kit-spec-0.1.0-draft.md)). Each Core and External plugin MUST place all plugin-specific selectors inside its declared `ui.styles` stylesheet using a unique `<plugin_id>-*` prefix (for example via `context.ui.theme.createStyleScope`) and MUST NOT depend on internal selectors owned by another plugin.
 2. **Shadow DOM Encapsulation for Generated Visuals:** Any plugin injecting third-party or generated SVG/HTML visual trees MUST mount that output inside a `ShadowRoot` so generated `<style>` rules, `@keyframes`, or element selectors cannot leak into the App Shell Light DOM.
 3. **Live Theme Synchronization (`theme:changed`):** Surfaces styled purely via Tier 2 CSS custom properties update automatically when `html[data-theme="light"]` toggles and SHOULD NOT destroy active DOM editors on polarity-only changes. Plugins whose embedded renderers require explicit theme parameters or computed colors (such as vector diagram engines or `<canvas>` renderers) MUST synchronize with active host polarity (`context.nom.theme` `"dark"` or `"light"` via matching polarity presets or live computed Tier 2 values from `document.documentElement`) on mount and re-render cleanly on `theme:changed` / `updateNomContext` while preserving active editor focus and caret state.
 

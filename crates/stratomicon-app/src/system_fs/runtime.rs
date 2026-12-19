@@ -77,6 +77,8 @@ pub struct SystemFsRuntime {
     job_counter: AtomicU64,
     jobs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     #[cfg(not(target_os = "android"))]
+    revocation_signal: Arc<RevocationSignal>,
+    #[cfg(not(target_os = "android"))]
     watch_counter: AtomicU64,
     #[cfg(not(target_os = "android"))]
     watch_event_sender: Mutex<Option<SyncSender<WatchWorkerMessage>>>,
@@ -91,6 +93,8 @@ impl SystemFsRuntime {
         Self {
             job_counter: AtomicU64::new(1),
             jobs: Mutex::new(BTreeMap::new()),
+            #[cfg(not(target_os = "android"))]
+            revocation_signal: Arc::new(RevocationSignal::new()),
             #[cfg(not(target_os = "android"))]
             watch_counter: AtomicU64::new(1),
             #[cfg(not(target_os = "android"))]
@@ -172,6 +176,8 @@ impl SystemFsRuntime {
         if !self.has_active_watches() {
             return;
         }
+        self.revocation_signal
+            .mark_pending(core, Arc::downgrade(self));
         let sender = {
             let Ok(guard) = self.watch_event_sender.lock() else {
                 return;
@@ -179,10 +185,7 @@ impl SystemFsRuntime {
             guard.clone()
         };
         if let Some(worker_sender) = sender {
-            let _ = worker_sender.try_send(WatchWorkerMessage::ReconcilePlugins {
-                core,
-                runtime: Arc::downgrade(self),
-            });
+            let _ = worker_sender.try_send(WatchWorkerMessage::WakeReconcile);
         }
     }
 
@@ -398,9 +401,10 @@ impl SystemFsRuntime {
             return Ok(existing.clone());
         }
         let (sender, receiver) = mpsc::sync_channel(WATCH_EVENT_QUEUE_CAPACITY);
+        let revocation_signal = Arc::clone(&self.revocation_signal);
         thread::Builder::new()
             .name("stratomicon-watch-coalescer".to_owned())
-            .spawn(move || run_watch_event_coalescer(&receiver))
+            .spawn(move || run_watch_event_coalescer(&receiver, &revocation_signal))
             .map_err(|_| IpcError::SystemFsOperationFailed)?;
         *guard = Some(sender.clone());
         Ok(sender)
@@ -443,6 +447,50 @@ struct PendingWatchEvent {
     watch_id: String,
 }
 
+/// Lossless out-of-band signal ensuring plugin revocation runs even when the event channel is full.
+#[cfg(not(target_os = "android"))]
+struct RevocationSignal {
+    pending: AtomicBool,
+    target: Mutex<Option<RevocationTarget>>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl RevocationSignal {
+    /// Creates an idle revocation signal.
+    const fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            target: Mutex::new(None),
+        }
+    }
+
+    /// Marks plugin watcher reconciliation as pending and stores the latest `(core, runtime)` handles.
+    fn mark_pending(&self, core: Arc<Mutex<CoreApi>>, runtime: Weak<SystemFsRuntime>) {
+        if let Ok(mut guard) = self.target.lock() {
+            *guard = Some(RevocationTarget { core, runtime });
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Consumes and returns the pending reconciliation target when flagged, without locking on idle paths.
+    fn take_pending(&self) -> Option<RevocationTarget> {
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let Ok(mut guard) = self.target.lock() else {
+            return None;
+        };
+        guard.take()
+    }
+}
+
+/// Captured `(core, runtime)` handles stored inside [`RevocationSignal`].
+#[cfg(not(target_os = "android"))]
+struct RevocationTarget {
+    core: Arc<Mutex<CoreApi>>,
+    runtime: Weak<SystemFsRuntime>,
+}
+
 /// Deduplicated watcher record ready to emit into `CoreApi::emit_system_fs_changed`.
 #[cfg(not(target_os = "android"))]
 struct WatchEmitRecord {
@@ -455,20 +503,19 @@ struct WatchEmitRecord {
 #[cfg(not(target_os = "android"))]
 enum WatchWorkerMessage {
     Event(PendingWatchEvent),
-    ReconcilePlugins {
-        core: Arc<Mutex<CoreApi>>,
-        runtime: Weak<SystemFsRuntime>,
-    },
+    WakeReconcile,
 }
 
 /// Drains additional watcher events within [`WATCH_DEBOUNCE_WINDOW`] into `batch`.
 #[cfg(not(target_os = "android"))]
 fn collect_coalesced_watch_events(
     receiver: &Receiver<WatchWorkerMessage>,
+    revocation_signal: &RevocationSignal,
     batch: &mut BTreeMap<(String, &'static str, String), Arc<Mutex<CoreApi>>>,
 ) {
     let deadline = Instant::now() + WATCH_DEBOUNCE_WINDOW;
     while batch.len() < MAX_COALESCED_WATCH_BATCH {
+        drain_pending_revocation(revocation_signal);
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
@@ -477,11 +524,17 @@ fn collect_coalesced_watch_events(
         }
         match receiver.recv_timeout(remaining) {
             Ok(WatchWorkerMessage::Event(event)) => insert_pending_watch_event(batch, event),
-            Ok(WatchWorkerMessage::ReconcilePlugins { core, runtime }) => {
-                reconcile_plugin_watchers(&core, &runtime);
-            }
+            Ok(WatchWorkerMessage::WakeReconcile) => drain_pending_revocation(revocation_signal),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
         }
+    }
+}
+
+/// Executes a queued plugin revocation check when [`RevocationSignal`] is flagged.
+#[cfg(not(target_os = "android"))]
+fn drain_pending_revocation(revocation_signal: &RevocationSignal) {
+    if let Some(target) = revocation_signal.take_pending() {
+        reconcile_plugin_watchers(&target.core, &target.runtime);
     }
 }
 
@@ -608,17 +661,22 @@ fn reconcile_plugin_watchers(core: &Arc<Mutex<CoreApi>>, weak_runtime: &Weak<Sys
 
 /// Runs the background watcher coalescer loop until all runtime senders drop.
 #[cfg(not(target_os = "android"))]
-fn run_watch_event_coalescer(receiver: &Receiver<WatchWorkerMessage>) {
+fn run_watch_event_coalescer(
+    receiver: &Receiver<WatchWorkerMessage>,
+    revocation_signal: &RevocationSignal,
+) {
     let mut batch: BTreeMap<(String, &'static str, String), Arc<Mutex<CoreApi>>> = BTreeMap::new();
     while let Ok(message) = receiver.recv() {
+        drain_pending_revocation(revocation_signal);
         match message {
             WatchWorkerMessage::Event(first_event) => {
                 insert_pending_watch_event(&mut batch, first_event);
-                collect_coalesced_watch_events(receiver, &mut batch);
+                collect_coalesced_watch_events(receiver, revocation_signal, &mut batch);
+                drain_pending_revocation(revocation_signal);
                 flush_coalesced_watch_events(&mut batch);
             }
-            WatchWorkerMessage::ReconcilePlugins { core, runtime } => {
-                reconcile_plugin_watchers(&core, &runtime);
+            WatchWorkerMessage::WakeReconcile => {
+                drain_pending_revocation(revocation_signal);
             }
         }
     }
@@ -644,4 +702,72 @@ fn validate_job_id(raw: Option<&str>) -> Result<Option<String>, IpcError> {
         return Err(IpcError::SystemFsInvalidPath);
     }
     Ok(Some(trimmed.to_owned()))
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use stratomicon_core::{CoreApi, RuntimeMode};
+
+    use super::*;
+
+    #[test]
+    fn revocation_signal_reconciles_even_when_event_channel_is_full() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("stratomicon-revocation-full-{nanos}"));
+        let watched_dir = root.join("watched");
+        fs::create_dir_all(&watched_dir).expect("create watched dir");
+
+        let runtime = Arc::new(SystemFsRuntime::new());
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+
+        let (sender, receiver) = mpsc::sync_channel::<WatchWorkerMessage>(1);
+        sender
+            .try_send(WatchWorkerMessage::Event(PendingWatchEvent {
+                change_kind: "modified",
+                core: Arc::clone(&core),
+                path: watched_dir.to_string_lossy().into_owned(),
+                watch_id: "sysfs-watch-flood".to_owned(),
+            }))
+            .expect("fill bounded channel to capacity");
+        {
+            let mut slot = runtime.watch_event_sender.lock().expect("sender lock");
+            *slot = Some(sender.clone());
+        }
+
+        let watch_id = runtime
+            .watch_directory(
+                "revoked-plugin",
+                watched_dir.to_str().expect("utf8 path"),
+                Arc::clone(&core),
+            )
+            .expect("register watch");
+        assert!(runtime.has_active_watch(&watch_id));
+
+        // Channel is full so try_send(WakeReconcile) fails, yet RevocationSignal must retain it.
+        runtime.schedule_plugin_revocation_check(Arc::clone(&core));
+        assert!(
+            runtime.revocation_signal.pending.load(Ordering::Acquire),
+            "pending revocation flag must remain set when channel is saturated"
+        );
+
+        drop(sender);
+        {
+            let mut slot = runtime.watch_event_sender.lock().expect("sender lock");
+            *slot = None;
+        }
+        run_watch_event_coalescer(&receiver, &runtime.revocation_signal);
+
+        assert!(
+            !runtime.has_active_watch(&watch_id),
+            "coalescer loop must reconcile and drop revoked watcher despite saturated channel"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

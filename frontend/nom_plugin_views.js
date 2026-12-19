@@ -15,6 +15,7 @@ import {
     createScopedPluginTransport,
 } from "./plugin_sandbox.js";
 import { appendPackageVersionQuery, createPluginLogApi, isPluginActive } from "./shell_dom.js";
+import { STRATOMICON_UI } from "./stratomicon-ui/index.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
 
@@ -420,6 +421,7 @@ function buildBasePluginContext(match, transport, signal) {
         },
         signal,
         transport: scopedTransport,
+        ui: STRATOMICON_UI,
     };
 }
 

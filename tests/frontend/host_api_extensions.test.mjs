@@ -1081,3 +1081,164 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
     assert.equal(fsChanged.payload.event.watchId, "watch-1");
     assert.equal(fsChanged.payload.event.path, "/home/demo");
 });
+
+test("App Shell injects deeply frozen context.ui (stratomicon-ui) into UI plugins, nom handlers, and file handlers", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = {
+        HTMLElement: documentObject.body.constructor,
+        addEventListener() {},
+        customElements: documentObject.customElements,
+        innerHeight: 800,
+        innerWidth: 1200,
+        removeEventListener() {},
+    };
+    const capturedContexts = {
+        fileHandler: null,
+        nomHandler: null,
+        uiPlugin: null,
+    };
+
+    const customElementClass = class {
+        setPluginContext(pluginContext) {
+            if ("nom" in pluginContext) {
+                capturedContexts.nomHandler = pluginContext;
+            } else {
+                capturedContexts.fileHandler = pluginContext;
+            }
+        }
+    };
+    documentObject.registerCustomElement("demo-nom-block", customElementClass);
+    documentObject.registerCustomElement("demo-file-viewer", customElementClass);
+
+    const uiPluginDescriptor = {
+        active: true,
+        blockHandlers: [
+            { appliesTo: ["*"], directive: "demo_block", priority: 100, tagName: "demo-nom-block" },
+        ],
+        enabled: true,
+        fileHandlers: [
+            { extensions: ["demo"], mimeTypes: ["application/x-demo"], mode: "view", priority: 100 },
+        ],
+        id: "demo-ui-plugin",
+        name: "Demo UI plugin",
+        origin: "external",
+        packageSha256: "a".repeat(64),
+        permissions: ["file:read"],
+        required: false,
+        riskLevel: "medium",
+        status: "active",
+        ui: { entry: "ui/demo.js", styles: null, tagName: "demo-file-viewer" },
+        uiSlots: [{ default: true, icon: "folder", id: "demo-vp", order: 10, region: "viewport", tabs: true, title: "Demo" }],
+        version: "0.1.0",
+        wasmMode: "none",
+    };
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [uiPluginDescriptor];
+        },
+    });
+
+    const host = await mountApp({
+        documentObject,
+        globalObject,
+        importPluginModule: async () => ({
+            async activate(context) {
+                capturedContexts.uiPlugin = context;
+                const disposeViewport = context.shell.registerViewport({
+                    default: true,
+                    id: "demo-vp",
+                    mount({ container }) {
+                        const label = context.ui.dom.createElement(documentObject, "div", {
+                            textContent: `UI ${context.ui.version}`,
+                        });
+                        container.replaceChildren(label);
+                    },
+                    splittable: true,
+                    tabs: true,
+                    title: "Demo",
+                });
+                const nomHost = documentObject.createElement("div");
+                const fileHost = documentObject.createElement("div");
+                documentObject.body.append(nomHost, fileHost);
+                await context.shell.nomViews.mountBlockView(nomHost, "document", "demo_block", {});
+                await context.shell.fileViews.mountPluginHostView(
+                    fileHost,
+                    {
+                        fileName: "sample.demo",
+                        handler: uiPluginDescriptor.fileHandlers[0],
+                        hasWasm: false,
+                        kind: "plugin_handled",
+                        pluginId: "demo-ui-plugin",
+                        relativePath: "sample.demo",
+                        sizeBytes: 12,
+                        syncRules: null,
+                        uiEntry: "ui/demo.js",
+                        uiStyles: null,
+                        uiTagName: "demo-file-viewer",
+                        wasmEnabled: false,
+                    },
+                    { transport: context.transport }
+                );
+                return { dispose: disposeViewport };
+            },
+        }),
+        transport,
+    });
+    await flushMicrotasks();
+
+    assert.ok(capturedContexts.uiPlugin?.ui, "UI plugin activate(context) must receive context.ui");
+    assert.equal(capturedContexts.uiPlugin.ui.version, "1.0.0");
+    assert.equal(Object.isFrozen(capturedContexts.uiPlugin.ui), true);
+    for (const namespaceKey of [
+        "components",
+        "dom",
+        "overlays",
+        "pointerDrag",
+        "selection",
+        "shortcuts",
+        "splitWorkspace",
+        "theme",
+    ]) {
+        assert.equal(
+            Object.isFrozen(capturedContexts.uiPlugin.ui[namespaceKey]),
+            true,
+            `context.ui.${namespaceKey} must be frozen`
+        );
+    }
+    assert.equal(typeof capturedContexts.uiPlugin.ui.components.createFramedCard, "function");
+    assert.equal(typeof capturedContexts.uiPlugin.ui.theme.createStyleScope, "function");
+    assert.equal(typeof capturedContexts.uiPlugin.ui.splitWorkspace.createSplitWorkspace, "function");
+    assert.equal(typeof capturedContexts.uiPlugin.ui.selection.createSelectionState, "function");
+    assert.equal(typeof capturedContexts.uiPlugin.ui.pointerDrag.createPointerDragController, "function");
+    assert.equal(typeof capturedContexts.uiPlugin.ui.overlays.createOverlayService, "function");
+    assert.equal(typeof capturedContexts.uiPlugin.ui.shortcuts.createShortcutManager, "function");
+    assert.equal(
+        capturedContexts.nomHandler?.ui,
+        capturedContexts.uiPlugin.ui,
+        "Nom handler Web Component must receive shared frozen context.ui"
+    );
+    assert.equal(
+        capturedContexts.fileHandler?.ui,
+        capturedContexts.uiPlugin.ui,
+        "File handler Web Component must receive shared frozen context.ui"
+    );
+
+    // Verify shell-less handler contexts can use createOverlayService, components, and theme helpers safely.
+    const nomOverlay = capturedContexts.nomHandler.ui.overlays.createOverlayService({
+        documentObject,
+    });
+    const confirmPromise = nomOverlay.confirm({ body: "Proceed?", title: "Handler confirm" });
+    assert.equal(nomOverlay.isModalOpen(), true);
+    documentObject.body.querySelector("[data-skit-dialog-confirm]").click();
+    assert.equal(await confirmPromise, true);
+    nomOverlay.dispose();
+
+    const nomFramed = capturedContexts.nomHandler.ui.components.createFramedCard(documentObject, {
+        chip: "demo",
+        embeddedInBlockCard: true,
+    });
+    assert.equal(nomFramed.root.classList.contains("skit-framed-embedded"), true);
+
+    host.dispose();
+});

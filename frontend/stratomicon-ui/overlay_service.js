@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Unified Dialog, Choice, Prompt, Confirm, Anchored Popover, and Keyboard Shortcuts overlay
+ * service. Delegates to Stratomicon Shell API primitives when supplied (`options.shell`) and
+ * provides a `STRAT-UI`-compliant safe-DOM fallback when `shell` is absent (for example in
+ * `.nom` block handlers or file-handler Web Components).
+ */
+
+import { createElement } from "./dom_helpers.js";
+import {
+    buildChoiceContent,
+    buildConfirmDialog,
+    buildPromptDialog,
+    buildShortcutsList,
+    normalizeDialogWidth,
+    positionPopover,
+    selectInputStemOrAll,
+} from "./overlay_builders.js";
+
+/**
+ * Creates a leak-free overlay controller for dialogs, choices, prompts, confirmations, and popovers.
+ * @param {UiOverlayServiceOptions} options Overlay controller dependencies (`shell` is optional).
+ * @returns {UiOverlayService}
+ */
+export function createOverlayService(options) {
+    const documentObject = options.documentObject;
+    const globalObject = options.globalObject ?? globalThis;
+    const shell = options.shell ?? {};
+
+    /** @type {Set<() => void>} */
+    const activeModalClosers = new Set();
+    /** @type {(() => void) | null} */
+    let activePopoverClose = null;
+    let disposed = false;
+    let pendingDelegatedModalCount = 0;
+
+    const closeActivePopover = () => {
+        if (activePopoverClose !== null) {
+            const closer = activePopoverClose;
+            activePopoverClose = null;
+            closer();
+        }
+    };
+
+    const closeAllModals = () => {
+        for (const closer of [...activeModalClosers]) {
+            closer();
+        }
+        activeModalClosers.clear();
+    };
+
+    const trackDelegatedModal = (invokeModal) => {
+        pendingDelegatedModalCount += 1;
+        let promise;
+        try {
+            promise = Promise.resolve(invokeModal());
+        } catch (error) {
+            pendingDelegatedModalCount = Math.max(0, pendingDelegatedModalCount - 1);
+            return Promise.reject(error);
+        }
+        return promise.finally(() => {
+            pendingDelegatedModalCount = Math.max(0, pendingDelegatedModalCount - 1);
+        });
+    };
+
+    const openLocalModal = (dialogElement, onDismiss) => {
+        closeActivePopover();
+        const modalController = new AbortController();
+        const backdrop = createElement(documentObject, "div", {
+            attrs: { "aria-modal": "true", role: "dialog" },
+            className: "skit-modal-backdrop",
+        });
+        backdrop.appendChild(dialogElement);
+        if (documentObject.body) {
+            documentObject.body.appendChild(backdrop);
+        }
+
+        let closed = false;
+        const close = () => {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            modalController.abort();
+            activeModalClosers.delete(close);
+            if (backdrop.parentNode) {
+                backdrop.parentNode.removeChild(backdrop);
+            }
+            onDismiss?.();
+        };
+
+        backdrop.addEventListener(
+            "mousedown",
+            (event) => {
+                if (event.target === backdrop) {
+                    close();
+                }
+            },
+            { signal: modalController.signal }
+        );
+        documentObject.addEventListener(
+            "keydown",
+            (event) => {
+                if (event.key !== "Escape" || !isTopMostModal(activeModalClosers, close)) {
+                    return;
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                event.stopImmediatePropagation?.();
+                close();
+            },
+            { capture: true, signal: modalController.signal }
+        );
+
+        activeModalClosers.add(close);
+        return { close, signal: modalController.signal };
+    };
+
+    const showCustomModal = (spec) => {
+        if (disposed || !spec || typeof spec !== "object") {
+            return { close() {} };
+        }
+        closeActivePopover();
+        const widthToken = normalizeDialogWidth(spec.width);
+        if (typeof shell.showDialog === "function") {
+            return openDelegatedModal(shell, { ...spec, width: widthToken }, activeModalClosers);
+        }
+
+        const dialog = createElement(documentObject, "div", {
+            className: `skit-dialog skit-dialog-${widthToken}`,
+        });
+        const header = createElement(documentObject, "div", { className: "skit-dialog-header" });
+        header.append(
+            createElement(documentObject, "h3", {
+                className: "skit-dialog-title",
+                textContent: String(spec.title ?? ""),
+            }),
+            createElement(documentObject, "span", {
+                className: "skit-dialog-hint",
+                textContent: "Escape closes",
+            })
+        );
+        const bodyHost = createElement(documentObject, "div", { className: "skit-dialog-body" });
+        dialog.append(header, bodyHost);
+
+        let bodyCleanup = null;
+        if (typeof spec.body === "function") {
+            bodyCleanup = spec.body(bodyHost) ?? null;
+        } else if (typeof spec.body === "string") {
+            bodyHost.textContent = spec.body;
+        }
+
+        const runBodyCleanup = () => {
+            if (typeof bodyCleanup === "function") {
+                const cleanup = bodyCleanup;
+                bodyCleanup = null;
+                cleanup();
+            }
+        };
+
+        const modal = openLocalModal(dialog, runBodyCleanup);
+        return {
+            close() {
+                modal.close();
+            },
+        };
+    };
+
+    const choose = (spec) => {
+        if (disposed || !spec || typeof spec !== "object") {
+            return Promise.resolve(null);
+        }
+        return new Promise((resolve) => {
+            let settled = false;
+            const finish = (outcome) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                resolve(outcome);
+            };
+
+            /** @type {HTMLButtonElement | null} */
+            let defaultFocusButton = null;
+            let bodyMounted = false;
+            let closeDialog = () => {};
+
+            const mountChoiceContent = (container) => {
+                bodyMounted = true;
+                const refs = buildChoiceContent(documentObject, spec, (actionId, applyToAll) => {
+                    finish({ actionId, applyToAll });
+                    closeDialog();
+                });
+                defaultFocusButton = refs.defaultButton;
+                container.replaceChildren(refs.root);
+                return () => {
+                    refs.cleanup();
+                    finish(null);
+                };
+            };
+
+            const handle = showCustomModal({
+                body: mountChoiceContent,
+                title: spec.title,
+                width: normalizeDialogWidth(spec.width),
+            });
+            closeDialog = () => handle.close();
+            if (!bodyMounted) {
+                finish(null);
+                return;
+            }
+            if (defaultFocusButton && typeof defaultFocusButton.focus === "function") {
+                defaultFocusButton.focus();
+            }
+        });
+    };
+
+    const confirm = (spec) => {
+        if (disposed) {
+            return Promise.resolve(false);
+        }
+        closeActivePopover();
+        if (typeof shell.showConfirm === "function") {
+            return trackDelegatedModal(() => shell.showConfirm(spec));
+        }
+        return openLocalConfirm(documentObject, spec, openLocalModal);
+    };
+
+    const prompt = (spec) => {
+        if (disposed) {
+            return Promise.resolve(null);
+        }
+        closeActivePopover();
+        if (typeof shell.showPrompt === "function") {
+            return trackDelegatedModal(() => shell.showPrompt(spec));
+        }
+        return openLocalPrompt(documentObject, spec, openLocalModal);
+    };
+
+    const showPopover = (spec) => {
+        if (disposed || !spec || typeof spec.mount !== "function") {
+            return { close() {} };
+        }
+        closeActivePopover();
+        if (typeof shell.showPopover === "function") {
+            return openDelegatedPopover(
+                shell,
+                spec,
+                () => activePopoverClose,
+                (nextCloser) => {
+                    activePopoverClose = nextCloser;
+                }
+            );
+        }
+        return openLocalPopover(
+            documentObject,
+            globalObject,
+            spec,
+            () => activePopoverClose,
+            (nextCloser) => {
+                activePopoverClose = nextCloser;
+            }
+        );
+    };
+
+    return {
+        choose,
+        closeAll() {
+            closeActivePopover();
+            closeAllModals();
+        },
+        closePopover: closeActivePopover,
+        confirm,
+        dispose() {
+            disposed = true;
+            closeActivePopover();
+            closeAllModals();
+        },
+        isModalOpen() {
+            return !disposed && (activeModalClosers.size > 0 || pendingDelegatedModalCount > 0);
+        },
+        isPopoverOpen() {
+            return !disposed && activePopoverClose !== null;
+        },
+        prompt,
+        showCustomModal,
+        showPopover,
+        showShortcutsModal(title, sections) {
+            return showCustomModal({
+                body(container) {
+                    container.appendChild(buildShortcutsList(documentObject, sections));
+                },
+                title,
+                width: "lg",
+            });
+        },
+    };
+}
+
+/**
+ * Returns true when `closer` is the top-most (most recently opened) modal in `activeModalClosers`.
+ * @param {Set<() => void>} activeModalClosers Active modal closer set in open order.
+ * @param {() => void} closer Candidate modal closer.
+ * @returns {boolean}
+ */
+function isTopMostModal(activeModalClosers, closer) {
+    let topMostCloser = null;
+    for (const candidate of activeModalClosers) {
+        topMostCloser = candidate;
+    }
+    return topMostCloser === closer;
+}
+
+/**
+ * Opens a Shell-delegated custom dialog with deterministic mount and synchronous-dismiss tracking.
+ * @param {Partial<ShellPluginApi>} shell Host shell API.
+ * @param {ShellDialogSpec} spec Dialog specification.
+ * @param {Set<() => void>} activeModalClosers Active modal closer registry.
+ * @returns {{ close: () => void }}
+ */
+function openDelegatedModal(shell, spec, activeModalClosers) {
+    let closeRef = null;
+    let closed = false;
+    let dismissed = false;
+    let mounted = false;
+
+    const mountBody = (container) => {
+        mounted = true;
+        let userCleanup = null;
+        if (typeof spec.body === "function") {
+            userCleanup = spec.body(container) ?? null;
+        } else if (spec.body !== undefined && spec.body !== null) {
+            container.textContent = String(spec.body);
+        }
+        return () => {
+            closed = true;
+            dismissed = true;
+            if (closeRef !== null) {
+                activeModalClosers.delete(closeRef);
+            }
+            if (typeof userCleanup === "function") {
+                const cleanup = userCleanup;
+                userCleanup = null;
+                cleanup();
+            }
+        };
+    };
+
+    const handle = shell.showDialog({ ...spec, body: mountBody });
+    if (!mounted || dismissed) {
+        return { close() {} };
+    }
+    closeRef = () => {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        activeModalClosers.delete(closeRef);
+        handle?.close?.();
+    };
+    activeModalClosers.add(closeRef);
+    return { close: closeRef };
+}
+
+/**
+ * Opens a Shell-delegated popover with stale-handle isolation and synchronous-dismiss tracking.
+ * @param {Partial<ShellPluginApi>} shell Host shell API.
+ * @param {ShellPopoverSpec} spec Popover specification.
+ * @param {() => (() => void) | null} getActivePopoverClose Reader for current active popover closer.
+ * @param {(nextCloser: (() => void) | null) => void} setActivePopoverClose Writer for active popover closer.
+ * @returns {{ close: () => void }}
+ */
+function openDelegatedPopover(shell, spec, getActivePopoverClose, setActivePopoverClose) {
+    let closeRef = null;
+    let closed = false;
+    let dismissed = false;
+    let mounted = false;
+
+    const mountPopover = (container, shellClose) => {
+        mounted = true;
+        let userCleanup = null;
+        const wrappedShellClose = () => {
+            closed = true;
+            dismissed = true;
+            if (getActivePopoverClose() === closeRef) {
+                setActivePopoverClose(null);
+            }
+            shellClose?.();
+        };
+        userCleanup = spec.mount(container, wrappedShellClose) ?? null;
+        if (dismissed && typeof userCleanup === "function") {
+            const cleanup = userCleanup;
+            userCleanup = null;
+            cleanup();
+        }
+        return () => {
+            closed = true;
+            dismissed = true;
+            if (getActivePopoverClose() === closeRef) {
+                setActivePopoverClose(null);
+            }
+            if (typeof userCleanup === "function") {
+                const cleanup = userCleanup;
+                userCleanup = null;
+                cleanup();
+            }
+        };
+    };
+
+    const handle = shell.showPopover({ ...spec, mount: mountPopover });
+    if (!mounted || dismissed) {
+        return { close() {} };
+    }
+    closeRef = () => {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        if (getActivePopoverClose() === closeRef) {
+            setActivePopoverClose(null);
+        }
+        handle?.close?.();
+    };
+    setActivePopoverClose(closeRef);
+    return { close: closeRef };
+}
+
+/**
+ * Runs the safe-DOM fallback confirmation modal with `AbortSignal`-scoped listeners.
+ * @param {Document} documentObject DOM document factory.
+ * @param {ShellDialogSpec} spec Confirmation specification.
+ * @param {(dialogElement: HTMLElement, onDismiss: () => void) => { close: () => void, signal: AbortSignal }} openLocalModal Local modal mounter.
+ * @returns {Promise<boolean>}
+ */
+function openLocalConfirm(documentObject, spec, openLocalModal) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (accepted) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            resolve(accepted);
+        };
+        const refs = buildConfirmDialog(documentObject, spec);
+        const modal = openLocalModal(refs.dialog, () => finish(false));
+
+        refs.cancelButton.addEventListener(
+            "click",
+            () => {
+                finish(false);
+                modal.close();
+            },
+            { signal: modal.signal }
+        );
+        refs.confirmButton.addEventListener(
+            "click",
+            () => {
+                finish(true);
+                modal.close();
+            },
+            { signal: modal.signal }
+        );
+        if (typeof refs.confirmButton.focus === "function") {
+            refs.confirmButton.focus();
+        }
+    });
+}
+
+/**
+ * Runs the safe-DOM fallback anchored popover matching `shell_overlays.js` `"bottom"` default placement.
+ * @param {Document} documentObject DOM document factory.
+ * @param {Record<string, any>} globalObject Global viewport metrics object.
+ * @param {ShellPopoverSpec} spec Popover specification.
+ * @param {() => (() => void) | null} getActivePopoverClose Reader for active popover closer.
+ * @param {(nextCloser: (() => void) | null) => void} setActivePopoverClose Writer for active popover closer.
+ * @returns {{ close: () => void }}
+ */
+function openLocalPopover(
+    documentObject,
+    globalObject,
+    spec,
+    getActivePopoverClose,
+    setActivePopoverClose
+) {
+    const popoverController = new AbortController();
+    const popover = createElement(documentObject, "div", {
+        attrs: { "aria-label": spec.ariaLabel ?? "Popover", role: "menu" },
+        className: "skit-popover",
+    });
+    let mountCleanup = null;
+    let closed = false;
+
+    const close = () => {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        if (getActivePopoverClose() === close) {
+            setActivePopoverClose(null);
+        }
+        popoverController.abort();
+        if (typeof mountCleanup === "function") {
+            const cleanup = mountCleanup;
+            mountCleanup = null;
+            cleanup();
+        }
+        if (popover.parentNode) {
+            popover.parentNode.removeChild(popover);
+        }
+    };
+
+    mountCleanup = spec.mount(popover, close) ?? null;
+    if (closed) {
+        if (typeof mountCleanup === "function") {
+            const cleanup = mountCleanup;
+            mountCleanup = null;
+            cleanup();
+        }
+        return { close };
+    }
+    if (documentObject.body) {
+        documentObject.body.appendChild(popover);
+    }
+    positionPopover(
+        popover,
+        spec.anchor,
+        spec.placement === "top" ? "top" : "bottom",
+        spec.align === "end" ? "end" : "start",
+        globalObject
+    );
+
+    documentObject.addEventListener(
+        "mousedown",
+        (event) => {
+            const target = /** @type {Node | null} */ (event.target);
+            const insideAnchor =
+                typeof spec.anchor?.contains === "function" && spec.anchor.contains(target);
+            if (!popover.contains(target) && !insideAnchor) {
+                close();
+            }
+        },
+        { capture: true, signal: popoverController.signal }
+    );
+    documentObject.addEventListener(
+        "keydown",
+        (event) => {
+            if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                close();
+            }
+        },
+        { capture: true, signal: popoverController.signal }
+    );
+
+    setActivePopoverClose(close);
+    return { close };
+}
+
+/**
+ * Runs the safe-DOM fallback prompt dialog with validation and `AbortSignal`-scoped listeners.
+ * @param {Document} documentObject DOM document factory.
+ * @param {ShellPromptSpec} spec Prompt specification.
+ * @param {(dialogElement: HTMLElement, onDismiss: () => void) => { close: () => void, signal: AbortSignal }} openLocalModal Local modal mounter.
+ * @returns {Promise<string | null>}
+ */
+function openLocalPrompt(documentObject, spec, openLocalModal) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (value) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            resolve(value);
+        };
+        const refs = buildPromptDialog(documentObject, spec);
+        const modal = openLocalModal(refs.dialog, () => finish(null));
+
+        const submit = () => {
+            const candidate = refs.input.value.trim();
+            const errorText = typeof spec?.validate === "function" ? spec.validate(candidate) : null;
+            if (typeof errorText === "string" && errorText.length > 0) {
+                refs.input.classList.add("skit-input-invalid");
+                refs.errorNode.textContent = errorText;
+                refs.errorNode.hidden = false;
+                if (typeof refs.input.focus === "function") {
+                    refs.input.focus();
+                }
+                return;
+            }
+            refs.input.classList.remove("skit-input-invalid");
+            finish(candidate);
+            modal.close();
+        };
+
+        refs.cancelButton.addEventListener(
+            "click",
+            () => {
+                finish(null);
+                modal.close();
+            },
+            { signal: modal.signal }
+        );
+        refs.confirmButton.addEventListener("click", submit, { signal: modal.signal });
+        refs.input.addEventListener(
+            "keydown",
+            (event) => {
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    submit();
+                }
+            },
+            { signal: modal.signal }
+        );
+
+        if (typeof refs.input.focus === "function") {
+            refs.input.focus();
+        }
+        selectInputStemOrAll(refs.input, Boolean(spec?.selectStem));
+    });
+}

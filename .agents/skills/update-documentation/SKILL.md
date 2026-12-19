@@ -20,8 +20,10 @@ description: Maintains AGENTS.md, docs/ (architecture, specs, guides, decisions)
 | `docs/specs/strat-logging-spec-0.1.0.md` | Structured log format, tags, redaction, `7`-day/`5`-file retention, Clear/Disable deletion, `app-log` contract. |
 | `docs/specs/strat-ui-framework-spec-0.1.0.md` | 7-region vanilla App Shell, active-plugin side/bottom-panel scoping, `ribbon_bottom`, `app-base`, `stratomicon-plugin://`, `transport.js` (active draft: `0.2.0-draft`). |
 | `docs/specs/strat-ui-design-spec-0.1.0-draft.md` | Independent visual design language (`STRAT-UI-*`): three-tier CSS tokens, Dark/Light neutral surface planes and semantic signals, WCAG contrast matrix, typography, concentric geometry, depth/z-index tiers, states, motion, monochrome icons, shared primitives, and entity-blind `.nom` block card archetypes (Framed Block Card standard). |
+| `docs/specs/strat-ui-kit-spec-0.1.0-draft.md` | Built-in `stratomicon-ui` (`STRAT-UIKIT-*`, `context.ui` v`1.0.0`): deeply frozen eight-namespace plugin UI library, safe-DOM hardening, `.skit-*` stylesheet conformance, and plugin extension model. |
 | `docs/specs/strat-server-mcp-spec-0.2.0.md` | `stratomicon-server` HTTP/SSE API, stateless MCP `2026-07-28` JSON-RPC 2.0 (Streamable HTTP and `stdio`), security controls, CLI flags, env vars. |
 | `docs/guides/plugins.md` | Reference plugin layouts, WASM build/test commands, `.nomp` packaging, and manual verification guides (`pdf`, `mock-external`). |
+| `docs/guides/ui-kit.md` | Practical plugin UI kit developer guide and custom-element extension recipes for `context.ui`. |
 | `docs/decisions/` (on demand) | Architecture Decision Records (ADRs) created when open design boundaries lock. |
 | `README.md` (root, if present) | Entry point (`< 130`L): features, platforms (`Windows`, `Linux`, `Android`), build/run commands, `docs/` links (no internal symbol lists). |
 | `CHANGELOG.md` (root, if present) | Keep a Changelog user-facing release history maintained via `changelog-updater`. |

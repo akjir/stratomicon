@@ -15,6 +15,7 @@ import {
     createScopedPluginTransport,
 } from "./plugin_sandbox.js";
 import { appendPackageVersionQuery, createPluginLogApi } from "./shell_dom.js";
+import { STRATOMICON_UI } from "./stratomicon-ui/index.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
 
@@ -192,6 +193,7 @@ export async function mountPluginHostView(container, openedFile, options) {
             pluginId: openedFile.pluginId,
             syncRules: openedFile.syncRules ?? null,
             transport: scopedTransport,
+            ui: STRATOMICON_UI,
             wasmEnabled: Boolean(openedFile.wasmEnabled),
         });
         if (typeof element.setPluginContext === "function") {

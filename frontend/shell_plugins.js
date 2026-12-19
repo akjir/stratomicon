@@ -48,6 +48,7 @@ import {
 } from "./shell_dom.js";
 import { createShellIcon } from "./shell_icons.js";
 import { assertValidShellTabsState } from "./shell_tabs.js";
+import { STRATOMICON_UI } from "./stratomicon-ui/index.js";
 
 /**
  * Creates the UI plugin loader, reconciler, unloader, and per-plugin shell API factory.
@@ -1106,6 +1107,7 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
             signal: abortController.signal,
             systemFs: createScopedPluginSystemFsApi(state.transport, plugin),
             transport: scopedTransport,
+            ui: STRATOMICON_UI,
         });
         const activated = await loadedModule.activate(pluginContext);
         if (!isStillEligible()) {
