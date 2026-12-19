@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_os = "android"))]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+#[cfg(not(target_os = "android"))]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_os = "android"))]
 use std::thread;
@@ -18,6 +20,8 @@ use std::time::{Duration, Instant};
 #[cfg(not(target_os = "android"))]
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use stratomicon_core::CoreApi;
+#[cfg(not(target_os = "android"))]
+use stratomicon_core::PluginPermission;
 use stratomicon_library::is_forbidden_control_or_bidi;
 
 use crate::error::IpcError;
@@ -75,7 +79,7 @@ pub struct SystemFsRuntime {
     #[cfg(not(target_os = "android"))]
     watch_counter: AtomicU64,
     #[cfg(not(target_os = "android"))]
-    watch_event_sender: Mutex<Option<SyncSender<PendingWatchEvent>>>,
+    watch_event_sender: Mutex<Option<SyncSender<WatchWorkerMessage>>>,
     #[cfg(not(target_os = "android"))]
     watches: Mutex<BTreeMap<String, ActiveWatch>>,
 }
@@ -143,6 +147,57 @@ impl SystemFsRuntime {
             job_id,
             runtime: Arc::clone(self),
         })
+    }
+
+    /// Returns true when at least one OS directory watcher is currently registered.
+    #[cfg(not(target_os = "android"))]
+    #[must_use]
+    pub fn has_active_watches(&self) -> bool {
+        self.watches.lock().is_ok_and(|watches| !watches.is_empty())
+    }
+
+    /// Returns true when the specific watcher identifier is currently active.
+    #[cfg(test)]
+    #[cfg(not(target_os = "android"))]
+    #[must_use]
+    pub(crate) fn has_active_watch(&self, watch_id: &str) -> bool {
+        self.watches
+            .lock()
+            .is_ok_and(|watches| watches.contains_key(watch_id))
+    }
+
+    /// Schedules an off-lock plugin permission and active-state reconciliation for active watchers.
+    #[cfg(not(target_os = "android"))]
+    pub fn schedule_plugin_revocation_check(self: &Arc<Self>, core: Arc<Mutex<CoreApi>>) {
+        if !self.has_active_watches() {
+            return;
+        }
+        let sender = {
+            let Ok(guard) = self.watch_event_sender.lock() else {
+                return;
+            };
+            guard.clone()
+        };
+        if let Some(worker_sender) = sender {
+            let _ = worker_sender.try_send(WatchWorkerMessage::ReconcilePlugins {
+                core,
+                runtime: Arc::downgrade(self),
+            });
+        }
+    }
+
+    /// Stops and removes all currently registered directory watchers across all plugins.
+    pub fn unwatch_all(&self) {
+        #[cfg(not(target_os = "android"))]
+        {
+            let removed = {
+                let Ok(mut watches) = self.watches.lock() else {
+                    return;
+                };
+                std::mem::take(&mut *watches)
+            };
+            drop(removed);
+        }
     }
 
     /// Stops and removes all directory watchers currently registered for `plugin_id`.
@@ -334,7 +389,7 @@ impl SystemFsRuntime {
 
     /// Lazily spawns the bounded watcher coalescer thread and returns a cloned sender handle.
     #[cfg(not(target_os = "android"))]
-    fn ensure_watch_event_sender(&self) -> Result<SyncSender<PendingWatchEvent>, IpcError> {
+    fn ensure_watch_event_sender(&self) -> Result<SyncSender<WatchWorkerMessage>, IpcError> {
         let mut guard = self
             .watch_event_sender
             .lock()
@@ -396,10 +451,20 @@ struct WatchEmitRecord {
     watch_id: String,
 }
 
+/// Message processed by the background watcher coalescer and revocation thread.
+#[cfg(not(target_os = "android"))]
+enum WatchWorkerMessage {
+    Event(PendingWatchEvent),
+    ReconcilePlugins {
+        core: Arc<Mutex<CoreApi>>,
+        runtime: Weak<SystemFsRuntime>,
+    },
+}
+
 /// Drains additional watcher events within [`WATCH_DEBOUNCE_WINDOW`] into `batch`.
 #[cfg(not(target_os = "android"))]
 fn collect_coalesced_watch_events(
-    receiver: &Receiver<PendingWatchEvent>,
+    receiver: &Receiver<WatchWorkerMessage>,
     batch: &mut BTreeMap<(String, &'static str, String), Arc<Mutex<CoreApi>>>,
 ) {
     let deadline = Instant::now() + WATCH_DEBOUNCE_WINDOW;
@@ -411,7 +476,10 @@ fn collect_coalesced_watch_events(
             break;
         }
         match receiver.recv_timeout(remaining) {
-            Ok(event) => insert_pending_watch_event(batch, event),
+            Ok(WatchWorkerMessage::Event(event)) => insert_pending_watch_event(batch, event),
+            Ok(WatchWorkerMessage::ReconcilePlugins { core, runtime }) => {
+                reconcile_plugin_watchers(&core, &runtime);
+            }
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -431,7 +499,7 @@ fn emit_watch_event_batch(core: &Arc<Mutex<CoreApi>>, events: Vec<WatchEmitRecor
 /// Enqueues a translated `notify` event onto the bounded coalescer channel without locking `CoreApi`.
 #[cfg(not(target_os = "android"))]
 fn enqueue_notify_event(
-    sender: &SyncSender<PendingWatchEvent>,
+    sender: &SyncSender<WatchWorkerMessage>,
     core: &Arc<Mutex<CoreApi>>,
     watch_id: &str,
     fallback_path: &str,
@@ -444,12 +512,12 @@ fn enqueue_notify_event(
         || fallback_path.to_owned(),
         |path| path.to_string_lossy().into_owned(),
     );
-    let _ = sender.try_send(PendingWatchEvent {
+    let _ = sender.try_send(WatchWorkerMessage::Event(PendingWatchEvent {
         change_kind,
         core: Arc::clone(core),
         path: target_path,
         watch_id: watch_id.to_owned(),
-    });
+    }));
 }
 
 /// Groups deduplicated watcher events by `CoreApi` instance and flushes each group under one lock.
@@ -503,14 +571,56 @@ const fn map_notify_event_kind(kind: EventKind) -> Option<&'static str> {
     }
 }
 
+/// Unwatches any plugin whose active state or `system_fs:read` approval was revoked.
+#[cfg(not(target_os = "android"))]
+fn reconcile_plugin_watchers(core: &Arc<Mutex<CoreApi>>, weak_runtime: &Weak<SystemFsRuntime>) {
+    let Some(runtime) = weak_runtime.upgrade() else {
+        return;
+    };
+    let watched_plugin_ids: Vec<String> = {
+        let Ok(watches) = runtime.watches.lock() else {
+            return;
+        };
+        let unique: BTreeSet<String> = watches
+            .values()
+            .map(|entry| entry.plugin_id.clone())
+            .collect();
+        unique.into_iter().collect()
+    };
+    if watched_plugin_ids.is_empty() {
+        return;
+    }
+    let revoked_plugin_ids: Vec<String> = {
+        let Ok(guard) = core.lock() else {
+            return;
+        };
+        watched_plugin_ids
+            .into_iter()
+            .filter(|plugin_id| {
+                !guard
+                    .approved_host_permissions_for_active(plugin_id)
+                    .is_ok_and(|approved| approved.contains(&PluginPermission::SystemFsRead))
+            })
+            .collect()
+    };
+    runtime.unwatch_all_for_plugins(&revoked_plugin_ids);
+}
+
 /// Runs the background watcher coalescer loop until all runtime senders drop.
 #[cfg(not(target_os = "android"))]
-fn run_watch_event_coalescer(receiver: &Receiver<PendingWatchEvent>) {
+fn run_watch_event_coalescer(receiver: &Receiver<WatchWorkerMessage>) {
     let mut batch: BTreeMap<(String, &'static str, String), Arc<Mutex<CoreApi>>> = BTreeMap::new();
-    while let Ok(first_event) = receiver.recv() {
-        insert_pending_watch_event(&mut batch, first_event);
-        collect_coalesced_watch_events(receiver, &mut batch);
-        flush_coalesced_watch_events(&mut batch);
+    while let Ok(message) = receiver.recv() {
+        match message {
+            WatchWorkerMessage::Event(first_event) => {
+                insert_pending_watch_event(&mut batch, first_event);
+                collect_coalesced_watch_events(receiver, &mut batch);
+                flush_coalesced_watch_events(&mut batch);
+            }
+            WatchWorkerMessage::ReconcilePlugins { core, runtime } => {
+                reconcile_plugin_watchers(&core, &runtime);
+            }
+        }
     }
 }
 

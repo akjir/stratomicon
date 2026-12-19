@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, MutationSource, PluginPermission, RuntimeMode,
-    DEFAULT_SERVER_BIND_ADDRESS,
+    ConfigScope, ConfigValue, CoreEvent, CoreEventEnvelope, MutationSource, PluginPermission,
+    RuntimeMode, DEFAULT_SERVER_BIND_ADDRESS,
 };
 use stratomicon_protocol::CoreBridge;
 
@@ -30,10 +30,13 @@ impl AppState {
     /// Creates a new managed application state backed by `stratomicon-core`'s `CoreApi`.
     #[must_use]
     pub fn new(mode: RuntimeMode) -> Self {
+        let bridge = CoreBridge::new(mode, MutationSource::Ui);
+        let system_fs = Arc::new(SystemFsRuntime::new());
+        subscribe_system_fs_revocations(&bridge, &system_fs);
         Self {
-            bridge: CoreBridge::new(mode, MutationSource::Ui),
+            bridge,
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
-            system_fs: Arc::new(SystemFsRuntime::new()),
+            system_fs,
         }
     }
 
@@ -275,6 +278,40 @@ impl AppState {
     fn lock_server(&self) -> Result<MutexGuard<'_, EmbeddedServerManager>, IpcError> {
         self.server.lock().map_err(|_| IpcError::StateUnavailable)
     }
+}
+
+/// Handles a single core event by revoking affected desktop OS directory watchers.
+fn handle_system_fs_revocation_event(
+    envelope: &CoreEventEnvelope,
+    runtime: &Arc<SystemFsRuntime>,
+    weak_core: &std::sync::Weak<Mutex<stratomicon_core::CoreApi>>,
+) {
+    match &envelope.event {
+        CoreEvent::VaultClosed { .. } => runtime.unwatch_all(),
+        #[cfg(not(target_os = "android"))]
+        CoreEvent::PluginsChanged => {
+            if let Some(core) = weak_core.upgrade().filter(|_| runtime.has_active_watches()) {
+                runtime.schedule_plugin_revocation_check(core);
+            }
+        }
+        #[cfg(target_os = "android")]
+        CoreEvent::PluginsChanged => {
+            let _ = weak_core;
+        }
+        _ => {}
+    }
+}
+
+/// Subscribes `system_fs` to core plugin and vault-close events without creating reference cycles.
+fn subscribe_system_fs_revocations(bridge: &CoreBridge, system_fs: &Arc<SystemFsRuntime>) {
+    let weak_system_fs = Arc::downgrade(system_fs);
+    let weak_core = Arc::downgrade(&bridge.shared_core());
+    let callback = Arc::new(move |envelope: &CoreEventEnvelope| {
+        if let Some(runtime) = weak_system_fs.upgrade() {
+            handle_system_fs_revocation_event(envelope, &runtime, &weak_core);
+        }
+    });
+    let _ = bridge.subscribe_events(callback);
 }
 
 #[cfg(test)]
@@ -1622,6 +1659,88 @@ mod tests {
             .plugin_system_fs_capabilities("files-host")
             .expect("post-revoke capabilities");
         assert!(!after_revoke_caps.can_read);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn core_plugin_and_vault_close_events_revoke_system_fs_watchers() {
+        let root = unique_temp_vault("appstate-event-revoke");
+        let vault_dir = root.join("vault");
+        let watched_dir = root.join("watched");
+        fs::create_dir_all(&watched_dir).expect("create watched dir");
+        let plugin_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("files-host");
+        fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
+        fs::write(
+            plugin_dir.join("plugin.nom"),
+            "NOM 1.0.0\n\nplugin 7fIlEsHo03 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+        )
+        .expect("write plugin.nom");
+
+        let state = AppState::new(RuntimeMode::LocalVault);
+        let _ = state
+            .core()
+            .configure_config_path(&root.join("config.nom"))
+            .expect("configure config.nom");
+        let _ = state
+            .core()
+            .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+        let _ = state
+            .core()
+            .set_allow_external_plugins(true)
+            .expect("allow external");
+        let _ = state
+            .core()
+            .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+            .expect("approve system_fs:read");
+
+        let first_watch = state
+            .plugin_system_fs_watch_directory(
+                "files-host",
+                watched_dir.to_str().expect("utf8 watched"),
+            )
+            .expect("start first watch");
+        // Simulate revocation triggered via CoreApi/embedded HTTP rather than AppState wrapper.
+        let _ = state
+            .core()
+            .set_plugin_host_permissions("files-host", &[])
+            .expect("revoke via core");
+
+        let mut revoked_on_plugins_changed = false;
+        for _ in 0..40 {
+            if !state.system_fs_runtime().has_active_watch(&first_watch) {
+                revoked_on_plugins_changed = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            revoked_on_plugins_changed,
+            "CoreEvent::PluginsChanged must revoke active watcher"
+        );
+
+        let _ = state
+            .core()
+            .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+            .expect("re-approve system_fs:read");
+        let second_watch = state
+            .plugin_system_fs_watch_directory(
+                "files-host",
+                watched_dir.to_str().expect("utf8 watched"),
+            )
+            .expect("start second watch");
+
+        // Simulate vault close triggered via CoreApi/embedded HTTP rather than AppState::close_vault.
+        let _ = state.core().close_vault().expect("close vault via core");
+        assert!(
+            !state.system_fs_runtime().has_active_watch(&second_watch),
+            "CoreEvent::VaultClosed must immediately revoke active watcher"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

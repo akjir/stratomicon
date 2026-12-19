@@ -30,7 +30,7 @@ pub enum IpcError {
     FolderPickerUnavailable,
     /// Clipboard text payload contains unsupported embedded NUL characters.
     InvalidClipboardText,
-    /// Configured `server.bind_address` is not a valid IP:port socket address.
+    /// Configured `server.bind_address` is not a valid IP:port or `localhost:port` socket address.
     InvalidServerBindAddress,
     /// Launching a desktop application or terminal emulator failed.
     OsLaunchFailed,
@@ -103,7 +103,7 @@ impl IpcError {
             }
             Self::InvalidClipboardText => "Clipboard text contains unsupported NUL characters.",
             Self::InvalidServerBindAddress => {
-                "Server bind address must be a valid IP:port socket address."
+                "Server bind address must be a valid IP:port or localhost:port socket address."
             }
             Self::OsLaunchFailed => "Could not launch the requested desktop application or terminal.",
             Self::ServerStartFailed => {

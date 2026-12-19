@@ -7,13 +7,17 @@
 //! all lifecycle operations cleanly report mobile unavailability.
 
 use std::net::SocketAddr;
+#[cfg(not(target_os = "android"))]
+use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
 use stratomicon_core::CoreApi;
 #[cfg(not(target_os = "android"))]
-use stratomicon_server::{spawn_http_server, RunningServerHandle, ServerState};
+use stratomicon_server::{
+    api_token_from_env, spawn_http_server, validate_auth_token, RunningServerHandle, ServerState,
+};
 #[cfg(not(target_os = "android"))]
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
 
@@ -85,23 +89,43 @@ impl EmbeddedServerManager {
 
         #[cfg(not(target_os = "android"))]
         {
-            if let Some(existing) = self.listen_address() {
-                return Ok(existing);
-            }
-            let bind_address = raw_bind_address
-                .trim()
-                .parse::<SocketAddr>()
-                .map_err(|_| IpcError::InvalidServerBindAddress)?;
-
-            let runtime = self.ensure_runtime()?;
-            let server_state = ServerState::from_shared_core(core);
-            let handle = runtime
-                .block_on(spawn_http_server(bind_address, server_state))
-                .map_err(|_| IpcError::ServerStartFailed)?;
-            let actual_address = handle.local_addr();
-            self.handle = Some(handle);
-            Ok(actual_address)
+            let auth_token = api_token_from_env().map_err(|_| IpcError::ServerStartFailed)?;
+            self.start_with_token(core, raw_bind_address, auth_token.as_deref())
         }
+    }
+
+    /// Starts the embedded HTTP/MCP server with an explicit optional bearer token (desktop only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::InvalidServerBindAddress`] for malformed or unsupported bind addresses,
+    /// or [`IpcError::ServerStartFailed`] when the bearer token is invalid or socket binding fails.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn start_with_token(
+        &mut self,
+        core: Arc<Mutex<CoreApi>>,
+        raw_bind_address: &str,
+        raw_auth_token: Option<&str>,
+    ) -> Result<SocketAddr, IpcError> {
+        if let Some(existing) = self.listen_address() {
+            return Ok(existing);
+        }
+        let bind_address = resolve_bind_address(raw_bind_address)?;
+        let auth_token = match raw_auth_token {
+            Some(token) => {
+                Some(validate_auth_token(token).map_err(|_| IpcError::ServerStartFailed)?)
+            }
+            None => None,
+        };
+
+        let runtime = self.ensure_runtime()?;
+        let server_state = ServerState::from_shared_core(core).with_auth_token(auth_token);
+        let handle = runtime
+            .block_on(spawn_http_server(bind_address, server_state))
+            .map_err(|_| IpcError::ServerStartFailed)?;
+        let actual_address = handle.local_addr();
+        self.handle = Some(handle);
+        Ok(actual_address)
     }
 
     /// Stops the running embedded HTTP/MCP server cleanly and releases its TCP port (desktop only).
@@ -160,6 +184,38 @@ impl Drop for EmbeddedServerManager {
             runtime.shutdown_timeout(SERVER_RUNTIME_SHUTDOWN_TIMEOUT);
         }
     }
+}
+
+/// Parses an IP:port socket address or resolves `localhost:<port>` to a loopback address.
+#[cfg(not(target_os = "android"))]
+fn resolve_bind_address(raw_bind_address: &str) -> Result<SocketAddr, IpcError> {
+    let trimmed = raw_bind_address.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::InvalidServerBindAddress);
+    }
+    if let Ok(parsed) = trimmed.parse::<SocketAddr>() {
+        return Ok(parsed);
+    }
+    let Some((host, port_text)) = trimmed.rsplit_once(':') else {
+        return Err(IpcError::InvalidServerBindAddress);
+    };
+    if !host.eq_ignore_ascii_case("localhost") {
+        return Err(IpcError::InvalidServerBindAddress);
+    }
+    let port = port_text
+        .parse::<u16>()
+        .map_err(|_| IpcError::InvalidServerBindAddress)?;
+    let mut resolved = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| IpcError::InvalidServerBindAddress)?;
+    let first = resolved.next();
+    if let Some(first_address) = first {
+        if first_address.is_ipv4() {
+            return Ok(first_address);
+        }
+        return Ok(resolved.find(SocketAddr::is_ipv4).unwrap_or(first_address));
+    }
+    Err(IpcError::InvalidServerBindAddress)
 }
 
 #[cfg(all(test, not(target_os = "android")))]
@@ -254,19 +310,23 @@ mod tests {
             .start_with_token(core, "127.0.0.1:0", Some("embedded-secret-token"))
             .expect("embedded server must start with valid bearer token");
 
-        let unauthorized = send_http_get(listen, "/api/status", None);
+        let unauthorized =
+            send_http_get(listen, "/api/runtime/status", None).expect("unauthorized request");
         assert!(
             unauthorized.starts_with("HTTP/1.1 401"),
             "missing bearer token must be rejected with 401: {unauthorized}"
         );
 
-        let wrong_token = send_http_get(listen, "/api/status", Some("wrong-token"));
+        let wrong_token = send_http_get(listen, "/api/runtime/status", Some("wrong-token"))
+            .expect("wrong-token request");
         assert!(
             wrong_token.starts_with("HTTP/1.1 401"),
             "wrong bearer token must be rejected with 401: {wrong_token}"
         );
 
-        let authorized = send_http_get(listen, "/api/status", Some("embedded-secret-token"));
+        let authorized =
+            send_http_get(listen, "/api/runtime/status", Some("embedded-secret-token"))
+                .expect("authorized request");
         assert!(
             authorized.starts_with("HTTP/1.1 200 OK"),
             "valid bearer token must succeed with 200: {authorized}"
@@ -275,24 +335,22 @@ mod tests {
         manager.stop().expect("stop authenticated server");
     }
 
-    fn send_http_get(listen: SocketAddr, path: &str, bearer_token: Option<&str>) -> String {
-        let mut stream = TcpStream::connect(listen).expect("connect to embedded HTTP server");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .expect("set read timeout");
+    fn send_http_get(
+        listen: SocketAddr,
+        path: &str,
+        bearer_token: Option<&str>,
+    ) -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(listen)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         let auth_header = bearer_token
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {listen}\r\n{auth_header}Connection: close\r\n\r\n"
         );
-        stream
-            .write_all(request.as_bytes())
-            .expect("write HTTP request");
+        stream.write_all(request.as_bytes())?;
         let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .expect("read HTTP response");
-        response
+        stream.read_to_string(&mut response)?;
+        Ok(response)
     }
 }
