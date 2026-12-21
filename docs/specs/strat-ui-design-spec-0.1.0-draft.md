@@ -90,7 +90,7 @@ flowchart LR
 1. **Tier 1 (Reference Palette):** Concrete color, shadow, and native font values for Dark and Light polarities. Tier 1 literals MUST be declared ONLY inside `:root` and `html[data-theme="light"]` in the Theme Host stylesheet (`frontend/styles.css`), with platform startup chrome matching the Dark recessed plane value (`#0f1318`) where a pre-WebView launch background is required. Replacing a Tier 1 palette changes appearance globally without modifying any Tier 2 role name or Tier 3 component selector.
 2. **Tier 2 (Semantic Role Tokens):** The stable public CSS custom property API exposed to the entire App Shell and all plugins. Components and plugins MUST express surfaces, borders, foreground ink, semantic signals, corner radii, elevation shadows, and font families strictly through Tier 2 tokens.
 3. **Tier 3 (Scoped Surface Bindings):** Component-specific rules and local variables scoped to their owning stylesheet. Plugins MUST NOT override or redefine Tier 2 tokens on `:root`, `html`, or `html[data-theme="light"]`.
-4. **Polarity Selection Contract:** Dark polarity is the default root token set (`:root`, `color-scheme: dark`). Light polarity activates exclusively via `html[data-theme="light"]` (`color-scheme: light`). System theme resolution (`app.theme = "system"`) toggles the `data-theme="light"` attribute on `<html>` without loading duplicate stylesheets.
+4. **Polarity Selection Contract:** Dark polarity is the default root token set (`:root`, `color-scheme: dark`). Light polarity activates exclusively via `html[data-theme="light"]` (`color-scheme: light`). Persisted theme polarity (`global.theme` = `dark` | `light` in `STRAT-CONFIG 0.8.0`) toggles the `data-theme="light"` attribute on `<html>` without loading duplicate stylesheets.
 
 ## 3. Color System, Surface Planes, and Optical Contrast
 
@@ -136,7 +136,7 @@ All foreground text, icons, and status communication resolve through two neutral
 | **Signal: Provenance Tint** | `--template-soft` | `rgba(174, 137, 250, 0.15)` | `rgba(105, 66, 191, 0.11)` | Tinted container for template pills and provenance badges. |
 | **Control Glyph** | `--select-chevron` | SVG stroke `#93a1b5` | SVG stroke `#5a677a` | Theme-synchronized chevron glyph reserved exclusively for `.select-input`. |
 
-**No Literal UI Color Leakage Invariant:** Plugin stylesheets MUST NOT hardcode hex, `rgb()`, `rgba()`, or `hsl()` values for interface chrome, cards, borders, text, or icons. The sole permitted literal color inside a plugin stylesheet is an explicit physical-page media backing (such as `#ffffff` behind rendered fixed-layout document pages).
+**No Literal UI Color Leakage Invariant:** Plugin stylesheets MUST NOT hardcode hex, `rgb()`, `rgba()`, or `hsl()` values for interface chrome, cards, borders, text, or icons. The only permitted literal colors outside `frontend/styles.css` root polarity blocks are (a) an explicit physical-page media backing (such as `#ffffff` behind rendered fixed-layout document pages) and (b) neutral black modal scrims (`rgba(0, 0, 0, 0.48)` to `rgba(0, 0, 0, 0.58)`) per `STRAT-UI-009` #3 when rendering local overlays.
 
 ### 3.3 Contrast Guarantees and Solid-Fill Boundary (`STRAT-UI-006`)
 
@@ -205,14 +205,14 @@ Corner radii follow a restrained, functional six-step scale suited to dense work
 
 1. **Resting Plane (Zero Shadow):** Resting panels, cards, inputs, toolbars, and framed blocks MUST NOT apply drop shadows. Structural hierarchy is established solely through surface plane transitions (`Plane 0` to `Plane 2`) and `1px` borders (`--border` / `--border-subtle`).
 2. **Floating Plane (`--shadow-popover`):** Floating context menus, popovers, dialogs, compact mobile slide-over drawers, and actively dragged cards MUST apply `box-shadow: var(--shadow-popover)` (`0 10px 28px rgba(0, 0, 0, 0.42)` in Dark; `0 10px 26px rgba(15, 23, 42, 0.14)` in Light).
-3. **Modal Scrim Plane:** Full-viewport modal overlays dim background surfaces with neutral black translucency (`rgba(0, 0, 0, 0.48)` to `rgba(0, 0, 0, 0.58)`; host-managed `.shell-overlay-backdrop` adds `backdrop-filter: blur(2px)`).
+3. **Modal Scrim Plane:** Full-viewport modal overlays dim background surfaces with neutral black translucency (`rgba(0, 0, 0, 0.48)` to `rgba(0, 0, 0, 0.58)`; host-managed `.shell-overlay-backdrop` and `.skit-modal-backdrop` use `rgba(0, 0, 0, 0.56)` with `backdrop-filter: blur(2px)`).
 4. **Canonical Z-Index Stacking Tiers:** All positioned overlays MUST stay within their assigned stacking tier so Host menus and confirmation dialogs never render beneath workspace or plugin surfaces:
 
 | Stacking Tier | Z-Index Band | Owner | Canonical Surfaces |
 | :--- | :---: | :--- | :--- |
 | **Tier 0 (Local)** | `0` to `4` | Local component internals | Source highlight backdrop (`0`), active input/textarea (`1`), active tab (`1`), inline bar overlay (`2`), tab drop marker (`4`). |
 | **Tier 1 (Workspace)** | `10` to `40` | Workspace & responsive layout | Focused split pane indicator (`10`), resize handles & actively dragged blocks (`20`), block drop indicator (`25`), compact slide-over drawers (`30`), viewport split drop overlay (`40`). |
-| **Tier 2 (Extension Overlay)** | `1000` to `1200` | Active workspace plugins | Inline autocomplete popups (`1000`), quick-open modals & pointer drag ghosts (`1200`). |
+| **Tier 2 (Extension Overlay)** | `1000` to `1200` | Active workspace plugins & `stratomicon-ui` | Inline autocomplete popups (`1000`), quick-open modals, `.skit-*` local overlays, and pointer drag ghosts (`1200`). |
 | **Tier 3 (Host Modal)** | `1220` to `1260` | Built-in App Shell dialogs | Settings and Vault management modals (`1220`), internal host confirmation dialogs (`1240`), tab-list popover (`1250`), Vault switcher popover (`1260`). |
 | **Tier 4 (Priority Top)** | `1300` to `1350` | Top-priority App Shell overlays | Context menus & tab drag ghost (`1300`), cascading context submenus (`1310`), `shell.showPopover` (`1320`), `shell.showConfirm` / `showPrompt` / `showDialog` backdrop (`1350`). |
 
@@ -225,7 +225,7 @@ Layout spacing follows a **`4px` base spatial grid** (`4`, `8`, `12`, `16`, `20`
 | **Titlebar (Region 6)** | `--header-height: 38px` | Full width; desktop window control group `--window-controls-width: 114px` (`3 x 38px`). |
 | **Ribbon (Region 4)** | `--ribbon-width: 42px` | Fixed far-left vertical rail hosting `30px x 30px` `.icon-btn` targets. |
 | **Left / Right Side Panels (Regions 2, 3)** | `--left-panel-width: 260px` / `--right-panel-width: 264px` | Session-resizable `180px` to `640px`; central viewport MUST preserve `>= 280px` width. |
-| **Bottom Panel (Region 7)** | `--bottom-panel-height: 220px` (default) | User-resizable `120px` to `480px` or plugin-locked; central viewport MUST preserve `>= 180px` height. |
+| **Bottom Panel (Region 7)** | `--bottom-panel-height: 220px` *(reserved Region 7 token)* | User-resizable `120px` to `480px` or plugin-locked; central viewport MUST preserve `>= 180px` height. |
 | **Viewport Split Ratio (Region 5)** | `--viewport-split-ratio: 0.5` | Session-adjustable divider clamped to `[0.2, 0.8]` while preserving `>= 200px` per split pane. |
 | **Status Bar (Region 1)** | `height: 26px`, `padding: 0 12px` | Fixed bottom metadata strip at `11px`. |
 | **Document Scroll Canvas** | `padding: 20px 36px 44px` (`14px 32px 32px` at `<= 900px`) | Inner reading canvas centers at `max-width: 912px`. |
@@ -255,8 +255,8 @@ Every interactive control MUST express distinct, predictable state transitions s
    - **Micro (`90ms ease`):** Context menu row hover and active highlight transitions.
    - **Interactive (`100ms` to `120ms ease`):** Buttons, icon buttons, tabs, filter pills, drag-handle reveals, inline-editable targets, and quiet add-block triggers.
    - **Container / State (`140ms ease`):** Block card border/background transitions, toggle-switch thumb travel, and stale live-preview dimming (`opacity: 0.45`).
-   - Routine interactive transitions SHOULD NOT exceed `160ms`. Non-essential animated transitions introduced in future views SHOULD respect `@media (prefers-reduced-motion: reduce)`.
-2. **Monochrome Stroke Iconography:** All UI icons MUST be created via `shell.createIcon(name, extraClass)` (defined in `frontend/shell_icons.js`) or match its exact stroke geometry:
+   - Routine interactive transitions SHOULD NOT exceed `160ms`. Built-in UI kit components (`.skit-*`) and any non-essential animated transitions introduced in new views MUST respect `@media (prefers-reduced-motion: reduce)`.
+2. **Monochrome Stroke Iconography:** All UI icons MUST be created via `shell.createIcon(name, extraClass)` (defined in `frontend/shell_icons.js`), `context.ui.dom.createSvgIcon`, or match their exact stroke geometry:
    - `viewBox="0 0 24 24"`, `fill="none"`, `stroke="currentColor"`, `stroke-width="1.8"`, `stroke-linecap="round"`, `stroke-linejoin="round"` (dotted reorder grips MAY use `fill="currentColor"` with `stroke="none"`).
    - Standard optical sizes: `16px x 16px` (`.ui-icon` default toolbar, ribbon, and menu size), `14px x 14px` (`.ui-icon-xs` compact metadata and drag grips), and `13px x 13px` (framed block header action icons).
    - Multi-color icon packs MUST NOT be used inside workspace chrome; multi-tone geometry is reserved exclusively for the Host application emblem.
@@ -363,6 +363,7 @@ Archetype 5 is the **mandatory visual standard** for all framed building blocks 
 | `STRAT-UI-014` | [8.2](#82-canonical-nom-block-card-archetypes-and-framed-block-standard-strat-ui-014) | Six entity-blind `.nom` block card archetypes and the mandatory Framed Block Card standard. |
 | `STRAT-UI-015` | [9.1](#91-breakpoints-pointer-accessibility-and-safe-areas-strat-ui-015) | Desktop, `<= 900px` compact drawer, `<= 820px` narrow grid, `hover: none`, and safe-area adaptation. |
 | `STRAT-UI-016` | [9.2](#92-stylesheet-ownership-shadow-dom-and-live-theme-sync-strat-ui-016) | Stylesheet ownership isolation, Shadow DOM encapsulation, and live `theme:changed` sync. |
+| `STRAT-UI-TRACE-001` | [Appendix A](#appendix-a-normative-rule-id-index-strat-ui-trace-001) | Normative Rule ID Index. |
 
 ## Appendix B: Conformance Verification Checklist *(Informative)*
 

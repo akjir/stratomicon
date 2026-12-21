@@ -26,30 +26,41 @@ Each Stratomicon process owns one `CoreApi` instance and permits **at most one a
 
 ### Deterministic Vault Teardown and Switching
 
-1. **Pre-flight validation:** Before unloading an active vault, `open_vault` and `open_existing_vault` validate the requested `VaultPath` (and directory existence for `open_existing_vault`). Invalid paths or missing directories fail without disturbing the currently open vault.
-2. **Explicit `close_vault()` teardown order:** When closing or switching away from an active vault:
-   - Emit `VaultClosing { vault_path }`.
-   - Stop any vault-scoped background workers (future filesystem watcher and WebDAV sync workers).
-   - Unload all `PluginOrigin::External` plugins from `PluginRegistry`.
-   - Drop `VaultService`, closing the `SQLite` connection immediately so OS file handles and locks release cleanly on Windows and Linux.
-   - Clear logger vault context and session active vault path.
-   - Transition state to `Closed` and increment `vault_epoch`.
-   - Emit `VaultClosed { previous_vault_path }` and, if external plugins were removed, `PluginsChanged`.
+1. **Pre-flight validation:** Before unloading an active vault, `open_vault` and `open_existing_vault` validate the requested `VaultPath` (up to `MAX_VAULT_PATH_BYTES = 4096`, rejecting empty strings, NUL bytes, traversal segments `.` / `..`, control characters, and BiDi overrides; `open_existing_vault` also requires the directory to exist). Invalid paths or missing directories fail without disturbing the currently open vault.
+2. **Explicit `close_vault()` teardown order:**
+   - If `CoreVaultPhase` is `PathConfigured` (no vault open), `close_vault()` clears the stored path, transitions to `Closed` without incrementing `vault_epoch`, emits no vault events, and returns `false`.
+   - If `CoreVaultPhase` is `Closed`, `close_vault()` is a no-op returning `false`.
+   - When closing or switching away from an `Open` vault (`returns true`):
+     1. Emit `VaultClosing { vault_path }` under the outgoing `vault_epoch`.
+     2. Unload all `PluginOrigin::External` plugins from `PluginRegistry`, and if any external plugins were present, recompile the active ruleset registry (`CompiledRegistry`) immediately so external schemas disappear.
+     3. Drop `VaultService`, closing the `SQLite` connection immediately so OS file handles and locks release cleanly on Windows and Linux.
+     4. Transition state to `Closed`, clear the session vault path, and increment `vault_epoch`.
+     5. Clear logger vault context.
+     6. Emit `VaultClosed { previous_vault_path }` under the new `vault_epoch` and, if external plugins were unloaded, emit `PluginsChanged`.
+     7. On desktop `stratomicon-app`, `VaultClosed` (and explicit `close_vault` calls) synchronously stops all active desktop `context.systemFs.watchDirectory` OS watchers; `PluginsChanged` triggers an off-lock revocation sweep that stops watchers owned by disabled or unapproved plugins without re-locking `CoreApi` inside the synchronous event callback.
 3. **Vault activation (`open_vault` / `open_existing_vault`):**
-   - After clean teardown, open the new `VaultService` (initializing `.stratomicon/` and `.stratomicon/plugins/`), rebuild/verify its `SQLite` index, attach/register `config.nom`, set logger vault context, load `<vault>/.stratomicon/plugins/`, transition to `Open`, and increment `vault_epoch`.
-   - Emit `VaultOpened { vault_id, vault_path, stats }`, `VaultRegistryChanged`, and `PluginsChanged`.
-4. **`set_vault_path(raw_path)`:** If `raw_path` matches the currently open normalized vault path, state remains unchanged. Otherwise, any active vault runs the full `close_vault` teardown before transitioning to `PathConfigured`.
+   - After pre-flight validation and clean `close_vault()` teardown:
+     1. Ensure `.stratomicon/` and `.stratomicon/plugins/` exist.
+     2. Attach default `<vault>/.stratomicon/config.nom` when no explicit config path is set, register the active vault entry in the `vaults` scope block (`STRAT-CONFIG 0.8.0`), configure the vault logger context, and sync logger filters from `config.nom`.
+     3. Clear any residual `PluginOrigin::External` entries, load `<vault>/.stratomicon/plugins/`, sync plugin trust/enablement policy from `config.nom`, and recompile active `STRAT-RULESET 0.5.0` rulesets.
+     4. Collect active Core `vault_seed` templates when `seed_if_empty` is `true` (`open_existing_vault` always passes `false`), then open `VaultService` (seeding only an empty vault and running incremental or full `SQLite` v5 synchronization).
+     5. On failure in step 3 or 4, roll back loaded external plugins, recompile active rulesets, clear logger vault context, and leave the session in `Closed`.
+     6. Store the opened `VaultService`, transition to `Open`, and increment `vault_epoch`.
+     7. Emit `VaultOpened { vault_id, vault_path, stats }`, `VaultRegistryChanged`, and `PluginsChanged` under the new `vault_epoch`.
+4. **`set_vault_path(raw_path)`:** Validates `raw_path` first (leaving active state untouched on validation failure). If the normalized path matches the currently `Open` vault, state remains unchanged. Otherwise, any active vault runs the full `close_vault()` teardown before transitioning to `PathConfigured`.
 
 ### Off-Lock Heavy Operations, `stale_vault_epoch`, and Runtime Memory Trimming
 
 To prevent heavy I/O, WASM execution, or full index rebuilds from stalling concurrent UI, IPC, HTTP, or MCP callers sharing `Arc<Mutex<CoreApi>>`:
 
+- **Lock poisoning safety:** `CoreBridge::lock_core()` maps a poisoned mutex deterministically to `CoreBridgeError::StateUnavailable` (wire code `"state_unavailable"`, HTTP `500 Internal Server Error`) with a sanitized message.
 - **Split prepare / off-lock execute / commit (`CoreBridge`):**
   - **WASM command invocation:** `CoreApi::prepare_plugin_command` validates permissions, trust policy, and active `vault_epoch` under the lock, returning a `PreparedCorePluginCommand` whose `execute()` runs off-lock (streaming vault files via ABI v2 host imports), followed by `CoreApi::commit_plugin_command` which re-checks `vault_epoch` and active `wasm:execute` policy before applying optional `configMutations` and logs.
-  - **Staging index rebuild:** `CoreApi::prepare_index_rebuild` captures `vault_epoch` and `content_revision` into a `PreparedIndexRebuild` (with RAII `Drop` cleanup of temporary staging files), `build_staging()` builds a fresh `SQLite` v5 index off-lock in bounded `rayon` chunks (`256` desktop / `64` Android) with an `FTS5` trigram search table (`entity_search_fts`), and `CoreApi::commit_index_rebuild` re-checks `vault_epoch`, swaps the staging database atomically, and catches up any concurrent edits via `sync_index_incremental` if `content_revision` advanced.
+  - **Staging index rebuild:** `CoreApi::prepare_index_rebuild` captures `vault_epoch`, `content_revision`, active `Arc<CompiledRegistry>`, and a unique staging path under `.stratomicon/` into a `PreparedIndexRebuild`. `PreparedIndexRebuild::build_staging()` executes the full chunked `rayon` parallel scan (`INDEX_BATCH_SIZE = 256` desktop / `64` Android) into a `SQLite` v5 database (`INDEX_SCHEMA_VERSION = 5`) with `FTS5` trigram search (`entity_search_fts`, `MAX_FTS_BODY_BYTES = 131_072`, `MAX_VAULT_FILES = 10_000`, `MAX_SEARCH_RESULTS = 200`), runs `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;`, and returns `BuiltIndexRebuild` (whose `Drop` guard automatically removes uncommitted temporary staging files). `CoreApi::commit_index_rebuild` re-checks `vault_epoch`, swaps the staging database atomically, and catches up any concurrent edits via `sync_index_incremental` if `content_revision` advanced.
   - **Binary asset and vault file reads:** `CoreApi::resolve_plugin_asset`, `resolve_vault_file_handle`, and `plugin_resolve_vault_file_handle` perform containment and permission checks under the lock, then execute `ETag` stat (`304`), byte-range reads (`206`), or full reads/Base64 encoding off-lock.
   - **Epoch mismatch rejection:** Any off-lock commit observing a changed `vault_epoch` fails deterministically with `CoreError::StaleVaultEpoch` (wire code `"stale_vault_epoch"`, HTTP `409 Conflict`) without mutating the newly active vault.
-- **Explicit memory trimming (`CoreApi::trim_memory`):** Evicts all compiled WASM modules from `PluginRegistry` and runs `PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;` on the active `SQLite` index (when open), returning `MemoryTrimReport { cleared_wasm_modules, trimmed_index }`. Platform `SQLite` profiles cap page cache to `-16000` KiB on desktop and `-4000` KiB (`PRAGMA mmap_size = 0`, 4-thread capped `rayon` pool) on Android.
+- **Explicit memory trimming (`CoreApi::trim_memory`):** Exposed via Tauri IPC command `trim_memory` and HTTP `POST /api/runtime/trim-memory`. Evicts all compiled WASM modules from `PluginRegistry` and runs `PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;` on the active `SQLite` index (when open), returning `MemoryTrimReport` (`{ clearedWasmModules, trimmedIndex }` on the wire).
+- **Platform `SQLite` v5 connection pragmas and thread caps:** Every index connection applies `PRAGMA journal_mode = WAL;`, `PRAGMA synchronous = NORMAL;`, `PRAGMA temp_store = MEMORY;`, `PRAGMA busy_timeout = 5000;`, and `PRAGMA foreign_keys = ON;`. Desktop sets `PRAGMA cache_size = -16000;` (`16` MiB) on the global `rayon` pool; Android sets `PRAGMA cache_size = -4000;` (`4` MiB), `PRAGMA mmap_size = 0;`, and a dedicated 4-thread `rayon` pool.
 
 ### External Change Ingestion (`MutationSource`)
 
@@ -60,45 +71,49 @@ Every committed mutation tags its event envelope with a `MutationSource`:
 - `api`: Local HTTP REST API request.
 - `mcp`: Model Context Protocol tool call.
 - `sync`: Future WebDAV sync engine (`stratomicon-sync`).
-- `file_watcher`: Future local filesystem watcher.
+- `file_watcher`: Local filesystem watcher (desktop OS directory watchers via `emit_system_fs_changed` and future vault file watchers).
 
-`CoreApi::reconcile_external_file_change(relative_path, source)` provides a single core entry point for future sync engines and filesystem watchers to reconcile an external `.nom` or non-`.nom` file addition, modification, or deletion against disk and `SQLite`, emitting the identical domain events as API or UI mutations.
+`CoreApi::reconcile_external_file_change(relative_path, source)` provides a single core entry point for sync engines and vault filesystem watchers to reconcile an external `.nom` or non-`.nom` file addition, modification, or deletion against disk and `SQLite` (`VaultNotOpen` when no vault is active; `InvalidRelativeVaultPath` / `InvalidRelativeNomPath` for unsafe paths):
+
+- Valid `.nom` paths return `ExternalFileReconcileOutcome` (`EntityCreated`, `EntityUpdated`, `EntityMoved`, `EntityDeleted`, or `Unchanged`) and emit the matching `entity_*` event.
+- A `.nom` file that becomes syntactically unparseable on disk emits `vault_file_changed` with `changeKind: "modified"` and returns `FileChanged` instead of throwing away disk content.
+- Non-`.nom` vault paths emit `vault_file_changed` with `changeKind: "modified"` when present as a contained regular file, or `"deleted"` when absent.
 
 ## 2. Bounded Core Event Bus (`stratomicon-core`)
 
 `stratomicon-core` implements a zero-dependency, `std`-only event bus:
 
-- **Envelope (`CoreEventEnvelope`):**
-  - `seq: u64`: Monotonic event sequence number (`>= 1`).
+- **Envelope (`CoreEventEnvelope` / wire `CoreEventEnvelopeDto`):**
+  - `seq: u64`: Monotonic event sequence number (`>= 1` for committed events; `0` only on synthetic `resync_required` envelopes when no events have been committed yet).
   - `vaultEpoch: u64`: Active vault epoch at the moment of emission.
-  - `source: MutationSource`: Origin category of the mutation.
-  - `event: CoreEvent`: Tagged domain event payload.
+  - `source: MutationSource`: Lowercase origin string (`"core"`, `"ui"`, `"api"`, `"mcp"`, `"sync"`, `"file_watcher"`).
+  - `event: CoreEvent`: Tagged domain event payload with `type` discriminator in `snake_case` and `camelCase` fields.
 - **Canonical `CoreEvent` variants (`type` discriminator in `snake_case`):**
   - `vault_closing`: `{ vaultPath }`
   - `vault_closed`: `{ previousVaultPath }`
-  - `vault_opened`: `{ vaultId, vaultPath, stats }`
+  - `vault_opened`: `{ vaultId, vaultPath, stats }` (`vaultId` is `string | null`)
   - `vault_registry_changed`: `{}`
-  - `entity_created`: `{ entityId, relativePath, directive }`
+  - `entity_created`: `{ entityId, relativePath, entityDirective }`
   - `entity_updated`: `{ entityId, relativePath }`
   - `entity_moved`: `{ entityId, oldRelativePath, newRelativePath }`
   - `entity_deleted`: `{ entityId, relativePath }`
   - `folder_created`: `{ relativePath }`
   - `folder_deleted`: `{ relativePath }`
   - `folder_renamed`: `{ oldRelativePath, newRelativePath }`
-  - `vault_file_changed`: `{ relativePath, changeKind }` (`created` | `modified` | `deleted`)
+  - `vault_file_changed`: `{ relativePath, changeKind }` (`"created"` | `"modified"` | `"deleted"`)
   - `vault_file_moved`: `{ oldRelativePath, newRelativePath }`
-  - `system_fs_changed`: `{ watchId, path, changeKind }` (`created` | `modified` | `deleted` | `renamed`, emitted by desktop `context.systemFs.watchDirectory` watchers)
+  - `system_fs_changed`: `{ watchId, path, changeKind }` (`"created"` | `"modified"` | `"deleted"` | `"renamed"`, desktop-only via `context.systemFs.watchDirectory`, always tagged `source: "file_watcher"`)
   - `index_rebuilt`: `{ stats }`
-  - `config_changed`: `{ scope, keys }`
+  - `config_changed`: `{ scope, keys }` (`scope` is `{ kind: "module" | "plugin", name: string }`; `keys` is `string[]`, empty when raw `config.nom` is replaced)
   - `plugins_changed`: `{}`
   - `logs_updated`: `{ revision, totalEntries, warningCount, errorCount }`
   - `logs_cleared`: `{}`
-  - `resync_required`: `{ reason }` (emitted on stream lag or replay gap)
-- **Bounds and replay:**
+  - `resync_required`: `{ reason }` (emitted on replay gap or stream lag; canonical `reason` values: `"event_buffer_lagged"`, `"sequence_ahead_of_core"`, `"stream_lagged"`)
+- **Bounds, errors, and replay:**
   - `MAX_RETAINED_EVENTS = 512`: Bounded `VecDeque` ring buffer storing the most recent envelopes.
-  - `MAX_EVENT_SUBSCRIBERS = 64`: Bounded synchronous observer registry (`subscribe_events` / `unsubscribe_events`).
-  - `events_since(last_seq)` returns `EventReplay::Events(Vec<CoreEventEnvelope>)` when all events after `last_seq` are retained, or `EventReplay::ResyncRequired` when the caller lagged behind the ring buffer window.
-- **Deadlock safety:** Registered subscribers execute synchronously on commit and must only perform non-blocking forwarding (for example sending into a bounded channel or emitting a Tauri IPC event). Subscribers must never re-lock `CoreApi` synchronously inside the callback.
+  - `MAX_EVENT_SUBSCRIBERS = 64`: Bounded synchronous observer registry (`subscribe_events` / `unsubscribe_events`). Attempting to subscribe beyond `MAX_EVENT_SUBSCRIBERS` fails deterministically with `CoreError::EventSubscriberLimitExceeded` (wire code `"event_subscriber_limit_exceeded"`).
+  - `events_since(last_seq)` returns `EventReplay::Events(Vec<CoreEventEnvelope>)` when all events strictly after `last_seq` are retained (empty vector when `last_seq == current_seq`), `EventReplay::ResyncRequired { current_seq, reason: "sequence_ahead_of_core" }` when `last_seq > current_seq`, or `EventReplay::ResyncRequired { current_seq, reason: "event_buffer_lagged" }` when `last_seq + 1` precedes the oldest retained sequence.
+- **Deadlock safety:** Registered subscribers execute synchronously on commit and must only perform non-blocking forwarding (for example `try_send` into a bounded channel or broadcasting to an async task). Subscribers must never re-lock `CoreApi` synchronously inside the callback.
 
 ## 3. UI Boundary and Host-Mode Vault-Switching Policy
 
@@ -107,29 +122,30 @@ UI-only state (active viewport, open tabs, panel layout, scroll position, select
 `stratomicon-server` tracks its `ServerHostMode`:
 
 - **`Standalone`:** Headless CLI binary (`stratomicon-server`). Remote vault lifecycle operations (`POST /api/vault/open`, `POST /api/vault/close`, `POST /api/runtime/vault-path`, `POST /api/vaults/create`, `POST /api/vaults/move`, `POST /api/vaults/rename`, and MCP `open_vault`) are permitted.
-- **`Embedded`:** In-process HTTP/MCP server managed by desktop `stratomicon-app` sharing the live `Arc<Mutex<CoreApi>>`. Remote vault lifecycle mutations (open, close, switch, create, move, rename, and `set_vault_path`) are **blocked by default** (`409 Conflict`, error code `vault_switch_locked_by_app`) so external scripts or AI agents cannot disrupt an active editing session.
-- **Explicit opt-in:** Setting `section "server" { option "allow_remote_vault_switch" true }` in `config.nom` permits remote active-vault switching in embedded desktop mode. When enabled, `CoreApi` performs full teardown and emits `vault_closing`, `vault_closed`, and `vault_opened` so the desktop GUI transitions cleanly.
+- **`Embedded`:** In-process HTTP/MCP server managed by desktop `stratomicon-app` sharing the live `Arc<Mutex<CoreApi>>`. All seven remote active-vault lifecycle mutations above (`POST /api/vault/open`, `POST /api/vault/close`, `POST /api/runtime/vault-path`, `POST /api/vaults/create`, `POST /api/vaults/move`, `POST /api/vaults/rename`, and MCP `open_vault`) are **blocked by default** (`409 Conflict`, error code `"vault_switch_locked_by_app"`) so external scripts or AI agents cannot disrupt an active editing session. `POST /api/vaults/remove` removes only a saved registry entry without closing or switching the active vault.
+- **Explicit opt-in:** Setting `allow_remote_vault_switch true` inside the `server` scope block in `config.nom` (`STRAT-CONFIG 0.8.0`) permits remote active-vault switching in embedded desktop mode. When enabled, `CoreApi` performs full teardown and emits `vault_closing`, `vault_closed`, and `vault_opened` so the desktop GUI transitions cleanly.
 
 ## 4. Transport Push Delivery
 
 Both transports deliver identical normalized `CoreEventEnvelope` payloads through `transport.subscribeEvents(handler, options)` in `frontend/transport.js`:
 
-- **Tauri IPC (`stratomicon-app`):** During startup, `stratomicon-app` registers one `CoreApi` observer that emits `"stratomicon://core-event"` via `AppHandle::emit`. `createTauriTransport` listens through `window.__TAURI__.event.listen`. Because the embedded HTTP/MCP server shares the same `CoreApi`, HTTP and MCP writes automatically notify the desktop GUI with zero polling.
-- **HTTP SSE (`stratomicon-server`):** `GET /api/events` serves a `text/event-stream` response protected by the existing loopback `Origin` and optional Bearer token middleware. Clients may supply `Last-Event-ID` or `?since=<seq>` to replay missed events from the bounded ring buffer (or receive an immediate `resync_required` event when lagged). `createHttpTransport` consumes the SSE stream via `fetch()` streaming with bounded exponential backoff reconnect and automatic sequence tracking.
+- **Tauri IPC (`stratomicon-app`):** During startup, `stratomicon-app` registers one `CoreApi` observer forwarding envelopes via a bounded non-blocking `sync_channel` (`CORE_EVENT_BRIDGE_CAPACITY = 256`, `try_send`) to a dedicated bridge thread that emits `"stratomicon://core-event"` via `AppHandle::emit`. `createTauriTransport` listens through `window.__TAURI__.event.listen`. Because the embedded HTTP/MCP server shares the same `CoreApi`, HTTP and MCP writes automatically notify the desktop GUI with zero polling.
+- **HTTP SSE (`stratomicon-server`):** `GET /api/events` serves a `text/event-stream` response protected by the existing loopback `Host`, `Origin`, and optional Bearer token middleware. Server-side limits cap concurrent streams at `MAX_SSE_CONNECTIONS = 64` (rejecting overflow with HTTP `503 Service Unavailable`, error code `"sse_connection_limit_exceeded"`), fan out via a bounded broadcast channel (`EVENT_BROADCAST_CAPACITY = 512`), and buffer at most `SSE_CLIENT_CHANNEL_CAPACITY = 128` frames per client. Each SSE frame sets `id` to `seq`, `event` to `event.type`, and `data` to the canonical JSON `CoreEventEnvelopeDto`. Clients may supply `Last-Event-ID` or `?since=<seq>` to replay missed events from the bounded ring buffer (receiving a synthetic `resync_required` frame on lag or ahead-of-core sequence). `createHttpTransport` consumes the SSE stream via `fetch()` streaming with bounded exponential backoff reconnect (`500` ms base to `10_000` ms max) and automatic sequence tracking.
 
 ## 5. Reactive App Shell and UI Plugins
 
-- **App Shell (`frontend/shell_host.js`):**
-  - Holds one `transport.subscribeEvents(...)` subscription for the lifetime of the shell.
-  - On `vault_closed` / `vault_opened`: unloads external UI plugins belonging to the outgoing vault (calling `dispose()` and removing plugin `<link>` stylesheets), loads external UI plugins of the incoming vault, refreshes the known-vault registry, and emits `core:vault:closed` / `vault:opened`.
-  - On `vault_registry_changed`: refreshes the Vault switcher popover and Manage vaults modal.
-  - On `config_changed`: applies live shell preference updates (`global.theme`, `global.language`, `app.left_panel_open`, `app.right_panel_open`, `app.window_frame`, `server.*`).
-  - On `plugins_changed`: refreshes plugin descriptors, reconciles active UI plugins, and emits `plugins:changed` with `{ plugins }`.
-  - Forwards every envelope onto the shell bus under `core:event` and specific topics (`core:entity:created`, `core:entity:updated`, `core:entity:moved`, `core:entity:deleted`, `core:folder:created`, `core:folder:deleted`, `core:folder:renamed`, `core:file:changed`, `core:file:moved`, `core:fs:changed`, `core:index:rebuilt`, `core:config:changed`, `core:plugins:changed`, `core:logs:updated`, `core:logs:cleared`, `core:vault:closed`, `core:vault:opened`, `core:resync`).
+- **App Shell (`frontend/shell_events.js` composed by `frontend/shell_host.js`):**
+  - Holds one `transport.subscribeEvents(...)` subscription for the lifetime of the shell, deduplicating committed events with `seq <= lastCoreEventSeq` (while always processing `resync_required`) and tracking `activeVaultEpoch`.
+  - On `vault_closed` / `vault_opened`: unloads external UI plugins belonging to the outgoing vault (calling `dispose()` and removing plugin `<link>` stylesheets), trims lazy handler plugin runtimes (`trimLazyPluginRuntimes()`), loads external UI plugins of the incoming vault, refreshes the known-vault registry and file handlers, and emits `core:vault:closed` / `core:vault:opened` plus hydrated `vault:opened`.
+  - On `vault_registry_changed`: refreshes the Vault switcher popover and Manage vaults modal, and emits `core:vault:registry_changed`.
+  - On `config_changed`: reloads `config.nom`, applies live shell preference updates (`global.theme`, `global.language`, `app.left_panel_open`, `app.right_panel_open`, `app.window_frame`, `plugins.allow_external`, `plugins.wasm_enabled`, `server.*`, and `file_handling`), reconciles UI plugins when `scope.name === "plugins"`, and emits `config:changed` plus `core:config:changed`.
+  - On `plugins_changed`: refreshes plugin descriptors and file handlers, reconciles active UI plugins, and emits `plugins:changed` (`{ plugins }`) plus `core:plugins:changed`.
+  - On `resync_required`: fetches fresh runtime status, config, window state, server status, vault registry, plugins, file handlers, and open vault snapshot before emitting `core:resync`.
+  - Forwards every envelope onto the shell bus under `core:event` and its mapped topic (`core:vault:closing`, `core:vault:closed`, `core:vault:opened`, `core:vault:registry_changed`, `core:entity:created`, `core:entity:updated`, `core:entity:moved`, `core:entity:deleted`, `core:folder:created`, `core:folder:deleted`, `core:folder:renamed`, `core:file:changed`, `core:file:moved`, `core:fs:changed`, `core:index:rebuilt`, `core:config:changed`, `core:plugins:changed`, `core:logs:updated`, `core:logs:cleared`, `core:resync`).
 - **Core Base Plugin (`plugins/core/app-base/`):**
   - Subscribes to `core:*` vault, entity, folder, file, index, plugins, and resync events.
-  - Coalesces burst updates (short debounce) to refresh the file tree, search panel, backlinks, outgoing links, outline, active `ActiveSchema`, and status bar stats without DOM thrashing.
-  - **Dirty-draft protection:** Reloads the active entity automatically when no unsaved local edits exist. When the active entity has unsaved edits, preserves the user's draft and displays a non-destructive external-change notice with a reload action.
+  - Coalesces burst updates (`50` ms debounce) to refresh the file tree, search panel, backlinks, outgoing links, outline, active `ActiveSchema`, and status bar stats without DOM thrashing.
+  - **Dirty-draft protection:** Reloads the active entity automatically when no unsaved local edits exist. When the active entity has unsaved edits, preserves the user's draft and displays a non-destructive external-change banner with a reload action.
   - Updates relative path metadata in place when an open entity is moved externally, removes closed/deleted entities cleanly from tabs when deleted externally, and resets workspace tabs and timers cleanly on `core:vault:closed`.
 - **Core Log Viewer Plugin (`plugins/core/app-log/`):**
   - Subscribes to `core:logs:updated`, `core:logs:cleared`, `core:config:changed`, and `core:plugins:changed` to refresh log state reactively instead of relying solely on fixed-interval polling.

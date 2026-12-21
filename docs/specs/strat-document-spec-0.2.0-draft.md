@@ -166,7 +166,9 @@ Verbatim monospace code snippet block with an optional language label (`unknown_
 | `language` | `0..=1` (Optional) | 1 `QuotedString` (`string`, `length 0 64`, default `""`) | Optional programming or markup language label (for example `"rust"`, `"C++"`, `"bash"`). Authoring writers SHOULD omit `language` when blank. |
 | `body` | `1..=1` (Required) | 1 `QuotedString` (`string`, default `""`) | Verbatim code content preserved byte-for-byte via `NOM Base 1.0.0` string escaping (`\n`, `\r`, `\t`, `\"`, `\\`, bounded by `NOM-VAL-002` `MAX_TOKEN_BYTES`). |
 
-Authoring UIs MUST render `code.body` strictly verbatim in monospace (`<pre><code>` via `textContent`) without applying `STRAT-DOC-007` inline formatting or `[[...]]` interlink parsing, MUST display `language` only when non-empty, and SHOULD expose a copy-to-clipboard button (available in both Display and Edit resting states via `shell.copyText` without opening inline edit mode).
+Authoring UIs MUST render `code.body` strictly verbatim in monospace (`<pre><code>` via `textContent`) without applying `STRAT-DOC-007` inline formatting or `[[...]]` interlink parsing, MUST display `language` only when non-empty, MUST reject Layer-1-invalid string values (`MAX_TOKEN_BYTES = 65_536` serialized bytes including surrounding quotes and escapes, C0/C1 controls, BOM, BiDi overrides, or unpaired UTF-16 surrogates per `NOM-LEX-002` and `NOM-VAL-002`) before autosaving, and SHOULD present resting `code` blocks using the Framed Block Card layout (single outer border, flush `--surface` header strip, `--surface-alt` verbatim code surface) with a copy-to-clipboard button (disabled when `body` is empty; invoking `shell.copyText` in both Display and Edit resting states without opening inline edit mode, showing transient `"Copied"` feedback cleared on component disconnect).
+
+The mandatory Core plugin `app-base` registers eight vanilla Web Component handlers under `STRAT-PLUGIN 0.3.0`: `stratomicon-document-view` and `stratomicon-template-view` (`entity_handler`), plus `stratomicon-text-block`, `stratomicon-heading-block`, `stratomicon-properties-block`, `stratomicon-checklist-block`, `stratomicon-callout-block`, and `stratomicon-code-block` (`block_handler`).
 
 ## 4. Lossless Preservation, Inline Syntax, and Instantiation
 
@@ -192,13 +194,15 @@ String values parsed for rich display and link indexing (excluding verbatim `cod
 
 ### 4.3 Client-Side Template Instantiation (`STRAT-DOC-008`)
 
-Because `stratomicon-core` is strictly entity-blind (`3A`), instantiating a new entity from a `template` is performed by the authoring client (`app-base` UI, external plugin, or MCP client) using `get_entity`, `get_active_schema`, and `create_entity`:
+Because `stratomicon-core` is strictly entity-blind, instantiating a new entity from a `template` is performed by the authoring client (`app-base` UI, external plugin, or MCP client) using `get_entity`, `get_active_schema`, and `create_entity`:
 
 1. Read the source `template` `FileNode` via `get_entity(template_id)`.
-2. Determine `target_directive` from the template's `target_entity` direct field (default `"document"`).
-3. Build initial direct fields for `target_directive` from `ActiveSchema` defaults (for `"document"`: `doc_spec 0.1.0`, `template <template_entity_id>`, plus `tags` copied from `template.tags` excluding any case-insensitive `"template"` tag when non-empty).
-4. Clone every Top-Level Block from `template.blocks` in declared order (preserving all core blocks, external plugin blocks, exact `ArgumentToken` forms, and recursive Nested Sub-Blocks):
-   - Derive each instance `<block_id>` by stripping a leading `"tpl-"` prefix if the remainder is a valid `NOM-ID-001` `<block_id>` and unused among prior cloned siblings; otherwise preserve the template's `<block_id>` if unused; otherwise generate a fresh 6-character Base62 `<block_id>`.
+2. Determine `target_directive` from the template's `target_entity` direct field (falling back to `"document"` when absent or not a valid `NOM-LEX-003` directive name).
+3. Scaffold initial direct fields for `target_directive` from `ActiveSchema` defaults (omitting template-only metadata fields `template_spec`, `target_entity`, and `description`):
+   - When `target_directive` is `"document"`, set `doc_spec 0.1.0` and `template <template_entity_id>`.
+   - Copy ordered `tags` from `template.tags` when non-empty.
+4. Clone every Top-Level Block from `template.blocks` in declared order (preserving all core blocks, external plugin blocks, exact `ArgumentToken` forms, unknown fields, and recursive Nested Sub-Blocks):
+   - Allocate a fresh sibling-unique 6-character Base62 `<block_id>` (`NOM-ID-001` / `NOM-ID-002`) for each cloned Top-Level Block so instantiated blocks never inherit template block IDs (`tpl-*` or otherwise), and set `modified = null` so `CoreApi::create_entity` stamps `now_utc`.
 5. Call `CoreApi::create_entity` with `{ directive: target_directive, relative_path, title, fields, blocks }`. Core allocates a vault-unique 10-char Base62 `<entity_id>`, stamps `now_utc` on the Entity and every Top-Level Block, validates against active `STRAT-RULESET 0.5.0` rules, persists canonical `NOM 1.0.0`, and indexes the new entity.
 
 ## 5. Sync Authoring, Universal Indexing, and Validation Boundary
@@ -213,20 +217,21 @@ Every save of a `document` or `template` (or any other vault entity) passes thro
 
 ### 5.2 Universal Disposable `SQLite` Index Parity (`STRAT-DOC-010`)
 
-`stratomicon-core` indexes `document`, `template`, and all other Layer-1-valid `.nom` files identically into disposable `<vault>/.stratomicon/index.sqlite3` using `rayon` parallel scanning:
+`stratomicon-core` indexes `document`, `template`, and all other Layer-1-valid `.nom` files identically into disposable `<vault>/.stratomicon/index.sqlite3` (`INDEX_SCHEMA_VERSION = 5`, bounded by `MAX_VAULT_FILES = 10_000` and `MAX_SEARCH_RESULTS = 200`) using chunked `rayon` parallel scanning:
 
-- **`entities`:** `(id, relative_path, directive, title_plain, modified, block_count)` enforcing vault-wide Base62 `<entity_id>` uniqueness (`NOM-ID-002`).
+- **`entities`:** `(id, relative_path, directive, title_plain, modified, block_count, file_mtime_ns, file_size_bytes)` enforcing vault-wide Base62 `<entity_id>` uniqueness (`NOM-ID-002`).
 - **`entity_fields`:** Direct Entity fields (`doc_spec`, `template`, `tags`, `template_spec`, `target_entity`, `description`, and any external plugin Entity field), bounded per file (`MAX_INDEXED_ENTITY_FIELDS = 256`).
 - **`blocks` and `block_fields`:** Top-Level Blocks and recursive Nested Sub-Blocks with projected plain text and field rows (`MAX_INDEXED_BLOCK_FIELDS_PER_FILE = 8_192`, `MAX_INDEXED_VALUE_BYTES = 1_024` UTF-8-safe search truncation without altering disk `.nom` files).
-- **`links`:** Outgoing links and incoming backlinks (`MAX_INDEXED_LINKS_PER_FILE = 2_048`) extracted uniformly from:
-  1. `Inline` links: every `[[<node_address>[|<label>]]]` in any `QuotedString` field across Entity, Top-Level Blocks, and Nested Sub-Blocks;
+- **`entity_search_fts`:** `FTS5` trigram search table indexing lowercased `relative_path`, `title_plain`, and concatenated entity/block body text (`MAX_FTS_BODY_BYTES = 131_072` per entity).
+- **`links`:** Outgoing links and incoming backlinks (`MAX_INDEXED_LINKS_PER_FILE = 2_048`) extracted uniformly without hardcoding block names:
+  1. `Inline` links: every `[[<node_address>[|<label>]]]` in any `QuotedString` field across Entity, Top-Level Blocks, and Nested Sub-Blocks (performed rule-blindly across all blocks at Layer 1, independent of UI verbatim rendering of `code.body`);
   2. `FieldRef` links: every `BareWord` argument whose active `STRAT-RULESET 0.5.0` slot type is `entity_id` or `node_address` (automatically indexing `document.template`, `acme_card.related`, etc.).
 - Deleting `.stratomicon/index.sqlite3` and rebuilding from `.nom` files on disk MUST reproduce identical index state.
 
 ### 5.3 Layered Validation Policy and Schema Introspection (`STRAT-DOC-011`)
 
 - **Structured Authoring Writes (`create_entity`, `save_entity`):** When the active `CompiledRegistry` contains a matching `entity_rule` (`EntityValidationStatus::Matched`), Layer 2 `ValidationReport` errors (`severity == Error` or `truncated == true`) MUST reject the structured write (`SchemaValidationFailed`), preventing malformed plugin or MCP mutations. `Warning` diagnostics and `UnrecognizedEntity` (when `app-base` or an external plugin is disabled) remain permitted.
-- **Raw Authoring, Reads, Indexing, and Sync:** `open_vault_file`, `get_entity`, `validate_raw_nom`, `save_raw_nom_file`, `SQLite` indexing, and `NOM Sync` MUST stay strictly Layer-1-gated and non-blocking on Layer 2 diagnostics (`STRAT-RULESET-013`). `ValidationReport` is returned alongside loaded entities and raw validation results so editors highlight schema violations without locking Raw mode (only hard Layer 1 or `DuplicateEntityId` errors lock Raw mode).
+- **Raw Authoring, Reads, Indexing, and Sync:** `open_vault_file`, `get_entity`, `validate_raw_nom`, ID-bound `save_raw_nom` (for existing entities), path-bound `save_raw_nom_file` (for repairing Layer-1-invalid `.nom` files), `SQLite` indexing, and `NOM Sync` MUST stay strictly Layer-1-gated and non-blocking on Layer 2 diagnostics (`STRAT-RULESET-013`). `ValidationReport` is returned alongside loaded entities and raw validation results so editors highlight schema violations without locking Raw mode (only hard Layer 1 or `DuplicateEntityId` errors lock Raw mode).
 - **Schema Introspection:** Active `CompiledRegistry` rules are exposed read-only via `CoreApi` -> `stratomicon-protocol` (`ActiveSchemaDto`) -> Tauri IPC (`get_active_schema`), HTTP (`GET /api/schema`), MCP (`stratomicon://schema`), and `frontend/transport.js` so UIs and AI agents dynamically discover `document`, `template`, core blocks, and any active external plugin schemas.
 
 ## Appendix A: Normative Rule ID Index (`STRAT-DOC-TRACE-001`)

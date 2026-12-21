@@ -67,7 +67,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 ### 2.1 Safe DOM Construction and Prototype Hardening (`STRAT-UIKIT-003`)
 
 1. **Forbidden Sinks:** Modules in `frontend/stratomicon-ui/` MUST NOT use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `document.writeln`, `iframe.srcdoc`, `Range.createContextualFragment`, `eval`, `new Function`, string timers, or `console.log`/`console.info`.
-2. **Attribute Filtering:** `dom.createElement`, `dom.createSvgIcon`, and all `components.create*` builders MUST copy only own string attributes (`Object.hasOwn`), trim attribute keys before calling `setAttribute`, and silently drop any attribute whose trimmed lowercase name:
+2. **Attribute Filtering:** `dom.createElement`, `dom.createSvgIcon`, and all `components.create*` builders MUST copy only own string attributes (`Object.hasOwn` and `typeof value === "string"`), trim attribute keys before calling `setAttribute`, and silently drop any attribute whose trimmed lowercase name:
    - is empty or contains whitespace,
    - begins with `"on"` (inline event handlers),
    - equals `"action"`, `"formaction"`, `"href"`, `"ping"`, `"poster"`, `"src"`, `"srcdoc"`, `"style"`, or `"xlink:href"`, or
@@ -111,7 +111,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 
 - `UI_TOKENS`: Frozen map of all 25 `STRAT-UI` Tier 2 CSS custom property names (`accent`, `accentSoft`, `bg`, `border`, `borderSubtle`, `chromeBg`, `danger`, `dangerSoft`, `fontMono`, `fontSans`, `radius`, `radiusSm`, `shadowPopover`, `success`, `successSoft`, `surface`, `surfaceAlt`, `surfaceHover`, `template`, `templateSoft`, `text`, `textMuted`, `warn`, `warnSoft`, `workspaceBg`).
 - `UI_Z_INDEX`: Frozen stacking tier constants (`local: 1`, `workspace: 20`, `extensionOverlay: 1200`, `hostModal: 1220`, `priorityTop: 1300`).
-- `createStyleScope(prefix)`: Validates `prefix` against `[a-z][a-z0-9-]{0,31}` (throwing `RangeError` otherwise) and returns a frozen `{ prefix, className(...parts), extend(element, ...parts), varName(suffix) }` helper so plugins safely attach `<plugin_id>-*` classes and `--<plugin_id>-*` Tier 3 CSS custom properties without overwriting `.skit-*` classes or colliding with Tier 2 tokens.
+- `createStyleScope(prefix)`: Normalizes (`trim().toLowerCase()`) and validates `prefix` against `[a-z][a-z0-9-]{0,31}` (throwing `RangeError` otherwise) and returns a frozen `{ prefix, className(...parts), extend(element, ...parts), varName(suffix) }` helper so plugins safely attach `<plugin_id>-*` classes and `--<plugin_id>-*` Tier 3 CSS custom properties without overwriting `.skit-*` classes or colliding with Tier 2 tokens. `className` and `extend` lowercase and deduplicate parts matching `[a-z0-9][a-z0-9_-]{0,63}` (silently skipping invalid parts); `varName(suffix)` enforces `[a-z0-9][a-z0-9_-]{0,63}` (throwing `RangeError` otherwise).
 - `getActiveTheme(documentObject)`: Returns `"light"` when `documentElement.getAttribute("data-theme") === "light"`, else `"dark"`.
 - `readToken(documentObject, tokenKeyOrVar, globalObject?)`: Reads one allowlisted Tier 2 computed token value (returning `""` for unlisted names or missing `getComputedStyle`).
 - `readThemeSnapshot(documentObject, globalObject?)`: Performs one batched `getComputedStyle(documentElement)` read and returns a deeply frozen `{ theme, tokens }` snapshot for `<canvas>`, SVG, and `ShadowRoot` renderers syncing on `theme:changed`.
@@ -124,8 +124,8 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 | Builder | Root / Return Handle | Purpose & Key Options |
 | :--- | :--- | :--- |
 | `createBadge` | `HTMLElement` | Capsule pill (`.skit-badge`) or `4px` monospace micro chip (`mono: true`, `.skit-chip`) with semantic `tone` (`neutral`, `accent`, `success`, `warn`, `danger`, `template`) and optional `tabular: true`. |
-| `createBanner` | `HTMLElement` | Paired Ink/Tint alert/status notice (`.skit-banner`) with `tone` (`info`, `success`, `warn`, `danger`), `title`, `message`, `children`, and `actions`. |
-| `createButton` | `HTMLButtonElement` | Themed action button (`.skit-btn`) with `variant` (`default`, `primary`, `solid`, `danger`, `danger-solid`, `ghost`, `ghost-danger`), `size` (`md`, `xs`), optional `icon`, `label`, `pressed`, `disabled`, `onClick`, `signal`. |
+| `createBanner` | `HTMLElement` | Paired Ink/Tint alert/status notice (`.skit-banner`, `role="alert"` for `danger`, `role="status"` otherwise) with `tone` (`info`, `success`, `warn`, `danger`), `title`, `message`, `children`, and `actions`. |
+| `createButton` | `HTMLButtonElement` | Themed action button (`.skit-btn`, `type="button"`) with `variant` (`default`, `primary`, `solid`, `danger`, `danger-solid`, `ghost`, `ghost-danger`), `size` (`md`, `xs`), optional `icon`, `label`, `pressed`, `ariaLabel`, `disabled`, `onClick`, `signal`. |
 | `createCard` | `HTMLElement` | Flat `Plane 2` contained card (`.skit-card`) with `padding` (`md`, `sm`, `none`), `interactive`, `selected`, and `header` / `children` / `footer` slots. |
 | `createEmptyState` | `HTMLElement` | Centered empty-state view (`.skit-empty-state`) with optional `icon`, `title`, `description`, and `actions`. |
 | `createField` | `{ errorNode, labelNode, root, setError }` | Labeled control wrapper (`.skit-field`) with optional `hint` and `setError(message)` toggling `.skit-input-invalid` on `control`. |
@@ -149,7 +149,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 3. **Normative Contracts:**
    - `choose(spec)` reads `UiOverlayChoiceOption.defaultFocus` to set initial focus, supports `ArrowLeft`/`ArrowRight` button cycling and optional `applyToAllLabel`, and resolves strictly to `{ actionId: string, applyToAll: boolean } | null`.
    - Dialog widths MUST normalize strictly to `"sm" | "md" | "lg"` (default `"md"`).
-   - Popovers MUST default `placement` to `"bottom"` and `align` to `"start"` (matching `frontend/shell_overlays.js`), clamp within viewport margins, guard missing/invalid `spec.mount`, and support synchronous close inside `mount`.
+   - Popovers MUST default `placement` to `"bottom"` and `align` to `"start"` (matching `frontend/shell_overlays.js`), clamp within viewport margins (`POPOVER_GAP_PX = 6`, `POPOVER_MARGIN_PX = 8`, fallback dimensions `220px x 210px` when layout rects are unavailable), guard missing/invalid `spec.mount`, and support synchronous close inside `mount`.
    - Stacked local modals MUST handle `Escape` top-most first using `stopImmediatePropagation()`.
    - `dispose()` MUST close active local overlays, run mount/body cleanups, abort internal listeners, and settle pending local promises (`null` / `false`); subsequent opens MUST return inert handles or settled promises.
 
@@ -157,10 +157,10 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 
 1. **Selection (`context.ui.selection`):** Pure state machine (`createSelectionState`, `selectSingle`, `toggleItem`, `selectRange`, `selectAll`, `clearSelection`, `getSelectedIds`, `moveCursor`, `reconcileSelection`, `computeNormalizedRect`, `selectByMarqueeRect`) operating on opaque string IDs with no DOM dependency.
 2. **Pointer Drag (`context.ui.pointerDrag.createPointerDragController`):**
-   - Domain-agnostic pointer-capture drag controller deferring `setPointerCapture` until movement crosses `6px`, batching layout reads before DOM/transform writes, suppressing accidental post-drag clicks (`250ms`), cancelling on `Escape`, window `blur`, or matching-`pointerId` `pointercancel`, and registering `pointermove` with `{ passive: true }`.
+   - Domain-agnostic pointer-capture drag controller deferring `setPointerCapture` until movement crosses `6px`, offsetting the floating ghost by `(14px, 12px)`, batching layout reads before DOM/transform writes, suppressing accidental post-drag clicks (`250ms`), applying and reliably clearing `body.skit-is-dragging` on drop, cancel, or `dispose()`, cancelling on `Escape`, window `blur`, or matching-`pointerId` `pointercancel`, and registering `pointermove` with `{ passive: true }`.
    - Copy mode (`enableCopyMode`) MUST default to `false` so reorder-only drags never toggle copy state on `Control` and omit the mode badge unless `showModeBadge: true` or `resolveDropTarget` provides a `label`. When `enableCopyMode: true`, `Control` toggles `"copy"` vs `"move"` live, applying `.skit-drag-ghost-copy` and configurable `modeLabels`.
    - `beginDrag` accepts an optional arbitrary `sourceZone?: string | null` (not restricted to `"left" | "right"`).
-   - `resolveDropTarget` receives a defensive copy of `items` (`[...session.items]`) and supports both vertical (`scrollTop`) and horizontal (`scrollLeft`) edge auto-scrolling.
+   - `resolveDropTarget` receives a defensive copy of `items` (`[...session.items]`) and supports both vertical (`scrollTop`) and horizontal (`scrollLeft`) edge auto-scrolling (`40px` edge zone, `14px` step).
 3. **Shortcuts (`context.ui.shortcuts`):**
    - `createShortcutManager({ bindings, isActive?, isSuspended? })` defaults `isActive` to `() => true` and `isSuspended` to `() => false`, buckets bindings in `O(1)` by normalized key, ignores IME composition (`isComposing`, `"Process"`) and already-prevented events, guards editable targets unless `allowInInput: true`, and supports layout-shifted non-letter punctuation (`+`, `/`, `?`) both with and without `Ctrl`/`Alt` modifiers whenever `shift` is not explicitly required.
    - `buildShortcutSections(bindings)` and `manager.getSections()` derive grouped `UiOverlayShortcutSection[]` directly from bindings declaring `section` and `description` (plus optional `note`), feeding `overlays.showShortcutsModal` without duplicating shortcut tables; `formatShortcutKey(keyName)` maps canonical DOM key identifiers to compact keycap labels (`"ArrowLeft"` -> `"←"`, `"Enter"` -> `"↵"`, `"plus"` -> `"+"`).
@@ -170,7 +170,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 `context.ui.splitWorkspace` provides a pure dual-pane (`"left"` / `"right"`) tab and navigation-history state machine compatible with `shell.setTabsState(...)`:
 
 1. **Zero Domain Leakage:** Locations use `{ key, kind?, title?, tooltip?, icon?, data? }` (defaulting `kind` to `"default"` and `title` to `defaultTitle` / `"Tab"`, preserving cloned `data`). Tabs store `{ id, location, history, historyIndex, historyStates, state }` with zero hardcoded file-manager or document fields.
-2. **Plugin Hooks & Bounds:** `createSplitWorkspace(initialLocation, options?)` accepts optional `tabIdPrefix`, `defaultTitle`, `maxTabsPerPane` (clamped `1..=64`, default `32`), `maxHistoryEntries` (clamped `1..=256`, default `64`), `createTabState`, `cloneTabState`, `cloneLocationData`, `isSameLocation`, and `onNavigateTab(tab, location, reason)` (`"navigate" | "back" | "forward" | "reuse"`), stored out-of-band in a `WeakMap` to keep state objects monomorphic and serializable.
+2. **Plugin Hooks & Bounds:** `createSplitWorkspace(initialLocation, options?)` accepts optional `tabIdPrefix` (default `"skit-tab"`), `defaultTitle` (default `"Tab"`), `maxTabsPerPane` (clamped `1..=64`, default `32`), `maxHistoryEntries` (clamped `1..=256`, default `64`), `createTabState`, `cloneTabState`, `cloneLocationData`, `isSameLocation`, and `onNavigateTab(tab, location, reason)` (`"navigate" | "back" | "forward" | "reuse"`), stored out-of-band in a `WeakMap` to keep state objects monomorphic and serializable.
 3. **History State and Shell Tab Mapping:**
    - `getHistoryState(workspace, paneId)` and `setHistoryState(workspace, paneId, state)` attach arbitrary per-history-entry state (scroll position, focused ID, active filter) to each history step.
    - `buildShellTabsPayload(workspace, callbacks)` supports an optional `mapTab(tab, paneId)` projection for `closable`, `dirty`, `icon`, `kind`, `title`, and `tooltip` while always pinning `id` to `tab.id`.
@@ -190,3 +190,4 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 | `STRAT-UIKIT-008` | [3.4](#34-overlays-contextuioverlays-strat-uikit-008) | Optional-shell overlay controller, `{ actionId, applyToAll }` choices, `"bottom"` popover default, width allowlist, and disposal. |
 | `STRAT-UIKIT-009` | [3.5](#35-selection-pointer-drag-and-shortcuts-strat-uikit-009) | Selection engine, generalized pointer drag (opt-in copy mode, 2D auto-scroll), and layout-safe shortcuts with section export. |
 | `STRAT-UIKIT-010` | [3.6](#36-domain-agnostic-split-workspace-contextuisplitworkspace-strat-uikit-010) | Domain-agnostic dual-pane split workspace, opaque plugin tab/history state, configurable bounds, and `mapTab` shell projection. |
+| `STRAT-UIKIT-TRACE-001` | [Appendix A](#appendix-a-normative-rule-id-index-strat-uikit-trace-001) | Normative Rule ID Index. |
