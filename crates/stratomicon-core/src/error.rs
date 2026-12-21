@@ -285,14 +285,20 @@ impl Display for CoreError {
                 write!(formatter, "{} ({detail})", self.public_message())
             }
             Self::ConfigFileTooLarge { length, max_length }
-            | Self::ConfigValueTooLarge { length, max_length }
             | Self::NomFileTooLarge { length, max_length }
             | Self::RawTextFileTooLarge { length, max_length }
-            | Self::VaultPathTooLong { length, max_length }
-            | Self::WorkspaceStateTooLarge { length, max_length } => {
+            | Self::VaultPathTooLong { length, max_length } => {
                 write!(
                     formatter,
                     "{} ({length} > {max_length} bytes)",
+                    self.public_message()
+                )
+            }
+            Self::ConfigValueTooLarge { length, max_length }
+            | Self::WorkspaceStateTooLarge { length, max_length } => {
+                write!(
+                    formatter,
+                    "{} ({length} > {max_length})",
                     self.public_message()
                 )
             }
@@ -1023,5 +1029,30 @@ mod tests {
             ),
             (CoreError::TargetPathIsFile, "target_path_is_file", "file"),
         ]);
+    }
+
+    #[test]
+    fn display_omits_bytes_unit_on_dual_unit_config_and_workspace_limits() {
+        let config_value = CoreError::ConfigValueTooLarge {
+            length: 65,
+            max_length: 64,
+        };
+        let rendered_config = config_value.to_string();
+        assert!(rendered_config.contains("(65 > 64)"));
+        assert!(!rendered_config.contains("bytes"));
+
+        let workspace_state = CoreError::WorkspaceStateTooLarge {
+            length: 129,
+            max_length: 128,
+        };
+        let rendered_state = workspace_state.to_string();
+        assert!(rendered_state.contains("(129 > 128)"));
+        assert!(!rendered_state.contains("bytes"));
+
+        let config_file = CoreError::ConfigFileTooLarge {
+            length: 300_000,
+            max_length: 262_144,
+        };
+        assert!(config_file.to_string().contains("(300000 > 262144 bytes)"));
     }
 }

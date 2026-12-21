@@ -14,13 +14,16 @@ import {
     createScopedPluginConfigApi,
     createScopedPluginTransport,
 } from "./plugin_sandbox.js";
+import {
+    acquirePluginStylesheet,
+    purgePluginStylesheets,
+} from "./plugin_style_registry.js";
 import { appendPackageVersionQuery, createPluginLogApi, isPluginActive } from "./shell_dom.js";
 import { STRATOMICON_UI } from "./stratomicon-ui/index.js";
 
 const CUSTOM_ELEMENT_TAG_PATTERN = /^[a-z][a-z0-9-]*-[a-z0-9-]+$/;
 
-/** @type {WeakMap<Document, Map<string, { count: number, link: HTMLLinkElement }>>} */
-const DOCUMENT_STYLESHEET_REFS = new WeakMap();
+export { purgePluginStylesheets };
 
 /**
  * Dynamically imports and mounts a resolved `.nom` entity or block handler Web Component inside `container`.
@@ -49,13 +52,16 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     }
 
     const importModule = hostOptions.importModule ?? defaultDynamicImport;
-    const styleKey = acquirePluginStylesheet(
-        documentObject,
-        hostOptions.transport,
-        match.plugin.id,
-        match.plugin.ui?.styles ?? null,
-        match.plugin.packageSha256
-    );
+    const stylesUrl =
+        typeof match.plugin.ui?.styles === "string" && match.plugin.ui.styles.length > 0
+            ? resolveAssetUrl(
+                  hostOptions.transport,
+                  match.plugin.id,
+                  match.plugin.ui.styles,
+                  match.plugin.packageSha256
+              )
+            : null;
+    const styleHandle = acquirePluginStylesheet(documentObject, match.plugin.id, stylesUrl);
     const mountAbortController = new AbortController();
     let disposed = false;
     /** @type {NomPluginHostElement | null} */
@@ -63,9 +69,7 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     let unregisterMount = () => {};
 
     const releaseStyle = () => {
-        if (styleKey !== null) {
-            releasePluginStylesheet(documentObject, styleKey);
-        }
+        styleHandle.release();
     };
 
     const isStale = () => {
@@ -132,7 +136,11 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
     }
 
     registerLazyPluginModule(match.plugin, loadedModule);
-    unregisterMount = registerLazyPluginMount(match.plugin.id, dispose);
+    unregisterMount = registerLazyPluginMount(
+        match.plugin.id,
+        dispose,
+        match.plugin.origin ?? "external"
+    );
 
     /** @type {NomPluginHostElement} */
     let element;
@@ -173,31 +181,6 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             applyNomContextToElement(mountedElement, baseContext, sanitizedNext);
         },
     };
-}
-
-/**
- * Removes all handler-managed stylesheet links and reference counts for `pluginId` from `documentObject`.
- * @param {Document | null | undefined} documentObject Target DOM document.
- * @param {string} pluginId Verified plugin identifier.
- */
-export function purgePluginStylesheets(documentObject, pluginId) {
-    if (!documentObject || typeof pluginId !== "string" || pluginId.length === 0) {
-        return;
-    }
-    const refMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
-    if (!refMap) {
-        return;
-    }
-    const keyPrefix = `${pluginId}\0`;
-    for (const [key, entry] of [...refMap.entries()]) {
-        if (!key.startsWith(keyPrefix)) {
-            continue;
-        }
-        if (entry.link.parentNode) {
-            entry.link.parentNode.removeChild(entry.link);
-        }
-        refMap.delete(key);
-    }
 }
 
 /**
@@ -323,57 +306,6 @@ export function resolveInactiveEntityHandler(plugins, entityDirective) {
         handler: best.handler,
         plugin: best.plugin,
     };
-}
-
-/**
- * Attaches or reference-counts a plugin handler stylesheet on `documentObject.head`, skipping
- * attachment when the plugin stylesheet is already managed by the App Shell plugin loader.
- * @param {Document} documentObject Target DOM document.
- * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} transport Transport adapter.
- * @param {string} pluginId Verified owning plugin ID.
- * @param {string | null} stylesPath Optional relative stylesheet path inside the plugin package.
- * @param {string | null} [packageSha256] Optional verified package SHA-256 hex digest.
- * @returns {string | null} Reference key when managed here, or `null`.
- */
-function acquirePluginStylesheet(
-    documentObject,
-    transport,
-    pluginId,
-    stylesPath,
-    packageSha256 = null
-) {
-    if (typeof stylesPath !== "string" || stylesPath.length === 0 || !documentObject.head) {
-        return null;
-    }
-    const stylesUrl = resolveAssetUrl(transport, pluginId, stylesPath, packageSha256);
-    if (stylesUrl === null) {
-        return null;
-    }
-    if (hasShellManagedPluginStylesheet(documentObject.head, pluginId, stylesUrl)) {
-        return null;
-    }
-    let refMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
-    if (!refMap) {
-        refMap = new Map();
-        DOCUMENT_STYLESHEET_REFS.set(documentObject, refMap);
-    }
-    const key = `${pluginId}\0${stylesUrl}`;
-    const existing = refMap.get(key);
-    if (existing) {
-        if (existing.link.parentNode !== documentObject.head) {
-            documentObject.head.appendChild(existing.link);
-        }
-        existing.count += 1;
-        return key;
-    }
-    const link = documentObject.createElement("link");
-    link.setAttribute("rel", "stylesheet");
-    link.setAttribute("href", stylesUrl);
-    link.setAttribute("data-plugin-style", pluginId);
-    link.setAttribute("data-nom-handler-style", "true");
-    documentObject.head.appendChild(link);
-    refMap.set(key, { count: 1, link });
-    return key;
 }
 
 /**
@@ -556,57 +488,12 @@ function hasMountableUiEntry(plugin) {
 }
 
 /**
- * Returns true when `head` already contains a non-handler stylesheet link attached by the shell loader.
- * @param {HTMLHeadElement} head Target document head element.
- * @param {string} pluginId Verified plugin ID.
- * @param {string} stylesUrl Resolved stylesheet URL.
- * @returns {boolean}
- */
-function hasShellManagedPluginStylesheet(head, pluginId, stylesUrl) {
-    const rawChildren = head.children ?? head.childNodes ?? [];
-    const children = Array.isArray(rawChildren) ? rawChildren : Array.from(rawChildren);
-    for (const child of children) {
-        const isMatchingStyle =
-            child.getAttribute?.("data-plugin-style") === pluginId &&
-            child.getAttribute?.("data-nom-handler-style") !== "true" &&
-            child.getAttribute?.("href") === stylesUrl;
-        if (isMatchingStyle) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
  * Returns deterministic sort rank (`core` = `0`, `external` = `1`).
  * @param {string | undefined} origin Verified plugin provenance.
  * @returns {number}
  */
 function originRank(origin) {
     return origin === "core" ? 0 : 1;
-}
-
-/**
- * Decrements the stylesheet reference count and detaches `<link>` when unused.
- * @param {Document} documentObject Target DOM document.
- * @param {string} key Reference key from `acquirePluginStylesheet`.
- */
-function releasePluginStylesheet(documentObject, key) {
-    const refMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
-    if (!refMap) {
-        return;
-    }
-    const entry = refMap.get(key);
-    if (!entry) {
-        return;
-    }
-    entry.count -= 1;
-    if (entry.count <= 0) {
-        if (entry.link.parentNode) {
-            entry.link.parentNode.removeChild(entry.link);
-        }
-        refMap.delete(key);
-    }
 }
 
 /**

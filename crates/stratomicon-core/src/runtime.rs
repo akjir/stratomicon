@@ -169,7 +169,8 @@ impl RelativeFolderPath {
             return Err(CoreError::InvalidRelativeFolderPath);
         }
 
-        let normalized = normalize_relative_folder_segments(trimmed)?;
+        let (normalized, _) =
+            normalize_relative_segments(trimmed, || CoreError::InvalidRelativeFolderPath)?;
         Ok(Self { normalized })
     }
 }
@@ -210,7 +211,14 @@ impl RelativeNomPath {
             return Err(CoreError::InvalidRelativeNomPath);
         }
 
-        let normalized = normalize_relative_nom_segments(trimmed)?;
+        let (normalized, last_segment) =
+            normalize_relative_segments(trimmed, || CoreError::InvalidRelativeNomPath)?;
+        let Some(stem) = strip_nom_extension(last_segment) else {
+            return Err(CoreError::InvalidRelativeNomPath);
+        };
+        if stem.trim().is_empty() {
+            return Err(CoreError::InvalidRelativeNomPath);
+        }
         Ok(Self { normalized })
     }
 
@@ -222,7 +230,7 @@ impl RelativeNomPath {
             .rsplit('/')
             .next()
             .unwrap_or(self.normalized.as_str());
-        file_name.strip_suffix(NOM_EXTENSION).unwrap_or(file_name)
+        strip_nom_extension(file_name).unwrap_or(file_name)
     }
 }
 
@@ -261,7 +269,8 @@ impl RelativeVaultPath {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
 
-        let normalized = normalize_relative_vault_segments(trimmed)?;
+        let (normalized, _) =
+            normalize_relative_segments(trimmed, || CoreError::InvalidRelativeVaultPath)?;
         Ok(Self { normalized })
     }
 }
@@ -378,34 +387,25 @@ impl VaultPath {
     }
 }
 
-/// Normalizes and validates segments of a relative folder path inside a vault.
-fn normalize_relative_folder_segments(trimmed: &str) -> Result<String, CoreError> {
-    let mut normalized = String::with_capacity(trimmed.len());
-    let mut segment_count: usize = 0;
-
-    for segment in trimmed.split(['/', '\\']) {
-        if segment.is_empty() {
-            continue;
-        }
-        if validate_relative_segment(segment).is_err() {
-            return Err(CoreError::InvalidRelativeFolderPath);
-        }
-        if segment_count > 0 {
-            normalized.push('/');
-        }
-        normalized.push_str(segment);
-        segment_count += 1;
+/// Strips an ASCII case-insensitive `.nom` extension from `file_name`, returning the filename stem.
+#[must_use]
+pub(crate) fn strip_nom_extension(file_name: &str) -> Option<&str> {
+    let split = file_name.len().checked_sub(NOM_EXTENSION.len())?;
+    if !file_name.is_char_boundary(split) {
+        return None;
     }
-
-    if segment_count == 0 {
-        return Err(CoreError::InvalidRelativeFolderPath);
-    }
-
-    Ok(normalized)
+    let (stem, extension) = file_name.split_at(split);
+    extension
+        .eq_ignore_ascii_case(NOM_EXTENSION)
+        .then_some(stem)
 }
 
-/// Normalizes and validates segments of a relative `.nom` path.
-fn normalize_relative_nom_segments(trimmed: &str) -> Result<String, CoreError> {
+/// Normalizes and validates slash-separated segments of a relative vault path, returning the
+/// normalized path and final segment slice.
+fn normalize_relative_segments(
+    trimmed: &str,
+    invalid_error: impl Fn() -> CoreError,
+) -> Result<(String, &str), CoreError> {
     let mut normalized = String::with_capacity(trimmed.len());
     let mut last_segment: Option<&str> = None;
 
@@ -413,7 +413,9 @@ fn normalize_relative_nom_segments(trimmed: &str) -> Result<String, CoreError> {
         if segment.is_empty() {
             continue;
         }
-        validate_relative_segment(segment)?;
+        if !is_valid_relative_segment(segment) {
+            return Err(invalid_error());
+        }
         if last_segment.is_some() {
             normalized.push('/');
         }
@@ -421,44 +423,10 @@ fn normalize_relative_nom_segments(trimmed: &str) -> Result<String, CoreError> {
         last_segment = Some(segment);
     }
 
-    let Some(file_name) = last_segment else {
-        return Err(CoreError::InvalidRelativeNomPath);
+    let Some(final_segment) = last_segment else {
+        return Err(invalid_error());
     };
-
-    let Some(stem) = file_name.strip_suffix(NOM_EXTENSION) else {
-        return Err(CoreError::InvalidRelativeNomPath);
-    };
-    if stem.trim().is_empty() {
-        return Err(CoreError::InvalidRelativeNomPath);
-    }
-
-    Ok(normalized)
-}
-
-/// Normalizes and validates segments of any relative file path inside a vault.
-fn normalize_relative_vault_segments(trimmed: &str) -> Result<String, CoreError> {
-    let mut normalized = String::with_capacity(trimmed.len());
-    let mut segment_count: usize = 0;
-
-    for segment in trimmed.split(['/', '\\']) {
-        if segment.is_empty() {
-            continue;
-        }
-        if validate_relative_segment(segment).is_err() {
-            return Err(CoreError::InvalidRelativeVaultPath);
-        }
-        if segment_count > 0 {
-            normalized.push('/');
-        }
-        normalized.push_str(segment);
-        segment_count += 1;
-    }
-
-    if segment_count == 0 {
-        return Err(CoreError::InvalidRelativeVaultPath);
-    }
-
-    Ok(normalized)
+    Ok((normalized, final_segment))
 }
 
 /// Normalizes a trimmed path string while rejecting traversal and control-byte segments.
@@ -490,16 +458,10 @@ fn normalize_validated_path(trimmed: &str) -> Result<String, CoreError> {
     Ok(normalized)
 }
 
-/// Validates a single segment of a relative vault path against traversal, hidden prefixes,
-/// control bytes, and cross-platform unsafe filename characters.
-fn validate_relative_segment(segment: &str) -> Result<(), CoreError> {
-    if segment == INTERNAL_METADATA_DIRECTORY
-        || !stratomicon_library::is_valid_relative_path_segment(segment)
-    {
-        return Err(CoreError::InvalidRelativeNomPath);
-    }
-
-    Ok(())
+/// Returns true when `segment` is a valid non-hidden relative vault path segment.
+fn is_valid_relative_segment(segment: &str) -> bool {
+    segment != INTERNAL_METADATA_DIRECTORY
+        && stratomicon_library::is_valid_relative_path_segment(segment)
 }
 
 /// Validates a single non-empty path segment against traversal, control characters, and `BiDi` overrides.
@@ -688,6 +650,8 @@ mod tests {
                 "item-1",
             ),
             ("  notes//daily.nom  ", "notes/daily.nom", "daily"),
+            ("notes/UPPER.NOM", "notes/UPPER.NOM", "UPPER"),
+            ("Mixed.Nom", "Mixed.Nom", "Mixed"),
         ];
         for (input, expected, expected_title) in valid_cases {
             let parsed = RelativeNomPath::parse(input);

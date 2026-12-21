@@ -12,7 +12,8 @@ use crate::model::{
     BlockRefBound, BlocksMode, FieldRule, RulesetOrigin, UnknownMemberPolicy, WildcardFieldRule,
 };
 use crate::registry::{
-    BlockRule, CompiledRulesetMeta, EntityRule, SubBlockRule, SubBlockRuleParts,
+    BlockRule, CompiledRulesetMeta, EntityRule, SubBlockContainerParts, SubBlockRule,
+    SubBlockRuleParts,
 };
 
 /// Bitflag indicating `description` was encountered in a `ruleset` header.
@@ -121,6 +122,8 @@ pub(super) struct EntityBlockFields<'a> {
     pub(super) allow_blocks: Vec<BlockRefBound>,
     /// Declared Top-Level Block openness mode (`open` or `closed`).
     pub(super) blocks_mode: Option<BlocksMode>,
+    /// Total encountered `allow_block` fields (valid or invalid) for `MAX_SUB_BLOCK_REFS_PER_RULE`.
+    pub(super) encountered_allow_blocks: usize,
     /// Optional tightened live block count limit.
     pub(super) max_blocks: Option<usize>,
     /// Borrowed deduplication set for `allow_block` directives.
@@ -196,6 +199,8 @@ impl RuleCommonFields {
 pub(super) struct RuleFieldContainer<'a> {
     /// Optional wildcard `any_field` rule.
     pub(super) any_field: Option<WildcardFieldRule>,
+    /// Total encountered `field` Sub-Blocks (valid or invalid) for `MAX_FIELDS_PER_RULE`.
+    pub(super) encountered_fields: usize,
     /// Named `field` rules in declaration order.
     pub(super) fields: Vec<FieldRule>,
     /// True once an `any_field` sub-block has been seen.
@@ -217,6 +222,8 @@ pub(super) struct RulesetContext<'a> {
 /// Shared sub-block containment fields (`sub_blocks`, `sub_block`, `unknown_sub_blocks`).
 #[derive(Default)]
 pub(super) struct SubBlockContainerFields<'a> {
+    /// Total encountered `sub_block` fields (valid or invalid) for `MAX_SUB_BLOCK_REFS_PER_RULE`.
+    pub(super) encountered_refs: usize,
     /// Borrowed deduplication set for `sub_block` directives.
     pub(super) seen_refs: BTreeSet<&'a str>,
     /// Explicit `sub_block` references in declaration order.
@@ -234,9 +241,9 @@ impl SubBlockContainerFields<'_> {
         entity_id: &str,
         rule_id: &str,
         sink: &mut ErrorSink,
-    ) -> (BlocksMode, Vec<BlockRefBound>, UnknownMemberPolicy) {
-        let effective_mode = self.sub_blocks_mode.unwrap_or(BlocksMode::Closed);
-        if effective_mode == BlocksMode::Closed {
+    ) -> SubBlockContainerParts {
+        let mode = self.sub_blocks_mode.unwrap_or(BlocksMode::Closed);
+        if mode == BlocksMode::Closed {
             if let Some((_, policy_span)) = self.unknown_sub_blocks {
                 push_constraint_error(
                     sink,
@@ -247,9 +254,13 @@ impl SubBlockContainerFields<'_> {
                 );
             }
         }
-        let policy = self
+        let unknown_policy = self
             .unknown_sub_blocks
             .map_or(UnknownMemberPolicy::Preserve, |(value, _)| value);
-        (effective_mode, self.sub_block_refs, policy)
+        SubBlockContainerParts {
+            mode,
+            refs: self.sub_block_refs,
+            unknown_policy,
+        }
     }
 }

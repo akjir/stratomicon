@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Structured diagnostic logging domain types and bounded daily file persistence.
+//! Structured diagnostic logging domain types, secret sanitizer, daily file I/O, and bounded store.
 
+mod files;
+mod sanitize;
 mod store;
 mod types;
 

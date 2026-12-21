@@ -18,13 +18,13 @@ use stratomicon_ruleset::{
 };
 
 use crate::error::CoreError;
+use crate::fs_util::{read_regular_file_bounded_utf8, write_utf8_atomically};
 use crate::nom::{format_blocking_validation_detail, EntitySummary, IndexStats};
 use crate::runtime::{
-    RelativeFolderPath, RelativeNomPath, EXTERNAL_PLUGINS_SUBDIRECTORY,
-    INTERNAL_METADATA_DIRECTORY, NOM_EXTENSION,
+    strip_nom_extension, RelativeFolderPath, RelativeNomPath, EXTERNAL_PLUGINS_SUBDIRECTORY,
+    INTERNAL_METADATA_DIRECTORY,
 };
 use crate::storage::files::VaultFileEntry;
-use crate::storage::fs_util::{read_regular_file_bounded_utf8, write_utf8_atomically};
 
 /// Maximum number of non-hidden directories scanned inside a single vault.
 pub(super) const MAX_VAULT_FOLDERS: usize = 5_000;
@@ -300,7 +300,7 @@ fn scan_dir_for_any_nom(directory: &Path, pending: &mut Vec<PathBuf>) -> Result<
         }
         if file_type.is_dir() {
             pending.push(entry.path());
-        } else if file_type.is_file() && name_str.ends_with(NOM_EXTENSION) {
+        } else if file_type.is_file() && strip_nom_extension(name_str).is_some() {
             return Ok(true);
         }
     }

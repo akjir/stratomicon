@@ -287,6 +287,12 @@ impl VaultService {
         }
         let relative_path = self.require_relative_path(entity_id)?;
         let absolute_path = self.resolve_contained_nom_file(&relative_path)?;
+        let existing_raw = read_bounded_nom_file(&absolute_path)?;
+        if let Ok(existing_file) = parse_nom_base_str(&existing_raw) {
+            if existing_file.entity.directive != parsed.entity.directive {
+                return Err(CoreError::EntityDirectiveMismatch);
+            }
+        }
         let output_source = format_nom_base_source(raw_source, indent_width)?;
         let final_file = if output_source == raw_source {
             parsed

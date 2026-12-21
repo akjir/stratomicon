@@ -1,27 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Sync-aware `STRAT-CONFIG 0.8.0` AST mutations, plugin quota enforcement, and sub-block builders.
+//! Sync-aware `STRAT-CONFIG 0.8.0` generic AST scope, option, timestamp, and duplicate-folding mutations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use stratomicon_library::nom_base::{
-    serialize_nom_base, ArgumentToken, BlockMember, BlockNode, EntityNode, FieldNode, FileNode,
-    NOM_BASE_VERSION,
-};
+use stratomicon_library::nom_base::{BlockMember, BlockNode, FieldNode};
 use stratomicon_library::{generate_unique_block_id, NomUtcTimestamp};
-use stratomicon_plugin::PluginPermission;
 
 use crate::error::CoreError;
 
-use super::codec::{compare_duplicate_scope_blocks, map_nom_base_error, StoredConfigFile};
+use super::builders::{
+    build_handler_sub_block, build_plugin_policies_children, build_vault_registry_children,
+    enforce_plugin_byte_quota, option_into_field, option_to_field,
+};
+use super::codec::{compare_duplicate_scope_blocks, StoredConfigFile};
 use super::types::{
-    ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord, MAX_CONFIG_SCOPES,
+    ConfigScope, ConfigValue, StoredPluginPolicy, StoredVaultRecord, MAX_CONFIG_SCOPES,
 };
 use super::validation::{
-    ensure_tier_allows_directive, ensure_tier_allows_option, is_valid_config_key,
-    scope_to_directive, split_file_handler_value, validate_config_bounds, validate_option_entry,
-    MAX_BLOCKS_PER_PLUGIN, MAX_PLUGIN_CONFIG_BYTES,
+    ensure_tier_allows_directive, ensure_tier_allows_option, is_valid_file_handling_key,
+    is_valid_option_key_for_directive, scope_to_directive, split_file_handler_value,
+    validate_config_bounds, validate_option_entry,
 };
 
 impl StoredConfigFile {
@@ -37,7 +37,8 @@ impl StoredConfigFile {
         Ok(())
     }
 
-    /// Removes a single flat option from `scope`, pruning empty blocks and updating timestamps (`NOM-SYNC-005`).
+    /// Removes a single option (or `handler <ext>` sub-block in `file-handling`) from `scope`,
+    /// pruning empty blocks and updating timestamps (`NOM-SYNC-005`).
     ///
     /// # Errors
     ///
@@ -49,7 +50,7 @@ impl StoredConfigFile {
         now: NomUtcTimestamp,
     ) -> Result<bool, CoreError> {
         let directive = scope_to_directive(scope)?;
-        if !is_valid_config_key(key) {
+        if !is_valid_option_key_for_directive(&directive, key) {
             return Err(CoreError::ConfigInvalidKey);
         }
         self.consolidate_duplicate_scope(&directive, now)?;
@@ -58,9 +59,21 @@ impl StoredConfigFile {
             return Ok(false);
         };
         let previous_len = self.file_node.entity.blocks[index].children.len();
-        self.file_node.entity.blocks[index]
-            .children
-            .retain(|member| !matches!(member, BlockMember::Field(field) if field.name == key));
+        if directive == "file-handling" {
+            self.file_node.entity.blocks[index]
+                .children
+                .retain(|member| {
+                    !matches!(
+                        member,
+                        BlockMember::SubBlock(sub_block)
+                            if sub_block.directive == "handler" && sub_block.id == key
+                    )
+                });
+        } else {
+            self.file_node.entity.blocks[index]
+                .children
+                .retain(|member| !matches!(member, BlockMember::Field(field) if field.name == key));
+        }
         if self.file_node.entity.blocks[index].children.len() == previous_len {
             return Ok(false);
         }
@@ -147,6 +160,9 @@ impl StoredConfigFile {
         now: NomUtcTimestamp,
     ) -> Result<(), CoreError> {
         ensure_tier_allows_directive(self.tier, "file-handling")?;
+        if !is_valid_file_handling_key(extension_key) {
+            return Err(CoreError::ConfigInvalidKey);
+        }
         self.consolidate_duplicate_scope("file-handling", now)?;
 
         let Some((action, plugin_id)) = override_spec else {
@@ -242,27 +258,8 @@ impl StoredConfigFile {
         ensure_tier_allows_directive(self.tier, "plugins")?;
         self.consolidate_duplicate_scope("plugins", now)?;
 
-        let mut children = Vec::with_capacity(2 + policies.len());
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::BareWord(allow_external.to_string())],
-            name: "allow_external".to_owned(),
-            span: None,
-        }));
-        if self.tier == ConfigTier::Device {
-            children.push(BlockMember::Field(FieldNode {
-                argument_spans: Vec::new(),
-                arguments: vec![ArgumentToken::BareWord(wasm_enabled.to_string())],
-                name: "wasm_enabled".to_owned(),
-                span: None,
-            }));
-        }
-        for (plugin_id, policy) in policies {
-            if let Some(sub_block) = build_plugin_policy_sub_block(plugin_id, policy) {
-                children.push(BlockMember::SubBlock(sub_block));
-            }
-        }
-
+        let children =
+            build_plugin_policies_children(self.tier, allow_external, wasm_enabled, policies);
         self.replace_block_children_exact("plugins", children, now)?;
         validate_config_bounds(&self.file_node)
     }
@@ -289,32 +286,7 @@ impl StoredConfigFile {
             return Ok(());
         }
 
-        let mut children = Vec::with_capacity(vaults.len() + 1);
-        if let Some(active) = active_id {
-            if vaults.iter().any(|entry| entry.id == active) {
-                children.push(BlockMember::Field(FieldNode {
-                    argument_spans: Vec::new(),
-                    arguments: vec![ArgumentToken::BareWord(active.to_owned())],
-                    name: "active_id".to_owned(),
-                    span: None,
-                }));
-            }
-        }
-        for entry in vaults {
-            children.push(BlockMember::SubBlock(BlockNode {
-                children: vec![BlockMember::Field(FieldNode {
-                    argument_spans: Vec::new(),
-                    arguments: vec![ArgumentToken::QuotedString(entry.path.clone())],
-                    name: "path".to_owned(),
-                    span: None,
-                })],
-                directive: "vault".to_owned(),
-                id: entry.id.clone(),
-                modified: None,
-                span: None,
-            }));
-        }
-
+        let children = build_vault_registry_children(vaults, active_id);
         self.replace_block_children_exact("vaults", children, now)?;
         validate_config_bounds(&self.file_node)
     }
@@ -541,74 +513,6 @@ fn advance_block_modified(block: &mut BlockNode, now: NomUtcTimestamp) -> Result
     Ok(())
 }
 
-/// Appends deduplicated desktop host permission approval fields onto `children`.
-fn append_host_permission_fields(policy: &StoredPluginPolicy, children: &mut Vec<BlockMember>) {
-    let mut unique_tokens = BTreeSet::new();
-    for token in &policy.approved_permissions {
-        if PluginPermission::from_str_name(token).is_some_and(PluginPermission::is_host_privileged)
-        {
-            unique_tokens.insert(token.clone());
-        }
-    }
-    if unique_tokens.is_empty() {
-        return;
-    }
-    children.push(BlockMember::Field(FieldNode {
-        argument_spans: Vec::new(),
-        arguments: unique_tokens
-            .into_iter()
-            .map(ArgumentToken::BareWord)
-            .collect(),
-        name: "approved_permissions".to_owned(),
-        span: None,
-    }));
-    if let Some(approved_at) = policy.permissions_approved_at {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
-            name: "permissions_approved_at".to_owned(),
-            span: None,
-        }));
-    }
-    if let Some(ref digest) = policy.permissions_sha256 {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::QuotedString(digest.clone())],
-            name: "permissions_sha256".to_owned(),
-            span: None,
-        }));
-    }
-}
-
-/// Appends WASM approval fields onto `children` when `policy.wasm_approved` is enabled.
-fn append_wasm_approval_fields(policy: &StoredPluginPolicy, children: &mut Vec<BlockMember>) {
-    if !policy.wasm_approved {
-        return;
-    }
-    children.push(BlockMember::Field(FieldNode {
-        argument_spans: Vec::new(),
-        arguments: vec![ArgumentToken::BareWord("true".to_owned())],
-        name: "wasm_approved".to_owned(),
-        span: None,
-    }));
-    if let Some(approved_at) = policy.wasm_approved_at {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::BareWord(approved_at.format_rfc3339_utc())],
-            name: "wasm_approved_at".to_owned(),
-            span: None,
-        }));
-    }
-    if let Some(ref digest) = policy.wasm_sha256 {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::QuotedString(digest.clone())],
-            name: "wasm_sha256".to_owned(),
-            span: None,
-        }));
-    }
-}
-
 /// Overlays one [`BlockMember`] into `slots` using `O(log N)` map lookups by field name or sub-block ID.
 fn apply_overlay_member(
     member: &BlockMember,
@@ -635,159 +539,6 @@ fn apply_overlay_member(
             slots.push(Some(BlockMember::SubBlock(sub_block.clone())));
         }
     }
-}
-
-/// Builds a canonical `handler <ext> { action ...; [plugin_id ...] }` Nested Sub-Block.
-fn build_handler_sub_block(
-    extension_key: &str,
-    action: &str,
-    plugin_id: Option<&str>,
-) -> BlockNode {
-    let mut children = vec![BlockMember::Field(FieldNode {
-        argument_spans: Vec::new(),
-        arguments: vec![ArgumentToken::BareWord(action.to_owned())],
-        name: "action".to_owned(),
-        span: None,
-    })];
-    if let Some(id) = plugin_id {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::BareWord(id.to_owned())],
-            name: "plugin_id".to_owned(),
-            span: None,
-        }));
-    }
-    BlockNode {
-        children,
-        directive: "handler".to_owned(),
-        id: extension_key.to_owned(),
-        modified: None,
-        span: None,
-    }
-}
-
-/// Builds a canonical `plugin <plugin_id> { ... }` Nested Sub-Block when non-default policy exists.
-fn build_plugin_policy_sub_block(
-    plugin_id: &str,
-    policy: &StoredPluginPolicy,
-) -> Option<BlockNode> {
-    let is_disabled = policy.enabled == Some(false);
-    let has_host_approvals = !policy.approved_permissions.is_empty();
-    if !is_disabled && !policy.wasm_approved && !has_host_approvals {
-        return None;
-    }
-    let mut children = Vec::with_capacity(7);
-    if has_host_approvals {
-        append_host_permission_fields(policy, &mut children);
-    }
-    if let Some(enabled) = policy.enabled {
-        children.push(BlockMember::Field(FieldNode {
-            argument_spans: Vec::new(),
-            arguments: vec![ArgumentToken::BareWord(enabled.to_string())],
-            name: "enabled".to_owned(),
-            span: None,
-        }));
-    }
-    append_wasm_approval_fields(policy, &mut children);
-    if children.is_empty() {
-        return None;
-    }
-    Some(BlockNode {
-        children,
-        directive: "plugin".to_owned(),
-        id: plugin_id.to_owned(),
-        modified: None,
-        span: None,
-    })
-}
-
-/// Enforces `MAX_PLUGIN_CONFIG_BYTES` across all `<plugin_id>_*` blocks owned by one External plugin.
-fn enforce_plugin_byte_quota(file_node: &FileNode, plugin_id: &str) -> Result<(), CoreError> {
-    let prefix = format!("{plugin_id}_");
-    let mut owned_blocks = Vec::new();
-    for block in &file_node.entity.blocks {
-        if block.directive.starts_with(&prefix) {
-            owned_blocks.push(block.clone());
-        }
-    }
-    if owned_blocks.len() > MAX_BLOCKS_PER_PLUGIN {
-        return Err(CoreError::ConfigMaxScopesExceeded {
-            max_scopes: MAX_BLOCKS_PER_PLUGIN,
-        });
-    }
-    if owned_blocks.is_empty() {
-        return Ok(());
-    }
-    let probe = FileNode {
-        deleted: Vec::new(),
-        entity: EntityNode {
-            blocks: owned_blocks,
-            directive: "config".to_owned(),
-            fields: Vec::new(),
-            id: file_node.entity.id.clone(),
-            modified: file_node.entity.modified,
-            span: None,
-        },
-        nom_version: NOM_BASE_VERSION.to_owned(),
-    };
-    let serialized = serialize_nom_base(&probe).map_err(map_nom_base_error)?;
-    let header_overhead = serialized
-        .find('\n')
-        .map_or(0, |first_newline| first_newline + 2);
-    let owned_bytes = serialized.len().saturating_sub(header_overhead);
-    if owned_bytes > MAX_PLUGIN_CONFIG_BYTES {
-        return Err(CoreError::ConfigValueTooLarge {
-            length: owned_bytes,
-            max_length: MAX_PLUGIN_CONFIG_BYTES,
-        });
-    }
-    Ok(())
-}
-
-/// Returns true when `(scope, key)` encodes an enum stored as a `BareWord` in `STRAT-CONFIG 0.8.0`.
-fn is_bare_enum_core_field(scope: &ConfigScope, key: &str) -> bool {
-    matches!(
-        (scope, key),
-        (ConfigScope::Module(module), "window_frame") if module == "app"
-    ) || matches!(
-        (scope, key),
-        (ConfigScope::Module(module), "theme") if module == "global"
-    ) || matches!(
-        (scope, key),
-        (ConfigScope::Module(module), "level") if module == "logging"
-    )
-}
-
-/// Converts an owned [`ConfigValue`] into a `NOM Base 1.0.0` [`FieldNode`], returning `None` for empty lists.
-fn option_into_field(scope: &ConfigScope, key: &str, value: ConfigValue) -> Option<FieldNode> {
-    let arguments = match value {
-        ConfigValue::Bool(flag) => vec![ArgumentToken::BareWord(flag.to_string())],
-        ConfigValue::Integer(number) => vec![ArgumentToken::BareWord(number.to_string())],
-        ConfigValue::String(text) => {
-            if is_bare_enum_core_field(scope, key) {
-                vec![ArgumentToken::BareWord(text)]
-            } else {
-                vec![ArgumentToken::QuotedString(text)]
-            }
-        }
-        ConfigValue::StringList(items) => {
-            if items.is_empty() {
-                return None;
-            }
-            items.into_iter().map(ArgumentToken::QuotedString).collect()
-        }
-    };
-    Some(FieldNode {
-        argument_spans: Vec::new(),
-        arguments,
-        name: key.to_owned(),
-        span: None,
-    })
-}
-
-/// Converts a borrowed [`ConfigValue`] into a `NOM Base 1.0.0` [`FieldNode`], returning `None` for empty lists.
-fn option_to_field(scope: &ConfigScope, key: &str, value: &ConfigValue) -> Option<FieldNode> {
-    option_into_field(scope, key, value.clone())
 }
 
 /// Overlays `source` members onto `target` by field name / sub-block ID for duplicate scope folding.
@@ -872,7 +623,8 @@ fn sort_block_members_canonical(block: &mut BlockNode) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::MAX_CONFIG_STRING_BYTES;
+    use super::super::types::{ConfigTier, MAX_CONFIG_STRING_BYTES};
+    use super::super::validation::MAX_PLUGIN_CONFIG_BYTES;
     use super::*;
 
     #[test]
@@ -930,16 +682,55 @@ mod tests {
         let now = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid timestamp");
         let mut stored = StoredConfigFile::new_minimal(ConfigTier::Device, now);
         let server_scope = ConfigScope::module("server").expect("server");
-        assert!(matches!(
-            stored.set_option(
-                &server_scope,
-                "bind_address",
-                ConfigValue::String("0.0.0.0:3847".to_owned()),
+        for bad_address in ["0.0.0.0:3847", "127.0.0.1:0", "localhost:0", "[::1]:00"] {
+            assert!(matches!(
+                stored.set_option(
+                    &server_scope,
+                    "bind_address",
+                    ConfigValue::String(bad_address.to_owned()),
+                    false,
+                    now
+                ),
+                Err(CoreError::ConfigInvalidValue { .. })
+            ));
+        }
+
+        let editor_scope = ConfigScope::module("editor").expect("editor");
+        for bad_tab in [0_i64, -2, 9] {
+            assert!(matches!(
+                stored.set_option(
+                    &editor_scope,
+                    "tab_width",
+                    ConfigValue::Integer(bad_tab),
+                    false,
+                    now
+                ),
+                Err(CoreError::ConfigInvalidValue { .. })
+            ));
+        }
+
+        let global_scope = ConfigScope::module("global").expect("global");
+        for bad_lang in ["", "e", "en; rm -rf /", "en US"] {
+            assert!(matches!(
+                stored.set_option(
+                    &global_scope,
+                    "language",
+                    ConfigValue::String(bad_lang.to_owned()),
+                    false,
+                    now
+                ),
+                Err(CoreError::ConfigInvalidValue { .. })
+            ));
+        }
+        stored
+            .set_option(
+                &global_scope,
+                "language",
+                ConfigValue::String("en-US".to_owned()),
                 false,
-                now
-            ),
-            Err(CoreError::ConfigInvalidValue { .. })
-        ));
+                now,
+            )
+            .expect("valid BCP-47 language must succeed");
 
         let external_scope = ConfigScope::plugin("sample").expect("sample");
         let big = "a".repeat(MAX_CONFIG_STRING_BYTES);
@@ -1013,5 +804,110 @@ mod tests {
             .expect("removing present option must succeed"));
         let post_effective = consolidated.to_effective_document();
         assert_eq!(post_effective.get_i64(&editor_scope, "tab_width"), Some(6));
+    }
+
+    #[test]
+    fn file_handling_set_and_remove_support_numeric_extensions_and_raw_save_validates_core_options()
+    {
+        let now = NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid timestamp");
+        let mut stored = StoredConfigFile::new_minimal(ConfigTier::Device, now);
+        let fh_scope = ConfigScope::module("file-handling").expect("file-handling");
+        stored
+            .set_option(
+                &fh_scope,
+                "7z",
+                ConfigValue::String("external".to_owned()),
+                false,
+                now,
+            )
+            .expect("numeric extension 7z must be writable via set_option");
+        stored
+            .set_option(
+                &fh_scope,
+                "3gp",
+                ConfigValue::String("none".to_owned()),
+                false,
+                now,
+            )
+            .expect("numeric extension 3gp must be writable via set_option");
+        assert_eq!(
+            stored.to_effective_document().get_str(&fh_scope, "7z"),
+            Some("external")
+        );
+        assert!(stored
+            .remove_option(&fh_scope, "7z", now)
+            .expect("remove_option must remove file-handling handler 7z"));
+        assert_eq!(
+            stored.to_effective_document().get_str(&fh_scope, "7z"),
+            None
+        );
+        assert_eq!(
+            stored.to_effective_document().get_str(&fh_scope, "3gp"),
+            Some("none")
+        );
+
+        let invalid_raws = [
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-05T12:10:00Z {\n",
+                "    config_spec 0.8.0\n",
+                "    tier device\n\n",
+                "    server 3xN9rT 2026-12-05T12:00:00Z {\n",
+                "        bind_address \"0.0.0.0:3847\"\n",
+                "    }\n",
+                "}\n",
+            ),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-05T12:10:00Z {\n",
+                "    config_spec 0.8.0\n",
+                "    tier device\n\n",
+                "    server 3xN9rT 2026-12-05T12:00:00Z {\n",
+                "        bind_address \"127.0.0.1:0\"\n",
+                "    }\n",
+                "}\n",
+            ),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-05T12:10:00Z {\n",
+                "    config_spec 0.8.0\n",
+                "    tier device\n\n",
+                "    sync 3xN9rT 2026-12-05T12:00:00Z {\n",
+                "        tombstone_retention_days -5\n",
+                "    }\n",
+                "}\n",
+            ),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-05T12:10:00Z {\n",
+                "    config_spec 0.8.0\n",
+                "    tier device\n\n",
+                "    logging 3xN9rT 2026-12-05T12:00:00Z {\n",
+                "        level bogus\n",
+                "    }\n",
+                "}\n",
+            ),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-05T12:10:00Z {\n",
+                "    config_spec 0.8.0\n",
+                "    tier device\n\n",
+                "    plugins 3xN9rT 2026-12-05T12:00:00Z {\n",
+                "        plugin sample-ext {\n",
+                "            wasm_approved true\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+        ];
+        for raw in invalid_raws {
+            assert!(
+                matches!(
+                    StoredConfigFile::parse_strict_raw(raw, Some(ConfigTier::Device)),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "raw save must reject invalid Core config:\n{raw}"
+            );
+        }
     }
 }

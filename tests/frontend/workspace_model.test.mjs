@@ -26,11 +26,18 @@ import {
     openNewEmptyTab,
     parentFolderPath,
     removeEntityFromWorkspace,
+    removeVaultFileFromWorkspace,
     setActiveTabEditMode,
     setActiveTabRawMode,
     setFocusedPane,
     splitPaneWithTab,
 } from "../../plugins/core/app-base/ui/workspace_model.js";
+import {
+    normalizeVaultRelativePath,
+    uncollapseAncestorFolders,
+    validateVaultFileNameStem,
+    validateVaultFolderName,
+} from "../../plugins/core/app-base/ui/workspace_helpers.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     TASK_TEMPLATE_ENTITY_ID,
@@ -365,4 +372,40 @@ test("allocateUntitledEntityPath, parentFolderPath, and closeOtherTabs handle si
         "closeOtherTabs on left pane must preserve right split pane tabs"
     );
     assert.equal(closeOtherTabs(workspace, "missing-tab"), false);
+});
+
+test("removeVaultFileFromWorkspace closes matching vault file tabs across panes and shared path helpers normalize cleanly", () => {
+    const workspace = createTabWorkspace();
+    openEntityInWorkspace(workspace, WELCOME_ENTITY_ID);
+    const leftTabsBefore = getPaneTabs(workspace, "left");
+    assert.equal(leftTabsBefore.length, 1);
+
+    // Open a vault file in tab 2 on left and in a split right pane.
+    const openedLeft = openNewEmptyTab(workspace, "left");
+    assert.ok(openedLeft);
+    openedLeft.vaultFilePath = "scratch/notes.txt";
+    const split = splitPaneWithTab(workspace, "left", openedLeft.id);
+    assert.equal(split.opened, true);
+    assert.equal(workspace.split, true);
+
+    const removed = removeVaultFileFromWorkspace(workspace, "/scratch\\notes.txt/");
+    assert.equal(removed.removedAny, true);
+    assert.equal(removed.collapsedSplit, true);
+    assert.equal(workspace.split, false);
+    assert.equal(getPaneTabs(workspace, "left").length, 1);
+    assert.equal(getActiveTab(workspace, "left").entityId, WELCOME_ENTITY_ID);
+
+    // Shared path normalization, ancestor uncollapsing, and stem/folder validation helpers.
+    assert.equal(normalizeVaultRelativePath(" /projects\\\\sub/doc.nom/ "), "projects/sub/doc.nom");
+    assert.equal(normalizeVaultRelativePath(null), "");
+    const collapsed = new Set(["projects", "projects/sub", "other"]);
+    uncollapseAncestorFolders(collapsed, "projects/sub/doc.nom");
+    assert.deepEqual([...collapsed], ["other"]);
+    assert.equal(validateVaultFileNameStem("CON").valid, false);
+    assert.equal(validateVaultFileNameStem("CON").message, "File name uses a reserved system name.");
+    assert.equal(validateVaultFolderName("a/b").valid, false);
+    assert.equal(
+        validateVaultFolderName("a/b").message,
+        "Folder name contains invalid folder characters."
+    );
 });

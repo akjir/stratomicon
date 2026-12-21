@@ -18,18 +18,18 @@ pub(crate) async fn invoke_plugin_command(
     payload: Option<JsonValue>,
     state: State<'_, AppState>,
 ) -> Result<JsonValue, IpcError> {
-    let app_state = state.inner().clone();
     let request_payload = payload.unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .invoke_plugin_command(&plugin_id, &command, &request_payload)
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled invoke_plugin_command IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .invoke_plugin_command(&plugin_id, &command, &request_payload)
+        },
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled invoke_plugin_command IPC request.");
-    Ok(response)
 }
 
 /// Handles the `list_plugins` IPC command.
@@ -37,14 +37,13 @@ pub(crate) async fn invoke_plugin_command(
 pub(crate) async fn list_plugins(
     state: State<'_, AppState>,
 ) -> Result<Vec<PluginDescriptorDto>, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state.core().list_plugins().map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled list_plugins IPC request.",
+        |app_state| app_state.core().list_plugins(),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled list_plugins IPC request.");
-    Ok(response)
 }
 
 /// Handles the `set_allow_external_plugins` IPC command.
@@ -53,13 +52,13 @@ pub(crate) async fn set_allow_external_plugins(
     allowed: bool,
     state: State<'_, AppState>,
 ) -> Result<Vec<PluginDescriptorDto>, IpcError> {
-    let app_state = state.inner().clone();
-    let response =
-        tauri::async_runtime::spawn_blocking(move || app_state.set_allow_external_plugins(allowed))
-            .await
-            .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled set_allow_external_plugins IPC request.");
-    Ok(response)
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled set_allow_external_plugins IPC request.",
+        move |app_state| app_state.set_allow_external_plugins(allowed),
+    )
+    .await
 }
 
 /// Handles the `set_global_wasm_enabled` IPC command.
@@ -68,17 +67,13 @@ pub(crate) async fn set_global_wasm_enabled(
     enabled: bool,
     state: State<'_, AppState>,
 ) -> Result<Vec<PluginDescriptorDto>, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .set_global_wasm_enabled(enabled)
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled set_global_wasm_enabled IPC request.",
+        move |app_state| app_state.core().set_global_wasm_enabled(enabled),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled set_global_wasm_enabled IPC request.");
-    Ok(response)
 }
 
 /// Handles the `set_plugin_enabled` IPC command.
@@ -88,14 +83,13 @@ pub(crate) async fn set_plugin_enabled(
     enabled: bool,
     state: State<'_, AppState>,
 ) -> Result<PluginDescriptorDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state.set_plugin_enabled(&plugin_id, enabled)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled set_plugin_enabled IPC request.",
+        move |app_state| app_state.set_plugin_enabled(&plugin_id, enabled),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled set_plugin_enabled IPC request.");
-    Ok(response)
 }
 
 /// Handles the `set_plugin_host_permissions` IPC command.
@@ -105,14 +99,13 @@ pub(crate) async fn set_plugin_host_permissions(
     permissions: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<PluginDescriptorDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state.set_plugin_host_permissions(&plugin_id, &permissions)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled set_plugin_host_permissions IPC request.",
+        move |app_state| app_state.set_plugin_host_permissions(&plugin_id, &permissions),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled set_plugin_host_permissions IPC request.");
-    Ok(response)
 }
 
 /// Handles the `set_plugin_wasm_approval` IPC command.
@@ -122,15 +115,15 @@ pub(crate) async fn set_plugin_wasm_approval(
     approved: bool,
     state: State<'_, AppState>,
 ) -> Result<PluginDescriptorDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .set_plugin_wasm_approval(&plugin_id, approved)
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled set_plugin_wasm_approval IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .set_plugin_wasm_approval(&plugin_id, approved)
+        },
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled set_plugin_wasm_approval IPC request.");
-    Ok(response)
 }

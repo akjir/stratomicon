@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 
@@ -15,6 +16,7 @@ use stratomicon_core::{
     CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, CONFIG_FILE_NAME,
 };
 use stratomicon_library::{is_forbidden_control_or_bidi, is_truthy_env_flag};
+use stratomicon_protocol::CoreEventDto;
 use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -49,6 +51,9 @@ const DISABLE_APP_PLUGINS_ENV_VAR: &str = "STRATOMICON_DISABLE_APP_PLUGINS";
 /// Canonical XDG and local application directory name used by installed desktop release builds.
 const RELEASE_STORAGE_DIRECTORY_NAME: &str = "stratomicon";
 
+/// Synthetic resync reason emitted when the bounded Tauri IPC event bridge drops events on bursts.
+const STREAM_LAGGED_RESYNC_REASON: &str = "stream_lagged";
+
 /// Origin of the on-disk directory used to load and verify bundled Core plugins.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum CorePluginsSource {
@@ -68,6 +73,65 @@ impl CorePluginsSource {
             Self::ExternalDirectory(path) => path.as_path(),
             Self::MaterializedBundle { directory, .. } => directory.as_path(),
         }
+    }
+}
+
+/// Lock-free lag tracker signaling overflow in the bounded Tauri IPC event bridge.
+struct EventBridgeLagState {
+    lagged: AtomicBool,
+    latest_sequence: AtomicU64,
+    latest_vault_epoch: AtomicU64,
+}
+
+impl EventBridgeLagState {
+    /// Creates an idle event bridge lag tracker.
+    const fn new() -> Self {
+        Self {
+            lagged: AtomicBool::new(false),
+            latest_sequence: AtomicU64::new(0),
+            latest_vault_epoch: AtomicU64::new(0),
+        }
+    }
+
+    /// Builds a synthetic `resync_required` (`reason: "stream_lagged"`) envelope at the latest cursor.
+    fn build_resync_envelope(
+        &self,
+        last_sequence: u64,
+        last_vault_epoch: u64,
+    ) -> CoreEventEnvelopeDto {
+        let seq = self
+            .latest_sequence
+            .load(Ordering::Acquire)
+            .max(last_sequence);
+        let vault_epoch = self
+            .latest_vault_epoch
+            .load(Ordering::Acquire)
+            .max(last_vault_epoch);
+        CoreEventEnvelopeDto {
+            event: CoreEventDto::ResyncRequired {
+                reason: STREAM_LAGGED_RESYNC_REASON.to_owned(),
+            },
+            seq,
+            source: "core",
+            vault_epoch,
+        }
+    }
+
+    /// Flags that at least one domain event was dropped because the bounded bridge channel was full.
+    fn mark_lagged(&self) {
+        self.lagged.store(true, Ordering::Release);
+    }
+
+    /// Records the latest observed event sequence and vault epoch monotonically.
+    fn record_cursor(&self, sequence: u64, vault_epoch: u64) {
+        self.latest_sequence.fetch_max(sequence, Ordering::AcqRel);
+        self.latest_vault_epoch
+            .fetch_max(vault_epoch, Ordering::AcqRel);
+    }
+
+    /// Atomically consumes and clears the lag flag, returning true when a synthetic resync is required.
+    fn take_lagged(&self) -> bool {
+        self.lagged.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -97,18 +161,30 @@ pub(crate) fn initialize_config(app_handle: &AppHandle) {
     commands::platform_window::apply_configured_window_frame(app_handle, state.inner());
 }
 
-/// Subscribes to `CoreApi`'s event bus and forwards committed domain events asynchronously to the webview.
+/// Subscribes to `CoreApi`'s event bus and forwards committed domain events asynchronously to the
+/// webview, emitting synthetic `resync_required` (`"stream_lagged"`) on channel overflow and
+/// syncing desktop `app.window_frame` native decorations on `config_changed` events.
 pub(crate) fn initialize_core_event_bridge(app_handle: &AppHandle) {
     let state = app_handle.state::<AppState>();
     let emitter = app_handle.clone();
     let (sender, receiver) = mpsc::sync_channel::<CoreEventEnvelopeDto>(CORE_EVENT_BRIDGE_CAPACITY);
+    let lag_state = Arc::new(EventBridgeLagState::new());
+    let worker_lag_state = Arc::clone(&lag_state);
 
     if let Err(error) = thread::Builder::new()
         .name("stratomicon-event-bridge".to_owned())
         .spawn(move || {
-            while let Ok(envelope) = receiver.recv() {
+            run_core_event_bridge_loop(&receiver, &worker_lag_state, |envelope| {
+                #[cfg(not(target_os = "android"))]
+                if should_sync_window_frame_for_event(&envelope.event) {
+                    let app_state = emitter.state::<AppState>();
+                    commands::platform_window::apply_configured_window_frame(
+                        &emitter,
+                        app_state.inner(),
+                    );
+                }
                 let _ = emitter.emit(CORE_EVENT_IPC_CHANNEL, envelope);
-            }
+            });
         })
     {
         let sanitized_error = sanitize_stderr_text(&error.to_string());
@@ -119,8 +195,7 @@ pub(crate) fn initialize_core_event_bridge(app_handle: &AppHandle) {
     }
 
     let callback = Arc::new(move |envelope: &CoreEventEnvelope| {
-        let dto = CoreEventEnvelopeDto::from(envelope.clone());
-        let _ = sender.try_send(dto);
+        enqueue_bridge_event(&sender, &lag_state, envelope);
     });
     if let Err(error) = state.core().subscribe_events(callback) {
         let sanitized_error = sanitize_stderr_text(&error.to_string());
@@ -230,6 +305,38 @@ fn configure_runtime_context(
                 window.title.push_str(DEV_WINDOW_TITLE_SUFFIX);
             }
         }
+    }
+}
+
+/// Drains up to [`CORE_EVENT_BRIDGE_CAPACITY`] immediately buffered events without blocking.
+fn drain_ready_bridge_events<F>(
+    receiver: &Receiver<CoreEventEnvelopeDto>,
+    last_sequence: &mut u64,
+    last_vault_epoch: &mut u64,
+    emit_envelope: &mut F,
+) where
+    F: FnMut(CoreEventEnvelopeDto),
+{
+    for _ in 0..CORE_EVENT_BRIDGE_CAPACITY {
+        let Ok(envelope) = receiver.try_recv() else {
+            break;
+        };
+        *last_sequence = (*last_sequence).max(envelope.seq);
+        *last_vault_epoch = (*last_vault_epoch).max(envelope.vault_epoch);
+        emit_envelope(envelope);
+    }
+}
+
+/// Pushes one core event DTO onto the bounded bridge channel, flagging overflow on `Full`.
+fn enqueue_bridge_event(
+    sender: &SyncSender<CoreEventEnvelopeDto>,
+    lag_state: &EventBridgeLagState,
+    envelope: &CoreEventEnvelope,
+) {
+    lag_state.record_cursor(envelope.seq, envelope.vault_epoch);
+    let dto = CoreEventEnvelopeDto::from(envelope.clone());
+    if matches!(sender.try_send(dto), Err(TrySendError::Full(_))) {
+        lag_state.mark_lagged();
     }
 }
 
@@ -372,6 +479,36 @@ fn resolve_runtime_directories_override(
     }))
 }
 
+/// Drains committed core events from `receiver` and emits a synthetic `resync_required`
+/// (`reason: "stream_lagged"`) envelope whenever `lag_state` indicates channel overflow.
+fn run_core_event_bridge_loop<F>(
+    receiver: &Receiver<CoreEventEnvelopeDto>,
+    lag_state: &EventBridgeLagState,
+    mut emit_envelope: F,
+) where
+    F: FnMut(CoreEventEnvelopeDto),
+{
+    let mut last_sequence = 0_u64;
+    let mut last_vault_epoch = 0_u64;
+    while let Ok(first_envelope) = receiver.recv() {
+        last_sequence = last_sequence.max(first_envelope.seq);
+        last_vault_epoch = last_vault_epoch.max(first_envelope.vault_epoch);
+        emit_envelope(first_envelope);
+        drain_ready_bridge_events(
+            receiver,
+            &mut last_sequence,
+            &mut last_vault_epoch,
+            &mut emit_envelope,
+        );
+        if lag_state.take_lagged() {
+            let resync = lag_state.build_resync_envelope(last_sequence, last_vault_epoch);
+            last_sequence = last_sequence.max(resync.seq);
+            last_vault_epoch = last_vault_epoch.max(resync.vault_epoch);
+            emit_envelope(resync);
+        }
+    }
+}
+
 /// Validates an optional `STRATOMICON_DATA_DIR` override, requiring a clean absolute path without traversal.
 fn sanitize_data_dir_override(raw: Option<&str>) -> Option<PathBuf> {
     let value = raw?;
@@ -406,6 +543,23 @@ fn sanitize_stderr_text(raw: &str) -> String {
     sanitized
 }
 
+/// Returns true when a committed core event may have changed desktop `app.window_frame` decorations.
+#[cfg(any(test, not(target_os = "android")))]
+fn should_sync_window_frame_for_event(event: &CoreEventDto) -> bool {
+    match event {
+        CoreEventDto::ConfigChanged { keys, scope } => {
+            if keys.is_empty() {
+                return true;
+            }
+            (scope.kind == "module" || scope.kind == "section")
+                && scope.name == "app"
+                && keys.iter().any(|key| key == "window_frame")
+        }
+        CoreEventDto::ResyncRequired { .. } => true,
+        _ => false,
+    }
+}
+
 /// Returns true only for desktop debug builds permitted to load Core plugins directly from the workspace tree.
 const fn should_use_workspace_core_plugins(is_debug_build: bool, is_android: bool) -> bool {
     is_debug_build && !is_android
@@ -414,9 +568,102 @@ const fn should_use_workspace_core_plugins(is_debug_build: bool, is_android: boo
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
-    use stratomicon_core::RuntimeMode;
+    use stratomicon_core::{CoreEvent, MutationSource, RuntimeMode};
+    use stratomicon_protocol::ConfigScopeDto;
 
     use super::*;
+
+    #[test]
+    fn event_bridge_overflow_emits_synthetic_resync_required_after_draining() {
+        let (sender, receiver) = mpsc::sync_channel::<CoreEventEnvelopeDto>(2);
+        let lag_state = EventBridgeLagState::new();
+
+        for seq in 1_u64..=5_u64 {
+            let envelope = CoreEventEnvelope {
+                event: CoreEvent::PluginsChanged,
+                seq,
+                source: MutationSource::Api,
+                vault_epoch: 7,
+            };
+            enqueue_bridge_event(&sender, &lag_state, &envelope);
+        }
+        drop(sender);
+
+        let mut emitted = Vec::new();
+        run_core_event_bridge_loop(&receiver, &lag_state, |dto| emitted.push(dto));
+
+        assert_eq!(emitted.len(), 3, "2 buffered events + 1 synthetic resync");
+        assert_eq!(emitted[0].seq, 1);
+        assert_eq!(emitted[1].seq, 2);
+        assert_eq!(
+            emitted[2],
+            CoreEventEnvelopeDto {
+                event: CoreEventDto::ResyncRequired {
+                    reason: "stream_lagged".to_owned(),
+                },
+                seq: 5,
+                source: "core",
+                vault_epoch: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn window_frame_sync_triggers_for_app_window_frame_and_raw_config_save_only() {
+        assert!(should_sync_window_frame_for_event(
+            &CoreEventDto::ConfigChanged {
+                keys: vec!["window_frame".to_owned()],
+                scope: ConfigScopeDto {
+                    kind: "module".to_owned(),
+                    name: "app".to_owned(),
+                },
+            }
+        ));
+        assert!(should_sync_window_frame_for_event(
+            &CoreEventDto::ConfigChanged {
+                keys: vec!["window_frame".to_owned()],
+                scope: ConfigScopeDto {
+                    kind: "section".to_owned(),
+                    name: "app".to_owned(),
+                },
+            }
+        ));
+        assert!(should_sync_window_frame_for_event(
+            &CoreEventDto::ConfigChanged {
+                keys: Vec::new(),
+                scope: ConfigScopeDto {
+                    kind: "module".to_owned(),
+                    name: "global".to_owned(),
+                },
+            }
+        ));
+        assert!(should_sync_window_frame_for_event(
+            &CoreEventDto::ResyncRequired {
+                reason: "stream_lagged".to_owned(),
+            }
+        ));
+        assert!(!should_sync_window_frame_for_event(
+            &CoreEventDto::ConfigChanged {
+                keys: vec!["auto_start".to_owned()],
+                scope: ConfigScopeDto {
+                    kind: "module".to_owned(),
+                    name: "server".to_owned(),
+                },
+            }
+        ));
+        assert!(!should_sync_window_frame_for_event(
+            &CoreEventDto::ConfigChanged {
+                keys: vec!["window_frame".to_owned()],
+                scope: ConfigScopeDto {
+                    kind: "plugin".to_owned(),
+                    name: "app".to_owned(),
+                },
+            }
+        ));
+        assert!(!should_sync_window_frame_for_event(
+            &CoreEventDto::PluginsChanged
+        ));
+    }
 
     #[test]
     fn debug_log_value_matches_case_insensitively() {

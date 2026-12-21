@@ -285,3 +285,50 @@ test("window resize clamps wide panels to preserve minimum central viewport widt
         controller.dispose();
     }
 });
+
+test("panel resize registers passive pointermove and ignores unrelated pointercancel", () => {
+    const harness = createMockHarness({ containerWidth: 1344 });
+    const listenerRegistrations = [];
+    const origAdd = harness.documentObject.addEventListener.bind(harness.documentObject);
+    harness.documentObject.addEventListener = (type, handler, opts) => {
+        listenerRegistrations.push({ opts, type });
+        return origAdd(type, handler, opts);
+    };
+
+    const controller = createPanelResizeController({
+        documentObject: harness.documentObject,
+        elements: harness.elements,
+        globalObject: harness.globalObject,
+        isPanelOpen: () => true,
+    });
+
+    try {
+        harness.elements.leftPanelResizeHandle.dispatchEvent({
+            button: 0,
+            clientX: 300,
+            pointerId: 17,
+            type: "pointerdown",
+        });
+        const moveReg = listenerRegistrations.find((entry) => entry.type === "pointermove");
+        assert.equal(moveReg?.opts?.passive, true, "panel resize pointermove must be passive");
+
+        harness.documentObject.dispatchEvent({ clientX: 360, pointerId: 17, type: "pointermove" });
+        assert.equal(controller.getPanelWidth("left"), DEFAULT_LEFT_PANEL_WIDTH_PX + 60);
+
+        harness.documentObject.dispatchEvent({ pointerId: 99, type: "pointercancel" });
+        assert.equal(
+            controller.getPanelWidth("left"),
+            DEFAULT_LEFT_PANEL_WIDTH_PX + 60,
+            "unrelated pointercancel must not cancel active panel resize"
+        );
+
+        harness.documentObject.dispatchEvent({ pointerId: 17, type: "pointercancel" });
+        assert.equal(
+            controller.getPanelWidth("left"),
+            DEFAULT_LEFT_PANEL_WIDTH_PX,
+            "matching pointercancel must cancel and restore start width"
+        );
+    } finally {
+        controller.dispose();
+    }
+});

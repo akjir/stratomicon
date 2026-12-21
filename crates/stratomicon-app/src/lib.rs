@@ -23,12 +23,16 @@ use std::thread;
 use std::time::Duration;
 
 use stratomicon_core::RuntimeMode;
+use tauri::http::Method as HttpMethod;
 #[cfg(not(target_os = "android"))]
 use tauri::Emitter;
 use tauri::Manager;
 
 use crate::ipc::AppState;
-use crate::protocol::{build_plugin_protocol_http_response, PLUGIN_PROTOCOL_SCHEME};
+use crate::protocol::{
+    build_plugin_protocol_http_response, build_plugin_protocol_preflight_response,
+    PLUGIN_PROTOCOL_SCHEME,
+};
 
 pub use crate::error::IpcError;
 
@@ -77,13 +81,20 @@ pub fn try_run() -> Result<(), tauri::Error> {
         .register_asynchronous_uri_scheme_protocol(
             PLUGIN_PROTOCOL_SCHEME,
             |context, request, responder| {
-                let state = context.app_handle().state::<AppState>().inner().clone();
-                let uri_path = request.uri().path().to_owned();
+                let method = request.method().clone();
                 let origin_header = request
                     .headers()
                     .get("origin")
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
+                if method == HttpMethod::OPTIONS {
+                    responder.respond(build_plugin_protocol_preflight_response(
+                        origin_header.as_deref(),
+                    ));
+                    return;
+                }
+                let state = context.app_handle().state::<AppState>().inner().clone();
+                let uri_path = request.uri().path().to_owned();
                 let if_none_match = request
                     .headers()
                     .get("if-none-match")
@@ -97,6 +108,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
                 tauri::async_runtime::spawn_blocking(move || {
                     let response = build_plugin_protocol_http_response(
                         &state,
+                        &method,
                         &uri_path,
                         origin_header.as_deref(),
                         if_none_match.as_deref(),

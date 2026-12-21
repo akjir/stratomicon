@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Structural, path, handler, UI, and WebAssembly validation helpers for `plugin.nom` manifests.
+//! Structural, handler, UI, ruleset, and WebAssembly validation helpers for `plugin.nom` manifests.
 
 use std::collections::HashSet;
 
+use stratomicon_library::semver::is_valid_semver;
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, is_forbidden_control_or_bidi, is_valid_config_section_suffix,
+    is_valid_config_section_suffix,
     is_valid_custom_element_tag as library_is_valid_custom_element_tag, is_valid_entity_id,
-    is_valid_folder_name, is_valid_lowercase_identifier, is_valid_plugin_id,
-    PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS,
+    is_valid_lowercase_identifier, is_valid_plugin_id,
 };
 
 use crate::error::PluginError;
+use crate::manifest::paths;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec, WasmMode,
@@ -20,9 +21,8 @@ use crate::manifest::types::{
     MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
     MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
     MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
-    MAX_PLUGIN_ASSET_PATH_BYTES, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
+    PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
 };
-use crate::package::version::PluginVersion;
 
 impl PluginManifest {
     /// Validates all manifest fields, identifiers, relative paths, cross-field rules, and bounds.
@@ -34,12 +34,12 @@ impl PluginManifest {
         self.validate_inner(false)
     }
 
-    /// Validates all manifest fields when `version` was already verified by [`PluginVersion::parse`].
+    /// Validates all manifest fields when `version` was already verified during manifest parsing.
     pub(crate) fn validate_with_parsed_version(&self) -> Result<(), PluginError> {
         self.validate_inner(true)
     }
 
-    /// Shared structural and cross-field manifest validator with optional `PluginVersion` re-parse skip.
+    /// Shared structural and cross-field manifest validator with optional `SemVer` re-check skip.
     fn validate_inner(&self, version_already_parsed: bool) -> Result<(), PluginError> {
         if self.plugin_spec != PLUGIN_SPEC_VERSION {
             return Err(PluginError::UnsupportedPluginSpec { line: 1 });
@@ -51,7 +51,7 @@ impl PluginManifest {
             return Err(PluginError::InvalidIdentifier);
         }
         validate_display_text(&self.name, MAX_MANIFEST_NAME_SCALARS, "name")?;
-        if self.description.chars().count() > MAX_MANIFEST_DESCRIPTION_SCALARS {
+        if exceeds_scalar_limit(&self.description, MAX_MANIFEST_DESCRIPTION_SCALARS) {
             return Err(PluginError::ManifestLimitExceeded {
                 limit: MAX_MANIFEST_DESCRIPTION_SCALARS,
             });
@@ -59,8 +59,8 @@ impl PluginManifest {
         if self.version.trim().is_empty() {
             return Err(PluginError::ManifestMissingField { field: "version" });
         }
-        if !version_already_parsed {
-            let _ = PluginVersion::parse(&self.version)?;
+        if !version_already_parsed && !is_valid_semver(&self.version) {
+            return Err(PluginError::InvalidVersion);
         }
         validate_permissions_list(&self.permissions)?;
         if self.origin == PluginOrigin::External && self.uses_core_only_features() {
@@ -107,37 +107,10 @@ pub fn is_valid_plugin_identifier(candidate: &str) -> bool {
     is_valid_plugin_id(candidate)
 }
 
-/// Validates a strict relative path inside a plugin package (`STRAT-PLUGIN-007`).
-///
-/// Rejects empty strings, leading/trailing whitespace, leading `/`, `./`, or `\`, trailing `/`,
-/// backslashes, colons, `.` / `..` / hidden dot-segments, NUL/control/BiDi scalars, and paths
-/// longer than `MAX_PLUGIN_ASSET_PATH_BYTES` (`256` bytes).
-///
-/// # Errors
-///
-/// Returns [`PluginError::InvalidRelativePath`] on any path syntax or containment violation.
-pub fn normalize_plugin_relative_path(raw_path: &str) -> Result<String, PluginError> {
-    validate_plugin_relative_path(raw_path).map(str::to_owned)
-}
-
-/// Validates a manifest-declared runtime path (`ui.entry`, `ui.styles`, `wasm.path`, `ruleset_file.path`),
-/// rejecting excluded top-level development directories (`node_modules`, `target`, `tests`, `wasm`).
-///
-/// # Errors
-///
-/// Returns [`PluginError::InvalidRelativePath`] when path rules or dev-tree exclusions fail.
-pub fn validate_manifest_runtime_path(raw_path: &str) -> Result<String, PluginError> {
-    validate_manifest_runtime_path_str(raw_path).map(str::to_owned)
-}
-
-/// Validates a vault-relative `.nom` target path declared by a Core `vault_seed` block.
-///
-/// # Errors
-///
-/// Returns [`PluginError::InvalidRelativePath`] when length, containment, segment safety,
-/// reserved Windows device names, or `.nom` extension checks fail.
-pub fn validate_vault_seed_target_path(raw_path: &str) -> Result<String, PluginError> {
-    validate_vault_seed_target_path_str(raw_path).map(str::to_owned)
+/// Returns true when `directive` is a reserved Layer 1 or meta-schema directive name.
+#[must_use]
+pub(crate) fn is_reserved_handler_directive(directive: &str) -> bool {
+    matches!(directive, "NOM" | "deleted" | "ruleset")
 }
 
 /// Normalizes a dot-prefixed extension string (`".pdf"`) rejecting `.nom` and invalid syntax.
@@ -145,7 +118,7 @@ pub(crate) fn normalize_extension(raw: &str, line: usize) -> Result<String, Plug
     let Some(stripped) = raw.strip_prefix('.') else {
         return Err(PluginError::ManifestInvalidValue { line });
     };
-    if !is_valid_extension_body(stripped) {
+    if !paths::is_valid_extension_body(stripped) {
         return Err(PluginError::ManifestInvalidValue { line });
     }
     Ok(format!(".{}", stripped.to_ascii_lowercase()))
@@ -171,16 +144,6 @@ pub(crate) fn normalize_mime_type(raw: &str, line: usize) -> Result<String, Plug
     Ok(lowered)
 }
 
-/// Validates a manifest runtime path without allocating when callers only need a borrowed slice.
-pub(crate) fn validate_manifest_runtime_path_str(raw_path: &str) -> Result<&str, PluginError> {
-    let validated = validate_plugin_relative_path(raw_path)?;
-    let top_segment = validated.split('/').next().unwrap_or("");
-    if PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&top_segment) {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    Ok(validated)
-}
-
 /// Validates that `text` is non-blank and fits within `max_scalars` Unicode scalar values.
 pub(crate) fn validate_non_blank_text(
     text: &str,
@@ -190,7 +153,7 @@ pub(crate) fn validate_non_blank_text(
     if text.trim().is_empty() {
         return Err(PluginError::ManifestInvalidValue { line });
     }
-    if text.chars().count() > max_scalars {
+    if exceeds_scalar_limit(text, max_scalars) {
         return Err(PluginError::ManifestLimitExceeded { limit: max_scalars });
     }
     Ok(())
@@ -205,83 +168,17 @@ pub(crate) fn validate_non_empty_text(
     if text.is_empty() {
         return Err(PluginError::ManifestInvalidValue { line });
     }
-    if text.chars().count() > max_scalars {
+    if exceeds_scalar_limit(text, max_scalars) {
         return Err(PluginError::ManifestLimitExceeded { limit: max_scalars });
     }
     Ok(())
 }
 
-/// Validates a strict relative path inside a plugin package (`STRAT-PLUGIN-007`) without allocating.
-pub(crate) fn validate_plugin_relative_path(raw_path: &str) -> Result<&str, PluginError> {
-    if raw_path.is_empty()
-        || raw_path.len() > MAX_PLUGIN_ASSET_PATH_BYTES
-        || raw_path.trim() != raw_path
-        || raw_path.as_bytes().contains(&0)
-        || raw_path.starts_with('/')
-        || raw_path.starts_with('\\')
-        || raw_path.ends_with('/')
-        || raw_path.ends_with('\\')
-        || raw_path.contains(':')
-        || raw_path.contains('\\')
-    {
-        return Err(PluginError::InvalidRelativePath);
-    }
-
-    let mut segment_count: usize = 0;
-    for segment in raw_path.split('/') {
-        validate_plugin_path_segment(segment)?;
-        segment_count += 1;
-    }
-    if segment_count == 0 {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    Ok(raw_path)
-}
-
-/// Validates a vault-relative `.nom` target path without allocating.
-pub(crate) fn validate_vault_seed_target_path_str(raw_path: &str) -> Result<&str, PluginError> {
-    if raw_path.is_empty()
-        || raw_path.len() > MAX_PLUGIN_ASSET_PATH_BYTES
-        || raw_path.trim() != raw_path
-        || has_unsafe_relative_path_pattern(raw_path)
-    {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    for segment in raw_path.split('/') {
-        if !is_valid_folder_name(segment) {
-            return Err(PluginError::InvalidRelativePath);
-        }
-    }
-    if !has_non_empty_extension(raw_path, ".nom") {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    Ok(raw_path)
-}
-
-/// Returns true when `path` ends with `extension` (ASCII case-insensitive) and has a non-empty stem.
-fn has_non_empty_extension(path: &str, extension: &str) -> bool {
-    let file_name = path.rsplit('/').next().unwrap_or(path);
-    let bytes = file_name.as_bytes();
-    let extension_bytes = extension.as_bytes();
-    bytes.len() > extension_bytes.len()
-        && bytes
-            .get(bytes.len() - extension_bytes.len()..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(extension_bytes))
-}
-
-/// Returns true when `directive` is a reserved Layer 1 or meta-schema directive name.
-fn is_reserved_handler_directive(directive: &str) -> bool {
-    matches!(directive, "NOM" | "deleted" | "ruleset")
-}
-
-/// Returns true when the body after `.` is a valid non-`.nom` file extension token.
-fn is_valid_extension_body(stripped: &str) -> bool {
-    !stripped.is_empty()
-        && stripped.len() <= 32
-        && !stripped.eq_ignore_ascii_case("nom")
-        && stripped
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+'))
+/// Returns true when `text` contains strictly more than `max_scalars` Unicode scalar values,
+/// short-circuiting on byte length and capping iteration at `max_scalars + 1`.
+fn exceeds_scalar_limit(text: &str, max_scalars: usize) -> bool {
+    text.len() > max_scalars
+        && text.chars().take(max_scalars.saturating_add(1)).count() > max_scalars
 }
 
 /// Returns true when every byte of a MIME type or subtype part uses ASCII `[a-z0-9.+_-]`.
@@ -389,7 +286,7 @@ fn validate_display_text(
     if text.trim().is_empty() {
         return Err(PluginError::ManifestMissingField { field });
     }
-    if text.chars().count() > max_scalars {
+    if exceeds_scalar_limit(text, max_scalars) {
         return Err(PluginError::ManifestLimitExceeded { limit: max_scalars });
     }
     Ok(())
@@ -471,7 +368,7 @@ fn validate_handler_extensions(extensions: &[String]) -> Result<(), PluginError>
         let Some(stripped) = extension.strip_prefix('.') else {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         };
-        if !is_valid_extension_body(stripped) || !seen.insert(extension.as_str()) {
+        if !paths::is_valid_extension_body(stripped) || !seen.insert(extension.as_str()) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
     }
@@ -498,13 +395,15 @@ fn validate_optional_ui(
     let Some(spec) = ui_spec else {
         return Ok(());
     };
-    let entry = validate_manifest_runtime_path_str(&spec.entry)?;
-    if !(has_non_empty_extension(entry, ".js") || has_non_empty_extension(entry, ".mjs")) {
+    let entry = paths::validate_manifest_runtime_path_str(&spec.entry)?;
+    if !(paths::has_non_empty_extension(entry, ".js")
+        || paths::has_non_empty_extension(entry, ".mjs"))
+    {
         return Err(PluginError::InvalidRelativePath);
     }
     if let Some(styles) = &spec.styles {
-        let normalized_styles = validate_manifest_runtime_path_str(styles)?;
-        if !has_non_empty_extension(normalized_styles, ".css") {
+        let normalized_styles = paths::validate_manifest_runtime_path_str(styles)?;
+        if !paths::has_non_empty_extension(normalized_styles, ".css") {
             return Err(PluginError::InvalidRelativePath);
         }
     }
@@ -527,8 +426,8 @@ fn validate_optional_wasm(wasm_spec: Option<&WasmSpec>) -> Result<(), PluginErro
     let Some(spec) = wasm_spec else {
         return Ok(());
     };
-    let normalized = validate_manifest_runtime_path_str(&spec.path)?;
-    if !has_non_empty_extension(normalized, ".wasm") {
+    let normalized = paths::validate_manifest_runtime_path_str(&spec.path)?;
+    if !paths::has_non_empty_extension(normalized, ".wasm") {
         return Err(PluginError::InvalidRelativePath);
     }
     let mut seen_commands = HashSet::with_capacity(spec.commands.len());
@@ -565,17 +464,6 @@ fn validate_permissions_list(permissions: &[PluginPermission]) -> Result<(), Plu
     Ok(())
 }
 
-/// Validates one slash-separated path segment inside a plugin root directory.
-fn validate_plugin_path_segment(segment: &str) -> Result<(), PluginError> {
-    if segment.is_empty() || segment == "." || segment == ".." || segment.starts_with('.') {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    if segment.chars().any(is_forbidden_control_or_bidi) {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    Ok(())
-}
-
 /// Validates declared `ruleset_file` entries for bounds, `.nom` suffix, non-`plugin.nom`, and uniqueness.
 fn validate_rulesets(rulesets: &[RulesetDeclSpec]) -> Result<(), PluginError> {
     if rulesets.len() > MAX_MANIFEST_RULESETS {
@@ -585,8 +473,8 @@ fn validate_rulesets(rulesets: &[RulesetDeclSpec]) -> Result<(), PluginError> {
     }
     let mut seen_paths = HashSet::with_capacity(rulesets.len());
     for ruleset_spec in rulesets {
-        let normalized = validate_manifest_runtime_path_str(&ruleset_spec.path)?;
-        if !has_non_empty_extension(normalized, ".nom")
+        let normalized = paths::validate_manifest_runtime_path_str(&ruleset_spec.path)?;
+        if !paths::has_non_empty_extension(normalized, ".nom")
             || normalized.eq_ignore_ascii_case(PLUGIN_MANIFEST_FILE_NAME)
         {
             return Err(PluginError::InvalidRelativePath);
@@ -680,8 +568,8 @@ fn validate_vault_seeds(seeds: &[VaultSeedSpec]) -> Result<(), PluginError> {
     let mut seen_sources = HashSet::with_capacity(seeds.len());
     let mut seen_targets = HashSet::with_capacity(seeds.len());
     for seed_spec in seeds {
-        let normalized_source = validate_manifest_runtime_path_str(&seed_spec.source)?;
-        if !has_non_empty_extension(normalized_source, ".nom")
+        let normalized_source = paths::validate_manifest_runtime_path_str(&seed_spec.source)?;
+        if !paths::has_non_empty_extension(normalized_source, ".nom")
             || normalized_source.eq_ignore_ascii_case(PLUGIN_MANIFEST_FILE_NAME)
         {
             return Err(PluginError::InvalidRelativePath);
@@ -689,7 +577,7 @@ fn validate_vault_seeds(seeds: &[VaultSeedSpec]) -> Result<(), PluginError> {
         if !seen_sources.insert(normalized_source) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
-        let normalized_target = validate_vault_seed_target_path_str(&seed_spec.target)?;
+        let normalized_target = paths::validate_vault_seed_target_path_str(&seed_spec.target)?;
         if !seen_targets.insert(normalized_target.to_ascii_lowercase()) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
@@ -702,22 +590,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn has_non_empty_extension_handles_multibyte_utf8_without_panicking() {
-        for non_nom in [
-            "café.md",
-            "Prüfung.md",
-            "café.txt",
-            "日本語.md",
-            "café.nomp",
-        ] {
-            assert!(
-                !has_non_empty_extension(non_nom, ".nom"),
-                "expected false for `{non_nom}`"
-            );
-        }
-        assert!(has_non_empty_extension("café.nom", ".nom"));
-        assert!(has_non_empty_extension("dir/Prüfung.NOM", ".nom"));
-        assert!(has_non_empty_extension("ui/café.js", ".js"));
-        assert!(!has_non_empty_extension(".nom", ".nom"));
+    fn exceeds_scalar_limit_handles_ascii_and_multibyte_boundaries() {
+        assert!(!exceeds_scalar_limit("abc", 3));
+        assert!(exceeds_scalar_limit("abcd", 3));
+        assert!(!exceeds_scalar_limit("ééé", 3));
+        assert!(exceeds_scalar_limit("éééé", 3));
+        assert!(!exceeds_scalar_limit("", 0));
+        assert!(exceeds_scalar_limit("a", 0));
     }
 }

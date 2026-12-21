@@ -97,12 +97,7 @@ pub(crate) fn prepare_contained_folder_move(
             Err(error) => return Err(CoreError::Io(error)),
         }
     };
-    ensure_no_case_insensitive_sibling_conflict(
-        target_parent,
-        &canonical_source,
-        source_name,
-        target_name,
-    )?;
+    ensure_no_case_insensitive_sibling_conflict(target_parent, &canonical_source, target_name)?;
 
     Ok(ResolvedFolderRename {
         is_case_only_same_dir,
@@ -146,12 +141,7 @@ pub(crate) fn prepare_contained_folder_rename(
         target_name,
         &target_absolute,
     )?;
-    ensure_no_case_insensitive_sibling_conflict(
-        parent_directory,
-        &canonical_source,
-        source_name,
-        target_name,
-    )?;
+    ensure_no_case_insensitive_sibling_conflict(parent_directory, &canonical_source, target_name)?;
 
     Ok(ResolvedFolderRename {
         is_case_only_same_dir,
@@ -242,7 +232,6 @@ fn enqueue_directory_children_for_removal(
 fn ensure_no_case_insensitive_sibling_conflict(
     parent_directory: &Path,
     canonical_source: &Path,
-    source_name: &str,
     target_name: &str,
 ) -> Result<(), CoreError> {
     let target_lower = target_name.to_lowercase();
@@ -252,7 +241,7 @@ fn ensure_no_case_insensitive_sibling_conflict(
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if name_str == source_name || name_str.to_lowercase() != target_lower {
+        if name_str.to_lowercase() != target_lower {
             continue;
         }
         if fs::canonicalize(entry.path()).ok().as_deref() == Some(canonical_source) {

@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use stratomicon_core::{ConfigScope, MAX_CONFIG_FILE_BYTES};
+use stratomicon_library::nom_base::{parse_nom_base_str, ArgumentToken, BlockMember, BlockNode};
 use stratomicon_library::{
     has_unsafe_relative_path_pattern, mime_type_for_path,
     percent_decode_utf8 as library_percent_decode_utf8,
@@ -104,6 +106,44 @@ pub fn resolve_contained_static_file(
     resolve_contained_static_file_from_canonical(&canonical_root, relative_path)
 }
 
+/// Inspects raw `STRAT-CONFIG 0.8.0` source and returns the effective `server.allow_remote_vault_switch`
+/// boolean value when the input parses cleanly as a `config` document without duplicate `server` blocks.
+///
+/// Returns `None` when the input fails size/parse/value checks so `CoreApi::save_raw_config_nom`
+/// can report the exact underlying configuration validation error.
+#[must_use]
+pub(crate) fn extract_raw_remote_vault_switch(raw_source: &str) -> Option<bool> {
+    if raw_source.len() > MAX_CONFIG_FILE_BYTES {
+        return None;
+    }
+    let file_node = parse_nom_base_str(raw_source).ok()?;
+    if file_node.entity.directive != "config" {
+        return None;
+    }
+    let mut server_blocks: usize = 0;
+    let mut effective_value = false;
+    for block in &file_node.entity.blocks {
+        if block.directive != "server" {
+            continue;
+        }
+        server_blocks += 1;
+        if server_blocks > 1 {
+            return None;
+        }
+        if let Some(parsed) = extract_server_block_remote_vault_switch(block).ok()? {
+            effective_value = parsed;
+        }
+    }
+    Some(effective_value)
+}
+
+/// Returns true when `(scope, key)` targets `server.allow_remote_vault_switch`.
+#[must_use]
+pub(crate) fn is_remote_vault_switch_option(scope: &ConfigScope, key: &str) -> bool {
+    matches!(scope, ConfigScope::Module(name) if name == "server")
+        && key == "allow_remote_vault_switch"
+}
+
 /// Reads a bounded static frontend file strictly contained inside an already-canonicalized `canonical_root`.
 ///
 /// # Errors
@@ -148,6 +188,28 @@ pub(crate) fn resolve_contained_static_file_from_canonical(
     }
 
     Ok((bytes, mime_type_for_path(&decoded)))
+}
+
+/// Extracts the final `allow_remote_vault_switch` boolean inside a single `server` config block.
+///
+/// Returns `Err(())` when an `allow_remote_vault_switch` field carries a non-boolean token so
+/// callers can defer to core's typed validation error.
+fn extract_server_block_remote_vault_switch(block: &BlockNode) -> Result<Option<bool>, ()> {
+    let mut resolved = None;
+    for member in &block.children {
+        let BlockMember::Field(field) = member else {
+            continue;
+        };
+        if field.name != "allow_remote_vault_switch" {
+            continue;
+        }
+        match field.arguments.as_slice() {
+            [ArgumentToken::BareWord(token)] if token == "true" => resolved = Some(true),
+            [ArgumentToken::BareWord(token)] if token == "false" => resolved = Some(false),
+            _ => return Err(()),
+        }
+    }
+    Ok(resolved)
 }
 
 /// Validates a bare `host[:port]` authority against the strict local loopback allowlist.
@@ -323,5 +385,47 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn raw_remote_vault_switch_extractor_detects_defaults_overrides_and_invalid_shapes() {
+        let without_server = "\
+NOM 1.0.0
+
+config 4cFgRoOt01 2026-04-01T00:00:00Z {
+    config_spec 0.8.0
+    tier device
+}
+";
+        assert_eq!(extract_raw_remote_vault_switch(without_server), Some(false));
+
+        let enabled_source = "\
+NOM 1.0.0
+
+config 4cFgRoOt01 2026-04-01T00:00:00Z {
+    config_spec 0.8.0
+    tier device
+
+    server 4sErVeR001 2026-04-01T00:00:00Z {
+        allow_remote_vault_switch true
+    }
+}
+";
+        assert_eq!(extract_raw_remote_vault_switch(enabled_source), Some(true));
+
+        let invalid_type = "\
+NOM 1.0.0
+
+config 4cFgRoOt01 2026-04-01T00:00:00Z {
+    config_spec 0.8.0
+    tier device
+
+    server 4sErVeR001 2026-04-01T00:00:00Z {
+        allow_remote_vault_switch \"true\"
+    }
+}
+";
+        assert_eq!(extract_raw_remote_vault_switch(invalid_type), None);
+        assert_eq!(extract_raw_remote_vault_switch("not valid nom"), None);
     }
 }

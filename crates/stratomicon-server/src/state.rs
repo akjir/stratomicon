@@ -12,16 +12,19 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use stratomicon_core::{CoreApi, CoreVaultPhase, EventSubscriptionId, MutationSource, RuntimeMode};
+use stratomicon_core::{
+    ConfigScope, CoreApi, CoreVaultPhase, EventSubscriptionId, MutationSource, RuntimeMode,
+};
 use stratomicon_library::constant_time_eq_bytes;
 use stratomicon_protocol::{
-    ConfigSnapshotDto, CoreBridge, RuntimeStatusDto, ServerStatusDto, VaultMutationResultDto,
-    VaultSnapshotDto,
+    ConfigScopeDto, ConfigSnapshotDto, CoreBridge, RuntimeStatusDto, ServerStatusDto,
+    VaultMutationResultDto, VaultSnapshotDto,
 };
 use tokio::sync::{broadcast, watch};
 
 use crate::error::ServerError;
-use crate::events::{EventStreamSetup, PreparedSseEvent, SseConnectionGuard};
+use crate::events::{self, EventStreamSetup, PreparedSseEvent, SseConnectionGuard};
+use crate::security;
 
 /// Maximum concurrent Server-Sent Events (`/api/events`) client streams permitted per server.
 pub const MAX_SSE_CONNECTIONS: usize = 64;
@@ -113,7 +116,7 @@ impl ServerState {
         let (shutdown_sender, _) = watch::channel(false);
         let latest_event_sequence = Arc::new(AtomicU64::new(0));
         let latest_vault_epoch = Arc::new(AtomicU64::new(0));
-        let subscription_id = subscribe_core_event_bus(
+        let subscription_id = events::subscribe_core_event_bus(
             &core,
             &event_broadcast,
             &latest_event_sequence,
@@ -148,13 +151,10 @@ impl ServerState {
     /// Returns [`ServerError::VaultSwitchLockedByApp`] when embedded mode disallows remote vault
     /// switching, or [`ServerError::StateUnavailable`] when locking fails.
     pub fn close_vault(&self) -> Result<RuntimeStatusDto, ServerError> {
-        let mut core = self.lock_core()?;
-        self.ensure_remote_vault_switch_allowed(&core)?;
-        let status = core.with_mutation_source(self.bridge.source(), |api| {
+        self.with_vault_switch_guard(|api| {
             let _ = api.close_vault();
-            api.get_runtime_status()
-        });
-        Ok(RuntimeStatusDto::from(status))
+            Ok(RuntimeStatusDto::from(api.get_runtime_status()))
+        })
     }
 
     /// Attaches an explicit on-disk `config.nom` file path to the managed [`CoreApi`].
@@ -207,12 +207,10 @@ impl ServerState {
         vault_name: &str,
         seed_if_empty: bool,
     ) -> Result<VaultMutationResultDto, ServerError> {
-        let mut core = self.lock_core()?;
-        self.ensure_remote_vault_switch_allowed(&core)?;
-        let result = core.with_mutation_source(self.bridge.source(), |api| {
-            api.create_vault(parent_path, vault_name, seed_if_empty)
-        })?;
-        Ok(VaultMutationResultDto::from(result))
+        self.with_vault_switch_guard(|api| {
+            let result = api.create_vault(parent_path, vault_name, seed_if_empty)?;
+            Ok(VaultMutationResultDto::from(result))
+        })
     }
 
     /// Returns the optional static frontend debug directory when `--frontend-dir` was configured.
@@ -281,12 +279,10 @@ impl ServerState {
         vault_id: &str,
         new_parent_path: &str,
     ) -> Result<VaultMutationResultDto, ServerError> {
-        let mut core = self.lock_core()?;
-        self.ensure_remote_vault_switch_allowed(&core)?;
-        let result = core.with_mutation_source(self.bridge.source(), |api| {
-            api.move_vault(vault_id, new_parent_path)
-        })?;
-        Ok(VaultMutationResultDto::from(result))
+        self.with_vault_switch_guard(|api| {
+            let result = api.move_vault(vault_id, new_parent_path)?;
+            Ok(VaultMutationResultDto::from(result))
+        })
     }
 
     /// Opens an existing local vault directory without creating missing directories or seeding.
@@ -295,12 +291,10 @@ impl ServerState {
     ///
     /// Returns [`ServerError`] when remote switching is locked, the directory is missing, or indexing fails.
     pub fn open_existing_vault(&self, raw_path: &str) -> Result<VaultSnapshotDto, ServerError> {
-        let mut core = self.lock_core()?;
-        self.ensure_remote_vault_switch_allowed(&core)?;
-        let snapshot = core.with_mutation_source(self.bridge.source(), |api| {
-            api.open_existing_vault(raw_path)
-        })?;
-        Ok(VaultSnapshotDto::from(snapshot))
+        self.with_vault_switch_guard(|api| {
+            let snapshot = api.open_existing_vault(raw_path)?;
+            Ok(VaultSnapshotDto::from(snapshot))
+        })
     }
 
     /// Opens a local vault directory (using configured defaults when `raw_path` is omitted).
@@ -313,17 +307,16 @@ impl ServerState {
         raw_path: Option<&str>,
         seed_if_empty: bool,
     ) -> Result<VaultSnapshotDto, ServerError> {
-        let mut core = self.lock_core()?;
-        self.ensure_remote_vault_switch_allowed(&core)?;
-        let target_path = resolve_target_vault_path(
-            raw_path,
-            self.default_vault_path.as_deref().map(PathBuf::as_path),
-            core.get_runtime_status().vault_path.as_deref(),
-        );
-        let snapshot = core.with_mutation_source(self.bridge.source(), |api| {
-            api.open_vault(&target_path, seed_if_empty)
-        })?;
-        Ok(VaultSnapshotDto::from(snapshot))
+        let default_path = self.default_vault_path.as_deref().map(PathBuf::as_path);
+        self.with_vault_switch_guard(|api| {
+            let target_path = resolve_target_vault_path(
+                raw_path,
+                default_path,
+                api.get_runtime_status().vault_path.as_deref(),
+            );
+            let snapshot = api.open_vault(&target_path, seed_if_empty)?;
+            Ok(VaultSnapshotDto::from(snapshot))
+        })
     }
 
     /// Renames a registered vault directory on disk while preserving its stable vault ID.
@@ -336,12 +329,10 @@ impl ServerState {
         vault_id: &str,
         new_name: &str,
     ) -> Result<VaultMutationResultDto, ServerError> {
-        let mut core = self.lock_core()?;
-        self.ensure_remote_vault_switch_allowed(&core)?;
-        let result = core.with_mutation_source(self.bridge.source(), |api| {
-            api.rename_vault(vault_id, new_name)
-        })?;
-        Ok(VaultMutationResultDto::from(result))
+        self.with_vault_switch_guard(|api| {
+            let result = api.rename_vault(vault_id, new_name)?;
+            Ok(VaultMutationResultDto::from(result))
+        })
     }
 
     /// Returns true when bearer authentication is enabled for HTTP and MCP endpoints.
@@ -363,11 +354,10 @@ impl ServerState {
     ///
     /// Returns [`ServerError`] when remote switching is locked, path is invalid, or lock is poisoned.
     pub fn set_vault_path(&self, raw_path: &str) -> Result<RuntimeStatusDto, ServerError> {
-        let mut core = self.lock_core()?;
-        self.ensure_remote_vault_switch_allowed(&core)?;
-        let status =
-            core.with_mutation_source(self.bridge.source(), |api| api.set_vault_path(raw_path))?;
-        Ok(RuntimeStatusDto::from(status))
+        self.with_vault_switch_guard(|api| {
+            let status = api.set_vault_path(raw_path)?;
+            Ok(RuntimeStatusDto::from(status))
+        })
     }
 
     /// Verifies a supplied bearer token against the configured auth token in constant time.
@@ -432,6 +422,22 @@ impl ServerState {
         self.canonical_frontend_dir.as_ref().map(Arc::clone)
     }
 
+    /// Rejects HTTP mutations targeting `server.allow_remote_vault_switch` in embedded mode.
+    pub(crate) fn ensure_config_option_mutation_allowed(
+        &self,
+        scope_dto: &ConfigScopeDto,
+        key: &str,
+    ) -> Result<(), ServerError> {
+        if self.inner.host_mode != ServerHostMode::Embedded {
+            return Ok(());
+        }
+        let scope = ConfigScope::try_from(scope_dto.clone())?;
+        if security::is_remote_vault_switch_option(&scope, key) {
+            return Err(ServerError::VaultSwitchLockedByApp);
+        }
+        Ok(())
+    }
+
     /// Atomically subscribes to the live broadcast channel and captures replay history for SSE.
     ///
     /// # Errors
@@ -467,6 +473,31 @@ impl ServerState {
     /// Resets the shutdown signal to `false` when starting a server listener on this state.
     pub(crate) fn reset_shutdown(&self) {
         let _ = self.inner.shutdown_sender.send_replace(false);
+    }
+
+    /// Saves raw `config.nom` text while blocking changes to `server.allow_remote_vault_switch`
+    /// in embedded mode.
+    pub(crate) fn save_raw_config_nom(
+        &self,
+        raw_source: &str,
+    ) -> Result<ConfigSnapshotDto, ServerError> {
+        if self.inner.host_mode == ServerHostMode::Standalone {
+            return Ok(self.bridge.save_raw_config_nom(raw_source)?);
+        }
+        let mut core = self.lock_core()?;
+        let current_allowed = core
+            .config_document()
+            .get_module_bool("server", "allow_remote_vault_switch")
+            .unwrap_or(false);
+        if let Some(incoming_allowed) = security::extract_raw_remote_vault_switch(raw_source) {
+            if incoming_allowed != current_allowed {
+                return Err(ServerError::VaultSwitchLockedByApp);
+            }
+        }
+        let snapshot = core.with_mutation_source(self.bridge.source(), |api| {
+            api.save_raw_config_nom(raw_source)
+        })?;
+        Ok(ConfigSnapshotDto::from(snapshot))
     }
 
     /// Signals all active SSE streams backed by this state to terminate immediately.
@@ -515,6 +546,17 @@ impl ServerState {
     /// Locks the managed core API instance, mapping mutex poisoning to [`ServerError::StateUnavailable`].
     fn lock_core(&self) -> Result<MutexGuard<'_, CoreApi>, ServerError> {
         Ok(self.bridge.lock_core()?)
+    }
+
+    /// Locks core, enforces the host-mode remote vault-switch policy, and runs `operation`
+    /// under the bridge's [`MutationSource`].
+    fn with_vault_switch_guard<F, T>(&self, operation: F) -> Result<T, ServerError>
+    where
+        F: FnOnce(&mut CoreApi) -> Result<T, ServerError>,
+    {
+        let mut core = self.lock_core()?;
+        self.ensure_remote_vault_switch_allowed(&core)?;
+        core.with_mutation_source(self.bridge.source(), operation)
     }
 }
 
@@ -581,44 +623,6 @@ fn resolve_target_vault_path(
         .join(DEFAULT_FALLBACK_VAULT_DIR)
         .to_string_lossy()
         .into_owned()
-}
-
-/// Registers the server's pre-serializing fan-out listener on the managed [`CoreApi`] event bus.
-fn subscribe_core_event_bus(
-    core: &Arc<Mutex<CoreApi>>,
-    event_broadcast: &broadcast::Sender<Arc<PreparedSseEvent>>,
-    latest_event_sequence: &Arc<AtomicU64>,
-    latest_vault_epoch: &Arc<AtomicU64>,
-) -> Option<EventSubscriptionId> {
-    let event_sender = event_broadcast.clone();
-    let sequence_tracker = Arc::clone(latest_event_sequence);
-    let epoch_tracker = Arc::clone(latest_vault_epoch);
-    let subscription_result = core.lock().map(|mut guard| {
-        sequence_tracker.store(guard.current_event_seq(), Ordering::Release);
-        epoch_tracker.store(guard.vault_epoch(), Ordering::Release);
-        guard.subscribe_events(Arc::new(move |envelope| {
-            sequence_tracker.store(envelope.seq, Ordering::Release);
-            epoch_tracker.store(envelope.vault_epoch, Ordering::Release);
-            if event_sender.receiver_count() == 0 {
-                return;
-            }
-            if let Some(prepared) = PreparedSseEvent::from_envelope(envelope.clone()) {
-                let _ = event_sender.send(Arc::new(prepared));
-            }
-        }))
-    });
-
-    match subscription_result {
-        Ok(Ok(subscription_id)) => Some(subscription_id),
-        Ok(Err(error)) => {
-            eprintln!("[warn][transport] Failed to subscribe server to core event bus: {error}");
-            None
-        }
-        Err(_) => {
-            eprintln!("[warn][transport] Failed to lock core while subscribing to core event bus.");
-            None
-        }
-    }
 }
 
 #[cfg(test)]

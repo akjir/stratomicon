@@ -1475,6 +1475,15 @@ fn known_extension_tables_and_normalization_enforce_bounds_and_sorting() {
         normalize_handled_extension(" .DocX "),
         Some(".docx".to_owned())
     );
+    assert_eq!(normalize_handled_extension(".C++"), Some(".c++".to_owned()));
+    assert_eq!(
+        normalize_handled_extension("._tmp"),
+        Some("._tmp".to_owned())
+    );
+    assert_eq!(
+        normalize_handled_extension(".-bak"),
+        Some(".-bak".to_owned())
+    );
     assert_eq!(extension_to_config_key(".PDF"), Some("pdf".to_owned()));
     assert_eq!(extension_to_config_key("tar_gz"), Some("tar_gz".to_owned()));
 
@@ -1489,8 +1498,6 @@ fn known_extension_tables_and_normalization_enforce_bounds_and_sorting() {
         "a/b",
         "a\\b",
         "tar.gz",
-        "-bad",
-        "_bad",
         "bad\0ext",
         &format!(".{}", "a".repeat(65)),
     ] {
@@ -1503,6 +1510,14 @@ fn known_extension_tables_and_normalization_enforce_bounds_and_sorting() {
             extension_to_config_key(rejected),
             None,
             "extension_to_config_key must reject `{rejected}`"
+        );
+    }
+
+    for rejected_config_key in [".c++", "c++", "-bad", "_bad", ".-bak", "._tmp"] {
+        assert_eq!(
+            extension_to_config_key(rejected_config_key),
+            None,
+            "extension_to_config_key must reject `{rejected_config_key}`"
         );
     }
 }
@@ -2140,4 +2155,148 @@ plugin 9kEpTtOl01 2026-12-06T00:00:00Z {
     assert!(!registry.contains_plugin("app-skipped"));
 
     let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn valid_manifest_extensions_with_plus_or_leading_underscore_hyphen_route_without_polluting_config_keys(
+) {
+    let manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9cPpExT001 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id cpp-viewer
+    name "C++ viewer"
+    version 0.1.0
+    origin external
+    permissions file:read
+
+    file_handler fh-cpp 2026-12-06T00:00:00Z {
+        extensions ".c++" "._tmp" ".-bak"
+        priority 100
+        mode view
+    }
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/cpp-viewer.js"
+        tag_name stratomicon-cpp-viewer
+    }
+}
+"#,
+    )
+    .expect("manifest declaring .c++, ._tmp, and .-bak extensions must parse");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry.set_allow_external_plugins(true);
+    registry
+        .register_plugin(manifest, PluginOrigin::External, None, None)
+        .expect("cpp-viewer must register");
+
+    let active_extensions = registry.active_file_handler_extensions();
+    for expected in [".c++", "._tmp", ".-bak"] {
+        assert!(
+            active_extensions.iter().any(|ext| ext == expected),
+            "active_file_handler_extensions must include `{expected}`, got {active_extensions:?}"
+        );
+        assert!(
+            registry.has_active_file_handler_for_extension(expected),
+            "has_active_file_handler_for_extension must match `{expected}`"
+        );
+        assert_eq!(
+            registry
+                .matching_file_handlers_for_extension(expected)
+                .len(),
+            1,
+            "matching_file_handlers_for_extension must return cpp-viewer for `{expected}`"
+        );
+        assert!(
+            is_known_handled_extension(&registry, expected),
+            "is_known_handled_extension must return true for active extension `{expected}`"
+        );
+        assert_eq!(
+            extension_to_config_key(expected),
+            None,
+            "extension_to_config_key must keep rejecting non-identifier config key `{expected}`"
+        );
+    }
+    assert!(registry.has_active_file_handler_for_extension("C++"));
+    assert!(is_known_handled_extension(&registry, ".C++"));
+}
+
+#[test]
+fn approving_system_fs_write_implies_system_fs_read_only_when_declared_in_manifest() {
+    let write_only_manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9wRtOnLy01 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id write-only-host
+    name "Write only host"
+    version 0.1.0
+    origin external
+    permissions system_fs:write
+}
+"#,
+    )
+    .expect("write-only manifest must parse");
+
+    let read_write_manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 9rDwRt0001 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id read-write-host
+    name "Read write host"
+    version 0.1.0
+    origin external
+    permissions system_fs:read system_fs:write
+}
+"#,
+    )
+    .expect("read-write manifest must parse");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry.set_allow_external_plugins(true);
+    registry
+        .register_plugin(write_only_manifest, PluginOrigin::External, None, None)
+        .expect("register write-only");
+    registry
+        .register_plugin(read_write_manifest, PluginOrigin::External, None, None)
+        .expect("register read-write");
+
+    let write_only_desc = registry
+        .set_host_permissions_approval("write-only-host", &[PluginPermission::SystemFsWrite])
+        .expect("approve write-only");
+    assert_eq!(
+        write_only_desc.approved_host_permissions,
+        vec![PluginPermission::SystemFsWrite]
+    );
+    assert_eq!(
+        registry
+            .policy()
+            .approved_host_permissions_for("write-only-host"),
+        vec![PluginPermission::SystemFsWrite],
+        "policy must not synthesize undeclared system_fs:read for write-only plugin"
+    );
+    assert!(
+        !registry
+            .policy()
+            .is_host_permission_approved("write-only-host", PluginPermission::SystemFsRead),
+        "undeclared system_fs:read must remain unapproved in trust policy"
+    );
+
+    let read_write_desc = registry
+        .set_host_permissions_approval("read-write-host", &[PluginPermission::SystemFsWrite])
+        .expect("approve read-write");
+    assert_eq!(
+        read_write_desc.approved_host_permissions,
+        vec![
+            PluginPermission::SystemFsRead,
+            PluginPermission::SystemFsWrite,
+        ],
+        "approving system_fs:write must imply system_fs:read when declared"
+    );
+    assert!(registry
+        .policy()
+        .is_host_permission_approved("read-write-host", PluginPermission::SystemFsRead));
 }

@@ -17,6 +17,7 @@ import {
     INDEX_HTML_PATH,
 } from "./helpers/mock_dom.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
+import { readShellStylesheet } from "./helpers/shell_styles.mjs";
 
 test("index.html defines a pure 6-region App Shell skeleton without hardcoded editor or inspector DOM", () => {
     const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
@@ -658,9 +659,8 @@ test("skeleton runs cleanly without app-* plugins when only non-slot core plugin
 });
 
 test("Android mobile shell starts with collapsed drawers, enforces mutually exclusive drawers, and closes on viewport tap", async () => {
-    const frontendDir = path.dirname(INDEX_HTML_PATH);
     const indexHtml = fs.readFileSync(INDEX_HTML_PATH, "utf8");
-    const stylesCss = fs.readFileSync(path.join(frontendDir, "styles.css"), "utf8");
+    const stylesCss = readShellStylesheet();
     assert.ok(
         indexHtml.includes("viewport-fit=cover"),
         "index.html viewport meta must include viewport-fit=cover for Android edge-to-edge"

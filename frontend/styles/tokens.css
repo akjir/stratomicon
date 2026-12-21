@@ -1,0 +1,103 @@
+:root {
+    color-scheme: dark;
+    --bg: #0f1318;
+    --surface: #161b22;
+    --surface-alt: #1c232d;
+    --surface-hover: #232c39;
+    --border: #2a3442;
+    --border-subtle: rgba(152, 164, 181, 0.14);
+    --text: #e8edf4;
+    --text-muted: #93a1b5;
+    --accent: #5e9ff8;
+    --accent-soft: rgba(94, 159, 248, 0.15);
+    --on-accent: #0f1318;
+    --success: #46be8a;
+    --success-soft: rgba(70, 190, 138, 0.14);
+    --danger: #e46868;
+    --danger-soft: rgba(228, 104, 104, 0.15);
+    --on-danger: #0f1318;
+    --warn: #e3aa4f;
+    --warn-soft: rgba(227, 170, 79, 0.15);
+    --template: #ae89fa;
+    --template-soft: rgba(174, 137, 250, 0.15);
+    --shadow-popover: 0 10px 28px rgba(0, 0, 0, 0.42);
+    --select-chevron: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%2393a1b5'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpolyline%20points='4%206%208%2010%2012%206'/%3E%3C/svg%3E");
+    --workspace-bg: var(--bg);
+    --chrome-bg: var(--surface);
+    --header-height: 38px;
+    --ribbon-width: 42px;
+    --left-panel-width: 260px;
+    --right-panel-width: 264px;
+    --viewport-split-ratio: 0.5;
+    --window-controls-width: 114px;
+    --radius: 8px;
+    --radius-sm: 6px;
+    --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Code", monospace;
+}
+
+html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f1f4f8;
+    --surface: #ffffff;
+    --surface-alt: #f7f9fc;
+    --surface-hover: #eef2f8;
+    --border: #d5dde8;
+    --border-subtle: rgba(24, 32, 44, 0.08);
+    --text: #161e2a;
+    --text-muted: #5a677a;
+    --accent: #2260c4;
+    --accent-soft: rgba(34, 96, 196, 0.11);
+    --on-accent: #ffffff;
+    --success: #1b8755;
+    --success-soft: rgba(27, 135, 85, 0.11);
+    --danger: #c63939;
+    --danger-soft: rgba(198, 57, 57, 0.11);
+    --on-danger: #ffffff;
+    --warn: #9f6713;
+    --warn-soft: rgba(159, 103, 19, 0.12);
+    --template: #6942bf;
+    --template-soft: rgba(105, 66, 191, 0.11);
+    --shadow-popover: 0 10px 26px rgba(15, 23, 42, 0.14);
+    --select-chevron: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%235a677a'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpolyline%20points='4%206%208%2010%2012%206'/%3E%3C/svg%3E");
+    --workspace-bg: var(--surface);
+    --chrome-bg: var(--bg);
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    height: 100%;
+    margin: 0;
+    background: var(--workspace-bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+[hidden] {
+    display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html .window-control-btn,
+    html .workspace-tab,
+    html .workspace-tab-close,
+    html .tab-add-button,
+    html .panel-resize-handle::after,
+    html .icon-btn,
+    html .icon-tab-btn,
+    html .btn,
+    html .context-menu-item,
+    html .vault-switcher-item,
+    html .vault-list-row,
+    html .toggle-switch,
+    html .toggle-switch-thumb,
+    html .plugin-row-card {
+        transition: none;
+    }
+}

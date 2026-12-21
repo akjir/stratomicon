@@ -12,16 +12,29 @@ mod android_stub;
 #[cfg(not(target_os = "android"))]
 mod archive_ops;
 #[cfg(not(target_os = "android"))]
+mod archive_tar;
+#[cfg(not(target_os = "android"))]
+mod archive_zip;
+#[cfg(not(target_os = "android"))]
 mod desktop;
 pub(crate) mod dto;
+mod jobs;
 #[cfg(not(target_os = "android"))]
 mod launch_ops;
+#[cfg(target_os = "linux")]
+mod linux_desktop_apps;
+#[cfg(not(target_os = "android"))]
+mod places_recents;
 #[cfg(not(target_os = "android"))]
 mod read_ops;
 mod runtime;
 mod shared;
 #[cfg(not(target_os = "android"))]
+mod transfer_ops;
+#[cfg(not(target_os = "android"))]
 mod trash_ops;
+#[cfg(not(target_os = "android"))]
+mod watcher;
 #[cfg(not(target_os = "android"))]
 mod write_ops;
 
@@ -29,7 +42,7 @@ use std::collections::BTreeSet;
 
 use stratomicon_core::PluginPermission;
 
-use crate::dto::SystemFsCapabilitiesDto;
+use self::dto::SystemFsCapabilitiesDto;
 
 #[cfg(target_os = "android")]
 pub(crate) use android_stub::{

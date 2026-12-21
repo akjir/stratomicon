@@ -6,7 +6,7 @@
  * cheat-sheet section builder.
  */
 
-import { isEditableTarget } from "./dom_helpers.js";
+import { attachOptionalSignalListener, isEditableTarget } from "./dom_helpers.js";
 
 const KEY_DISPLAY_LABELS = Object.freeze({
     ArrowDown: "↓",
@@ -151,7 +151,7 @@ export function createShortcutManager(options) {
 
     return {
         attach(documentObject, signal) {
-            documentObject.addEventListener("keydown", handleKeyDown, { signal });
+            attachOptionalSignalListener(documentObject, "keydown", handleKeyDown, signal);
         },
         getSections() {
             return buildShortcutSections(sourceBindings);

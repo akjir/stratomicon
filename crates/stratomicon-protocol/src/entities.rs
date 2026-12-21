@@ -1,38 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Entity-blind wire DTOs for universal `NOM Base 1.0.0` ASTs, entity summaries, details,
-//! link resolution, filters, `SQLite` index statistics, and Layer 1 diagnostics.
+//! Entity-blind wire DTOs for entity summaries, details, link resolution, filters, `SQLite` index
+//! statistics, Layer 1 diagnostics, and raw `.nom` save/validation payloads.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
-    ArgumentToken, BacklinkEntry, BlockMember, BlockNode, CoreError, CreateEntityRequest,
-    DeletedBlockRecord, EntityDetail, EntityFilter, EntityNode, EntitySummary, FieldNode, FileNode,
-    IndexStats, NomBaseError, NomBaseErrorCode, NomDiagnostic, NomUtcTimestamp, OutgoingLinkEntry,
-    RawNomSaveResult, RawNomValidation,
+    BacklinkEntry, CoreError, CreateEntityRequest, EntityDetail, EntityFilter, EntitySummary,
+    IndexStats, NomDiagnostic, OutgoingLinkEntry, RawNomSaveResult, RawNomValidation,
 };
 
-use crate::ruleset::{CompileErrorDto, ValidationReportDto};
-
-/// Canonical default `NOM Base` header version string.
-const DEFAULT_NOM_VERSION: &str = "1.0.0";
-
-/// Maximum argument tokens accepted per field across wire boundaries (`NOM-VAL-002`).
-const MAX_WIRE_ARGS_PER_FIELD: usize = 64;
-
-/// Maximum nesting depth permitted for block nodes across wire boundaries (`NOM-VAL-002`).
-const MAX_WIRE_BLOCK_DEPTH: usize = 8;
-
-/// Maximum deleted tombstone records accepted per entity across wire boundaries (`NOM-SYNC-005`).
-const MAX_WIRE_DELETED_BLOCKS: usize = 4_096;
-
-/// Maximum direct statements accepted inside an entity or block across wire boundaries (`NOM-VAL-002`).
-const MAX_WIRE_STMTS_PER_BLOCK: usize = 2_048;
-
-/// Maximum total live blocks accepted in one wire entity payload (`NOM-VAL-002`).
-const MAX_WIRE_TOTAL_BLOCKS: usize = 4_096;
+use crate::nom_ast::{self, NomBlockDto, NomFieldDto, NomFileDto};
+use crate::ruleset_validation::{CompileErrorDto, ValidationReportDto};
 
 /// Serializable incoming backlink DTO targeting an indexed entity.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -94,12 +75,8 @@ impl CreateEntityRequestDto {
     ///
     /// Returns [`CoreError`] when nested blocks, fields, arguments, or timestamps violate bounds.
     pub fn try_into_core(self) -> Result<CreateEntityRequest, CoreError> {
-        let mut total_blocks = 0usize;
-        let fields = convert_wire_fields(self.fields)?;
-        let mut blocks = Vec::with_capacity(self.blocks.len().min(MAX_WIRE_TOTAL_BLOCKS));
-        for block_dto in self.blocks {
-            blocks.push(convert_wire_block(block_dto, 1, &mut total_blocks)?);
-        }
+        let fields = nom_ast::convert_wire_fields(self.fields)?;
+        let blocks = nom_ast::convert_wire_blocks(self.blocks)?;
         Ok(CreateEntityRequest {
             blocks,
             directive: self.directive,
@@ -107,25 +84,6 @@ impl CreateEntityRequestDto {
             relative_path: self.relative_path,
             title: self.title,
         })
-    }
-}
-
-/// Wire DTO describing one `deleted` tombstone entry inside a `.nom` file (`NOM Sync 1.0.0`).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeletedBlockRecordDto {
-    /// Stable deleted Top-Level Block identifier.
-    pub block_id: String,
-    /// UTC timestamp when the Top-Level Block was deleted (`YYYY-MM-DDTHH:MM:SSZ`).
-    pub deleted_at: String,
-}
-
-impl From<DeletedBlockRecord> for DeletedBlockRecordDto {
-    fn from(record: DeletedBlockRecord) -> Self {
-        Self {
-            block_id: record.block_id,
-            deleted_at: record.deleted_at.to_string(),
-        }
     }
 }
 
@@ -288,84 +246,6 @@ impl From<IndexStats> for IndexStatsDto {
     }
 }
 
-/// Tagged lossless Layer 1 `NOM Base 1.0.0` field argument token DTO.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case", tag = "kind", content = "value")]
-pub enum NomArgTokenDto {
-    /// Unquoted Layer 1 `BareWord` token.
-    Bare(String),
-    /// Decoded UTF-8 Layer 1 `QuotedString` token.
-    Quoted(String),
-}
-
-impl From<ArgumentToken> for NomArgTokenDto {
-    fn from(token: ArgumentToken) -> Self {
-        match token {
-            ArgumentToken::BareWord(value) => Self::Bare(value),
-            ArgumentToken::QuotedString(value) => Self::Quoted(value),
-        }
-    }
-}
-
-impl From<NomArgTokenDto> for ArgumentToken {
-    fn from(dto: NomArgTokenDto) -> Self {
-        match dto {
-            NomArgTokenDto::Bare(value) => Self::BareWord(value),
-            NomArgTokenDto::Quoted(value) => Self::QuotedString(value),
-        }
-    }
-}
-
-/// Recursive Layer 1 `NOM Base 1.0.0` block DTO representing Top-Level Blocks and Nested Sub-Blocks.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NomBlockDto {
-    /// Ordered interleaved child fields and nested sub-blocks.
-    #[serde(default)]
-    pub children: Vec<NomBlockMemberDto>,
-    /// Block `<directive_name>`.
-    pub directive: String,
-    /// Stable block identifier (`<block_id>`).
-    pub id: String,
-    /// UTC revision timestamp for Top-Level Blocks (`None` on Nested Sub-Blocks).
-    #[serde(default)]
-    pub modified: Option<String>,
-}
-
-impl From<BlockNode> for NomBlockDto {
-    fn from(block: BlockNode) -> Self {
-        Self {
-            children: block
-                .children
-                .into_iter()
-                .map(NomBlockMemberDto::from)
-                .collect(),
-            directive: block.directive,
-            id: block.id,
-            modified: block.modified.map(|timestamp| timestamp.to_string()),
-        }
-    }
-}
-
-/// Ordered member inside a [`NomBlockDto`]: either a direct field or a nested sub-block.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-pub enum NomBlockMemberDto {
-    /// Direct field statement inside the enclosing block.
-    Field(NomFieldDto),
-    /// Nested child sub-block statement inside the enclosing block.
-    SubBlock(NomBlockDto),
-}
-
-impl From<BlockMember> for NomBlockMemberDto {
-    fn from(member: BlockMember) -> Self {
-        match member {
-            BlockMember::Field(field) => Self::Field(NomFieldDto::from(field)),
-            BlockMember::SubBlock(sub_block) => Self::SubBlock(NomBlockDto::from(sub_block)),
-        }
-    }
-}
-
 /// Structured Layer 1 `.nom` syntax or duplicate-ID diagnostic with UTF-16 editor coordinates.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -399,134 +279,6 @@ impl From<NomDiagnostic> for NomDiagnosticDto {
             start_column: diagnostic.start_column,
             start_line: diagnostic.start_line,
             start_offset: diagnostic.start_offset,
-        }
-    }
-}
-
-/// Layer 1 `NOM Base 1.0.0` root Entity node DTO.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NomEntityDto {
-    /// Ordered Top-Level Blocks owned by this entity.
-    #[serde(default)]
-    pub blocks: Vec<NomBlockDto>,
-    /// Root `<entity_directive>` name.
-    pub directive: String,
-    /// Direct Entity Fields in declaration order.
-    #[serde(default)]
-    pub fields: Vec<NomFieldDto>,
-    /// Immutable 10-character Base62 `<entity_id>`.
-    pub id: String,
-    /// Entity UTC revision timestamp (`YYYY-MM-DDTHH:MM:SSZ`), optional on save input.
-    #[serde(default)]
-    pub modified: Option<String>,
-}
-
-impl From<EntityNode> for NomEntityDto {
-    fn from(entity: EntityNode) -> Self {
-        Self {
-            blocks: entity.blocks.into_iter().map(NomBlockDto::from).collect(),
-            directive: entity.directive,
-            fields: entity.fields.into_iter().map(NomFieldDto::from).collect(),
-            id: entity.id,
-            modified: Some(entity.modified.to_string()),
-        }
-    }
-}
-
-/// Layer 1 `NOM Base 1.0.0` field statement DTO preserving exact argument token forms.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NomFieldDto {
-    /// Ordered argument tokens (`bare` or `quoted`).
-    pub arguments: Vec<NomArgTokenDto>,
-    /// Field `<field_name>` directive.
-    pub name: String,
-}
-
-impl From<FieldNode> for NomFieldDto {
-    fn from(field: FieldNode) -> Self {
-        Self {
-            arguments: field
-                .arguments
-                .into_iter()
-                .map(NomArgTokenDto::from)
-                .collect(),
-            name: field.name,
-        }
-    }
-}
-
-/// Complete Layer 1 `NOM Base 1.0.0` file AST DTO shared across IPC, HTTP, and MCP.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NomFileDto {
-    /// Retained trailing `deleted` block tombstones (`NOM Sync 1.0.0`).
-    #[serde(default)]
-    pub deleted: Vec<DeletedBlockRecordDto>,
-    /// Root entity declaration and body.
-    pub entity: NomEntityDto,
-    /// Exact `NOM Base` header version string (defaults to `"1.0.0"`).
-    #[serde(default = "default_nom_version")]
-    pub nom_version: String,
-}
-
-impl NomFileDto {
-    /// Converts this wire AST DTO into a validated Layer 1 [`FileNode`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::NomBase`] when bounds, nesting depth, or timestamps are invalid.
-    pub fn try_into_core(self) -> Result<FileNode, CoreError> {
-        if self.deleted.len() > MAX_WIRE_DELETED_BLOCKS {
-            return Err(CoreError::NomBase(NomBaseError::new(
-                NomBaseErrorCode::LimitExceeded,
-                1,
-                1,
-            )));
-        }
-        let modified = match self.entity.modified {
-            Some(ref raw) => parse_wire_timestamp(raw)?,
-            None => NomUtcTimestamp::now(),
-        };
-        let fields = convert_wire_fields(self.entity.fields)?;
-        let mut total_blocks = 0usize;
-        let mut blocks = Vec::with_capacity(self.entity.blocks.len().min(MAX_WIRE_TOTAL_BLOCKS));
-        for block_dto in self.entity.blocks {
-            blocks.push(convert_wire_block(block_dto, 1, &mut total_blocks)?);
-        }
-        let mut deleted = Vec::with_capacity(self.deleted.len());
-        for record in self.deleted {
-            deleted.push(DeletedBlockRecord {
-                block_id: record.block_id,
-                deleted_at: parse_wire_timestamp(&record.deleted_at)?,
-            });
-        }
-        Ok(FileNode {
-            deleted,
-            entity: EntityNode {
-                blocks,
-                directive: self.entity.directive,
-                fields,
-                id: self.entity.id,
-                modified,
-                span: None,
-            },
-            nom_version: self.nom_version,
-        })
-    }
-}
-
-impl From<FileNode> for NomFileDto {
-    fn from(file: FileNode) -> Self {
-        Self {
-            deleted: file
-                .deleted
-                .into_iter()
-                .map(DeletedBlockRecordDto::from)
-                .collect(),
-            entity: NomEntityDto::from(file.entity),
-            nom_version: file.nom_version,
         }
     }
 }
@@ -646,198 +398,57 @@ impl From<RawNomValidation> for RawNomValidationDto {
     }
 }
 
-/// Converts a bounded [`NomBlockDto`] tree into a Layer 1 [`BlockNode`].
-fn convert_wire_block(
-    dto: NomBlockDto,
-    depth: usize,
-    total_blocks: &mut usize,
-) -> Result<BlockNode, CoreError> {
-    if depth > MAX_WIRE_BLOCK_DEPTH || *total_blocks >= MAX_WIRE_TOTAL_BLOCKS {
-        return Err(CoreError::NomBase(NomBaseError::new(
-            NomBaseErrorCode::LimitExceeded,
-            1,
-            1,
-        )));
-    }
-    *total_blocks += 1;
-
-    let modified = match dto.modified {
-        Some(ref raw) => Some(parse_wire_timestamp(raw)?),
-        None => None,
-    };
-
-    if dto.children.len() > MAX_WIRE_STMTS_PER_BLOCK {
-        return Err(CoreError::NomBase(NomBaseError::new(
-            NomBaseErrorCode::LimitExceeded,
-            1,
-            1,
-        )));
-    }
-
-    let mut children = Vec::with_capacity(dto.children.len());
-    for member in dto.children {
-        match member {
-            NomBlockMemberDto::Field(field_dto) => {
-                children.push(BlockMember::Field(convert_wire_field(field_dto)?));
-            }
-            NomBlockMemberDto::SubBlock(sub_block_dto) => {
-                children.push(BlockMember::SubBlock(convert_wire_block(
-                    sub_block_dto,
-                    depth + 1,
-                    total_blocks,
-                )?));
-            }
-        }
-    }
-
-    Ok(BlockNode {
-        children,
-        directive: dto.directive,
-        id: dto.id,
-        modified,
-        span: None,
-    })
-}
-
-/// Converts one [`NomFieldDto`] into a Layer 1 [`FieldNode`] while enforcing argument bounds.
-fn convert_wire_field(dto: NomFieldDto) -> Result<FieldNode, CoreError> {
-    if dto.arguments.is_empty() || dto.arguments.len() > MAX_WIRE_ARGS_PER_FIELD {
-        return Err(CoreError::NomBase(NomBaseError::new(
-            NomBaseErrorCode::LimitExceeded,
-            1,
-            1,
-        )));
-    }
-    let arguments = dto.arguments.into_iter().map(ArgumentToken::from).collect();
-    Ok(FieldNode {
-        argument_spans: Vec::new(),
-        arguments,
-        name: dto.name,
-        span: None,
-    })
-}
-
-/// Converts a bounded list of direct [`NomFieldDto`]s into Layer 1 [`FieldNode`]s.
-fn convert_wire_fields(dtos: Vec<NomFieldDto>) -> Result<Vec<FieldNode>, CoreError> {
-    if dtos.len() > MAX_WIRE_STMTS_PER_BLOCK {
-        return Err(CoreError::NomBase(NomBaseError::new(
-            NomBaseErrorCode::LimitExceeded,
-            1,
-            1,
-        )));
-    }
-    let mut fields = Vec::with_capacity(dtos.len());
-    for dto in dtos {
-        fields.push(convert_wire_field(dto)?);
-    }
-    Ok(fields)
-}
-
-/// Default `NOM Base` version used by serde when omitted on input.
-fn default_nom_version() -> String {
-    DEFAULT_NOM_VERSION.to_owned()
-}
-
-/// Parses a strict `NOM-TYPE-001` timestamp string or returns a typed `NomBase` error.
-fn parse_wire_timestamp(raw: &str) -> Result<NomUtcTimestamp, CoreError> {
-    NomUtcTimestamp::parse_strict(raw).ok_or_else(|| {
-        CoreError::NomBase(NomBaseError::new(NomBaseErrorCode::InvalidTimestamp, 1, 1))
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use stratomicon_core::NomBaseErrorCode;
+
+    use crate::nom_ast::NomBlockMemberDto;
+
     use super::*;
 
     #[test]
-    fn nom_file_dto_round_trips_nested_blocks_and_token_forms_losslessly() {
-        let dto = NomFileDto {
-            deleted: vec![DeletedBlockRecordDto {
-                block_id: "old1".to_owned(),
-                deleted_at: "2026-12-06T11:00:00Z".to_owned(),
-            }],
-            entity: NomEntityDto {
-                blocks: vec![NomBlockDto {
-                    children: vec![
-                        NomBlockMemberDto::Field(NomFieldDto {
-                            arguments: vec![
-                                NomArgTokenDto::Bare("open".to_owned()),
-                                NomArgTokenDto::Quoted("Hello world".to_owned()),
-                            ],
-                            name: "status".to_owned(),
-                        }),
-                        NomBlockMemberDto::SubBlock(NomBlockDto {
-                            children: vec![NomBlockMemberDto::Field(NomFieldDto {
-                                arguments: vec![NomArgTokenDto::Quoted("Sub note".to_owned())],
-                                name: "note".to_owned(),
-                            })],
-                            directive: "detail".to_owned(),
-                            id: "d1".to_owned(),
-                            modified: None,
-                        }),
-                    ],
-                    directive: "acme_card".to_owned(),
-                    id: "c1".to_owned(),
-                    modified: Some("2026-12-06T12:00:00Z".to_owned()),
-                }],
-                directive: "acme_board".to_owned(),
-                fields: vec![NomFieldDto {
-                    arguments: vec![NomArgTokenDto::Bare("1.0.0".to_owned())],
-                    name: "board_spec".to_owned(),
-                }],
-                id: "4bOaRd0001".to_owned(),
-                modified: Some("2026-12-06T12:00:00Z".to_owned()),
-            },
-            nom_version: "1.0.0".to_owned(),
-        };
-
-        let json = serde_json::to_string(&dto).expect("serialize wire AST");
-        let parsed: NomFileDto = serde_json::from_str(&json).expect("deserialize wire AST");
-        let core_file = parsed.try_into_core().expect("convert to FileNode");
-        let round_tripped = NomFileDto::from(core_file);
-        assert_eq!(round_tripped, dto);
-    }
-
-    #[test]
-    fn nom_file_dto_rejects_invalid_timestamp_and_excessive_nesting_depth() {
-        let mut deep = NomBlockDto {
+    fn create_entity_request_dto_enforces_depth_8_and_missing_field_arguments() {
+        let mut depth_9_block = NomBlockDto {
             children: Vec::new(),
             directive: "leaf".to_owned(),
-            id: "b9".to_owned(),
+            id: "b8".to_owned(),
             modified: None,
         };
-        for depth in (1..=MAX_WIRE_BLOCK_DEPTH).rev() {
-            deep = NomBlockDto {
-                children: vec![NomBlockMemberDto::SubBlock(deep)],
+        for level in (1..=7).rev() {
+            depth_9_block = NomBlockDto {
+                children: vec![NomBlockMemberDto::SubBlock(depth_9_block)],
                 directive: "node".to_owned(),
-                id: format!("b{depth}"),
+                id: format!("b{level}"),
                 modified: None,
             };
         }
-        let too_deep = NomFileDto {
-            deleted: Vec::new(),
-            entity: NomEntityDto {
-                blocks: vec![deep],
-                directive: "acme_board".to_owned(),
-                fields: Vec::new(),
-                id: "4bOaRd0001".to_owned(),
-                modified: Some("2026-12-06T12:00:00Z".to_owned()),
-            },
-            nom_version: "1.0.0".to_owned(),
-        };
-        assert!(too_deep.try_into_core().is_err());
 
-        let bad_timestamp = NomFileDto {
-            deleted: Vec::new(),
-            entity: NomEntityDto {
-                blocks: Vec::new(),
-                directive: "acme_board".to_owned(),
-                fields: Vec::new(),
-                id: "4bOaRd0001".to_owned(),
-                modified: Some("not-a-timestamp".to_owned()),
-            },
-            nom_version: "1.0.0".to_owned(),
+        let too_deep = CreateEntityRequestDto {
+            blocks: vec![depth_9_block],
+            directive: "document".to_owned(),
+            fields: Vec::new(),
+            relative_path: None,
+            title: "Too deep".to_owned(),
         };
-        assert!(bad_timestamp.try_into_core().is_err());
+        assert!(matches!(
+            too_deep.try_into_core(),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::LimitExceeded
+        ));
+
+        let empty_field = CreateEntityRequestDto {
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: vec![NomFieldDto {
+                arguments: Vec::new(),
+                name: "status".to_owned(),
+            }],
+            relative_path: None,
+            title: "Empty field".to_owned(),
+        };
+        assert!(matches!(
+            empty_field.try_into_core(),
+            Err(CoreError::NomBase(error))
+                if error.code == NomBaseErrorCode::MissingDirectiveArgument
+        ));
     }
 }

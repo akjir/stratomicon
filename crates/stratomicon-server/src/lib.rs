@@ -17,8 +17,8 @@ mod stdio;
 pub use stratomicon_protocol::{CoreEventDto, CoreEventEnvelopeDto};
 
 pub use crate::config::{
-    api_token_from_env, validate_auth_token, CliParseOutcome, ServerConfig, TransportMode,
-    DEFAULT_BIND_ADDRESS, MAX_AUTH_TOKEN_BYTES,
+    api_token_from_env, parse_loopback_bind_address, validate_auth_token, CliParseOutcome,
+    ServerConfig, TransportMode, DEFAULT_BIND_ADDRESS, MAX_AUTH_TOKEN_BYTES,
 };
 pub use crate::error::ServerError;
 pub use crate::http::{

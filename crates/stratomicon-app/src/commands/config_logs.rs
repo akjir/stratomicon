@@ -15,40 +15,37 @@ use crate::ipc::{AppState, IpcError};
 /// Handles the `clear_logs` IPC command.
 #[tauri::command]
 pub(crate) async fn clear_logs(state: State<'_, AppState>) -> Result<LogSnapshotDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state.core().clear_logs().map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled clear_logs IPC request.",
+        |app_state| app_state.core().clear_logs(),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("core", "Handled clear_logs IPC request.");
-    Ok(response)
 }
 
 /// Handles the `get_config` IPC command.
 #[tauri::command]
 pub(crate) async fn get_config(state: State<'_, AppState>) -> Result<ConfigSnapshotDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state.core().get_config().map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled get_config IPC request.",
+        |app_state| app_state.core().get_config(),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("core", "Handled get_config IPC request.");
-    Ok(response)
 }
 
 /// Handles the `get_logs` IPC command.
 #[tauri::command]
 pub(crate) async fn get_logs(state: State<'_, AppState>) -> Result<LogSnapshotDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state.core().get_logs().map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled get_logs IPC request.",
+        |app_state| app_state.core().get_logs(),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("core", "Handled get_logs IPC request.");
-    Ok(response)
 }
 
 /// Handles the `log_event` IPC command for shell and UI diagnostic events.
@@ -61,22 +58,17 @@ pub(crate) async fn log_event(
     message: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<LogRecordResponseDto, IpcError> {
-    let app_state = state.inner().clone();
     let resolved_fields = fields.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .log_event(
-                &level,
-                &subsystem,
-                &event,
-                &resolved_fields,
-                message.as_deref(),
-            )
-            .map_err(IpcError::from)
+    commands::run_blocking_ipc(state.inner(), "core", "", move |app_state| {
+        app_state.core().log_event(
+            &level,
+            &subsystem,
+            &event,
+            &resolved_fields,
+            message.as_deref(),
+        )
     })
     .await
-    .map_err(|_| IpcError::StateUnavailable)?
 }
 
 /// Handles the `plugin_clear_logs` IPC command enforcing verified Core origin and `log:manage`.
@@ -85,15 +77,10 @@ pub(crate) async fn plugin_clear_logs(
     plugin_id: String,
     state: State<'_, AppState>,
 ) -> Result<LogSnapshotDto, IpcError> {
-    let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .plugin_clear_logs(&plugin_id)
-            .map_err(IpcError::from)
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        app_state.core().plugin_clear_logs(&plugin_id)
     })
     .await
-    .map_err(|_| IpcError::StateUnavailable)?
 }
 
 /// Handles the `plugin_get_config` IPC command enforcing `config:read`.
@@ -104,17 +91,17 @@ pub(crate) async fn plugin_get_config(
     key: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<JsonValue, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .plugin_get_config(&plugin_id, scope, key.as_deref())
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_get_config IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_get_config(&plugin_id, scope, key.as_deref())
+        },
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled plugin_get_config IPC request.");
-    Ok(response)
 }
 
 /// Handles the `plugin_get_logs` IPC command enforcing verified Core origin and `log:read`.
@@ -123,15 +110,10 @@ pub(crate) async fn plugin_get_logs(
     plugin_id: String,
     state: State<'_, AppState>,
 ) -> Result<LogSnapshotDto, IpcError> {
-    let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .plugin_get_logs(&plugin_id)
-            .map_err(IpcError::from)
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        app_state.core().plugin_get_logs(&plugin_id)
     })
     .await
-    .map_err(|_| IpcError::StateUnavailable)?
 }
 
 /// Handles the `plugin_log_event` IPC command attributing entries strictly to `plugin_id`.
@@ -144,22 +126,17 @@ pub(crate) async fn plugin_log_event(
     message: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<LogRecordResponseDto, IpcError> {
-    let app_state = state.inner().clone();
     let resolved_fields = fields.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .plugin_log_event(
-                &plugin_id,
-                &level,
-                &event,
-                &resolved_fields,
-                message.as_deref(),
-            )
-            .map_err(IpcError::from)
+    commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
+        app_state.core().plugin_log_event(
+            &plugin_id,
+            &level,
+            &event,
+            &resolved_fields,
+            message.as_deref(),
+        )
     })
     .await
-    .map_err(|_| IpcError::StateUnavailable)?
 }
 
 /// Handles the `plugin_remove_config_option` IPC command enforcing `config:write` on writable scope.
@@ -170,17 +147,17 @@ pub(crate) async fn plugin_remove_config_option(
     key: String,
     state: State<'_, AppState>,
 ) -> Result<JsonValue, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .plugin_remove_config_option(&plugin_id, scope, &key)
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_remove_config_option IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_remove_config_option(&plugin_id, scope, &key)
+        },
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled plugin_remove_config_option IPC request.");
-    Ok(response)
 }
 
 /// Handles the `plugin_set_config_option` IPC command enforcing `config:write` on writable scope.
@@ -192,17 +169,17 @@ pub(crate) async fn plugin_set_config_option(
     value: JsonValue,
     state: State<'_, AppState>,
 ) -> Result<JsonValue, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .plugin_set_config_option(&plugin_id, scope, &key, &value)
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_set_config_option IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_set_config_option(&plugin_id, scope, &key, &value)
+        },
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("plugin", "Handled plugin_set_config_option IPC request.");
-    Ok(response)
 }
 
 /// Handles the `remove_config_option` IPC command and reapplies window frame mode when needed.
@@ -216,22 +193,21 @@ pub(crate) async fn remove_config_option(
     let is_window_frame = (scope.kind == "module" || scope.kind == "section")
         && scope.name == "app"
         && key == "window_frame";
-    let app_state = state.inner().clone();
-    let (response, updated_frame_mode) = tauri::async_runtime::spawn_blocking(move || {
-        let snapshot = app_state
-            .core()
-            .remove_config_option(scope, &key)
-            .map_err(IpcError::from)?;
-        let frame_mode =
-            is_window_frame.then(|| platform_window::configured_window_frame_mode(&app_state));
-        Ok::<_, IpcError>((snapshot, frame_mode))
-    })
-    .await
-    .map_err(|_| IpcError::StateUnavailable)??;
+    let (response, updated_frame_mode) = commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled remove_config_option IPC request.",
+        move |app_state| {
+            let snapshot = app_state.core().remove_config_option(scope, &key)?;
+            let frame_mode =
+                is_window_frame.then(|| platform_window::configured_window_frame_mode(&app_state));
+            Ok::<_, IpcError>((snapshot, frame_mode))
+        },
+    )
+    .await?;
     if let Some(frame_mode) = updated_frame_mode {
         platform_window::apply_window_frame_mode(&app_handle, frame_mode);
     }
-    commands::log_debug("core", "Handled remove_config_option IPC request.");
     Ok(response)
 }
 
@@ -242,19 +218,18 @@ pub(crate) async fn save_raw_config_nom(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ConfigSnapshotDto, IpcError> {
-    let app_state = state.inner().clone();
-    let (response, frame_mode) = tauri::async_runtime::spawn_blocking(move || {
-        let snapshot = app_state
-            .core()
-            .save_raw_config_nom(&raw_source)
-            .map_err(IpcError::from)?;
-        let mode = platform_window::configured_window_frame_mode(&app_state);
-        Ok::<_, IpcError>((snapshot, mode))
-    })
-    .await
-    .map_err(|_| IpcError::StateUnavailable)??;
+    let (response, frame_mode) = commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled save_raw_config_nom IPC request.",
+        move |app_state| {
+            let snapshot = app_state.core().save_raw_config_nom(&raw_source)?;
+            let mode = platform_window::configured_window_frame_mode(&app_state);
+            Ok::<_, IpcError>((snapshot, mode))
+        },
+    )
+    .await?;
     platform_window::apply_window_frame_mode(&app_handle, frame_mode);
-    commands::log_debug("core", "Handled save_raw_config_nom IPC request.");
     Ok(response)
 }
 
@@ -270,21 +245,20 @@ pub(crate) async fn set_config_option(
     let is_window_frame = (scope.kind == "module" || scope.kind == "section")
         && scope.name == "app"
         && key == "window_frame";
-    let app_state = state.inner().clone();
-    let (response, updated_frame_mode) = tauri::async_runtime::spawn_blocking(move || {
-        let snapshot = app_state
-            .core()
-            .set_config_option(scope, &key, &value)
-            .map_err(IpcError::from)?;
-        let frame_mode =
-            is_window_frame.then(|| platform_window::configured_window_frame_mode(&app_state));
-        Ok::<_, IpcError>((snapshot, frame_mode))
-    })
-    .await
-    .map_err(|_| IpcError::StateUnavailable)??;
+    let (response, updated_frame_mode) = commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled set_config_option IPC request.",
+        move |app_state| {
+            let snapshot = app_state.core().set_config_option(scope, &key, &value)?;
+            let frame_mode =
+                is_window_frame.then(|| platform_window::configured_window_frame_mode(&app_state));
+            Ok::<_, IpcError>((snapshot, frame_mode))
+        },
+    )
+    .await?;
     if let Some(frame_mode) = updated_frame_mode {
         platform_window::apply_window_frame_mode(&app_handle, frame_mode);
     }
-    commands::log_debug("core", "Handled set_config_option IPC request.");
     Ok(response)
 }

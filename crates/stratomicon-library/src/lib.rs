@@ -16,6 +16,7 @@ pub mod identifier;
 pub mod nom_base;
 pub mod nom_id;
 pub mod path;
+pub mod semver;
 pub mod sha256;
 pub mod time;
 pub mod uri;
@@ -50,6 +51,9 @@ pub use crate::path::{
     is_valid_relative_path_segment, join_relative_path, mime_type_for_path,
     rewrite_relative_path_prefix, split_file_name_stem_extension, MAX_FOLDER_NAME_BYTES,
 };
+pub use crate::semver::{
+    is_valid_semver, PreReleaseIdentifier, SemVer, SemVerError, MAX_SEMVER_BYTES,
+};
 pub use crate::sha256::{
     constant_time_eq_bytes, encode_hex_lower, is_valid_sha256_hex, sha256_bytes, sha256_hex,
     CanonicalDigestHasher, Sha256, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS, PLUGIN_PACKAGE_HASH_DOMAIN,
@@ -60,4 +64,7 @@ pub use crate::time::{
     system_time_to_unix_ms, NomUtcTimestamp, ParseTimestampError, UtcTimestamp, NOM_DATE_LEN,
     NOM_UTC_TIMESTAMP_LEN, SECONDS_PER_DAY,
 };
-pub use crate::uri::{is_truthy_env_flag, percent_decode_utf8, truncate_utf8, PercentDecodeError};
+pub use crate::uri::{
+    is_truthy_env_flag, percent_decode_utf8, sanitize_single_line_label, truncate_utf8,
+    PercentDecodeError,
+};

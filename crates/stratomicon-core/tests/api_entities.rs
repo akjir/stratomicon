@@ -365,9 +365,34 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
     let _ = core
         .set_config_option(editor_scope.clone(), "auto_format", ConfigValue::Bool(true))
         .expect("re-enabling auto_format");
+    assert!(
+        matches!(
+            core.set_config_option(editor_scope, "tab_width", ConfigValue::Integer(99)),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ),
+        "writing out-of-range editor.tab_width must be rejected"
+    );
+
+    // Defensive clamping still applies when loading a hand-edited config.nom from disk.
+    let hand_edited_config = vault_dir.join(".stratomicon").join("config.nom");
+    fs::write(
+        &hand_edited_config,
+        concat!(
+            "NOM 1.0.0\n\n",
+            "config 4cFgEdIt01 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    editor 3eDtAb01 2026-12-06T12:00:00Z {\n",
+            "        auto_format true\n",
+            "        tab_width 99\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write hand-edited config with out-of-range tab_width");
     let _ = core
-        .set_config_option(editor_scope, "tab_width", ConfigValue::Integer(99))
-        .expect("setting out-of-range tab_width");
+        .configure_config_path(&hand_edited_config)
+        .expect("loading hand-edited config must succeed");
     let messy_source =
         "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\ndoc_spec 0.1.0\n}\n";
     let saved_clamped = core
@@ -610,6 +635,26 @@ fn off_lock_index_rebuild_catches_up_concurrent_edits_and_rejects_stale_vault_ep
         !leftover_staging,
         "stale staging sqlite files must be deleted automatically on rejection"
     );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn save_raw_nom_rejects_entity_directive_mutation() {
+    let vault_dir = common::unique_temp_vault("raw-nom-directive-immutable");
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("starter vault must open");
+
+    let existing = core
+        .get_entity("4wElC0mE1a")
+        .expect("welcome document must exist");
+    let mutated_directive = existing.raw_nom.replacen("document ", "record ", 1);
+    assert!(matches!(
+        core.save_raw_nom("4wElC0mE1a", &mutated_directive),
+        Err(CoreError::EntityDirectiveMismatch)
+    ));
 
     let _ = fs::remove_dir_all(&vault_dir);
 }

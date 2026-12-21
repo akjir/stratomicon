@@ -23,6 +23,7 @@ const ICON_SIZE_CLASSES = Object.freeze({
     sm: "skit-icon-sm",
     xs: "skit-icon-xs",
 });
+const MAX_CHILD_DEPTH = 16;
 const SAFE_SVG_SHAPE_TAGS = new Set([
     "circle",
     "ellipse",
@@ -57,6 +58,28 @@ export function appendChildren(documentObject, parent, children) {
         fragment.appendChild(node);
     }
     parent.appendChild(fragment);
+}
+
+/**
+ * Attaches an event listener and passes `{ signal }` only when `signal` is a valid
+ * `AbortSignal`-like object so standard DOM and Node `EventTarget` never throw on `{ signal: null }`.
+ * @param {{ addEventListener: Function }} target Event target (DOM element, Document, or EventTarget).
+ * @param {string} eventType Event type name.
+ * @param {Function} listener Event callback.
+ * @param {AbortSignal | null | undefined} [signal] Optional abort signal.
+ */
+export function attachOptionalSignalListener(target, eventType, listener, signal) {
+    if (
+        signal !== null &&
+        signal !== undefined &&
+        typeof signal === "object" &&
+        typeof signal.aborted === "boolean" &&
+        typeof signal.addEventListener === "function"
+    ) {
+        target.addEventListener(eventType, listener, { signal });
+        return;
+    }
+    target.addEventListener(eventType, listener);
 }
 
 /**
@@ -313,30 +336,57 @@ function applyAttributes(element, attributes) {
 }
 
 /**
- * Normalizes a child value or flat array of child values into safe DOM `Node` instances.
+ * Recursively collects safe DOM `Node` instances from a child value, nested array, or iterable.
+ * Strings become text nodes and are never parsed as HTML; nesting beyond `MAX_CHILD_DEPTH` or
+ * cyclic iterable references are safely ignored.
  * @param {Document} documentObject DOM document factory.
- * @param {UiChildInput} input Candidate child node, string, or array.
+ * @param {unknown} input Candidate child node, string, or nested iterable.
+ * @param {Array<Node>} result Output node accumulator.
+ * @param {number} depth Current nesting depth.
+ * @param {Set<object>} activeIterables Ancestor iterables currently being traversed.
+ */
+function collectChildNodesRecursive(documentObject, input, result, depth, activeIterables) {
+    if (input === null || input === undefined || input === false || depth > MAX_CHILD_DEPTH) {
+        return;
+    }
+    if (typeof input === "string") {
+        result.push(documentObject.createTextNode(input));
+        return;
+    }
+    if (typeof input !== "object") {
+        return;
+    }
+    if ("nodeType" in input) {
+        result.push(/** @type {Node} */ (input));
+        return;
+    }
+    if (depth >= MAX_CHILD_DEPTH || activeIterables.has(input)) {
+        return;
+    }
+    const iteratorFactory = /** @type {{ [Symbol.iterator]?: unknown }} */ (input)[Symbol.iterator];
+    if (typeof iteratorFactory !== "function") {
+        return;
+    }
+    activeIterables.add(input);
+    try {
+        for (const item of /** @type {Iterable<unknown>} */ (input)) {
+            collectChildNodesRecursive(documentObject, item, result, depth + 1, activeIterables);
+        }
+    } finally {
+        activeIterables.delete(input);
+    }
+}
+
+/**
+ * Normalizes a child value or nested iterable of child values into safe DOM `Node` instances.
+ * @param {Document} documentObject DOM document factory.
+ * @param {UiChildInput} input Candidate child node, string, or nested iterable.
  * @returns {Array<Node>}
  */
 function collectSafeChildNodes(documentObject, input) {
     /** @type {Array<Node>} */
     const result = [];
-    if (input === null || input === undefined || input === false) {
-        return result;
-    }
-    const items = Array.isArray(input) ? input : [input];
-    for (const item of items) {
-        if (item === null || item === undefined || item === false) {
-            continue;
-        }
-        if (typeof item === "string") {
-            result.push(documentObject.createTextNode(item));
-            continue;
-        }
-        if (typeof item === "object" && "nodeType" in item) {
-            result.push(/** @type {Node} */ (item));
-        }
-    }
+    collectChildNodesRecursive(documentObject, input, result, 0, new Set());
     return result;
 }
 

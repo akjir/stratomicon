@@ -491,3 +491,72 @@ test("heading defaults, constants, and computeHeadingNumbers enforce H1 to H3 nu
     assert.equal(orphanSubHeadings.get("oH2a"), "0.1");
     assert.equal(orphanSubHeadings.get("oH3a"), "0.1.1");
 });
+
+test("validateDraftNomFile rejects invalid NOM Base 1.0.0 bare argument tokens", () => {
+    const invalidBareValues = [
+        "",
+        "has space",
+        "tab\there",
+        "new\nline",
+        'quote"inside',
+        "open{brace",
+        "close}brace",
+        "hash#comment",
+        "ctrl\u001bchar",
+        "bidi\u202eoverride",
+        "nonasciié",
+        "a".repeat(65_537),
+    ];
+    for (const badBare of invalidBareValues) {
+        const draft = {
+            deleted: [],
+            entity: {
+                blocks: [
+                    makeBlock("callout", "cAlB", [
+                        { arguments: [{ kind: "bare", value: badBare }], name: "tone" },
+                        { arguments: [{ kind: "quoted", value: "ok" }], name: "body" },
+                    ]),
+                ],
+                directive: "document",
+                fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                id: WELCOME_ENTITY_ID,
+            },
+            nomVersion: "1.0.0",
+        };
+        const result = validateDraftNomFile(draft);
+        assert.equal(
+            result.valid,
+            false,
+            `validateDraftNomFile must reject invalid bare token ${JSON.stringify(badBare)}`
+        );
+        assert.ok(
+            result.errors.some((issue) => issue.blockId === "cAlB" && issue.field === "tone"),
+            `Expected error on tone field for bare token ${JSON.stringify(badBare)}`
+        );
+    }
+
+    // Valid bare words (SemVer, ISO timestamp, negative/float numbers, URL-like ASCII without forbidden chars) pass.
+    const validDraft = {
+        deleted: [],
+        entity: {
+            blocks: [
+                makeBlock("custom", "cUs1", [
+                    {
+                        arguments: [
+                            { kind: "bare", value: "0.1.0" },
+                            { kind: "bare", value: "2026-12-21T21:00:00Z" },
+                            { kind: "bare", value: "-42.5" },
+                            { kind: "bare", value: "a'b;c:d" },
+                        ],
+                        name: "meta",
+                    },
+                ]),
+            ],
+            directive: "document",
+            fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+            id: WELCOME_ENTITY_ID,
+        },
+        nomVersion: "1.0.0",
+    };
+    assert.deepEqual(validateDraftNomFile(validDraft), { errors: [], valid: true });
+});

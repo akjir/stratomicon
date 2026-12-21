@@ -16,8 +16,11 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use stratomicon_library::{is_valid_identifier, MAX_IDENTIFIER_BYTES};
+use stratomicon_library::{
+    is_valid_identifier, split_file_name_stem_extension, MAX_IDENTIFIER_BYTES,
+};
 
+use crate::manifest::paths;
 use crate::manifest::types::{FileHandlerSpec, PluginManifest, PluginOrigin};
 
 /// Active plugin file-handler candidate matching a specific file extension.
@@ -87,11 +90,12 @@ pub fn extension_to_config_key(extension: &str) -> Option<String> {
 #[must_use]
 pub fn extract_lowercase_extension(relative_path: &str) -> Option<String> {
     let file_name = relative_path.rsplit(['/', '\\']).next()?;
-    let dot_index = file_name.rfind('.')?;
-    if dot_index == 0 || dot_index + 1 >= file_name.len() {
-        return None;
+    let (_, extension) = split_file_name_stem_extension(file_name);
+    if extension.is_empty() {
+        None
+    } else {
+        Some(extension.to_ascii_lowercase())
     }
-    file_name.get(dot_index..).map(str::to_ascii_lowercase)
 }
 
 /// Returns true when `relative_path` ends with `.nom` (ASCII case-insensitive) and has a stem.
@@ -100,21 +104,22 @@ pub fn has_nom_extension(relative_path: &str) -> bool {
     let Some(file_name) = relative_path.rsplit(['/', '\\']).next() else {
         return false;
     };
-    let bytes = file_name.as_bytes();
-    bytes.len() > 4
-        && bytes
-            .get(bytes.len() - 4..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".nom"))
+    let (_, extension) = split_file_name_stem_extension(file_name);
+    extension.eq_ignore_ascii_case(".nom")
 }
 
 /// Normalizes a dot-prefixed or bare extension into canonical lowercase `".pdf"`, rejecting `.nom`,
-/// path separators, empty strings, and invalid identifiers.
+/// path separators, empty strings, and invalid manifest extension syntax.
 #[must_use]
 pub fn normalize_handled_extension(raw: &str) -> Option<String> {
-    let key = extension_to_config_key(raw)?;
-    let mut normalized = String::with_capacity(key.len().saturating_add(1));
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    if !paths::is_valid_extension_body(stripped) {
+        return None;
+    }
+    let mut normalized = String::with_capacity(stripped.len().saturating_add(1));
     normalized.push('.');
-    normalized.push_str(&key);
+    normalized.push_str(&stripped.to_ascii_lowercase());
     Some(normalized)
 }
 

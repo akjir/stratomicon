@@ -252,6 +252,165 @@ test("sanitizeMermaidSvg strips XSS elements, event handlers, unsafe URLs, and C
     );
 });
 
+test("sanitizeCssText blocks multi-pass reassembly bypasses and fails closed on non-convergent CSS", () => {
+    const hostDoc = createMockDocument();
+    const globalObject = createMockDomParserGlobal();
+
+    const reassemblyVectors = [
+        'background: u-moz-bindingrl("https://evil.test/x.png");',
+        '@imp-moz-bindingort "https://evil.test/x.css";',
+        '@im@import;port "https://evil.test/x.css";',
+        '@font@font-face{}-face{ font-family: Evil; src: url("https://evil.test/f.woff2"); }',
+        "width: expreexpression(ssion(alert(1)));",
+        'background: \\\\-moz-binding75rl("https://evil.test/esc.png");',
+        'background: u/expression(*comment*expression()/rl("https://evil.test/c.png");',
+    ];
+    for (const vector of reassemblyVectors) {
+        const sanitized = sanitizeCssText(vector);
+        const lower = sanitized.toLowerCase();
+        assert.equal(lower.includes("evil.test"), false, `must neutralize external URL in: ${vector} -> ${sanitized}`);
+        assert.equal(lower.includes("@import"), false, `must neutralize @import in: ${vector} -> ${sanitized}`);
+        assert.equal(lower.includes("@font-face"), false, `must neutralize @font-face in: ${vector} -> ${sanitized}`);
+        assert.equal(lower.includes("expression("), false, `must neutralize expression( in: ${vector} -> ${sanitized}`);
+        assert.equal(lower.includes("url("), false, `must neutralize reassembled url( in: ${vector} -> ${sanitized}`);
+    }
+
+    // Deeply nested reassembly exceeding the bounded pass ceiling fails closed and drops <style>.
+    const nonConvergentCss = `.safe { fill: #fff; } width: ${"expre".repeat(12)}expression(${"ssion(".repeat(12)}alert(1));`;
+    assert.equal(
+        sanitizeCssText(nonConvergentCss),
+        "",
+        "non-convergent CSS exceeding fixed-point pass limit must fail closed to empty string"
+    );
+    const nonConvergentSvg = `<svg xmlns="http://www.w3.org/2000/svg"><style>${nonConvergentCss}</style><rect width="10" height="10"/></svg>`;
+    const sanitizedSvg = sanitizeMermaidSvg(hostDoc, nonConvergentSvg, globalObject);
+    assert.equal(sanitizedSvg.ok, true);
+    assert.equal(
+        sanitizedSvg.svgElement?.querySelector("style"),
+        null,
+        "SVG <style> that fails to converge during CSS sanitization must be dropped"
+    );
+});
+
+test("sanitizeMermaidSvg blocks external or scriptable url(...) on all SVG funciri presentation attributes while preserving local fragments", () => {
+    const hostDoc = createMockDocument();
+    const globalObject = createMockDomParserGlobal();
+    const funciriAttributes = [
+        "fill",
+        "stroke",
+        "filter",
+        "clip-path",
+        "mask",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+        "cursor",
+    ];
+    const hostileUrls = [
+        "url(https://evil.test/leak.svg#p)",
+        "url(/api/vault/secret)",
+        "url(data:image/svg+xml,<svg/>)",
+        "url(javascript:alert(1))",
+        'URL("https://evil.test/upper.svg#u")',
+        "url (https://evil.test/space.svg#s)",
+        "\\75rl(https://evil.test/hex.svg#h)",
+        'image-set("https://evil.test/set.png" 1x)',
+        "url(#safe-id) url(https://evil.test/mixed.svg#m)",
+    ];
+
+    for (const attributeName of funciriAttributes) {
+        for (const hostileValue of hostileUrls) {
+            const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg"><path ${attributeName}='${hostileValue}' d="M0 0 L10 10"/></svg>`;
+            const result = sanitizeMermaidSvg(hostDoc, svgMarkup, globalObject);
+            assert.equal(result.ok, true);
+            const pathNode = result.svgElement?.querySelector("path");
+            assert.ok(pathNode);
+            assert.equal(
+                pathNode.getAttribute(attributeName),
+                null,
+                `${attributeName}="${hostileValue}" must be stripped`
+            );
+        }
+    }
+
+    // Valid local fragment references and plain paint/cursor values remain intact and properly scoped.
+    const safeSvg = [
+        '<svg xmlns="http://www.w3.org/2000/svg">',
+        "<defs>",
+        '<linearGradient id="grad-a"><stop offset="0%"/></linearGradient>',
+        '<filter id="filt-a"></filter>',
+        '<clipPath id="clip-a"></clipPath>',
+        '<mask id="mask-a"></mask>',
+        '<marker id="mark-a"></marker>',
+        "</defs>",
+        '<path fill="url(#grad-a) #fff" stroke="url(#grad-a)" filter="url(#filt-a)" clip-path="url(#clip-a)" mask="url(#mask-a)" marker-start="url(#mark-a)" marker-mid="url(#mark-a)" marker-end="url(#mark-a)" cursor="pointer" d="M0 0 L5 5"/>',
+        "</svg>",
+    ].join("");
+    const safeResult = sanitizeMermaidSvg(hostDoc, safeSvg, globalObject);
+    assert.equal(safeResult.ok, true);
+    const safePath = safeResult.svgElement?.querySelector("path");
+    const scopedGrad = safeResult.svgElement?.querySelector("lineargradient")?.getAttribute("id")
+        ?? safeResult.svgElement?.querySelector("linearGradient")?.getAttribute("id");
+    const scopedFilter = safeResult.svgElement?.querySelector("filter")?.getAttribute("id");
+    const scopedClip = safeResult.svgElement?.querySelector("clippath")?.getAttribute("id")
+        ?? safeResult.svgElement?.querySelector("clipPath")?.getAttribute("id");
+    const scopedMask = safeResult.svgElement?.querySelector("mask")?.getAttribute("id");
+    const scopedMarker = safeResult.svgElement?.querySelector("marker")?.getAttribute("id");
+    assert.equal(safePath?.getAttribute("fill"), `url(#${scopedGrad}) #fff`);
+    assert.equal(safePath?.getAttribute("stroke"), `url(#${scopedGrad})`);
+    assert.equal(safePath?.getAttribute("filter"), `url(#${scopedFilter})`);
+    assert.equal(safePath?.getAttribute("clip-path"), `url(#${scopedClip})`);
+    assert.equal(safePath?.getAttribute("mask"), `url(#${scopedMask})`);
+    assert.equal(safePath?.getAttribute("marker-start"), `url(#${scopedMarker})`);
+    assert.equal(safePath?.getAttribute("marker-mid"), `url(#${scopedMarker})`);
+    assert.equal(safePath?.getAttribute("marker-end"), `url(#${scopedMarker})`);
+    assert.equal(safePath?.getAttribute("cursor"), "pointer");
+});
+
+test("sanitizeMermaidSvg scopes CSS IDs in compound class and pseudo selectors", () => {
+    const hostDoc = createMockDocument();
+    const globalObject = createMockDomParserGlobal();
+    const svgWithCompoundSelectors = [
+        '<svg id="stratomicon-mmd-1" xmlns="http://www.w3.org/2000/svg">',
+        "<style>",
+        "#stratomicon-mmd-1.flowchart { fill: #fff; }",
+        "#stratomicon-mmd-1:hover { opacity: 0.9; }",
+        '#stratomicon-mmd-1::after { content: ""; }',
+        "#stratomicon-mmd-1.node:hover { stroke: #123; }",
+        "</style>",
+        '<g class="node"><rect width="10" height="10"/></g>',
+        "</svg>",
+    ].join("");
+
+    const result = sanitizeMermaidSvg(hostDoc, svgWithCompoundSelectors, globalObject);
+    assert.equal(result.ok, true);
+    const scopedRootId = result.svgElement?.getAttribute("id");
+    assert.ok(scopedRootId && scopedRootId !== "stratomicon-mmd-1");
+    const cssText = result.svgElement?.querySelector("style")?.textContent ?? "";
+    assert.equal(
+        cssText.includes(`#${scopedRootId}.flowchart`),
+        true,
+        `expected compound class selector to be rewritten, got: ${cssText}`
+    );
+    assert.equal(
+        cssText.includes(`#${scopedRootId}:hover`),
+        true,
+        `expected pseudo-class selector to be rewritten, got: ${cssText}`
+    );
+    assert.equal(
+        cssText.includes(`#${scopedRootId}::after`),
+        true,
+        `expected pseudo-element selector to be rewritten, got: ${cssText}`
+    );
+    assert.equal(
+        cssText.includes(`#${scopedRootId}.node:hover`),
+        true,
+        `expected chained compound+pseudo selector to be rewritten, got: ${cssText}`
+    );
+    assert.equal(cssText.includes("#fff"), true, "hex color literal must remain untouched");
+    assert.equal(cssText.includes("#123"), true, "hex color literal must remain untouched");
+});
+
 test("sanitizeMermaidSvg parses HTML5 <br>/<hr> foreignObject labels via safe text/html fallback and scopes SVG IDs uniquely per mount", () => {
     const hostDoc = createMockDocument();
     const html5FallbackGlobal = {
@@ -887,6 +1046,297 @@ test("<stratomicon-mermaid-block> renders SVG, copies source, live-previews edit
         element.disconnectedCallback();
     } finally {
         setMermaidRendererForTests(null);
+        disposeMermaidRuntime();
+    }
+});
+
+test("<stratomicon-mermaid-block> blocks live AST mutation on invalid input and enforces NOM-LEX-001 forbidden scalars", async () => {
+    disposeMermaidRuntime();
+    const doc = createMockDocument();
+    const globalObject = {
+        ...createMockDomParserGlobal(),
+        customElements: doc.customElements,
+    };
+    mermaidBlockModule.registerNomComponents(globalObject);
+    setMermaidRendererForTests(async ({ source }) => ({
+        error: null,
+        ok: true,
+        svg: `<svg xmlns="http://www.w3.org/2000/svg"><text>${source}</text></svg>`,
+    }));
+
+    try {
+        const element = doc.createElement("stratomicon-mermaid-block");
+        doc.body.appendChild(element);
+        let dirtyCalls = 0;
+        const block = makeMermaidBlock("vAl1", "flowchart TD\nA --> B", "Valid caption");
+
+        element.setPluginContext({
+            handler: { appliesTo: ["*"], directive: "mermaid_diagram", priority: 100, tagName: "stratomicon-mermaid-block" },
+            nom: {
+                block,
+                globalObject,
+                isEditing: true,
+                onDirtyChange() {
+                    dirtyCalls += 1;
+                },
+                readOnly: false,
+                theme: "dark",
+            },
+            pluginId: "mermaid",
+            resolveAssetUrl: (assetPath) => `mock-plugin://mermaid/${assetPath}`,
+            signal: new AbortController().signal,
+        });
+        await flushMicrotasks();
+
+        const captionInput = element.querySelector(".mermaid-caption-input");
+        const sourceArea = element.querySelector(".mermaid-source-area");
+        assert.ok(captionInput && sourceArea);
+
+        const forbiddenSamples = [
+            { label: "C1 control U+0085", value: "Bad\u0085caption" },
+            { label: "C1 control U+009F", value: "Bad\u009Fcaption" },
+            { label: "BOM U+FEFF", value: "\uFEFFBad" },
+            { label: "BiDi override U+202E", value: "Bad\u202Etext" },
+            { label: "BiDi isolate U+2066", value: "Bad\u2066text" },
+            { label: "BiDi isolate U+2069", value: "Bad\u2069text" },
+            { label: "NUL control U+0000", value: "Bad\u0000text" },
+            { label: "Over caption scalar cap", value: "a".repeat(257) },
+        ];
+
+        const getFieldValue = (fieldName) =>
+            block.children.find((member) => member.kind === "field" && member.name === fieldName)?.arguments?.[0]?.value;
+
+        for (const sample of forbiddenSamples) {
+            captionInput.value = sample.value;
+            captionInput.dispatchEvent({ type: "input" });
+            assert.equal(
+                captionInput.getAttribute("aria-invalid"),
+                "true",
+                `caption must reject ${sample.label}`
+            );
+            assert.equal(
+                getFieldValue("caption"),
+                "Valid caption",
+                `invalid caption (${sample.label}) must NOT mutate live block AST`
+            );
+            assert.equal(dirtyCalls, 0, `invalid caption (${sample.label}) must not mark dirty`);
+        }
+
+        const forbiddenBodySamples = [
+            { label: "C1 control U+0080", value: "flowchart TD\nA --> B\u0080" },
+            { label: "BOM U+FEFF", value: "\uFEFFflowchart TD\nA --> B" },
+            { label: "BiDi override U+202A", value: "flowchart TD\n\u202AA --> B" },
+            { label: "BiDi override U+202E", value: "flowchart TD\n\u202EA --> B" },
+            { label: "BiDi isolate U+2066", value: "flowchart TD\n\u2066A --> B" },
+            { label: "Unpaired surrogate", value: "flowchart TD\n\uD800" },
+        ];
+
+        for (const sample of forbiddenBodySamples) {
+            sourceArea.value = sample.value;
+            sourceArea.dispatchEvent({ type: "input" });
+            assert.equal(
+                sourceArea.getAttribute("aria-invalid"),
+                "true",
+                `body must reject ${sample.label}`
+            );
+            assert.equal(
+                getFieldValue("body"),
+                "flowchart TD\nA --> B",
+                `invalid body (${sample.label}) must NOT mutate live block AST`
+            );
+            assert.equal(dirtyCalls, 0, `invalid body (${sample.label}) must not mark dirty`);
+        }
+
+        // Valid input afterward mutates live AST, clears aria-invalid, and marks dirty.
+        captionInput.value = "Updated caption";
+        captionInput.dispatchEvent({ type: "input" });
+        assert.equal(captionInput.getAttribute("aria-invalid"), null);
+        assert.equal(getFieldValue("caption"), "Updated caption");
+        assert.equal(dirtyCalls, 1);
+
+        sourceArea.value = "flowchart LR\nX --> Y";
+        sourceArea.dispatchEvent({ type: "input" });
+        assert.equal(sourceArea.getAttribute("aria-invalid"), null);
+        assert.equal(getFieldValue("body"), "flowchart LR\nX --> Y");
+        assert.equal(dirtyCalls, 2);
+
+        element.disconnectedCallback();
+    } finally {
+        setMermaidRendererForTests(null);
+        disposeMermaidRuntime();
+    }
+});
+
+test("mermaid_engine aborts in-flight and queued renders without stalling siblings and schedules idle teardown when last mount unmounts during init", async () => {
+    disposeMermaidRuntime();
+    setMermaidRendererForTests(null);
+
+    const doc = createMockDocument();
+    const windowListeners = new Map();
+    const globalObject = {
+        MessageChannel,
+        addEventListener(type, fn) {
+            if (!windowListeners.has(type)) {
+                windowListeners.set(type, new Set());
+            }
+            windowListeners.get(type).add(fn);
+        },
+        crypto: globalThis.crypto,
+        location: { href: "http://127.0.0.1:3847/" },
+        removeEventListener(type, fn) {
+            windowListeners.get(type)?.delete(fn);
+        },
+    };
+    const emitWindowMessage = (event) => {
+        for (const fn of [...(windowListeners.get("message") ?? [])]) {
+            fn(event);
+        }
+    };
+
+    /** @type {Array<string>} */
+    const receivedSources = [];
+    /** @type {Array<() => void>} */
+    const pendingHandshakes = [];
+    let delayHandshake = false;
+
+    const originalCreateElement = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const element = originalCreateElement(tagName);
+        if (String(tagName).toLowerCase() === "iframe") {
+            let currentSrc = "";
+            const fakeContentWindow = {
+                postMessage(data, _origin, transfer) {
+                    if (data?.type === "stratomicon:mermaid:init" && Array.isArray(transfer) && transfer[0]) {
+                        const port = transfer[0];
+                        port.onmessage = (portEvent) => {
+                            const message = portEvent.data;
+                            if (message?.type === "dispose") {
+                                port.close();
+                                return;
+                            }
+                            receivedSources.push(message.source);
+                            if (message.source === "HANG_FOREVER") {
+                                // Intentionally never reply to simulate slow/hung render.
+                                return;
+                            }
+                            port.postMessage({
+                                ok: true,
+                                requestId: message.requestId,
+                                svg: `<svg xmlns="http://www.w3.org/2000/svg"><text>${message.source}</text></svg>`,
+                            });
+                        };
+                    }
+                },
+            };
+            element.contentWindow = fakeContentWindow;
+            Object.defineProperty(element, "src", {
+                get() {
+                    return currentSrc;
+                },
+                set(nextValue) {
+                    currentSrc = String(nextValue);
+                    const hashIndex = currentSrc.indexOf("#nonce=");
+                    if (hashIndex !== -1) {
+                        const nonce = currentSrc.slice(hashIndex + "#nonce=".length);
+                        const triggerReady = () => {
+                            emitWindowMessage({
+                                data: { nonce, type: "stratomicon:mermaid:ready" },
+                                origin: "http://127.0.0.1:3847",
+                                source: fakeContentWindow,
+                            });
+                        };
+                        if (delayHandshake) {
+                            pendingHandshakes.push(triggerReady);
+                        } else {
+                            queueMicrotask(triggerReady);
+                        }
+                    }
+                },
+            });
+        }
+        return element;
+    };
+
+    try {
+        const sandboxUrl = "/api/plugins/mermaid/assets/ui/mermaid-sandbox.html?v=abcdef012345";
+        acquireMermaidMount();
+
+        const abortFirst = new AbortController();
+        const abortQueued = new AbortController();
+        const startedAt = Date.now();
+
+        const hungRender = renderMermaidDiagram({
+            documentObject: doc,
+            globalObject,
+            sandboxUrl,
+            signal: abortFirst.signal,
+            source: "HANG_FOREVER",
+            theme: "dark",
+        });
+        const skippedQueuedRender = renderMermaidDiagram({
+            documentObject: doc,
+            globalObject,
+            sandboxUrl,
+            signal: abortQueued.signal,
+            source: "SKIP_ME",
+            theme: "dark",
+        });
+        const siblingRender = renderMermaidDiagram({
+            documentObject: doc,
+            globalObject,
+            sandboxUrl,
+            source: "SIBLING_OK",
+            theme: "dark",
+        });
+
+        // Abort the queued middle render first, then abort the hung in-flight render.
+        abortQueued.abort();
+        const skippedResult = await skippedQueuedRender;
+        assert.equal(skippedResult.ok, false, "aborted queued render must settle immediately as aborted");
+
+        await flushMicrotasks();
+        abortFirst.abort();
+        const [hungResult, siblingResult] = await Promise.all([hungRender, siblingRender]);
+        const elapsedMs = Date.now() - startedAt;
+
+        assert.equal(hungResult.ok, false, "aborted in-flight render must resolve as aborted");
+        assert.equal(siblingResult.ok, true, "sibling render behind aborted request must succeed");
+        assert.ok(siblingResult.svg?.includes("SIBLING_OK"));
+        assert.equal(
+            receivedSources.includes("SKIP_ME"),
+            false,
+            "aborted queued render must never be posted to sandbox"
+        );
+        assert.ok(
+            elapsedMs < 2000,
+            `aborting in-flight render must not stall sibling for RENDER_TIMEOUT_MS (elapsed ${elapsedMs}ms)`
+        );
+
+        // Idle iframe leak check: if activeMountCount is 0 when iframe finishes handshake, idle timer must be scheduled.
+        disposeMermaidRuntime();
+        delayHandshake = true;
+        const initRender = renderMermaidDiagram({
+            documentObject: doc,
+            globalObject,
+            sandboxUrl,
+            source: "AFTER_UNMOUNT_INIT",
+            theme: "dark",
+        });
+        await flushMicrotasks();
+        assert.equal(pendingHandshakes.length, 1);
+        assert.equal(getMermaidRuntimeDiagnosticsForTests().activeMountCount, 0);
+        // Complete handshake while activeMountCount === 0.
+        pendingHandshakes.shift()();
+        const initResult = await initRender;
+        assert.equal(initResult.ok, true);
+        const diag = getMermaidRuntimeDiagnosticsForTests();
+        assert.equal(diag.hasSandbox, true);
+        assert.equal(
+            diag.hasIdleTimer,
+            true,
+            "sandbox initialized with activeMountCount === 0 must schedule idle teardown immediately"
+        );
+    } finally {
         disposeMermaidRuntime();
     }
 });

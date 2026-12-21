@@ -37,7 +37,7 @@ For copy-paste walkthroughs and plugin extension recipes, see [`docs/guides/ui-k
 2. **Look-and-Feel Preservation:** Every `.skit-*` selector consumes `STRAT-UI` Tier 2 CSS custom properties exclusively so Dark and Light polarity switches apply automatically without per-plugin theme plumbing.
 3. **Domain-Agnostic Primitives:** No module in `frontend/stratomicon-ui/` may encode file-manager, document-editor, or concrete `.nom` entity assumptions. Plugin-specific state lives in caller-supplied hooks and opaque payloads.
 4. **Fail-Closed Security and Deterministic Teardown:** HTML string sinks, inline event attributes, unsafe URL attributes, inline `style` attributes, prototype keys, and mutable global state are forbidden. Stateful controllers support `AbortSignal` or `dispose()` cleanup.
-5. **Single Host-Loaded Package:** Plugins never bundle or vendor copies of `stratomicon-ui`. The App Shell links `frontend/stratomicon-ui/stratomicon-ui.css` directly after `frontend/styles.css` and injects one deeply frozen `STRATOMICON_UI` object into every plugin context.
+5. **Single Host-Loaded Package:** Plugins never bundle or vendor copies of `stratomicon-ui`. The App Shell links `frontend/stratomicon-ui/stratomicon-ui.css` directly after the ordered Theme Host stylesheets (`frontend/styles/*.css`) and injects one deeply frozen `STRATOMICON_UI` object into every plugin context.
 
 ### 1.2 Normative Conventions and Dependencies (`STRAT-UIKIT-001`)
 
@@ -60,7 +60,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
    - `NomPluginContext` (`frontend/nom_plugin_views.js`), and
    - `PluginFileHostContext` (`frontend/file_views.js`).
 4. **Runtime Version:** `context.ui.version` (`STRATOMICON_UI_VERSION`) MUST report a SemVer string (`"1.0.0"`).
-5. **Static Contract Parity:** Every exported symbol, option shape, and return payload MUST match ambient `Ui*` and `StratomiconUi*` declarations in `frontend/contracts.d.ts` with zero `tsc --noEmit -p jsconfig.json` errors and zero global name collisions with Core plugin typedefs.
+5. **Static Contract Parity:** Every exported symbol, option shape, and return payload MUST match ambient `Ui*` and `StratomiconUi*` declarations in `frontend/types/stratomicon_ui.d.ts` (loaded via `frontend/types/*.d.ts` in `jsconfig.json`) with zero `tsc --noEmit -p jsconfig.json` errors and zero global name collisions with Core plugin typedefs.
 
 ## 2. Security, DOM Safety, and Visual Conformance
 
@@ -78,7 +78,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 
 ### 2.2 Stylesheet Ownership, Token Compliance, and Extensibility (`STRAT-UIKIT-004`)
 
-1. **Load Order and Prefix Ownership:** `frontend/index.html` MUST load `stratomicon-ui/stratomicon-ui.css` directly after `styles.css`. All library selectors MUST carry the `.skit-*` prefix (`body.skit-is-dragging` for active drag cursor lock).
+1. **Load Order and Prefix Ownership:** `frontend/index.html` MUST load `stratomicon-ui/stratomicon-ui.css` directly after the ordered Theme Host stylesheets (`styles/*.css`). All library selectors MUST carry the `.skit-*` prefix (`body.skit-is-dragging` for active drag cursor lock).
 2. **Tier 2 Token Exclusivity (`STRAT-UI-003`, `STRAT-UI-005`):** `stratomicon-ui.css` MUST NOT declare literal hex (`#...`), `rgb()`, or `hsl()` UI colors, MUST NOT redefine Tier 2 tokens on `:root` or `html`, and MUST NOT use `!important`. The sole permitted literal `rgba(...)` value is the neutral modal backdrop scrim (`rgba(0, 0, 0, 0.56)`) per `STRAT-UI-009`.
 3. **Stacking Tier Compliance (`STRAT-UI-009`):** All `.skit-*` floating elements (`.skit-popover`, `.skit-modal-backdrop`, `.skit-drag-ghost`) MUST stay at or below `z-index: 1200` (`UI_Z_INDEX.extensionOverlay`, Tier 2) so local plugin overlays and drag ghosts never obscure Host Settings/Vault modals (`1220`), Host confirmation dialogs (`1240`), Host context menus (`1300`), or Host-delegated `shell.show*` overlays (`1320`/`1350`).
 4. **Geometry, Iconography, States, and Motion (`STRAT-UI-008`, `011`, `012`, `013`, `014`):**
@@ -95,7 +95,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 `context.ui.dom` exports:
 
 - `SVG_NAMESPACE` (`"http://www.w3.org/2000/svg"`).
-- `appendChildren(documentObject, parent, children)`: Batches nodes and text strings via `DocumentFragment` when appending multiple items.
+- `appendChildren(documentObject, parent, children)`: Flattens nested arrays and non-string iterables (bounded by `MAX_CHILD_DEPTH = 16` with cycle protection) and batches nodes and text strings via `DocumentFragment` when appending multiple items.
 - `clampNumber(value, minimum, maximum)`: Clamps finite values safely (guarding non-finite bounds or inverted bounds).
 - `composeClasses(...inputs)`: Flattens string and array inputs, trims, and deduplicates space-separated CSS tokens in insertion order.
 - `createElement(documentObject, tagName, options?)`: Creates safe HTML elements with optional `className`, `type`, `textContent`, `value`, `placeholder`, `title`, `hidden`, `disabled`, filtered `attrs`, and text-safe `children`.
@@ -119,7 +119,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 
 ### 3.3 Composable UI Components (`context.ui.components`, `STRAT-UIKIT-007`)
 
-`context.ui.components` exports 16 composable safe-DOM builders implementing `STRAT-UI-013` and `STRAT-UI-014`. Every interactive builder accepts optional `signal?: AbortSignal` for automatic listener disposal and `className` / `attrs` for customization:
+`context.ui.components` exports 16 composable safe-DOM builders implementing `STRAT-UI-013` and `STRAT-UI-014`. Every interactive builder accepts optional `signal?: AbortSignal` for automatic listener disposal (ignoring `null`/`undefined` safely without throwing) and `className` / `attrs` for customization:
 
 | Builder | Root / Return Handle | Purpose & Key Options |
 | :--- | :--- | :--- |
@@ -128,7 +128,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 | `createButton` | `HTMLButtonElement` | Themed action button (`.skit-btn`, `type="button"`) with `variant` (`default`, `primary`, `solid`, `danger`, `danger-solid`, `ghost`, `ghost-danger`), `size` (`md`, `xs`), optional `icon`, `label`, `pressed`, `ariaLabel`, `disabled`, `onClick`, `signal`. |
 | `createCard` | `HTMLElement` | Flat `Plane 2` contained card (`.skit-card`) with `padding` (`md`, `sm`, `none`), `interactive`, `selected`, and `header` / `children` / `footer` slots. |
 | `createEmptyState` | `HTMLElement` | Centered empty-state view (`.skit-empty-state`) with optional `icon`, `title`, `description`, and `actions`. |
-| `createField` | `{ errorNode, labelNode, root, setError }` | Labeled control wrapper (`.skit-field`) with optional `hint` and `setError(message)` toggling `.skit-input-invalid` on `control`. |
+| `createField` | `{ errorNode, labelNode, root, setError }` | Labeled control wrapper (`.skit-field`) binding `<label for>` to `control.id` (or `options.id`), with optional `hint` and `setError(message)` toggling `.skit-input-invalid` on `control`. |
 | `createFramedCard` | `{ actionsNode, bodyNode, chipNode, footerNode, headerNode, root, setChip, setFooter }` | `STRAT-UI-014` Archetype 5 Canonical Framed Card (`--surface` `32px` header, `11px` mono chip, right actions, `--surface-alt` body, optional `--surface` footer). Setting `embeddedInBlockCard: true` emits `.skit-framed-embedded` (zero outer border) for `.nom` block handlers invoking `nom.onRegisterCardChrome("framed")`. |
 | `createIconButton` | `HTMLButtonElement` | Square monochrome icon button (`.skit-icon-btn`, `30px` or `26px` `size: "sm"`, optional `activeTab`, `pressed`, `ariaLabel`, `icon`, `onClick`, `signal`). |
 | `createInput` | `HTMLInputElement` | Single-line input (`.skit-input`) allowlisting `type` in `text`, `search`, `number`, `url`, `email` (default `text`), optional `mono`, `invalid`, `readOnly`, `onInput`, `onChange`, `signal`. |
@@ -137,7 +137,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 | `createSelect` | `HTMLSelectElement` | WebKitGTK-safe themed dropdown (`.skit-select`) built from safe `{ value, label, disabled? }[]` option entries with `onChange` and `signal`. |
 | `createSurface` | `HTMLElement` | Polarity-aware neutral surface wrapper (`.skit-surface`) selecting `plane`: `"workspace"` (`--workspace-bg`, default), `"chrome"` (`--chrome-bg`), `"surface"` (`--surface`), or `"contained"` (`--surface-alt`). |
 | `createTextarea` | `HTMLTextAreaElement` | Multiline textarea (`.skit-textarea`) supporting `mono`, `ltrCode` (`direction: ltr; unicode-bidi: isolate; tab-size: 4;`), `invalid`, `rows`, `readOnly`, `onInput`, `signal`. |
-| `createToggle` | `{ button, isChecked, root, setChecked }` | Accessible `role="switch"` toggle (`.skit-toggle`) with optional `label`, `description`, `checked`, `disabled`, `onChange`, and `signal`. |
+| `createToggle` | `{ button, isChecked, root, setChecked, setDisabled }` | Accessible `role="switch"` toggle (`.skit-toggle`) synchronizing `disabled` and `aria-disabled="true"` with optional `label`, `description`, `checked`, `disabled`, `onChange`, and `signal`. |
 | `createToolbar` | `HTMLElement` | `role="toolbar"` strip (`.skit-toolbar`) with `left`, `center`, and `right` child slot groups. |
 
 ### 3.4 Overlays (`context.ui.overlays`, `STRAT-UIKIT-008`)
@@ -150,7 +150,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
    - `choose(spec)` reads `UiOverlayChoiceOption.defaultFocus` to set initial focus, supports `ArrowLeft`/`ArrowRight` button cycling and optional `applyToAllLabel`, and resolves strictly to `{ actionId: string, applyToAll: boolean } | null`.
    - Dialog widths MUST normalize strictly to `"sm" | "md" | "lg"` (default `"md"`).
    - Popovers MUST default `placement` to `"bottom"` and `align` to `"start"` (matching `frontend/shell_overlays.js`), clamp within viewport margins (`POPOVER_GAP_PX = 6`, `POPOVER_MARGIN_PX = 8`, fallback dimensions `220px x 210px` when layout rects are unavailable), guard missing/invalid `spec.mount`, and support synchronous close inside `mount`.
-   - Stacked local modals MUST handle `Escape` top-most first using `stopImmediatePropagation()`.
+   - Stacked local modals MUST handle `Escape` top-most first using `stopImmediatePropagation()`, and an open local popover layered above a local modal MUST dismiss on `Escape` before closing any underlying modal.
    - `dispose()` MUST close active local overlays, run mount/body cleanups, abort internal listeners, and settle pending local promises (`null` / `false`); subsequent opens MUST return inert handles or settled promises.
 
 ### 3.5 Selection, Pointer Drag, and Shortcuts (`STRAT-UIKIT-009`)
@@ -169,11 +169,11 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 
 `context.ui.splitWorkspace` provides a pure dual-pane (`"left"` / `"right"`) tab and navigation-history state machine compatible with `shell.setTabsState(...)`:
 
-1. **Zero Domain Leakage:** Locations use `{ key, kind?, title?, tooltip?, icon?, data? }` (defaulting `kind` to `"default"` and `title` to `defaultTitle` / `"Tab"`, preserving cloned `data`). Tabs store `{ id, location, history, historyIndex, historyStates, state }` with zero hardcoded file-manager or document fields.
+1. **Zero Domain Leakage:** Locations use `{ key, kind?, title?, tooltip?, icon?, data? }` (defaulting `kind` to `"default"` and `title` to `defaultTitle` / `"Tab"`, preserving cloned object, array, or `null` `data`). Tabs store `{ id, location, history, historyIndex, historyStates, state }` with zero hardcoded file-manager or document fields. No-op same-pane `moveTab` calls (`clampedIndex === sourceIndex`) return `{ moved: false, splitChanged: false }` without mutating active tab or focus state.
 2. **Plugin Hooks & Bounds:** `createSplitWorkspace(initialLocation, options?)` accepts optional `tabIdPrefix` (default `"skit-tab"`), `defaultTitle` (default `"Tab"`), `maxTabsPerPane` (clamped `1..=64`, default `32`), `maxHistoryEntries` (clamped `1..=256`, default `64`), `createTabState`, `cloneTabState`, `cloneLocationData`, `isSameLocation`, and `onNavigateTab(tab, location, reason)` (`"navigate" | "back" | "forward" | "reuse"`), stored out-of-band in a `WeakMap` to keep state objects monomorphic and serializable.
 3. **History State, Serialization, and Shell Tab Mapping:**
    - `getHistoryState(workspace, paneId)` and `setHistoryState(workspace, paneId, state)` attach arbitrary per-history-entry state (scroll position, focused ID, active filter) to each history step.
-   - `serializeSplitWorkspace(workspace, options?)` produces a JSON-safe snapshot of panes, tabs, active tabs, focused pane, split flag, and bounded navigation history (supporting optional `serializeLocationData` and `serializeTabState` hooks).
+   - `serializeSplitWorkspace(workspace, options?)` produces a JSON-safe snapshot of panes, tabs, active tabs, focused pane, split flag, and bounded navigation history (supporting optional `serializeLocationData` and `serializeTabState` hooks while preserving `null` and array `data`).
    - `hydrateSplitWorkspace(snapshot, defaultLocation, options?)` reconstructs a valid split workspace from a serialized snapshot using `defaultLocation` and optional `reconcileLocation`, `hydrateTabState`, and `createSplitWorkspace` options: prunes invalid or unresolvable tabs, guarantees `tab.history[tab.historyIndex]` matches `tab.location` after history pruning, collapses an empty split pane automatically (promoting surviving right-pane tabs into `"left"` when `"left"` empties), and returns `null` when zero tabs survive so callers fall back cleanly to their default workspace.
    - `buildShellTabsPayload(workspace, callbacks)` supports an optional `mapTab(tab, paneId)` projection for `closable`, `dirty`, `icon`, `kind`, `title`, and `tooltip` while always pinning `id` to `tab.id`.
    - Exports: `activateTab`, `buildShellTabsPayload`, `canGoBack`, `canGoForward`, `closeOtherTabs`, `closeSplit`, `closeTab`, `createSplitWorkspace`, `getActiveTab`, `getHistoryState`, `getOppositePaneId`, `getPane`, `goBack`, `goForward`, `hydrateSplitWorkspace`, `moveTab`, `navigateTab`, `openSplit`, `openTab`, `serializeSplitWorkspace`, `setHistoryState`.
@@ -183,7 +183,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 | Rule ID | Section | Summary |
 | :--- | :--- | :--- |
 | `STRAT-UIKIT-001` | [1.2](#12-normative-conventions-and-dependencies-strat-uikit-001) | Normative keywords, companion dependencies, and Rule ID immutability. |
-| `STRAT-UIKIT-002` | [1.3](#13-frozen-namespace-injection-and-module-isolation-strat-uikit-002) | Subtree isolation, deep immutability, universal `context.ui` injection, version, and `contracts.d.ts` parity. |
+| `STRAT-UIKIT-002` | [1.3](#13-frozen-namespace-injection-and-module-isolation-strat-uikit-002) | Subtree isolation, deep immutability, universal `context.ui` injection, version, and `frontend/types/stratomicon_ui.d.ts` parity. |
 | `STRAT-UIKIT-003` | [2.1](#21-safe-dom-construction-and-prototype-hardening-strat-uikit-003) | Forbidden sinks, attribute trimming/filtering, SVG shape allowlist, text-safe children, and finite bounds. |
 | `STRAT-UIKIT-004` | [2.2](#22-stylesheet-ownership-token-compliance-and-extensibility-strat-uikit-004) | `.skit-*` stylesheet load order, Tier 2 token exclusivity, `<= 1200` z-index ceiling, `STRAT-UI` metrics, and non-destructive extension. |
 | `STRAT-UIKIT-005` | [3.1](#31-safe-dom-and-geometry-contextuidom-strat-uikit-005) | Safe DOM construction, class composition, SVG icons, keycaps, editable-target checks, and geometry helpers. |

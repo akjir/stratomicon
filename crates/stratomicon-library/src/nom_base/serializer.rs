@@ -116,20 +116,6 @@ fn push_indent(depth: usize, indent_width: usize, output: &mut String) {
     }
 }
 
-/// Returns the exact UTF-8 byte length of a formatted [`NomUtcTimestamp`].
-fn timestamp_byte_len(timestamp: NomUtcTimestamp) -> usize {
-    if timestamp.year <= 9_999
-        && timestamp.month <= 99
-        && timestamp.day <= 99
-        && timestamp.hour <= 99
-        && timestamp.minute <= 99
-        && timestamp.second <= 99
-    {
-        return NOM_UTC_TIMESTAMP_LEN;
-    }
-    timestamp.format_rfc3339_utc().len()
-}
-
 /// Validates one lexical argument token against `NOM-LEX-001`, `NOM-LEX-003`, and `MAX_TOKEN_BYTES`,
 /// returning its exact serialized byte length.
 fn validate_argument(argument: &ArgumentToken) -> Result<usize, NomBaseError> {
@@ -196,15 +182,20 @@ fn validate_block_tree(
             NomBaseErrorCode::InvalidBlockHeader,
         ));
     }
+    if let Some(modified) = block.modified {
+        validate_timestamp(modified)?;
+    }
     if block.children.len() > MAX_STMTS_PER_BLOCK {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
 
     let header_depth = body_depth - 1;
     let header_indent = header_depth.saturating_mul(indent_width);
-    let modified_bytes = block.modified.map_or(0, |modified| {
-        1_usize.saturating_add(timestamp_byte_len(modified))
-    });
+    let modified_bytes = if block.modified.is_some() {
+        1_usize.saturating_add(NOM_UTC_TIMESTAMP_LEN)
+    } else {
+        0
+    };
     let mut exact_bytes = header_indent
         .saturating_add(block.directive.len())
         .saturating_add(1)
@@ -255,6 +246,7 @@ fn validate_deleted_records(
     let mut seen = BTreeSet::new();
     for record in deleted {
         validate_block_id(&record.block_id)?;
+        validate_timestamp(record.deleted_at)?;
         if live_top_ids.contains(record.block_id.as_str()) || !seen.insert(record.block_id.as_str())
         {
             return Err(NomBaseError::at_origin(
@@ -265,7 +257,7 @@ fn validate_deleted_records(
             .saturating_add(6)
             .saturating_add(record.block_id.len())
             .saturating_add(1)
-            .saturating_add(timestamp_byte_len(record.deleted_at))
+            .saturating_add(NOM_UTC_TIMESTAMP_LEN)
             .saturating_add(1);
         exact_bytes = exact_bytes.saturating_add(line_bytes);
     }
@@ -300,6 +292,7 @@ fn validate_entity(
     if !nom_id::is_valid_entity_id(&entity.id) {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidIdentifier));
     }
+    validate_timestamp(entity.modified)?;
     if entity.fields.len().saturating_add(entity.blocks.len()) > MAX_STMTS_PER_BLOCK {
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
@@ -310,7 +303,7 @@ fn validate_entity(
         .saturating_add(1)
         .saturating_add(entity.id.len())
         .saturating_add(1)
-        .saturating_add(timestamp_byte_len(entity.modified))
+        .saturating_add(NOM_UTC_TIMESTAMP_LEN)
         .saturating_add(3);
 
     let mut emitted_previous = false;
@@ -371,6 +364,14 @@ fn validate_field(
         line_bytes = line_bytes.saturating_add(1).saturating_add(argument_bytes);
     }
     Ok(line_bytes)
+}
+
+/// Validates an in-memory [`NomUtcTimestamp`] against `NOM-TYPE-001` calendar and clock bounds.
+fn validate_timestamp(timestamp: NomUtcTimestamp) -> Result<(), NomBaseError> {
+    if !timestamp.is_valid() {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidTimestamp));
+    }
+    Ok(())
 }
 
 /// Emits a single `BareWord` or escaped `QuotedString` token (`NOM-SER-002`).
@@ -667,5 +668,110 @@ mod tests {
                 .code,
             NomBaseErrorCode::LimitExceeded
         );
+    }
+
+    const fn raw_timestamp(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+    ) -> NomUtcTimestamp {
+        NomUtcTimestamp {
+            day,
+            hour,
+            minute,
+            month,
+            second,
+            year,
+        }
+    }
+
+    #[test]
+    fn serializer_rejects_invalid_in_memory_timestamps() {
+        let valid_timestamp =
+            NomUtcTimestamp::parse_strict("2026-12-05T12:00:00Z").expect("valid ts");
+        let base_file = FileNode {
+            deleted: Vec::new(),
+            entity: EntityNode {
+                blocks: vec![BlockNode {
+                    children: Vec::new(),
+                    directive: "text".to_owned(),
+                    id: "blk1".to_owned(),
+                    modified: Some(valid_timestamp),
+                    span: None,
+                }],
+                directive: "document".to_owned(),
+                fields: Vec::new(),
+                id: "8jKaCdOkD2".to_owned(),
+                modified: valid_timestamp,
+                span: None,
+            },
+            nom_version: NOM_BASE_VERSION.to_owned(),
+        };
+
+        let invalid_timestamps = [
+            raw_timestamp(2026, 2, 30, 25, 99, 99),
+            raw_timestamp(0, 1, 1, 0, 0, 0),
+            raw_timestamp(10_000, 1, 1, 0, 0, 0),
+            raw_timestamp(2026, 2, 29, 0, 0, 0),
+            raw_timestamp(1900, 2, 29, 0, 0, 0),
+            raw_timestamp(2026, 0, 1, 0, 0, 0),
+            raw_timestamp(2026, 13, 1, 0, 0, 0),
+            raw_timestamp(2026, 1, 0, 0, 0, 0),
+            raw_timestamp(2026, 1, 1, 24, 0, 0),
+            raw_timestamp(2026, 1, 1, 0, 60, 0),
+            raw_timestamp(2026, 1, 1, 0, 0, 60),
+        ];
+
+        for invalid in invalid_timestamps {
+            let mut bad_entity = base_file.clone();
+            bad_entity.entity.modified = invalid;
+            assert_eq!(
+                serialize_nom_base(&bad_entity).expect_err("invalid entity timestamp must fail"),
+                NomBaseError::at_origin(NomBaseErrorCode::InvalidTimestamp),
+                "expected InvalidTimestamp for entity timestamp {invalid:?}"
+            );
+
+            let mut bad_block = base_file.clone();
+            bad_block.entity.blocks[0].modified = Some(invalid);
+            assert_eq!(
+                serialize_nom_base(&bad_block).expect_err("invalid block timestamp must fail"),
+                NomBaseError::at_origin(NomBaseErrorCode::InvalidTimestamp),
+                "expected InvalidTimestamp for block timestamp {invalid:?}"
+            );
+
+            let mut bad_deleted = base_file.clone();
+            bad_deleted.deleted.push(DeletedBlockRecord {
+                block_id: "old1".to_owned(),
+                deleted_at: invalid,
+            });
+            assert_eq!(
+                serialize_nom_base(&bad_deleted).expect_err("invalid deleted timestamp must fail"),
+                NomBaseError::at_origin(NomBaseErrorCode::InvalidTimestamp),
+                "expected InvalidTimestamp for deleted timestamp {invalid:?}"
+            );
+        }
+
+        for valid_edge in [
+            "0001-01-01T00:00:00Z",
+            "2000-02-29T00:00:00Z",
+            "2024-02-29T23:59:59Z",
+            "9999-12-31T23:59:59Z",
+        ] {
+            let mut edge_file = base_file.clone();
+            let edge_ts = NomUtcTimestamp::parse_strict(valid_edge).expect("valid edge ts");
+            edge_file.entity.modified = edge_ts;
+            edge_file.entity.blocks[0].modified = Some(edge_ts);
+            edge_file.deleted.push(DeletedBlockRecord {
+                block_id: "old1".to_owned(),
+                deleted_at: edge_ts,
+            });
+            assert!(
+                serialize_nom_base(&edge_file).is_ok(),
+                "valid edge timestamp `{valid_edge}` must serialize"
+            );
+        }
     }
 }

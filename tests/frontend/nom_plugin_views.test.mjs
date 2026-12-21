@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { mountPluginHostView } from "../../frontend/file_views.js";
 import {
     disposeAllLazyPluginRuntimes,
     disposeLazyPluginRuntime,
@@ -23,6 +24,7 @@ import {
     resolveInactiveBlockHandler,
     resolveInactiveEntityHandler,
 } from "../../frontend/nom_plugin_views.js";
+import { TransportError } from "../../frontend/transport_normalizers.js";
 import { MockElement, createMockDocument } from "./helpers/mock_dom.mjs";
 
 function makePlugin(id, overrides = {}) {
@@ -540,5 +542,241 @@ test("mountNomPluginElement provides AbortSignal, resolveAssetUrl, lazy runtime 
 
     handle2?.dispose();
     handle3?.dispose();
+    disposeAllLazyPluginRuntimes();
+});
+
+test("shared generation-safe stylesheet registry prevents cross-generation corruption and deduplicates file_views with nom_plugin_views", async () => {
+    disposeAllLazyPluginRuntimes();
+    const documentObject = createMockDocument();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    };
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+    documentObject.registerCustomElement(
+        "dual-nom-block",
+        class extends MockElement {
+            setPluginContext() {}
+        }
+    );
+    documentObject.registerCustomElement(
+        "dual-file-viewer",
+        class extends MockElement {
+            setPluginContext() {}
+        }
+    );
+
+    const dualPlugin = makePlugin("dual-plugin", {
+        blockHandlers: [{ appliesTo: ["*"], directive: "dual_block", priority: 100, tagName: "dual-nom-block" }],
+        fileHandlers: [{ extensions: [".dual"], mimeTypes: [], mode: "view", priority: 100 }],
+        ui: { entry: "ui/dual.js", styles: "ui/shared.css", tagName: "dual-file-viewer" },
+    });
+    const match = resolveBlockHandler([dualPlugin], "document", "dual_block");
+    const containerA = documentObject.createElement("div");
+    const containerB = documentObject.createElement("div");
+    const fileContainer1 = documentObject.createElement("div");
+    const fileContainer2 = documentObject.createElement("div");
+
+    // Mount A -> purge -> Mount B -> Mount A dispose MUST NOT decrement Mount B's live <link>.
+    const mountA = await mountNomPluginElement(containerA, match, {}, {
+        globalObject,
+        importModule: async () => ({}),
+        transport,
+    });
+    assert.equal(documentObject.head.querySelectorAll('[data-plugin-style="dual-plugin"]').length, 1);
+    purgePluginStylesheets(documentObject, "dual-plugin");
+    assert.equal(documentObject.head.querySelectorAll('[data-plugin-style="dual-plugin"]').length, 0);
+
+    const mountB = await mountNomPluginElement(containerB, match, {}, {
+        globalObject,
+        importModule: async () => ({}),
+        transport,
+    });
+    assert.equal(documentObject.head.querySelectorAll('[data-plugin-style="dual-plugin"]').length, 1);
+    mountA?.dispose();
+    assert.equal(
+        documentObject.head.querySelectorAll('[data-plugin-style="dual-plugin"]').length,
+        1,
+        "stale Mount A dispose after purge must never detach Mount B's live stylesheet"
+    );
+
+    // Mounting two file_views tabs alongside Mount B shares one <link> and preserves it until all release.
+    const openedDualFile = {
+        fileName: "a.dual",
+        handler: dualPlugin.fileHandlers[0],
+        hasWasm: false,
+        kind: "plugin_handled",
+        pluginId: "dual-plugin",
+        relativePath: "a.dual",
+        sizeBytes: 42,
+        syncRules: null,
+        uiEntry: "ui/dual.js",
+        uiStyles: "ui/shared.css",
+        uiTagName: "dual-file-viewer",
+        wasmEnabled: false,
+    };
+    const fileHost1 = await mountPluginHostView(fileContainer1, openedDualFile, {
+        importModule: async () => ({}),
+        plugin: dualPlugin,
+        transport,
+    });
+    const fileHost2 = await mountPluginHostView(fileContainer2, openedDualFile, {
+        importModule: async () => ({}),
+        plugin: dualPlugin,
+        transport,
+    });
+    assert.equal(
+        documentObject.head.querySelectorAll('[data-plugin-style="dual-plugin"]').length,
+        1,
+        "nom_plugin_views and multiple file_views tabs must deduplicate into one shared <link>"
+    );
+
+    fileHost1.dispose();
+    assert.equal(documentObject.head.querySelectorAll('[data-plugin-style="dual-plugin"]').length, 1);
+    mountB?.dispose();
+    assert.equal(
+        documentObject.head.querySelectorAll('[data-plugin-style="dual-plugin"]').length,
+        1,
+        "disposing nom block must not unstyle still-open file_views tab"
+    );
+    fileHost2.dispose();
+    assert.equal(documentObject.head.querySelectorAll('[data-plugin-style="dual-plugin"]').length, 0);
+    disposeAllLazyPluginRuntimes();
+});
+
+test("mountPluginHostView passes AbortSignal, cleans up throwing setPluginContext, and fails closed when options.plugin is missing or mismatched", async () => {
+    disposeAllLazyPluginRuntimes();
+    const documentObject = createMockDocument();
+    const transport = {
+        kind: "http",
+        async call() {
+            return { ok: true };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+        resolveVaultFileUrl(relativePath) {
+            return `mock-vault://${relativePath}`;
+        },
+    };
+
+    let receivedSignal = null;
+    let disconnectCount = 0;
+    documentObject.registerCustomElement(
+        "throwing-file-viewer",
+        class extends MockElement {
+            setPluginContext(ctx) {
+                receivedSignal = ctx.signal;
+                throw new Error("Context mount failure");
+            }
+
+            disconnectedCallback() {
+                disconnectCount += 1;
+            }
+        }
+    );
+
+    const throwingContainer = documentObject.createElement("div");
+    const throwingHandle = await mountPluginHostView(
+        throwingContainer,
+        {
+            fileName: "broken.bin",
+            handler: { extensions: [".bin"], mimeTypes: [], mode: "view", priority: 100 },
+            hasWasm: false,
+            kind: "plugin_handled",
+            pluginId: "throwing-plugin",
+            relativePath: "broken.bin",
+            sizeBytes: 8,
+            syncRules: null,
+            uiEntry: "ui/viewer.js",
+            uiStyles: "ui/viewer.css",
+            uiTagName: "throwing-file-viewer",
+            wasmEnabled: false,
+        },
+        {
+            importModule: async () => ({}),
+            plugin: { id: "throwing-plugin", origin: "external", permissions: ["file:read"] },
+            transport,
+        }
+    );
+
+    assert.ok(receivedSignal instanceof AbortSignal, "file_views must pass AbortSignal in context");
+    assert.equal(receivedSignal.aborted, true, "throwing setPluginContext must abort per-mount signal");
+    assert.equal(
+        documentObject.head.querySelectorAll('[data-plugin-style="throwing-plugin"]').length,
+        0,
+        "throwing setPluginContext must release stylesheet"
+    );
+    assert.equal(
+        disposeLazyPluginRuntime("throwing-plugin"),
+        false,
+        "throwing setPluginContext must unregister lazy mount entry"
+    );
+    const disconnectsAfterFail = disconnectCount;
+    throwingHandle.dispose();
+    assert.equal(
+        disconnectCount,
+        disconnectsAfterFail,
+        "calling dispose() after failed setPluginContext must not re-disconnect cleared element"
+    );
+
+    // Missing or mismatched options.plugin must fail closed with permissions: [].
+    let capturedUnverifiedContext = null;
+    documentObject.registerCustomElement(
+        "unverified-file-viewer",
+        class extends MockElement {
+            setPluginContext(ctx) {
+                capturedUnverifiedContext = ctx;
+            }
+        }
+    );
+    const unverifiedContainer = documentObject.createElement("div");
+    const unverifiedHandle = await mountPluginHostView(
+        unverifiedContainer,
+        {
+            fileName: "secret.pdf",
+            handler: { extensions: [".pdf"], mimeTypes: [], mode: "view", priority: 100 },
+            hasWasm: true,
+            kind: "plugin_handled",
+            pluginId: "unverified-plugin",
+            relativePath: "secret.pdf",
+            sizeBytes: 12,
+            syncRules: { pluginId: "unverified-plugin", rules: {} },
+            uiEntry: "ui/viewer.js",
+            uiStyles: null,
+            uiTagName: "unverified-file-viewer",
+            wasmEnabled: true,
+        },
+        {
+            importModule: async () => ({}),
+            plugin: { id: "other-plugin", origin: "core", permissions: ["file:read", "config:write", "wasm:execute"] },
+            transport,
+        }
+    );
+    assert.ok(capturedUnverifiedContext?.signal instanceof AbortSignal);
+    assert.equal(
+        capturedUnverifiedContext.transport.resolveVaultFileUrl("secret.pdf"),
+        null,
+        "mismatched options.plugin must fail closed without file:read"
+    );
+    await assert.rejects(
+        () => capturedUnverifiedContext.config.get({ kind: "module", name: "global" }, "theme"),
+        (err) => err instanceof TransportError && err.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => capturedUnverifiedContext.config.setOption("k", "v"),
+        (err) => err instanceof TransportError && err.code === "permission_denied"
+    );
+    await assert.rejects(
+        () => capturedUnverifiedContext.transport.invokePluginCommand("unverified-plugin", "cmd"),
+        (err) => err instanceof TransportError && err.code === "permission_denied"
+    );
+    unverifiedHandle.dispose();
+    assert.equal(capturedUnverifiedContext.signal.aborted, true);
     disposeAllLazyPluginRuntimes();
 });

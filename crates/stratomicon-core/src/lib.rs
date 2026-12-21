@@ -32,6 +32,7 @@ mod api;
 mod config;
 mod error;
 mod events;
+mod fs_util;
 mod logging;
 mod nom;
 mod runtime;
@@ -69,7 +70,7 @@ pub use stratomicon_ruleset::{
 };
 
 pub use crate::api::files::ResolvedVaultFileHandle;
-pub use crate::api::plugins::PreparedCorePluginCommand;
+pub use crate::api::plugin_wasm::PreparedCorePluginCommand;
 pub use crate::api::vault::MemoryTrimReport;
 pub use crate::api::{CoreApi, RuntimeStatus};
 pub use crate::config::{

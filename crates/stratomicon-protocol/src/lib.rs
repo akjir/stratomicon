@@ -13,8 +13,10 @@ mod entities;
 mod events;
 mod files;
 mod logging;
+mod nom_ast;
 mod plugins;
-mod ruleset;
+mod ruleset_schema;
+mod ruleset_validation;
 mod vault;
 mod workspace_state;
 
@@ -26,10 +28,9 @@ pub use crate::config::{
     ConfigSnapshotDto,
 };
 pub use crate::entities::{
-    BacklinkEntryDto, CreateEntityRequestDto, DeletedBlockRecordDto, EntityDetailDto,
-    EntityFilterDto, EntitySummaryDto, IndexStatsDto, NomArgTokenDto, NomBlockDto,
-    NomBlockMemberDto, NomDiagnosticDto, NomEntityDto, NomFieldDto, NomFileDto,
-    OutgoingLinkEntryDto, RawNomSaveResultDto, RawNomValidationDto,
+    BacklinkEntryDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
+    IndexStatsDto, NomDiagnosticDto, OutgoingLinkEntryDto, RawNomSaveResultDto,
+    RawNomValidationDto,
 };
 pub use crate::events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use crate::files::{
@@ -38,12 +39,18 @@ pub use crate::files::{
     RenamedFolderDto, VaultBinaryFileDto, VaultFileEntryDto,
 };
 pub use crate::logging::{LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto};
+pub use crate::nom_ast::{
+    DeletedBlockRecordDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto, NomEntityDto,
+    NomFieldDto, NomFileDto,
+};
 pub use crate::plugins::PluginDescriptorDto;
-pub use crate::ruleset::{
-    ActiveSchemaDto, ArgSlotRuleDto, BlockRefBoundDto, BlockRuleDto, CompileErrorDto,
-    DefaultValueDto, EntityRuleDto, EntityValidationStatusDto, FieldRuleDto, FloatRangeDto,
-    IntRangeDto, LengthRangeDto, RulesetMetaDto, SubBlockRuleDto, TargetSelectorDto,
-    ValidationDiagnosticDto, ValidationReportDto, WildcardFieldRuleDto,
+pub use crate::ruleset_schema::{
+    ActiveSchemaDto, ArgSlotRuleDto, BlockRefBoundDto, BlockRuleDto, DefaultValueDto,
+    EntityRuleDto, FieldRuleDto, FloatRangeDto, IntRangeDto, LengthRangeDto, RulesetMetaDto,
+    SubBlockRuleDto, TargetSelectorDto, WildcardFieldRuleDto,
+};
+pub use crate::ruleset_validation::{
+    CompileErrorDto, EntityValidationStatusDto, ValidationDiagnosticDto, ValidationReportDto,
 };
 pub use crate::vault::{
     build_server_status, MemoryTrimReportDto, RuntimeStatusDto, ServerStatusDto, VaultEntryDto,

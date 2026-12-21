@@ -739,3 +739,80 @@ fn core_api_trim_memory_clears_wasm_cache_and_trims_open_index() {
 
     let _ = fs::remove_dir_all(&vault_dir);
 }
+
+#[test]
+fn open_vault_never_promotes_vault_shared_config_to_device_tier() {
+    let vault_dir = common::unique_temp_vault("vault-shared-no-device-promo");
+    let shared_config_path = vault_dir.join(".stratomicon").join("config.nom");
+    fs::create_dir_all(shared_config_path.parent().expect("parent")).expect("create .stratomicon");
+    let shared_raw = concat!(
+        "NOM 1.0.0\n\n",
+        "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+        "    config_spec 0.8.0\n",
+        "    tier vault_shared\n\n",
+        "    plugins 3xN9rT 2026-12-06T12:00:00Z {\n",
+        "        allow_external true\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&shared_config_path, shared_raw).expect("write vault_shared config.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("opening vault containing tier vault_shared config.nom must succeed");
+    assert_eq!(
+        core.config_document()
+            .get_module_bool("plugins", "allow_external"),
+        Some(false),
+        "tier vault_shared must never acquire device-tier privileges"
+    );
+    assert_eq!(
+        fs::read_to_string(&shared_config_path).expect("read untouched vault_shared"),
+        shared_raw,
+        "tier vault_shared config.nom must not be overwritten with device-tier vaults block"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn corrupt_staging_rebuild_swap_restores_live_index_cleanly() {
+    let vault_dir = common::unique_temp_vault("staging-swap-rollback");
+    let mut core = common::core_with_app_plugins();
+    let initial = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), true)
+        .expect("open starter vault");
+    assert!(initial.stats.entity_count >= 1);
+
+    let prepared = core.prepare_index_rebuild().expect("prepare rebuild");
+    let built = prepared.build_staging().expect("build staging");
+    // Delete the staging database file before commit to force swap failure.
+    let meta_dir = vault_dir.join(".stratomicon");
+    for entry in fs::read_dir(&meta_dir).expect("read .stratomicon") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|s| s.starts_with("rebuild-staging-"))
+        {
+            fs::remove_file(entry.path()).expect("remove staging file");
+        }
+    }
+
+    assert!(
+        core.commit_index_rebuild(built).is_err(),
+        "missing staging file must fail commit"
+    );
+    // Live index must be cleanly restored and still serve all previously indexed entities!
+    assert_eq!(
+        core.get_entity("4wElC0mE1a")
+            .expect("live index must remain restored after failed swap")
+            .file
+            .entity
+            .id,
+        "4wElC0mE1a"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}

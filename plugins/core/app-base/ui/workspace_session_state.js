@@ -6,7 +6,8 @@
  * session state (`version: 1`).
  */
 
-import { MAX_OPEN_TABS, collectAncestorFolders, createTabWorkspace } from "./workspace_model.js";
+import { collectAncestorFolders, normalizeVaultRelativePath } from "./workspace_helpers.js";
+import { MAX_OPEN_TABS, createTabWorkspace } from "./workspace_model.js";
 
 export const APP_BASE_STATE_VERSION = 1;
 
@@ -16,8 +17,6 @@ const MAX_FILTER_LENGTH = 512;
 const MAX_SPLIT_RATIO = 0.8;
 const MAX_TAB_HISTORY = 32;
 const MIN_SPLIT_RATIO = 0.2;
-const PATH_SEPARATOR_PATTERN = /\\+/g;
-const TRIM_SLASH_PATTERN = /^\/+|\/+$/g;
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
@@ -179,7 +178,7 @@ function buildExistingFolderSet(catalog) {
     /** @type {Set<string>} */
     const folders = new Set();
     for (const rawFolder of catalog.vaultFolders ?? []) {
-        const normalized = normalizePath(rawFolder);
+        const normalized = normalizeVaultRelativePath(rawFolder);
         if (normalized.length > 0) {
             folders.add(normalized);
             addAncestorFolderPaths(folders, `${normalized}/file.nom`);
@@ -217,7 +216,7 @@ function buildVaultFileLookup(vaultFiles) {
     /** @type {Map<string, VaultFileEntry>} */
     const lookup = new Map();
     for (const entry of vaultFiles ?? []) {
-        const normalized = normalizePath(entry?.relativePath);
+        const normalized = normalizeVaultRelativePath(entry?.relativePath);
         if (normalized.length > 0) {
             lookup.set(normalized, entry);
         }
@@ -260,18 +259,6 @@ function normalizeScrollTop(rawScrollTop) {
 }
 
 /**
- * Normalizes path separators and trims outer slashes.
- * @param {unknown} rawPath Candidate relative path.
- * @returns {string}
- */
-function normalizePath(rawPath) {
-    if (typeof rawPath !== "string") {
-        return "";
-    }
-    return rawPath.trim().replace(PATH_SEPARATOR_PATTERN, "/").replace(TRIM_SLASH_PATTERN, "");
-}
-
-/**
  * Reconciles collapsed folder paths against existing folders in the active vault.
  * @param {unknown} rawCollapsed Candidate collapsed folders list.
  * @param {Set<string>} existingFolders Valid folder paths on disk.
@@ -287,7 +274,7 @@ function reconcileCollapsedFolders(rawCollapsed, existingFolders) {
         if (surviving.length >= MAX_COLLAPSED_FOLDERS) {
             break;
         }
-        const normalized = normalizePath(entry);
+        const normalized = normalizeVaultRelativePath(entry);
         if (normalized.length > 0 && existingFolders.has(normalized)) {
             surviving.push(normalized);
         }
@@ -379,7 +366,7 @@ function reconcileEntityTab(rawTab, tabId, entityLookup, vaultFileMap) {
         };
     }
 
-    const fallbackPath = normalizePath(rawTab.relativePath);
+    const fallbackPath = normalizeVaultRelativePath(rawTab.relativePath);
     if (fallbackPath.length === 0 || !vaultFileMap.has(fallbackPath)) {
         return null;
     }
@@ -548,7 +535,7 @@ function reconcileSingleTab(rawTab, tabId, entityLookup, vaultFileMap) {
  * @returns {WorkspaceTab | null}
  */
 function reconcileVaultFileTab(rawTab, tabId, entityLookup, vaultFileMap) {
-    const filePath = normalizePath(rawTab.vaultFilePath);
+    const filePath = normalizeVaultRelativePath(rawTab.vaultFilePath);
     if (filePath.length === 0 || !vaultFileMap.has(filePath)) {
         return null;
     }

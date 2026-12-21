@@ -6,16 +6,21 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use stratomicon_core::{
-    ConfigScope, CoreApi, CoreError, CoreEvent, CoreEventEnvelope, IndexStats, MutationSource,
-    PluginError, RuntimeMode, VaultFileChangeKind,
+    ConfigScope, CoreApi, CoreError, CoreEvent, CoreEventEnvelope, CorePluginWhitelist, IndexStats,
+    LogLevel, LogSubsystem, MutationSource, PluginError, RuntimeMode, VaultFileChangeKind,
 };
 use stratomicon_protocol::{
     build_server_status, ActiveSchemaDto, ConfigScopeDto, CoreBridge, CoreBridgeError,
     CoreEventDto, CoreEventEnvelopeDto, ErrorEnvelopeDto, LogSnapshotDto, RuntimeStatusDto,
+    WorkspaceStateBatchUpdateDto, WorkspaceStatePayloadDto,
 };
 
 #[test]
@@ -332,4 +337,238 @@ fn core_event_dto_exhaustively_maps_every_core_event_without_fallback() {
             "wire discriminator mismatch for {expected_type}"
         );
     }
+}
+
+fn unique_test_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "stratomicon-protocol-{prefix}-{}-{serial}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+fn write_test_core_plugin(root_dir: &std::path::Path) -> std::io::Result<()> {
+    let bundle_dir = root_dir.join("test-core");
+    fs::create_dir_all(bundle_dir.join("ui"))?;
+    fs::write(
+        bundle_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7tEsTpLg01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.3.0\n",
+            "    id test-core\n",
+            "    name \"Test core\"\n",
+            "    version 0.1.0\n",
+            "    description \"Minimal core plugin fixture.\"\n",
+            "    origin core\n",
+            "    required true\n",
+            "}\n",
+        ),
+    )?;
+    fs::write(bundle_dir.join("ui/index.js"), "export const ok = true;\n")
+}
+
+fn subscribe_mutation_sources(bridge: &CoreBridge) -> Arc<Mutex<Vec<MutationSource>>> {
+    let recorded_sources: Arc<Mutex<Vec<MutationSource>>> = Arc::new(Mutex::new(Vec::new()));
+    let observer_sink = Arc::clone(&recorded_sources);
+    let _sub = bridge.subscribe_events(Arc::new(move |envelope| {
+        if let Ok(mut guard) = observer_sink.lock() {
+            guard.push(envelope.source);
+        }
+    }));
+    recorded_sources
+}
+
+fn take_recorded_sources(sink: &Arc<Mutex<Vec<MutationSource>>>) -> Vec<MutationSource> {
+    sink.lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default()
+}
+
+#[test]
+fn core_bridge_stamps_mutation_source_for_config_plugins_logging_and_trim() {
+    let temp_root = unique_test_dir("mutation-source-core").expect("create temp root");
+    let plugins_dir = temp_root.join("plugins");
+    let config_path = temp_root.join("config.nom");
+    write_test_core_plugin(&plugins_dir).expect("write core plugin fixture");
+
+    // Pre-seed config.nom with allow_external = true so configure_config_path emits PluginsChanged.
+    let seeder = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Core);
+    let _ = seeder
+        .configure_config_path(&config_path)
+        .expect("attach seeder config");
+    let _ = seeder
+        .set_allow_external_plugins(true)
+        .expect("persist allow_external = true");
+
+    let ui_bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+    let api_bridge = ui_bridge.with_source(MutationSource::Api);
+    let sink = subscribe_mutation_sources(&ui_bridge);
+
+    // 1. configure_config_path (Ui)
+    let _ = ui_bridge
+        .configure_config_path(&config_path)
+        .expect("configure_config_path");
+    let config_sources = take_recorded_sources(&sink);
+    assert!(
+        !config_sources.is_empty()
+            && config_sources
+                .iter()
+                .all(|&source| source == MutationSource::Ui),
+        "configure_config_path must stamp MutationSource::Ui, got {config_sources:?}"
+    );
+
+    // 2. configure_core_plugins_dir_excluding (Api)
+    let loaded = api_bridge
+        .configure_core_plugins_dir_excluding(&plugins_dir, &[])
+        .expect("configure_core_plugins_dir_excluding");
+    assert_eq!(loaded, 1);
+    let core_dir_sources = take_recorded_sources(&sink);
+    assert!(
+        !core_dir_sources.is_empty()
+            && core_dir_sources
+                .iter()
+                .all(|&source| source == MutationSource::Api),
+        "configure_core_plugins_dir_excluding must stamp MutationSource::Api, got {core_dir_sources:?}"
+    );
+
+    // 3. configure_core_plugins_dir_verified (Ui)
+    let whitelist = CorePluginWhitelist::new();
+    let _ = ui_bridge
+        .configure_core_plugins_dir_verified(&plugins_dir, &whitelist, &[])
+        .expect("configure_core_plugins_dir_verified");
+    let verified_sources = take_recorded_sources(&sink);
+    assert!(
+        !verified_sources.is_empty()
+            && verified_sources
+                .iter()
+                .all(|&source| source == MutationSource::Ui),
+        "configure_core_plugins_dir_verified must stamp MutationSource::Ui, got {verified_sources:?}"
+    );
+
+    // Reload core plugin and enable debug logging for log_event, log_event_lazy, plugin_log_event, and trim_memory.
+    let _ = ui_bridge
+        .configure_core_plugins_dir(&plugins_dir)
+        .expect("reload core plugin");
+    let logging_scope = ConfigScopeDto {
+        kind: "module".to_owned(),
+        name: "logging".to_owned(),
+    };
+    let _ = ui_bridge
+        .set_config_option(logging_scope.clone(), "enabled", &json!(true))
+        .expect("enable logging");
+    let _ = ui_bridge
+        .set_config_option(logging_scope, "level", &json!("debug"))
+        .expect("set debug level");
+    let _ = take_recorded_sources(&sink);
+
+    // 4-7. log_event, log_event_lazy, plugin_log_event, trim_memory
+    let _ = ui_bridge
+        .log_event("info", "ui", "source.ui", &BTreeMap::new(), Some("ok"))
+        .expect("ui log_event");
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Ui]);
+
+    let _ = api_bridge
+        .log_event("info", "transport", "source.api", &BTreeMap::new(), None)
+        .expect("api log_event");
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Api]);
+
+    let recorded = api_bridge
+        .log_event_lazy(
+            LogLevel::Info,
+            LogSubsystem::Transport,
+            "source.lazy",
+            None,
+            |_| {},
+        )
+        .expect("api log_event_lazy");
+    assert!(recorded);
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Api]);
+
+    let _ = ui_bridge
+        .plugin_log_event("test-core", "info", "plugin.test", &BTreeMap::new(), None)
+        .expect("ui plugin_log_event");
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Ui]);
+
+    let _ = api_bridge.trim_memory().expect("api trim_memory");
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Api]);
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn core_bridge_stamps_mutation_source_for_workspace_state_mutations() {
+    let temp_root = unique_test_dir("mutation-source-ws").expect("create temp root");
+    let plugins_dir = temp_root.join("plugins");
+    let vault_dir = temp_root.join("vault");
+    write_test_core_plugin(&plugins_dir).expect("write core plugin fixture");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let ui_bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+    let api_bridge = ui_bridge.with_source(MutationSource::Api);
+    let sink = subscribe_mutation_sources(&ui_bridge);
+
+    let _ = ui_bridge
+        .configure_core_plugins_dir(&plugins_dir)
+        .expect("load core plugin");
+    let _ = ui_bridge
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let logging_scope = ConfigScopeDto {
+        kind: "module".to_owned(),
+        name: "logging".to_owned(),
+    };
+    let _ = ui_bridge
+        .set_config_option(logging_scope.clone(), "enabled", &json!(true))
+        .expect("enable logging");
+    let _ = ui_bridge
+        .set_config_option(logging_scope, "level", &json!("debug"))
+        .expect("set debug level");
+    let _ = take_recorded_sources(&sink);
+
+    let _ = ui_bridge
+        .save_shell_workspace_state(1, json!({"panel": "open"}), None)
+        .expect("save_shell_workspace_state");
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Ui]);
+
+    let _ = api_bridge
+        .plugin_save_workspace_state("test-core", 1, json!({"tab": 2}), None)
+        .expect("plugin_save_workspace_state");
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Api]);
+
+    let mut batch_plugins = BTreeMap::new();
+    batch_plugins.insert(
+        "test-core".to_owned(),
+        Some(WorkspaceStatePayloadDto {
+            data: json!({"tab": 3}),
+            version: 1,
+        }),
+    );
+    let _ = ui_bridge
+        .save_workspace_state_batch(WorkspaceStateBatchUpdateDto {
+            expected_vault_epoch: None,
+            plugins: batch_plugins,
+            shell: Some(WorkspaceStatePayloadDto {
+                data: json!({"panel": "closed"}),
+                version: 1,
+            }),
+        })
+        .expect("save_workspace_state_batch");
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Ui]);
+
+    let _ = api_bridge
+        .plugin_clear_workspace_state("test-core", None)
+        .expect("plugin_clear_workspace_state");
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Api]);
+
+    let _ = ui_bridge
+        .clear_workspace_state()
+        .expect("clear_workspace_state");
+    assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Ui]);
+
+    let _ = fs::remove_dir_all(&temp_root);
 }

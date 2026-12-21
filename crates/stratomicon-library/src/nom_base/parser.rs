@@ -451,30 +451,9 @@ impl NomBaseParser {
 
         match frame {
             OpenFrame::Block { children, .. } => {
-                if arguments.is_empty() {
-                    return Err(NomBaseError::new(
-                        NomBaseErrorCode::MissingDirectiveArgument,
-                        line,
-                        directive_column,
-                    ));
-                }
-                if children.len() >= MAX_STMTS_PER_BLOCK {
-                    return Err(NomBaseError::new(
-                        NomBaseErrorCode::LimitExceeded,
-                        line,
-                        directive_column,
-                    ));
-                }
-                let (tokens, argument_spans) = lexer::split_spanned_arguments(arguments, line);
-                children.push(BlockMember::Field(FieldNode {
-                    argument_spans,
-                    arguments: tokens,
-                    name: directive,
-                    span: Some(SourceSpan {
-                        column: directive_column,
-                        line,
-                    }),
-                }));
+                let field =
+                    build_field_node(directive, directive_column, line, arguments, children.len())?;
+                children.push(BlockMember::Field(field));
                 Ok(())
             }
             OpenFrame::Deleted { records, seen_ids } => push_deleted_field(
@@ -494,30 +473,10 @@ impl NomBaseParser {
                         directive_column,
                     ));
                 }
-                if arguments.is_empty() {
-                    return Err(NomBaseError::new(
-                        NomBaseErrorCode::MissingDirectiveArgument,
-                        line,
-                        directive_column,
-                    ));
-                }
-                if fields.len().saturating_add(blocks.len()) >= MAX_STMTS_PER_BLOCK {
-                    return Err(NomBaseError::new(
-                        NomBaseErrorCode::LimitExceeded,
-                        line,
-                        directive_column,
-                    ));
-                }
-                let (tokens, argument_spans) = lexer::split_spanned_arguments(arguments, line);
-                fields.push(FieldNode {
-                    argument_spans,
-                    arguments: tokens,
-                    name: directive,
-                    span: Some(SourceSpan {
-                        column: directive_column,
-                        line,
-                    }),
-                });
+                let existing = fields.len().saturating_add(blocks.len());
+                let field =
+                    build_field_node(directive, directive_column, line, arguments, existing)?;
+                fields.push(field);
                 Ok(())
             }
         }
@@ -611,6 +570,40 @@ pub fn parse_nom_base_str(input: &str) -> Result<FileNode, NomBaseError> {
         }
     };
     parser.finish(line_number, eof_column)
+}
+
+/// Validates field arity and statement count bounds, returning a spanned [`FieldNode`].
+fn build_field_node(
+    directive: String,
+    directive_column: usize,
+    line: usize,
+    arguments: Vec<SpannedArgument>,
+    existing_statements: usize,
+) -> Result<FieldNode, NomBaseError> {
+    if arguments.is_empty() {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::MissingDirectiveArgument,
+            line,
+            directive_column,
+        ));
+    }
+    if existing_statements >= MAX_STMTS_PER_BLOCK {
+        return Err(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            line,
+            directive_column,
+        ));
+    }
+    let (tokens, argument_spans) = lexer::split_spanned_arguments(arguments, line);
+    Ok(FieldNode {
+        argument_spans,
+        arguments: tokens,
+        name: directive,
+        span: Some(SourceSpan {
+            column: directive_column,
+            line,
+        }),
+    })
 }
 
 /// Appends one validated `block <block_id> <deleted_at_utc>` entry inside trailing `deleted`.

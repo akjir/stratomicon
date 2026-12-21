@@ -2,12 +2,16 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Per-pane runtime state factory, reset, and right-to-left promotion transfer helpers for `app-base`.
+ * Per-pane runtime state factory, reset, folder-rename path rewrite, and right-to-left promotion
+ * transfer helpers for `app-base`.
  */
 
+import { parentFolderPath, rewriteFolderPrefix } from "./workspace_helpers.js";
+
 /**
- * @typedef {import("./workspace_model.js").AppBasePaneRuntime} AppBasePaneRuntime
- * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
+ * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
+ * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
+ * @typedef {import("./workspace_types.js").AppBaseTransferredPaneState} AppBaseTransferredPaneState
  */
 
 /**
@@ -45,6 +49,7 @@ export function createWorkspacePaneRuntime(paneId) {
         inlineTarget: null,
         isCommittingInline: false,
         lastSavedRawSource: "",
+        loadSequence: 0,
         paneId,
         rawLineNumbersCache: {
             activeLine: 0,
@@ -58,6 +63,19 @@ export function createWorkspacePaneRuntime(paneId) {
         rawValidationTimerId: null,
         viewport: null,
     };
+}
+
+/**
+ * Returns true when `pane` holds no open `.nom` entity, invalid `.nom`, or non-`.nom` vault file.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @returns {boolean}
+ */
+export function isPaneRuntimeEmpty(pane) {
+    return (
+        pane.activeDetail === null &&
+        pane.activeVaultFile === null &&
+        pane.activeInvalidNom === null
+    );
 }
 
 /**
@@ -75,6 +93,7 @@ export function resetPaneRuntimeState(pane) {
     }
     pane.rawValidationSeq += 1;
     pane.displayRenderSeq += 1;
+    pane.loadSequence += 1;
     pane.displayRenderPromise = null;
     pane.inlineBlurState.pendingTask = null;
     if (pane.inlineBlurState.pendingTimerId !== null) {
@@ -119,47 +138,78 @@ export function resetPaneRuntimeState(pane) {
 }
 
 /**
- * Copies loaded document, raw buffer, mode, and conflict state from `sourcePane` to `targetPane`
- * when collapsing a split promotes the right pane into the primary left pane.
- * Returns any preserved unsaved Raw `.nom` editor text so the caller can restore it after rendering.
- * @param {AppBasePaneRuntime} sourcePane Pane being promoted (typically `"right"`).
- * @param {AppBasePaneRuntime} targetPane Destination pane (typically `"left"`).
- * @returns {{ preservedRawText: string | null, preservedRawTextFileContent: string | null }}
+ * Rewrites `pane`'s active vault file, invalid `.nom`, and `.nom` detail paths when inside a renamed folder.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {string} oldFolderPath Previous normalized relative folder path.
+ * @param {string} newFolderPath Updated normalized relative folder path.
+ * @param {{ hideMoveForm?: boolean }} [options] Optional UI behavior flags.
+ * @returns {{ docChanged: boolean, fileChanged: boolean, invalidNomChanged: boolean }}
  */
-export function transferPaneRuntimeState(sourcePane, targetPane) {
-    const sourceRawText =
-        sourcePane.viewport?.rawNomEditor &&
-        (sourcePane.activeDetail !== null || sourcePane.activeInvalidNom !== null)
-            ? sourcePane.viewport.rawNomEditor.value
-            : null;
-    const sourceRawTextFileContent =
-        sourcePane.activeVaultFile?.kind === "raw_text" && sourcePane.rawTextEditor !== null
-            ? sourcePane.rawTextEditor.getContent()
-            : null;
+export function rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPath, options = {}) {
+    let fileChanged = false;
+    let invalidNomChanged = false;
+    let docChanged = false;
 
-    resetPaneRuntimeState(targetPane);
-    targetPane.activeDetail = sourcePane.activeDetail;
-    targetPane.activeInvalidNom = sourcePane.activeInvalidNom;
-    targetPane.activeLayer2Validation = sourcePane.activeLayer2Validation;
-    targetPane.activeNomDiagnostic = sourcePane.activeNomDiagnostic;
-    targetPane.activeRulesetErrors = sourcePane.activeRulesetErrors;
-    targetPane.activeVaultFile = sourcePane.activeVaultFile;
-    targetPane.draftFile = sourcePane.draftFile;
-    targetPane.draftTitle = sourcePane.draftTitle;
-    targetPane.editMode = sourcePane.editMode;
-    targetPane.externalChangeConflict = sourcePane.externalChangeConflict;
-    targetPane.highlightedBlockId = sourcePane.highlightedBlockId;
-    targetPane.inlineAutoSaved = false;
-    targetPane.inlineOriginFile = null;
-    targetPane.inlineTarget = null;
-    targetPane.lastSavedRawSource = sourcePane.lastSavedRawSource;
-    targetPane.rawMode = sourcePane.rawMode;
+    if (pane.activeVaultFile !== null) {
+        const rewrittenFilePath = rewriteFolderPrefix(
+            pane.activeVaultFile.relativePath,
+            oldFolderPath,
+            newFolderPath
+        );
+        if (rewrittenFilePath !== null) {
+            const nextActiveFile = {
+                ...pane.activeVaultFile,
+                relativePath: rewrittenFilePath,
+            };
+            if ("folderPath" in nextActiveFile) {
+                nextActiveFile.folderPath = parentFolderPath(rewrittenFilePath);
+            }
+            pane.activeVaultFile = nextActiveFile;
+            fileChanged = true;
+        }
+    }
 
-    resetPaneRuntimeState(sourcePane);
-    return {
-        preservedRawText: sourceRawText,
-        preservedRawTextFileContent: sourceRawTextFileContent,
-    };
+    if (pane.activeInvalidNom !== null) {
+        const rewrittenInvalidPath = rewriteFolderPrefix(
+            pane.activeInvalidNom.relativePath,
+            oldFolderPath,
+            newFolderPath
+        );
+        if (rewrittenInvalidPath !== null) {
+            pane.activeInvalidNom = {
+                ...pane.activeInvalidNom,
+                relativePath: rewrittenInvalidPath,
+            };
+            if (pane.viewport) {
+                pane.viewport.docPathButton.textContent = rewrittenInvalidPath;
+            }
+            invalidNomChanged = true;
+        }
+    }
+
+    if (pane.activeDetail !== null) {
+        const rewrittenDocPath = rewriteFolderPrefix(
+            pane.activeDetail.relativePath,
+            oldFolderPath,
+            newFolderPath
+        );
+        if (rewrittenDocPath !== null) {
+            pane.activeDetail = {
+                ...pane.activeDetail,
+                relativePath: rewrittenDocPath,
+            };
+            if (pane.viewport) {
+                pane.viewport.docPathButton.textContent = rewrittenDocPath;
+                pane.viewport.movePathInput.value = rewrittenDocPath;
+                if (options.hideMoveForm) {
+                    pane.viewport.moveFileForm.hidden = true;
+                }
+            }
+            docChanged = true;
+        }
+    }
+
+    return { docChanged, fileChanged, invalidNomChanged };
 }
 
 /**
@@ -180,4 +230,65 @@ export function syncPaneHeaderSplitButtons(runtime) {
             viewport.closeSplitPaneButton.hidden = !isSplit;
         }
     }
+}
+
+/**
+ * Copies loaded document, raw buffer, mode, and conflict state from `sourcePane` to `targetPane`
+ * when collapsing a split promotes the right pane into the primary left pane.
+ * Returns any preserved unsaved buffers and conflict text so the caller can restore them cleanly.
+ * @param {AppBasePaneRuntime} sourcePane Pane being promoted (typically `"right"`).
+ * @param {AppBasePaneRuntime} targetPane Destination pane (typically `"left"`).
+ * @returns {AppBaseTransferredPaneState}
+ */
+export function transferPaneRuntimeState(sourcePane, targetPane) {
+    const sourceRawText =
+        sourcePane.viewport?.rawNomEditor &&
+        (sourcePane.activeDetail !== null || sourcePane.activeInvalidNom !== null)
+            ? sourcePane.viewport.rawNomEditor.value
+            : null;
+    const sourceRawTextFileContent =
+        sourcePane.activeVaultFile?.kind === "raw_text" && sourcePane.rawTextEditor !== null
+            ? sourcePane.rawTextEditor.getContent()
+            : null;
+    const sourceRawTextDirty = Boolean(
+        sourcePane.activeVaultFile?.kind === "raw_text" && sourcePane.rawTextEditor?.isDirty()
+    );
+    const sourceExternalChangeMessage =
+        sourcePane.externalChangeConflict !== null
+            ? (sourcePane.externalChangeConflict.message ??
+              sourcePane.viewport?.externalChangeMessage?.textContent ??
+              "This file changed outside the editor. Unsaved local edits are preserved.")
+            : null;
+
+    resetPaneRuntimeState(targetPane);
+    targetPane.activeDetail = sourcePane.activeDetail;
+    targetPane.activeInvalidNom = sourcePane.activeInvalidNom;
+    targetPane.activeLayer2Validation = sourcePane.activeLayer2Validation;
+    targetPane.activeNomDiagnostic = sourcePane.activeNomDiagnostic;
+    targetPane.activeRulesetErrors = sourcePane.activeRulesetErrors;
+    targetPane.activeVaultFile = sourcePane.activeVaultFile;
+    targetPane.draftFile = sourcePane.draftFile;
+    targetPane.draftTitle = sourcePane.draftTitle;
+    targetPane.editMode = sourcePane.editMode;
+    targetPane.externalChangeConflict =
+        sourcePane.externalChangeConflict !== null
+            ? {
+                  ...sourcePane.externalChangeConflict,
+                  message: sourceExternalChangeMessage ?? undefined,
+              }
+            : null;
+    targetPane.highlightedBlockId = sourcePane.highlightedBlockId;
+    targetPane.inlineAutoSaved = false;
+    targetPane.inlineOriginFile = null;
+    targetPane.inlineTarget = null;
+    targetPane.lastSavedRawSource = sourcePane.lastSavedRawSource;
+    targetPane.rawMode = sourcePane.rawMode;
+
+    resetPaneRuntimeState(sourcePane);
+    return {
+        preservedExternalChangeMessage: sourceExternalChangeMessage,
+        preservedRawText: sourceRawText,
+        preservedRawTextDirty: sourceRawTextDirty,
+        preservedRawTextFileContent: sourceRawTextFileContent,
+    };
 }

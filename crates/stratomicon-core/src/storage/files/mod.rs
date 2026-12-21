@@ -26,3 +26,4 @@ pub(crate) use self::ops::{
     read_bounded_bytes, read_bounded_raw_text, read_classification_sample,
     resolve_contained_vault_file_with_root, save_raw_text_in_vault,
 };
+pub(crate) use self::types::ResolvedFolderRename;

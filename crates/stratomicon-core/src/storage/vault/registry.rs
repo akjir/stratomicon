@@ -78,17 +78,11 @@ pub struct VaultRegistrySnapshot {
     pub vaults: Vec<VaultEntry>,
 }
 
-/// Returns true when `candidate` equals `ancestor` or lies nested inside `ancestor`.
+/// Returns true when `candidate` equals `ancestor` or lies nested inside `ancestor`
+/// (comparing ASCII case-insensitively on Windows).
 #[must_use]
 pub(crate) fn is_same_or_descendant_path(candidate: &str, ancestor: &str) -> bool {
-    let trimmed_candidate = candidate.trim_end_matches('/');
-    let trimmed_ancestor = ancestor.trim_end_matches('/');
-    if trimmed_candidate == trimmed_ancestor {
-        return true;
-    }
-    trimmed_candidate
-        .strip_prefix(trimmed_ancestor)
-        .is_some_and(|remainder| remainder.starts_with('/'))
+    is_same_or_descendant_path_with_case(candidate, ancestor, cfg!(windows))
 }
 
 /// Joins a validated parent directory path and single vault folder name into a normalized [`VaultPath`].
@@ -387,6 +381,35 @@ fn generate_vault_id(existing: &[VaultEntry]) -> Result<String, CoreError> {
     )
 }
 
+/// Compares `candidate` against `ancestor` on slash boundaries with configurable ASCII case folding.
+fn is_same_or_descendant_path_with_case(
+    candidate: &str,
+    ancestor: &str,
+    ignore_ascii_case: bool,
+) -> bool {
+    let trimmed_candidate = candidate.trim_end_matches('/');
+    let trimmed_ancestor = ancestor.trim_end_matches('/');
+    if !ignore_ascii_case {
+        if trimmed_candidate == trimmed_ancestor {
+            return true;
+        }
+        return trimmed_candidate
+            .strip_prefix(trimmed_ancestor)
+            .is_some_and(|remainder| remainder.starts_with('/'));
+    }
+    if trimmed_candidate.eq_ignore_ascii_case(trimmed_ancestor) {
+        return true;
+    }
+    if trimmed_candidate.len() <= trimmed_ancestor.len() {
+        return false;
+    }
+    let Some((prefix, remainder)) = trimmed_candidate.split_at_checked(trimmed_ancestor.len())
+    else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(trimmed_ancestor) && remainder.starts_with('/')
+}
+
 /// Resolves the active vault ID from open vault path first, falling back to saved `active_id`.
 fn resolve_active_vault_id(
     saved_active_id: Option<&str>,
@@ -495,10 +518,48 @@ mod tests {
 
     #[test]
     fn is_same_or_descendant_path_enforces_slash_boundaries() {
-        assert!(is_same_or_descendant_path("/home/enki", "/home/enki"));
-        assert!(is_same_or_descendant_path("/home/enki/sub", "/home/enki"));
-        assert!(!is_same_or_descendant_path("/home/enki-two", "/home/enki"));
-        assert!(!is_same_or_descendant_path("/home/other", "/home/enki"));
+        assert!(is_same_or_descendant_path_with_case(
+            "/home/enki",
+            "/home/enki",
+            false
+        ));
+        assert!(is_same_or_descendant_path_with_case(
+            "/home/enki/sub",
+            "/home/enki",
+            false
+        ));
+        assert!(!is_same_or_descendant_path_with_case(
+            "/home/enki-two",
+            "/home/enki",
+            false
+        ));
+        assert!(!is_same_or_descendant_path_with_case(
+            "/home/other",
+            "/home/enki",
+            false
+        ));
+        assert!(!is_same_or_descendant_path_with_case(
+            "/home/ENKI/sub",
+            "/home/enki",
+            false
+        ));
+
+        // Windows case-insensitive mode treats C:/Vault and c:/vault/sub as same/descendant.
+        assert!(is_same_or_descendant_path_with_case(
+            "c:/users/Vault",
+            "C:/Users/vault",
+            true
+        ));
+        assert!(is_same_or_descendant_path_with_case(
+            "c:/users/Vault/Sub",
+            "C:/Users/vault",
+            true
+        ));
+        assert!(!is_same_or_descendant_path_with_case(
+            "c:/users/VaultTwo",
+            "C:/Users/vault",
+            true
+        ));
     }
 
     #[test]

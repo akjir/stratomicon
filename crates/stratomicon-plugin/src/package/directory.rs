@@ -15,8 +15,10 @@ use stratomicon_library::{
 };
 
 use crate::error::PluginError;
-use crate::manifest::validate;
-use crate::package::archive::{self, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES};
+use crate::manifest::paths;
+use crate::package::archive::{
+    self, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+};
 
 /// Identifies the storage format of a loaded runtime plugin package.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -177,9 +179,10 @@ impl PluginPackageSource {
 
 /// Computes the canonical SHA-256 hex digest of an unpacked runtime plugin directory.
 ///
-/// Excludes symlinks, hidden dot-entries, `.nomp` archives, and development top-level directories
-/// (`wasm`, `target`, `node_modules`, `tests`) so unpacked directories and `.nomp` archives built
-/// from them produce identical digests.
+/// Excludes symlinks, hidden dot-entries, `.nomp` archives, and top-level development entries
+/// (`wasm`, `target`, `node_modules`, `tests`) while enforcing [`MAX_ARCHIVE_FILE_BYTES`] per file
+/// and [`MAX_ARCHIVE_UNCOMPRESSED_BYTES`] cumulatively so unpacked directories and `.nomp` archives
+/// built from them produce identical digests and bounds.
 ///
 /// # Errors
 ///
@@ -189,8 +192,19 @@ pub fn compute_directory_package_sha256(plugin_directory: &Path) -> Result<Strin
     let relative_files = collect_sorted_runtime_directory_files(&canonical_root)?;
     let mut hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
     let mut scratch = Vec::new();
+    let mut total_hashed_bytes: usize = 0;
+
     for (relative_path, absolute_path) in relative_files {
-        read_bounded_directory_file_into(&absolute_path, MAX_ARCHIVE_FILE_BYTES, &mut scratch)?;
+        let remaining_budget = MAX_ARCHIVE_UNCOMPRESSED_BYTES.saturating_sub(total_hashed_bytes);
+        let entry_max = MAX_ARCHIVE_FILE_BYTES.min(remaining_budget);
+        read_bounded_directory_file_into(&absolute_path, entry_max, &mut scratch)
+            .map_err(map_directory_hash_size_error)?;
+        total_hashed_bytes = total_hashed_bytes.saturating_add(scratch.len());
+        if total_hashed_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+            return Err(PluginError::InvalidArchive {
+                reason: "plugin directory exceeds maximum total uncompressed size".into(),
+            });
+        }
         hasher.add_entry(&relative_path, &scratch);
     }
     Ok(hasher.finalize_hex())
@@ -211,8 +225,25 @@ fn collect_sorted_runtime_directory_files(
     Ok(collected)
 }
 
+/// Maps cumulative budget overflow during directory hashing to [`PluginError::InvalidArchive`] while
+/// preserving per-file [`PluginError::AssetTooLarge`] errors above [`MAX_ARCHIVE_FILE_BYTES`].
+fn map_directory_hash_size_error(error: PluginError) -> PluginError {
+    match error {
+        PluginError::AssetTooLarge { length, .. } if length > MAX_ARCHIVE_FILE_BYTES => {
+            PluginError::AssetTooLarge {
+                length,
+                max_length: MAX_ARCHIVE_FILE_BYTES,
+            }
+        }
+        PluginError::AssetTooLarge { .. } => PluginError::InvalidArchive {
+            reason: "plugin directory exceeds maximum total uncompressed size".into(),
+        },
+        other => other,
+    }
+}
+
 /// Processes one directory entry during runtime tree traversal, skipping symlinks, hidden files,
-/// `.nomp` archives, and excluded top-level development directories.
+/// `.nomp` archives, and excluded top-level development entries (both folders and regular files).
 fn process_runtime_directory_entry(
     prefix: &str,
     entry: &DirEntry,
@@ -230,15 +261,16 @@ fn process_runtime_directory_entry(
     if entry_name.starts_with('.') {
         return Ok(());
     }
+    if prefix.is_empty() && PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&entry_name) {
+        return Ok(());
+    }
     let relative = if prefix.is_empty() {
         entry_name.to_owned()
     } else {
         format!("{prefix}/{entry_name}")
     };
     if file_type.is_dir() {
-        if !(prefix.is_empty() && PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&entry_name)) {
-            pending.push((relative, entry.path()));
-        }
+        pending.push((relative, entry.path()));
         return Ok(());
     }
     if !file_type.is_file() || archive::has_nomp_extension(entry_name) {
@@ -249,7 +281,7 @@ fn process_runtime_directory_entry(
             reason: "plugin directory exceeds maximum runtime file count".into(),
         });
     }
-    let _ = validate::validate_plugin_relative_path(&relative)?;
+    let _ = paths::validate_plugin_relative_path(&relative)?;
     collected.push((relative, entry.path()));
     Ok(())
 }
@@ -311,16 +343,12 @@ fn read_bounded_directory_file_into(
 }
 
 /// Resolves `raw_relative_path` under `canonical_root`, walking every segment with `symlink_metadata`
-/// to reject internal/escaping symlinks, hidden segments, excluded top directories, and non-files.
+/// to reject internal/escaping symlinks, hidden segments, excluded top dirs, `.nomp` files, and non-files.
 fn resolve_contained_directory_file(
     canonical_root: &Path,
     raw_relative_path: &str,
 ) -> Result<PathBuf, PluginError> {
-    let normalized = validate::validate_plugin_relative_path(raw_relative_path)?;
-    let top_segment = normalized.split('/').next().unwrap_or("");
-    if PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS.contains(&top_segment) {
-        return Err(PluginError::InvalidRelativePath);
-    }
+    let normalized = paths::validate_runtime_asset_path_str(raw_relative_path)?;
 
     let mut current = canonical_root.to_path_buf();
     let mut segments = normalized.split('/').peekable();

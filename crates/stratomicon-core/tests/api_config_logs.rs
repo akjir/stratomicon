@@ -684,3 +684,107 @@ fn core_api_log_event_lazy_skips_closure_when_filtered_and_redacts_when_enabled(
         .iter()
         .all(|line| !line.text.contains("top-secret-token")));
 }
+
+#[test]
+fn external_plugin_logs_downgrade_crash_and_enforce_per_second_rate_cap() {
+    let (vault_dir, mut core) =
+        setup_plugin_permissions_vault("plugin-log-rate-cap").expect("setup vault");
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let _ = core
+        .set_config_option(logging_scope, "enabled", ConfigValue::Bool(true))
+        .expect("enable logging");
+
+    assert!(core
+        .plugin_log_event(
+            "mock-external",
+            LogLevel::Crash,
+            "forged.crash",
+            &BTreeMap::new(),
+            Some("external plugin attempted crash")
+        )
+        .expect("external log call must succeed"));
+    let after_crash = core.get_log_snapshot();
+    assert!(
+        after_crash.lines.iter().any(|line| {
+            line.text.contains("[ERROR]")
+                && line.text.contains("[PLUGIN:mock-external] forged.crash")
+        }),
+        "external plugin Crash log must be downgraded to [ERROR]"
+    );
+    assert!(
+        after_crash
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("[CRASH]")),
+        "external plugin must never forge a [CRASH] line"
+    );
+
+    let mut accepted: usize = 0;
+    for index in 0..300_usize {
+        if core
+            .plugin_log_event(
+                "mock-external",
+                LogLevel::Info,
+                "spam.burst",
+                &BTreeMap::new(),
+                Some(&format!("msg {index}")),
+            )
+            .expect("burst log call must not error")
+        {
+            accepted += 1;
+        }
+    }
+    assert!(
+        accepted <= 128,
+        "per-plugin rate cap must throttle spam burst (accepted {accepted})"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn raw_config_save_validates_core_constraints_and_remove_option_handles_file_handling() {
+    let temp_dir = common::unique_temp_vault("raw-config-validation");
+    let config_file = temp_dir.join("config.nom");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure config");
+
+    let fh_scope = ConfigScope::module("file-handling").expect("file-handling");
+    let _ = core
+        .set_config_option(
+            fh_scope.clone(),
+            "7z",
+            ConfigValue::String("external".to_owned()),
+        )
+        .expect("numeric extension 7z must be writable");
+    assert_eq!(
+        core.config_document().get_module_str("file-handling", "7z"),
+        Some("external")
+    );
+    let _ = core
+        .remove_config_option(&fh_scope, "7z")
+        .expect("removing file-handling handler 7z must succeed");
+    assert_eq!(
+        core.config_document().get_module_str("file-handling", "7z"),
+        None
+    );
+
+    let bad_raw = concat!(
+        "NOM 1.0.0\n\n",
+        "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+        "    config_spec 0.8.0\n",
+        "    tier device\n\n",
+        "    server 3xN9rT 2026-12-06T12:00:00Z {\n",
+        "        bind_address \"127.0.0.1:0\"\n",
+        "    }\n",
+        "}\n",
+    );
+    assert!(matches!(
+        core.save_raw_config_nom(bad_raw),
+        Err(CoreError::ConfigInvalidValue { .. })
+    ));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

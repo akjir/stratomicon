@@ -175,7 +175,7 @@ impl ServerConfig {
     {
         let (bind_address, explicit_bind_address) =
             match env_utf8_trimmed(env_lookup, SERVER_BIND_ENV_VAR)? {
-                Some(raw_value) => (parse_bind_address(&raw_value)?, true),
+                Some(raw_value) => (parse_loopback_bind_address(&raw_value)?, true),
                 None => (
                     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PORT),
                     false,
@@ -289,6 +289,55 @@ enum CliStep {
     Help,
 }
 
+/// Reads and validates the optional bearer token from `STRATOMICON_API_TOKEN`.
+///
+/// # Errors
+///
+/// Returns [`ServerError`] when `STRATOMICON_API_TOKEN` is invalid UTF-8, exceeds bounds,
+/// or contains non-printable ASCII characters.
+pub fn api_token_from_env() -> Result<Option<String>, ServerError> {
+    api_token_from_lookup(&|key| env::var_os(key))
+}
+
+/// Parses a loopback `IP:port` or case-insensitive `localhost:<port>` bind address (`port` in `1..=65535`).
+///
+/// Resolves `localhost:<port>` to `127.0.0.1:<port>` and rejects any non-loopback IP address
+/// (such as `0.0.0.0` or LAN interfaces) as well as port `0`.
+///
+/// # Errors
+///
+/// Returns [`ServerError::BadRequest`] with code `invalid_bind_address` when the input is
+/// malformed, non-loopback, or specifies port `0`.
+pub fn parse_loopback_bind_address(raw_value: &str) -> Result<SocketAddr, ServerError> {
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_bind_address_error());
+    }
+    if let Ok(address) = trimmed.parse::<SocketAddr>() {
+        if address.ip().is_loopback() && address.port() != 0 {
+            return Ok(address);
+        }
+        return Err(invalid_bind_address_error());
+    }
+    let Some((host, port_text)) = trimmed.rsplit_once(':') else {
+        return Err(invalid_bind_address_error());
+    };
+    if !host.eq_ignore_ascii_case("localhost")
+        || port_text.is_empty()
+        || port_text.starts_with('0')
+        || !port_text.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid_bind_address_error());
+    }
+    let port = port_text
+        .parse::<u16>()
+        .map_err(|_| invalid_bind_address_error())?;
+    if port == 0 {
+        return Err(invalid_bind_address_error());
+    }
+    Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+}
+
 /// Returns concise CLI usage text written to stderr on `--help`.
 #[must_use]
 pub const fn usage_text() -> &'static str {
@@ -304,17 +353,6 @@ pub const fn usage_text() -> &'static str {
        --stdio                    Run MCP over newline-delimited JSON-RPC stdio\n\
        --transport <http|stdio>   Select transport mode (default: http)\n\
        -h, --help                 Display this usage message"
-}
-
-/// Applies parsed CLI flag overrides onto `config`, returning `true` when help was requested.
-/// Reads and validates the optional bearer token from `STRATOMICON_API_TOKEN`.
-///
-/// # Errors
-///
-/// Returns [`ServerError`] when `STRATOMICON_API_TOKEN` is invalid UTF-8, exceeds bounds,
-/// or contains non-printable ASCII characters.
-pub fn api_token_from_env() -> Result<Option<String>, ServerError> {
-    api_token_from_lookup(&|key| env::var_os(key))
 }
 
 /// Validates that an optional bearer token is non-empty, printable ASCII, and within bounds.
@@ -348,6 +386,7 @@ where
     }
 }
 
+/// Applies parsed CLI flag overrides onto `config`, returning `true` when help was requested.
 fn apply_cli_arguments(
     config: &mut ServerConfig,
     arguments: &[OsString],
@@ -429,7 +468,7 @@ fn apply_valued_cli_flag(
         }
         "--bind" => {
             let address_text = require_utf8_value(value)?;
-            config.bind_address = parse_bind_address(address_text)?;
+            config.bind_address = parse_loopback_bind_address(address_text)?;
             config.explicit_bind_address = true;
         }
         "--config" => config.config_path = Some(parse_non_empty_os_path(value)?),
@@ -467,6 +506,15 @@ where
     }
 }
 
+/// Constructs the standardized error returned for invalid or non-loopback bind addresses.
+const fn invalid_bind_address_error() -> ServerError {
+    ServerError::BadRequest {
+        code: "invalid_bind_address",
+        message:
+            "Bind address must be a valid loopback IP:port or localhost:port with a non-zero port.",
+    }
+}
+
 /// Returns true when `flag` is one of the CLI options requiring a value operand.
 fn is_valued_cli_flag(flag: &str) -> bool {
     matches!(
@@ -497,17 +545,6 @@ where
         return Ok(None);
     }
     parse_non_empty_os_path(raw_os.as_os_str()).map(Some)
-}
-
-/// Parses a `host:port` socket address string.
-fn parse_bind_address(raw_value: &str) -> Result<SocketAddr, ServerError> {
-    raw_value
-        .trim()
-        .parse::<SocketAddr>()
-        .map_err(|_| ServerError::BadRequest {
-            code: "invalid_bind_address",
-            message: "Bind address must be a valid IP:port socket address.",
-        })
 }
 
 /// Parses a boolean string (`true`/`1` or `false`/`0`).
@@ -714,5 +751,77 @@ mod tests {
         let flag_result =
             ServerConfig::parse_os_args_and_env([OsString::from("bin"), non_utf8_flag], |_| None);
         assert!(flag_result.is_err());
+    }
+
+    #[test]
+    fn config_accepts_localhost_loopback_and_rejects_non_loopback_or_zero_port_bind_addresses() {
+        assert_eq!(
+            parse_loopback_bind_address("localhost:4567")
+                .expect("direct localhost parse")
+                .to_string(),
+            "127.0.0.1:4567"
+        );
+        assert_eq!(
+            parse_loopback_bind_address("  LoCaLhOsT:65535 ")
+                .expect("trimmed mixed-case localhost parse")
+                .to_string(),
+            "127.0.0.1:65535"
+        );
+        assert_eq!(
+            parse_loopback_bind_address("[::1]:3847")
+                .expect("direct IPv6 loopback parse")
+                .to_string(),
+            "[::1]:3847"
+        );
+
+        let localhost_cli =
+            ServerConfig::parse_args_and_env(["bin", "--bind", "localhost:4567"], |_| None)
+                .expect("localhost:<port> must resolve via --bind");
+        assert_eq!(localhost_cli.bind_address.to_string(), "127.0.0.1:4567");
+        assert!(localhost_cli.explicit_bind_address);
+
+        let uppercase_env = ServerConfig::parse_args_and_env(["bin"], |name| {
+            (name == SERVER_BIND_ENV_VAR).then(|| "LOCALHOST:4568".to_owned())
+        })
+        .expect("case-insensitive LOCALHOST:<port> must resolve via env");
+        assert_eq!(uppercase_env.bind_address.to_string(), "127.0.0.1:4568");
+
+        let ipv6_loopback =
+            ServerConfig::parse_args_and_env(["bin", "--bind", "[::1]:4569"], |_| None)
+                .expect("IPv6 loopback [::1]:<port> must be accepted");
+        assert_eq!(ipv6_loopback.bind_address.to_string(), "[::1]:4569");
+
+        assert!(parse_loopback_bind_address("").is_err());
+        assert!(parse_loopback_bind_address("   ").is_err());
+        assert!(ServerConfig::parse_args_and_env(["bin", "--bind", ""], |_| None).is_err());
+
+        for rejected in [
+            "0.0.0.0:3847",
+            "192.168.1.5:3847",
+            "[::]:3847",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "localhost:0",
+            "localhost:0080",
+            "localhost:+3847",
+            "localhost:99999",
+            "example.com:3847",
+        ] {
+            assert!(
+                parse_loopback_bind_address(rejected).is_err(),
+                "expected parse_loopback_bind_address(`{rejected}`) to fail"
+            );
+            assert!(
+                ServerConfig::parse_args_and_env(["bin", "--bind", rejected], |_| None).is_err(),
+                "expected --bind `{rejected}` to be rejected"
+            );
+            assert!(
+                ServerConfig::parse_args_and_env(["bin"], |name| {
+                    (name == SERVER_BIND_ENV_VAR).then(|| rejected.to_owned())
+                })
+                .is_err(),
+                "expected {SERVER_BIND_ENV_VAR}=`{rejected}` to be rejected"
+            );
+        }
     }
 }

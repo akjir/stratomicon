@@ -10,7 +10,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
-import { resolveTabDropTarget } from "../../frontend/shell_tab_drag.js";
+import { createShellTabDragController, resolveTabDropTarget } from "../../frontend/shell_tab_drag.js";
+import { createShellViewportController } from "../../frontend/shell_viewport.js";
 import {
     clampSplitRatio,
     createViewportSplitResizeController,
@@ -596,4 +597,312 @@ test("App Shell manages plugin-controlled vertical viewport split, pane focus, d
     } finally {
         app.dispose();
     }
+});
+
+test("viewport mount error resets activeViewportId so ensureActiveViewport recovers, and tabs honor closable/dirty/icon/Escape/clamping", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject({ innerHeight: 300, innerWidth: 400 });
+    const elements = {
+        appShell: doc.getElementById("app-shell"),
+        titlebarSurfaceTitle: doc.getElementById("titlebar-surface-title"),
+        titlebarSurfaceTitleRight: doc.getElementById("titlebar-surface-title-right"),
+        viewportHost: doc.getElementById("viewport-host"),
+        viewportPaneLeft: doc.getElementById("viewport-pane-left"),
+        viewportPaneLeftHost: doc.getElementById("viewport-pane-left-host"),
+        viewportPaneRight: doc.getElementById("viewport-pane-right"),
+        viewportPaneRightHost: doc.getElementById("viewport-pane-right-host"),
+        viewportSplitDropOverlay: doc.getElementById("viewport-split-drop-overlay"),
+        viewportSplitResizeHandle: doc.getElementById("viewport-split-resize-handle"),
+    };
+    const fallbackMounts = [];
+    const state = {
+        activeViewportId: null,
+        focusedViewportPane: "left",
+        tabsState: null,
+        transport: null,
+        viewportPaneCleanups: { left: null, right: null },
+        viewportSplit: false,
+        viewports: [
+            {
+                default: false,
+                id: "broken-vp",
+                mount() {
+                    throw new Error("Boom during mount");
+                },
+                order: 10,
+                origin: "external",
+                pluginId: "broken-plugin",
+                splittable: false,
+                tabs: false,
+                title: "Broken",
+            },
+            {
+                default: true,
+                id: "healthy-vp",
+                mount({ container }) {
+                    fallbackMounts.push("healthy");
+                    container.textContent = "Healthy";
+                },
+                order: 20,
+                origin: "core",
+                pluginId: "healthy-plugin",
+                splittable: false,
+                tabs: false,
+                title: "Healthy",
+            },
+        ],
+    };
+
+    const viewportController = createShellViewportController({
+        documentObject: doc,
+        elements,
+        emit() {},
+        findViewport: (id) => state.viewports.find((entry) => entry.id === id) ?? null,
+        globalObject,
+        renderRibbonActions() {},
+        renderTabsBar() {},
+        renderTitlebarSlot() {},
+        state,
+        syncActivePluginSurfaces() {},
+    });
+
+    assert.throws(() => viewportController.activateViewport("broken-vp"), /Boom during mount/);
+    assert.equal(state.activeViewportId, null, "failed viewport mount must reset activeViewportId to null");
+    viewportController.ensureActiveViewport();
+    assert.equal(state.activeViewportId, "healthy-vp", "ensureActiveViewport must recover to healthy fallback");
+    assert.deepEqual(fallbackMounts, ["healthy"]);
+    viewportController.dispose();
+
+    // Test ShellTabEntry fields (closable: false, dirty: true, icon) + Escape + viewport edge clamping on tab-list popover.
+    const tabDoc = createMockDocumentFromIndexHtml();
+    const tabGlobal = createMockGlobalObject({ innerHeight: 280, innerWidth: 360 });
+    const closedTabIds = [];
+    let tabsShellApi = null;
+    const tabApp = mountApp({
+        documentObject: tabDoc,
+        globalObject: tabGlobal,
+        importPluginModule: async () => ({
+            activate(context) {
+                tabsShellApi = context.shell;
+                context.shell.registerViewport({
+                    default: true,
+                    id: "tabs-contract-vp",
+                    mount() {
+                        context.shell.setTabsState({
+                            onActivate() {},
+                            onClose(_pane, tabId) {
+                                closedTabIds.push(tabId);
+                            },
+                            panes: {
+                                left: {
+                                    activeTabId: "pinned-tab",
+                                    tabs: [
+                                        {
+                                            closable: false,
+                                            dirty: true,
+                                            icon: "file-text",
+                                            id: "pinned-tab",
+                                            title: "Pinned draft",
+                                        },
+                                        {
+                                            closable: true,
+                                            dirty: false,
+                                            id: "normal-tab",
+                                            title: "Normal",
+                                        },
+                                    ],
+                                },
+                            },
+                        });
+                    },
+                    tabs: true,
+                    title: "Tabs contract",
+                });
+                return { dispose() {} };
+            },
+        }),
+        transport: createSkeletonTransport({
+            async listPlugins() {
+                return [
+                    {
+                        active: true,
+                        enabled: true,
+                        id: "tabs-tester",
+                        name: "Tabs tester",
+                        origin: "core",
+                        permissions: [],
+                        required: true,
+                        riskLevel: "low",
+                        status: "active",
+                        ui: { entry: "ui/tabs.js", styles: null, tagName: null },
+                        uiSlots: [{ default: true, id: "tabs-contract-vp", region: "viewport", tabs: true, title: "Tabs" }],
+                        wasmMode: "none",
+                    },
+                ];
+            },
+        }),
+    });
+
+    try {
+        await tabApp.ready;
+        assert.ok(tabsShellApi);
+        const tabs = tabDoc.getElementById("tab-strip").querySelectorAll(".workspace-tab");
+        assert.equal(tabs.length, 2);
+
+        const pinnedTab = tabs[0];
+        assert.equal(pinnedTab.querySelector(".workspace-tab-close"), null, "closable: false must omit close button");
+        assert.equal(pinnedTab.classList.contains("workspace-tab-dirty"), true, "dirty: true must add dirty class");
+        assert.equal(pinnedTab.getAttribute("data-tab-dirty"), "true");
+        const pinnedIcon = pinnedTab.querySelector(".workspace-tab-icon");
+        assert.ok(pinnedIcon && pinnedIcon.tagName.toLowerCase() === "svg", "valid icon token must render SVG icon");
+
+        // Middle-click on closable: false tab must NOT invoke onClose; normal tab MUST invoke onClose.
+        pinnedTab.dispatchEvent({ button: 1, type: "auxclick" });
+        assert.deepEqual(closedTabIds, []);
+        tabs[1].dispatchEvent({ button: 1, type: "auxclick" });
+        assert.deepEqual(closedTabIds, ["normal-tab"]);
+
+        // Tab-list popover clamps right/bottom edges and closes on Escape.
+        const tabListButton = tabDoc.getElementById("tab-list-button");
+        tabListButton.setBoundingRect({ bottom: 260, height: 24, left: 330, right: 355, top: 236, width: 25 });
+        const tabListPopover = tabDoc.getElementById("tab-list-popover");
+        tabListPopover.setBoundingRect({ bottom: 0, height: 180, left: 0, right: 240, top: 0, width: 240 });
+        tabListButton.dispatchEvent({ type: "click" });
+        assert.equal(tabListPopover.hidden, false);
+        const clampedLeft = Number.parseInt(tabListPopover.style.left, 10);
+        const clampedTop = Number.parseInt(tabListPopover.style.top, 10);
+        assert.ok(clampedLeft + 240 <= 360 - 8, `popover right edge must clamp within viewport (left=${clampedLeft})`);
+        assert.ok(clampedTop + 180 <= 280 - 8, `popover bottom edge must clamp within viewport (top=${clampedTop})`);
+
+        tabDoc.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(tabListPopover.hidden, true, "Escape must dismiss tab-list popover");
+    } finally {
+        tabApp.dispose();
+    }
+});
+
+test("tab drag and viewport split resize ignore unrelated pointercancel, use passive pointermove, and batch DOM reads before writes", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject();
+    const registeredOptions = [];
+    const origDocAdd = doc.addEventListener.bind(doc);
+    doc.addEventListener = (type, handler, opts) => {
+        registeredOptions.push({ opts, type });
+        return origDocAdd(type, handler, opts);
+    };
+
+    // 1. Viewport split resize: passive pointermove & unrelated pointercancel ignored.
+    const viewportHost = doc.getElementById("viewport-host");
+    const splitHandle = doc.getElementById("viewport-split-resize-handle");
+    viewportHost._rect = { bottom: 800, height: 760, left: 0, right: 1000, top: 40, width: 1000 };
+    const splitController = createViewportSplitResizeController({
+        documentObject: doc,
+        elements: {
+            appShell: doc.getElementById("app-shell"),
+            viewportHost,
+            viewportSplitResizeHandle: splitHandle,
+        },
+        globalObject,
+        isSplit: () => true,
+    });
+    splitHandle.dispatchEvent({ button: 0, clientX: 500, pointerId: 10, type: "pointerdown" });
+    const splitMoveReg = registeredOptions.find((entry) => entry.type === "pointermove");
+    assert.equal(splitMoveReg?.opts?.passive, true, "viewport split pointermove must be passive");
+
+    doc.dispatchEvent({ clientX: 650, pointerId: 10, type: "pointermove" });
+    assert.equal(splitController.getRatio(), 0.65);
+    doc.dispatchEvent({ pointerId: 99, type: "pointercancel" });
+    assert.equal(splitController.getRatio(), 0.65, "unrelated pointercancel must not abort split resize");
+    doc.dispatchEvent({ pointerId: 10, type: "pointercancel" });
+    assert.equal(splitController.getRatio(), 0.5, "matching pointercancel must abort and restore split ratio");
+    splitController.dispose();
+
+    // 2. Tab drag: passive pointermove, unrelated pointercancel ignored, DOM reads batched BEFORE ghost writes.
+    registeredOptions.length = 0;
+    const operationOrder = [];
+    const titlebarLeft = doc.getElementById("titlebar-pane-left");
+    const viewportLeft = doc.getElementById("viewport-pane-left");
+    const tabStrip = doc.getElementById("tab-strip");
+    titlebarLeft.getBoundingClientRect = () => {
+        operationOrder.push("read");
+        return { bottom: 38, height: 38, left: 0, right: 500, top: 0, width: 500 };
+    };
+    viewportLeft.getBoundingClientRect = () => {
+        operationOrder.push("read");
+        return { bottom: 800, height: 762, left: 0, right: 500, top: 38, width: 500 };
+    };
+    const origCreate = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const node = origCreate(tagName);
+        let leftVal = "";
+        let topVal = "";
+        Object.defineProperty(node.style, "left", {
+            get: () => leftVal,
+            set: (val) => {
+                if (node.className === "tab-drag-ghost") {
+                    operationOrder.push("write-ghost");
+                }
+                leftVal = val;
+            },
+        });
+        Object.defineProperty(node.style, "top", {
+            get: () => topVal,
+            set: (val) => {
+                if (node.className === "tab-drag-ghost") {
+                    operationOrder.push("write-ghost");
+                }
+                topVal = val;
+            },
+        });
+        return node;
+    };
+
+    const dragController = createShellTabDragController({
+        documentObject: doc,
+        elements: {
+            tabStrip,
+            tabStripRight: doc.getElementById("tab-strip-right"),
+            titlebarPaneLeft: titlebarLeft,
+            titlebarPaneRight: doc.getElementById("titlebar-pane-right"),
+            viewportPaneLeft: viewportLeft,
+            viewportPaneRight: doc.getElementById("viewport-pane-right"),
+            viewportSplitDropOverlay: doc.getElementById("viewport-split-drop-overlay"),
+        },
+        globalObject,
+        isSplit: () => false,
+        isSplittable: () => true,
+    });
+
+    const tabEl = origCreate("div");
+    dragController.beginDrag(
+        { button: 0, clientX: 50, clientY: 20, currentTarget: tabEl, pointerId: 42 },
+        {
+            onMoveTab() {},
+            sourceIndex: 0,
+            sourcePaneId: "left",
+            sourceTabCount: 2,
+            tabElement: tabEl,
+            tabId: "t1",
+            title: "Alpha",
+        }
+    );
+    const dragMoveReg = registeredOptions.find((entry) => entry.type === "pointermove");
+    assert.equal(dragMoveReg?.opts?.passive, true, "tab drag pointermove must be passive");
+
+    doc.dispatchEvent({ clientX: 70, clientY: 20, pointerId: 42, type: "pointermove" });
+    assert.equal(dragController.isDragging(), true);
+
+    // Measure order on subsequent pointermove: ALL reads MUST precede ghost writes!
+    operationOrder.length = 0;
+    doc.dispatchEvent({ clientX: 90, clientY: 20, pointerId: 42, type: "pointermove" });
+    const firstWriteIndex = operationOrder.indexOf("write-ghost");
+    const lastReadIndex = operationOrder.lastIndexOf("read");
+    assert.ok(firstWriteIndex > lastReadIndex && lastReadIndex >= 0, `reads must precede ghost writes: ${operationOrder.join(",")}`);
+
+    // Unrelated pointercancel must NOT cancel active tab drag.
+    doc.dispatchEvent({ pointerId: 999, type: "pointercancel" });
+    assert.equal(dragController.isDragging(), true, "unrelated pointercancel must not cancel tab drag");
+    doc.dispatchEvent({ pointerId: 42, type: "pointercancel" });
+    assert.equal(dragController.isDragging(), false, "matching pointercancel must cancel tab drag");
+    dragController.dispose();
 });

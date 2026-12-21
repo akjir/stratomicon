@@ -2,35 +2,39 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Stateful core diagnostic logger with bounded memory buffer, rolling 20% pruning,
-//! dated daily file persistence, 7-day / 5-file retention pruning, and secure deletion.
+//! per-plugin rate limiting, lock-free filter gate, and daily file lifecycle coordination.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-use stratomicon_library::{parse_utc_date_days, sanitize_slug_token, UtcTimestamp};
+use stratomicon_library::UtcTimestamp;
 
 use crate::error::CoreError;
-use crate::logging::types::{
-    format_log_file_name, format_log_line, format_meta_header_lines, is_header_line,
-    parse_log_line_entry, LogLevel, LogLineEntry, LogMetadata, LogSnapshot, LogSource,
-    LogSubsystem, LOG_FILE_PREFIX, LOG_FILE_SUFFIX, MAX_LOG_FILE_BYTES, MAX_LOG_LINES,
-    MAX_REGISTERED_SECRETS, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
-};
 use crate::runtime::CORE_VERSION;
+
+use super::files::{
+    delete_stream_log_files, open_append_log_file, prune_expired_log_files,
+    read_trailing_file_utf8, write_full_log_file,
+};
+use super::sanitize::{
+    format_log_file_name, format_log_line, format_meta_header_lines, parse_log_line_entry,
+};
+use super::types::{
+    classify_line_counts, count_parsed_entry, current_platform_slug, derive_vault_slug,
+    is_header_line, parse_line_level, utc_timestamp_seconds, LogLevel, LogMetadata, LogSnapshot,
+    LogSource, LogSubsystem, LogSummaryCounts, PluginRateLimiter, MAX_LOG_FILE_BYTES,
+    MAX_LOG_LINES, MAX_REGISTERED_SECRETS,
+};
 
 /// Bit flag indicating diagnostic logging is enabled inside [`LogFilterGate`].
 const LOG_GATE_ENABLED_BIT: u8 = 0b1000_0000;
 
 /// Bit mask encoding the active minimum [`LogLevel::rank`] inside [`LogFilterGate`].
 const LOG_GATE_LEVEL_MASK: u8 = 0b0000_0111;
-
-/// Monotonic sequence counter disambiguating temporary atomic-write log filenames within a process.
-static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Lock-free atomic snapshot of active diagnostic logging filter settings shared with transport bridges.
 #[derive(Clone, Debug)]
@@ -70,7 +74,7 @@ impl LogFilterGate {
     }
 }
 
-/// Core-owned diagnostic logger coordinating in-memory buffers and local daily log files.
+/// Core-owned diagnostic logger coordinating in-memory buffers, rate limits, and local daily log files.
 pub struct LogStore {
     active_date: String,
     active_file: Option<BufWriter<File>>,
@@ -86,6 +90,7 @@ pub struct LogStore {
     log_directory: Option<PathBuf>,
     metadata: LogMetadata,
     minimum_level: LogLevel,
+    plugin_rate_limiter: PluginRateLimiter,
     registered_secrets: Vec<String>,
     revision: u64,
     total_entries: usize,
@@ -119,6 +124,7 @@ impl LogStore {
                 vault_id: "app".to_owned(),
             },
             minimum_level: LogLevel::Info,
+            plugin_rate_limiter: PluginRateLimiter::default(),
             registered_secrets: Vec::new(),
             revision: 0,
             total_entries: 0,
@@ -240,7 +246,7 @@ impl LogStore {
         self.enabled
     }
 
-    /// Records a structured diagnostic event if active settings permit `level` and `source`.
+    /// Records a structured diagnostic event if active settings and rate limits permit `(level, source)`.
     pub fn record(
         &mut self,
         level: LogLevel,
@@ -354,6 +360,20 @@ impl LogStore {
         }
     }
 
+    /// Returns true when plugin log emission is currently enabled without allocating a [`LogSource`].
+    #[must_use]
+    pub(crate) const fn includes_plugins(&self) -> bool {
+        self.include_plugins
+    }
+
+    /// Returns true when a plugin log entry at `level` passes active gates without allocating `plugin_id`.
+    #[must_use]
+    pub(crate) const fn should_record_plugin(&self, level: LogLevel) -> bool {
+        self.enabled
+            && self.include_plugins
+            && (matches!(level, LogLevel::Crash) || level.rank() >= self.minimum_level.rank())
+    }
+
     /// Returns lightweight `O(1)` zero-allocation counters for emitting `CoreEvent::LogsUpdated`.
     #[must_use]
     pub(crate) const fn summary_counts(&self) -> LogSummaryCounts {
@@ -413,6 +433,7 @@ impl LogStore {
         self.enabled = false;
         self.filter_gate.store(false, self.minimum_level);
         self.active_file = None;
+        self.plugin_rate_limiter.clear();
         self.clear_buffer();
         if let Some(directory) = self.log_directory.as_deref() {
             let _ = delete_stream_log_files(
@@ -429,8 +450,13 @@ impl LogStore {
         self.bump_revision();
     }
 
-    /// Drops up to `target_count` oldest non-header, non-crash lines from memory.
-    fn drop_oldest_prunable_lines(&mut self, target_count: usize) -> usize {
+    /// Drops up to `target_count` oldest non-header lines (preferring non-crash lines unless
+    /// `allow_crash_eviction` is true to enforce hard memory and file ceilings).
+    fn drop_oldest_prunable_lines(
+        &mut self,
+        target_count: usize,
+        allow_crash_eviction: bool,
+    ) -> usize {
         let mut kept_lines = Vec::with_capacity(self.lines.len());
         let mut kept_bytes = Vec::with_capacity(self.line_bytes.len());
         let mut next_total_bytes: usize = 0;
@@ -440,8 +466,9 @@ impl LogStore {
         let mut removed: usize = 0;
 
         for (line, byte_length) in self.lines.drain(..).zip(self.line_bytes.drain(..)) {
-            let protected =
-                is_header_line(&line) || parse_line_level(&line) == Some(LogLevel::Crash);
+            let is_protected_crash =
+                !allow_crash_eviction && parse_line_level(&line) == Some(LogLevel::Crash);
+            let protected = is_header_line(&line) || is_protected_crash;
             if !protected && removed < target_count {
                 removed += 1;
                 continue;
@@ -526,38 +553,22 @@ impl LogStore {
         let Some(path) = self.active_file_path.as_deref() else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Ok(existing_metadata) = fs::symlink_metadata(path) {
-            let file_type = existing_metadata.file_type();
-            if file_type.is_symlink() || !file_type.is_file() {
-                return Err(CoreError::Io(IoError::new(
-                    ErrorKind::InvalidInput,
-                    "Diagnostic log file must be a regular non-symlink file.",
-                )));
-            }
-        }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(CoreError::Io(IoError::new(
-                ErrorKind::InvalidInput,
-                "Diagnostic log file must be a regular file.",
-            )));
-        }
-        self.active_file = Some(BufWriter::new(file));
+        self.active_file = Some(open_append_log_file(path)?);
         Ok(())
     }
 
-    /// Enforces [`MAX_LOG_LINES`] and [`MAX_LOG_FILE_BYTES`] via rolling 20% pruning while
-    /// preserving `@meta` headers and `[CRASH]` entries.
+    /// Enforces hard [`MAX_LOG_LINES`] and [`MAX_LOG_FILE_BYTES`] ceilings via rolling 20% pruning,
+    /// preferring non-crash eviction first and falling back to oldest `[CRASH]` eviction if required.
     fn prune_buffer_if_needed(&mut self) -> bool {
         let mut pruned_any = false;
         while self.lines.len() > MAX_LOG_LINES || self.buffer_bytes > MAX_LOG_FILE_BYTES {
             let remove_target = (self.lines.len() / 5).max(1);
-            let removed = self.drop_oldest_prunable_lines(remove_target);
+            let removed = self.drop_oldest_prunable_lines(remove_target, false);
             if removed == 0 {
-                break;
+                let crash_removed = self.drop_oldest_prunable_lines(remove_target, true);
+                if crash_removed == 0 {
+                    break;
+                }
             }
             pruned_any = true;
         }
@@ -576,7 +587,7 @@ impl LogStore {
         self.lines.push(line);
     }
 
-    /// Internal timestamp-parameterized record implementation handling daily rollover and persistence.
+    /// Internal timestamp-parameterized record implementation handling rate limits, rollover, and persistence.
     fn record_at(
         &mut self,
         now: &UtcTimestamp,
@@ -586,6 +597,14 @@ impl LogStore {
         fields: &BTreeMap<String, String>,
         message: Option<&str>,
     ) -> bool {
+        if let LogSource::Plugin(plugin_id) = source {
+            if !self
+                .plugin_rate_limiter
+                .allow_event(plugin_id, utc_timestamp_seconds(now))
+            {
+                return false;
+            }
+        }
         let current_date = now.format_date();
         if current_date != self.active_date {
             self.initialize_session_file(now);
@@ -651,37 +670,7 @@ impl LogStore {
         let Some(path) = self.active_file_path.as_deref() else {
             return Ok(());
         };
-        let Some(parent) = path.parent() else {
-            return Ok(());
-        };
-        fs::create_dir_all(parent)?;
-
-        let mut payload = String::with_capacity(self.buffer_bytes);
-        for line in &self.lines {
-            payload.push_str(line);
-            payload.push('\n');
-        }
-
-        let process_id = process::id();
-        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary_path = parent.join(format!(".stratomicon-log-tmp-{process_id}-{sequence}"));
-        let mut temporary_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary_path)?;
-        let write_result = temporary_file
-            .write_all(payload.as_bytes())
-            .and_then(|()| temporary_file.flush());
-        drop(temporary_file);
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(CoreError::Io(error));
-        }
-        if let Err(error) = fs::rename(&temporary_path, path) {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(CoreError::Io(error));
-        }
-        Ok(())
+        write_full_log_file(path, &self.lines, self.buffer_bytes)
     }
 }
 
@@ -691,239 +680,11 @@ impl Default for LogStore {
     }
 }
 
-/// Compact zero-allocation counters describing the active [`LogStore`] buffer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LogSummaryCounts {
-    /// Count of `[ERROR]` and `[CRASH]` entries.
-    pub error_count: usize,
-    /// Monotonic log revision counter.
-    pub revision: u64,
-    /// Count of non-header diagnostic entries.
-    pub total_entries: usize,
-    /// Count of `[WARN]` entries.
-    pub warning_count: usize,
-}
-
 /// Identifies a `(log_directory, vault_id)` stream already cleaned on disk while logging is disabled.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DisabledStreamKey {
     log_directory: Option<PathBuf>,
     vault_id: String,
-}
-
-/// Zero-allocation counter contribution computed for one buffered diagnostic log line.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LineCountDelta {
-    errors: usize,
-    total: usize,
-    warnings: usize,
-}
-
-/// Classifies one formatted diagnostic line into entry, warning, and error counter deltas.
-fn classify_line_counts(line: &str) -> LineCountDelta {
-    if is_header_line(line) {
-        return LineCountDelta {
-            errors: 0,
-            total: 0,
-            warnings: 0,
-        };
-    }
-
-    let (warnings, errors) = match parse_line_level(line) {
-        Some(LogLevel::Warn) => (1, 0),
-        Some(LogLevel::Error | LogLevel::Crash) => (0, 1),
-        Some(LogLevel::Debug | LogLevel::Info) | None => (0, 0),
-    };
-
-    LineCountDelta {
-        errors,
-        total: 1,
-        warnings,
-    }
-}
-
-/// Lists dated log files belonging strictly to `(platform, vault_id)` as `(epoch_days, path)`.
-fn collect_stream_log_files(
-    directory: &Path,
-    platform: &str,
-    vault_id: &str,
-) -> Result<Vec<(i64, PathBuf)>, CoreError> {
-    let safe_platform = sanitize_slug_token(platform, "unknown", 24);
-    let safe_vault = sanitize_slug_token(vault_id, "app", 48);
-    let expected_tail = format!("_{safe_platform}_{safe_vault}{LOG_FILE_SUFFIX}");
-    let mut matched = Vec::new();
-
-    for entry_result in fs::read_dir(directory)? {
-        let entry = entry_result?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() || !file_type.is_file() {
-            continue;
-        }
-        let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            continue;
-        };
-        let Some(without_prefix) = name_str.strip_prefix(LOG_FILE_PREFIX) else {
-            continue;
-        };
-        let Some(date_part) = without_prefix.strip_suffix(&expected_tail) else {
-            continue;
-        };
-        if let Some(days) = parse_utc_date_days(date_part) {
-            matched.push((days, entry.path()));
-        }
-    }
-    Ok(matched)
-}
-
-/// Updates aggregate entry counters and observed plugin IDs for one parsed [`LogLineEntry`].
-fn count_parsed_entry(
-    entry: &LogLineEntry,
-    total_entries: &mut usize,
-    warning_count: &mut usize,
-    error_count: &mut usize,
-    plugin_set: &mut BTreeSet<String>,
-) {
-    if entry.is_header {
-        return;
-    }
-    *total_entries = total_entries.saturating_add(1);
-    match entry.level {
-        Some(LogLevel::Warn) => *warning_count = warning_count.saturating_add(1),
-        Some(LogLevel::Error | LogLevel::Crash) => *error_count = error_count.saturating_add(1),
-        Some(LogLevel::Debug | LogLevel::Info) | None => {}
-    }
-    if let Some(source) = entry.source_label.as_deref() {
-        if let Some(plugin_id) = source.strip_prefix("PLUGIN:") {
-            if !plugin_id.is_empty() {
-                plugin_set.insert(plugin_id.to_owned());
-            }
-        }
-    }
-}
-
-/// Returns the canonical lowercase target OS slug (`linux`, `windows`, or `android`).
-const fn current_platform_slug() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "android") {
-        "android"
-    } else {
-        "linux"
-    }
-}
-
-/// Deletes all dated daily log files matching `(platform, vault_id)` inside `directory`.
-fn delete_stream_log_files(
-    directory: &Path,
-    platform: &str,
-    vault_id: &str,
-) -> Result<usize, CoreError> {
-    if !directory.is_dir() {
-        return Ok(0);
-    }
-    let stream_files = collect_stream_log_files(directory, platform, vault_id)?;
-    let mut deleted: usize = 0;
-    for (_, path) in stream_files {
-        if fs::remove_file(&path).is_ok() {
-            deleted += 1;
-        }
-    }
-    Ok(deleted)
-}
-
-/// Extracts a safe lowercase vault identifier slug from the last segment of `vault_path`.
-fn derive_vault_slug(vault_path: Option<&str>) -> String {
-    let Some(raw) = vault_path else {
-        return "app".to_owned();
-    };
-    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return "app".to_owned();
-    }
-    let last_segment = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    sanitize_slug_token(last_segment, "app", 48)
-}
-
-/// Extracts the parsed [`LogLevel`] from the first `[LEVEL]` bracket token of a log line.
-fn parse_line_level(line: &str) -> Option<LogLevel> {
-    line.split_once('[')
-        .and_then(|(_, remainder)| remainder.split_once(']'))
-        .and_then(|(token, _)| LogLevel::from_str_name(token))
-}
-
-/// Deletes expired (`> MAX_RETAINED_LOG_DAYS`) and excess (`> MAX_RETAINED_LOG_FILES`) files
-/// for the `(platform, vault_id)` stream.
-fn prune_expired_log_files(
-    directory: &Path,
-    platform: &str,
-    vault_id: &str,
-    today_days: i64,
-) -> Result<usize, CoreError> {
-    if !directory.is_dir() {
-        return Ok(0);
-    }
-    let mut files = collect_stream_log_files(directory, platform, vault_id)?;
-    files.sort_unstable_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-
-    let cutoff_days = today_days.saturating_sub(MAX_RETAINED_LOG_DAYS);
-    let mut deleted: usize = 0;
-    let mut retained_count: usize = 0;
-
-    for (file_days, path) in files {
-        let is_expired = file_days < cutoff_days;
-        let exceeds_count = retained_count >= MAX_RETAINED_LOG_FILES.saturating_sub(1);
-        if is_expired || (file_days != today_days && exceeds_count) {
-            if fs::remove_file(&path).is_ok() {
-                deleted += 1;
-            }
-        } else {
-            retained_count += 1;
-        }
-    }
-    Ok(deleted)
-}
-
-/// Reads at most the trailing `max_bytes` of `path` as lossy UTF-8 text after symlink and file-type checks.
-fn read_trailing_file_utf8(path: &Path, max_bytes: usize) -> Result<String, CoreError> {
-    let pre_open_metadata = fs::symlink_metadata(path)?;
-    let pre_open_type = pre_open_metadata.file_type();
-    if pre_open_type.is_symlink() || !pre_open_type.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Diagnostic log file must be a regular non-symlink file.",
-        )));
-    }
-
-    let mut file = File::open(path)?;
-    let post_open_metadata = file.metadata()?;
-    if !post_open_metadata.is_file() {
-        return Err(CoreError::Io(IoError::new(
-            ErrorKind::InvalidInput,
-            "Diagnostic log file must be a regular file.",
-        )));
-    }
-
-    let file_length = post_open_metadata.len();
-    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let mut skipped_partial_line = false;
-
-    if file_length > max_bytes_u64 {
-        file.seek(SeekFrom::Start(file_length - max_bytes_u64))?;
-        skipped_partial_line = true;
-    }
-
-    let capacity = usize::try_from(file_length.min(max_bytes_u64)).unwrap_or(max_bytes);
-    let mut bytes = Vec::with_capacity(capacity);
-    file.take(max_bytes_u64).read_to_end(&mut bytes)?;
-
-    let text = String::from_utf8_lossy(&bytes);
-    if skipped_partial_line {
-        if let Some((_, remainder)) = text.split_once('\n') {
-            return Ok(remainder.to_owned());
-        }
-    }
-    Ok(text.into_owned())
 }
 
 #[cfg(test)]
@@ -932,13 +693,17 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use super::super::types::{MAX_PLUGIN_LOG_EVENTS_PER_SECOND, MAX_RETAINED_LOG_FILES};
     use super::*;
 
     fn unique_log_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        std::env::temp_dir().join(format!("stratomicon-log-store-{label}-{nanos}"))
+        std::env::temp_dir().join(format!(
+            "stratomicon-log-store-{label}-{}-{nanos}",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -996,7 +761,6 @@ mod tests {
         let disk_text = fs::read_to_string(&active_path).expect("log file must read");
         assert!(disk_text.contains("[PLUGIN:pdf] pdf.warn"));
 
-        // Toggling include_plugins off blocks subsequent plugin entries while allowing Core entries.
         store.configure_from_settings(true, LogLevel::Info, false);
         assert!(!store.record(
             LogLevel::Error,
@@ -1006,7 +770,6 @@ mod tests {
             None,
         ));
 
-        // Disabling deletes local log files and empties buffer.
         store.configure_from_settings(false, LogLevel::Info, true);
         assert!(
             !active_path.exists(),
@@ -1074,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn rolling_pruning_preserves_meta_header_and_crash_entries() {
+    fn rolling_pruning_preserves_meta_header_and_crash_entries_and_caps_crash_flood() {
         let mut store = LogStore::new();
         store.configure_from_settings(true, LogLevel::Debug, true);
         let now = UtcTimestamp::now();
@@ -1109,7 +872,91 @@ mod tests {
                 .lines
                 .iter()
                 .any(|entry| entry.level == Some(LogLevel::Crash)),
-            "[CRASH] entries must survive rolling pruning"
+            "[CRASH] entries must survive normal rolling pruning"
+        );
+
+        // Flooding exclusively with [CRASH] entries must still obey hard MAX_LOG_LINES / byte caps.
+        let mut crash_flood_store = LogStore::new();
+        crash_flood_store.configure_from_settings(true, LogLevel::Error, true);
+        for index in 0..(MAX_LOG_LINES + 100) {
+            let _ = crash_flood_store.record_at(
+                &now,
+                LogLevel::Crash,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "crash.flood",
+                &BTreeMap::new(),
+                Some(&format!("crash {index}")),
+            );
+        }
+        assert!(
+            crash_flood_store.lines.len() <= MAX_LOG_LINES,
+            "buffer must never exceed MAX_LOG_LINES under [CRASH] flood"
+        );
+        assert!(
+            crash_flood_store.buffer_bytes <= MAX_LOG_FILE_BYTES,
+            "buffer bytes must never exceed MAX_LOG_FILE_BYTES under [CRASH] flood"
+        );
+        assert!(
+            crash_flood_store
+                .snapshot()
+                .lines
+                .iter()
+                .any(|entry| entry.is_header),
+            "@meta header must remain intact even during crash-eviction pruning"
+        );
+    }
+
+    #[test]
+    fn per_plugin_rate_limiter_caps_bursts_per_second_and_resets_next_second() {
+        let mut store = LogStore::new();
+        store.configure_from_settings(true, LogLevel::Debug, true);
+        let second_one: UtcTimestamp = "2026-12-06T12:00:00.100Z".parse().expect("valid ts");
+        let second_two: UtcTimestamp = "2026-12-06T12:00:01.000Z".parse().expect("valid ts");
+        let plugin_a = LogSource::Plugin("spammer".to_owned());
+        let plugin_b = LogSource::Plugin("neighbor".to_owned());
+
+        for _ in 0..MAX_PLUGIN_LOG_EVENTS_PER_SECOND {
+            assert!(store.record_at(
+                &second_one,
+                LogLevel::Info,
+                &plugin_a,
+                "spam.tick",
+                &BTreeMap::new(),
+                None,
+            ));
+        }
+        assert!(
+            !store.record_at(
+                &second_one,
+                LogLevel::Info,
+                &plugin_a,
+                "spam.overflow",
+                &BTreeMap::new(),
+                None,
+            ),
+            "event N+1 in the same second must be rate-limited"
+        );
+        assert!(
+            store.record_at(
+                &second_one,
+                LogLevel::Info,
+                &plugin_b,
+                "neighbor.ok",
+                &BTreeMap::new(),
+                None,
+            ),
+            "other plugins must retain independent rate budgets"
+        );
+        assert!(
+            store.record_at(
+                &second_two,
+                LogLevel::Info,
+                &plugin_a,
+                "spam.next_second",
+                &BTreeMap::new(),
+                None,
+            ),
+            "next UTC second must reset plugin rate window"
         );
     }
 
@@ -1156,19 +1003,12 @@ mod tests {
 
         let summary = store.summary_counts();
         let snapshot = store.snapshot();
-        assert_eq!(
-            summary.warning_count, 1,
-            "WARN entries must increment warning_count"
-        );
+        assert_eq!(summary.warning_count, 1);
         assert_eq!(summary.warning_count, snapshot.warning_count);
-        assert_eq!(
-            summary.error_count, 2,
-            "ERROR and CRASH must count without forged-payload skew"
-        );
+        assert_eq!(summary.error_count, 2);
         assert_eq!(summary.error_count, snapshot.error_count);
         assert_eq!(summary.total_entries, snapshot.total_entries);
 
-        // Reloading the same-day log file into a fresh store preserves exact counters.
         let mut reloaded = LogStore::new();
         reloaded.configure_directory(&directory);
         reloaded.set_vault_context(Some("/tmp/counts-vault"));
@@ -1187,7 +1027,6 @@ mod tests {
         assert_eq!(reloaded_summary.warning_count, 1);
         assert_eq!(reloaded_summary.error_count, 2);
 
-        // Trigger rolling 20% pruning and verify incremental counters remain identical to snapshot.
         for index in 0..(MAX_LOG_LINES + 50) {
             let level = if index % 7 == 0 {
                 LogLevel::Warn
@@ -1213,7 +1052,6 @@ mod tests {
         assert!(pruned_summary.warning_count > 0);
         assert!(pruned_summary.error_count > 0);
 
-        // Clearing resets all counters to zero.
         let cleared = store.clear().expect("clear log store");
         let cleared_summary = store.summary_counts();
         assert_eq!(cleared_summary.total_entries, 0);
@@ -1255,7 +1093,6 @@ mod tests {
         let directory = unique_log_dir("hardened-io");
         fs::create_dir_all(&directory).expect("create log dir");
 
-        // Directory target must be rejected by read_trailing_file_utf8.
         assert!(read_trailing_file_utf8(&directory, MAX_LOG_FILE_BYTES).is_err());
 
         #[cfg(unix)]
@@ -1270,7 +1107,6 @@ mod tests {
             );
         }
 
-        // Preexisting stream file must be removed on first disabled sync; repeated disabled syncs stay clean.
         let platform = current_platform_slug();
         let seeded_log = directory.join(format!("stratomicon_2026-11-28_{platform}_cleanup.log"));
         fs::write(&seeded_log, "stale entry\n").expect("seed preexisting log");

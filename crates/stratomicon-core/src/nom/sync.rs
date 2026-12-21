@@ -6,9 +6,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use stratomicon_library::nom_base::model::MAX_DELETED_RECORDS;
 use stratomicon_library::nom_base::{
     parse_nom_base_str, serialize_nom_base, BlockMember, BlockNode, DeletedBlockRecord, FileNode,
-    NOM_BASE_VERSION,
+    NomBaseError, NomBaseErrorCode, NOM_BASE_VERSION,
 };
 use stratomicon_library::{NomUtcTimestamp, SECONDS_PER_DAY};
 
@@ -60,29 +61,29 @@ pub(crate) fn format_nom_base_source(
 /// - `NOM-SYNC-003` / `NOM-SYNC-005`: Only modified Top-Level Blocks advance `modified = max(now, previous + 1s)`;
 ///   unchanged blocks preserve their previous `modified` verbatim. Entity-level `modified` advances
 ///   only when direct Entity Fields or the ordered list of Top-Level Block IDs changed.
-/// - `NOM-SYNC-007` / `NOM-SYNC-008`: Removed Top-Level Blocks record tombstones `(block_id, now_utc)`,
-///   re-added block IDs are cleared from `deleted`, and tombstones older than `retention_days` are
-///   pruned without advancing `entity.modified`.
+/// - `NOM-SYNC-007` / `NOM-SYNC-008`: Removed Top-Level Blocks record tombstones
+///   `(block_id, max(now_utc, block.modified + 1s))`, active tombstones reject `<block_id>` reuse
+///   with `DuplicateIdentifier`, and tombstones older than `retention_days` (`1..=3650`) are pruned
+///   without advancing `entity.modified`.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::EntityIdMismatch`], [`CoreError::EntityDirectiveMismatch`], or
-/// [`CoreError::NomBase`] when identity immutability or Layer 1 invariants fail.
+/// Returns [`CoreError::EntityIdMismatch`], [`CoreError::EntityDirectiveMismatch`],
+/// [`CoreError::ConfigInvalidValue`], or [`CoreError::NomBase`] when identity immutability,
+/// `retention_days` bounds, timestamp advancement, active tombstone protection, or Layer 1 bounds fail.
 pub(crate) fn reconcile_local_save(
     previous: Option<&FileNode>,
     mut candidate: FileNode,
     now_utc: NomUtcTimestamp,
     retention_days: i64,
 ) -> Result<FileNode, CoreError> {
+    if !(1..=MAX_TOMBSTONE_RETENTION_DAYS).contains(&retention_days) {
+        return Err(CoreError::ConfigInvalidValue { line: 1 });
+    }
     NOM_BASE_VERSION.clone_into(&mut candidate.nom_version);
-    let clamped_retention_days = retention_days.clamp(1, MAX_TOMBSTONE_RETENTION_DAYS);
 
     let Some(previous_file) = previous else {
-        return Ok(reconcile_initial_file(
-            candidate,
-            now_utc,
-            clamped_retention_days,
-        ));
+        return reconcile_initial_file(candidate, now_utc, retention_days);
     };
 
     if candidate.entity.id != previous_file.entity.id {
@@ -102,7 +103,7 @@ pub(crate) fn reconcile_local_save(
                 let baseline = previous_block
                     .modified
                     .unwrap_or(previous_file.entity.modified);
-                block.modified = Some(advance_monotonic(baseline, now_utc));
+                block.modified = Some(advance_monotonic(baseline, now_utc)?);
             }
         } else {
             block.modified = Some(now_utc);
@@ -112,7 +113,7 @@ pub(crate) fn reconcile_local_save(
     let entity_changed = previous_file.entity.fields != candidate.entity.fields
         || block_order_changed(previous_file, &candidate);
     candidate.entity.modified = if entity_changed {
-        advance_monotonic(previous_file.entity.modified, now_utc)
+        advance_monotonic(previous_file.entity.modified, now_utc)?
     } else {
         previous_file.entity.modified
     };
@@ -122,14 +123,19 @@ pub(crate) fn reconcile_local_save(
         &candidate.entity.blocks,
         &candidate.deleted,
         now_utc,
-        clamped_retention_days,
-    );
+        retention_days,
+    )?;
     Ok(candidate)
 }
 
-/// Advances `previous` monotonically to `max(now_utc, previous + 1s)` (`NOM-SYNC-005`).
-fn advance_monotonic(previous: NomUtcTimestamp, now_utc: NomUtcTimestamp) -> NomUtcTimestamp {
-    NomUtcTimestamp::advance_for_mutation(previous, now_utc).unwrap_or(previous)
+/// Advances `previous` monotonically to `max(now_utc, previous + 1s)` (`NOM-SYNC-004`/`005`).
+fn advance_monotonic(
+    previous: NomUtcTimestamp,
+    now_utc: NomUtcTimestamp,
+) -> Result<NomUtcTimestamp, CoreError> {
+    NomUtcTimestamp::advance_for_mutation(previous, now_utc).ok_or_else(|| {
+        CoreError::NomBase(NomBaseError::at_origin(NomBaseErrorCode::InvalidTimestamp))
+    })
 }
 
 /// Compares two Top-Level Blocks structurally ignoring their Top-Level `modified` timestamp and spans.
@@ -231,12 +237,13 @@ fn push_indent_spaces(output: &mut String, depth: usize, indent_width: usize) {
     output.push_str(&" ".repeat(total_spaces));
 }
 
-/// Reconciles an initial unsaved [`FileNode`] by stamping `now_utc` and pruning expired/live tombstones.
+/// Reconciles an initial unsaved [`FileNode`] by stamping `now_utc`, pruning expired tombstones,
+/// and enforcing `NOM-SYNC-008` #5 active tombstone protection.
 fn reconcile_initial_file(
     mut candidate: FileNode,
     now_utc: NomUtcTimestamp,
     retention_days: i64,
-) -> FileNode {
+) -> Result<FileNode, CoreError> {
     candidate.entity.modified = now_utc;
     let mut live_ids = HashSet::with_capacity(candidate.entity.blocks.len());
     for block in &mut candidate.entity.blocks {
@@ -249,11 +256,13 @@ fn reconcile_initial_file(
     let now_seconds = now_utc.to_utc_seconds();
     let mut merged: BTreeMap<String, NomUtcTimestamp> = BTreeMap::new();
     for record in &candidate.deleted {
-        if live_ids.contains(&record.block_id) {
-            continue;
-        }
         if now_seconds.saturating_sub(record.deleted_at.to_utc_seconds()) >= retention_seconds {
             continue;
+        }
+        if live_ids.contains(&record.block_id) {
+            return Err(CoreError::NomBase(NomBaseError::at_origin(
+                NomBaseErrorCode::DuplicateIdentifier,
+            )));
         }
         merged
             .entry(record.block_id.clone())
@@ -264,6 +273,11 @@ fn reconcile_initial_file(
             })
             .or_insert(record.deleted_at);
     }
+    if merged.len() > MAX_DELETED_RECORDS {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::LimitExceeded,
+        )));
+    }
     candidate.deleted = merged
         .into_iter()
         .map(|(block_id, deleted_at)| DeletedBlockRecord {
@@ -271,26 +285,34 @@ fn reconcile_initial_file(
             deleted_at,
         })
         .collect();
-    candidate
+    Ok(candidate)
 }
 
-/// Reconciles `deleted` tombstones across `previous`, `candidate_blocks`, and `candidate_deleted` (`NOM-SYNC-007`/`008`).
+/// Reconciles `deleted` tombstones across `previous`, `candidate_blocks`, and `candidate_deleted`
+/// enforcing `NOM-SYNC-007` and `NOM-SYNC-008` #5 active tombstone protection.
 fn reconcile_tombstones(
     previous: &FileNode,
     candidate_blocks: &[BlockNode],
     candidate_deleted: &[DeletedBlockRecord],
     now_utc: NomUtcTimestamp,
     retention_days: i64,
-) -> Vec<DeletedBlockRecord> {
+) -> Result<Vec<DeletedBlockRecord>, CoreError> {
     let mut live_ids = HashSet::with_capacity(candidate_blocks.len());
     for block in candidate_blocks {
         live_ids.insert(block.id.as_str());
     }
 
+    let retention_seconds = retention_days.saturating_mul(SECONDS_PER_DAY);
+    let now_seconds = now_utc.to_utc_seconds();
     let mut tombstones: BTreeMap<String, NomUtcTimestamp> = BTreeMap::new();
     for record in previous.deleted.iter().chain(candidate_deleted.iter()) {
-        if live_ids.contains(record.block_id.as_str()) {
+        if now_seconds.saturating_sub(record.deleted_at.to_utc_seconds()) >= retention_seconds {
             continue;
+        }
+        if live_ids.contains(record.block_id.as_str()) {
+            return Err(CoreError::NomBase(NomBaseError::at_origin(
+                NomBaseErrorCode::DuplicateIdentifier,
+            )));
         }
         tombstones
             .entry(record.block_id.clone())
@@ -304,22 +326,31 @@ fn reconcile_tombstones(
 
     for previous_block in &previous.entity.blocks {
         if !live_ids.contains(previous_block.id.as_str()) {
-            tombstones.insert(previous_block.id.clone(), now_utc);
+            let baseline = previous_block.modified.unwrap_or(previous.entity.modified);
+            let deleted_at = advance_monotonic(baseline, now_utc)?;
+            tombstones
+                .entry(previous_block.id.clone())
+                .and_modify(|existing| {
+                    if deleted_at > *existing {
+                        *existing = deleted_at;
+                    }
+                })
+                .or_insert(deleted_at);
         }
     }
 
-    let retention_seconds = retention_days.saturating_mul(SECONDS_PER_DAY);
-    let now_seconds = now_utc.to_utc_seconds();
-    tombstones
+    if tombstones.len() > MAX_DELETED_RECORDS {
+        return Err(CoreError::NomBase(NomBaseError::at_origin(
+            NomBaseErrorCode::LimitExceeded,
+        )));
+    }
+    Ok(tombstones
         .into_iter()
-        .filter(|(_, deleted_at)| {
-            now_seconds.saturating_sub(deleted_at.to_utc_seconds()) < retention_seconds
-        })
         .map(|(block_id, deleted_at)| DeletedBlockRecord {
             block_id,
             deleted_at,
         })
-        .collect()
+        .collect())
 }
 
 /// Returns true when `raw_source` contains a `#` comment outside any double-quoted string.
@@ -451,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_records_tombstones_resurrects_readded_ids_and_prunes_expired_entries() {
+    fn reconcile_records_tombstones_protects_active_ids_and_prunes_expired_entries() {
         let mut previous = sample_file();
         previous.deleted.push(DeletedBlockRecord {
             block_id: "oldDel".to_owned(),
@@ -481,26 +512,103 @@ mod tests {
             }]
         );
 
-        // Re-adding b2eFgH removes its tombstone cleanly (NOM-SYNC-008).
-        let mut resurrected_candidate = after_delete.clone();
-        resurrected_candidate.entity.blocks.push(sample_block(
+        // Re-adding active tombstoned b2eFgH MUST be rejected (NOM-SYNC-008 #5).
+        let mut reused_candidate = after_delete.clone();
+        reused_candidate.entity.blocks.push(sample_block(
             "b2eFgH",
             "para",
-            "Reborn",
+            "Reused too early",
             "2026-12-06T12:00:00Z",
         ));
-        let after_resurrect = reconcile_local_save(
+        assert!(matches!(
+            reconcile_local_save(
+                Some(&after_delete),
+                reused_candidate.clone(),
+                parse_timestamp("2026-12-06T12:05:00Z"),
+                30,
+            ),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::DuplicateIdentifier
+        ));
+
+        // After the 30-day retention window expires, the tombstone prunes and ID reuse succeeds.
+        let after_expiry = reconcile_local_save(
             Some(&after_delete),
-            resurrected_candidate,
-            parse_timestamp("2026-12-06T12:05:00Z"),
+            reused_candidate,
+            parse_timestamp("2027-01-06T12:00:00Z"),
             30,
         )
-        .expect("resurrection reconcile must succeed");
-        assert!(after_resurrect.deleted.is_empty());
+        .expect("post-expiry reconcile must prune expired tombstone and succeed");
+        assert!(after_expiry.deleted.is_empty());
         assert_eq!(
-            after_resurrect.entity.blocks[1].modified,
-            Some(parse_timestamp("2026-12-06T12:05:00Z"))
+            after_expiry.entity.blocks[1].modified,
+            Some(parse_timestamp("2027-01-06T12:00:00Z"))
         );
+    }
+
+    #[test]
+    fn reconcile_enforces_deleted_at_monotonicity_timestamp_overflow_and_retention_bounds() {
+        // NOM-SYNC-007 #3: deleted_at = max(now_utc, block.modified + 1s) under backward clock skew.
+        let previous = sample_file();
+        let mut deleted_candidate = previous.clone();
+        deleted_candidate.entity.blocks.pop();
+        let skewed_delete = reconcile_local_save(
+            Some(&previous),
+            deleted_candidate,
+            parse_timestamp("2026-12-01T08:00:00Z"),
+            30,
+        )
+        .expect("skewed deletion must advance deleted_at monotonically");
+        assert_eq!(
+            skewed_delete.deleted,
+            vec![DeletedBlockRecord {
+                block_id: "b2eFgH".to_owned(),
+                deleted_at: parse_timestamp("2026-12-01T10:00:01Z"),
+            }]
+        );
+
+        // NOM-SYNC-004: +1s overflow past 9999-12-31T23:59:59Z returns InvalidTimestamp.
+        let mut max_time_file = sample_file();
+        max_time_file.entity.blocks[1].modified = Some(parse_timestamp("9999-12-31T23:59:59Z"));
+        let mut edit_overflow = max_time_file.clone();
+        edit_overflow.entity.blocks[1].children =
+            vec![BlockMember::Field(sample_field("body", "Overflow edit"))];
+        assert!(matches!(
+            reconcile_local_save(
+                Some(&max_time_file),
+                edit_overflow,
+                parse_timestamp("9999-12-31T23:59:59Z"),
+                30,
+            ),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidTimestamp
+        ));
+
+        let mut delete_overflow = max_time_file.clone();
+        delete_overflow.entity.blocks.pop();
+        assert!(matches!(
+            reconcile_local_save(
+                Some(&max_time_file),
+                delete_overflow,
+                parse_timestamp("9999-12-31T23:59:59Z"),
+                30,
+            ),
+            Err(CoreError::NomBase(error)) if error.code == NomBaseErrorCode::InvalidTimestamp
+        ));
+
+        // NOM-SYNC-007: retention_days outside 1..=3650 fails without clamping.
+        for bad_retention in [-5, 0, MAX_TOMBSTONE_RETENTION_DAYS + 1] {
+            assert!(
+                matches!(
+                    reconcile_local_save(
+                        Some(&previous),
+                        previous.clone(),
+                        parse_timestamp("2026-12-06T12:00:00Z"),
+                        bad_retention,
+                    ),
+                    Err(CoreError::ConfigInvalidValue { .. })
+                ),
+                "expected ConfigInvalidValue for retention_days={bad_retention}"
+            );
+        }
     }
 
     #[test]

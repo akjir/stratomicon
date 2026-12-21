@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use stratomicon_core::{
-    if_none_match_matches, parse_single_byte_range, ByteRangeResult, ResolvedSyncRules,
+    if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreApi, ResolvedSyncRules,
     MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 
@@ -28,13 +28,8 @@ impl CoreBridge {
         source_relative_path: &str,
         target_relative_path: &str,
     ) -> Result<VaultFileEntryDto, CoreBridgeError> {
-        let copied = {
-            let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, |api| {
-                api.copy_vault_file(source_relative_path, target_relative_path)
-            })?
-        };
-        Ok(VaultFileEntryDto::from(copied))
+        self.mutate_core(|api| api.copy_vault_file(source_relative_path, target_relative_path))
+            .map(VaultFileEntryDto::from)
     }
 
     /// Permanently deletes a `.nom` or non-`.nom` vault file inside the active vault.
@@ -43,11 +38,8 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, the file is missing or unsafe, or deletion fails.
     pub fn delete_vault_file(&self, relative_path: &str) -> Result<IndexStatsDto, CoreBridgeError> {
-        let stats = {
-            let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, |api| api.delete_vault_file(relative_path))?
-        };
-        Ok(IndexStatsDto::from(stats))
+        self.mutate_core(|api| api.delete_vault_file(relative_path))
+            .map(IndexStatsDto::from)
     }
 
     /// Resolves effective declarative sync rules for a relative vault file path.
@@ -59,8 +51,7 @@ impl CoreBridge {
         &self,
         relative_path: &str,
     ) -> Result<ResolvedSyncRules, CoreBridgeError> {
-        let core = self.lock_core()?;
-        Ok(core.get_sync_rules_for(relative_path)?)
+        self.read_core(|core| core.get_sync_rules_for(relative_path))
     }
 
     /// Lists local file handling preferences for all known non-`.nom` extensions.
@@ -69,10 +60,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn list_file_handlers(&self) -> Result<Vec<FileHandlerPreferenceDto>, CoreBridgeError> {
-        let entries = {
-            let core = self.lock_core()?;
-            core.list_file_handlers()
-        };
+        let entries = self.read_core(|core| Ok(core.list_file_handlers()))?;
         Ok(entries
             .into_iter()
             .map(FileHandlerPreferenceDto::from)
@@ -85,10 +73,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or file discovery fails.
     pub fn list_vault_files(&self) -> Result<Vec<VaultFileEntryDto>, CoreBridgeError> {
-        let entries = {
-            let core = self.lock_core()?;
-            core.list_vault_files()?
-        };
+        let entries = self.read_core(CoreApi::list_vault_files)?;
         Ok(entries.into_iter().map(VaultFileEntryDto::from).collect())
     }
 
@@ -102,13 +87,8 @@ impl CoreBridge {
         old_relative_path: &str,
         new_relative_path: &str,
     ) -> Result<MovedVaultFileDto, CoreBridgeError> {
-        let moved = {
-            let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, |api| {
-                api.move_vault_file(old_relative_path, new_relative_path)
-            })?
-        };
-        Ok(MovedVaultFileDto::from(moved))
+        self.mutate_core(|api| api.move_vault_file(old_relative_path, new_relative_path))
+            .map(MovedVaultFileDto::from)
     }
 
     /// Classifies and opens any vault file (`.nom`, plugin-handled, raw UTF-8 text, or binary fallback).
@@ -121,11 +101,8 @@ impl CoreBridge {
         relative_path: &str,
         mime_type: Option<&str>,
     ) -> Result<OpenedVaultFileDto, CoreBridgeError> {
-        let opened = {
-            let core = self.lock_core()?;
-            core.open_vault_file(relative_path, mime_type)?
-        };
-        Ok(OpenedVaultFileDto::from(opened))
+        self.read_core(|core| core.open_vault_file(relative_path, mime_type))
+            .map(OpenedVaultFileDto::from)
     }
 
     /// Copies any vault file on behalf of an active plugin holding `file:write`.
@@ -139,13 +116,10 @@ impl CoreBridge {
         source_relative_path: &str,
         target_relative_path: &str,
     ) -> Result<VaultFileEntryDto, CoreBridgeError> {
-        let copied = {
-            let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, |api| {
-                api.plugin_copy_vault_file(plugin_id, source_relative_path, target_relative_path)
-            })?
-        };
-        Ok(VaultFileEntryDto::from(copied))
+        self.mutate_core(|api| {
+            api.plugin_copy_vault_file(plugin_id, source_relative_path, target_relative_path)
+        })
+        .map(VaultFileEntryDto::from)
     }
 
     /// Permanently deletes any vault file on behalf of an active plugin holding `file:write`.
@@ -158,13 +132,8 @@ impl CoreBridge {
         plugin_id: &str,
         relative_path: &str,
     ) -> Result<IndexStatsDto, CoreBridgeError> {
-        let stats = {
-            let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, |api| {
-                api.plugin_delete_vault_file(plugin_id, relative_path)
-            })?
-        };
-        Ok(IndexStatsDto::from(stats))
+        self.mutate_core(|api| api.plugin_delete_vault_file(plugin_id, relative_path))
+            .map(IndexStatsDto::from)
     }
 
     /// Resolves effective declarative sync rules on behalf of `plugin_id` (`sync:rules`).
@@ -177,8 +146,7 @@ impl CoreBridge {
         plugin_id: &str,
         relative_path: &str,
     ) -> Result<ResolvedSyncRules, CoreBridgeError> {
-        let core = self.lock_core()?;
-        Ok(core.plugin_get_sync_rules_for(plugin_id, relative_path)?)
+        self.read_core(|core| core.plugin_get_sync_rules_for(plugin_id, relative_path))
     }
 
     /// Moves or renames any vault file on behalf of an active plugin holding `file:write`.
@@ -192,13 +160,10 @@ impl CoreBridge {
         old_relative_path: &str,
         new_relative_path: &str,
     ) -> Result<MovedVaultFileDto, CoreBridgeError> {
-        let moved = {
-            let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, |api| {
-                api.plugin_move_vault_file(plugin_id, old_relative_path, new_relative_path)
-            })?
-        };
-        Ok(MovedVaultFileDto::from(moved))
+        self.mutate_core(|api| {
+            api.plugin_move_vault_file(plugin_id, old_relative_path, new_relative_path)
+        })
+        .map(MovedVaultFileDto::from)
     }
 
     /// Reads a bounded vault file as base64 on behalf of `plugin_id` (`file:read`) off-lock.
@@ -211,12 +176,9 @@ impl CoreBridge {
         plugin_id: &str,
         relative_path: &str,
     ) -> Result<VaultBinaryFileDto, CoreBridgeError> {
-        let handle = {
-            let core = self.lock_core()?;
-            core.plugin_resolve_vault_file_handle(plugin_id, relative_path)?
-        };
-        let file = handle.read_base64()?;
-        Ok(VaultBinaryFileDto::from(file))
+        let handle =
+            self.read_core(|core| core.plugin_resolve_vault_file_handle(plugin_id, relative_path))?;
+        Ok(VaultBinaryFileDto::from(handle.read_base64()?))
     }
 
     /// Writes a non-`.nom` UTF-8 plain-text file on behalf of `plugin_id` (`file:write`).
@@ -230,13 +192,8 @@ impl CoreBridge {
         relative_path: &str,
         content: &str,
     ) -> Result<RawTextFileDetailDto, CoreBridgeError> {
-        let saved = {
-            let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, |api| {
-                api.plugin_save_raw_text_file(plugin_id, relative_path, content)
-            })?
-        };
-        Ok(RawTextFileDetailDto::from(saved))
+        self.mutate_core(|api| api.plugin_save_raw_text_file(plugin_id, relative_path, content))
+            .map(RawTextFileDetailDto::from)
     }
 
     /// Reads a bounded vault file encoded as base64 off-lock for plugin previews.
@@ -248,12 +205,8 @@ impl CoreBridge {
         &self,
         relative_path: &str,
     ) -> Result<VaultBinaryFileDto, CoreBridgeError> {
-        let handle = {
-            let core = self.lock_core()?;
-            core.resolve_vault_file_handle(relative_path)?
-        };
-        let file = handle.read_base64()?;
-        Ok(VaultBinaryFileDto::from(file))
+        let handle = self.read_core(|core| core.resolve_vault_file_handle(relative_path))?;
+        Ok(VaultBinaryFileDto::from(handle.read_base64()?))
     }
 
     /// Reads raw bytes and MIME content type of a bounded vault file off-lock for protocol delivery.
@@ -265,10 +218,7 @@ impl CoreBridge {
         &self,
         relative_path: &str,
     ) -> Result<(Vec<u8>, &'static str), CoreBridgeError> {
-        let handle = {
-            let core = self.lock_core()?;
-            core.resolve_vault_file_handle(relative_path)?
-        };
+        let handle = self.read_core(|core| core.resolve_vault_file_handle(relative_path))?;
         let bytes = handle.read_bounded_bytes()?;
         Ok((bytes, handle.content_type()))
     }
@@ -285,10 +235,7 @@ impl CoreBridge {
         if_none_match: Option<&str>,
         range_header: Option<&str>,
     ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
-        let handle = {
-            let core = self.lock_core()?;
-            core.resolve_vault_file_handle(relative_path)?
-        };
+        let handle = self.read_core(|core| core.resolve_vault_file_handle(relative_path))?;
         let (etag, total_size) = handle.stat_etag()?;
         if if_none_match_matches(if_none_match, &etag) {
             return Ok(ConditionalBinaryResponse::NotModified { etag });
@@ -337,8 +284,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, the path is unsafe, or the file does not exist.
     pub fn resolve_vault_file_path(&self, relative_path: &str) -> Result<PathBuf, CoreBridgeError> {
-        let core = self.lock_core()?;
-        Ok(core.resolve_vault_file_path(relative_path)?)
+        self.read_core(|core| core.resolve_vault_file_path(relative_path))
     }
 
     /// Saves an unmodified plain-text non-`.nom` vault file atomically.
@@ -351,13 +297,8 @@ impl CoreBridge {
         relative_path: &str,
         content: &str,
     ) -> Result<RawTextFileDetailDto, CoreBridgeError> {
-        let saved = {
-            let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, |api| {
-                api.save_raw_text_file(relative_path, content)
-            })?
-        };
-        Ok(RawTextFileDetailDto::from(saved))
+        self.mutate_core(|api| api.save_raw_text_file(relative_path, content))
+            .map(RawTextFileDetailDto::from)
     }
 
     /// Persists a local file handling override (`"external"`, `"none"`, `"plugin:<id>"`, or `"auto"`).
@@ -370,10 +311,7 @@ impl CoreBridge {
         extension: &str,
         handler: &str,
     ) -> Result<Vec<FileHandlerPreferenceDto>, CoreBridgeError> {
-        let entries = {
-            let mut core = self.lock_core()?;
-            core.with_mutation_source(self.source, |api| api.set_file_handler(extension, handler))?
-        };
+        let entries = self.mutate_core(|api| api.set_file_handler(extension, handler))?;
         Ok(entries
             .into_iter()
             .map(FileHandlerPreferenceDto::from)

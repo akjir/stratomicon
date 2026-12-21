@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Zero-dependency JSON request scanning, string escaping, and ABI v2 response encoding.
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+use std::fmt::Write;
+
+/// Encodes a sanitized failure `WasmInvocationResponse` JSON string.
+#[must_use]
+pub(crate) fn encode_error_response(message: &str) -> String {
+    format!(
+        "{{\"ok\":false,\"data\":null,\"error\":\"{}\"}}",
+        escape_json_string(message)
+    )
+}
+
+/// Encodes a successful `WasmInvocationResponse` JSON string wrapping pre-encoded `data_json`.
+#[must_use]
+pub(crate) fn encode_ok_response(data_json: &str) -> String {
+    format!("{{\"ok\":true,\"data\":{data_json},\"error\":null}}")
+}
+
+/// Escapes special JSON string characters for safe serialization.
+#[must_use]
+pub(crate) fn escape_json_string(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    for character in raw.chars() {
+        push_escaped_json_char(&mut output, character);
+    }
+    output
+}
+
+/// Extracts the top-level `"command"` string from a serialized `WasmInvocationRequest` object.
+#[must_use]
+pub(crate) fn extract_command_name(source: &str) -> Option<Cow<'_, str>> {
+    let bytes = source.as_bytes();
+    let mut command_offset = None;
+    scan_json_object_entries(bytes, |key_slice, value_start| {
+        if key_slice == b"command" && command_offset.is_none() {
+            command_offset = Some(value_start);
+            return true;
+        }
+        false
+    });
+    decode_json_string_at(source, command_offset?)
+}
+
+/// Advances past `,` to the next JSON object key, or returns `None` at `}` or malformed input.
+fn advance_to_next_object_entry(bytes: &[u8], after_value: usize) -> Option<usize> {
+    let delimiter_offset = skip_json_whitespace(bytes, after_value);
+    if bytes.get(delimiter_offset) != Some(&b',') {
+        return None;
+    }
+    Some(skip_json_whitespace(bytes, delimiter_offset + 1))
+}
+
+/// Maps one escaped byte following `\` inside a JSON string to its decoded character.
+const fn decode_json_escape(escaped: u8) -> Option<char> {
+    match escaped {
+        b'"' => Some('"'),
+        b'\\' => Some('\\'),
+        b'/' => Some('/'),
+        b'n' => Some('\n'),
+        b'r' => Some('\r'),
+        b't' => Some('\t'),
+        _ => None,
+    }
+}
+
+/// Decodes a JSON string literal starting at `opening_quote`, borrowing when unescaped.
+fn decode_json_string_at(source: &str, opening_quote: usize) -> Option<Cow<'_, str>> {
+    let bytes = source.as_bytes();
+    let closing_quote = scan_json_string_end(bytes, opening_quote)?;
+    let raw_slice = source.get(opening_quote + 1..closing_quote)?;
+    if !raw_slice.as_bytes().contains(&b'\\') {
+        return Some(Cow::Borrowed(raw_slice));
+    }
+    unescape_json_string(raw_slice).map(Cow::Owned)
+}
+
+/// Returns the byte index of the first key inside a JSON object, or `None` if empty or invalid.
+fn enter_json_object(bytes: &[u8]) -> Option<usize> {
+    let object_start = skip_json_whitespace(bytes, 0);
+    if bytes.get(object_start) != Some(&b'{') {
+        return None;
+    }
+    let first_entry = skip_json_whitespace(bytes, object_start + 1);
+    (bytes.get(first_entry) != Some(&b'}')).then_some(first_entry)
+}
+
+/// Parses `"key" : ` at `offset` and returns `(raw_key_bytes, value_start_offset)`.
+fn parse_json_object_entry_header(bytes: &[u8], offset: usize) -> Option<(&[u8], usize)> {
+    let closing_quote = scan_json_string_end(bytes, offset)?;
+    let raw_key = bytes.get(offset + 1..closing_quote)?;
+    let colon_offset = skip_json_whitespace(bytes, closing_quote + 1);
+    if bytes.get(colon_offset) != Some(&b':') {
+        return None;
+    }
+    let value_start = skip_json_whitespace(bytes, colon_offset + 1);
+    Some((raw_key, value_start))
+}
+
+/// Appends one JSON-escaped character into `output`.
+fn push_escaped_json_char(output: &mut String, character: char) {
+    match character {
+        '\\' => output.push_str("\\\\"),
+        '"' => output.push_str("\\\""),
+        '\n' => output.push_str("\\n"),
+        '\r' => output.push_str("\\r"),
+        '\t' => output.push_str("\\t"),
+        control if (control as u32) < 0x20 => {
+            let _ = write!(output, "\\u{:04x}", control as u32);
+        }
+        other => output.push(other),
+    }
+}
+
+/// Visits direct key-value headers of a JSON object in one pass until `visitor` returns `true`.
+fn scan_json_object_entries(bytes: &[u8], mut visitor: impl FnMut(&[u8], usize) -> bool) {
+    let Some(mut offset) = enter_json_object(bytes) else {
+        return;
+    };
+
+    while offset < bytes.len() {
+        let Some((key_slice, value_start)) = parse_json_object_entry_header(bytes, offset) else {
+            break;
+        };
+        if visitor(key_slice, value_start) {
+            break;
+        }
+        let Some(after_value) = skip_json_value(bytes, value_start) else {
+            break;
+        };
+        let Some(next_offset) = advance_to_next_object_entry(bytes, after_value) else {
+            break;
+        };
+        offset = next_offset;
+    }
+}
+
+/// Finds the byte index of the closing `"` for a JSON string starting at `opening_quote`.
+fn scan_json_string_end(bytes: &[u8], opening_quote: usize) -> Option<usize> {
+    if bytes.get(opening_quote) != Some(&b'"') {
+        return None;
+    }
+    let mut offset = opening_quote + 1;
+    while let Some(&byte) = bytes.get(offset) {
+        if byte == b'"' {
+            return Some(offset);
+        }
+        if byte == b'\\' {
+            offset = offset.saturating_add(2);
+            continue;
+        }
+        offset += 1;
+    }
+    None
+}
+
+/// Skips a JSON object (`{...}`) or array (`[...]`) starting at `container_start`.
+fn skip_json_container(bytes: &[u8], container_start: usize) -> Option<usize> {
+    if !matches!(bytes.get(container_start), Some(b'{' | b'[')) {
+        return None;
+    }
+    let mut depth: usize = 0;
+    let mut offset = container_start;
+    while let Some(&byte) = bytes.get(offset) {
+        if byte == b'"' {
+            offset = scan_json_string_end(bytes, offset)? + 1;
+            continue;
+        }
+        depth = update_container_depth(depth, byte)?;
+        offset += 1;
+        if depth == 0 {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+/// Skips a non-string, non-container JSON primitive token (`number`, `true`, `false`, `null`).
+fn skip_json_primitive(bytes: &[u8], value_start: usize) -> Option<usize> {
+    let mut offset = value_start;
+    while let Some(&byte) = bytes.get(offset) {
+        if matches!(byte, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+            break;
+        }
+        offset += 1;
+    }
+    (offset > value_start).then_some(offset)
+}
+
+/// Skips one complete JSON value starting at `value_start` and returns the offset right after it.
+fn skip_json_value(bytes: &[u8], value_start: usize) -> Option<usize> {
+    match bytes.get(value_start).copied()? {
+        b'"' => scan_json_string_end(bytes, value_start).map(|closing| closing + 1),
+        b'{' | b'[' => skip_json_container(bytes, value_start),
+        _ => skip_json_primitive(bytes, value_start),
+    }
+}
+
+/// Advances past RFC 8259 JSON whitespace bytes starting at `offset`.
+fn skip_json_whitespace(bytes: &[u8], mut offset: usize) -> usize {
+    while let Some(&byte) = bytes.get(offset) {
+        if !matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            break;
+        }
+        offset += 1;
+    }
+    offset
+}
+
+/// Decodes supported JSON escape sequences inside `raw_slice` (excluding surrounding quotes).
+fn unescape_json_string(raw_slice: &str) -> Option<String> {
+    let bytes = raw_slice.as_bytes();
+    let mut decoded = String::with_capacity(raw_slice.len());
+    let mut index: usize = 0;
+
+    while let Some(&current) = bytes.get(index) {
+        if current == b'\\' {
+            let escaped = *bytes.get(index + 1)?;
+            decoded.push(decode_json_escape(escaped)?);
+            index += 2;
+            continue;
+        }
+        let character = raw_slice.get(index..)?.chars().next()?;
+        decoded.push(character);
+        index += character.len_utf8();
+    }
+    Some(decoded)
+}
+
+/// Adjusts JSON container nesting depth for a non-string structural byte.
+const fn update_container_depth(depth: usize, byte: u8) -> Option<usize> {
+    match byte {
+        b'{' | b'[' => depth.checked_add(1),
+        b'}' | b']' => depth.checked_sub(1),
+        _ => Some(depth),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_json_string_escapes_quotes_backslashes_and_control_bytes() {
+        assert_eq!(
+            escape_json_string("a\"b\\c\n\r\t\x00\x1f"),
+            "a\\\"b\\\\c\\n\\r\\t\\u0000\\u001f"
+        );
+    }
+
+    #[test]
+    fn extract_command_name_handles_nested_payloads_escapes_and_malformed_json() {
+        let nested = concat!(
+            "{\"payload\":{\"command\":\"fake\",\"nested\":{\"note\":\"quoted \\\"command\\\"\"}},",
+            "\"abiVersion\":2,\"command\":\"inspect_pdf\"}"
+        );
+        assert_eq!(extract_command_name(nested).as_deref(), Some("inspect_pdf"));
+
+        let escaped = r#"{"command":"inspect\/pdf"}"#;
+        assert_eq!(
+            extract_command_name(escaped).as_deref(),
+            Some("inspect/pdf")
+        );
+
+        assert_eq!(extract_command_name("{}"), None);
+        assert_eq!(extract_command_name("[]"), None);
+        assert_eq!(extract_command_name("{\"command\":\"unterminated\\"), None);
+    }
+
+    #[test]
+    fn encode_responses_produce_valid_abi_envelopes() {
+        assert_eq!(
+            encode_ok_response("{\"value\":1}"),
+            "{\"ok\":true,\"data\":{\"value\":1},\"error\":null}"
+        );
+        assert_eq!(
+            encode_error_response("bad \"input\""),
+            "{\"ok\":false,\"data\":null,\"error\":\"bad \\\"input\\\"\"}"
+        );
+    }
+}

@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Shared safe-DOM interaction and `NOM Base 1.0.0` string validation helpers for `app-base`
- * building block Web Components and Display/Edit frames.
+ * Shared safe-DOM interaction, entity lookup, block slot mounting, and `NOM Base 1.0.0` token
+ * validation helpers for `app-base` building block Web Components and Display/Edit views.
  */
 
 import { hasSelectedText } from "./inline.js";
@@ -65,6 +65,63 @@ export function bindInlineEditTrigger(element, onActivate, globalObject = null) 
 }
 
 /**
+ * Attaches click (suppressed during text selection) and `Enter`/`Space` keyboard activation
+ * handlers onto a focusable `role="link"` element.
+ * @param {HTMLElement} linkElement Focusable `role="link"` element.
+ * @param {() => void} onActivate Navigation callback.
+ * @param {StratomiconGlobalObject | null} [globalObject] Optional host window/global scope.
+ */
+export function bindRoleLinkActivation(linkElement, onActivate, globalObject = null) {
+    linkElement.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (hasSelectedText(linkElement.ownerDocument, globalObject)) {
+            return;
+        }
+        onActivate();
+    });
+    linkElement.addEventListener("keydown", (rawEvent) => {
+        const event = /** @type {KeyboardEvent} */ (rawEvent);
+        if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            event.stopPropagation();
+            onActivate();
+        }
+    });
+}
+
+/**
+ * Mounts every Top-Level Block sequentially into `blocksHost` via `nom.mountBlock`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} blocksHost Stack host container.
+ * @param {Array<NomBlock>} blocks Ordered Top-Level Blocks.
+ * @param {NomHandlerViewContext} nom Entity view context.
+ * @param {string} [emptyNoun] Noun used in the empty-state prompt (`"document"` or `"entity"`).
+ */
+export function mountEntityBlockSlots(
+    documentObject,
+    blocksHost,
+    blocks,
+    nom,
+    emptyNoun = "document"
+) {
+    if (blocks.length === 0) {
+        const empty = documentObject.createElement("p");
+        empty.className = "muted-note empty-blocks-hint";
+        empty.textContent = nom.readOnly
+            ? `This ${emptyNoun} has no building blocks yet.`
+            : `This ${emptyNoun} has no building blocks yet. Add a block below to start writing.`;
+        blocksHost.appendChild(empty);
+        return;
+    }
+    for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+        const slot = documentObject.createElement("div");
+        slot.className = "block-mount-slot";
+        blocksHost.appendChild(slot);
+        void nom.mountBlock?.(slot, blocks[blockIndex], blockIndex);
+    }
+}
+
+/**
  * Prevents toolbar or utility button clicks from blurring an active inline editor before click executes.
  * @param {HTMLElement} element Button element.
  */
@@ -72,6 +129,74 @@ export function preventMouseDownFocusLoss(element) {
     element.addEventListener("mousedown", (event) => {
         event.preventDefault();
     });
+}
+
+/**
+ * Resolves a short uppercase tree/list badge for non-default entity directives.
+ * @param {string} directive Entity directive name.
+ * @returns {string | null}
+ */
+export function resolveEntityDirectiveBadge(directive) {
+    if (directive === "document") {
+        return null;
+    }
+    if (directive === "template") {
+        return "TPL";
+    }
+    const normalized = String(directive ?? "").trim();
+    return normalized.length > 0 ? normalized.toUpperCase().slice(0, 10) : null;
+}
+
+/**
+ * Resolves an `EntitySummary` lookup map from `nom.entityLookup` or `nom.entities`.
+ * @param {NomHandlerViewContext} nom Active view context.
+ * @returns {Map<string, EntitySummary>}
+ */
+export function resolveEntityLookup(nom) {
+    if (nom.entityLookup instanceof Map) {
+        return nom.entityLookup;
+    }
+    /** @type {Map<string, EntitySummary>} */
+    const lookup = new Map();
+    for (const summary of nom.entities ?? []) {
+        if (summary?.id) {
+            lookup.set(summary.id, summary);
+        }
+    }
+    return lookup;
+}
+
+/**
+ * Validates a `.nom` `BareWord` argument token against `NOM-LEX-003` and `NOM-VAL-002`
+ * (`1..=65_536` printable ASCII bytes `0x21..=0x7E` excluding `{`, `}`, `"`, `#`).
+ * @param {unknown} text Candidate bare token value.
+ * @returns {{ message: string | null, ok: boolean }}
+ */
+export function validateNomBareToken(text) {
+    if (typeof text !== "string" || text.length === 0) {
+        return { message: "Bare token must not be empty.", ok: false };
+    }
+    if (text.length > MAX_NOM_TOKEN_BYTES) {
+        return { message: "Exceeds the 64 KiB .nom token limit.", ok: false };
+    }
+    for (let index = 0; index < text.length; index += 1) {
+        const codeUnit = text.charCodeAt(index);
+        if (
+            codeUnit < 0x21 ||
+            codeUnit > 0x7e ||
+            codeUnit === 0x22 ||
+            codeUnit === 0x23 ||
+            codeUnit === 0x7b ||
+            codeUnit === 0x7d
+        ) {
+            return {
+                message:
+                    "Bare token must contain only printable ASCII without whitespace, quotes, braces, or '#'.",
+                ok: false,
+            };
+        }
+    }
+    return { message: null, ok: true };
 }
 
 /**

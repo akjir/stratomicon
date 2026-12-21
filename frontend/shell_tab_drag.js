@@ -7,6 +7,14 @@
  * the right half of an unsplit splittable viewport to open a vertical split.
  */
 
+import {
+    attachPointerSessionListeners,
+    capturePointerSafely,
+    isUnrelatedPointer,
+    readBoundingRect,
+    releasePointerCaptureSafely,
+} from "./pointer_session_helpers.js";
+
 const CLICK_SUPPRESSION_WINDOW_MS = 250;
 const DRAG_ACTIVATION_THRESHOLD_PX = 6;
 const GHOST_OFFSET_X_PX = 12;
@@ -99,17 +107,13 @@ export function createShellTabDragController(options) {
     const isSplittable = options.isSplittable;
 
     let activeSession = null;
+    let detachSession = () => {};
     let suppressClickUntil = 0;
     let suppressedTabElement = null;
 
     const detachSessionListeners = () => {
-        documentObject.removeEventListener("pointermove", handlePointerMove);
-        documentObject.removeEventListener("pointerup", handlePointerUp);
-        documentObject.removeEventListener("pointercancel", handleCancel);
-        documentObject.removeEventListener("keydown", handleKeyDown, true);
-        if (typeof globalObject.removeEventListener === "function") {
-            globalObject.removeEventListener("blur", handleCancel);
-        }
+        detachSession();
+        detachSession = () => {};
     };
 
     const handleSuppressedClick = (event) => {
@@ -175,8 +179,7 @@ export function createShellTabDragController(options) {
         if (activeSession === null || !Number.isFinite(pointerX) || !Number.isFinite(pointerY)) {
             return;
         }
-        positionDragGhost(activeSession.ghostElement, pointerX, pointerY);
-
+        // Batch all layout reads before mutating ghost position or drop indicator classes.
         const split = isSplit();
         const resolution = resolveTabDropTarget({
             leftPaneBounds: readBoundingRect(elements.viewportPaneLeft),
@@ -195,6 +198,7 @@ export function createShellTabDragController(options) {
             splittable: isSplittable(),
         });
 
+        positionDragGhost(activeSession.ghostElement, pointerX, pointerY);
         clearDropIndicators(activeSession);
         activeSession.resolution = resolution;
         if (!resolution.changed || resolution.targetPaneId === null) {
@@ -278,6 +282,13 @@ export function createShellTabDragController(options) {
         }
     };
 
+    const handlePointerCancel = (event) => {
+        if (activeSession === null || isUnrelatedPointer(activeSession, event)) {
+            return;
+        }
+        handleCancel();
+    };
+
     const handleKeyDown = (event) => {
         if (activeSession === null || event.key !== "Escape") {
             return;
@@ -323,13 +334,13 @@ export function createShellTabDragController(options) {
                 title: dragOptions.title || "Tab",
             };
 
-            documentObject.addEventListener("pointermove", handlePointerMove);
-            documentObject.addEventListener("pointerup", handlePointerUp);
-            documentObject.addEventListener("pointercancel", handleCancel);
-            documentObject.addEventListener("keydown", handleKeyDown, true);
-            if (typeof globalObject.addEventListener === "function") {
-                globalObject.addEventListener("blur", handleCancel);
-            }
+            detachSession = attachPointerSessionListeners(documentObject, globalObject, {
+                onBlur: handleCancel,
+                onKeyDown: handleKeyDown,
+                onPointerCancel: handlePointerCancel,
+                onPointerMove: handlePointerMove,
+                onPointerUp: handlePointerUp,
+            });
         },
         cancel,
         dispose() {
@@ -431,29 +442,6 @@ function applyDropIndicator(elements, session, resolution) {
 }
 
 /**
- * Captures the active pointer on `targetElement` when supported by the runtime.
- * @param {HTMLElement | null} targetElement Element receiving `pointerdown`.
- * @param {number | null} pointerId Active pointer identifier.
- * @returns {boolean}
- */
-function capturePointerSafely(targetElement, pointerId) {
-    if (
-        targetElement === null ||
-        pointerId === null ||
-        typeof targetElement.setPointerCapture !== "function"
-    ) {
-        return false;
-    }
-    try {
-        targetElement.setPointerCapture(pointerId);
-        return true;
-    } catch {
-        // Synthetic or detached elements may reject pointer capture; document listeners remain active.
-        return false;
-    }
-}
-
-/**
  * Collects bounding-rect metrics for every rendered `.workspace-tab` inside `tabStrip`.
  * @param {HTMLElement | null | undefined} tabStrip Tab strip container.
  * @returns {Array<TabRectMetric>}
@@ -547,20 +535,6 @@ function isPointInsideRect(rect, pointerX, pointerY) {
 }
 
 /**
- * Returns true when an incoming pointer event belongs to a different active pointer ID.
- * @param {{ pointerId: number | null }} session Active drag session.
- * @param {PointerEvent} event Incoming pointer event.
- * @returns {boolean}
- */
-function isUnrelatedPointer(session, event) {
-    return (
-        session.pointerId !== null &&
-        Number.isFinite(event?.pointerId) &&
-        event.pointerId !== session.pointerId
-    );
-}
-
-/**
  * Creates and mounts the floating tab drag ghost chip onto `documentObject.body`.
  * @param {Document} documentObject DOM document factory.
  * @param {string} title Tab display title.
@@ -593,54 +567,6 @@ function positionDragGhost(ghostElement, pointerX, pointerY) {
     }
     ghostElement.style.left = `${Math.round(pointerX + GHOST_OFFSET_X_PX)}px`;
     ghostElement.style.top = `${Math.round(pointerY + GHOST_OFFSET_Y_PX)}px`;
-}
-
-/**
- * Reads a finite bounding rectangle from `element`, or returns `null` when unavailable.
- * @param {Element | null | undefined} element Candidate DOM element.
- * @returns {RectMetric | null}
- */
-function readBoundingRect(element) {
-    if (element === null || element === undefined || typeof element.getBoundingClientRect !== "function") {
-        return null;
-    }
-    const rect = element.getBoundingClientRect();
-    if (
-        rect === null ||
-        rect === undefined ||
-        !Number.isFinite(rect.left) ||
-        !Number.isFinite(rect.right) ||
-        !Number.isFinite(rect.top) ||
-        !Number.isFinite(rect.bottom)
-    ) {
-        return null;
-    }
-    return {
-        bottom: rect.bottom,
-        left: rect.left,
-        right: rect.right,
-        top: rect.top,
-    };
-}
-
-/**
- * Releases a previously captured pointer safely on drag completion or cancellation.
- * @param {HTMLElement | null} targetElement Element holding pointer capture.
- * @param {number | null} pointerId Active pointer identifier.
- */
-function releasePointerCaptureSafely(targetElement, pointerId) {
-    if (
-        targetElement === null ||
-        pointerId === null ||
-        typeof targetElement.releasePointerCapture !== "function"
-    ) {
-        return;
-    }
-    try {
-        targetElement.releasePointerCapture(pointerId);
-    } catch {
-        // Ignore if pointer capture was already released.
-    }
 }
 
 /**

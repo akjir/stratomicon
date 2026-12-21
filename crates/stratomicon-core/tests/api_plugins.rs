@@ -790,7 +790,29 @@ fn off_lock_wasm_command_streams_file_without_base64_and_rejects_stale_epoch_or_
     ));
     let _ = core.set_plugin_enabled("pdf", true).expect("re-enable pdf");
 
-    // 3. Closing vault mid-flight rejects commit with StaleVaultEpoch.
+    // 3. Disabling global WASM mid-flight rejects commit even for optional-WASM plugins like pdf.
+    let prepared_before_wasm_off = core
+        .prepare_plugin_command(
+            "pdf",
+            "inspect_pdf",
+            &serde_json::json!({ "relativePath": "sample.pdf" }),
+        )
+        .expect("prepare before global wasm disable");
+    let response_before_wasm_off = prepared_before_wasm_off
+        .execute()
+        .expect("execute off-lock");
+    let _ = core
+        .set_global_wasm_enabled(false)
+        .expect("disable global wasm");
+    assert!(matches!(
+        core.commit_plugin_command(&prepared_before_wasm_off, &response_before_wasm_off),
+        Err(CoreError::Plugin(PluginError::WasmDisabled))
+    ));
+    let _ = core
+        .set_global_wasm_enabled(true)
+        .expect("re-enable global wasm");
+
+    // 4. Closing vault mid-flight rejects commit with StaleVaultEpoch.
     let prepared_before_close = core
         .prepare_plugin_command(
             "pdf",
@@ -946,6 +968,219 @@ fn optional_core_mermaid_plugin_loads_compiles_schema_validates_blocks_and_unloa
         .all_block_rules()
         .iter()
         .any(|rule| rule.directive() == "mermaid_diagram"));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pins() {
+    let workspace = common::unique_temp_vault("startup-pin-verify");
+    let config_file = workspace.join("config.nom");
+    let core_dir = workspace.join("core-plugins");
+    let host_plugin_dir = core_dir.join("host-core");
+    fs::create_dir_all(host_plugin_dir.join("ui")).expect("create core plugin dir");
+    fs::write(
+        host_plugin_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7hOsTcOr01 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.3.0\n",
+            "    id host-core\n",
+            "    name \"Host Core\"\n",
+            "    version 0.1.0\n",
+            "    origin core\n",
+            "    permissions system_fs:read\n",
+            "    ui ui-main 2026-12-06T00:00:00Z {\n",
+            "        entry \"ui/entry.js\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        host_plugin_dir.join("ui").join("entry.js"),
+        "export function activate() {}\n",
+    )
+    .expect("write ui entry");
+    let initial_hash =
+        stratomicon_plugin::compute_directory_package_sha256(&host_plugin_dir).expect("hash");
+
+    // 1. Hand-edited config with approved_permissions but NO permissions_sha256 must be rejected on startup.
+    fs::write(
+        &config_file,
+        concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier device\n\n",
+            "    plugins 3xN9rT 2026-12-06T12:00:00Z {\n",
+            "        plugin host-core {\n",
+            "            approved_permissions system_fs:read\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write unpinned config");
+
+    let whitelist =
+        CorePluginWhitelist::from_static_pairs(&[("host-core", &initial_hash)]).expect("whitelist");
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("load config");
+    let _ = core
+        .configure_core_plugins_dir_verified(&core_dir, &whitelist, &[])
+        .expect("load verified core plugin");
+    assert!(matches!(
+        core.require_plugin_host_permission("host-core", PluginPermission::SystemFsRead),
+        Err(CoreError::Plugin(
+            PluginError::HostPermissionApprovalRequired {
+                permission: "system_fs:read"
+            }
+        ))
+    ));
+
+    // 2. Pin approval, tamper package, reload verified core dir -> rejected immediately BEFORE open_vault.
+    let _ = core
+        .set_plugin_host_permissions("host-core", &[PluginPermission::SystemFsRead])
+        .expect("approve host permission");
+    fs::write(
+        host_plugin_dir.join("ui").join("entry.js"),
+        "export function activate() { /* tampered */ }\n",
+    )
+    .expect("tamper ui entry");
+    let tampered_hash =
+        stratomicon_plugin::compute_directory_package_sha256(&host_plugin_dir).expect("rehash");
+    let tampered_whitelist =
+        CorePluginWhitelist::from_static_pairs(&[("host-core", &tampered_hash)])
+            .expect("tampered whitelist");
+
+    let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = reloaded
+        .configure_config_path(&config_file)
+        .expect("load config");
+    let _ = reloaded
+        .configure_core_plugins_dir_verified(&core_dir, &tampered_whitelist, &[])
+        .expect("load tampered core plugin");
+    assert!(matches!(
+        reloaded.require_plugin_host_permission("host-core", PluginPermission::SystemFsRead),
+        Err(CoreError::Plugin(
+            PluginError::HostPermissionApprovalRequired {
+                permission: "system_fs:read"
+            }
+        ))
+    ));
+
+    // 3. Unrelated toggle (set_global_wasm_enabled) must preserve the stale pin verbatim (never overwrite with tampered_hash).
+    let _ = reloaded
+        .set_global_wasm_enabled(false)
+        .expect("unrelated policy toggle");
+    let saved_after_toggle = fs::read_to_string(&config_file).expect("read config after toggle");
+    assert!(
+        saved_after_toggle.contains(&initial_hash) && !saved_after_toggle.contains(&tampered_hash),
+        "unrelated toggle must never overwrite stale permissions_sha256 with tampered digest"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn vault_local_plugins_override_activates_on_open_vault_without_wiping_device_disabled_plugins() {
+    let workspace = common::unique_temp_vault("vault-local-plugins-open");
+    let config_file = workspace.join("app").join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("examples")
+        .join("mock-external");
+    copy_directory_tree(
+        &mock_source,
+        &vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("mock-external"),
+    )
+    .expect("copy mock-external");
+
+    // Step 1: Register vault and disable `pdf` in device config while leaving allow_external = false.
+    let mut setup_core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = setup_core
+        .configure_config_path(&config_file)
+        .expect("init config");
+    let _ = setup_core
+        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .expect("load core plugins");
+    let vault_str = vault_dir.to_str().expect("utf8 path");
+    let _ = setup_core.open_vault(vault_str, false).expect("open vault");
+    let _ = setup_core
+        .set_plugin_enabled("pdf", false)
+        .expect("disable pdf in device tier");
+    let vault_id = setup_core
+        .list_vaults()
+        .active_vault_id
+        .expect("registered vault id");
+    assert!(setup_core.close_vault());
+
+    // Step 2: Write vault_local config enabling allow_external = true for this vault only.
+    let vault_local_dir = workspace.join("app").join("vaults").join(&vault_id);
+    fs::create_dir_all(&vault_local_dir).expect("vault_local dir");
+    fs::write(
+        vault_local_dir.join("config.nom"),
+        format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3xN9rT 2026-12-06T12:00:00Z {{\n",
+                "        allow_external true\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id
+        ),
+    )
+    .expect("write vault_local config.nom");
+
+    // Step 3: Reopen in a fresh CoreApi: mock-external must activate AND compile its ruleset on open_vault,
+    // while device-disabled `pdf` must remain disabled!
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("reload config");
+    let _ = core
+        .configure_core_plugins_dir(&common::repo_core_plugins_dir())
+        .expect("load core plugins");
+    let _ = core.open_vault(vault_str, false).expect("reopen vault");
+
+    let plugins = core.list_plugins();
+    let mock_desc = plugins
+        .iter()
+        .find(|entry| entry.id == "mock-external")
+        .expect("mock-external listed");
+    assert!(
+        mock_desc.active,
+        "vault_local allow_external must activate external plugins during open_vault"
+    );
+    let pdf_desc = plugins
+        .iter()
+        .find(|entry| entry.id == "pdf")
+        .expect("pdf listed");
+    assert!(
+        !pdf_desc.enabled && !pdf_desc.active,
+        "vault_local plugins block must preserve device-tier disabled plugins"
+    );
+    assert!(
+        core.ruleset_registry()
+            .rulesets()
+            .iter()
+            .any(|meta| meta.namespace == "mock-external"),
+        "vault_local activation order must compile external plugin rulesets during open_vault"
+    );
 
     let _ = fs::remove_dir_all(&workspace);
 }

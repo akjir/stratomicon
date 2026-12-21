@@ -15,6 +15,9 @@ pub(crate) mod workspace_state;
 use std::env;
 use std::sync::OnceLock;
 
+use crate::error::IpcError;
+use crate::ipc::AppState;
+
 /// Environment variable name enabling verbose stderr diagnostics.
 const LOG_LEVEL_ENV_VAR: &str = "STRATOMICON_LOG";
 
@@ -167,4 +170,32 @@ pub(crate) fn register_ipc_handlers(
     builder: tauri::Builder<tauri::Wry>,
 ) -> tauri::Builder<tauri::Wry> {
     builder.invoke_handler(build_tauri_invoke_handler!())
+}
+
+/// Runs a blocking IPC closure on Tauri's worker pool, mapping join failures to
+/// [`IpcError::StateUnavailable`] and logging `debug_message` when non-empty.
+///
+/// # Errors
+///
+/// Returns [`IpcError::StateUnavailable`] on worker join failure or the converted closure error.
+pub(crate) async fn run_blocking_ipc<T, E, F>(
+    state: &AppState,
+    subsystem: &'static str,
+    debug_message: &'static str,
+    operation: F,
+) -> Result<T, IpcError>
+where
+    T: Send + 'static,
+    E: Into<IpcError> + Send + 'static,
+    F: FnOnce(AppState) -> Result<T, E> + Send + 'static,
+{
+    let app_state = state.clone();
+    let response =
+        tauri::async_runtime::spawn_blocking(move || operation(app_state).map_err(Into::into))
+            .await
+            .map_err(|_| IpcError::StateUnavailable)??;
+    if !debug_message.is_empty() {
+        log_debug(subsystem, debug_message);
+    }
+    Ok(response)
 }

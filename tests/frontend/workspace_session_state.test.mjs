@@ -2156,3 +2156,241 @@ test("app-log plugin filter checks known-plugin set containment rather than size
     );
     unmount();
 });
+
+test("session state prevents stale debounced overwrite, guards restoring manual saves, checks epochs on reset/clear/broken-restore, and dispatches keepalive immediately", async () => {
+    let savedPluginData = { initial: true };
+    let clearWorkspaceShouldSucceed = false;
+    let resolveClearWorkspace = null;
+    let resolvePluginClear = null;
+    let resolveProviderReset = null;
+    let resolveInFlightBatch = null;
+    const batchWrites = [];
+    const directPluginSaves = [];
+    let resetPanelWidthCalls = 0;
+
+    const state = {
+        activeLeftViewsByPlugin: new Map([["ext-a", "left-1"]]),
+        activeRightViewsByPlugin: new Map(),
+        activeVaultEpoch: 1,
+        activeViewportId: "vp-a",
+        loadedPlugins: new Map([["ext-a", {}]]),
+        pluginDescriptors: new Map([["ext-a", { active: true, id: "ext-a", origin: "external" }]]),
+        restoreWorkspaceState: true,
+        transport: {
+            clearWorkspaceState() {
+                if (resolveClearWorkspace === "defer") {
+                    return new Promise((resolve) => {
+                        resolveClearWorkspace = resolve;
+                    });
+                }
+                return Promise.resolve({ saved: clearWorkspaceShouldSucceed });
+            },
+            async getWorkspaceState() {
+                return {
+                    enabled: true,
+                    plugins: {
+                        "ext-a": { data: savedPluginData, updatedUtc: null, version: 1 },
+                    },
+                    shell: {
+                        data: {
+                            activeSideViews: {},
+                            activeViewportId: "vp-a",
+                            activeViewportPluginId: "ext-a",
+                            panelWidths: { left: 320, right: 280 },
+                        },
+                        updatedUtc: null,
+                        version: 1,
+                    },
+                    vaultEpoch: state.activeVaultEpoch,
+                    vaultId: `vault-${state.activeVaultEpoch}`,
+                };
+            },
+            pluginClearWorkspaceState() {
+                if (resolvePluginClear === "defer") {
+                    return new Promise((resolve) => {
+                        resolvePluginClear = resolve;
+                    });
+                }
+                return Promise.resolve({ saved: false });
+            },
+            async pluginSaveWorkspaceState(pluginId, version, data) {
+                directPluginSaves.push({ data, pluginId, version });
+                savedPluginData = data;
+                return { saved: true };
+            },
+            saveWorkspaceStateBatch(batch, requestOptions) {
+                batchWrites.push({ batch, keepalive: Boolean(requestOptions?.keepalive) });
+                if (resolveInFlightBatch === "defer" && !requestOptions?.keepalive) {
+                    return new Promise((resolve) => {
+                        resolveInFlightBatch = resolve;
+                    });
+                }
+                return Promise.resolve({ saved: true });
+            },
+        },
+        vaultSnapshot: { vaultPath: "/tmp/vault-1" },
+    };
+
+    const controller = createShellSessionStateController({
+        activateDefaultViewport: () => true,
+        activateViewport: () => true,
+        debounceMs: 15,
+        emit() {},
+        findViewport: () => ({ id: "vp-a", pluginId: "ext-a" }),
+        isCompactViewport: () => false,
+        panelResizeController: {
+            clampToContainer() {},
+            getPanelWidth: () => 300,
+            resetPanelWidths() {
+                resetPanelWidthCalls += 1;
+            },
+            setPanelWidth: (_side, width) => width,
+        },
+        settingsController: { setRestoreWorkspaceState() {} },
+        state,
+        syncActivePluginSurfaces() {},
+    });
+
+    await controller.prepareForOpenVault();
+    const api = controller.createPluginStateApi(
+        { id: "ext-a", origin: "external" },
+        new Set(),
+        () => true
+    );
+
+    let captureValue = { stale: true };
+    let manualDuringRestoreReturned = null;
+    api.registerProvider({
+        capture: () => captureValue,
+        async resetToDefault() {
+            if (resolveProviderReset === "defer") {
+                await new Promise((resolve) => {
+                    resolveProviderReset = resolve;
+                });
+            }
+        },
+        async restore() {
+            // Attempting deferred save({ immediate: false }) during restore MUST NOT populate pendingManualPayloads.
+            manualDuringRestoreReturned = await api.save({ leakedDuringRestore: true }, { immediate: false });
+            return true;
+        },
+        version: 1,
+    });
+    await controller.restoreAllPendingPlugins();
+    assert.equal(manualDuringRestoreReturned, false, "deferred save during restore must be ignored");
+    assert.equal(await controller.flush({ immediate: true }), false, "restore must leave no pending manual payloads");
+
+    // 1. Immediate save(newData) must clear pending dirty/manual entries so debounced flush never overwrites newData.
+    await api.save({ olderManual: true }, { immediate: false });
+    api.markDirty();
+    await api.save({ freshImmediate: true });
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.equal(batchWrites.length, 0, "debounced flush after immediate save must not overwrite fresh data");
+    assert.deepEqual((await api.load())?.data, { freshImmediate: true });
+
+    // 2. context.state.clear() must await pluginClearWorkspaceState BEFORE mutating cachedSnapshot.
+    const failedClear = await api.clear();
+    assert.equal(failedClear, false);
+    assert.deepEqual(
+        (await api.load())?.data,
+        { freshImmediate: true },
+        "failed clear() must not wipe cachedSnapshot prematurely"
+    );
+
+    // 3. resetSavedState() must not wipe cachedSnapshot when clearWorkspaceState() returns saved: false.
+    resetPanelWidthCalls = 0;
+    const failedReset = await controller.resetSavedState();
+    assert.equal(failedReset, false);
+    assert.equal(resetPanelWidthCalls, 0, "failed resetSavedState must not reset panel widths");
+    assert.deepEqual((await api.load())?.data, { freshImmediate: true });
+
+    // 4. resetSavedState() with epoch change during await must NOT reset the new vault's state!
+    resolveClearWorkspace = "defer";
+    const pendingReset = controller.resetSavedState();
+    state.activeVaultEpoch = 2;
+    savedPluginData = { vaultTwo: true };
+    await controller.prepareForOpenVault();
+    resolveClearWorkspace({ saved: true });
+    assert.equal(await pendingReset, false);
+    assert.deepEqual(
+        (await api.load())?.data,
+        { vaultTwo: true },
+        "stale resetSavedState must not wipe new vault cache"
+    );
+
+    // 5. handleBrokenPluginState must check epoch after await runProviderReset() before mutating cache.
+    const brokenApi = controller.createPluginStateApi(
+        { id: "ext-broken", origin: "external" },
+        new Set(),
+        () => true
+    );
+    state.activeVaultEpoch = 3;
+    savedPluginData = { vaultThree: true };
+    state.transport.getWorkspaceState = async () => ({
+        enabled: true,
+        plugins: {
+            "ext-broken": { data: { corrupt: true }, updatedUtc: null, version: 1 },
+        },
+        shell: null,
+        vaultEpoch: state.activeVaultEpoch,
+        vaultId: `vault-${state.activeVaultEpoch}`,
+    });
+    await controller.prepareForOpenVault();
+    resolveProviderReset = "defer";
+    brokenApi.registerProvider({
+        autoRestore: false,
+        capture: () => ({}),
+        async resetToDefault() {
+            await new Promise((resolve) => {
+                resolveProviderReset = resolve;
+            });
+        },
+        restore: () => false,
+        version: 1,
+    });
+    const brokenRestorePromise = brokenApi.runRestore();
+    await flushMicrotasks();
+    // Switch to vault epoch 4 while resetToDefault is pending!
+    state.activeVaultEpoch = 4;
+    state.transport.getWorkspaceState = async () => ({
+        enabled: true,
+        plugins: {
+            "ext-broken": { data: { healthyInVaultFour: true }, updatedUtc: null, version: 1 },
+        },
+        shell: null,
+        vaultEpoch: 4,
+        vaultId: "vault-4",
+    });
+    await controller.prepareForOpenVault();
+    resolveProviderReset();
+    await brokenRestorePromise;
+    assert.deepEqual(
+        (await brokenApi.load())?.data,
+        { healthyInVaultFour: true },
+        "stale handleBrokenPluginState must not delete new vault's cached entry"
+    );
+
+    // 6. flush({ immediate: true, keepalive: true }) dispatches immediately even while another flush is in flight!
+    batchWrites.length = 0;
+    resolveInFlightBatch = "defer";
+    captureValue = { step: 1 };
+    api.markDirty();
+    const normalFlush = controller.flush({ immediate: true });
+    assert.equal(batchWrites.length, 1);
+    assert.equal(batchWrites[0].keepalive, false);
+
+    captureValue = { step: 2 };
+    api.markDirty();
+    const keepaliveFlush = controller.flush({ immediate: true, keepalive: true });
+    assert.equal(
+        batchWrites.length,
+        2,
+        "keepalive flush during pagehide/beforeunload must dispatch immediately without waiting for in-flight flush"
+    );
+    assert.equal(batchWrites[1].keepalive, true);
+    assert.deepEqual(batchWrites[1].batch.plugins["ext-a"].data, { step: 2 });
+
+    resolveInFlightBatch({ saved: true });
+    await Promise.all([normalFlush, keepaliveFlush]);
+    controller.dispose();
+});

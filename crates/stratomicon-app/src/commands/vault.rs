@@ -16,12 +16,13 @@ use crate::ipc::{AppState, IpcError};
 /// Handles the `close_vault` IPC command, cleanly unloading the active vault and external plugins.
 #[tauri::command]
 pub(crate) async fn close_vault(state: State<'_, AppState>) -> Result<RuntimeStatusDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || app_state.close_vault())
-        .await
-        .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("vault", "Handled close_vault IPC request.");
-    Ok(response)
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled close_vault IPC request.",
+        |app_state| app_state.close_vault(),
+    )
+    .await
 }
 
 /// Handles the `create_vault` IPC command.
@@ -32,17 +33,17 @@ pub(crate) async fn create_vault(
     seed_if_empty: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<VaultMutationResultDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .create_vault(&parent_path, &vault_name, seed_if_empty.unwrap_or(false))
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled create_vault IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .create_vault(&parent_path, &vault_name, seed_if_empty.unwrap_or(false))
+        },
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("vault", "Handled create_vault IPC request.");
-    Ok(response)
 }
 
 /// Handles the `get_runtime_status` IPC command.
@@ -50,17 +51,13 @@ pub(crate) async fn create_vault(
 pub(crate) async fn get_runtime_status(
     state: State<'_, AppState>,
 ) -> Result<RuntimeStatusDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .get_runtime_status()
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "transport",
+        "Handled get_runtime_status IPC request.",
+        |app_state| app_state.core().get_runtime_status(),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("transport", "Handled get_runtime_status IPC request.");
-    Ok(response)
 }
 
 /// Handles the `get_server_status` IPC command.
@@ -68,12 +65,13 @@ pub(crate) async fn get_runtime_status(
 pub(crate) async fn get_server_status(
     state: State<'_, AppState>,
 ) -> Result<ServerStatusDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || app_state.get_server_status())
-        .await
-        .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("transport", "Handled get_server_status IPC request.");
-    Ok(response)
+    commands::run_blocking_ipc(
+        state.inner(),
+        "transport",
+        "Handled get_server_status IPC request.",
+        |app_state| app_state.get_server_status(),
+    )
+    .await
 }
 
 /// Handles the `list_vaults` IPC command.
@@ -81,14 +79,13 @@ pub(crate) async fn get_server_status(
 pub(crate) async fn list_vaults(
     state: State<'_, AppState>,
 ) -> Result<VaultRegistrySnapshotDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state.core().list_vaults().map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled list_vaults IPC request.",
+        |app_state| app_state.core().list_vaults(),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("vault", "Handled list_vaults IPC request.");
-    Ok(response)
 }
 
 /// Handles the `move_vault` IPC command.
@@ -98,17 +95,13 @@ pub(crate) async fn move_vault(
     new_parent_path: String,
     state: State<'_, AppState>,
 ) -> Result<VaultMutationResultDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .move_vault(&vault_id, &new_parent_path)
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled move_vault IPC request.",
+        move |app_state| app_state.core().move_vault(&vault_id, &new_parent_path),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("vault", "Handled move_vault IPC request.");
-    Ok(response)
 }
 
 /// Handles the `open_vault` IPC command, requiring an explicit or saved active vault path.
@@ -119,9 +112,13 @@ pub(crate) async fn open_vault(
     must_exist: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<VaultSnapshotDto, IpcError> {
-    let app_state = state.inner().clone();
     let require_existing = must_exist.unwrap_or(false);
-    let response = tauri::async_runtime::spawn_blocking(move || {
+    let debug_message = if require_existing {
+        "Handled open_vault (existing) IPC request."
+    } else {
+        "Handled open_vault IPC request."
+    };
+    commands::run_blocking_ipc(state.inner(), "vault", debug_message, move |app_state| {
         if require_existing {
             let explicit = raw_path
                 .as_deref()
@@ -145,13 +142,6 @@ pub(crate) async fn open_vault(
             .map_err(IpcError::from)
     })
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    if require_existing {
-        commands::log_debug("vault", "Handled open_vault (existing) IPC request.");
-    } else {
-        commands::log_debug("vault", "Handled open_vault IPC request.");
-    }
-    Ok(response)
 }
 
 /// Handles the `remove_vault_from_list` IPC command.
@@ -160,17 +150,13 @@ pub(crate) async fn remove_vault_from_list(
     vault_id: String,
     state: State<'_, AppState>,
 ) -> Result<VaultRegistrySnapshotDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .remove_vault_from_list(&vault_id)
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled remove_vault_from_list IPC request.",
+        move |app_state| app_state.core().remove_vault_from_list(&vault_id),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("vault", "Handled remove_vault_from_list IPC request.");
-    Ok(response)
 }
 
 /// Handles the `rename_vault` IPC command.
@@ -180,17 +166,13 @@ pub(crate) async fn rename_vault(
     new_name: String,
     state: State<'_, AppState>,
 ) -> Result<VaultMutationResultDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .rename_vault(&vault_id, &new_name)
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled rename_vault IPC request.",
+        move |app_state| app_state.core().rename_vault(&vault_id, &new_name),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("vault", "Handled rename_vault IPC request.");
-    Ok(response)
 }
 
 /// Handles the `set_vault_path` IPC command.
@@ -199,39 +181,37 @@ pub(crate) async fn set_vault_path(
     raw_path: String,
     state: State<'_, AppState>,
 ) -> Result<RuntimeStatusDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .set_vault_path(&raw_path)
-            .map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "transport",
+        "Handled set_vault_path IPC request.",
+        move |app_state| app_state.core().set_vault_path(&raw_path),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("transport", "Handled set_vault_path IPC request.");
-    Ok(response)
 }
 
 /// Handles the `start_server` IPC command (desktop only; returns error on mobile).
 #[tauri::command]
 pub(crate) async fn start_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || app_state.start_server())
-        .await
-        .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("transport", "Handled start_server IPC request.");
-    Ok(response)
+    commands::run_blocking_ipc(
+        state.inner(),
+        "transport",
+        "Handled start_server IPC request.",
+        |app_state| app_state.start_server(),
+    )
+    .await
 }
 
 /// Handles the `stop_server` IPC command (desktop only; returns error on mobile).
 #[tauri::command]
 pub(crate) async fn stop_server(state: State<'_, AppState>) -> Result<ServerStatusDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || app_state.stop_server())
-        .await
-        .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("transport", "Handled stop_server IPC request.");
-    Ok(response)
+    commands::run_blocking_ipc(
+        state.inner(),
+        "transport",
+        "Handled stop_server IPC request.",
+        |app_state| app_state.stop_server(),
+    )
+    .await
 }
 
 /// Handles the `trim_memory` IPC command, evicting cached WASM modules and shrinking `SQLite` cache.
@@ -239,14 +219,13 @@ pub(crate) async fn stop_server(state: State<'_, AppState>) -> Result<ServerStat
 pub(crate) async fn trim_memory(
     state: State<'_, AppState>,
 ) -> Result<MemoryTrimReportDto, IpcError> {
-    let app_state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        app_state.core().trim_memory().map_err(IpcError::from)
-    })
+    commands::run_blocking_ipc(
+        state.inner(),
+        "transport",
+        "Handled trim_memory IPC request.",
+        |app_state| app_state.core().trim_memory(),
+    )
     .await
-    .map_err(|_| IpcError::StateUnavailable)??;
-    commands::log_debug("transport", "Handled trim_memory IPC request.");
-    Ok(response)
 }
 
 /// Resolves an explicit or previously saved startup vault path, rejecting unselected launches.

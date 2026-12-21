@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Wire DTO normalizers for plugins, `config.nom`, diagnostic logs, reactive core events,
+ * runtime and server status, desktop window state, platform capabilities, and workspace state.
+ */
+
+import {
+    TransportError,
+    requireArray,
+    requirePlainObject,
+    requireRecord,
+} from "./transport_errors.js";
+
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Validates a `config.nom` snapshot payload returned by any backend transport.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {ConfigSnapshot}
+ */
+export function normalizeConfigSnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid configuration payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const hasValidObjects =
+        typeof record.modules === "object" &&
+        record.modules !== null &&
+        !Array.isArray(record.modules) &&
+        typeof record.plugins === "object" &&
+        record.plugins !== null &&
+        !Array.isArray(record.plugins) &&
+        typeof record.rawNom === "string";
+    const hasValidPath =
+        record.configPath === null ||
+        record.configPath === undefined ||
+        typeof record.configPath === "string";
+    if (!hasValidObjects || !hasValidPath) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        configPath: /** @type {string | null} */ (record.configPath ?? null),
+        modules: /** @type {Record<string, Record<string, ConfigValue>>} */ (record.modules),
+        plugins: /** @type {Record<string, Record<string, ConfigValue>>} */ (record.plugins),
+        rawNom: /** @type {string} */ (record.rawNom),
+    };
+}
+
+/**
+ * Validates a reactive core event envelope delivered by Tauri IPC or HTTP SSE.
+ * @param {unknown} payload Raw deserialized event envelope.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {CoreEventEnvelope}
+ */
+export function normalizeCoreEventEnvelope(payload, transportKind) {
+    const message = "Backend delivered an invalid core event envelope.";
+    const record = requireRecord(payload, message, transportKind);
+    const event =
+        typeof record.event === "object" && record.event !== null
+            ? /** @type {Record<string, unknown>} */ (record.event)
+            : null;
+    const valid =
+        Number.isFinite(record.seq) &&
+        /** @type {number} */ (record.seq) >= 0 &&
+        Number.isFinite(record.vaultEpoch) &&
+        /** @type {number} */ (record.vaultEpoch) >= 0 &&
+        typeof record.source === "string" &&
+        event !== null &&
+        typeof event.type === "string" &&
+        event.type.length > 0;
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        event: /** @type {CoreEvent} */ (event),
+        seq: /** @type {number} */ (record.seq),
+        source: /** @type {string} */ (record.source),
+        vaultEpoch: /** @type {number} */ (record.vaultEpoch),
+    };
+}
+
+/**
+ * Validates a diagnostic log emission outcome payload.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LogRecordResponse}
+ */
+export function normalizeLogRecordResponse(payload, transportKind) {
+    const message = "Backend returned an invalid log record response.";
+    const record = requireRecord(payload, message, transportKind);
+    if (typeof record.recorded !== "boolean") {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return { recorded: record.recorded };
+}
+
+/**
+ * Validates a diagnostic log snapshot payload returned by any backend transport.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LogSnapshot}
+ */
+export function normalizeLogSnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid log snapshot payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const hasValidHeader =
+        typeof record.activeFileName === "string" &&
+        (record.activeFilePath === null ||
+            record.activeFilePath === undefined ||
+            typeof record.activeFilePath === "string") &&
+        typeof record.enabled === "boolean" &&
+        typeof record.headerSummary === "string" &&
+        typeof record.includePlugins === "boolean" &&
+        typeof record.minimumLevel === "string";
+    const hasValidCounters =
+        Number.isFinite(record.errorCount) &&
+        Number.isFinite(record.revision) &&
+        Number.isFinite(record.totalEntries) &&
+        Number.isFinite(record.warningCount);
+    const hasValidCollections =
+        Array.isArray(record.lines) &&
+        Array.isArray(record.pluginSources) &&
+        typeof record.metadata === "object" &&
+        record.metadata !== null;
+
+    if (!hasValidHeader || !hasValidCounters || !hasValidCollections) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+
+    const lines = /** @type {Array<Record<string, unknown>>} */ (record.lines).map((entry) => ({
+        isHeader: Boolean(entry?.isHeader),
+        level: typeof entry?.level === "string" ? entry.level : null,
+        sourceLabel: typeof entry?.sourceLabel === "string" ? entry.sourceLabel : null,
+        text: typeof entry?.text === "string" ? entry.text : "",
+    }));
+    const rawPluginSources = /** @type {Array<unknown>} */ (record.pluginSources);
+
+    return {
+        activeFileName: /** @type {string} */ (record.activeFileName),
+        activeFilePath: /** @type {string | null} */ (record.activeFilePath ?? null),
+        enabled: /** @type {boolean} */ (record.enabled),
+        errorCount: /** @type {number} */ (record.errorCount),
+        headerSummary: /** @type {string} */ (record.headerSummary),
+        includePlugins: /** @type {boolean} */ (record.includePlugins),
+        lines,
+        metadata: /** @type {LogMetadata} */ (record.metadata),
+        minimumLevel: /** @type {string} */ (record.minimumLevel),
+        pluginSources: /** @type {Array<string>} */ (
+            rawPluginSources.filter((entry) => typeof entry === "string")
+        ),
+        revision: /** @type {number} */ (record.revision),
+        totalEntries: /** @type {number} */ (record.totalEntries),
+        warningCount: /** @type {number} */ (record.warningCount),
+    };
+}
+
+/**
+ * Validates a memory trim report payload returned by `trimMemory`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {MemoryTrimReport}
+ */
+export function normalizeMemoryTrimReport(payload, transportKind) {
+    const message = "Backend returned an invalid memory trim report payload.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        typeof record.clearedWasmModules !== "number" ||
+        !Number.isInteger(record.clearedWasmModules) ||
+        record.clearedWasmModules < 0 ||
+        typeof record.trimmedIndex !== "boolean"
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        clearedWasmModules: record.clearedWasmModules,
+        trimmedIndex: record.trimmedIndex,
+    };
+}
+
+/**
+ * Validates native platform OS dialog and opener capabilities returned by `get_platform_capabilities`.
+ * @param {unknown} payload Raw deserialized capabilities payload.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {PlatformCapabilities}
+ */
+export function normalizePlatformCapabilities(payload, transportKind) {
+    const message = "Backend returned an invalid platform capabilities payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.externalOpenSupported === "boolean" &&
+        typeof record.fileChooserSupported === "boolean" &&
+        typeof record.folderPickerSupported === "boolean" &&
+        typeof record.iosArchitectedUntested === "boolean" &&
+        typeof record.platform === "string" &&
+        record.platform.length > 0 &&
+        typeof record.revealInExplorerSupported === "boolean";
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        externalOpenSupported: /** @type {boolean} */ (record.externalOpenSupported),
+        fileChooserSupported: /** @type {boolean} */ (record.fileChooserSupported),
+        folderPickerSupported: /** @type {boolean} */ (record.folderPickerSupported),
+        iosArchitectedUntested: /** @type {boolean} */ (record.iosArchitectedUntested),
+        platform: /** @type {string} */ (record.platform),
+        revealInExplorerSupported: /** @type {boolean} */ (record.revealInExplorerSupported),
+    };
+}
+
+/**
+ * Validates one plugin descriptor returned by `listPlugins` or `setPluginWasmApproval`.
+ * @param {unknown} payload Raw deserialized descriptor.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {PluginDescriptor}
+ */
+export function normalizePluginDescriptor(payload, transportKind) {
+    const message = "Backend returned an invalid plugin descriptor.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.id === "string" &&
+        typeof record.name === "string" &&
+        typeof record.origin === "string" &&
+        typeof record.riskLevel === "string" &&
+        typeof record.status === "string";
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    const wasmMode = resolveNormalizedWasmMode(record);
+    const enabled =
+        typeof record.enabled === "boolean" ? record.enabled : record.status !== "disabled";
+    const active = resolveNormalizedPluginActive(record, enabled, wasmMode);
+    const wasmApproved =
+        typeof record.wasmApproved === "boolean"
+            ? record.wasmApproved
+            : Boolean(record.wasmDeclared) &&
+              (record.origin === "core" || Boolean(record.wasmEnabled));
+    return /** @type {PluginDescriptor} */ ({
+        ...record,
+        active,
+        approvedHostPermissions: Array.isArray(record.approvedHostPermissions)
+            ? record.approvedHostPermissions.filter((entry) => typeof entry === "string")
+            : [],
+        blockHandlers: Array.isArray(record.blockHandlers) ? record.blockHandlers : [],
+        enabled,
+        entityHandlers: Array.isArray(record.entityHandlers) ? record.entityHandlers : [],
+        hostPermissionsDeclared: Boolean(record.hostPermissionsDeclared),
+        required: Boolean(record.required),
+        uiSlots: Array.isArray(record.uiSlots) ? record.uiSlots : [],
+        vaultSeeds: Array.isArray(record.vaultSeeds) ? record.vaultSeeds : [],
+        wasmApproved,
+        wasmMode,
+    });
+}
+
+/**
+ * Validates an array of plugin descriptors.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<PluginDescriptor>}
+ */
+export function normalizePluginList(payload, transportKind) {
+    const entries = requireArray(payload, "Backend returned an invalid plugin list.", transportKind);
+    return entries.map((entry) => normalizePluginDescriptor(entry, transportKind));
+}
+
+/**
+ * Validates the runtime status payload shape returned by any backend transport.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {RuntimeStatus}
+ */
+export function normalizeRuntimeStatus(payload, transportKind) {
+    const message = "Backend returned an invalid runtime status payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const hasValidStrings =
+        typeof record.applicationName === "string" &&
+        typeof record.coreVersion === "string" &&
+        typeof record.health === "string" &&
+        typeof record.mode === "string";
+    const hasValidVaultPath =
+        record.vaultPath === null ||
+        record.vaultPath === undefined ||
+        typeof record.vaultPath === "string";
+    const hasValidExternalPluginsPath =
+        record.externalPluginsPath === null ||
+        record.externalPluginsPath === undefined ||
+        typeof record.externalPluginsPath === "string";
+
+    if (!hasValidStrings || !hasValidVaultPath || !hasValidExternalPluginsPath) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+
+    const resolvedVaultPath = /** @type {string | null} */ (record.vaultPath ?? null);
+    const resolvedExternalPluginsPath = /** @type {string | null} */ (
+        record.externalPluginsPath ?? null
+    );
+    const resolvedVaultState =
+        typeof record.vaultState === "string" && record.vaultState.length > 0
+            ? record.vaultState
+            : resolvedVaultPath !== null
+              ? "open"
+              : "closed";
+
+    return {
+        applicationName: /** @type {string} */ (record.applicationName),
+        coreVersion: /** @type {string} */ (record.coreVersion),
+        eventSeq: Number.isFinite(record.eventSeq) ? /** @type {number} */ (record.eventSeq) : 0,
+        externalPluginsPath: resolvedExternalPluginsPath,
+        health: /** @type {string} */ (record.health),
+        mode: /** @type {string} */ (record.mode),
+        vaultEpoch: Number.isFinite(record.vaultEpoch)
+            ? /** @type {number} */ (record.vaultEpoch)
+            : 0,
+        vaultPath: resolvedVaultPath,
+        vaultState: resolvedVaultState,
+    };
+}
+
+/**
+ * Validates an embedded or standalone server status payload.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {ServerStatus}
+ */
+export function normalizeServerStatus(payload, transportKind) {
+    const message = "Backend returned an invalid server status payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.autoStart === "boolean" &&
+        typeof record.bindAddress === "string" &&
+        typeof record.mcpEnabled === "boolean" &&
+        typeof record.mode === "string" &&
+        typeof record.state === "string" &&
+        (record.listenAddress === null ||
+            record.listenAddress === undefined ||
+            typeof record.listenAddress === "string") &&
+        (record.mcpUrl === null ||
+            record.mcpUrl === undefined ||
+            typeof record.mcpUrl === "string");
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        allowRemoteVaultSwitch: Boolean(record.allowRemoteVaultSwitch),
+        autoStart: /** @type {boolean} */ (record.autoStart),
+        bindAddress: /** @type {string} */ (record.bindAddress),
+        listenAddress: /** @type {string | null} */ (record.listenAddress ?? null),
+        mcpEnabled: /** @type {boolean} */ (record.mcpEnabled),
+        mcpUrl: /** @type {string | null} */ (record.mcpUrl ?? null),
+        mode: /** @type {string} */ (record.mode),
+        state: /** @type {string} */ (record.state),
+    };
+}
+
+/**
+ * Validates desktop/mobile window frame state returned by `window_get_state` or `window_toggle_maximize`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WindowState}
+ */
+export function normalizeWindowState(payload, transportKind) {
+    const message = "Backend returned an invalid window state payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.available === "boolean" &&
+        typeof record.decorated === "boolean" &&
+        typeof record.frameMode === "string" &&
+        typeof record.maximized === "boolean" &&
+        typeof record.platform === "string";
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        available: /** @type {boolean} */ (record.available),
+        decorated: /** @type {boolean} */ (record.decorated),
+        frameMode: /** @type {string} */ (record.frameMode),
+        maximized: /** @type {boolean} */ (record.maximized),
+        platform: /** @type {string} */ (record.platform),
+    };
+}
+
+/**
+ * Validates one optional versioned Shell or plugin workspace state entry returned by backend transports.
+ * @param {unknown} payload Raw deserialized entry or `null`/`undefined`.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WorkspaceStateEntry | null}
+ */
+export function normalizeWorkspaceStateEntry(payload, transportKind) {
+    if (payload === null || payload === undefined) {
+        return null;
+    }
+    const message = "Backend returned an invalid workspace state entry.";
+    const record = requirePlainObject(payload, message, transportKind);
+    if (
+        !Number.isInteger(record.version) ||
+        /** @type {number} */ (record.version) < 1 ||
+        !Object.hasOwn(record, "data") ||
+        (record.updatedUtc !== undefined &&
+            record.updatedUtc !== null &&
+            typeof record.updatedUtc !== "string")
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        data: record.data,
+        updatedUtc: /** @type {string | null} */ (record.updatedUtc ?? null),
+        version: /** @type {number} */ (record.version),
+    };
+}
+
+/**
+ * Validates a boolean mutation acknowledgment returned by workspace state save/clear endpoints.
+ * @param {unknown} payload Raw deserialized mutation payload.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WorkspaceStateMutation}
+ */
+export function normalizeWorkspaceStateMutation(payload, transportKind) {
+    const message = "Backend returned an invalid workspace state mutation response.";
+    const record = requirePlainObject(payload, message, transportKind);
+    if (typeof record.saved !== "boolean") {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return { saved: record.saved };
+}
+
+/**
+ * Validates the active vault's complete workspace state snapshot returned by `getWorkspaceState`.
+ * @param {unknown} payload Raw deserialized snapshot payload.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WorkspaceStateSnapshot}
+ */
+export function normalizeWorkspaceStateSnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid workspace state snapshot.";
+    const record = requirePlainObject(payload, message, transportKind);
+    const hasValidMeta =
+        typeof record.enabled === "boolean" &&
+        Number.isFinite(record.vaultEpoch) &&
+        (record.vaultId === null ||
+            record.vaultId === undefined ||
+            typeof record.vaultId === "string") &&
+        typeof record.plugins === "object" &&
+        record.plugins !== null &&
+        !Array.isArray(record.plugins);
+    if (!hasValidMeta) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    /** @type {Record<string, WorkspaceStateEntry>} */
+    const plugins = Object.create(null);
+    for (const [pluginId, rawEntry] of Object.entries(
+        /** @type {Record<string, unknown>} */ (record.plugins)
+    )) {
+        if (FORBIDDEN_OBJECT_KEYS.has(pluginId)) {
+            continue;
+        }
+        const normalizedEntry = normalizeWorkspaceStateEntry(rawEntry, transportKind);
+        if (normalizedEntry !== null) {
+            plugins[pluginId] = normalizedEntry;
+        }
+    }
+    return {
+        enabled: /** @type {boolean} */ (record.enabled),
+        plugins,
+        shell: normalizeWorkspaceStateEntry(record.shell, transportKind),
+        vaultEpoch: /** @type {number} */ (record.vaultEpoch),
+        vaultId: /** @type {string | null} */ (record.vaultId ?? null),
+    };
+}
+
+/**
+ * Computes the normalized `active` boolean for a plugin descriptor.
+ * @param {Record<string, unknown>} record Raw descriptor record.
+ * @param {boolean} enabled Effective plugin enablement state.
+ * @param {string} wasmMode Normalized WASM execution mode.
+ * @returns {boolean}
+ */
+function resolveNormalizedPluginActive(record, enabled, wasmMode) {
+    if (typeof record.active === "boolean") {
+        return record.active;
+    }
+    return (
+        enabled &&
+        record.status !== "disabled" &&
+        record.status !== "disabled_by_external_policy" &&
+        record.status !== "disabled_by_wasm" &&
+        !(record.status === "pending_wasm_approval" && wasmMode === "required")
+    );
+}
+
+/**
+ * Resolves the normalized `wasmMode` token for a plugin descriptor.
+ * @param {Record<string, unknown>} record Raw descriptor record.
+ * @returns {string}
+ */
+function resolveNormalizedWasmMode(record) {
+    if (
+        record.wasmMode === "optional" ||
+        record.wasmMode === "required" ||
+        record.wasmMode === "none"
+    ) {
+        return record.wasmMode;
+    }
+    return record.wasmDeclared ? "optional" : "none";
+}

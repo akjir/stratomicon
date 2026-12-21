@@ -5,6 +5,12 @@
  * Hover-reveal block reorder handle builder and pointer-based vertical drag controller.
  */
 
+import {
+    applyEdgeAutoScroll,
+    capturePointerSafely,
+    releasePointerCaptureSafely,
+} from "./pointer_drag_utils.js";
+
 const AUTO_SCROLL_EDGE_PX = 48;
 const AUTO_SCROLL_STEP_PX = 14;
 const DRAG_ACTIVATION_THRESHOLD_PX = 4;
@@ -140,7 +146,7 @@ export function createBlockDragController(options) {
         if (activeSession === null || !Number.isFinite(pointerY)) {
             return;
         }
-        applyEdgeAutoScroll(scrollContainer, pointerY);
+        applyEdgeAutoScroll(scrollContainer, pointerY, AUTO_SCROLL_EDGE_PX, AUTO_SCROLL_STEP_PX);
         const scrollDelta = readScrollTop(scrollContainer) - activeSession.startScrollTop;
         const offsetY = pointerY - activeSession.startPointerY + scrollDelta;
         if (activeSession.cardElement.style) {
@@ -372,38 +378,6 @@ export function resolveBlockDropTarget(cardMetrics, sourceIndex, pointerY) {
 }
 
 /**
- * Scrolls `scrollContainer` slightly when the pointer drags close to its top or bottom viewport edges.
- * @param {HTMLElement | null} scrollContainer Scrollable workspace container.
- * @param {number} pointerY Active pointer viewport Y coordinate.
- */
-function applyEdgeAutoScroll(scrollContainer, pointerY) {
-    if (
-        scrollContainer === null ||
-        typeof scrollContainer.getBoundingClientRect !== "function" ||
-        !Number.isFinite(scrollContainer.scrollTop)
-    ) {
-        return;
-    }
-    const bounds = scrollContainer.getBoundingClientRect();
-    if (!Number.isFinite(bounds?.top) || !Number.isFinite(bounds?.bottom)) {
-        return;
-    }
-    if (pointerY < bounds.top + AUTO_SCROLL_EDGE_PX) {
-        scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - AUTO_SCROLL_STEP_PX);
-    } else if (pointerY > bounds.bottom - AUTO_SCROLL_EDGE_PX) {
-        const maxScrollTop =
-            Number.isFinite(scrollContainer.scrollHeight) &&
-            Number.isFinite(scrollContainer.clientHeight)
-                ? Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight)
-                : Number.POSITIVE_INFINITY;
-        scrollContainer.scrollTop = Math.min(
-            maxScrollTop,
-            scrollContainer.scrollTop + AUTO_SCROLL_STEP_PX
-        );
-    }
-}
-
-/**
  * Builds a crisp six-dot grip SVG icon without any text nodes or HTML string interpolation.
  * @param {Document} documentObject DOM document factory.
  * @returns {Element}
@@ -428,26 +402,6 @@ function buildGripIconSvg(documentObject) {
         svgElement.appendChild(dotElement);
     }
     return svgElement;
-}
-
-/**
- * Captures the active pointer on `targetElement` when the host engine supports pointer capture.
- * @param {HTMLElement | null} targetElement Handle element initiating the drag.
- * @param {number | null} pointerId Active pointer identifier.
- */
-function capturePointerSafely(targetElement, pointerId) {
-    if (
-        targetElement === null ||
-        pointerId === null ||
-        typeof targetElement.setPointerCapture !== "function"
-    ) {
-        return;
-    }
-    try {
-        targetElement.setPointerCapture(pointerId);
-    } catch {
-        // Synthetic or detached elements may reject pointer capture; document listeners remain active.
-    }
 }
 
 /**
@@ -494,24 +448,4 @@ function readScrollTop(scrollContainer) {
     return scrollContainer !== null && Number.isFinite(scrollContainer.scrollTop)
         ? scrollContainer.scrollTop
         : 0;
-}
-
-/**
- * Releases a previously captured pointer safely on drag end or cancellation.
- * @param {HTMLElement | null} targetElement Handle element that captured the pointer.
- * @param {number | null} pointerId Active pointer identifier.
- */
-function releasePointerCaptureSafely(targetElement, pointerId) {
-    if (
-        targetElement === null ||
-        pointerId === null ||
-        typeof targetElement.releasePointerCapture !== "function"
-    ) {
-        return;
-    }
-    try {
-        targetElement.releasePointerCapture(pointerId);
-    } catch {
-        // Ignore if pointer capture was already released by the browser.
-    }
 }

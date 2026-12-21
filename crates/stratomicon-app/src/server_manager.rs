@@ -7,19 +7,22 @@
 //! all lifecycle operations cleanly report mobile unavailability.
 
 use std::net::SocketAddr;
-#[cfg(not(target_os = "android"))]
-use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "android"))]
+use std::thread;
 #[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
 use stratomicon_core::CoreApi;
 #[cfg(not(target_os = "android"))]
 use stratomicon_server::{
-    api_token_from_env, spawn_http_server, validate_auth_token, RunningServerHandle, ServerState,
+    api_token_from_env, parse_loopback_bind_address, spawn_http_server, validate_auth_token,
+    RunningServerHandle, ServerState,
 };
 #[cfg(not(target_os = "android"))]
-use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
+use tokio::runtime::{
+    Builder as TokioRuntimeBuilder, Handle as TokioHandle, Runtime as TokioRuntime,
+};
 
 use crate::error::IpcError;
 
@@ -74,7 +77,7 @@ impl EmbeddedServerManager {
     /// # Errors
     ///
     /// Returns [`IpcError::ServerUnavailableOnMobile`] on Android,
-    /// [`IpcError::InvalidServerBindAddress`] for malformed bind addresses, or
+    /// [`IpcError::InvalidServerBindAddress`] for malformed, non-loopback, or port-0 addresses, or
     /// [`IpcError::ServerStartFailed`] when socket binding fails.
     pub fn start(
         &mut self,
@@ -98,8 +101,9 @@ impl EmbeddedServerManager {
     ///
     /// # Errors
     ///
-    /// Returns [`IpcError::InvalidServerBindAddress`] for malformed or unsupported bind addresses,
-    /// or [`IpcError::ServerStartFailed`] when the bearer token is invalid or socket binding fails.
+    /// Returns [`IpcError::InvalidServerBindAddress`] for malformed, non-loopback, or port-0
+    /// bind addresses, or [`IpcError::ServerStartFailed`] when the bearer token is invalid or
+    /// socket binding fails.
     #[cfg(not(target_os = "android"))]
     pub(crate) fn start_with_token(
         &mut self,
@@ -110,7 +114,8 @@ impl EmbeddedServerManager {
         if let Some(existing) = self.listen_address() {
             return Ok(existing);
         }
-        let bind_address = resolve_bind_address(raw_bind_address)?;
+        let bind_address = parse_loopback_bind_address(raw_bind_address)
+            .map_err(|_| IpcError::InvalidServerBindAddress)?;
         let auth_token = match raw_auth_token {
             Some(token) => {
                 Some(validate_auth_token(token).map_err(|_| IpcError::ServerStartFailed)?)
@@ -142,7 +147,7 @@ impl EmbeddedServerManager {
         {
             if let Some(handle) = self.handle.take() {
                 if let Some(runtime) = self.runtime.as_ref() {
-                    runtime.block_on(handle.stop());
+                    stop_running_handle_safely(runtime, handle);
                 }
             }
             Ok(())
@@ -178,63 +183,80 @@ impl Default for EmbeddedServerManager {
 
 impl Drop for EmbeddedServerManager {
     fn drop(&mut self) {
-        let _ = self.stop();
         #[cfg(not(target_os = "android"))]
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(SERVER_RUNTIME_SHUTDOWN_TIMEOUT);
+        {
+            let handle = self.handle.take();
+            let runtime = self.runtime.take();
+            if handle.is_none() && runtime.is_none() {
+                return;
+            }
+            if TokioHandle::try_current().is_ok() {
+                let worker = thread::Builder::new()
+                    .name("stratomicon-server-drop".to_owned())
+                    .spawn(move || shutdown_embedded_server(handle, runtime));
+                if let Ok(join_handle) = worker {
+                    let _ = join_handle.join();
+                }
+            } else {
+                shutdown_embedded_server(handle, runtime);
+            }
         }
     }
 }
 
-/// Parses an IP:port socket address or resolves `localhost:<port>` to a loopback address.
+/// Stops an optional [`RunningServerHandle`] and shuts down the embedded Tokio runtime cleanly.
 #[cfg(not(target_os = "android"))]
-fn resolve_bind_address(raw_bind_address: &str) -> Result<SocketAddr, IpcError> {
-    let trimmed = raw_bind_address.trim();
-    if trimmed.is_empty() {
-        return Err(IpcError::InvalidServerBindAddress);
+fn shutdown_embedded_server(handle: Option<RunningServerHandle>, runtime: Option<TokioRuntime>) {
+    if let (Some(running), Some(active_runtime)) = (handle, runtime.as_ref()) {
+        active_runtime.block_on(running.stop());
     }
-    if let Ok(parsed) = trimmed.parse::<SocketAddr>() {
-        return Ok(parsed);
+    if let Some(active_runtime) = runtime {
+        active_runtime.shutdown_timeout(SERVER_RUNTIME_SHUTDOWN_TIMEOUT);
     }
-    let Some((host, port_text)) = trimmed.rsplit_once(':') else {
-        return Err(IpcError::InvalidServerBindAddress);
-    };
-    if !host.eq_ignore_ascii_case("localhost") {
-        return Err(IpcError::InvalidServerBindAddress);
-    }
-    let port = port_text
-        .parse::<u16>()
-        .map_err(|_| IpcError::InvalidServerBindAddress)?;
-    let mut resolved = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| IpcError::InvalidServerBindAddress)?;
-    let first = resolved.next();
-    if let Some(first_address) = first {
-        if first_address.is_ipv4() {
-            return Ok(first_address);
+}
+
+/// Stops a running embedded server handle without panicking when called inside an active Tokio runtime.
+#[cfg(not(target_os = "android"))]
+fn stop_running_handle_safely(runtime: &TokioRuntime, handle: RunningServerHandle) {
+    if TokioHandle::try_current().is_ok() {
+        let runtime_handle = runtime.handle().clone();
+        let worker = thread::Builder::new()
+            .name("stratomicon-server-stop".to_owned())
+            .spawn(move || runtime_handle.block_on(handle.stop()));
+        if let Ok(join_handle) = worker {
+            let _ = join_handle.join();
         }
-        return Ok(resolved.find(SocketAddr::is_ipv4).unwrap_or(first_address));
+    } else {
+        runtime.block_on(handle.stop());
     }
-    Err(IpcError::InvalidServerBindAddress)
 }
 
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use std::net::{TcpListener, TcpStream};
     use std::time::Instant;
 
     use stratomicon_core::RuntimeMode;
 
     use super::*;
 
+    fn reserve_loopback_port() -> std::io::Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        Ok(listener.local_addr()?.port())
+    }
+
     #[test]
     fn embedded_server_stop_returns_promptly_with_active_sse_client() {
         let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
         let mut manager = EmbeddedServerManager::new();
+        let bind_address = format!(
+            "127.0.0.1:{}",
+            reserve_loopback_port().expect("reserve loopback port")
+        );
         let listen = manager
-            .start(core, "127.0.0.1:0")
-            .expect("embedded server must bind ephemeral port");
+            .start(core, &bind_address)
+            .expect("embedded server must bind loopback port");
 
         let mut stream = TcpStream::connect(listen).expect("connect to SSE endpoint");
         stream
@@ -271,43 +293,58 @@ mod tests {
     }
 
     #[test]
-    fn embedded_server_resolves_localhost_bind_address_and_rejects_invalid_hosts() {
+    fn embedded_server_enforces_loopback_only_and_rejects_port_zero_and_non_loopback() {
         let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
         let mut manager = EmbeddedServerManager::new();
+        let localhost_address = format!(
+            "localhost:{}",
+            reserve_loopback_port().expect("reserve localhost port")
+        );
         let listen = manager
-            .start(Arc::clone(&core), "localhost:0")
-            .expect("embedded server must resolve localhost:0");
+            .start(Arc::clone(&core), &localhost_address)
+            .expect("embedded server must resolve localhost:<nonzero>");
         assert!(
             listen.ip().is_loopback(),
             "resolved localhost must be loopback: {listen}"
         );
         manager.stop().expect("stop localhost server");
 
-        assert!(matches!(
-            manager.start(Arc::clone(&core), "example.com:3847"),
-            Err(IpcError::InvalidServerBindAddress)
-        ));
-        assert!(matches!(
-            manager.start(Arc::clone(&core), "localhost:notaport"),
-            Err(IpcError::InvalidServerBindAddress)
-        ));
-        assert!(matches!(
-            manager.start(core, "   "),
-            Err(IpcError::InvalidServerBindAddress)
-        ));
+        for rejected in [
+            "127.0.0.1:0",
+            "localhost:0",
+            "[::1]:0",
+            "0.0.0.0:3847",
+            "192.168.1.10:3847",
+            "[::]:3847",
+            "example.com:3847",
+            "localhost:notaport",
+            "   ",
+        ] {
+            assert!(
+                matches!(
+                    manager.start(Arc::clone(&core), rejected),
+                    Err(IpcError::InvalidServerBindAddress)
+                ),
+                "embedded server must reject `{rejected}` with InvalidServerBindAddress"
+            );
+        }
     }
 
     #[test]
     fn embedded_server_enforces_configured_bearer_token() {
         let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
         let mut manager = EmbeddedServerManager::new();
+        let bind_address = format!(
+            "127.0.0.1:{}",
+            reserve_loopback_port().expect("reserve bearer test port")
+        );
         assert!(matches!(
-            manager.start_with_token(Arc::clone(&core), "127.0.0.1:0", Some("bad token")),
+            manager.start_with_token(Arc::clone(&core), &bind_address, Some("bad token")),
             Err(IpcError::ServerStartFailed)
         ));
 
         let listen = manager
-            .start_with_token(core, "127.0.0.1:0", Some("embedded-secret-token"))
+            .start_with_token(core, &bind_address, Some("embedded-secret-token"))
             .expect("embedded server must start with valid bearer token");
 
         let unauthorized =
@@ -333,6 +370,29 @@ mod tests {
         );
 
         manager.stop().expect("stop authenticated server");
+    }
+
+    #[tokio::test]
+    async fn dropping_embedded_server_inside_tokio_runtime_does_not_panic() {
+        let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let bind_address = format!(
+            "127.0.0.1:{}",
+            reserve_loopback_port().expect("reserve tokio drop port")
+        );
+        let mut manager = EmbeddedServerManager::new();
+        let listen = tokio::task::spawn_blocking(move || {
+            let address = manager
+                .start(core, &bind_address)
+                .expect("start embedded server");
+            (manager, address)
+        })
+        .await
+        .expect("spawn_blocking startup");
+
+        let (running_manager, address) = listen;
+        assert_eq!(running_manager.listen_address(), Some(address));
+        // Dropping inside the active Tokio runtime must offload shutdown cleanly without panicking.
+        drop(running_manager);
     }
 
     fn send_http_get(

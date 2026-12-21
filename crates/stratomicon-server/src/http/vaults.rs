@@ -3,7 +3,6 @@
 
 //! Vault registry, lifecycle, runtime status, and server status HTTP routes.
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,6 +11,8 @@ use serde::Deserialize;
 
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
+
+use super::middleware::{self, BoundedJson, BoundedOptionalJson};
 
 /// Request wrapper for `POST /api/vaults/create`.
 #[derive(Deserialize)]
@@ -83,16 +84,15 @@ pub(super) fn router() -> Router<ServerState> {
 /// Handles `POST /api/vault/close`.
 async fn handle_close_vault(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let status = run_blocking(move || state.close_vault()).await?;
-    super::log_debug("transport", "Handled POST /api/vault/close.");
+    middleware::log_debug("transport", "Handled POST /api/vault/close.");
     Ok(Json(status).into_response())
 }
 
 /// Handles `POST /api/vaults/create`.
 async fn handle_create_vault(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<CreateVaultBody>,
 ) -> Result<Response, ServerError> {
-    let payload: CreateVaultBody = super::parse_json_body(&body)?;
     let result = run_blocking(move || {
         state.create_vault(
             &payload.parent_path,
@@ -101,7 +101,7 @@ async fn handle_create_vault(
         )
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/vaults/create.");
+    middleware::log_debug("transport", "Handled POST /api/vaults/create.");
     Ok(Json(result).into_response())
 }
 
@@ -110,7 +110,7 @@ async fn handle_get_runtime_status(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let status = run_blocking(move || state.get_runtime_status()).await?;
-    super::log_debug("transport", "Handled GET /api/runtime/status.");
+    middleware::log_debug("transport", "Handled GET /api/runtime/status.");
     Ok(Json(status).into_response())
 }
 
@@ -119,35 +119,33 @@ async fn handle_get_server_status(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let status = run_blocking(move || state.get_server_status()).await?;
-    super::log_debug("transport", "Handled GET /api/server/status.");
+    middleware::log_debug("transport", "Handled GET /api/server/status.");
     Ok(Json(status).into_response())
 }
 
 /// Handles `GET /api/vaults`.
 async fn handle_list_vaults(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let registry = run_blocking(move || Ok(state.core().list_vaults()?)).await?;
-    super::log_debug("transport", "Handled GET /api/vaults.");
+    middleware::log_debug("transport", "Handled GET /api/vaults.");
     Ok(Json(registry).into_response())
 }
 
 /// Handles `POST /api/vaults/move`.
 async fn handle_move_vault(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<MoveVaultBody>,
 ) -> Result<Response, ServerError> {
-    let payload: MoveVaultBody = super::parse_json_body(&body)?;
     let result =
         run_blocking(move || state.move_vault(&payload.vault_id, &payload.new_parent_path)).await?;
-    super::log_debug("transport", "Handled POST /api/vaults/move.");
+    middleware::log_debug("transport", "Handled POST /api/vaults/move.");
     Ok(Json(result).into_response())
 }
 
 /// Handles `POST /api/vault/open`.
 async fn handle_open_vault(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedOptionalJson(payload): BoundedOptionalJson<OpenVaultBody>,
 ) -> Result<Response, ServerError> {
-    let payload: OpenVaultBody = super::parse_optional_json_body(&body)?;
     let snapshot = run_blocking(move || {
         if payload.must_exist.unwrap_or(false) {
             let explicit = payload.raw_path.as_deref().ok_or(ServerError::BadRequest {
@@ -163,40 +161,37 @@ async fn handle_open_vault(
         }
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/vault/open.");
+    middleware::log_debug("transport", "Handled POST /api/vault/open.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `POST /api/vaults/remove`.
 async fn handle_remove_vault(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<VaultIdOnlyBody>,
 ) -> Result<Response, ServerError> {
-    let payload: VaultIdOnlyBody = super::parse_json_body(&body)?;
     let registry =
         run_blocking(move || Ok(state.core().remove_vault_from_list(&payload.vault_id)?)).await?;
-    super::log_debug("transport", "Handled POST /api/vaults/remove.");
+    middleware::log_debug("transport", "Handled POST /api/vaults/remove.");
     Ok(Json(registry).into_response())
 }
 
 /// Handles `POST /api/vaults/rename`.
 async fn handle_rename_vault(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<RenameVaultBody>,
 ) -> Result<Response, ServerError> {
-    let payload: RenameVaultBody = super::parse_json_body(&body)?;
     let result =
         run_blocking(move || state.rename_vault(&payload.vault_id, &payload.new_name)).await?;
-    super::log_debug("transport", "Handled POST /api/vaults/rename.");
+    middleware::log_debug("transport", "Handled POST /api/vaults/rename.");
     Ok(Json(result).into_response())
 }
 
 /// Handles `POST /api/vaults/reveal`, validating vault existence before returning 501.
 async fn handle_reveal_vault(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<VaultIdOnlyBody>,
 ) -> Result<Response, ServerError> {
-    let payload: VaultIdOnlyBody = super::parse_json_body(&body)?;
     let _ = run_blocking(move || {
         Ok(state
             .core()
@@ -217,17 +212,16 @@ async fn handle_server_control_unavailable() -> Result<Response, ServerError> {
 /// Handles `POST /api/runtime/vault-path`.
 async fn handle_set_vault_path(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<SetVaultPathBody>,
 ) -> Result<Response, ServerError> {
-    let payload: SetVaultPathBody = super::parse_json_body(&body)?;
     let status = run_blocking(move || state.set_vault_path(&payload.raw_path)).await?;
-    super::log_debug("transport", "Handled POST /api/runtime/vault-path.");
+    middleware::log_debug("transport", "Handled POST /api/runtime/vault-path.");
     Ok(Json(status).into_response())
 }
 
 /// Handles `POST /api/runtime/trim-memory`.
 async fn handle_trim_memory(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let report = run_blocking(move || Ok(state.core().trim_memory()?)).await?;
-    super::log_debug("transport", "Handled POST /api/runtime/trim-memory.");
+    middleware::log_debug("transport", "Handled POST /api/runtime/trim-memory.");
     Ok(Json(report).into_response())
 }

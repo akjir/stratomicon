@@ -7,6 +7,8 @@
 //! under a short [`AppState`] lock before releasing the lock and executing OS filesystem, Trash,
 //! watcher, or process operations on Tauri's blocking worker pool.
 
+use std::sync::atomic::AtomicBool;
+
 use stratomicon_core::PluginPermission;
 use tauri::{AppHandle, State};
 
@@ -20,24 +22,19 @@ use crate::dto::{
 use crate::ipc::{AppState, IpcError};
 use crate::system_fs;
 
-/// Handles the `plugin_system_fs_cancel_job` IPC command (`system_fs:read`).
+/// Handles the `plugin_system_fs_cancel_job` IPC command (requires any active `system_fs:*` permission).
 #[tauri::command]
 pub(crate) async fn plugin_system_fs_cancel_job(
     plugin_id: String,
     job_id: String,
     state: State<'_, AppState>,
 ) -> Result<bool, IpcError> {
-    let app_state = state.inner().clone();
-    let cancelled = tauri::async_runtime::spawn_blocking(move || {
-        app_state.plugin_system_fs_cancel_job(&plugin_id, &job_id)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs_state(
+        state.inner(),
         "Handled plugin_system_fs_cancel_job IPC request.",
-    );
-    Ok(cancelled)
+        move |app_state| app_state.plugin_system_fs_cancel_job(&plugin_id, &job_id),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_compress_entries` IPC command (`system_fs:write`).
@@ -49,28 +46,24 @@ pub(crate) async fn plugin_system_fs_compress_entries(
     options: Option<SystemFsCompressOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    let app_state = state.inner().clone();
     let compress_options = options.unwrap_or_default();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
-        let runtime = app_state.system_fs_runtime();
-        let lease = runtime.register_job(compress_options.job_id.as_deref())?;
-        system_fs::compress_entries(
-            &paths,
-            &target_archive_path,
-            &compress_options,
-            lease.cancel_flag(),
-        )
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    let job_id = compress_options.job_id.clone();
+    run_system_fs_job(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
+        job_id,
         "Handled plugin_system_fs_compress_entries IPC request.",
-    );
-    Ok(result)
+        move |cancel_flag| {
+            system_fs::compress_entries(
+                &paths,
+                &target_archive_path,
+                &compress_options,
+                cancel_flag,
+            )
+        },
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_copy_entries` IPC command (`system_fs:write`).
@@ -82,28 +75,19 @@ pub(crate) async fn plugin_system_fs_copy_entries(
     options: Option<SystemFsTransferOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
-    let app_state = state.inner().clone();
     let transfer_options = options.unwrap_or_default();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
-        let runtime = app_state.system_fs_runtime();
-        let lease = runtime.register_job(transfer_options.job_id.as_deref())?;
-        system_fs::copy_entries(
-            &source_paths,
-            &target_dir,
-            &transfer_options,
-            lease.cancel_flag(),
-        )
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    let job_id = transfer_options.job_id.clone();
+    run_system_fs_job(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
+        job_id,
         "Handled plugin_system_fs_copy_entries IPC request.",
-    );
-    Ok(result)
+        move |cancel_flag| {
+            system_fs::copy_entries(&source_paths, &target_dir, &transfer_options, cancel_flag)
+        },
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_create_directory` IPC command (`system_fs:write`).
@@ -114,20 +98,14 @@ pub(crate) async fn plugin_system_fs_create_directory(
     name: String,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    let app_state = state.inner().clone();
-    let created = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
-        system_fs::create_directory(&parent_path, &name)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
         "Handled plugin_system_fs_create_directory IPC request.",
-    );
-    Ok(created)
+        move || system_fs::create_directory(&parent_path, &name),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_create_file` IPC command (`system_fs:write`).
@@ -138,20 +116,14 @@ pub(crate) async fn plugin_system_fs_create_file(
     name: String,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    let app_state = state.inner().clone();
-    let created = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
-        system_fs::create_file(&parent_path, &name)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
         "Handled plugin_system_fs_create_file IPC request.",
-    );
-    Ok(created)
+        move || system_fs::create_file(&parent_path, &name),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_delete_permanently` IPC command (`system_fs:write`).
@@ -162,23 +134,16 @@ pub(crate) async fn plugin_system_fs_delete_permanently(
     options: Option<SystemFsDeleteOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let app_state = state.inner().clone();
-    let delete_options = options.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
-        let runtime = app_state.system_fs_runtime();
-        let lease = runtime.register_job(delete_options.job_id.as_deref())?;
-        system_fs::delete_permanently(&paths, lease.cancel_flag())
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    let job_id = options.and_then(|delete_options| delete_options.job_id);
+    run_system_fs_job(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
+        job_id,
         "Handled plugin_system_fs_delete_permanently IPC request.",
-    );
-    Ok(())
+        move |cancel_flag| system_fs::delete_permanently(&paths, cancel_flag),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_empty_trash` IPC command (`system_fs:trash`).
@@ -187,20 +152,14 @@ pub(crate) async fn plugin_system_fs_empty_trash(
     plugin_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsTrash)?;
-        system_fs::empty_trash()
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsTrash,
         "Handled plugin_system_fs_empty_trash IPC request.",
-    );
-    Ok(())
+        system_fs::empty_trash,
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_get_capabilities` IPC command without throwing on unapproved permissions.
@@ -209,17 +168,12 @@ pub(crate) async fn plugin_system_fs_get_capabilities(
     plugin_id: String,
     state: State<'_, AppState>,
 ) -> Result<SystemFsCapabilitiesDto, IpcError> {
-    let app_state = state.inner().clone();
-    let capabilities = tauri::async_runtime::spawn_blocking(move || {
-        app_state.plugin_system_fs_capabilities(&plugin_id)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs_state(
+        state.inner(),
         "Handled plugin_system_fs_get_capabilities IPC request.",
-    );
-    Ok(capabilities)
+        move |app_state| app_state.plugin_system_fs_capabilities(&plugin_id),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_list_directory` IPC command (`system_fs:read`).
@@ -230,21 +184,15 @@ pub(crate) async fn plugin_system_fs_list_directory(
     options: Option<SystemFsListOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<SystemDirListingDto, IpcError> {
-    let app_state = state.inner().clone();
     let include_hidden = options.is_some_and(|list_options| list_options.include_hidden);
-    let listing = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsRead)?;
-        system_fs::list_directory(&path, include_hidden)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsRead,
         "Handled plugin_system_fs_list_directory IPC request.",
-    );
-    Ok(listing)
+        move || system_fs::list_directory(&path, include_hidden),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_list_open_with_apps` IPC command (`os:launch`).
@@ -254,20 +202,14 @@ pub(crate) async fn plugin_system_fs_list_open_with_apps(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemAppInfoDto>, IpcError> {
-    let app_state = state.inner().clone();
-    let apps = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::OsLaunch)?;
-        system_fs::list_open_with_apps(&path)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::OsLaunch,
         "Handled plugin_system_fs_list_open_with_apps IPC request.",
-    );
-    Ok(apps)
+        move || system_fs::list_open_with_apps(&path),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_list_places` IPC command (`system_fs:read`).
@@ -276,20 +218,23 @@ pub(crate) async fn plugin_system_fs_list_places(
     plugin_id: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemPlaceEntryDto>, IpcError> {
-    let app_state = state.inner().clone();
-    let places = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsRead)?;
-        system_fs::list_places()
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsRead,
         "Handled plugin_system_fs_list_places IPC request.",
-    );
-    Ok(places)
+        || {
+            #[cfg(not(target_os = "android"))]
+            {
+                Ok(system_fs::list_places())
+            }
+            #[cfg(target_os = "android")]
+            {
+                system_fs::list_places()
+            }
+        },
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_list_recents` IPC command (`system_fs:read`).
@@ -299,21 +244,24 @@ pub(crate) async fn plugin_system_fs_list_recents(
     options: Option<SystemFsRecentsOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemFsEntryDto>, IpcError> {
-    let app_state = state.inner().clone();
     let limit = options.and_then(|recents_options| recents_options.limit);
-    let recents = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsRead)?;
-        system_fs::list_recents(limit)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsRead,
         "Handled plugin_system_fs_list_recents IPC request.",
-    );
-    Ok(recents)
+        move || {
+            #[cfg(not(target_os = "android"))]
+            {
+                Ok(system_fs::list_recents(limit))
+            }
+            #[cfg(target_os = "android")]
+            {
+                system_fs::list_recents(limit)
+            }
+        },
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_list_trash` IPC command (`system_fs:trash`).
@@ -322,20 +270,14 @@ pub(crate) async fn plugin_system_fs_list_trash(
     plugin_id: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemTrashEntryDto>, IpcError> {
-    let app_state = state.inner().clone();
-    let entries = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsTrash)?;
-        system_fs::list_trash()
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsTrash,
         "Handled plugin_system_fs_list_trash IPC request.",
-    );
-    Ok(entries)
+        system_fs::list_trash,
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_move_entries` IPC command (`system_fs:write`).
@@ -347,28 +289,19 @@ pub(crate) async fn plugin_system_fs_move_entries(
     options: Option<SystemFsTransferOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
-    let app_state = state.inner().clone();
     let transfer_options = options.unwrap_or_default();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
-        let runtime = app_state.system_fs_runtime();
-        let lease = runtime.register_job(transfer_options.job_id.as_deref())?;
-        system_fs::move_entries(
-            &source_paths,
-            &target_dir,
-            &transfer_options,
-            lease.cancel_flag(),
-        )
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    let job_id = transfer_options.job_id.clone();
+    run_system_fs_job(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
+        job_id,
         "Handled plugin_system_fs_move_entries IPC request.",
-    );
-    Ok(result)
+        move |cancel_flag| {
+            system_fs::move_entries(&source_paths, &target_dir, &transfer_options, cancel_flag)
+        },
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_open_terminal` IPC command (`os:launch`).
@@ -378,20 +311,14 @@ pub(crate) async fn plugin_system_fs_open_terminal(
     directory_path: String,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::OsLaunch)?;
-        system_fs::open_terminal(&directory_path)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::OsLaunch,
         "Handled plugin_system_fs_open_terminal IPC request.",
-    );
-    Ok(())
+        move || system_fs::open_terminal(&directory_path),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_open_with_app` IPC command (`os:launch`).
@@ -403,20 +330,14 @@ pub(crate) async fn plugin_system_fs_open_with_app(
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::OsLaunch)?;
-        system_fs::open_with_app(&path, app_id.as_deref(), &app_handle)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::OsLaunch,
         "Handled plugin_system_fs_open_with_app IPC request.",
-    );
-    Ok(())
+        move || system_fs::open_with_app(&path, app_id.as_deref(), &app_handle),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_rename_entry` IPC command (`system_fs:write`).
@@ -427,20 +348,14 @@ pub(crate) async fn plugin_system_fs_rename_entry(
     new_name: String,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    let app_state = state.inner().clone();
-    let renamed = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
-        system_fs::rename_entry(&path, &new_name)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
         "Handled plugin_system_fs_rename_entry IPC request.",
-    );
-    Ok(renamed)
+        move || system_fs::rename_entry(&path, &new_name),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_restore_trash_entries` IPC command (`system_fs:trash`).
@@ -450,20 +365,14 @@ pub(crate) async fn plugin_system_fs_restore_trash_entries(
     ids: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsTrash)?;
-        system_fs::restore_trash_entries(&ids)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsTrash,
         "Handled plugin_system_fs_restore_trash_entries IPC request.",
-    );
-    Ok(())
+        move || system_fs::restore_trash_entries(&ids),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_search_directory` IPC command (`system_fs:read`).
@@ -474,23 +383,17 @@ pub(crate) async fn plugin_system_fs_search_directory(
     options: Option<SystemFsSearchOptionsDto>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SystemFsEntryDto>, IpcError> {
-    let app_state = state.inner().clone();
     let search_options = options.unwrap_or_default();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsRead)?;
-        let runtime = app_state.system_fs_runtime();
-        let lease = runtime.register_job(search_options.job_id.as_deref())?;
-        system_fs::search_directory(&root_path, &search_options, lease.cancel_flag())
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    let job_id = search_options.job_id.clone();
+    run_system_fs_job(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsRead,
+        job_id,
         "Handled plugin_system_fs_search_directory IPC request.",
-    );
-    Ok(result)
+        move |cancel_flag| system_fs::search_directory(&root_path, &search_options, cancel_flag),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_set_executable` IPC command (`system_fs:write`).
@@ -501,20 +404,14 @@ pub(crate) async fn plugin_system_fs_set_executable(
     executable: bool,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    let app_state = state.inner().clone();
-    let updated = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsWrite)?;
-        system_fs::set_executable(&path, executable)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
         "Handled plugin_system_fs_set_executable IPC request.",
-    );
-    Ok(updated)
+        move || system_fs::set_executable(&path, executable),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_stat_path` IPC command (`system_fs:read`).
@@ -524,20 +421,14 @@ pub(crate) async fn plugin_system_fs_stat_path(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<SystemFsEntryDto, IpcError> {
-    let app_state = state.inner().clone();
-    let entry = tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsRead)?;
-        system_fs::stat_path(&path)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsRead,
         "Handled plugin_system_fs_stat_path IPC request.",
-    );
-    Ok(entry)
+        move || system_fs::stat_path(&path),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_trash_entries` IPC command (`system_fs:trash`).
@@ -547,20 +438,14 @@ pub(crate) async fn plugin_system_fs_trash_entries(
     paths: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<(), IpcError> {
-    let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_state
-            .core()
-            .require_plugin_host_permission(&plugin_id, PluginPermission::SystemFsTrash)?;
-        system_fs::trash_entries(&paths)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsTrash,
         "Handled plugin_system_fs_trash_entries IPC request.",
-    );
-    Ok(())
+        move || system_fs::trash_entries(&paths),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_unwatch_directory` IPC command (`system_fs:read`).
@@ -570,17 +455,12 @@ pub(crate) async fn plugin_system_fs_unwatch_directory(
     watch_id: String,
     state: State<'_, AppState>,
 ) -> Result<bool, IpcError> {
-    let app_state = state.inner().clone();
-    let removed = tauri::async_runtime::spawn_blocking(move || {
-        app_state.plugin_system_fs_unwatch_directory(&plugin_id, &watch_id)
-    })
-    .await
-    .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
+    run_system_fs_state(
+        state.inner(),
         "Handled plugin_system_fs_unwatch_directory IPC request.",
-    );
-    Ok(removed)
+        move |app_state| app_state.plugin_system_fs_unwatch_directory(&plugin_id, &watch_id),
+    )
+    .await
 }
 
 /// Handles the `plugin_system_fs_watch_directory` IPC command (`system_fs:read`).
@@ -590,15 +470,81 @@ pub(crate) async fn plugin_system_fs_watch_directory(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<String, IpcError> {
-    let app_state = state.inner().clone();
-    let watch_id = tauri::async_runtime::spawn_blocking(move || {
-        app_state.plugin_system_fs_watch_directory(&plugin_id, &path)
+    run_system_fs_state(
+        state.inner(),
+        "Handled plugin_system_fs_watch_directory IPC request.",
+        move |app_state| app_state.plugin_system_fs_watch_directory(&plugin_id, &path),
+    )
+    .await
+}
+
+/// Verifies `permission` for `plugin_id` and executes a non-cancelable `system_fs` closure off-lock.
+async fn run_system_fs<T, F>(
+    state: &AppState,
+    plugin_id: String,
+    permission: PluginPermission,
+    debug_message: &'static str,
+    operation: F,
+) -> Result<T, IpcError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, IpcError> + Send + 'static,
+{
+    let app_state = state.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        app_state
+            .core()
+            .require_plugin_host_permission(&plugin_id, permission)?;
+        operation()
     })
     .await
     .map_err(|_| IpcError::SystemFsOperationFailed)??;
-    commands::log_debug(
-        "system_fs",
-        "Handled plugin_system_fs_watch_directory IPC request.",
-    );
-    Ok(watch_id)
+    commands::log_debug("system_fs", debug_message);
+    Ok(result)
+}
+
+/// Verifies `permission`, registers a plugin-owned cancelable job lease, and executes `operation`.
+async fn run_system_fs_job<T, F>(
+    state: &AppState,
+    plugin_id: String,
+    permission: PluginPermission,
+    job_id: Option<String>,
+    debug_message: &'static str,
+    operation: F,
+) -> Result<T, IpcError>
+where
+    T: Send + 'static,
+    F: FnOnce(&AtomicBool) -> Result<T, IpcError> + Send + 'static,
+{
+    let app_state = state.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        app_state
+            .core()
+            .require_plugin_host_permission(&plugin_id, permission)?;
+        let runtime = app_state.system_fs_runtime();
+        let lease = runtime.register_job(&plugin_id, job_id.as_deref())?;
+        operation(lease.cancel_flag())
+    })
+    .await
+    .map_err(|_| IpcError::SystemFsOperationFailed)??;
+    commands::log_debug("system_fs", debug_message);
+    Ok(result)
+}
+
+/// Executes an `AppState`-level `system_fs` closure on Tauri's blocking pool.
+async fn run_system_fs_state<T, F>(
+    state: &AppState,
+    debug_message: &'static str,
+    operation: F,
+) -> Result<T, IpcError>
+where
+    T: Send + 'static,
+    F: FnOnce(AppState) -> Result<T, IpcError> + Send + 'static,
+{
+    let app_state = state.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || operation(app_state))
+        .await
+        .map_err(|_| IpcError::SystemFsOperationFailed)??;
+    commands::log_debug("system_fs", debug_message);
+    Ok(result)
 }

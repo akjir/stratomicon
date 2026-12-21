@@ -12,7 +12,7 @@ use serde_json::Value as JsonValue;
 use stratomicon_library::NomUtcTimestamp;
 
 use crate::error::CoreError;
-use crate::storage::fs_util::{read_regular_file_bounded_bytes, write_utf8_atomically};
+use crate::fs_util::{read_regular_file_bounded_bytes, write_utf8_atomically};
 
 use super::types::{
     parse_and_sanitize_envelope, validate_state_payload, StoredWorkspaceStateFile,
@@ -170,16 +170,6 @@ impl WorkspaceStateStore {
             .as_ref()
             .and_then(|envelope| envelope.plugins.get(plugin_id))
             .cloned()
-    }
-
-    /// Updates the attached file path prefix when a standalone vault directory was moved or renamed.
-    pub(crate) fn remap_path_prefix(&mut self, old_prefix: &Path, new_prefix: &Path) {
-        let Some(current_path) = self.file_path.as_deref() else {
-            return;
-        };
-        if let Ok(suffix) = current_path.strip_prefix(old_prefix) {
-            self.file_path = Some(new_prefix.join(suffix));
-        }
     }
 
     /// Applies Shell and per-plugin state updates in a single atomic disk write.
@@ -364,37 +354,39 @@ pub(crate) fn delete_workspace_state_file(path: &Path) -> Result<bool, CoreError
     Ok(true)
 }
 
-/// Applies validated plugin insertions and removals onto `candidate`.
+/// Applies validated plugin removals before insertions onto `candidate` so simultaneous
+/// replacement at [`MAX_WORKSPACE_STATE_PLUGINS`] capacity succeeds cleanly.
 fn apply_plugin_batch_updates(
     candidate: &mut StoredWorkspaceStateFile,
     plugins: &BTreeMap<String, Option<(&WorkspaceStatePayload, usize)>>,
     now_str: &str,
 ) -> Result<(), CoreError> {
     for (plugin_id, update) in plugins {
-        match update {
-            Some((payload, max_bytes)) => {
-                validate_state_payload(payload.version, &payload.data, *max_bytes)?;
-                if !candidate.plugins.contains_key(plugin_id)
-                    && candidate.plugins.len() >= MAX_WORKSPACE_STATE_PLUGINS
-                {
-                    return Err(CoreError::WorkspaceStateTooLarge {
-                        length: candidate.plugins.len() + 1,
-                        max_length: MAX_WORKSPACE_STATE_PLUGINS,
-                    });
-                }
-                candidate.plugins.insert(
-                    plugin_id.clone(),
-                    WorkspaceStateEntry {
-                        data: payload.data.clone(),
-                        updated_utc: Some(now_str.to_owned()),
-                        version: payload.version,
-                    },
-                );
-            }
-            None => {
-                candidate.plugins.remove(plugin_id);
-            }
+        if update.is_none() {
+            candidate.plugins.remove(plugin_id);
         }
+    }
+    for (plugin_id, update) in plugins {
+        let Some((payload, max_bytes)) = update else {
+            continue;
+        };
+        validate_state_payload(payload.version, &payload.data, *max_bytes)?;
+        if !candidate.plugins.contains_key(plugin_id)
+            && candidate.plugins.len() >= MAX_WORKSPACE_STATE_PLUGINS
+        {
+            return Err(CoreError::WorkspaceStateTooLarge {
+                length: candidate.plugins.len() + 1,
+                max_length: MAX_WORKSPACE_STATE_PLUGINS,
+            });
+        }
+        candidate.plugins.insert(
+            plugin_id.clone(),
+            WorkspaceStateEntry {
+                data: payload.data.clone(),
+                updated_utc: Some(now_str.to_owned()),
+                version: payload.version,
+            },
+        );
     }
     Ok(())
 }
@@ -477,5 +469,48 @@ mod tests {
         assert!(corrupt_reload.snapshot(true, 2).shell.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_batch_applies_removals_before_insertions_at_max_plugin_capacity() {
+        let mut store = WorkspaceStateStore::new();
+        assert_eq!(
+            store.attach_vault("8pQr2mK4nV", None, true, &|_| {
+                MAX_EXTERNAL_PLUGIN_STATE_BYTES
+            }),
+            WorkspaceStateLoadOutcome::Empty
+        );
+
+        for index in 0..MAX_WORKSPACE_STATE_PLUGINS {
+            let plugin_id = format!("plug-{index:03}");
+            let _ = store
+                .save_plugin(
+                    &plugin_id,
+                    1,
+                    json!({ "idx": index }),
+                    MAX_EXTERNAL_PLUGIN_STATE_BYTES,
+                )
+                .expect("seed up to MAX_WORKSPACE_STATE_PLUGINS");
+        }
+
+        // Insert a key sorting before the removed key ("aaa-new" < "plug-127").
+        let new_payload = WorkspaceStatePayload {
+            data: json!({ "fresh": true }),
+            version: 1,
+        };
+        let mut batch: BTreeMap<String, Option<(&WorkspaceStatePayload, usize)>> = BTreeMap::new();
+        batch.insert(
+            "aaa-new".to_owned(),
+            Some((&new_payload, MAX_EXTERNAL_PLUGIN_STATE_BYTES)),
+        );
+        batch.insert("plug-127".to_owned(), None);
+        let _ = store
+            .save_batch(None, &batch)
+            .expect("simultaneous removal and insertion at 128 cap must succeed");
+
+        let snapshot = store.snapshot(true, 1);
+        assert_eq!(snapshot.plugins.len(), MAX_WORKSPACE_STATE_PLUGINS);
+        assert!(snapshot.plugins.contains_key("aaa-new"));
+        assert!(!snapshot.plugins.contains_key("plug-127"));
     }
 }

@@ -3,7 +3,6 @@
 
 //! Per-vault disposable workspace and plugin session state HTTP routes.
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -14,6 +13,8 @@ use stratomicon_protocol::WorkspaceStateBatchUpdateDto;
 
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
+
+use super::middleware::BoundedJson;
 
 /// Request wrapper for `POST /api/plugins/workspace-state/clear`.
 #[derive(Deserialize)]
@@ -113,9 +114,8 @@ async fn handle_get_workspace_state(
 /// Handles `POST /api/plugins/workspace-state/clear`.
 async fn handle_plugin_clear_workspace_state(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(parsed): BoundedJson<PluginClearWorkspaceStateBody>,
 ) -> Result<Response, ServerError> {
-    let parsed: PluginClearWorkspaceStateBody = super::parse_json_body(&body)?;
     let response = run_blocking(move || {
         state
             .core()
@@ -129,9 +129,8 @@ async fn handle_plugin_clear_workspace_state(
 /// Handles `POST /api/plugins/workspace-state/get`.
 async fn handle_plugin_get_workspace_state(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(parsed): BoundedJson<PluginGetWorkspaceStateBody>,
 ) -> Result<Response, ServerError> {
-    let parsed: PluginGetWorkspaceStateBody = super::parse_json_body(&body)?;
     let response = run_blocking(move || {
         state
             .core()
@@ -145,9 +144,8 @@ async fn handle_plugin_get_workspace_state(
 /// Handles `POST /api/plugins/workspace-state/save`.
 async fn handle_plugin_save_workspace_state(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(parsed): BoundedJson<PluginSaveWorkspaceStateBody>,
 ) -> Result<Response, ServerError> {
-    let parsed: PluginSaveWorkspaceStateBody = super::parse_json_body(&body)?;
     let response = run_blocking(move || {
         state
             .core()
@@ -166,9 +164,8 @@ async fn handle_plugin_save_workspace_state(
 /// Handles `POST /api/workspace-state/shell`.
 async fn handle_save_shell_workspace_state(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(parsed): BoundedJson<SaveShellWorkspaceStateBody>,
 ) -> Result<Response, ServerError> {
-    let parsed: SaveShellWorkspaceStateBody = super::parse_json_body(&body)?;
     let response = run_blocking(move || {
         state
             .core()
@@ -182,9 +179,8 @@ async fn handle_save_shell_workspace_state(
 /// Handles `POST /api/workspace-state/batch`.
 async fn handle_save_workspace_state_batch(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(parsed): BoundedJson<WorkspaceStateBatchUpdateDto>,
 ) -> Result<Response, ServerError> {
-    let parsed: WorkspaceStateBatchUpdateDto = super::parse_json_body(&body)?;
     let response = run_blocking(move || {
         state
             .core()

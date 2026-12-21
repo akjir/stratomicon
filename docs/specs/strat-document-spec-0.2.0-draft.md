@@ -1,13 +1,13 @@
 # Stratomicon Document and Template Entity Specification (Working Draft)
 
 **Version:** 0.2.0-draft
-**Status:** Working Draft (extends [STRAT-DOC 0.1.0](strat-document-spec-0.1.0.md) delivered by Core plugin `app-base` on top of [NOM Base 1.0.0](nom-base-spec-1.0.0.md), [NOM Sync 1.0.0](nom-sync-spec-1.0.0.md), [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md), and [STRAT-PLUGIN 0.3.0](strat-plugin-spec-0.3.0.md))
+**Status:** Working Draft (extends [STRAT-DOC 0.1.0](strat-document-spec-0.1.0.md) delivered by Core plugin `app-base` on top of [NOM Base 1.0.0](nom-base-spec-1.0.0.md), [NOM Sync 1.0.0](nom-sync-spec-1.0.0.md), [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md), and [STRAT-PLUGIN 0.4.0-draft](strat-plugin-spec-0.4.0-draft.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directives:** `document`, `template`
 
 This working draft extends **Stratomicon Document (`STRAT-DOC 0.1.0`)** with the sixth core Top-Level building block (`code`) for verbatim monospace code snippets with an optional language label and UI copy-to-clipboard action, while preserving backwards compatibility with `doc_spec 0.1.0` and `template_spec 0.1.0`.
 
-`STRAT-DOC` is delivered declaratively as a `STRAT-RULESET 0.5.0` schema file (`plugins/core/app-base/rulesets/document.nom`) and vanilla Web Component UI handlers (`entity_handler` and `block_handler` under `STRAT-PLUGIN 0.3.0`) inside the mandatory Core plugin `app-base`. `stratomicon-core` and `stratomicon-protocol` MUST remain strictly entity-blind and MUST NOT hardcode `document`, `template`, or any concrete building block type so external plugins have full architectural parity.
+`STRAT-DOC` is delivered declaratively as a `STRAT-RULESET 0.5.0` schema file (`plugins/core/app-base/rulesets/document.nom`) and vanilla Web Component UI handlers (`entity_handler` and `block_handler` under `STRAT-PLUGIN 0.4.0-draft`, manifest `plugin_spec 0.3.0`) inside the mandatory Core plugin `app-base`. `stratomicon-core` and `stratomicon-protocol` MUST remain strictly entity-blind and MUST NOT hardcode `document`, `template`, or any concrete building block type so external plugins have full architectural parity.
 
 ## Table of Contents
 
@@ -46,7 +46,7 @@ This working draft extends **Stratomicon Document (`STRAT-DOC 0.1.0`)** with the
 
 ### 1.1 Design Principles
 
-1. **Zero Core Hardcoding:** `document`, `template`, and the six core default blocks are defined strictly via a `STRAT-RULESET 0.5.0` schema file and `STRAT-PLUGIN 0.3.0` UI handlers in `app-base`. The core vault engine knows only `NOM Base 1.0.0` entities, regular files, and folders.
+1. **Zero Core Hardcoding:** `document`, `template`, and the six core default blocks are defined strictly via a `STRAT-RULESET 0.5.0` schema file and `STRAT-PLUGIN 0.4.0-draft` UI handlers in `app-base`. The core vault engine knows only `NOM Base 1.0.0` entities, regular files, and folders.
 2. **Filename-Stem Titles:** Document and template display titles come strictly from the `.nom` filename stem (without `.nom`). Neither `document` nor `template` defines a `title` field. Moving or renaming a file changes its display title without breaking path-independent Base62 IDs or interlinks.
 3. **Open Extensible Containers:** Both `document` and `template` declare `blocks open`, `unknown_blocks preserve`, and `unknown_fields preserve`. Any active external plugin MAY contribute prefixed blocks (`<plugin_id>_*`) and nested sub-blocks into documents and templates.
 4. **Minimal Inline Formatting:** Rich inline syntax stays strictly within the fixed minimal set (`**bold**`, `*italic*`, `` `code` ``, and `[[<node_address>[|<label>]]]`), keeping stored `.nom` text separate from rendered display labels. Verbatim `code` blocks bypass inline display formatting.
@@ -61,7 +61,7 @@ This specification depends normatively on:
 - **[NOM Base 1.0.0](nom-base-spec-1.0.0.md):** `NOM-COMPAT-001`, `NOM-MODEL-001` to `NOM-MODEL-003`, `NOM-LEX-001` to `NOM-LEX-003`, `NOM-GRAM-001`, `NOM-ID-001`, `NOM-ID-002`, `NOM-ADDR-001`, `NOM-TYPE-001`, `NOM-VAL-002`, `NOM-SER-001`, `NOM-SER-002`, and `NOM-EXT-001`.
 - **[NOM Sync 1.0.0](nom-sync-spec-1.0.0.md):** `NOM-SYNC-003`, `NOM-SYNC-005`, `NOM-SYNC-007`, and `NOM-SYNC-008`.
 - **[STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md):** `STRAT-RULESET-003` to `STRAT-RULESET-016`.
-- **[STRAT-PLUGIN 0.3.0](strat-plugin-spec-0.3.0.md):** `STRAT-PLUGIN-004`, `STRAT-PLUGIN-005`, `STRAT-PLUGIN-014`, `STRAT-PLUGIN-016`, and `STRAT-PLUGIN-019`.
+- **[STRAT-PLUGIN 0.4.0-draft](strat-plugin-spec-0.4.0-draft.md):** `STRAT-PLUGIN-004`, `STRAT-PLUGIN-005`, `STRAT-PLUGIN-014`, `STRAT-PLUGIN-016`, and `STRAT-PLUGIN-019`.
 
 Cohesive normative rules carry chapter-independent identifiers of the form `STRAT-DOC-*`, indexed in [Appendix A](#appendix-a-normative-rule-id-index-strat-doc-trace-001).
 
@@ -70,7 +70,7 @@ Cohesive normative rules carry chapter-independent identifiers of the form `STRA
 | Role | Responsibility | Required Normative Sections |
 | :--- | :--- | :--- |
 | **Core Schema Provider (`app-base` Ruleset)** | Ship a valid `STRAT-RULESET 0.5.0` schema (`namespace core`) defining `document`, `template`, and the six core blocks. | Sections 1.2, 2, 3, 4.1, 5.3 |
-| **Document / Template Authoring UI (`app-base` UI)** | Render and edit `document`, `template`, and core blocks via `STRAT-PLUGIN 0.3.0` handlers, instantiate templates client-side, preserve unknown members losslessly, and fall back to generic `ActiveSchema` UI for plugin types without custom handlers. | Sections 1.2, 2, 3, 4, 5.1, 5.3 |
+| **Document / Template Authoring UI (`app-base` UI)** | Render and edit `document`, `template`, and core blocks via `STRAT-PLUGIN 0.4.0-draft` handlers, instantiate templates client-side, preserve unknown members losslessly, and fall back to generic `ActiveSchema` UI for plugin types without custom handlers. | Sections 1.2, 2, 3, 4, 5.1, 5.3 |
 | **Universal Core Engine (`stratomicon-core`)** | Execute rule-blind `NOM Base 1.0.0` storage, `NOM Sync 1.0.0` revision/tombstone maintenance, `STRAT-RULESET 0.5.0` validation and introspection, `NOM-ADDR-001` inline/reference link extraction, and universal `SQLite` indexing without hardcoding `STRAT-DOC` directives. | Sections 1.2, 4.1, 4.2, 5 |
 
 ## 2. Entity Formats (`document` and `template`)
@@ -166,9 +166,9 @@ Verbatim monospace code snippet block with an optional language label (`unknown_
 | `language` | `0..=1` (Optional) | 1 `QuotedString` (`string`, `length 0 64`, default `""`) | Optional programming or markup language label (for example `"rust"`, `"C++"`, `"bash"`). Authoring writers SHOULD omit `language` when blank. |
 | `body` | `1..=1` (Required) | 1 `QuotedString` (`string`, default `""`) | Verbatim code content preserved byte-for-byte via `NOM Base 1.0.0` string escaping (`\n`, `\r`, `\t`, `\"`, `\\`, bounded by `NOM-VAL-002` `MAX_TOKEN_BYTES`). |
 
-Authoring UIs MUST render `code.body` strictly verbatim in monospace (`<pre><code>` via `textContent`) without applying `STRAT-DOC-007` inline formatting or `[[...]]` interlink parsing, MUST display `language` only when non-empty, MUST reject Layer-1-invalid string values (`MAX_TOKEN_BYTES = 65_536` serialized bytes including surrounding quotes and escapes, C0/C1 controls, BOM, BiDi overrides, or unpaired UTF-16 surrogates per `NOM-LEX-002` and `NOM-VAL-002`) before autosaving, and SHOULD present resting `code` blocks using the Framed Block Card layout (single outer border, flush `--surface` header strip, `--surface-alt` verbatim code surface) with a copy-to-clipboard button (disabled when `body` is empty; invoking `shell.copyText` in both Display and Edit resting states without opening inline edit mode, showing transient `"Copied"` feedback cleared on component disconnect).
+Authoring UIs MUST render `code.body` strictly verbatim in monospace (`<pre><code>` via `textContent`) without applying `STRAT-DOC-007` inline formatting or `[[...]]` interlink parsing, MUST display `language` only when non-empty, MUST reject Layer-1-invalid string values (`MAX_TOKEN_BYTES = 65_536` serialized bytes including surrounding quotes and escapes, C0/C1 controls, BOM, BiDi overrides, or unpaired UTF-16 surrogates per `NOM-LEX-001` and `NOM-VAL-002`) before autosaving, and SHOULD present resting `code` blocks using the Framed Block Card layout (`nom.onRegisterCardChrome("framed")`, single outer border, flush `--surface` header strip, `--surface-alt` verbatim code surface) with a copy-to-clipboard button (disabled when `body` is empty; invoking `shell.copyText` in both Display and Edit resting states without opening inline edit mode, showing transient `"Copied"` feedback cleared on component disconnect).
 
-The mandatory Core plugin `app-base` registers eight vanilla Web Component handlers under `STRAT-PLUGIN 0.3.0`: `stratomicon-document-view` and `stratomicon-template-view` (`entity_handler`), plus `stratomicon-text-block`, `stratomicon-heading-block`, `stratomicon-properties-block`, `stratomicon-checklist-block`, `stratomicon-callout-block`, and `stratomicon-code-block` (`block_handler`).
+The mandatory Core plugin `app-base` registers eight vanilla Web Component handlers under `STRAT-PLUGIN 0.4.0-draft`: `stratomicon-document-view` and `stratomicon-template-view` (`entity_handler`), plus `stratomicon-text-block`, `stratomicon-heading-block`, `stratomicon-properties-block`, `stratomicon-checklist-block`, `stratomicon-callout-block`, and `stratomicon-code-block` (`block_handler`).
 
 ## 4. Lossless Preservation, Inline Syntax, and Instantiation
 
@@ -212,7 +212,7 @@ Because `stratomicon-core` is strictly entity-blind, instantiating a new entity 
 Every save of a `document` or `template` (or any other vault entity) passes through `stratomicon-core`'s universal rule-blind `NOM Sync 1.0.0` Sync-Aware Writer:
 
 - **Strict Isolation (`NOM-SYNC-003`, `NOM-SYNC-005`):** Editing a single Top-Level Block's payload advances ONLY that block's `<modified_utc>` (`max(now_utc, prev + 1s)`). Editing direct Entity fields or adding, removing, or reordering Top-Level Blocks advances ONLY `Entity.modified`. Unchanged units preserve `<modified_utc>` verbatim.
-- **Tombstones (`NOM-SYNC-007`, `NOM-SYNC-008`):** Removing a Top-Level Block records `block <block_id> <now_utc>` in `deleted`. Re-adding a previously tombstoned `<block_id>` removes its `deleted` entry. Every save prunes expired tombstones using effective `sync.tombstone_retention_days` (default `30` days in `STRAT-CONFIG 0.8.0`) without advancing `Entity.modified`.
+- **Tombstones (`NOM-SYNC-007`, `NOM-SYNC-008`):** Removing a Top-Level Block records `block <block_id> <deleted_at>` in `deleted`, where `<deleted_at> = max(now_utc, block.modified + 1 second)` (`NOM-SYNC-007` #3, failing with `InvalidTimestamp` on timestamp overflow). Active Tombstone Protection (`NOM-SYNC-008` #5) forbids reusing an active tombstoned `<block_id>` or stripping its active tombstone. Every save prunes expired tombstones using effective `sync.tombstone_retention_days` (`1..=3650`, default `30` days in `STRAT-CONFIG 0.9.0-draft`) without advancing `Entity.modified`.
 - **Identity Immutability (`NOM-SYNC-003` #3):** In-place structured saves (`save_entity`) and ID-bound raw saves (`save_raw_nom`) MUST reject attempts to mutate `<entity_id>` (`EntityIdMismatch`) or `<entity_directive>` (`EntityDirectiveMismatch`).
 
 ### 5.2 Universal Disposable `SQLite` Index Parity (`STRAT-DOC-010`)
@@ -222,7 +222,7 @@ Every save of a `document` or `template` (or any other vault entity) passes thro
 - **`entities`:** `(id, relative_path, directive, title_plain, modified, block_count, file_mtime_ns, file_size_bytes)` enforcing vault-wide Base62 `<entity_id>` uniqueness (`NOM-ID-002`).
 - **`entity_fields`:** Direct Entity fields (`doc_spec`, `template`, `tags`, `template_spec`, `target_entity`, `description`, and any external plugin Entity field), bounded per file (`MAX_INDEXED_ENTITY_FIELDS = 256`).
 - **`blocks` and `block_fields`:** Top-Level Blocks and recursive Nested Sub-Blocks with projected plain text and field rows (`MAX_INDEXED_BLOCK_FIELDS_PER_FILE = 8_192`, `MAX_INDEXED_VALUE_BYTES = 1_024` UTF-8-safe search truncation without altering disk `.nom` files).
-- **`entity_search_fts`:** `FTS5` trigram search table indexing lowercased `relative_path`, `title_plain`, and concatenated entity/block body text (`MAX_FTS_BODY_BYTES = 131_072` per entity).
+- **`entity_search_fts`:** `FTS5` trigram search table indexing lowercased `relative_path`, `title_plain`, `directive`, and single-copy untruncated entity/block body text (`MAX_FTS_BODY_BYTES = 131_072` per entity). Short 1-2 character queries search pre-lowercased columns so Unicode case-folding matches consistently with `FTS5` trigram queries.
 - **`links`:** Outgoing links and incoming backlinks (`MAX_INDEXED_LINKS_PER_FILE = 2_048`) extracted uniformly without hardcoding block names:
   1. `Inline` links: every `[[<node_address>[|<label>]]]` in any `QuotedString` field across Entity, Top-Level Blocks, and Nested Sub-Blocks (performed rule-blindly across all blocks at Layer 1, independent of UI verbatim rendering of `code.body`);
   2. `FieldRef` links: every `BareWord` argument whose active `STRAT-RULESET 0.5.0` slot type is `entity_id` or `node_address` (automatically indexing `document.template`, `acme_card.related`, etc.).
@@ -599,7 +599,7 @@ template 8tPlT4sK1b 2026-12-06T12:00:00Z {
 
 ### B.4 External Plugin Block Extension Example
 
-An external plugin with `<plugin_id> = acme` extends both `document` and `template` via `rulesets/acme.nom` (`STRAT-RULESET 0.5.0`) and optional `block_handler` (`STRAT-PLUGIN 0.3.0`) with zero changes to `stratomicon-core`:
+An external plugin with `<plugin_id> = acme` extends both `document` and `template` via `rulesets/acme.nom` (`STRAT-RULESET 0.5.0`) and optional `block_handler` (`STRAT-PLUGIN 0.4.0-draft`) with zero changes to `stratomicon-core`:
 
 ```text
 NOM 1.0.0

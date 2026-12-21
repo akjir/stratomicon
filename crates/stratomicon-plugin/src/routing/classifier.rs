@@ -10,7 +10,7 @@
 //! 4. Unhandled binary or oversized files -> [`FileDispatchResult::BinaryUnsupported`]
 
 use serde::{Deserialize, Serialize};
-use stratomicon_library::is_forbidden_control_or_bidi;
+use stratomicon_library::sanitize_single_line_label;
 
 use crate::manifest::types::FileHandlerSpec;
 use crate::registry::PluginRegistry;
@@ -254,20 +254,10 @@ const fn is_binary_control_byte(byte: u8) -> bool {
 
 /// Strips forbidden control/`BiDi` characters and clamps untrusted MIME hints to [`MAX_BINARY_LABEL_MIME_BYTES`].
 fn sanitize_mime_label(raw: &str) -> Option<String> {
-    let mut sanitized = String::with_capacity(raw.len().min(MAX_BINARY_LABEL_MIME_BYTES));
-    for character in raw.trim().chars() {
-        if is_forbidden_control_or_bidi(character) {
-            continue;
-        }
-        if sanitized.len().saturating_add(character.len_utf8()) > MAX_BINARY_LABEL_MIME_BYTES {
-            break;
-        }
-        sanitized.push(character);
-    }
-    let trimmed = sanitized.trim();
-    if trimmed.is_empty() {
+    let sanitized = sanitize_single_line_label(raw, MAX_BINARY_LABEL_MIME_BYTES);
+    if sanitized.is_empty() {
         None
     } else {
-        Some(trimmed.to_owned())
+        Some(sanitized)
     }
 }

@@ -846,3 +846,209 @@ test("clicking an already-highlighted block in Blocks outline toggles the viewpo
         app.dispose();
     }
 });
+
+test("slow async tab load cannot overwrite a newer tab selected before it resolves", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport();
+    let releaseSlowCoreGet = null;
+    let delayCoreGet = false;
+
+    const transport = {
+        ...baseTransport,
+        getEntity(entityId) {
+            if (delayCoreGet && entityId === CORE_DESIGN_ENTITY_ID) {
+                delayCoreGet = false;
+                return new Promise((resolve) => {
+                    releaseSlowCoreGet = async () => {
+                        resolve(await baseTransport.getEntity(entityId));
+                    };
+                });
+            }
+            return baseTransport.getEntity(entityId);
+        },
+    };
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        const treeItems = doc.getElementById("document-list").querySelectorAll(".tree-file-item");
+        const coreItem = treeItems.find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
+        const templateItem = treeItems.find((button) => button.dataset.entityId === TASK_TEMPLATE_ENTITY_ID);
+        assert.ok(coreItem && templateItem);
+
+        // Click Core architecture (slow getEntity), then immediately click Task Template (fast getEntity).
+        delayCoreGet = true;
+        coreItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(typeof releaseSlowCoreGet, "function", "slow Core architecture getEntity must be in flight");
+
+        templateItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            doc.getElementById("doc-id-badge").textContent,
+            TASK_TEMPLATE_ENTITY_ID,
+            "fast newer navigation must render Task Template"
+        );
+
+        // Now resolve the stale slow Core architecture fetch.
+        await releaseSlowCoreGet();
+        await flushMicrotasks();
+
+        assert.equal(
+            doc.getElementById("doc-id-badge").textContent,
+            TASK_TEMPLATE_ENTITY_ID,
+            "stale slow navigation must NOT overwrite the newer active tab"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("external deletion of a non-.nom file closes matching tabs and updates shell tab strip", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport({ includeRawTextFile: true });
+    let subscribedHandler = null;
+    const transport = {
+        ...baseTransport,
+        subscribeEvents(handler) {
+            subscribedHandler = handler;
+            return () => {
+                subscribedHandler = null;
+            };
+        },
+    };
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Open scratch/notes.txt in a second tab.
+        const rawTextItem = doc
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        assert.ok(rawTextItem);
+        rawTextItem.dispatchEvent({ ctrlKey: true, type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(doc.getElementById("tab-strip").querySelectorAll(".workspace-tab").length, 2);
+        assert.equal(doc.getElementById("vault-file-pane").hidden, false);
+
+        // Emit external deletion event for scratch/notes.txt.
+        subscribedHandler({
+            event: { changeKind: "deleted", relativePath: "scratch/notes.txt", type: "vault_file_changed" },
+            seq: 1,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+
+        const remainingTabs = doc.getElementById("tab-strip").querySelectorAll(".workspace-tab");
+        assert.equal(
+            remainingTabs.length,
+            1,
+            "external deletion of a non-.nom file must close its open tab rather than leaving an orphan"
+        );
+        assert.equal(
+            doc.getElementById("doc-id-badge").textContent,
+            WELCOME_ENTITY_ID,
+            "closing the deleted vault file tab must restore the neighboring tab"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("app-base activate honors pre-aborted and live context.signal disposal", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const createStubContext = (signal) => {
+        let registrations = 0;
+        let disposedRegistrations = 0;
+        const track = () => {
+            registrations += 1;
+            return () => {
+                disposedRegistrations += 1;
+            };
+        };
+        return {
+            context: {
+                config: null,
+                documentObject: doc,
+                files: null,
+                globalObject: {
+                    HTMLElement: MockElement,
+                    addEventListener() {},
+                    customElements: doc.customElements,
+                    innerHeight: 860,
+                    innerWidth: 1344,
+                    removeEventListener() {},
+                },
+                importPluginModule: async () => null,
+                plugin: { id: "app-base" },
+                shell: {
+                    createIcon: () => doc.createElement("span"),
+                    getActivePanelViewId: () => "files",
+                    getActiveViewportId: () => "nom-workspace",
+                    getVaultSnapshot: () => null,
+                    isContextMenuOpen: () => false,
+                    on: track,
+                    registerPanelView: track,
+                    registerRibbonAction: track,
+                    registerSettingsSection: track,
+                    registerStatusItem: track,
+                    registerViewport: track,
+                    setStatus() {},
+                },
+                signal,
+                state: null,
+                transport: createFakeTransport(),
+            },
+            getCounts: () => ({ disposedRegistrations, registrations }),
+        };
+    };
+
+    // 1. Pre-aborted signal must early-return without registering anything.
+    const preAbortedController = new AbortController();
+    preAbortedController.abort();
+    const preAborted = createStubContext(preAbortedController.signal);
+    const preHandle = appBasePluginModule.activate(preAborted.context);
+    assert.equal(
+        preAborted.getCounts().registrations,
+        0,
+        "pre-aborted context.signal must not register shell views or event handlers"
+    );
+    preHandle.dispose();
+
+    // 2. Live signal abort must invoke full disposal and remove quick-switcher overlay.
+    const liveController = new AbortController();
+    const live = createStubContext(liveController.signal);
+    const liveHandle = appBasePluginModule.activate(live.context);
+    assert.ok(live.getCounts().registrations > 0, "live activation must register views and listeners");
+    assert.ok(doc.body.querySelector("#quick-switcher-overlay"), "quick switcher overlay must mount");
+
+    liveController.abort();
+    assert.equal(
+        live.getCounts().disposedRegistrations,
+        live.getCounts().registrations,
+        "aborting context.signal must dispose all registered shell handles"
+    );
+    assert.equal(
+        doc.body.querySelector("#quick-switcher-overlay"),
+        null,
+        "aborting context.signal must clean up quick switcher overlay"
+    );
+    // Calling dispose again after abort must be idempotent.
+    liveHandle.dispose();
+    assert.equal(live.getCounts().disposedRegistrations, live.getCounts().registrations);
+});

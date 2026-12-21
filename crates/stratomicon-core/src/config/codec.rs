@@ -17,6 +17,7 @@ use stratomicon_plugin::PluginPermission;
 
 use crate::error::CoreError;
 
+use super::raw_validation::validate_raw_config_blocks;
 use super::types::{
     ConfigDocument, ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord,
     MAX_CONFIG_FILE_BYTES,
@@ -24,7 +25,8 @@ use super::types::{
 use super::validation::{
     directive_to_scope, is_tier_allowed_for_directive, is_tier_allowed_for_option,
     is_valid_config_key, is_valid_plugin_namespace, parse_config_entity_headers,
-    validate_config_bounds, validate_config_scopes, CONFIG_SPEC_VERSION,
+    parse_field_to_config_value, validate_config_bounds, validate_config_scopes,
+    CONFIG_SPEC_VERSION,
 };
 
 /// Validated in-memory `STRAT-CONFIG 0.8.0` file backed directly by a lossless `NOM Base 1.0.0` [`FileNode`].
@@ -350,6 +352,7 @@ fn apply_plugin_policy_field(field: &FieldNode, entry: &mut StoredPluginPolicy) 
     match field.name.as_str() {
         "approved_permissions" => {
             entry.approved_permissions = collect_approved_host_permissions(&field.arguments);
+            entry.approved_permissions_present = true;
         }
         "enabled" => {
             if let Some(flag) = parse_bare_bool(first) {
@@ -369,6 +372,7 @@ fn apply_plugin_policy_field(field: &FieldNode, entry: &mut StoredPluginPolicy) 
         "wasm_approved" => {
             if let Some(flag) = parse_bare_bool(first) {
                 entry.wasm_approved = flag;
+                entry.wasm_approved_present = true;
             }
         }
         "wasm_approved_at" => {
@@ -477,32 +481,6 @@ fn parse_bare_timestamp(token: &ArgumentToken) -> Option<NomUtcTimestamp> {
     NomUtcTimestamp::parse_strict(raw)
 }
 
-/// Parses a `NOM Base 1.0.0` [`FieldNode`] into a typed [`ConfigValue`].
-fn parse_field_to_config_value(field: &FieldNode) -> Option<ConfigValue> {
-    if field.arguments.len() > 1 {
-        let mut items = Vec::with_capacity(field.arguments.len());
-        for token in &field.arguments {
-            items.push(token.as_str().to_owned());
-        }
-        return Some(ConfigValue::StringList(items));
-    }
-    let first = field.arguments.first()?;
-    match first {
-        ArgumentToken::QuotedString(text) => Some(ConfigValue::String(text.clone())),
-        ArgumentToken::BareWord(raw) => {
-            if raw == "true" {
-                Some(ConfigValue::Bool(true))
-            } else if raw == "false" {
-                Some(ConfigValue::Bool(false))
-            } else if let Ok(number) = raw.parse::<i64>() {
-                Some(ConfigValue::Integer(number))
-            } else {
-                Some(ConfigValue::String(raw.clone()))
-            }
-        }
-    }
-}
-
 /// Parses a `QuotedString` token validated as a 64-character lowercase SHA-256 hex digest.
 fn parse_quoted_sha256(token: &ArgumentToken) -> Option<String> {
     let ArgumentToken::QuotedString(hex) = token else {
@@ -553,7 +531,8 @@ fn project_handler_sub_block(sub_block: &BlockNode) -> Option<String> {
     }
 }
 
-/// Projects folded `plugins` Top-Level Blocks into flat `ConfigDocument` fields and policy lists.
+/// Projects folded `plugins` Top-Level Blocks into flat `ConfigDocument` fields and policy lists,
+/// merging overlay sub-blocks onto any prior tier entries already present in `document`.
 fn project_plugins_blocks(
     document: &mut ConfigDocument,
     tier: ConfigTier,
@@ -565,21 +544,43 @@ fn project_plugins_blocks(
         project_scalar_fields(document, tier, scope, "plugins", block);
         collect_plugin_policy_sub_blocks(block, &mut policies);
     }
-    let disabled: Vec<String> = policies
-        .iter()
-        .filter(|(_, policy)| policy.enabled == Some(false))
-        .map(|(id, _)| id.clone())
-        .collect();
-    let approved: Vec<String> = policies
-        .iter()
-        .filter(|(_, policy)| policy.wasm_approved)
-        .map(|(id, _)| id.clone())
-        .collect();
-    let _ = document.set(scope.clone(), "disabled", ConfigValue::StringList(disabled));
+    let mut disabled_set: BTreeSet<String> = document
+        .get_string_list(scope, "disabled")
+        .map(|items| items.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut approved_set: BTreeSet<String> = document
+        .get_string_list(scope, "approved_external_wasm")
+        .map(|items| items.iter().cloned().collect())
+        .unwrap_or_default();
+
+    for (plugin_id, policy) in &policies {
+        match policy.enabled {
+            Some(false) => {
+                disabled_set.insert(plugin_id.clone());
+            }
+            Some(true) => {
+                disabled_set.remove(plugin_id);
+            }
+            None => {}
+        }
+        if policy.wasm_approved_present {
+            if policy.wasm_approved {
+                approved_set.insert(plugin_id.clone());
+            } else {
+                approved_set.remove(plugin_id);
+            }
+        }
+    }
+
+    let _ = document.set(
+        scope.clone(),
+        "disabled",
+        ConfigValue::StringList(disabled_set.into_iter().collect()),
+    );
     let _ = document.set(
         scope.clone(),
         "approved_external_wasm",
-        ConfigValue::StringList(approved),
+        ConfigValue::StringList(approved_set.into_iter().collect()),
     );
 }
 
@@ -677,6 +678,9 @@ fn validate_config_file_node(
 
     validate_config_scopes(&file_node.entity.blocks, reject_duplicate_scopes)?;
     validate_config_bounds(&file_node)?;
+    if reject_duplicate_scopes {
+        validate_raw_config_blocks(tier, &file_node.entity.blocks)?;
+    }
     Ok(StoredConfigFile {
         file_node,
         tier,

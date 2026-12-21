@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { createShellSettingsController } from "../../frontend/settings_view.js";
+import { createVaultViewController } from "../../frontend/vault_view.js";
 import {
     WELCOME_ENTITY_ID,
     createAppBasePluginDescriptor,
@@ -1163,4 +1165,393 @@ test("startup opens saved active vault when present and opens required Manage va
     } finally {
         appMissing.dispose();
     }
+});
+
+test("vault view handles Windows backslash paths, guards double-submits and disposal, and hides reveal in explorer when unsupported", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const openedMenus = [];
+    const notifications = [];
+    const createCalls = [];
+    const renameCalls = [];
+    const moveCalls = [];
+    const openVaultCalls = [];
+    const activatedSnapshots = [];
+
+    let resolveCreate = null;
+    let resolveOpen = null;
+    let resolveRename = null;
+    let resolveMove = null;
+
+    const createContextMenuStub = () => ({
+        close() {},
+        containsNode() {
+            return false;
+        },
+        dispose() {},
+        isOpen() {
+            return false;
+        },
+        open(clientX, clientY, items) {
+            openedMenus.push({ clientX, clientY, items });
+        },
+    });
+
+    const queryVaultElements = (documentObject) => ({
+        ribbonVaultButton: documentObject.getElementById("ribbon-vault-button"),
+        vaultCreateOpenButton: documentObject.getElementById("vault-create-open-button"),
+        vaultLanguageSelect: documentObject.getElementById("vault-language-select"),
+        vaultLogoHost: documentObject.getElementById("vault-logo-host"),
+        vaultManagerList: documentObject.getElementById("vault-manager-list"),
+        vaultManagerOverview: documentObject.getElementById("vault-manager-overview"),
+        vaultManagerSubview: documentObject.getElementById("vault-manager-subview"),
+        vaultManagerVersion: documentObject.getElementById("vault-manager-version"),
+        vaultModal: documentObject.getElementById("vault-modal"),
+        vaultOpenFolderButton: documentObject.getElementById("vault-open-folder-button"),
+        vaultSwitcherPopover: documentObject.getElementById("vault-switcher-popover"),
+    });
+
+    const addListener = (target, eventName, handler, capture = false) => {
+        target?.addEventListener?.(eventName, handler, capture);
+    };
+
+    const windowsVault = {
+        id: "vlt-win",
+        name: "WinVault",
+        parentPath: "C:\\Users\\Stefan\\Vaults",
+        path: "C:\\Users\\Stefan\\Vaults\\WinVault",
+    };
+
+    const controller = createVaultViewController({
+        addListener,
+        contextMenu: createContextMenuStub(),
+        documentObject: doc,
+        elements: queryVaultElements(doc),
+        globalObject: { addEventListener() {}, removeEventListener() {} },
+        onLanguageChange() {},
+        onNotify(message, tone) {
+            notifications.push({ message, tone });
+        },
+        onOpenVault(rawPath) {
+            openVaultCalls.push(rawPath);
+            return new Promise((resolve) => {
+                resolveOpen = resolve;
+            });
+        },
+        async onVaultActivated(snapshot, statusMessage) {
+            activatedSnapshots.push({ snapshot, statusMessage });
+        },
+    });
+
+    controller.setTransport({
+        kind: "tauri",
+        async createVault(parentPath, vaultName, seedIfEmpty) {
+            createCalls.push({ parentPath, seedIfEmpty, vaultName });
+            return new Promise((resolve) => {
+                resolveCreate = resolve;
+            });
+        },
+        async getPlatformCapabilities() {
+            return {
+                externalOpenSupported: true,
+                fileChooserSupported: true,
+                folderPickerSupported: false,
+                iosArchitectedUntested: true,
+                platform: "android",
+                revealInExplorerSupported: false,
+            };
+        },
+        async listVaults() {
+            return {
+                activeVaultId: windowsVault.id,
+                activeVaultPath: windowsVault.path,
+                vaults: [windowsVault],
+            };
+        },
+        async moveVault(vaultId, destination) {
+            moveCalls.push({ destination, vaultId });
+            return new Promise((resolve) => {
+                resolveMove = resolve;
+            });
+        },
+        async renameVault(vaultId, nextName) {
+            renameCalls.push({ nextName, vaultId });
+            return new Promise((resolve) => {
+                resolveRename = resolve;
+            });
+        },
+    });
+
+    await flushMicrotasks();
+
+    // 1. Windows path short name in ribbon tooltip and default parent in Create subview.
+    controller.setVaultPath("C:\\Users\\Stefan\\Vaults\\MyWinNotes\\");
+    assert.equal(
+        doc.getElementById("ribbon-vault-button").title,
+        "Switch vault (Current: MyWinNotes)",
+        "ribbon tooltip must extract short vault name from Windows backslash path"
+    );
+    controller.openVaultManager();
+    await flushMicrotasks();
+
+    // After refreshVaults(), active vault is WinVault with backslash path.
+    doc.getElementById("vault-create-open-button").click();
+    const createLocationInput = doc.getElementById("vault-create-location-input");
+    assert.equal(createLocationInput.value, "C:\\Users\\Stefan\\Vaults");
+    const createNameInput = doc.getElementById("vault-create-name-input");
+    createNameInput.value = "SecondVault";
+    createNameInput.dispatchEvent({ type: "input" });
+    assert.ok(
+        doc
+            .getElementById("vault-manager-subview")
+            .textContent.includes("Target folder: C:\\Users\\Stefan\\Vaults\\SecondVault"),
+        "Windows path preview must join using backslash cleanly"
+    );
+
+    // 2. Double-submitting Create while in flight sends only one createVault IPC call.
+    const createForm = doc.getElementById("vault-create-submit-button").parentNode.parentNode;
+    createForm.dispatchEvent({ type: "submit" });
+    createForm.dispatchEvent({ type: "submit" });
+    assert.equal(createCalls.length, 1, "double-submitting Create must be guarded by in-flight flag");
+    resolveCreate({
+        activeVaultChanged: true,
+        registry: { activeVaultId: "vlt-2", activeVaultPath: "C:\\Users\\Stefan\\Vaults\\SecondVault", vaults: [windowsVault] },
+        snapshot: { entities: [], files: [], folders: [], stats: {}, vaultPath: "C:\\Users\\Stefan\\Vaults\\SecondVault" },
+        vault: { id: "vlt-2", name: "SecondVault", parentPath: "C:\\Users\\Stefan\\Vaults", path: "C:\\Users\\Stefan\\Vaults\\SecondVault" },
+    });
+    await flushMicrotasks();
+    assert.equal(activatedSnapshots.length, 1);
+
+    // 3. Context menu hides "Reveal vault in system explorer" when revealInExplorerSupported is false
+    //    and leaves no duplicate adjacent separators.
+    controller.openVaultManager();
+    await flushMicrotasks();
+    const menuBtn = doc.getElementById("vault-manager-list").querySelector(".vault-list-item-menu-btn");
+    menuBtn.click();
+    const lastMenu = openedMenus[openedMenus.length - 1];
+    assert.ok(lastMenu, "context menu must open");
+    const labels = lastMenu.items.filter((item) => item.type !== "separator").map((item) => item.label);
+    assert.equal(
+        labels.includes("Reveal vault in system explorer"),
+        false,
+        "Reveal vault in system explorer must be hidden when revealInExplorerSupported is false"
+    );
+    for (let i = 1; i < lastMenu.items.length; i += 1) {
+        assert.equal(
+            lastMenu.items[i - 1].type === "separator" && lastMenu.items[i].type === "separator",
+            false,
+            "hiding reveal option must not leave consecutive separators"
+        );
+    }
+
+    // 4. Double-submitting Open, Rename, and Move sends only one request each.
+    doc.getElementById("vault-open-folder-button").click();
+    doc.getElementById("vault-open-folder-input").value = "C:\\Users\\Stefan\\Existing";
+    const openForm = doc.getElementById("vault-open-folder-submit-button").parentNode.parentNode;
+    openForm.dispatchEvent({ type: "submit" });
+    openForm.dispatchEvent({ type: "submit" });
+    assert.equal(openVaultCalls.length, 1, "double-submitting Open must be guarded");
+    resolveOpen(null);
+    await flushMicrotasks();
+
+    // Trigger Rename from context menu
+    const renameItem = lastMenu.items.find((item) => item.label === "Rename vault...");
+    renameItem.onSelect();
+    doc.getElementById("vault-rename-input").value = "RenamedWin";
+    const renameForm = doc.getElementById("vault-rename-submit-button").parentNode.parentNode;
+    renameForm.dispatchEvent({ type: "submit" });
+    renameForm.dispatchEvent({ type: "submit" });
+    assert.equal(renameCalls.length, 1, "double-submitting Rename must be guarded");
+    resolveRename({
+        activeVaultChanged: false,
+        registry: { activeVaultId: windowsVault.id, activeVaultPath: windowsVault.path, vaults: [windowsVault] },
+        snapshot: null,
+        vault: { ...windowsVault, name: "RenamedWin" },
+    });
+    await flushMicrotasks();
+
+    // Trigger Move and dispose controller mid-flight -> post-await continuation must abort cleanly!
+    const moveItem = lastMenu.items.find((item) => item.label === "Move vault...");
+    moveItem.onSelect();
+    doc.getElementById("vault-move-location-input").value = "D:\\Archive\\";
+    const moveForm = doc.getElementById("vault-move-submit-button").parentNode.parentNode;
+    moveForm.dispatchEvent({ type: "submit" });
+    moveForm.dispatchEvent({ type: "submit" });
+    assert.equal(moveCalls.length, 1, "double-submitting Move must be guarded");
+
+    const notificationsBeforeDispose = notifications.length;
+    controller.dispose();
+    resolveMove({
+        activeVaultChanged: true,
+        registry: { activeVaultId: windowsVault.id, activeVaultPath: "D:\\Archive\\WinVault", vaults: [windowsVault] },
+        snapshot: { entities: [], files: [], folders: [], stats: {}, vaultPath: "D:\\Archive\\WinVault" },
+        vault: { ...windowsVault, path: "D:\\Archive\\WinVault" },
+    });
+    await flushMicrotasks();
+    assert.equal(
+        activatedSnapshots.length,
+        1,
+        "disposed vault controller must abort post-await onVaultActivated"
+    );
+    assert.equal(
+        notifications.length,
+        notificationsBeforeDispose,
+        "disposed vault controller must not emit post-await notifications"
+    );
+});
+
+test("settings controller supports dispose(), guards post-await continuations, null-checks transport on server toggle, and avoids TDZ on tab/section updates", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const notifications = [];
+    let pluginsChangedCalls = 0;
+    let resolveSetPluginEnabled = null;
+
+    const elements = {
+        externalPluginsWarningCancel: doc.getElementById("external-plugins-warning-cancel"),
+        externalPluginsWarningConfirm: doc.getElementById("external-plugins-warning-confirm"),
+        externalPluginsWarningModal: doc.getElementById("external-plugins-warning-modal"),
+        externalPluginsWarningPath: doc.getElementById("external-plugins-warning-path"),
+        fileHandlingListContainer: doc.getElementById("file-handling-list-container"),
+        pluginsListContainer: doc.getElementById("plugins-list-container"),
+        ribbonSettingsButton: doc.getElementById("ribbon-settings-button"),
+        serverAutoStartCheckbox: doc.getElementById("server-autostart-checkbox"),
+        serverBindForm: doc.getElementById("server-bind-form"),
+        serverBindInput: doc.getElementById("server-bind-input"),
+        serverControlsSection: doc.getElementById("server-controls-section"),
+        serverMcpUrlLabel: doc.getElementById("server-mcp-url-label"),
+        serverRemoteVaultSwitchCheckbox: doc.getElementById("server-remote-vault-switch-checkbox"),
+        serverRemoteVaultSwitchRow: doc.getElementById("server-remote-vault-switch-row"),
+        serverStatusBadge: doc.getElementById("server-status-badge"),
+        serverToggleButton: doc.getElementById("server-toggle-button"),
+        serverUnavailableNote: doc.getElementById("server-unavailable-note"),
+        settingsActiveTitle: doc.getElementById("settings-active-title"),
+        settingsCloseButton: doc.getElementById("settings-close-button"),
+        settingsCoreNavList: doc.getElementById("settings-core-nav-list"),
+        settingsModal: doc.getElementById("settings-modal"),
+        settingsPaneAppearance: doc.getElementById("settings-pane-appearance"),
+        settingsPaneFileHandling: doc.getElementById("settings-pane-file-handling"),
+        settingsPanePlugins: doc.getElementById("settings-pane-plugins"),
+        settingsPaneServer: doc.getElementById("settings-pane-server"),
+        settingsPluginNavList: doc.getElementById("settings-plugin-nav-list"),
+        settingsPluginNavSection: doc.getElementById("settings-plugin-nav-section"),
+        settingsPluginPanes: doc.getElementById("settings-plugin-panes"),
+        settingsResetWorkspaceStateButton: doc.getElementById("settings-reset-workspace-state-button"),
+        settingsRestoreWorkspaceStateCheckbox: doc.getElementById("settings-restore-workspace-state-checkbox"),
+        settingsTabAppearance: doc.getElementById("settings-tab-appearance"),
+        settingsTabFileHandling: doc.getElementById("settings-tab-file-handling"),
+        settingsTabPlugins: doc.getElementById("settings-tab-plugins"),
+        settingsTabServer: doc.getElementById("settings-tab-server"),
+        settingsThemeSelect: doc.getElementById("settings-theme-select"),
+        settingsWindowFrameRow: doc.getElementById("settings-window-frame-row"),
+        settingsWindowFrameSelect: doc.getElementById("settings-window-frame-select"),
+    };
+
+    const controller = createShellSettingsController({
+        addListener(target, eventName, handler, capture = false) {
+            target?.addEventListener?.(eventName, handler, capture);
+        },
+        documentObject: doc,
+        elements,
+        onNotify(message, tone) {
+            notifications.push({ message, tone });
+        },
+        async onPluginsChanged() {
+            pluginsChangedCalls += 1;
+        },
+        onThemeChange() {},
+        async onWindowFrameChange() {},
+    });
+
+    assert.equal(typeof controller.dispose, "function", "settingsController must expose dispose()");
+
+    const samplePlugin = {
+        active: true,
+        description: "PDF",
+        enabled: true,
+        id: "pdf",
+        name: "PDF viewer",
+        origin: "core",
+        required: false,
+        riskLevel: "high",
+        status: "active",
+        uiSlots: [],
+        wasmMode: "optional",
+    };
+
+    controller.setTransport({
+        async getServerStatus() {
+            return {
+                allowRemoteVaultSwitch: false,
+                autoStart: false,
+                bindAddress: "127.0.0.1:3847",
+                listenAddress: null,
+                mcpEnabled: true,
+                mcpUrl: null,
+                mode: "embedded",
+                state: "stopped",
+            };
+        },
+        async listPlugins() {
+            return [samplePlugin];
+        },
+        async setPluginEnabled() {
+            return new Promise((resolve) => {
+                resolveSetPluginEnabled = resolve;
+            });
+        },
+        async startServer() {
+            return { mode: "embedded", state: "running" };
+        },
+        async stopServer() {
+            return { mode: "embedded", state: "stopped" };
+        },
+    });
+
+    // Load embedded server status, then clear transport and click toggle -> must NOT throw!
+    await controller.refreshServerStatus();
+    controller.setTransport(null);
+    elements.serverToggleButton.click();
+    await flushMicrotasks();
+    assert.equal(
+        notifications.filter((entry) => entry.tone === "error").length,
+        0,
+        "handleToggleEmbeddedServer must guard null state.transport without emitting error"
+    );
+
+    // Re-attach transport, trigger plugin enable toggle, then dispose mid-flight.
+    controller.setTransport({
+        async listPlugins() {
+            return [samplePlugin];
+        },
+        async setPluginEnabled() {
+            return new Promise((resolve) => {
+                resolveSetPluginEnabled = resolve;
+            });
+        },
+    });
+    controller.openSettings("plugins");
+    await flushMicrotasks();
+    const pdfCard = doc.querySelector('[data-plugin-id="pdf"]');
+    assert.ok(pdfCard);
+    const toggleBtn = pdfCard.querySelector('[data-action="toggle-plugin-enabled"]');
+    assert.ok(toggleBtn);
+    toggleBtn.click();
+    assert.ok(resolveSetPluginEnabled, "setPluginEnabled must be in flight");
+
+    controller.dispose();
+    assert.equal(elements.settingsModal.hidden, true, "dispose() must close settings modal");
+    resolveSetPluginEnabled({ ...samplePlugin, active: false, enabled: false, status: "disabled" });
+    await flushMicrotasks();
+    assert.equal(
+        pluginsChangedCalls,
+        0,
+        "disposed settingsController must not invoke onPluginsChanged after in-flight await resolves"
+    );
+
+    // Clicking ribbon settings button after dispose() must not reopen settings modal.
+    elements.ribbonSettingsButton.click();
+    assert.equal(
+        elements.settingsModal.hidden,
+        true,
+        "dispose() must detach listeners so ribbon settings click no longer opens modal"
+    );
 });

@@ -382,3 +382,193 @@ test("app-base splits via dragging a tab onto the right viewport half, restores 
         app.dispose();
     }
 });
+
+test("deleting an unrelated .nom entity preserves unsaved edits in sibling .txt pane", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject();
+    const baseTransport = createFakeTransport({ includeRawTextFile: true });
+    let subscribedHandler = null;
+    const transport = {
+        ...baseTransport,
+        subscribeEvents(handler) {
+            subscribedHandler = handler;
+            return () => {
+                subscribedHandler = null;
+            };
+        },
+    };
+    const app = mountApp({
+        autoSaveDebounceMs: 500,
+        documentObject,
+        globalObject,
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Split viewport -> Right pane is focused. Open scratch/notes.txt in Right pane.
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const rawTextTreeItem = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        assert.ok(rawTextTreeItem);
+        rawTextTreeItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // Type unsaved edits into the Right pane's raw text editor.
+        const rightRawTextarea = documentObject
+            .getElementById("right-raw-text-file-pane")
+            .querySelector("textarea");
+        assert.ok(rightRawTextarea);
+        rightRawTextarea.value = "Important unsaved scratchpad text";
+        rightRawTextarea.dispatchEvent({ type: "input" });
+
+        // 1. Trigger external core:entity:deleted for unrelated Core architecture entity.
+        subscribedHandler({
+            event: { entityId: CORE_DESIGN_ENTITY_ID, type: "entity_deleted" },
+            seq: 1,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+
+        const afterEventTextarea = documentObject
+            .getElementById("right-raw-text-file-pane")
+            .querySelector("textarea");
+        assert.equal(
+            afterEventTextarea.value,
+            "Important unsaved scratchpad text",
+            "core:entity:deleted for unrelated .nom must NOT wipe sibling .txt pane"
+        );
+
+        // 2. Delete Welcome.nom via Left pane UI (with Task template also open in Left tab 2 so split stays open).
+        documentObject
+            .getElementById("viewport-pane-left")
+            .dispatchEvent({ bubbles: true, button: 0, type: "mousedown" });
+        await flushMicrotasks();
+        const taskTreeItem = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === TASK_TEMPLATE_ENTITY_ID);
+        taskTreeItem.dispatchEvent({ ctrlKey: true, type: "click" });
+        await flushMicrotasks();
+
+        documentObject.getElementById("delete-doc-button").dispatchEvent({ type: "click" });
+        documentObject.getElementById("confirm-delete-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const afterUiDeleteTextarea = documentObject
+            .getElementById("right-raw-text-file-pane")
+            .querySelector("textarea");
+        assert.equal(
+            afterUiDeleteTextarea.value,
+            "Important unsaved scratchpad text",
+            "deleting a .nom entity in Left pane must NOT reload and wipe unsaved edits in Right .txt pane"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("promoting right pane to left preserves conflict banner message/reload state and reschedules dirty raw-text autosave", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject();
+    const baseTransport = createFakeTransport({ includeRawTextFile: true });
+    let subscribedHandler = null;
+    const transport = {
+        ...baseTransport,
+        subscribeEvents(handler) {
+            subscribedHandler = handler;
+            return () => {
+                subscribedHandler = null;
+            };
+        },
+    };
+    const app = mountApp({
+        autoSaveDebounceMs: 110,
+        documentObject,
+        globalObject,
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Split viewport -> Right pane is focused. Open scratch/notes.txt in Right pane.
+        documentObject.getElementById("split-viewport-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const rawTextTreeItem = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.vaultFilePath === "scratch/notes.txt");
+        rawTextTreeItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // Plant stale Left banner text/state, edit Right raw text (dirty + starts 110ms autosave timer),
+        // and fire external file change so Right displays conflict banner BEFORE autosave runs.
+        documentObject.getElementById("external-change-message").textContent = "Stale left banner text";
+        documentObject.getElementById("external-change-reload-button").hidden = true;
+        const rightTextarea = documentObject
+            .getElementById("right-raw-text-file-pane")
+            .querySelector("textarea");
+        rightTextarea.value = "Promoted dirty raw text content";
+        rightTextarea.dispatchEvent({ type: "input" });
+
+        subscribedHandler({
+            event: { changeKind: "modified", relativePath: "scratch/notes.txt", type: "vault_file_changed" },
+            seq: 1,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 65));
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("right-external-change-banner").hidden, false);
+        const expectedRightMessage = documentObject.getElementById("right-external-change-message").textContent;
+        assert.ok(expectedRightMessage.length > 0);
+
+        // Immediately make a fresh dirty edit on Right (restarting debounce timer), then close Left pane!
+        baseTransport.calls.saveRawTextFile.length = 0;
+        rightTextarea.value = "Final promoted autosave payload";
+        rightTextarea.dispatchEvent({ type: "input" });
+
+        documentObject.getElementById("close-split-pane-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // Left pane must inherit Right pane's exact conflict banner message, reload button visibility, and raw text.
+        assert.equal(documentObject.getElementById("external-change-banner").hidden, false);
+        assert.equal(
+            documentObject.getElementById("external-change-message").textContent,
+            expectedRightMessage,
+            "promoted Left pane must copy Right pane's external change message instead of leaving stale text"
+        );
+        assert.equal(
+            documentObject.getElementById("external-change-reload-button").hidden,
+            false,
+            "promoted Left pane must restore Right pane's Reload button visibility"
+        );
+        const promotedTextarea = documentObject
+            .getElementById("raw-text-file-pane")
+            .querySelector("textarea");
+        assert.equal(promotedTextarea.value, "Final promoted autosave payload");
+
+        // Waiting past debounce must auto-save the promoted dirty raw text file!
+        await new Promise((resolve) => setTimeout(resolve, 160));
+        await flushMicrotasks();
+        assert.equal(
+            baseTransport.calls.saveRawTextFile.length,
+            1,
+            "promoting a dirty raw-text pane must reschedule debounced autosave"
+        );
+        assert.equal(
+            baseTransport.calls.saveRawTextFile[0].content,
+            "Final promoted autosave payload"
+        );
+    } finally {
+        app.dispose();
+    }
+});

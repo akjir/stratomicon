@@ -72,13 +72,6 @@ export function createShellViewportController(options) {
         },
     });
 
-    const emitDebugLog = (eventName, fields) => {
-        if (typeof state.transport?.logEvent !== "function") {
-            return;
-        }
-        void state.transport.logEvent("debug", "ui", eventName, fields, null).catch(() => {});
-    };
-
     const disposeViewportPane = (paneId) => {
         const cleanup = state.viewportPaneCleanups[paneId];
         state.viewportPaneCleanups[paneId] = null;
@@ -110,7 +103,7 @@ export function createShellViewportController(options) {
             previousPaneId,
             viewportId: state.activeViewportId,
         });
-        emitDebugLog("shell.viewport_focus", {
+        emitViewportDebugLog(state.transport, "shell.viewport_focus", {
             pane: paneId,
             viewport: state.activeViewportId ?? "",
         });
@@ -149,7 +142,7 @@ export function createShellViewportController(options) {
             split: false,
             viewportId: state.activeViewportId,
         });
-        emitDebugLog("shell.viewport_split", {
+        emitViewportDebugLog(state.transport, "shell.viewport_split", {
             split: "false",
             viewport: state.activeViewportId ?? "",
         });
@@ -197,7 +190,7 @@ export function createShellViewportController(options) {
             split: true,
             viewportId: activeViewport.id,
         });
-        emitDebugLog("shell.viewport_split", {
+        emitViewportDebugLog(state.transport, "shell.viewport_split", {
             focused_pane: state.focusedViewportPane,
             split: "true",
             viewport: activeViewport.id,
@@ -243,12 +236,7 @@ export function createShellViewportController(options) {
         syncViewportSplitElements(elements, false, "left");
         elements.viewportPaneLeftHost.replaceChildren(buildEmptySkeletonViewport(documentObject));
         elements.viewportPaneRightHost?.replaceChildren();
-        if (elements.titlebarSurfaceTitle) {
-            elements.titlebarSurfaceTitle.textContent = "Stratomicon";
-        }
-        if (elements.titlebarSurfaceTitleRight) {
-            elements.titlebarSurfaceTitleRight.textContent = "Stratomicon";
-        }
+        setTitlebarViewportTitles(elements, "Stratomicon");
         renderTabsBar();
     };
 
@@ -263,12 +251,7 @@ export function createShellViewportController(options) {
         disposeViewportPanes();
         state.activeViewportId = target.id;
         state.tabsState = null;
-        if (elements.titlebarSurfaceTitle) {
-            elements.titlebarSurfaceTitle.textContent = target.title || "Stratomicon";
-        }
-        if (elements.titlebarSurfaceTitleRight) {
-            elements.titlebarSurfaceTitleRight.textContent = target.title || "Stratomicon";
-        }
+        setTitlebarViewportTitles(elements, target.title || "Stratomicon");
         renderTabsBar();
         syncActivePluginSurfaces();
 
@@ -283,6 +266,7 @@ export function createShellViewportController(options) {
             mountedPanes.left = true;
         } catch (error) {
             disposeViewportPanes();
+            state.activeViewportId = null;
             throw error;
         }
         renderTabsBar();
@@ -299,15 +283,7 @@ export function createShellViewportController(options) {
     };
 
     const activateDefaultViewport = (excludedViewportId = null) => {
-        const sorted = sortByOrderThenId(state.viewports).filter(
-            (entry) => entry.id !== excludedViewportId
-        );
-        const preferred =
-            sorted.find((entry) => entry.default && entry.origin === "core") ??
-            sorted.find((entry) => entry.default) ??
-            sorted.find((entry) => entry.origin === "core") ??
-            sorted[0] ??
-            null;
+        const preferred = selectPreferredViewport(state.viewports, excludedViewportId);
         if (preferred !== null) {
             return activateViewport(preferred.id);
         }
@@ -348,6 +324,19 @@ export function createShellViewportController(options) {
 }
 
 /**
+ * Emits a low-volume diagnostic viewport debug event without propagating transport errors.
+ * @param {StratomiconTransport | null | undefined} transport Active backend transport.
+ * @param {string} eventName Diagnostic event name.
+ * @param {Record<string, unknown>} fields Structured diagnostic fields.
+ */
+function emitViewportDebugLog(transport, eventName, fields) {
+    if (typeof transport?.logEvent !== "function") {
+        return;
+    }
+    void transport.logEvent("debug", "ui", eventName, fields, null).catch(() => {});
+}
+
+/**
  * Normalizes a viewport pane mount return handle into a callable cleanup function or `null`.
  * @param {unknown} handle Cleanup callback or disposable handle returned by `mount(...)`.
  * @returns {(() => void) | null}
@@ -364,4 +353,35 @@ function normalizeViewportCleanup(handle) {
         return () => /** @type {{ dispose: () => void }} */ (handle).dispose();
     }
     return null;
+}
+
+/**
+ * Selects the highest-precedence default viewport entry excluding `excludedViewportId`.
+ * @param {Array<ShellViewportEntry>} viewports Registered viewport descriptors.
+ * @param {string | null} excludedViewportId Optional viewport ID to exclude.
+ * @returns {ShellViewportEntry | null}
+ */
+function selectPreferredViewport(viewports, excludedViewportId) {
+    const sorted = sortByOrderThenId(viewports).filter((entry) => entry.id !== excludedViewportId);
+    return (
+        sorted.find((entry) => entry.default && entry.origin === "core") ??
+        sorted.find((entry) => entry.default) ??
+        sorted.find((entry) => entry.origin === "core") ??
+        sorted[0] ??
+        null
+    );
+}
+
+/**
+ * Synchronizes both left and right titlebar fallback surface titles.
+ * @param {Record<string, any>} elements Queried App Shell DOM elements.
+ * @param {string} title Display title string.
+ */
+function setTitlebarViewportTitles(elements, title) {
+    if (elements.titlebarSurfaceTitle) {
+        elements.titlebarSurfaceTitle.textContent = title;
+    }
+    if (elements.titlebarSurfaceTitleRight) {
+        elements.titlebarSurfaceTitleRight.textContent = title;
+    }
 }

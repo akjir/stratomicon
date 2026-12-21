@@ -4,9 +4,12 @@
 //! Scoped plain-text `config.nom` (`STRAT-CONFIG 0.8.0` on `NOM Base 1.0.0`) models,
 //! validation, codec, sync-aware mutations, legacy migration, and persistence store.
 
+mod builders;
 mod codec;
+mod legacy_codec;
 mod legacy_migration;
 mod mutate;
+mod raw_validation;
 mod store;
 mod types;
 mod validation;

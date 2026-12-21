@@ -10,14 +10,17 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "wasm-runtime")]
 use std::sync::Arc;
 
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
 use serde_json::json;
+#[cfg(feature = "wasm-runtime")]
+use stratomicon_plugin::WasmFileInput;
 use stratomicon_plugin::{
     NompArchive, PluginError, PluginPackageFormat, PluginRegistry, PluginStatus, PluginTrustPolicy,
-    PluginVersion, WasmFileInput, MAX_ARCHIVE_ENTRIES, MAX_VERSION_BYTES, PLUGIN_PACKAGE_EXTENSION,
+    PluginVersion, MAX_ARCHIVE_ENTRIES, MAX_VERSION_BYTES, PLUGIN_PACKAGE_EXTENSION,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1213,6 +1216,200 @@ fn nomp_archive_enforces_cumulative_uncompressed_cap() {
             })
         ),
         "single-FD archive hashing must also enforce per-entry declared inflation cap"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+fn assert_registry_blocks_excluded_paths(
+    registry: &PluginRegistry,
+    plugin_id: &str,
+    excluded_paths: &[&str],
+    context: &str,
+) {
+    for excluded in excluded_paths {
+        assert!(
+            matches!(
+                registry.read_plugin_asset(plugin_id, excluded, 4096),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "{context} read_plugin_asset must reject excluded path `{excluded}`"
+        );
+        assert!(
+            matches!(
+                registry.resolve_plugin_asset(plugin_id, excluded),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "{context} resolve_plugin_asset must reject excluded path `{excluded}`"
+        );
+    }
+}
+
+#[test]
+fn excluded_runtime_paths_and_nested_nomp_are_blocked_in_archives_directories_and_registry() {
+    let temp = unique_temp_dir("excluded-runtime-paths").expect("temp dir");
+    let manifest = simple_ui_manifest("exc-demo", "0.1.0", "external");
+
+    // 1. Directory entry with double trailing slash (`ui//`) must be rejected by NompArchive::open.
+    let double_slash_path = temp.join("double-slash.nomp");
+    fs::write(
+        &double_slash_path,
+        build_zip_bytes(&[
+            ZipTestEntry::stored("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::stored("ui//", b""),
+        ])
+        .expect("build double slash zip"),
+    )
+    .expect("write double slash zip");
+    assert!(
+        matches!(
+            NompArchive::open(&double_slash_path),
+            Err(PluginError::InvalidRelativePath)
+        ),
+        "directory entry with trailing double slash `ui//` must be rejected"
+    );
+
+    // 2. Archive containing excluded dev dirs and nested `.nomp` opens for hashing parity,
+    //    but refuses `has_entry`, `read_entry`, `read_plugin_asset`, and `resolve_plugin_asset`.
+    let excluded_paths = [
+        "node_modules/pkg/index.js",
+        "target/debug/out.bin",
+        "tests/fixture.txt",
+        "wasm/src/lib.rs",
+        "nested/packed.nomp",
+        "root.NOMP",
+    ];
+    let archive_dir = temp.join("archive-plugins");
+    fs::create_dir_all(&archive_dir).expect("mkdir archive-plugins");
+    let mut entries = vec![
+        ZipTestEntry::deflated("plugin.nom", manifest.as_bytes()),
+        ZipTestEntry::deflated("ui/view.js", b"export const ok = true;"),
+    ];
+    for excluded in excluded_paths {
+        entries.push(ZipTestEntry::stored(excluded, b"secret-dev-payload"));
+    }
+    let archive_path = archive_dir.join("exc-demo-0.1.0.nomp");
+    fs::write(&archive_path, build_zip_bytes(&entries).expect("build zip")).expect("write archive");
+
+    let archive = NompArchive::open(&archive_path).expect("archive with dev entries opens");
+    assert!(archive.has_entry("ui/view.js"));
+    for excluded in excluded_paths {
+        assert!(
+            !archive.has_entry(excluded),
+            "NompArchive::has_entry must return false for excluded path `{excluded}`"
+        );
+        assert!(
+            matches!(
+                archive.read_entry(excluded, 4096),
+                Err(PluginError::InvalidRelativePath)
+            ),
+            "NompArchive::read_entry must reject excluded path `{excluded}`"
+        );
+    }
+
+    let mut archive_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    archive_registry.set_allow_external_plugins(true);
+    archive_registry
+        .load_external_plugins_dir(&archive_dir)
+        .expect("load archive plugin");
+    assert_registry_blocks_excluded_paths(
+        &archive_registry,
+        "exc-demo",
+        &excluded_paths,
+        "archive",
+    );
+
+    // 3. Unpacked directory plugin rejects `*.nomp` and excluded top-level dirs across read & resolve.
+    let unpacked_dir = temp.join("unpacked-plugins");
+    write_unpacked_plugin(
+        &unpacked_dir,
+        "exc-demo",
+        &manifest,
+        "export const ok = true;",
+    )
+    .expect("write unpacked plugin");
+    let plugin_root = unpacked_dir.join("exc-demo");
+    fs::create_dir_all(plugin_root.join("nested")).expect("mkdir nested");
+    fs::write(plugin_root.join("nested").join("packed.nomp"), b"fake zip").expect("write nomp");
+    fs::write(plugin_root.join("root.NOMP"), b"fake zip").expect("write root nomp");
+    fs::create_dir_all(plugin_root.join("wasm").join("src")).expect("mkdir wasm/src");
+    fs::write(
+        plugin_root.join("wasm").join("src").join("lib.rs"),
+        b"fn dev() {}",
+    )
+    .expect("write wasm/src/lib.rs");
+
+    let mut dir_registry = PluginRegistry::new(PluginTrustPolicy::new());
+    dir_registry.set_allow_external_plugins(true);
+    dir_registry
+        .load_external_plugins_dir(&unpacked_dir)
+        .expect("load unpacked plugin");
+    assert_registry_blocks_excluded_paths(
+        &dir_registry,
+        "exc-demo",
+        &["nested/packed.nomp", "root.NOMP", "wasm/src/lib.rs"],
+        "directory",
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn directory_package_sha256_skips_excluded_root_files_and_enforces_cumulative_cap() {
+    use stratomicon_plugin::compute_directory_package_sha256;
+
+    let temp = unique_temp_dir("dir-hash-parity-cap").expect("temp dir");
+    let manifest = simple_ui_manifest("hash-demo", "0.1.0", "external");
+    write_unpacked_plugin(&temp, "hash-demo", &manifest, "export const ok = true;")
+        .expect("write unpacked");
+    let plugin_root = temp.join("hash-demo");
+
+    // Root regular files matching excluded dev dir names must be skipped just like in `.nomp`.
+    for excluded_root_file in ["node_modules", "target", "tests", "wasm"] {
+        fs::write(plugin_root.join(excluded_root_file), b"dev-marker")
+            .expect("write root excluded regular file");
+    }
+
+    let dir_hash = compute_directory_package_sha256(&plugin_root).expect("hash dir");
+    let nomp_path = temp.join("hash-demo.nomp");
+    fs::write(
+        &nomp_path,
+        build_zip_bytes(&[
+            ZipTestEntry::deflated("plugin.nom", manifest.as_bytes()),
+            ZipTestEntry::deflated("ui/view.js", b"export const ok = true;"),
+            ZipTestEntry::stored("wasm", b"dev-marker"),
+            ZipTestEntry::stored("target", b"dev-marker"),
+        ])
+        .expect("build zip"),
+    )
+    .expect("write nomp");
+    let archive_hash = NompArchive::open(&nomp_path)
+        .expect("open nomp")
+        .compute_sha256_hex()
+        .expect("hash nomp");
+    assert_eq!(
+        dir_hash, archive_hash,
+        "directory hash must skip root files matching excluded top-level dev names to match .nomp"
+    );
+
+    // Cumulative uncompressed byte cap (64 MiB): 3 files x 22 MiB = 66 MiB must be rejected.
+    let big_dir = temp.join("big-plugin");
+    fs::create_dir_all(big_dir.join("assets")).expect("mkdir assets");
+    fs::write(big_dir.join("plugin.nom"), &manifest).expect("write manifest");
+    let twenty_two_mib = vec![b'x'; 22 * 1024 * 1024];
+    for index in 0..3 {
+        fs::write(
+            big_dir.join("assets").join(format!("blob-{index}.bin")),
+            &twenty_two_mib,
+        )
+        .expect("write 22 MiB file");
+    }
+    assert!(
+        matches!(
+            compute_directory_package_sha256(&big_dir),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "directory hashing must enforce cumulative MAX_ARCHIVE_UNCOMPRESSED_BYTES cap"
     );
 
     let _ = fs::remove_dir_all(&temp);

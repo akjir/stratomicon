@@ -690,3 +690,100 @@ test("Editor settings configure tab width, auto-format on save, and smart auto-i
         app.dispose();
     }
 });
+
+test("index:rebuilt preserves unsaved Raw .nom buffer without wiping dirty edits", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    let capturedRebuildIndex = null;
+    const helperPluginDescriptor = {
+        active: true,
+        blockHandlers: [],
+        description: "Test helper capturing shell.rebuildIndex.",
+        enabled: true,
+        entityHandlers: [],
+        fileHandlers: [],
+        id: "test-rebuild-trigger",
+        name: "Test rebuild trigger",
+        origin: "core",
+        packageFormat: "directory",
+        permissions: [],
+        required: false,
+        riskCategory: "inspectable_script",
+        riskLabel: "Medium",
+        riskLevel: "medium",
+        rulesetFiles: [],
+        status: "active",
+        sync: null,
+        ui: {
+            entry: "ui/trigger.js",
+            styles: null,
+            tagName: null,
+        },
+        uiSlots: [],
+        vaultSeeds: [],
+        version: "0.1.0",
+        wasmArtifactAvailable: false,
+        wasmCommands: [],
+        wasmDeclared: false,
+        wasmEnabled: false,
+    };
+    const baseTransport = createFakeTransport({ extraPlugins: [helperPluginDescriptor] });
+    let rebuildCount = 0;
+    const transport = {
+        ...baseTransport,
+        async rebuildIndex() {
+            rebuildCount += 1;
+            return {
+                blockCount: 5,
+                brokenLinkCount: 0,
+                entityCount: 3,
+                entityCountsByDirective: { document: 2, template: 1 },
+                linkCount: 1,
+            };
+        },
+    };
+    const app = mountApp({
+        documentObject,
+        globalObject: createTestGlobal(),
+        pluginModules: {
+            "mock-plugin://test-rebuild-trigger/ui/trigger.js": {
+                activate(context) {
+                    capturedRebuildIndex = () => context.shell.rebuildIndex();
+                    return { dispose() {} };
+                },
+            },
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+        assert.equal(typeof capturedRebuildIndex, "function");
+
+        // Enter Raw Edit mode and type unsaved edits.
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        documentObject.getElementById("mode-raw-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const rawEditor = documentObject.getElementById("raw-nom-editor");
+        const dirtyRawSource = `${rawEditor.value}\n// unsaved raw edit\n`;
+        rawEditor.value = dirtyRawSource;
+        rawEditor.dispatchEvent({ type: "input" });
+        assert.equal(documentObject.getElementById("raw-dirty-badge").textContent, "Unsaved");
+
+        // Trigger shell index:rebuilt directly while the Raw .nom buffer is dirty.
+        await capturedRebuildIndex();
+        await flushMicrotasks();
+
+        assert.equal(rebuildCount, 1, "rebuildIndex must execute");
+        assert.equal(
+            rawEditor.value,
+            dirtyRawSource,
+            "index:rebuilt must NOT wipe unsaved Raw .nom edits in a dirty pane"
+        );
+        assert.equal(documentObject.getElementById("raw-dirty-badge").textContent, "Unsaved");
+    } finally {
+        app.dispose();
+    }
+});

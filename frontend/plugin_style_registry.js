@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Shared generation-safe reference-counted stylesheet registry for lazily mounted plugin
+ * Web Components (`file_handler`, `entity_handler`, and `block_handler` views).
+ *
+ * Each `acquirePluginStylesheet` handle binds to the exact live entry instance created or
+ * incremented at mount time so a stale or purged mount calling `release()` can never decrement
+ * a newer generation's live `<link>` element.
+ */
+
+/**
+ * @typedef {{
+ *   count: number,
+ *   link: HTMLLinkElement,
+ * }} ManagedStylesheetEntry
+ */
+
+/**
+ * @typedef {{
+ *   release: () => void,
+ * }} PluginStylesheetHandle
+ */
+
+/** @type {WeakMap<Document, Map<string, ManagedStylesheetEntry>>} */
+const DOCUMENT_STYLESHEET_REFS = new WeakMap();
+const NOOP_STYLESHEET_HANDLE = Object.freeze({ release() {} });
+
+/**
+ * Attaches or increments a reference-counted handler stylesheet `<link>` in `documentObject.head`,
+ * skipping attachment when the App Shell plugin loader already owns a stylesheet for the URL.
+ * @param {Document | null | undefined} documentObject Target DOM document.
+ * @param {string} pluginId Verified owning plugin identifier.
+ * @param {string | null | undefined} stylesUrl Resolved stylesheet asset URL.
+ * @returns {PluginStylesheetHandle} Generation-bound idempotent release handle.
+ */
+export function acquirePluginStylesheet(documentObject, pluginId, stylesUrl) {
+    if (
+        !documentObject?.head ||
+        typeof pluginId !== "string" ||
+        pluginId.length === 0 ||
+        typeof stylesUrl !== "string" ||
+        stylesUrl.length === 0
+    ) {
+        return NOOP_STYLESHEET_HANDLE;
+    }
+    if (hasShellManagedPluginStylesheet(documentObject.head, pluginId, stylesUrl)) {
+        return NOOP_STYLESHEET_HANDLE;
+    }
+
+    let refMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
+    if (!refMap) {
+        refMap = new Map();
+        DOCUMENT_STYLESHEET_REFS.set(documentObject, refMap);
+    }
+
+    const key = `${pluginId}\0${stylesUrl}`;
+    let entry = refMap.get(key) ?? null;
+    if (entry !== null) {
+        if (entry.link.parentNode !== documentObject.head) {
+            documentObject.head.appendChild(entry.link);
+        }
+        entry.count += 1;
+    } else {
+        const link = documentObject.createElement("link");
+        link.setAttribute("rel", "stylesheet");
+        link.setAttribute("href", stylesUrl);
+        link.setAttribute("data-plugin-style", pluginId);
+        link.setAttribute("data-handler-managed-style", "true");
+        link.setAttribute("data-nom-handler-style", "true");
+        documentObject.head.appendChild(link);
+        entry = { count: 1, link };
+        refMap.set(key, entry);
+    }
+
+    const acquiredEntry = entry;
+    let released = false;
+    return {
+        release() {
+            if (released) {
+                return;
+            }
+            released = true;
+            const currentMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
+            if (!currentMap || currentMap.get(key) !== acquiredEntry) {
+                return;
+            }
+            acquiredEntry.count -= 1;
+            if (acquiredEntry.count <= 0) {
+                if (acquiredEntry.link.parentNode) {
+                    acquiredEntry.link.parentNode.removeChild(acquiredEntry.link);
+                }
+                currentMap.delete(key);
+            }
+        },
+    };
+}
+
+/**
+ * Removes all handler-managed stylesheet links and reference counts for `pluginId` from `documentObject`.
+ * @param {Document | null | undefined} documentObject Target DOM document.
+ * @param {string} pluginId Verified plugin identifier.
+ */
+export function purgePluginStylesheets(documentObject, pluginId) {
+    if (!documentObject || typeof pluginId !== "string" || pluginId.length === 0) {
+        return;
+    }
+    const refMap = DOCUMENT_STYLESHEET_REFS.get(documentObject);
+    if (!refMap) {
+        return;
+    }
+    const keyPrefix = `${pluginId}\0`;
+    for (const [key, entry] of [...refMap.entries()]) {
+        if (!key.startsWith(keyPrefix)) {
+            continue;
+        }
+        if (entry.link.parentNode) {
+            entry.link.parentNode.removeChild(entry.link);
+        }
+        refMap.delete(key);
+    }
+}
+
+/**
+ * Returns true when `head` already contains a shell-managed stylesheet `<link>` owned by `pluginId`.
+ * @param {HTMLHeadElement} head Target document head element.
+ * @param {string} pluginId Verified plugin identifier.
+ * @param {string} stylesUrl Resolved stylesheet asset URL.
+ * @returns {boolean}
+ */
+function hasShellManagedPluginStylesheet(head, pluginId, stylesUrl) {
+    const rawChildren = head.children ?? head.childNodes ?? [];
+    const children = Array.isArray(rawChildren) ? rawChildren : Array.from(rawChildren);
+    for (const child of children) {
+        const isHandlerManaged =
+            child.getAttribute?.("data-handler-managed-style") === "true" ||
+            child.getAttribute?.("data-nom-handler-style") === "true";
+        const isMatchingShellStyle =
+            child.getAttribute?.("data-plugin-style") === pluginId &&
+            !isHandlerManaged &&
+            child.getAttribute?.("href") === stylesUrl;
+        if (isMatchingShellStyle) {
+            return true;
+        }
+    }
+    return false;
+}

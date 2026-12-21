@@ -5,11 +5,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+import {
+    EXPECTED_SHELL_STYLESHEETS,
+    extractLinkedShellStylesheets,
+    readShellStylesheet,
+} from "./helpers/shell_styles.mjs";
+
 const APP_BASE_CSS_URL = new URL("../../plugins/core/app-base/ui/app-base.css", import.meta.url);
 const APP_BASE_DOM_URL = new URL("../../plugins/core/app-base/ui/workspace_dom.js", import.meta.url);
 const APP_LOG_CSS_URL = new URL("../../plugins/core/app-log/ui/app-log.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
-const STYLES_CSS_URL = new URL("../../frontend/styles.css", import.meta.url);
 
 const BLOCK_CARD_RULE_PATTERN = /(?:^|\n)\.block-card\s*\{([^}]*)\}/;
 const BLOCK_DRAG_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-drag-gutter\s*\{([^}]*)\}/;
@@ -55,7 +60,7 @@ function extractRuleBody(stylesheet, pattern, description) {
 }
 
 test("theme roots declare color-scheme and themed select chevron tokens for dark and light modes", () => {
-    const stylesheet = readFileSync(STYLES_CSS_URL, "utf8");
+    const stylesheet = readShellStylesheet();
 
     const darkRootBody = extractRuleBody(stylesheet, ROOT_BLOCK_PATTERN, ":root dark theme");
     assert.ok(
@@ -83,7 +88,7 @@ test("theme roots declare color-scheme and themed select chevron tokens for dark
 });
 
 test("select controls opt out of WebKitGTK native menulist painting and theme dropdown options", () => {
-    const stylesheet = readFileSync(STYLES_CSS_URL, "utf8");
+    const stylesheet = readShellStylesheet();
 
     const selectBody = extractRuleBody(stylesheet, SELECT_RULE_BLOCK_PATTERN, ".select-input");
     assert.ok(
@@ -143,7 +148,7 @@ test("all static select elements in index.html use the themed select-input class
 test("main view header exposes single Display/Edit toggle, Raw toggle, and persistent Delete while omitting manual Save and Discard controls", () => {
     const markup = readFileSync(INDEX_HTML_URL, "utf8");
     const appBaseDom = readFileSync(APP_BASE_DOM_URL, "utf8");
-    const stylesheet = `${readFileSync(STYLES_CSS_URL, "utf8")}\n${readFileSync(APP_BASE_CSS_URL, "utf8")}`;
+    const stylesheet = `${readShellStylesheet()}\n${readFileSync(APP_BASE_CSS_URL, "utf8")}`;
 
     for (const removedId of [
         "mode-display-button",
@@ -297,7 +302,7 @@ test("block reorder handle sits in an absolute outer left gutter and reveals on 
 });
 
 test("raw editor fills remaining viewport height with matching bottom window gap on desktop and compact screens", () => {
-    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
     const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
     const stylesheet = `${shellStyles}\n${appBaseStyles}`;
 
@@ -431,7 +436,7 @@ test("raw editor fills remaining viewport height with matching bottom window gap
 });
 
 test("Obsidian-aligned titlebar and right panel CSS align pinned window controls cleanly across open and collapsed states", () => {
-    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
     assert.ok(
         shellStyles.includes(".app-shell.window-custom-frame:not(.right-panel-collapsed) .titlebar-right-header"),
         "custom desktop frame must size right panel header to align with pinned window controls"
@@ -448,7 +453,7 @@ test("Obsidian-aligned titlebar and right panel CSS align pinned window controls
 });
 
 test("skeleton CSS styles zero-layout-width side panel resize handles, active drag guards, and compact hiding", () => {
-    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
 
     const handleBody = extractRuleBody(
         shellStyles,
@@ -493,7 +498,7 @@ test("skeleton CSS styles zero-layout-width side panel resize handles, active dr
 });
 
 test("ribbon highlights active plugin app buttons with accent state and left indicator bar", () => {
-    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
     const activeRibbonBody = extractRuleBody(
         shellStyles,
         /(?:^|\n)\.ribbon-actions\s+\.icon-btn\[aria-pressed="true"\],\s*\n\.ribbon-bottom-actions\s+\.icon-btn\[aria-pressed="true"\]\s*\{([^}]*)\}/,
@@ -512,7 +517,7 @@ test("ribbon highlights active plugin app buttons with accent state and left ind
 });
 
 test("disabled side panel toggle buttons stay grayed out and settings navigation styles plugin option dividers", () => {
-    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
     assert.ok(
         shellStyles.includes(".icon-btn:disabled"),
         "shell styles must dim disabled icon buttons such as unavailable panel toggles"
@@ -528,7 +533,7 @@ test("disabled side panel toggle buttons stay grayed out and settings navigation
 });
 
 test("Obsidian-style vault switcher popover, enlarged hero logo, and unified Plugins view CSS match theme tokens", () => {
-    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
     for (const requiredSelector of [
         ".vault-switcher-popover",
         ".vault-modal-overlay",
@@ -682,7 +687,7 @@ test("resting heading blocks render borderless and backgroundless with harmoniou
 });
 
 test("styles.css defines themed rules for File handling settings rows and binary fallback checkbox", () => {
-    const stylesheet = readFileSync(STYLES_CSS_URL, "utf8");
+    const stylesheet = readShellStylesheet();
 
     const checkboxBody = extractRuleBody(
         stylesheet,
@@ -727,7 +732,7 @@ test("styles.css defines themed rules for File handling settings rows and binary
 });
 
 test("styles.css defines themed rules for external plugins path display and security warning modal", () => {
-    const stylesheet = readFileSync(STYLES_CSS_URL, "utf8");
+    const stylesheet = readShellStylesheet();
 
     const pathBody = extractRuleBody(
         stylesheet,
@@ -991,7 +996,7 @@ test("app-base.css styles synchronized Raw line numbers, error highlight overlay
 });
 
 test("App Shell and Core plugin stylesheets enforce clean CSS ownership boundaries", () => {
-    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
     const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
     const appLogStyles = readFileSync(APP_LOG_CSS_URL, "utf8");
 
@@ -1027,7 +1032,7 @@ test("App Shell and Core plugin stylesheets enforce clean CSS ownership boundari
 });
 
 test("App Shell and app-base stylesheets define vertical viewport split, focus, and tab-drag selectors", () => {
-    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
     const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
 
     for (const requiredShellSelector of [
@@ -1066,7 +1071,7 @@ test("App Shell and app-base stylesheets define vertical viewport split, focus, 
 });
 
 test("app-base.css styles code blocks without clipping outer drag gutters or boxing block code", () => {
-    const shellStyles = readFileSync(STYLES_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
     const appBaseStyles = readFileSync(APP_BASE_CSS_URL, "utf8");
 
     const nomMountedBody = extractRuleBody(
@@ -1171,5 +1176,115 @@ test("app-base.css styles code blocks without clipping outer drag gutters or box
         cardFramedBody.includes("overflow: hidden"),
         false,
         ".block-card-framed must not clip the outer block drag gutter or drop bars"
+    );
+});
+
+test("shell styles split into ordered frontend/styles/*.css files, fix dialog hover contrast, eliminate hardcoded #ffffff and 6px radii, guard hover with :not(:disabled), and include focus rings and reduced motion", () => {
+    const indexHtml = readFileSync(INDEX_HTML_URL, "utf8");
+    assert.deepEqual(
+        extractLinkedShellStylesheets(indexHtml),
+        [...EXPECTED_SHELL_STYLESHEETS],
+        "index.html must link ordered frontend/styles/*.css stylesheets"
+    );
+    const shellStyles = readShellStylesheet();
+
+    const darkRootBody = extractRuleBody(shellStyles, ROOT_BLOCK_PATTERN, ":root dark theme");
+    assert.ok(
+        darkRootBody.includes("--on-accent:") && darkRootBody.includes("--on-danger:"),
+        ":root must define --on-accent and --on-danger foreground tokens"
+    );
+    const lightRootBody = extractRuleBody(
+        shellStyles,
+        LIGHT_THEME_BLOCK_PATTERN,
+        'html[data-theme="light"]'
+    );
+    assert.ok(
+        lightRootBody.includes("--on-accent:") && lightRootBody.includes("--on-danger:"),
+        'html[data-theme="light"] must define --on-accent and --on-danger foreground tokens'
+    );
+
+    // Default dialog button hover must not override solid primary or danger dialog buttons.
+    assert.equal(
+        /(?:^|\n)\.shell-dialog-btn:hover\s*\{/.test(shellStyles),
+        false,
+        "unscoped .shell-dialog-btn:hover must not override .shell-dialog-btn-primary or .shell-dialog-btn-danger"
+    );
+    assert.ok(
+        shellStyles.includes(
+            ".shell-dialog-btn:not(.shell-dialog-btn-primary):not(.shell-dialog-btn-danger):not(:disabled):hover"
+        ),
+        "default dialog button hover must exclude primary, danger, and disabled variants"
+    );
+    const primaryBtnBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.shell-dialog-btn-primary\s*\{([^}]*)\}/,
+        ".shell-dialog-btn-primary"
+    );
+    assert.ok(
+        primaryBtnBody.includes("color: var(--on-accent);"),
+        ".shell-dialog-btn-primary must use semantic var(--on-accent) foreground token"
+    );
+    assert.ok(
+        shellStyles.includes(".shell-dialog-btn-primary:hover:not(:disabled)"),
+        ".shell-dialog-btn-primary must declare an explicit high-contrast hover rule"
+    );
+    const dangerBtnBody = extractRuleBody(
+        shellStyles,
+        /(?:^|\n)\.shell-dialog-btn-danger\s*\{([^}]*)\}/,
+        ".shell-dialog-btn-danger"
+    );
+    assert.ok(
+        dangerBtnBody.includes("color: var(--on-danger);"),
+        ".shell-dialog-btn-danger must use semantic var(--on-danger) foreground token"
+    );
+    assert.ok(
+        shellStyles.includes(".shell-dialog-btn-danger:hover:not(:disabled)"),
+        ".shell-dialog-btn-danger must declare an explicit high-contrast hover rule"
+    );
+
+    // Strip :root and light theme token blocks before checking for literal #ffffff outside tokens.
+    const withoutTokenBlocks = shellStyles
+        .replace(ROOT_BLOCK_PATTERN, "")
+        .replace(LIGHT_THEME_BLOCK_PATTERN, "");
+    assert.equal(
+        /#ffffff\b/i.test(withoutTokenBlocks),
+        false,
+        "shell CSS rules outside theme token definitions must not hardcode #ffffff"
+    );
+    assert.equal(
+        /border-radius:\s*6px\b/.test(shellStyles),
+        false,
+        "shell CSS must use var(--radius-sm) instead of literal border-radius: 6px"
+    );
+
+    for (const requiredHoverSelector of [
+        ".window-control-btn:hover:not(:disabled)",
+        ".window-control-close:hover:not(:disabled)",
+        ".workspace-tab-close:hover:not(:disabled)",
+        ".tab-add-button:hover:not(:disabled)",
+        ".tab-list-item:hover:not(:disabled)",
+        ".btn-icon:hover:not(:disabled)",
+        ".settings-nav-item:hover:not(:disabled)",
+        ".plugin-options-btn:hover:not(:disabled)",
+    ]) {
+        assert.ok(
+            shellStyles.includes(requiredHoverSelector),
+            `shell CSS must guard control hover with :not(:disabled): ${requiredHoverSelector}`
+        );
+    }
+
+    assert.ok(
+        shellStyles.includes(".plugins-search-row:focus-within") &&
+            shellStyles.includes(".plugins-search-input:focus-visible"),
+        "plugins search input must declare visible focus ring styles"
+    );
+    assert.ok(
+        shellStyles.includes(".file-handling-search-row:focus-within") &&
+            shellStyles.includes(".file-handling-search-input:focus-visible"),
+        "file handling search input must declare visible focus ring styles"
+    );
+    assert.ok(
+        shellStyles.includes("@media (prefers-reduced-motion: reduce)"),
+        "shell CSS must honor prefers-reduced-motion: reduce"
     );
 });

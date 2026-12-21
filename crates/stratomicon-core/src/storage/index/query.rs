@@ -300,16 +300,15 @@ fn append_search_query_filter(
 
     let like_pattern = format!("%{}%", escape_like_pattern(&lowered));
     query.push_str(
-        " AND (
-            LOWER(e.title_plain) LIKE ? ESCAPE '\\'
-            OR LOWER(e.relative_path) LIKE ? ESCAPE '\\'
-            OR LOWER(e.directive) LIKE ? ESCAPE '\\'
-            OR EXISTS (SELECT 1 FROM entity_fields ef WHERE ef.entity_id = e.id AND LOWER(ef.value_plain) LIKE ? ESCAPE '\\')
-            OR EXISTS (SELECT 1 FROM blocks b WHERE b.entity_id = e.id AND LOWER(b.plain_text) LIKE ? ESCAPE '\\')
-            OR EXISTS (SELECT 1 FROM block_fields bf WHERE bf.entity_id = e.id AND (LOWER(bf.field_name) LIKE ? ESCAPE '\\' OR LOWER(bf.value_plain) LIKE ? ESCAPE '\\'))
+        " AND e.rowid IN (
+            SELECT rowid FROM entity_search_fts
+            WHERE title_plain LIKE ? ESCAPE '\\'
+               OR relative_path LIKE ? ESCAPE '\\'
+               OR directive LIKE ? ESCAPE '\\'
+               OR body_text LIKE ? ESCAPE '\\'
         )",
     );
-    for _ in 0..7 {
+    for _ in 0..4 {
         parameters.push(SqlValue::Text(like_pattern.clone()));
     }
 }

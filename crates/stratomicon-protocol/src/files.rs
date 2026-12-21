@@ -12,6 +12,20 @@ use stratomicon_core::{
 
 use crate::entities::{EntityDetailDto, NomDiagnosticDto};
 
+/// Forwards identically structured [`OpenedVaultFile`] variants into [`OpenedVaultFileDto`].
+macro_rules! forward_opened_vault_file {
+    (
+        $opened:expr,
+        { $($variant:ident { $($field:ident),+ $(,)? }),* $(,)? },
+        { $($rest:tt)* }
+    ) => {
+        match $opened {
+            $(OpenedVaultFile::$variant { $($field),+ } => Self::$variant { $($field),+ },)*
+            $($rest)*
+        }
+    };
+}
+
 /// Outcome of an off-lock conditional plugin asset or vault file read supporting zero-read `304`
 /// and bounded HTTP `Range` (`206 Partial Content` / `416 Range Not Satisfiable`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -282,30 +296,41 @@ pub enum OpenedVaultFileDto {
 
 impl From<OpenedVaultFile> for OpenedVaultFileDto {
     fn from(opened: OpenedVaultFile) -> Self {
-        match opened {
-            OpenedVaultFile::BinaryUnsupported { .. } => map_binary_unsupported_dto(opened),
-            OpenedVaultFile::ExternalOpen { .. } | OpenedVaultFile::RawText { .. } => {
-                map_external_or_raw_text_dto(opened)
-            }
-            OpenedVaultFile::InvalidNom { .. } | OpenedVaultFile::NomEntity { .. } => {
-                map_nom_file_dto(opened)
-            }
-            OpenedVaultFile::PluginHandled {
-                dispatch,
-                file_name,
-                relative_path,
-                size_bytes,
-                sync_rules,
-            } => map_plugin_handled_dto(
-                dispatch,
-                VaultFileCommonFields {
+        forward_opened_vault_file!(
+            opened,
+            {
+                BinaryUnsupported {
+                    detected_type, extension, file_name, folder_path,
+                    is_known_extension, relative_path, size_bytes, sync_rules,
+                },
+                ExternalOpen {
+                    detected_type, extension, file_name, folder_path,
+                    relative_path, size_bytes, sync_rules,
+                },
+                RawText { content, file_name, relative_path, size_bytes, sync_rules },
+            },
+            {
+                OpenedVaultFile::InvalidNom {
+                    diagnostic, file_name, raw_nom, relative_path, size_bytes, title,
+                } => Self::InvalidNom {
+                    diagnostic: NomDiagnosticDto::from(diagnostic),
                     file_name,
+                    raw_nom,
                     relative_path,
                     size_bytes,
-                    sync_rules,
+                    title,
                 },
-            ),
-        }
+                OpenedVaultFile::NomEntity { detail, relative_path } => Self::NomEntity {
+                    detail: Box::new(EntityDetailDto::from(*detail)),
+                    relative_path,
+                },
+                OpenedVaultFile::PluginHandled {
+                    dispatch, file_name, relative_path, size_bytes, sync_rules,
+                } => map_plugin_handled_dto(
+                    dispatch, file_name, relative_path, size_bytes, sync_rules,
+                ),
+            }
+        )
     }
 }
 
@@ -433,152 +458,15 @@ impl From<VaultFileEntry> for VaultFileEntryDto {
     }
 }
 
-/// Shared vault file metadata carried when mapping plugin-handled file dispatch results.
-struct VaultFileCommonFields {
+/// Maps a plugin-handled dispatch result exhaustively into [`OpenedVaultFileDto`].
+fn map_plugin_handled_dto(
+    dispatch: FileDispatchResult,
     file_name: String,
     relative_path: String,
     size_bytes: u64,
     sync_rules: ResolvedSyncRules,
-}
-
-/// Builds a safe [`OpenedVaultFileDto::BinaryUnsupported`] fallback for unexpected dispatch results.
-fn build_fallback_binary_unsupported(
-    detected_type: String,
-    common: VaultFileCommonFields,
 ) -> OpenedVaultFileDto {
-    let folder_path = common
-        .relative_path
-        .rsplit_once('/')
-        .map_or_else(String::new, |(parent, _)| parent.to_owned());
-    OpenedVaultFileDto::BinaryUnsupported {
-        detected_type,
-        extension: None,
-        file_name: common.file_name,
-        folder_path,
-        is_known_extension: false,
-        relative_path: common.relative_path,
-        size_bytes: common.size_bytes,
-        sync_rules: common.sync_rules,
-    }
-}
-
-/// Maps [`OpenedVaultFile::BinaryUnsupported`] into its wire DTO.
-fn map_binary_unsupported_dto(opened: OpenedVaultFile) -> OpenedVaultFileDto {
-    match opened {
-        OpenedVaultFile::BinaryUnsupported {
-            detected_type,
-            extension,
-            file_name,
-            folder_path,
-            is_known_extension,
-            relative_path,
-            size_bytes,
-            sync_rules,
-        } => OpenedVaultFileDto::BinaryUnsupported {
-            detected_type,
-            extension,
-            file_name,
-            folder_path,
-            is_known_extension,
-            relative_path,
-            size_bytes,
-            sync_rules,
-        },
-        other @ (OpenedVaultFile::ExternalOpen { .. }
-        | OpenedVaultFile::InvalidNom { .. }
-        | OpenedVaultFile::NomEntity { .. }
-        | OpenedVaultFile::PluginHandled { .. }
-        | OpenedVaultFile::RawText { .. }) => OpenedVaultFileDto::from(other),
-    }
-}
-
-/// Maps [`OpenedVaultFile::ExternalOpen`] and [`OpenedVaultFile::RawText`] into wire DTOs.
-fn map_external_or_raw_text_dto(opened: OpenedVaultFile) -> OpenedVaultFileDto {
-    match opened {
-        OpenedVaultFile::ExternalOpen {
-            detected_type,
-            extension,
-            file_name,
-            folder_path,
-            relative_path,
-            size_bytes,
-            sync_rules,
-        } => OpenedVaultFileDto::ExternalOpen {
-            detected_type,
-            extension,
-            file_name,
-            folder_path,
-            relative_path,
-            size_bytes,
-            sync_rules,
-        },
-        OpenedVaultFile::RawText {
-            content,
-            file_name,
-            relative_path,
-            size_bytes,
-            sync_rules,
-        } => OpenedVaultFileDto::RawText {
-            content,
-            file_name,
-            relative_path,
-            size_bytes,
-            sync_rules,
-        },
-        other @ (OpenedVaultFile::BinaryUnsupported { .. }
-        | OpenedVaultFile::InvalidNom { .. }
-        | OpenedVaultFile::NomEntity { .. }
-        | OpenedVaultFile::PluginHandled { .. }) => OpenedVaultFileDto::from(other),
-    }
-}
-
-/// Maps [`OpenedVaultFile::InvalidNom`] and [`OpenedVaultFile::NomEntity`] into wire DTOs.
-fn map_nom_file_dto(opened: OpenedVaultFile) -> OpenedVaultFileDto {
-    match opened {
-        OpenedVaultFile::InvalidNom {
-            diagnostic,
-            file_name,
-            raw_nom,
-            relative_path,
-            size_bytes,
-            title,
-        } => OpenedVaultFileDto::InvalidNom {
-            diagnostic: NomDiagnosticDto::from(diagnostic),
-            file_name,
-            raw_nom,
-            relative_path,
-            size_bytes,
-            title,
-        },
-        OpenedVaultFile::NomEntity {
-            detail,
-            relative_path,
-        } => OpenedVaultFileDto::NomEntity {
-            detail: Box::new(EntityDetailDto::from(*detail)),
-            relative_path,
-        },
-        other @ (OpenedVaultFile::BinaryUnsupported { .. }
-        | OpenedVaultFile::ExternalOpen { .. }
-        | OpenedVaultFile::PluginHandled { .. }
-        | OpenedVaultFile::RawText { .. }) => OpenedVaultFileDto::from(other),
-    }
-}
-
-/// Maps a plugin-handled dispatch result exhaustively into [`OpenedVaultFileDto`].
-fn map_plugin_handled_dto(
-    dispatch: FileDispatchResult,
-    common: VaultFileCommonFields,
-) -> OpenedVaultFileDto {
-    match dispatch {
-        FileDispatchResult::BinaryUnsupported { detected_type, .. } => {
-            build_fallback_binary_unsupported(detected_type, common)
-        }
-        FileDispatchResult::NativeNom | FileDispatchResult::RawText { .. } => {
-            build_fallback_binary_unsupported(
-                "Binary data (application/octet-stream)".to_owned(),
-                common,
-            )
-        }
+    let detected_type = match dispatch {
         FileDispatchResult::PluginHandled {
             handler,
             has_wasm,
@@ -587,19 +475,38 @@ fn map_plugin_handled_dto(
             ui_styles,
             ui_tag_name,
             wasm_enabled,
-        } => OpenedVaultFileDto::PluginHandled {
-            file_name: common.file_name,
-            handler,
-            has_wasm,
-            plugin_id,
-            relative_path: common.relative_path,
-            size_bytes: common.size_bytes,
-            sync_rules: common.sync_rules,
-            ui_entry,
-            ui_styles,
-            ui_tag_name,
-            wasm_enabled,
-        },
+        } => {
+            return OpenedVaultFileDto::PluginHandled {
+                file_name,
+                handler,
+                has_wasm,
+                plugin_id,
+                relative_path,
+                size_bytes,
+                sync_rules,
+                ui_entry,
+                ui_styles,
+                ui_tag_name,
+                wasm_enabled,
+            };
+        }
+        FileDispatchResult::BinaryUnsupported { detected_type, .. } => detected_type,
+        FileDispatchResult::NativeNom | FileDispatchResult::RawText { .. } => {
+            "Binary data (application/octet-stream)".to_owned()
+        }
+    };
+    let folder_path = relative_path
+        .rsplit_once('/')
+        .map_or_else(String::new, |(parent, _)| parent.to_owned());
+    OpenedVaultFileDto::BinaryUnsupported {
+        detected_type,
+        extension: None,
+        file_name,
+        folder_path,
+        is_known_extension: false,
+        relative_path,
+        size_bytes,
+        sync_rules,
     }
 }
 

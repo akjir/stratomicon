@@ -17,11 +17,11 @@ use stratomicon_plugin::{
 };
 
 use crate::error::CoreError;
-use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
-use crate::storage::fs_util::{
+use crate::fs_util::{
     read_regular_file_bounded_bytes, read_regular_file_bounded_utf8, write_bytes_atomically,
     write_utf8_atomically,
 };
+use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
 
 use super::types::{
     MovedVaultFile, RawTextFileDetail, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
@@ -204,11 +204,11 @@ pub(crate) fn ensure_safe_create_target_with_root(
     vault_root: &Path,
     target_relative: &str,
 ) -> Result<PathBuf, CoreError> {
+    ensure_contained_target_parent(canonical_root, vault_root, target_relative)?;
     let target_absolute = vault_root.join(target_relative);
     if fs::symlink_metadata(&target_absolute).is_ok() {
         return Err(CoreError::TargetPathExists);
     }
-    ensure_contained_target_parent(canonical_root, vault_root, target_relative)?;
     Ok(target_absolute)
 }
 
@@ -230,6 +230,7 @@ pub(crate) fn ensure_safe_move_target_with_root(
     source_relative: &str,
     target_relative: &str,
 ) -> Result<PathBuf, CoreError> {
+    ensure_contained_target_parent(canonical_root, vault_root, target_relative)?;
     let target_absolute = vault_root.join(target_relative);
 
     if let Ok(target_metadata) = fs::symlink_metadata(&target_absolute) {
@@ -244,7 +245,6 @@ pub(crate) fn ensure_safe_move_target_with_root(
         }
     }
 
-    ensure_contained_target_parent(canonical_root, vault_root, target_relative)?;
     Ok(target_absolute)
 }
 

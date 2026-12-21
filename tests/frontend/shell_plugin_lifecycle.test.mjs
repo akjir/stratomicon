@@ -9,11 +9,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { mountPluginHostView } from "../../frontend/file_views.js";
 import {
     disposeAllLazyPluginRuntimes,
+    disposeExternalLazyPluginRuntimes,
     getTrackedLazyPluginIds,
 } from "../../frontend/lazy_plugin_runtime.js";
-import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import { mountNomPluginElement, resolveBlockHandler } from "../../frontend/nom_plugin_views.js";
+import { createMockDocumentFromIndexHtml, flushMicrotasks, MockElement } from "./helpers/mock_dom.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and shell slots cleanly while syncing config policy", async () => {
@@ -1064,4 +1067,447 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
         app.dispose();
         disposeAllLazyPluginRuntimes();
     }
+});
+
+test("mid-load host-permission revocation, dispose/vault-close teardown, overlay cleanup, and bottom panel validation", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = {
+        HTMLElement: MockElement,
+        addEventListener() {},
+        customElements: doc.customElements,
+        innerHeight: 860,
+        innerWidth: 1344,
+        removeEventListener() {},
+    };
+    let coreEventListener = null;
+    let resolveFirstActivate = null;
+    let resolveSecondImport = null;
+    let resolveDisposeActivate = null;
+    let overlayCleanedUp = false;
+    let disposeOverlayCleanedUp = false;
+    const activationSnapshots = [];
+    const disposedIds = [];
+    const extPermRace = {
+        active: true,
+        approvedHostPermissions: ["system_fs:read"],
+        enabled: true,
+        hostPermissionsDeclared: true,
+        id: "ext-perm-race",
+        name: "Perm race",
+        origin: "external",
+        permissions: ["system_fs:read"],
+        required: false,
+        riskLevel: "high",
+        status: "active",
+        ui: { entry: "ui/perm-race.js", styles: "ui/perm-race.css", tagName: null },
+        uiSlots: [{ default: true, id: "perm-vp", order: 10, region: "viewport", title: "Perm" }],
+        wasmMode: "none",
+    };
+    const extCloseRace = {
+        active: true,
+        enabled: true,
+        id: "ext-close-race",
+        name: "Close race",
+        origin: "external",
+        permissions: [],
+        required: false,
+        riskLevel: "medium",
+        status: "active",
+        ui: { entry: "ui/close-race.js", styles: "ui/close-race.css", tagName: null },
+        uiSlots: [{ id: "close-status", order: 20, region: "status_bar", title: "Close" }],
+        wasmMode: "none",
+    };
+    const extDisposeRace = {
+        active: true,
+        enabled: true,
+        id: "ext-dispose-race",
+        name: "Dispose race",
+        origin: "external",
+        permissions: [],
+        required: false,
+        riskLevel: "medium",
+        status: "active",
+        ui: { entry: "ui/dispose-race.js", styles: "ui/dispose-race.css", tagName: null },
+        uiSlots: [{ default: true, id: "dispose-vp", order: 10, region: "viewport", title: "Dispose" }],
+        wasmMode: "none",
+    };
+    let currentPlugins = [];
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return structuredClone(currentPlugins);
+        },
+        async pluginSystemFsListDirectory() {
+            return { entries: [], parentPath: null, path: "/", truncated: false };
+        },
+        subscribeEvents(handler) {
+            coreEventListener = handler;
+            return () => {
+                coreEventListener = null;
+            };
+        },
+    });
+
+    let permLoadAttempt = 0;
+    let capturedPermShell = null;
+    const app = mountApp({
+        documentObject: doc,
+        globalObject,
+        async importPluginModule(url) {
+            if (url.includes("perm-race")) {
+                permLoadAttempt += 1;
+                const attempt = permLoadAttempt;
+                return {
+                    async activate(context) {
+                        capturedPermShell = context.shell;
+                        const hasRead = typeof context.systemFs?.listDirectory === "function";
+                        activationSnapshots.push({ attempt, hasRead });
+                        context.shell.registerViewport({
+                            default: true,
+                            id: `perm-vp-${attempt}`,
+                            mount({ container }) {
+                                container.textContent = `Attempt ${attempt}`;
+                            },
+                            title: "Perm",
+                        });
+                        if (attempt === 1) {
+                            context.shell.showDialog({
+                                body() {
+                                    return () => {
+                                        overlayCleanedUp = true;
+                                    };
+                                },
+                                title: "Mid-load dialog",
+                            });
+                            await new Promise((resolve) => {
+                                resolveFirstActivate = resolve;
+                            });
+                        }
+                        return {
+                            dispose() {
+                                disposedIds.push(`perm-${attempt}`);
+                            },
+                        };
+                    },
+                };
+            }
+            if (url.includes("close-race")) {
+                await new Promise((resolve) => {
+                    resolveSecondImport = resolve;
+                });
+                return {
+                    activate() {
+                        activationSnapshots.push({ attempt: 1, closeRaceActivated: true });
+                        return {
+                            dispose() {
+                                disposedIds.push("close-race");
+                            },
+                        };
+                    },
+                };
+            }
+            if (url.includes("dispose-race")) {
+                return {
+                    async activate(context) {
+                        context.shell.registerViewport({
+                            default: true,
+                            id: "dispose-vp",
+                            mount() {},
+                            title: "Dispose",
+                        });
+                        context.shell.showDialog({
+                            body() {
+                                return () => {
+                                    disposeOverlayCleanedUp = true;
+                                };
+                            },
+                            title: "Mid-dispose dialog",
+                        });
+                        await new Promise((resolve) => {
+                            resolveDisposeActivate = resolve;
+                        });
+                        return {
+                            dispose() {
+                                disposedIds.push("dispose-race");
+                            },
+                        };
+                    },
+                };
+            }
+            return {};
+        },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        assert.equal(typeof coreEventListener, "function", "core event listener must be subscribed");
+
+        // 1. Mid-load host-permission revocation during activate() with an open overlay.
+        currentPlugins = [extPermRace];
+        coreEventListener({
+            event: { type: "plugins_changed" },
+            seq: 4,
+            source: "api",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(typeof resolveFirstActivate, "function", "first activate must be paused");
+        assert.equal(doc.body.querySelectorAll(".shell-overlay-backdrop").length, 1);
+
+        currentPlugins = [{ ...extPermRace, approvedHostPermissions: [] }];
+        coreEventListener({
+            event: { type: "plugins_changed" },
+            seq: 5,
+            source: "api",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+
+        resolveFirstActivate();
+        await flushMicrotasks();
+        await flushMicrotasks();
+
+        assert.equal(overlayCleanedUp, true, "stale mid-load teardown must close plugin overlays");
+        assert.equal(doc.body.querySelectorAll(".shell-overlay-backdrop").length, 0);
+        assert.ok(disposedIds.includes("perm-1"), "stale mid-load activation must dispose");
+        assert.equal(
+            activationSnapshots.some((entry) => entry.attempt === 2 && entry.hasRead === false),
+            true,
+            "mid-load permission revocation must re-activate plugin with updated revoked permissions"
+        );
+        assert.ok(capturedPermShell, "must capture plugin shell API");
+
+        // 2. Mid-load vault_closed aborts pending external plugin import cleanly.
+        currentPlugins = [{ ...extPermRace, approvedHostPermissions: [] }, extCloseRace];
+        coreEventListener({
+            event: { type: "plugins_changed" },
+            seq: 6,
+            source: "api",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(typeof resolveSecondImport, "function", "close-race import must be paused");
+
+        currentPlugins = [];
+        coreEventListener({
+            event: { previousVaultPath: "/tmp/demo-vault", type: "vault_closed" },
+            seq: 7,
+            source: "api",
+            vaultEpoch: 2,
+        });
+        await flushMicrotasks();
+        resolveSecondImport();
+        await flushMicrotasks();
+        assert.equal(
+            activationSnapshots.some((entry) => entry.closeRaceActivated),
+            false,
+            "vault_closed must abort mid-load external plugin import"
+        );
+
+        // 3. Mid-load host dispose() aborts and tears down pending activation & its overlay.
+        currentPlugins = [extDisposeRace];
+        coreEventListener({
+            event: { type: "plugins_changed" },
+            seq: 8,
+            source: "api",
+            vaultEpoch: 3,
+        });
+        await flushMicrotasks();
+        assert.equal(typeof resolveDisposeActivate, "function", "dispose-race activate must be paused");
+        assert.equal(doc.body.querySelectorAll(".shell-overlay-backdrop").length, 1);
+
+        app.dispose();
+        resolveDisposeActivate();
+        await flushMicrotasks();
+        assert.equal(disposeOverlayCleanedUp, true, "host dispose mid-load must close plugin overlays");
+        assert.equal(doc.body.querySelectorAll(".shell-overlay-backdrop").length, 0);
+        assert.ok(disposedIds.includes("dispose-race"), "host dispose mid-load must dispose plugin");
+    } finally {
+        app.dispose();
+    }
+
+    // Dedicated "bottom" panel isolation check on a clean active plugin.
+    const panelDoc = createMockDocumentFromIndexHtml();
+    let testShell = null;
+    const panelApp = mountApp({
+        documentObject: panelDoc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        importPluginModule: async () => ({
+            activate(context) {
+                testShell = context.shell;
+                context.shell.registerViewport({
+                    default: true,
+                    id: "panel-check-vp",
+                    mount() {},
+                    title: "Panel check",
+                });
+                context.shell.registerPanelView("right", {
+                    default: true,
+                    id: "right-only-view",
+                    mount(container) {
+                        container.textContent = "Right view";
+                    },
+                    title: "Right view",
+                });
+                context.shell.registerPanelView(/** @type {any} */ ("bottom"), {
+                    id: "illegal-bottom-view",
+                    mount(container) {
+                        container.textContent = "Illegal bottom view";
+                    },
+                    title: "Bottom view",
+                });
+                context.shell.registerPanelFooter(/** @type {any} */ ("bottom"), {
+                    id: "illegal-bottom-footer",
+                    mount(container) {
+                        container.textContent = "Illegal bottom footer";
+                    },
+                });
+                return { dispose() {} };
+            },
+        }),
+        transport: createSkeletonTransport({
+            async listPlugins() {
+                return [
+                    {
+                        active: true,
+                        enabled: true,
+                        id: "panel-tester",
+                        name: "Panel tester",
+                        origin: "core",
+                        permissions: [],
+                        required: true,
+                        riskLevel: "low",
+                        status: "active",
+                        ui: { entry: "ui/panel-tester.js", styles: null, tagName: null },
+                        uiSlots: [{ default: true, id: "panel-check-vp", region: "viewport", title: "Panel check" }],
+                        wasmMode: "none",
+                    },
+                ];
+            },
+        }),
+    });
+    try {
+        await panelApp.ready;
+        assert.equal(panelDoc.getElementById("right-panel-body").textContent.includes("Illegal bottom"), false);
+        assert.equal(panelDoc.getElementById("right-panel-footer").textContent.includes("Illegal bottom"), false);
+        assert.equal(testShell.getActivePanelViewId(/** @type {any} */ ("bottom")), null);
+        assert.equal(testShell.isPanelOpen(/** @type {any} */ ("bottom")), false);
+        assert.equal(testShell.isPanelAvailable(/** @type {any} */ ("bottom")), false);
+        assert.equal(testShell.activatePanelView(/** @type {any} */ ("bottom"), "right-only-view"), false);
+    } finally {
+        panelApp.dispose();
+    }
+});
+
+test("disposeExternalLazyPluginRuntimes disposes external Web Components without lifecycle exports and keeps core mounts", async () => {
+    disposeAllLazyPluginRuntimes();
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = {
+        HTMLElement: MockElement,
+        customElements: doc.customElements,
+    };
+    const events = [];
+    const transport = {
+        kind: "tauri",
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+    };
+
+    const defineViewer = (tagName, label) => {
+        doc.registerCustomElement(
+            tagName,
+            class extends MockElement {
+                setPluginContext(ctx) {
+                    this._ctx = ctx;
+                    ctx.signal?.addEventListener("abort", () => events.push(`${label}:abort`), { once: true });
+                }
+
+                disconnectedCallback() {
+                    events.push(`${label}:disconnect`);
+                }
+            }
+        );
+    };
+    defineViewer("ext-plain-file-viewer", "ext-file");
+    defineViewer("ext-plain-block-viewer", "ext-block");
+    defineViewer("core-plain-block-viewer", "core-block");
+
+    const extFileContainer = doc.createElement("div");
+    const extBlockContainer = doc.createElement("div");
+    const coreBlockContainer = doc.createElement("div");
+
+    await mountPluginHostView(
+        extFileContainer,
+        {
+            fileName: "sample.ext",
+            handler: { extensions: [".ext"], mimeTypes: [], mode: "view", priority: 100 },
+            hasWasm: false,
+            kind: "plugin_handled",
+            pluginId: "ext-no-hooks-file",
+            relativePath: "sample.ext",
+            sizeBytes: 10,
+            syncRules: null,
+            uiEntry: "ui/file.js",
+            uiStyles: "ui/file.css",
+            uiTagName: "ext-plain-file-viewer",
+            wasmEnabled: false,
+        },
+        {
+            async importModule() {
+                return {};
+            },
+            plugin: { id: "ext-no-hooks-file", origin: "external", permissions: ["file:read"] },
+            transport,
+        }
+    );
+
+    const extBlockPlugin = {
+        active: true,
+        blockHandlers: [{ appliesTo: ["*"], directive: "plain_ext", priority: 100, tagName: "ext-plain-block-viewer" }],
+        id: "ext-no-hooks-block",
+        origin: "external",
+        permissions: [],
+        ui: { entry: "ui/block.js", styles: "ui/block.css", tagName: null },
+    };
+    const coreBlockPlugin = {
+        active: true,
+        blockHandlers: [{ appliesTo: ["*"], directive: "plain_core", priority: 100, tagName: "core-plain-block-viewer" }],
+        id: "core-no-hooks-block",
+        origin: "core",
+        permissions: [],
+        ui: { entry: "ui/core.js", styles: "ui/core.css", tagName: null },
+    };
+
+    const extMatch = resolveBlockHandler([extBlockPlugin], "document", "plain_ext");
+    const coreMatch = resolveBlockHandler([coreBlockPlugin], "document", "plain_core");
+    await mountNomPluginElement(extBlockContainer, extMatch, {}, {
+        globalObject,
+        importModule: async () => ({}),
+        transport,
+    });
+    const coreHandle = await mountNomPluginElement(coreBlockContainer, coreMatch, {}, {
+        globalObject,
+        importModule: async () => ({}),
+        transport,
+    });
+
+    assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-file"]').length, 1);
+    assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-block"]').length, 1);
+    assert.equal(doc.head.querySelectorAll('[data-plugin-style="core-no-hooks-block"]').length, 1);
+
+    const disposedIds = disposeExternalLazyPluginRuntimes();
+    assert.ok(disposedIds.includes("ext-no-hooks-file"), "external file_handler mount without exports must dispose");
+    assert.ok(disposedIds.includes("ext-no-hooks-block"), "external block_handler mount without exports must dispose");
+    assert.equal(disposedIds.includes("core-no-hooks-block"), false, "core mount must survive external disposal");
+    assert.ok(events.includes("ext-file:abort") && events.includes("ext-file:disconnect"));
+    assert.ok(events.includes("ext-block:abort") && events.includes("ext-block:disconnect"));
+    assert.equal(events.includes("core-block:disconnect"), false);
+    assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-file"]').length, 0);
+    assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-block"]').length, 0);
+    assert.equal(doc.head.querySelectorAll('[data-plugin-style="core-no-hooks-block"]').length, 1);
+
+    coreHandle?.dispose();
+    disposeAllLazyPluginRuntimes();
 });

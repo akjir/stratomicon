@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Declarative command router for plugin-scoped `context.transport.call(command, args)` invocations.
+ */
+
+import { TransportError } from "./transport_errors.js";
+
+/** @type {Map<string, (scoped: Record<string, any>, parameters: Record<string, any>, transportKind: string) => Promise<unknown>>} */
+const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
+    [
+        "get_active_schema",
+        (scoped, _parameters, transportKind) =>
+            invokeOptionalScoped(scoped, "getActiveSchema", [], transportKind),
+    ],
+    [
+        "get_sync_rules_for",
+        (scoped, parameters) => scoped.pluginGetSyncRulesFor(null, parameters.relativePath),
+    ],
+    [
+        "invoke_plugin_command",
+        (scoped, parameters) =>
+            scoped.invokePluginCommand(null, parameters.command, parameters.payload),
+    ],
+    [
+        "list_plugins",
+        (scoped, _parameters, transportKind) =>
+            invokeOptionalScoped(scoped, "listPlugins", [], transportKind),
+    ],
+    [
+        "list_vault_files",
+        (scoped, _parameters, transportKind) =>
+            invokeOptionalScoped(scoped, "listVaultFiles", [], transportKind),
+    ],
+    [
+        "open_file_externally",
+        (scoped, parameters, transportKind) =>
+            invokeOptionalScoped(
+                scoped,
+                "openFileExternally",
+                [parameters.relativePath],
+                transportKind
+            ),
+    ],
+    [
+        "open_vault_file",
+        (scoped, parameters, transportKind) =>
+            invokeOptionalScoped(
+                scoped,
+                "openVaultFile",
+                [parameters.relativePath, parameters.mimeType ?? null],
+                transportKind
+            ),
+    ],
+    ["plugin_clear_logs", (scoped) => scoped.pluginClearLogs()],
+    [
+        "plugin_clear_workspace_state",
+        (scoped, parameters) =>
+            scoped.pluginClearWorkspaceState(null, parameters.expectedVaultEpoch ?? null),
+    ],
+    [
+        "plugin_copy_vault_file",
+        (scoped, parameters) =>
+            scoped.pluginCopyVaultFile(
+                null,
+                parameters.sourceRelativePath,
+                parameters.targetRelativePath
+            ),
+    ],
+    [
+        "plugin_delete_folder",
+        (scoped, parameters) =>
+            scoped.pluginDeleteFolder(null, parameters.relativePath, Boolean(parameters.recursive)),
+    ],
+    [
+        "plugin_delete_vault_file",
+        (scoped, parameters) => scoped.pluginDeleteVaultFile(null, parameters.relativePath),
+    ],
+    [
+        "plugin_get_config",
+        (scoped, parameters) =>
+            scoped.pluginGetConfig(null, parameters.scope, parameters.key ?? null),
+    ],
+    ["plugin_get_logs", (scoped) => scoped.pluginGetLogs()],
+    [
+        "plugin_get_sync_rules_for",
+        (scoped, parameters) => scoped.pluginGetSyncRulesFor(null, parameters.relativePath),
+    ],
+    ["plugin_get_workspace_state", (scoped) => scoped.pluginGetWorkspaceState()],
+    [
+        "plugin_log_event",
+        (scoped, parameters) =>
+            scoped.pluginLogEvent(
+                null,
+                parameters.level,
+                parameters.event,
+                parameters.fields ?? {},
+                parameters.message ?? null
+            ),
+    ],
+    [
+        "plugin_move_folder",
+        (scoped, parameters) =>
+            scoped.pluginMoveFolder(
+                null,
+                parameters.oldRelativePath,
+                parameters.newRelativePath
+            ),
+    ],
+    [
+        "plugin_move_vault_file",
+        (scoped, parameters) =>
+            scoped.pluginMoveVaultFile(
+                null,
+                parameters.oldRelativePath,
+                parameters.newRelativePath
+            ),
+    ],
+    [
+        "plugin_read_vault_file_base64",
+        (scoped, parameters) => scoped.pluginReadVaultFileBase64(null, parameters.relativePath),
+    ],
+    [
+        "plugin_remove_config_option",
+        (scoped, parameters) =>
+            scoped.pluginRemoveConfigOption(null, parameters.key, parameters.scope ?? null),
+    ],
+    [
+        "plugin_rename_folder",
+        (scoped, parameters) =>
+            scoped.pluginRenameFolder(null, parameters.oldRelativePath, parameters.newName),
+    ],
+    [
+        "plugin_save_raw_text_file",
+        (scoped, parameters) =>
+            scoped.pluginSaveRawTextFile(null, parameters.relativePath, parameters.content),
+    ],
+    [
+        "plugin_save_workspace_state",
+        (scoped, parameters) =>
+            scoped.pluginSaveWorkspaceState(
+                null,
+                parameters.version,
+                parameters.data,
+                parameters.expectedVaultEpoch ?? null
+            ),
+    ],
+    [
+        "plugin_set_config_option",
+        (scoped, parameters) =>
+            scoped.pluginSetConfigOption(
+                null,
+                parameters.key,
+                parameters.value,
+                parameters.scope ?? null
+            ),
+    ],
+    [
+        "read_vault_file_base64",
+        (scoped, parameters) => scoped.pluginReadVaultFileBase64(null, parameters.relativePath),
+    ],
+    [
+        "save_raw_text_file",
+        (scoped, parameters) =>
+            scoped.pluginSaveRawTextFile(null, parameters.relativePath, parameters.content),
+    ],
+]);
+
+/**
+ * Dispatches generic `context.transport.call(command, args)` strictly through the plugin-scoped proxy.
+ * @param {Record<string, any>} scoped Scoped plugin transport methods.
+ * @param {string} command Canonical command name.
+ * @param {Record<string, any>} argumentsObject Command argument bag.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Promise<unknown>}
+ */
+export function dispatchScopedPluginCall(scoped, command, argumentsObject, transportKind) {
+    const handler = SCOPED_PLUGIN_CALL_HANDLERS.get(command);
+    if (handler === undefined) {
+        return rejectUnsupportedCommand(transportKind);
+    }
+    const parameters =
+        typeof argumentsObject === "object" && argumentsObject !== null ? argumentsObject : {};
+    return handler(scoped, parameters, transportKind);
+}
+
+/**
+ * Calls an optional method on `scoped` when present, rejecting with `unknown_command` otherwise.
+ * @param {Record<string, any>} scoped Scoped plugin transport methods.
+ * @param {string} methodName Target method name.
+ * @param {Array<unknown>} args Positional call arguments.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Promise<unknown>}
+ */
+function invokeOptionalScoped(scoped, methodName, args, transportKind) {
+    if (typeof scoped[methodName] !== "function") {
+        return rejectUnsupportedCommand(transportKind);
+    }
+    return scoped[methodName](...args);
+}
+
+/**
+ * Returns a rejected `TransportError` for unsupported or shell-restricted commands.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Promise<never>}
+ */
+function rejectUnsupportedCommand(transportKind) {
+    return Promise.reject(
+        new TransportError(
+            "unknown_command",
+            "Unsupported transport command requested by plugin.",
+            transportKind
+        )
+    );
+}

@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Ambient TypeScript contracts for NOM Base 1.0.0 AST nodes, STRAT-RULESET 0.5.0
+ * active schemas, validation diagnostics, and indexed entity DTOs.
+ */
+
+/** Incoming backlink reference DTO targeting an indexed entity. */
+interface BacklinkEntry {
+    label: string | null;
+    linkKind: "inline" | "field_ref" | string;
+    sourceBlockPath: string | null;
+    sourceEntityId: string;
+    sourceField: string;
+    sourceRelativePath: string;
+    sourceTitlePlain: string;
+}
+
+/** Outgoing interlink or ruleset-typed field reference DTO with live target resolution. */
+interface OutgoingLinkEntry {
+    label: string | null;
+    linkKind: "inline" | "field_ref" | string;
+    sourceBlockPath: string | null;
+    sourceField: string;
+    targetBlockPath: string | null;
+    targetEntityId: string;
+    targetRelativePath: string | null;
+    targetTitlePlain: string | null;
+}
+
+/** Tagged lossless Layer 1 `NOM Base 1.0.0` field argument token DTO. */
+type NomArgToken =
+    | { kind: "bare"; value: string }
+    | { kind: "quoted"; value: string };
+
+/** Layer 1 `NOM Base 1.0.0` field statement DTO preserving exact token forms. */
+interface NomField {
+    arguments: NomArgToken[];
+    name: string;
+}
+
+/** Ordered member inside a `NomBlock`: either a direct field or a nested sub-block. */
+type NomBlockMember =
+    | ({ kind: "field" } & NomField)
+    | ({ kind: "sub_block" } & NomBlock);
+
+/** Recursive Layer 1 `NOM Base 1.0.0` block DTO (Top-Level Blocks and Nested Sub-Blocks). */
+interface NomBlock {
+    children: NomBlockMember[];
+    directive: string;
+    id: string;
+    modified: string | null;
+}
+
+/** Deleted Top-Level Block tombstone record (`NOM Sync 1.0.0`). */
+interface DeletedBlockRecord {
+    blockId: string;
+    deletedAt: string;
+}
+
+/** Layer 1 `NOM Base 1.0.0` root Entity node DTO. */
+interface NomEntity {
+    blocks: NomBlock[];
+    directive: string;
+    fields: NomField[];
+    id: string;
+    modified: string | null;
+}
+
+/** Complete Layer 1 `NOM Base 1.0.0` file AST DTO. */
+interface NomFile {
+    deleted: DeletedBlockRecord[];
+    entity: NomEntity;
+    nomVersion: string;
+}
+
+/** Universal rule-blind filter payload for listing and searching indexed `.nom` entities. */
+interface EntityFilter {
+    blockDirective?: string | null;
+    blockFieldName?: string | null;
+    blockFieldValue?: string | null;
+    directive?: string | null;
+    entityFieldName?: string | null;
+    entityFieldValue?: string | null;
+    limit?: number | null;
+    searchQuery?: string | null;
+}
+
+/** Request payload for creating any Layer-1-valid `.nom` entity. */
+interface CreateEntityRequest {
+    blocks?: NomBlock[];
+    directive: string;
+    fields?: NomField[];
+    relativePath?: string | null;
+    title: string;
+}
+
+/** Indexed `.nom` entity summary row DTO. */
+interface EntitySummary {
+    blockCount: number;
+    directive: string;
+    fields: NomField[];
+    id: string;
+    modified: string;
+    relativePath: string;
+    titlePlain: string;
+}
+
+/** Inclusive finite floating-point range constraint (`STRAT-RULESET 0.5.0`). */
+interface FloatRange {
+    max: number;
+    min: number;
+}
+
+/** Inclusive signed 64-bit integer range constraint (`STRAT-RULESET 0.5.0`). */
+interface IntRange {
+    max: number;
+    min: number;
+}
+
+/** Inclusive length range constraint (`string` scalars; `ident`/`url` UTF-8 bytes). */
+interface LengthRange {
+    max: number;
+    min: number;
+}
+
+/** Tagged validated typed default literal (`STRAT-RULESET-009`). */
+type DefaultValue =
+    | { type: "bool"; value: boolean }
+    | { type: "date"; value: string }
+    | { type: "enum"; value: string }
+    | { type: "float"; value: number }
+    | { type: "ident"; value: string }
+    | { type: "int"; value: number }
+    | { type: "semver"; value: string }
+    | { type: "string"; value: string }
+    | { type: "url"; value: string }
+    | { type: "utc_timestamp"; value: string };
+
+/** Read-only `STRAT-RULESET 0.5.0` positional or variadic argument slot rule DTO. */
+interface ArgSlotRule {
+    defaultValue: DefaultValue | null;
+    description: string | null;
+    enumValues: string[];
+    floatRange: FloatRange | null;
+    intRange: IntRange | null;
+    kind: "fixed" | "rest" | string;
+    lengthRange: LengthRange | null;
+    maxArgs: number | null;
+    minArgs: number | null;
+    optional: boolean;
+    position: number | null;
+    primitiveType: string;
+}
+
+/** Explicit `allow_block` or `sub_block` directive cardinality bound DTO. */
+interface BlockRefBound {
+    directive: string;
+    max: number;
+    min: number;
+}
+
+/** Named `field` rule inside an entity, block, or sub-block rule DTO. */
+interface FieldRule {
+    description: string | null;
+    fixedArgs: ArgSlotRule[];
+    maxOccurrences: number;
+    minOccurrences: number;
+    name: string;
+    restArg: ArgSlotRule | null;
+}
+
+/** Wildcard `any_field` rule DTO. */
+interface WildcardFieldRule {
+    description: string | null;
+    fixedArgs: ArgSlotRule[];
+    maxOccurrences: number;
+    minOccurrences: number;
+    restArg: ArgSlotRule | null;
+    uniqueKeys: boolean;
+}
+
+/** Tagged `applies_to` or `parent` directive target selector DTO. */
+type TargetSelector =
+    | { directives: string[]; kind: "explicit" }
+    | { kind: "wildcard" };
+
+/** Metadata for one active compiled `ruleset` file DTO. */
+interface RulesetMeta {
+    description: string | null;
+    entityId: string;
+    namespace: string;
+    origin: "core" | "external" | string;
+    rulesetSpec: string;
+    version: string;
+}
+
+/** Compiled root `entity_rule` DTO (`STRAT-RULESET 0.5.0`). */
+interface EntityRule {
+    allowBlocks: BlockRefBound[];
+    anyField: WildcardFieldRule | null;
+    blocksMode: "open" | "closed" | string;
+    description: string | null;
+    directive: string;
+    fields: FieldRule[];
+    maxBlocks: number | null;
+    maxStmts: number | null;
+    namespace: string;
+    origin: "core" | "external" | string;
+    ruleId: string;
+    rulesetId: string;
+    unknownBlocks: "preserve" | "warn" | "reject" | string;
+    unknownFields: "preserve" | "warn" | "reject" | string;
+}
+
+/** Compiled Top-Level `block_rule` DTO (`STRAT-RULESET 0.5.0`). */
+interface BlockRule {
+    anyField: WildcardFieldRule | null;
+    appliesTo: TargetSelector;
+    description: string | null;
+    directive: string;
+    fields: FieldRule[];
+    maxStmts: number | null;
+    namespace: string;
+    origin: "core" | "external" | string;
+    ruleId: string;
+    rulesetId: string;
+    subBlockRefs: BlockRefBound[];
+    subBlocksMode: "open" | "closed" | string;
+    unknownFields: "preserve" | "warn" | "reject" | string;
+    unknownSubBlocks: "preserve" | "warn" | "reject" | string;
+}
+
+/** Compiled Nested `sub_block_rule` DTO (`STRAT-RULESET 0.5.0`). */
+interface SubBlockRule {
+    anyField: WildcardFieldRule | null;
+    description: string | null;
+    directive: string;
+    fields: FieldRule[];
+    isPluginPrivate: boolean;
+    maxStmts: number | null;
+    namespace: string;
+    origin: "core" | "external" | string;
+    parents: TargetSelector;
+    ruleId: string;
+    rulesetId: string;
+    subBlockRefs: BlockRefBound[];
+    subBlocksMode: "open" | "closed" | string;
+    unknownFields: "preserve" | "warn" | "reject" | string;
+    unknownSubBlocks: "preserve" | "warn" | "reject" | string;
+}
+
+/** Complete read-only wire projection of active compiled `STRAT-RULESET 0.5.0` rules. */
+interface ActiveSchema {
+    blockRules: BlockRule[];
+    entityRules: EntityRule[];
+    rulesets: RulesetMeta[];
+    subBlockRules: SubBlockRule[];
+}
+
+/** `STRAT-RULESET 0.5.0` ruleset authoring compile error DTO. */
+interface CompileError {
+    code: string;
+    column: number;
+    line: number;
+    message: string;
+    ruleBlockId: string | null;
+    rulesetEntityId: string | null;
+}
+
+/** Tagged top-level entity status inside `ValidationReport`. */
+type EntityValidationStatus =
+    | { kind: "matched"; ruleId: string; rulesetId: string }
+    | { kind: "meta_ruleset" }
+    | { kind: "unrecognized_entity" };
+
+/** Single Layer 2 validation diagnostic DTO (`STRAT-RULESET-015`). */
+interface ValidationDiagnostic {
+    address: string;
+    argIndex: number | null;
+    code: string;
+    column: number;
+    fieldName: string | null;
+    line: number;
+    message: string;
+    ruleId: string;
+    rulesetId: string;
+    severity: "error" | "warning" | string;
+}
+
+/** Complete Layer 2 `STRAT-RULESET 0.5.0` validation report DTO. */
+interface ValidationReport {
+    diagnostics: ValidationDiagnostic[];
+    entityStatus: EntityValidationStatus;
+    hasErrors: boolean;
+    isConformant: boolean;
+    truncated: boolean;
+}
+
+/** Complete resolved `.nom` entity detail DTO. */
+interface EntityDetail {
+    backlinks: BacklinkEntry[];
+    file: NomFile;
+    outgoingLinks: OutgoingLinkEntry[];
+    rawNom: string;
+    relativePath: string;
+    rulesetErrors: CompileError[];
+    stats: IndexStats;
+    title: string;
+    validation: ValidationReport;
+}
+
+/** Structured `.nom` syntax or validation diagnostic with UTF-16 editor highlight coordinates. */
+interface NomDiagnostic {
+    code: string;
+    endColumn: number;
+    endLine: number;
+    endOffset: number;
+    message: string;
+    startColumn: number;
+    startLine: number;
+    startOffset: number;
+}
+
+/** Faulty `.nom` save result persisted to disk and excluded from SQLite until repaired. */
+interface RawNomSaveInvalidResult {
+    diagnostic: NomDiagnostic;
+    rawNom: string;
+    relativePath: string;
+    stats: IndexStats;
+    status: "invalid";
+    title: string;
+}
+
+/** Valid `.nom` save result persisted to disk and indexed in SQLite. */
+interface RawNomSaveValidResult {
+    detail: EntityDetail;
+    status: "valid";
+}
+
+/** Tagged save outcome returned by `saveRawNomFile`. */
+type RawNomSaveResult = RawNomSaveInvalidResult | RawNomSaveValidResult;
+
+/** Live validation outcome returned by `validateRawNom` without modifying disk. */
+interface RawNomValidation {
+    diagnostic: NomDiagnostic | null;
+    rulesetErrors: CompileError[];
+    valid: boolean;
+    validation: ValidationReport | null;
+}

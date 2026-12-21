@@ -91,14 +91,7 @@ export function getMermaidRuntimeDiagnosticsForTests() {
  */
 export function releaseMermaidMount() {
     activeMountCount = Math.max(0, activeMountCount - 1);
-    if (activeMountCount === 0 && sandboxSession !== null && idleTeardownTimerId === null) {
-        idleTeardownTimerId = setTimeout(() => {
-            idleTeardownTimerId = null;
-            if (activeMountCount === 0) {
-                teardownSandboxSession();
-            }
-        }, IDLE_TEARDOWN_DELAY_MS);
-    }
+    scheduleIdleTeardown();
 }
 
 /**
@@ -130,9 +123,14 @@ export async function renderMermaidDiagram(request) {
         return { error: null, ok: true, svg: cached };
     }
 
+    const signal = request.signal ?? null;
     if (typeof testRendererOverride === "function") {
-        const result = await testRendererOverride({ source, theme: normalizedTheme });
-        if (result.ok && typeof result.svg === "string") {
+        const result = await awaitWithAbort(
+            testRendererOverride({ source, theme: normalizedTheme }),
+            signal,
+            { error: "Diagram render aborted.", ok: false, svg: null }
+        );
+        if (result.ok && typeof result.svg === "string" && !signal?.aborted) {
             storeCachedSvg(cacheKey, result.svg);
         }
         return result;
@@ -143,25 +141,32 @@ export async function renderMermaidDiagram(request) {
     }
 
     const capturedGeneration = runtimeGeneration;
-    const execution = renderQueueTail
+    const queuedExecution = renderQueueTail
         .catch(() => {})
-        .then(() =>
-            executeQueuedSandboxRender(
+        .then(() => {
+            if (signal?.aborted || runtimeGeneration !== capturedGeneration) {
+                return { error: "Diagram render aborted.", ok: false, svg: null };
+            }
+            return executeQueuedSandboxRender(
                 request.documentObject,
                 request.globalObject ?? globalThis,
                 request.sandboxUrl,
                 source,
                 normalizedTheme,
                 cacheKey,
-                request.signal ?? null,
+                signal,
                 capturedGeneration
-            )
-        );
-    renderQueueTail = execution.then(
+            );
+        });
+    renderQueueTail = queuedExecution.then(
         () => {},
         () => {}
     );
-    return execution;
+    return awaitWithAbort(queuedExecution, signal, {
+        error: "Diagram render aborted.",
+        ok: false,
+        svg: null,
+    });
 }
 
 /**
@@ -181,6 +186,58 @@ export function trimMermaidMemory() {
     clearIdleTeardownTimer();
     clearSvgCache();
     teardownSandboxSession();
+}
+
+/**
+ * Races `promise` against `signal` abort without leaking event listeners after settlement.
+ * @template T
+ * @param {Promise<T>} promise Target operation promise.
+ * @param {AbortSignal | null | undefined} signal Optional abort signal.
+ * @param {T} abortedValue Value resolved immediately when `signal` aborts.
+ * @returns {Promise<T>}
+ */
+function awaitWithAbort(promise, signal, abortedValue) {
+    if (!signal || typeof signal.addEventListener !== "function") {
+        return promise;
+    }
+    if (signal.aborted) {
+        return Promise.resolve(abortedValue);
+    }
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+            if (typeof signal.removeEventListener === "function") {
+                signal.removeEventListener("abort", handleAbort);
+            }
+        };
+        const handleAbort = () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            resolve(abortedValue);
+        };
+        signal.addEventListener("abort", handleAbort, { once: true });
+        promise.then(
+            (value) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                cleanup();
+                resolve(value);
+            },
+            (error) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                cleanup();
+                reject(error);
+            }
+        );
+    });
 }
 
 /**
@@ -323,6 +380,8 @@ function createSandboxSession(documentObject, globalObject, sandboxUrl) {
 
 /**
  * Ensures an active sandbox iframe session matching `(documentObject, sandboxUrl)` exists.
+ * Schedules idle teardown immediately when `activeMountCount === 0` after initialization completes
+ * so the hidden iframe can never leak if the last block unmounted while initializing.
  * @param {Document} documentObject Target DOM document.
  * @param {Record<string, any>} globalObject Window or test global scope.
  * @param {string} sandboxUrl Resolved sandbox HTML asset URL.
@@ -335,11 +394,23 @@ function ensureSandboxSession(documentObject, globalObject, sandboxUrl) {
         sandboxSession.sandboxUrl === sandboxUrl &&
         sandboxSession.iframe.parentNode !== null
     ) {
+        if (activeMountCount === 0) {
+            scheduleIdleTeardown();
+        }
         return sandboxSession;
     }
     teardownSandboxSession();
-    sandboxSession = createSandboxSession(documentObject, globalObject, sandboxUrl);
-    return sandboxSession;
+    const session = createSandboxSession(documentObject, globalObject, sandboxUrl);
+    sandboxSession = session;
+    void session.readyPromise.then(
+        () => {
+            if (sandboxSession === session && activeMountCount === 0) {
+                scheduleIdleTeardown();
+            }
+        },
+        () => {}
+    );
+    return session;
 }
 
 /**
@@ -351,6 +422,7 @@ function ensureSandboxSession(documentObject, globalObject, sandboxUrl) {
  * @param {"dark" | "light"} theme Normalized color theme.
  * @param {string} cacheKey Cache key (`${theme}\0${source}`).
  * @param {AbortSignal | null} signal Optional per-mount abort signal.
+ * @param {number} expectedGeneration Captured runtime generation token.
  * @returns {Promise<MermaidRenderResult>}
  */
 async function executeQueuedSandboxRender(
@@ -375,7 +447,7 @@ async function executeQueuedSandboxRender(
     let port;
     try {
         session = ensureSandboxSession(documentObject, globalObject, sandboxUrl);
-        port = await session.readyPromise;
+        port = await awaitWithAbort(session.readyPromise, signal, null);
     } catch (error) {
         return {
             error: error instanceof Error ? error.message : "Failed to initialize Mermaid sandbox.",
@@ -385,6 +457,7 @@ async function executeQueuedSandboxRender(
     }
 
     if (
+        port === null ||
         signal?.aborted ||
         runtimeGeneration !== expectedGeneration ||
         sandboxSession !== session ||
@@ -393,8 +466,13 @@ async function executeQueuedSandboxRender(
         return { error: "Diagram render aborted.", ok: false, svg: null };
     }
 
-    const result = await sendRenderRequest(session, port, source, theme);
-    if (result.ok && typeof result.svg === "string" && runtimeGeneration === expectedGeneration) {
+    const result = await sendRenderRequest(session, port, source, theme, signal);
+    if (
+        result.ok &&
+        typeof result.svg === "string" &&
+        !signal?.aborted &&
+        runtimeGeneration === expectedGeneration
+    ) {
         storeCachedSvg(cacheKey, result.svg);
     }
     return result;
@@ -491,35 +569,70 @@ function resolvePostMessageTargetOrigin(sandboxUrl, eventOrigin, baseHref = null
 }
 
 /**
- * Posts one render message across `port` and waits for its correlated response or timeout.
+ * Schedules idle sandbox teardown after `IDLE_TEARDOWN_DELAY_MS` when zero mounts remain active.
+ */
+function scheduleIdleTeardown() {
+    if (activeMountCount !== 0 || sandboxSession === null || idleTeardownTimerId !== null) {
+        return;
+    }
+    idleTeardownTimerId = setTimeout(() => {
+        idleTeardownTimerId = null;
+        if (activeMountCount === 0) {
+            teardownSandboxSession();
+        }
+    }, IDLE_TEARDOWN_DELAY_MS);
+}
+
+/**
+ * Posts one render message across `port` and waits for its correlated response, abort, or timeout.
  * @param {MermaidSandboxSession} session Active sandbox session.
  * @param {MessagePort} port Connected host `MessagePort`.
  * @param {string} source Mermaid diagram source.
  * @param {"dark" | "light"} theme Normalized theme name.
+ * @param {AbortSignal | null} [signal] Optional per-mount abort signal.
  * @returns {Promise<MermaidRenderResult>}
  */
-function sendRenderRequest(session, port, source, theme) {
+function sendRenderRequest(session, port, source, theme, signal = null) {
+    if (signal?.aborted) {
+        return Promise.resolve({ error: "Diagram render aborted.", ok: false, svg: null });
+    }
     const requestId = nextRequestId;
     nextRequestId += 1;
     return new Promise((resolve) => {
-        const timerId = setTimeout(() => {
+        let settled = false;
+        const finish = (result) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            clearTimeout(timerId);
             session.pendingRequests.delete(requestId);
+            if (signal && typeof signal.removeEventListener === "function") {
+                signal.removeEventListener("abort", handleAbort);
+            }
+            resolve(result);
+        };
+        const handleAbort = () => {
+            finish({ error: "Diagram render aborted.", ok: false, svg: null });
+        };
+        const timerId = setTimeout(() => {
+            finish({ error: "Mermaid diagram rendering timed out.", ok: false, svg: null });
             if (sandboxSession === session) {
                 teardownSandboxSession();
             }
-            resolve({ error: "Mermaid diagram rendering timed out.", ok: false, svg: null });
         }, RENDER_TIMEOUT_MS);
 
-        session.pendingRequests.set(requestId, { resolve, timerId });
+        session.pendingRequests.set(requestId, { resolve: finish, timerId });
+        if (signal && typeof signal.addEventListener === "function") {
+            signal.addEventListener("abort", handleAbort, { once: true });
+        }
         try {
             port.postMessage({ requestId, source, theme, type: "render" });
         } catch {
-            clearTimeout(timerId);
-            session.pendingRequests.delete(requestId);
+            finish({ error: "Mermaid sandbox channel closed unexpectedly.", ok: false, svg: null });
             if (sandboxSession === session) {
                 teardownSandboxSession();
             }
-            resolve({ error: "Mermaid sandbox channel closed unexpectedly.", ok: false, svg: null });
         }
     });
 }
@@ -575,7 +688,7 @@ function teardownSandboxSession() {
         clearTimeout(active.handshakeTimerId);
         active.handshakeTimerId = null;
     }
-    for (const pending of active.pendingRequests.values()) {
+    for (const pending of [...active.pendingRequests.values()]) {
         if (pending.timerId !== null) {
             clearTimeout(pending.timerId);
         }

@@ -12,8 +12,13 @@ import {
     renderRawTextFileView,
 } from "../../frontend/file_views.js";
 import { renderPluginsOverview } from "../../frontend/plugins_view.js";
+import { createShellSettingsController } from "../../frontend/settings_view.js";
 import { buildVaultFileTree, createTabWorkspace, openVaultFileInWorkspace } from "../../plugins/core/app-base/ui/workspace_model.js";
-import { StratomiconPdfViewer } from "../../plugins/core/pdf/ui/pdf-viewer.js";
+import {
+    StratomiconPdfViewer,
+    disposePluginRuntime as disposePdfPluginRuntime,
+    trimPluginMemory as trimPdfPluginMemory,
+} from "../../plugins/core/pdf/ui/pdf-viewer.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
 
 test("raw text view auto-saves edits without a manual Save button, and binary fallback triggers open externally", () => {
@@ -257,6 +262,20 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
         },
     };
 
+    const pdfPluginDescriptor = {
+        active: true,
+        enabled: true,
+        id: "pdf",
+        name: "PDF viewer",
+        origin: "core",
+        permissions: ["file:read", "sync:rules", "wasm:execute"],
+        required: false,
+        riskLevel: "high",
+        status: "active",
+        uiSlots: [],
+        wasmMode: "optional",
+    };
+
     const importedUrls = [];
     const activeHost = await mountPluginHostView(
         container,
@@ -278,6 +297,7 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
                 importedUrls.push(url);
             },
             onOpenExternally() {},
+            plugin: pdfPluginDescriptor,
             transport,
         }
     );
@@ -317,6 +337,7 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
         {
             async importModule() {},
             onOpenExternally() {},
+            plugin: pdfPluginDescriptor,
             transport,
         }
     );
@@ -325,6 +346,66 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
     assert.ok(container.querySelector("iframe"), "PDF preview must continue working without WASM");
     assert.ok(container.textContent.includes("graceful degradation"));
     degradedHost.dispose();
+});
+
+test("mountPluginHostView fails closed with empty permissions when options.plugin is omitted or mismatched", async () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    let capturedContext = null;
+    const originalCreate = doc.createElement.bind(doc);
+    doc.createElement = (tagName) => {
+        const element = originalCreate(tagName);
+        if (tagName === "stratomicon-failclosed-widget") {
+            element.setPluginContext = (context) => {
+                capturedContext = context;
+            };
+        }
+        return element;
+    };
+
+    const transport = {
+        async call() {
+            throw new Error("transport must not be reached without permissions");
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `http://127.0.0.1:3847/api/plugins/${pluginId}/assets/${assetPath}`;
+        },
+    };
+
+    const host = await mountPluginHostView(
+        container,
+        {
+            fileName: "secret.pdf",
+            handler: { extensions: [".pdf"], mimeTypes: ["application/pdf"], mode: "view", priority: 100 },
+            hasWasm: false,
+            kind: "plugin_handled",
+            pluginId: "pdf",
+            relativePath: "secret.pdf",
+            sizeBytes: 16,
+            uiEntry: "ui/widget.js",
+            uiStyles: null,
+            uiTagName: "stratomicon-failclosed-widget",
+            wasmEnabled: false,
+        },
+        {
+            async importModule() {},
+            onOpenExternally() {},
+            transport,
+        }
+    );
+
+    assert.ok(capturedContext, "widget must receive scoped context");
+    await assert.rejects(
+        () => capturedContext.config.get({ kind: "module", name: "global" }, "theme"),
+        (error) => error?.code === "permission_denied",
+        "omitting options.plugin must fail closed with permissions: []"
+    );
+    await assert.rejects(
+        () => capturedContext.transport.call("read_vault_file_base64", { relativePath: "secret.pdf" }),
+        (error) => error?.code === "permission_denied",
+        "omitting options.plugin must deny file:read"
+    );
+    host.dispose();
 });
 
 test("plugins overview renders top policy switches, unified alphabetical expandable cards, search, and required locks", () => {
@@ -633,6 +714,19 @@ test("plugin host exposes scoped pluginContext.config mediated exclusively throu
         {
             async importModule() {},
             onOpenExternally() {},
+            plugin: {
+                active: true,
+                enabled: true,
+                id: "pdf",
+                name: "PDF viewer",
+                origin: "core",
+                permissions: ["config:read", "config:write"],
+                required: false,
+                riskLevel: "medium",
+                status: "active",
+                uiSlots: [],
+                wasmMode: "none",
+            },
             transport,
         }
     );
@@ -809,5 +903,463 @@ test("external WASM approval button uses explicit wasmApproved state and hides w
     assert.ok(
         approvedCard.querySelector('[data-action="revoke-wasm"]'),
         "explicitly approved external WASM plugin must show Revoke WASM"
+    );
+});
+
+test("StratomiconPdfViewer guards concurrent renders against Blob URL leaks, guards catch on disposal, catches external open errors, and supports signal + runtime disposal/trim", async () => {
+    const doc = createMockDocument();
+    doc.registerCustomElement("stratomicon-pdf-viewer", StratomiconPdfViewer);
+
+    const originalCreateObjectURL = globalThis.URL?.createObjectURL;
+    const originalRevokeObjectURL = globalThis.URL?.revokeObjectURL;
+    const createdBlobUrls = [];
+    const revokedBlobUrls = [];
+    let blobSequence = 0;
+
+    globalThis.URL.createObjectURL = () => {
+        blobSequence += 1;
+        const url = `blob:stratomicon-pdf-test-${blobSequence}`;
+        createdBlobUrls.push(url);
+        return url;
+    };
+    globalThis.URL.revokeObjectURL = (url) => {
+        revokedBlobUrls.push(url);
+    };
+
+    const unhandledRejections = [];
+    const onUnhandledRejection = (reason) => {
+        unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    try {
+        // 1. Concurrent setPluginContext + connectedCallback must never leak an earlier Blob URL.
+        /** @type {Array<{ reject: (error: unknown) => void, resolve: (value: unknown) => void }>} */
+        const pendingReads = [];
+        let openExternalShouldReject = false;
+        const makeContext = (relativePath, signal = undefined) => ({
+            file: { fileName: "guide.pdf", relativePath, sizeBytes: 128 },
+            hasWasm: false,
+            pluginId: "pdf",
+            ...(signal ? { signal } : {}),
+            transport: {
+                call(command) {
+                    if (command === "read_vault_file_base64") {
+                        return new Promise((resolve, reject) => {
+                            pendingReads.push({ reject, resolve });
+                        });
+                    }
+                    if (command === "open_file_externally") {
+                        if (openExternalShouldReject) {
+                            return Promise.reject(new Error("OS opener unavailable"));
+                        }
+                        return Promise.resolve(null);
+                    }
+                    return Promise.resolve(null);
+                },
+            },
+            wasmEnabled: false,
+        });
+
+        const viewer = doc.createElement("stratomicon-pdf-viewer");
+        doc.body.appendChild(viewer);
+        const contextA = makeContext("docs/guide.pdf");
+        viewer.setPluginContext(contextA);
+        viewer.connectedCallback();
+        assert.equal(pendingReads.length, 2, "concurrent setPluginContext + connectedCallback trigger two reads");
+
+        // Resolve the superseded first read BEFORE the second read settles.
+        pendingReads[0].resolve({ bytesBase64: Buffer.from("%PDF-1.7\n").toString("base64") });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(
+            createdBlobUrls.length,
+            0,
+            "superseded earlier render generation must not create or leak a Blob URL"
+        );
+
+        // Resolve the active second read.
+        pendingReads[1].resolve({ bytesBase64: Buffer.from("%PDF-1.7\n").toString("base64") });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepEqual(createdBlobUrls, ["blob:stratomicon-pdf-test-1"]);
+        const mountedFrame = viewer.querySelector("iframe");
+        assert.ok(mountedFrame);
+        assert.equal(mountedFrame.getAttribute("src"), "blob:stratomicon-pdf-test-1");
+
+        // 2. Open externally rejection is caught cleanly and shows inline status alert without unhandled rejection.
+        openExternalShouldReject = true;
+        viewer.querySelector(".pdf-viewer-open-external").click();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(unhandledRejections.length, 0, "Open externally failure must not produce an unhandled rejection");
+        const alertBanner = viewer.querySelector('[role="alert"]');
+        assert.ok(alertBanner && alertBanner.hidden === false, "Open externally failure must show inline alert banner");
+        assert.ok(alertBanner.textContent.includes("OS opener unavailable"));
+
+        // 3. trimPluginMemory clears iframe src to about:blank and revokes Blob URLs.
+        trimPdfPluginMemory();
+        assert.equal(mountedFrame.getAttribute("src"), "about:blank", "trimPluginMemory must blank active iframe src");
+        assert.deepEqual(revokedBlobUrls, ["blob:stratomicon-pdf-test-1"], "trimPluginMemory must revoke active Blob URL");
+
+        // 4. Guarded catch block: detached viewer and superseded render rejecting read must not mutate DOM.
+        const detachedViewer = doc.createElement("stratomicon-pdf-viewer");
+        doc.body.appendChild(detachedViewer);
+        pendingReads.length = 0;
+        detachedViewer.setPluginContext(makeContext("docs/detached.pdf"));
+        assert.equal(pendingReads.length, 1);
+        const viewportBeforeDetach = detachedViewer.querySelector(".pdf-viewer-viewport");
+        detachedViewer.disconnectedCallback();
+        pendingReads[0].reject(new Error("read failed after detach"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(
+            viewportBeforeDetach?.querySelector(".pdf-viewer-fallback"),
+            null,
+            "rejected read after disconnect must NOT mutate detached viewport DOM"
+        );
+
+        const supersededViewer = doc.createElement("stratomicon-pdf-viewer");
+        doc.body.appendChild(supersededViewer);
+        pendingReads.length = 0;
+        supersededViewer.setPluginContext(makeContext("docs/old.pdf"));
+        supersededViewer.setPluginContext(makeContext("docs/new.pdf"));
+        assert.equal(pendingReads.length, 2);
+        pendingReads[1].resolve({ bytesBase64: Buffer.from("%PDF-1.7\n").toString("base64") });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const activeNewFrame = supersededViewer.querySelector("iframe");
+        assert.ok(activeNewFrame, "newer render must mount its iframe");
+        pendingReads[0].reject(new Error("stale read failed"));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(
+            supersededViewer.querySelector("iframe"),
+            activeNewFrame,
+            "superseded render rejection must NOT overwrite active iframe with fallback"
+        );
+        supersededViewer.disconnectedCallback();
+
+        // 5. context.signal abort + disposePluginRuntime deterministically blank iframe and revoke Blob URL.
+        const signalController = new AbortController();
+        const signalViewer = doc.createElement("stratomicon-pdf-viewer");
+        doc.body.appendChild(signalViewer);
+        pendingReads.length = 0;
+        signalViewer.setPluginContext(makeContext("docs/signaled.pdf", signalController.signal));
+        pendingReads[0].resolve({ bytesBase64: Buffer.from("%PDF-1.7\n").toString("base64") });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const signalFrame = signalViewer.querySelector("iframe");
+        const signalBlobUrl = signalFrame?.getAttribute("src");
+        assert.ok(signalBlobUrl?.startsWith("blob:stratomicon-pdf-test-"));
+
+        signalController.abort();
+        assert.equal(signalFrame?.getAttribute("src"), "about:blank", "AbortSignal must blank iframe src");
+        assert.ok(
+            revokedBlobUrls.includes(signalBlobUrl),
+            "AbortSignal must revoke active Blob URL"
+        );
+
+        // 6. disposePluginRuntime cleans up any remaining tracked viewers.
+        const runtimeViewer = doc.createElement("stratomicon-pdf-viewer");
+        doc.body.appendChild(runtimeViewer);
+        pendingReads.length = 0;
+        runtimeViewer.setPluginContext(makeContext("docs/runtime.pdf"));
+        pendingReads[0].resolve({ bytesBase64: Buffer.from("%PDF-1.7\n").toString("base64") });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const runtimeFrame = runtimeViewer.querySelector("iframe");
+        const runtimeBlobUrl = runtimeFrame?.getAttribute("src");
+        assert.ok(runtimeBlobUrl?.startsWith("blob:stratomicon-pdf-test-"));
+
+        disposePdfPluginRuntime();
+        assert.equal(runtimeFrame?.getAttribute("src"), "about:blank", "disposePluginRuntime must blank iframe src");
+        assert.ok(
+            revokedBlobUrls.includes(runtimeBlobUrl),
+            "disposePluginRuntime must revoke active Blob URL"
+        );
+    } finally {
+        disposePdfPluginRuntime();
+        process.off("unhandledRejection", onUnhandledRejection);
+        globalThis.URL.createObjectURL = originalCreateObjectURL;
+        globalThis.URL.revokeObjectURL = originalRevokeObjectURL;
+    }
+});
+
+test("rapid host-permission checkbox toggles compute from live state without overwriting earlier toggles", async () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const emittedUpdates = [];
+
+    const plugin = {
+        active: true,
+        approvedHostPermissions: [],
+        description: "Host explorer",
+        enabled: true,
+        id: "host-explorer",
+        name: "Host explorer",
+        origin: "external",
+        permissions: ["os:launch", "system_fs:read", "system_fs:trash", "system_fs:write"],
+        required: false,
+        riskLevel: "high",
+        status: "active",
+        uiSlots: [],
+        wasmMode: "none",
+    };
+
+    renderPluginsOverview(container, [plugin], {
+        allowExternalPlugins: true,
+        expandedPluginIds: new Set(["host-explorer"]),
+        globalWasmEnabled: false,
+        onSetHostPermissions(pluginId, permissions) {
+            emittedUpdates.push({ permissions, pluginId });
+        },
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+    });
+
+    const checkboxes = container.querySelectorAll('input[data-action="toggle-host-permission"]');
+    const readBox = checkboxes.find((node) => node.getAttribute("data-permission") === "system_fs:read");
+    const launchBox = checkboxes.find((node) => node.getAttribute("data-permission") === "os:launch");
+    const trashBox = checkboxes.find((node) => node.getAttribute("data-permission") === "system_fs:trash");
+
+    // Toggle 3 checkboxes rapidly BEFORE any re-render occurs.
+    readBox.checked = true;
+    readBox.dispatchEvent({ stopPropagation() {}, type: "change" });
+    launchBox.checked = true;
+    launchBox.dispatchEvent({ stopPropagation() {}, type: "change" });
+    trashBox.checked = true;
+    trashBox.dispatchEvent({ stopPropagation() {}, type: "change" });
+
+    assert.deepEqual(emittedUpdates, [
+        { permissions: ["system_fs:read"], pluginId: "host-explorer" },
+        { permissions: ["os:launch", "system_fs:read"], pluginId: "host-explorer" },
+        { permissions: ["os:launch", "system_fs:read", "system_fs:trash"], pluginId: "host-explorer" },
+    ]);
+
+    // Verify serialized settings controller host-permission updates do not drop rapid toggles.
+    const settingsContainer = doc.createElement("div");
+    doc.body.appendChild(settingsContainer);
+    const pendingResolvers = [];
+    const transportRequests = [];
+    let currentApproved = [];
+    const controller = createShellSettingsController({
+        addListener(target, eventName, handler, capture = false) {
+            target?.addEventListener?.(eventName, handler, capture);
+        },
+        documentObject: doc,
+        elements: { pluginsListContainer: settingsContainer },
+        onNotify() {},
+        async onPluginsChanged() {},
+        onThemeChange() {},
+        async onWindowFrameChange() {},
+    });
+    controller.setPluginPolicy({ allowExternalPlugins: true, globalWasmEnabled: false });
+    controller.setTransport({
+        async listPlugins() {
+            return [{ ...plugin, approvedHostPermissions: [...currentApproved] }];
+        },
+        async setPluginHostPermissions(pluginId, permissions) {
+            transportRequests.push({ permissions: [...permissions], pluginId });
+            return new Promise((resolve) => {
+                pendingResolvers.push(() => {
+                    currentApproved = [...permissions];
+                    resolve({ ...plugin, approvedHostPermissions: [...permissions] });
+                });
+            });
+        },
+    });
+    await controller.refreshPluginsList();
+    settingsContainer.querySelector('[data-plugin-id="host-explorer"]').click();
+
+    const sBoxes = settingsContainer.querySelectorAll('input[data-action="toggle-host-permission"]');
+    const sRead = sBoxes.find((node) => node.getAttribute("data-permission") === "system_fs:read");
+    const sLaunch = sBoxes.find((node) => node.getAttribute("data-permission") === "os:launch");
+    sRead.checked = true;
+    sRead.dispatchEvent({ stopPropagation() {}, type: "change" });
+    sLaunch.checked = true;
+    sLaunch.dispatchEvent({ stopPropagation() {}, type: "change" });
+
+    assert.equal(transportRequests.length, 1, "second host-permission IPC call must queue behind first");
+    pendingResolvers.shift()();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(transportRequests.length, 2, "second host-permission IPC call must run after first resolves");
+    assert.deepEqual(transportRequests[1].permissions, ["os:launch", "system_fs:read"]);
+    pendingResolvers.shift()();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(currentApproved, ["os:launch", "system_fs:read"]);
+    controller.dispose?.();
+});
+
+test("plugins view and file handling view preserve search input node, focus, and caret across background re-renders", () => {
+    const doc = createMockDocument();
+    const pluginsContainer = doc.createElement("div");
+    doc.body.appendChild(pluginsContainer);
+
+    const basePlugins = [
+        {
+            active: true,
+            description: "PDF viewer",
+            enabled: true,
+            id: "pdf",
+            name: "PDF viewer",
+            origin: "core",
+            required: false,
+            riskLevel: "high",
+            status: "active",
+            uiSlots: [],
+            wasmMode: "optional",
+        },
+        {
+            active: true,
+            description: "Mermaid diagrams",
+            enabled: true,
+            id: "mermaid",
+            name: "Mermaid",
+            origin: "core",
+            required: false,
+            riskLevel: "low",
+            status: "active",
+            uiSlots: [],
+            wasmMode: "none",
+        },
+    ];
+
+    let pluginQuery = "";
+    renderPluginsOverview(pluginsContainer, basePlugins, {
+        allowExternalPlugins: false,
+        globalWasmEnabled: true,
+        onSearchChange(query) {
+            pluginQuery = query;
+        },
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+        searchQuery: pluginQuery,
+    });
+
+    const pluginSearchInput = pluginsContainer.querySelector('[data-action="search-plugins"]');
+    pluginSearchInput.focus();
+    pluginSearchInput.value = "mer";
+    pluginSearchInput.setSelectionRange(3, 3);
+    pluginSearchInput.dispatchEvent({ type: "input" });
+    assert.equal(doc.activeElement, pluginSearchInput);
+
+    // Background plugins_changed re-render arrives while user is focused in search input.
+    renderPluginsOverview(
+        pluginsContainer,
+        [
+            ...basePlugins,
+            {
+                active: true,
+                description: "Mermaid extended",
+                enabled: true,
+                id: "mermaid-extra",
+                name: "Mermaid Extra",
+                origin: "external",
+                required: false,
+                riskLevel: "low",
+                status: "active",
+                uiSlots: [],
+                wasmMode: "none",
+            },
+        ],
+        {
+            allowExternalPlugins: true,
+            globalWasmEnabled: true,
+            onSearchChange(query) {
+                pluginQuery = query;
+            },
+            onToggleExternalApproval() {},
+            onToggleGlobalWasm() {},
+            searchQuery: pluginQuery,
+        }
+    );
+
+    const pluginSearchAfter = pluginsContainer.querySelector('[data-action="search-plugins"]');
+    assert.equal(
+        pluginSearchAfter === pluginSearchInput,
+        true,
+        "background re-render must reuse plugins search input element"
+    );
+    assert.equal(
+        doc.activeElement === pluginSearchInput,
+        true,
+        "background re-render must preserve search input focus"
+    );
+    assert.equal(pluginSearchAfter.selectionStart, 3);
+    assert.equal(pluginSearchAfter.selectionEnd, 3);
+    assert.deepEqual(
+        pluginsContainer.querySelectorAll(".plugin-row-card").map((card) => card.getAttribute("data-plugin-id")),
+        ["mermaid", "mermaid-extra"]
+    );
+
+    // Same focus preservation check for file handling overview.
+    const fileHandlingContainer = doc.createElement("div");
+    doc.body.appendChild(fileHandlingContainer);
+    let fileQuery = "";
+    const baseEntries = [
+        {
+            availablePlugins: [],
+            configuredHandler: null,
+            defaultPluginId: null,
+            effectiveHandler: "none",
+            extension: ".pdf",
+            isBinary: true,
+        },
+        {
+            availablePlugins: [],
+            configuredHandler: null,
+            defaultPluginId: null,
+            effectiveHandler: "none",
+            extension: ".png",
+            isBinary: true,
+        },
+    ];
+    renderFileHandlingOverview(fileHandlingContainer, baseEntries, {
+        onSearchChange(query) {
+            fileQuery = query;
+        },
+        onSelectHandler() {},
+        searchQuery: fileQuery,
+    });
+
+    const fileSearchInput = fileHandlingContainer.querySelector('[data-action="search-file-handlers"]');
+    fileSearchInput.focus();
+    fileSearchInput.value = "pd";
+    fileSearchInput.setSelectionRange(2, 2);
+    fileSearchInput.dispatchEvent({ type: "input" });
+    assert.equal(doc.activeElement, fileSearchInput);
+
+    renderFileHandlingOverview(
+        fileHandlingContainer,
+        [
+            ...baseEntries,
+            {
+                availablePlugins: [],
+                configuredHandler: null,
+                defaultPluginId: null,
+                effectiveHandler: "external",
+                extension: ".pdfa",
+                isBinary: true,
+            },
+        ],
+        {
+            onSearchChange(query) {
+                fileQuery = query;
+            },
+            onSelectHandler() {},
+            searchQuery: fileQuery,
+        }
+    );
+
+    const fileSearchAfter = fileHandlingContainer.querySelector('[data-action="search-file-handlers"]');
+    assert.equal(
+        fileSearchAfter === fileSearchInput,
+        true,
+        "background re-render must reuse file handling search input element"
+    );
+    assert.equal(
+        doc.activeElement === fileSearchInput,
+        true,
+        "background re-render must preserve file handling search focus"
+    );
+    assert.equal(fileSearchAfter.selectionStart, 2);
+    assert.equal(fileSearchAfter.selectionEnd, 2);
+    assert.deepEqual(
+        fileHandlingContainer.querySelectorAll(".file-handling-row").map((row) => row.getAttribute("data-extension")),
+        [".pdf", ".pdfa"]
     );
 });

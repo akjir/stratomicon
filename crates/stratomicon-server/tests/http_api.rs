@@ -11,6 +11,7 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use axum::body::Body;
@@ -18,14 +19,14 @@ mod tests {
     use axum::Router;
     use http_body_util::BodyExt;
     use serde_json::{json, Value};
-    use stratomicon_core::{CoreError, RuntimeMode};
+    use stratomicon_core::{ConfigScope, ConfigValue, CoreApi, CoreError, RuntimeMode};
     use stratomicon_library::constant_time_eq_bytes;
     use stratomicon_server::config::{ServerConfig, TransportMode, MAX_AUTH_TOKEN_BYTES};
     use stratomicon_server::error::ServerError;
     use stratomicon_server::security::{
         extract_bearer_token, is_allowed_loopback_origin, percent_decode_relative_path,
     };
-    use stratomicon_server::{build_router, ServerState};
+    use stratomicon_server::{build_router, ServerHostMode, ServerState, MAX_HTTP_BODY_BYTES};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tower::ServiceExt;
@@ -2255,5 +2256,346 @@ mod tests {
 
         assert_workspace_state_disabled_and_excluded_from_mcp(&router).await;
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    async fn assert_embedded_raw_config_remote_vault_switch_guards(
+        router: &Router,
+        shared_core: &Arc<Mutex<CoreApi>>,
+    ) {
+        let raw_enable = "\
+NOM 1.0.0
+
+config 4cFgRoOt01 2026-04-01T00:00:00Z {
+    config_spec 0.8.0
+    tier device
+
+    server 4sErVeR001 2026-04-01T00:00:00Z {
+        allow_remote_vault_switch true
+    }
+}
+";
+        let (raw_enable_status, raw_enable_body) = send_json(
+            router,
+            Method::POST,
+            "/api/config/save-raw",
+            Some(json!({ "rawSource": raw_enable })),
+            &[],
+        )
+        .await;
+        assert_eq!(raw_enable_status, StatusCode::CONFLICT);
+        assert_eq!(raw_enable_body["code"], json!("vault_switch_locked_by_app"));
+
+        let raw_preserve_false = "\
+NOM 1.0.0
+
+config 4cFgRoOt01 2026-04-01T00:00:00Z {
+    config_spec 0.8.0
+    tier device
+
+    editor 4eDiToR001 2026-04-01T00:00:00Z {
+        tab_width 2
+    }
+}
+";
+        let (raw_ok_status, raw_ok_body) = send_json(
+            router,
+            Method::POST,
+            "/api/config/save-raw",
+            Some(json!({ "rawSource": raw_preserve_false })),
+            &[],
+        )
+        .await;
+        assert_eq!(raw_ok_status, StatusCode::OK);
+        assert_eq!(raw_ok_body["modules"]["editor"]["tab_width"], json!(2));
+
+        {
+            let mut core = shared_core.lock().expect("core lock");
+            let _ = core
+                .set_config_option(
+                    ConfigScope::module("server").expect("server scope"),
+                    "allow_remote_vault_switch",
+                    ConfigValue::Bool(true),
+                )
+                .expect("desktop opt-in");
+        }
+        let (raw_revert_status, raw_revert_body) = send_json(
+            router,
+            Method::POST,
+            "/api/config/save-raw",
+            Some(json!({ "rawSource": raw_preserve_false })),
+            &[],
+        )
+        .await;
+        assert_eq!(raw_revert_status, StatusCode::CONFLICT);
+        assert_eq!(raw_revert_body["code"], json!("vault_switch_locked_by_app"));
+
+        let (raw_keep_true_status, _) = send_json(
+            router,
+            Method::POST,
+            "/api/config/save-raw",
+            Some(json!({ "rawSource": raw_enable })),
+            &[],
+        )
+        .await;
+        assert_eq!(raw_keep_true_status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn http_api_embedded_mode_blocks_remote_vault_switch_config_mutations() {
+        let shared_core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let state = ServerState::from_shared_core_with_mode(
+            Arc::clone(&shared_core),
+            ServerHostMode::Embedded,
+        );
+        let router = build_router(state);
+
+        let blocked_requests = [
+            (
+                "/api/config/set",
+                json!({
+                    "scope": { "kind": "module", "name": "server" },
+                    "key": "allow_remote_vault_switch",
+                    "value": true
+                }),
+            ),
+            (
+                "/api/config/set",
+                json!({
+                    "scope": { "kind": "section", "name": "server" },
+                    "key": "allow_remote_vault_switch",
+                    "value": true
+                }),
+            ),
+            (
+                "/api/config/remove",
+                json!({
+                    "scope": { "kind": "module", "name": "server" },
+                    "key": "allow_remote_vault_switch"
+                }),
+            ),
+            (
+                "/api/plugins/config/set",
+                json!({
+                    "pluginId": "app-base",
+                    "scope": { "kind": "module", "name": "server" },
+                    "key": "allow_remote_vault_switch",
+                    "value": true
+                }),
+            ),
+            (
+                "/api/plugins/config/remove",
+                json!({
+                    "pluginId": "app-base",
+                    "scope": { "kind": "module", "name": "server" },
+                    "key": "allow_remote_vault_switch"
+                }),
+            ),
+        ];
+
+        for (path, payload) in blocked_requests {
+            let (status, body) = send_json(&router, Method::POST, path, Some(payload), &[]).await;
+            assert_eq!(status, StatusCode::CONFLICT, "expected 409 for {path}");
+            assert_eq!(
+                body["code"],
+                json!("vault_switch_locked_by_app"),
+                "expected lock code for {path}"
+            );
+        }
+
+        assert_embedded_raw_config_remote_vault_switch_guards(&router, &shared_core).await;
+    }
+
+    #[tokio::test]
+    async fn http_api_returns_json_413_payload_too_large_and_accepts_explicit_null_optional_fields()
+    {
+        let vault_dir = unique_temp_dir("413-and-null-parity");
+        fs::create_dir_all(&vault_dir).expect("vault dir");
+        let (router, vault_str) = setup_seeded_router(&vault_dir);
+        let (open_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/vault/open",
+            Some(json!({ "rawPath": vault_str, "seedIfEmpty": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(open_status, StatusCode::OK);
+
+        // Oversized POST /api/* body (> MAX_HTTP_BODY_BYTES) must return JSON 413 envelope.
+        let oversized_body = vec![b'a'; MAX_HTTP_BODY_BYTES + 1];
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/entities/validate-raw")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(oversized_body))
+            .expect("oversized request");
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router oneshot");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let envelope: Value = serde_json::from_slice(&bytes)
+            .expect("413 response on /api/* must be a valid JSON error envelope");
+        assert_eq!(envelope["code"], json!("payload_too_large"));
+
+        // Explicit null for filter on POST /api/entities/list matches Tauri IPC parity.
+        let (list_null_status, list_null_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/entities/list",
+            Some(json!({ "filter": null })),
+            &[],
+        )
+        .await;
+        assert_eq!(list_null_status, StatusCode::OK);
+        assert!(list_null_body.is_array());
+
+        // Explicit null for fields on POST /api/logs/event and /api/plugins/logs/emit matches IPC.
+        let (log_null_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/logs/event",
+            Some(json!({
+                "level": "info",
+                "subsystem": "ui",
+                "event": "null_fields_test",
+                "fields": null,
+                "message": null
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(log_null_status, StatusCode::OK);
+
+        let (plugin_log_null_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/logs/emit",
+            Some(json!({
+                "pluginId": "app-base",
+                "level": "info",
+                "event": "plugin_null_fields_test",
+                "fields": null,
+                "message": null
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_log_null_status, StatusCode::OK);
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[tokio::test]
+    async fn http_api_supports_plugin_asset_range_206_416_304_and_accept_ranges() {
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let router = build_router(state);
+
+        let asset_uri = "/api/plugins/pdf/assets/ui/pdf-viewer.js";
+        let (full_status, full_headers, full_bytes) =
+            send_raw(&router, Method::GET, asset_uri, &[]).await;
+        assert_eq!(full_status, StatusCode::OK);
+        assert!(full_bytes.len() > 32);
+        assert_eq!(
+            full_headers
+                .get(header::ACCEPT_RANGES)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes")
+        );
+        let etag = full_headers
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("plugin asset ETag")
+            .to_owned();
+
+        let (partial_status, partial_headers, partial_bytes) =
+            send_raw(&router, Method::GET, asset_uri, &[("range", "bytes=0-15")]).await;
+        assert_eq!(partial_status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial_bytes, &full_bytes[..16]);
+        assert_eq!(
+            partial_headers
+                .get(header::ACCEPT_RANGES)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            partial_headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("bytes 0-15/{}", full_bytes.len()).as_str())
+        );
+
+        let (unsatisfiable_status, unsatisfiable_headers, unsatisfiable_bytes) = send_raw(
+            &router,
+            Method::GET,
+            asset_uri,
+            &[("range", "bytes=99999999-999999999")],
+        )
+        .await;
+        assert_eq!(unsatisfiable_status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert!(unsatisfiable_bytes.is_empty());
+        assert_eq!(
+            unsatisfiable_headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("bytes */{}", full_bytes.len()).as_str())
+        );
+
+        let (cached_status, _, cached_bytes) = send_raw(
+            &router,
+            Method::GET,
+            asset_uri,
+            &[("if-none-match", etag.as_str()), ("range", "bytes=0-15")],
+        )
+        .await;
+        assert_eq!(cached_status, StatusCode::NOT_MODIFIED);
+        assert!(cached_bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_api_rejects_duplicate_authorization_headers() {
+        let token = "valid-bearer-token-123";
+        let state =
+            ServerState::new(RuntimeMode::LocalVault).with_auth_token(Some(token.to_owned()));
+        let router = build_router(state);
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/runtime/status")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::AUTHORIZATION, "Bearer second-token")
+            .body(Body::empty())
+            .expect("duplicate auth request");
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router oneshot");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer")
+        );
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let envelope: Value = serde_json::from_slice(&bytes).expect("JSON error envelope");
+        assert_eq!(envelope["code"], json!("unauthorized"));
     }
 }

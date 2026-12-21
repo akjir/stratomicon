@@ -6,12 +6,49 @@
 use std::collections::BTreeMap;
 
 use crate::error::PluginError;
+use crate::manifest::paths;
 use crate::manifest::types::{
     PluginManifest, PluginOrigin, VaultSeedSpec, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
 };
-use crate::manifest::validate;
 use crate::package::directory::PluginPackageSource;
-use crate::registry::types::{ActiveCoreVaultSeed, ActivePluginRuleset, RegisteredPlugin};
+use crate::registry::dispatch;
+use crate::registry::types::{
+    ActiveCoreVaultSeed, ActivePluginRuleset, RegisteredPlugin, ResolvedPluginAsset,
+};
+use crate::security::PluginTrustPolicy;
+
+/// Reads all starter vault seed `.nom` files declared by active [`PluginOrigin::Core`] plugins.
+pub(crate) fn read_active_core_vault_seeds(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+) -> Result<Vec<ActiveCoreVaultSeed>, PluginError> {
+    let mut collected = Vec::new();
+    for entry in plugins.values() {
+        if entry.origin != PluginOrigin::Core
+            || !dispatch::is_entry_active(policy, entry)
+            || entry.manifest.vault_seeds.is_empty()
+        {
+            continue;
+        }
+        collect_entry_vault_seeds(entry, &mut collected)?;
+    }
+    Ok(collected)
+}
+
+/// Reads all `STRAT-RULESET 0.5.0` `.nom` files declared by currently active plugins.
+pub(crate) fn read_active_plugin_rulesets(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+) -> Result<Vec<ActivePluginRuleset>, PluginError> {
+    let mut collected = Vec::new();
+    for entry in plugins.values() {
+        if !dispatch::is_entry_active(policy, entry) || entry.manifest.rulesets.is_empty() {
+            continue;
+        }
+        collect_entry_rulesets(entry, &mut collected)?;
+    }
+    Ok(collected)
+}
 
 /// Reads all declared ruleset files for one active [`RegisteredPlugin`] in sorted path order.
 pub(crate) fn collect_entry_rulesets(
@@ -58,6 +95,35 @@ pub(crate) fn collect_entry_vault_seeds(
     Ok(())
 }
 
+/// Reads a validated read-only plugin UI asset directly from an active plugin package.
+pub(crate) fn read_plugin_asset(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    plugin_id: &str,
+    raw_asset_path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PluginError> {
+    let entry = dispatch::require_active_plugin(plugins, policy, plugin_id)?;
+    let validated = paths::validate_runtime_asset_path_str(raw_asset_path)?;
+    entry.package_source.read_file(validated, max_bytes)
+}
+
+/// Resolves a validated active plugin asset handle for off-lock `ETag` checks and reading.
+pub(crate) fn resolve_plugin_asset(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    plugin_id: &str,
+    raw_asset_path: &str,
+) -> Result<ResolvedPluginAsset, PluginError> {
+    let entry = dispatch::require_active_plugin(plugins, policy, plugin_id)?;
+    let normalized = paths::validate_runtime_asset_path_str(raw_asset_path)?.to_owned();
+    Ok(ResolvedPluginAsset {
+        asset_path: normalized,
+        package_sha256: entry.package_sha256.clone(),
+        package_source: entry.package_source.clone(),
+    })
+}
+
 /// Attaches an in-memory `STRAT-RULESET 0.5.0` `.nom` source to an inline-registered plugin.
 pub(crate) fn register_inline_ruleset(
     plugins: &mut BTreeMap<String, RegisteredPlugin>,
@@ -65,7 +131,7 @@ pub(crate) fn register_inline_ruleset(
     path: &str,
     raw_nom: String,
 ) -> Result<(), PluginError> {
-    let normalized = validate::validate_manifest_runtime_path(path)?;
+    let normalized = paths::validate_manifest_runtime_path(path)?;
     if raw_nom.len() > MAX_RULESET_FILE_BYTES {
         return Err(PluginError::RulesetFileTooLarge {
             length: raw_nom.len(),
@@ -94,7 +160,7 @@ pub(crate) fn register_inline_vault_seed(
     source: &str,
     raw_nom: String,
 ) -> Result<(), PluginError> {
-    let normalized = validate::validate_manifest_runtime_path(source)?;
+    let normalized = paths::validate_manifest_runtime_path(source)?;
     if raw_nom.len() > MAX_SEED_FILE_BYTES {
         return Err(PluginError::SeedFileTooLarge {
             length: raw_nom.len(),

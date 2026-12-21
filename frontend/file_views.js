@@ -14,6 +14,7 @@ import {
     createScopedPluginConfigApi,
     createScopedPluginTransport,
 } from "./plugin_sandbox.js";
+import { acquirePluginStylesheet } from "./plugin_style_registry.js";
 import { appendPackageVersionQuery, createPluginLogApi } from "./shell_dom.js";
 import { STRATOMICON_UI } from "./stratomicon-ui/index.js";
 
@@ -64,18 +65,15 @@ export function formatVaultFileSize(rawBytes) {
 export async function mountPluginHostView(container, openedFile, options) {
     const documentObject = container.ownerDocument;
     const importModule = options.importModule ?? defaultDynamicImport;
+    const mountAbortController = new AbortController();
     let disposed = false;
-    /** @type {HTMLLinkElement | null} */
-    let activeStyleLink = null;
+    let styleHandle = { release() {} };
     /** @type {PluginHostElement | null} */
     let mountedElement = null;
     let unregisterMount = () => {};
 
     const detachStylesheet = () => {
-        if (activeStyleLink !== null && activeStyleLink.parentNode) {
-            activeStyleLink.parentNode.removeChild(activeStyleLink);
-        }
-        activeStyleLink = null;
+        styleHandle.release();
     };
 
     const isStale = () => {
@@ -101,6 +99,11 @@ export async function mountPluginHostView(container, openedFile, options) {
         disposed = true;
         unregisterMount();
         unregisterMount = () => {};
+        try {
+            mountAbortController.abort();
+        } catch {
+            // Continue element disposal even if an abort listener throws.
+        }
         const activeElement = mountedElement;
         mountedElement = null;
         try {
@@ -141,44 +144,42 @@ export async function mountPluginHostView(container, openedFile, options) {
         return { dispose };
     }
 
-    if (typeof openedFile.uiStyles === "string" && documentObject.head) {
+    if (typeof openedFile.uiStyles === "string" && openedFile.uiStyles.length > 0) {
         const rawStylesUrl = options.transport.resolvePluginAssetUrl(
             openedFile.pluginId,
             openedFile.uiStyles
         );
         const stylesUrl = appendPackageVersionQuery(rawStylesUrl, packageSha256);
-        if (stylesUrl !== null) {
-            const link = documentObject.createElement("link");
-            link.setAttribute("rel", "stylesheet");
-            link.setAttribute("href", stylesUrl);
-            link.setAttribute("data-plugin-style", openedFile.pluginId);
-            documentObject.head.appendChild(link);
-            activeStyleLink = link;
-        }
+        styleHandle = acquirePluginStylesheet(documentObject, openedFile.pluginId, stylesUrl);
     }
 
     try {
         const loadedModule = await importModule(entryUrl);
         if (isStale()) {
+            mountAbortController.abort();
             disposeUnregisteredLazyModule(loadedModule);
             detachStylesheet();
             return { dispose };
         }
+        const targetPlugin = resolveFileHostPluginDescriptor(openedFile, options.plugin);
         registerLazyPluginModule(
             options.plugin ?? {
                 id: openedFile.pluginId,
-                origin: "external",
+                origin: targetPlugin.origin,
                 packageSha256,
             },
             loadedModule
         );
-        unregisterMount = registerLazyPluginMount(openedFile.pluginId, dispose);
+        unregisterMount = registerLazyPluginMount(
+            openedFile.pluginId,
+            dispose,
+            targetPlugin.origin
+        );
         const element = /** @type {PluginHostElement} */ (documentObject.createElement(tagName));
         element.className = "plugin-mounted-element";
         container.replaceChildren(element);
         mountedElement = element;
 
-        const targetPlugin = resolveFileHostPluginDescriptor(openedFile, options.plugin);
         const scopedTransport = createScopedPluginTransport(options.transport, targetPlugin);
         const pluginContext = Object.freeze({
             config: createScopedPluginConfigApi(scopedTransport, targetPlugin),
@@ -191,6 +192,7 @@ export async function mountPluginHostView(container, openedFile, options) {
             hasWasm: Boolean(openedFile.hasWasm),
             log: createPluginLogApi(scopedTransport, openedFile.pluginId),
             pluginId: openedFile.pluginId,
+            signal: mountAbortController.signal,
             syncRules: openedFile.syncRules ?? null,
             transport: scopedTransport,
             ui: STRATOMICON_UI,
@@ -202,6 +204,22 @@ export async function mountPluginHostView(container, openedFile, options) {
             element.pluginContext = pluginContext;
         }
     } catch {
+        const failedElement = mountedElement;
+        mountedElement = null;
+        unregisterMount();
+        unregisterMount = () => {};
+        try {
+            mountAbortController.abort();
+        } catch {
+            // Continue mount failure cleanup even if an abort listener throws.
+        }
+        if (failedElement !== null && typeof failedElement.disconnectedCallback === "function") {
+            try {
+                failedElement.disconnectedCallback();
+            } catch {
+                // Isolate teardown errors while recovering from a failed plugin mount.
+            }
+        }
         detachStylesheet();
         if (!isStale()) {
             renderPluginUnavailableCard(
@@ -210,6 +228,8 @@ export async function mountPluginHostView(container, openedFile, options) {
                 "Could not load the plugin UI module.",
                 options.onOpenExternally
             );
+        } else {
+            container.replaceChildren();
         }
     }
 
@@ -466,16 +486,9 @@ function resolveFileHostPluginDescriptor(openedFile, explicitPlugin) {
                 : [],
         };
     }
-    const fallbackPermissions = ["config:read", "config:write", "file:read"];
-    if (openedFile.wasmEnabled) {
-        fallbackPermissions.push("wasm:execute");
-    }
-    if (openedFile.syncRules !== null && openedFile.syncRules !== undefined) {
-        fallbackPermissions.push("sync:rules");
-    }
     return {
         id: openedFile.pluginId,
         origin: "external",
-        permissions: fallbackPermissions,
+        permissions: [],
     };
 }

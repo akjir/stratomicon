@@ -321,8 +321,10 @@ impl PluginTrustPolicy {
 
     /// Replaces the explicitly approved desktop host permissions for `plugin_id`.
     ///
-    /// Approving `system_fs:write` automatically confirms `system_fs:read`. Passing an empty
-    /// slice revokes all desktop host permissions for `plugin_id`.
+    /// Only desktop host-privileged permissions (`system_fs:*`, `os:launch`) are retained.
+    /// Manifest-aware `system_fs:write -> system_fs:read` implication is enforced by
+    /// `PluginRegistry::set_host_permissions_approval` only when the plugin declares
+    /// `system_fs:read`. Passing an empty slice revokes all desktop host permissions for `plugin_id`.
     pub fn set_host_permissions(&mut self, plugin_id: &str, permissions: &[PluginPermission]) {
         let normalized = normalize_approved_host_permissions(permissions.iter().copied());
         if normalized.is_empty() {
@@ -502,7 +504,7 @@ pub fn classify_risk_metadata(
     }
 }
 
-/// Filters candidate permissions to desktop host-privileged tokens and enforces `system_fs:write -> system_fs:read`.
+/// Filters candidate permissions to desktop host-privileged tokens (`system_fs:*`, `os:launch`).
 fn normalize_approved_host_permissions<I>(permissions: I) -> BTreeSet<PluginPermission>
 where
     I: IntoIterator<Item = PluginPermission>,
@@ -512,9 +514,6 @@ where
         if permission.is_host_privileged() {
             normalized.insert(permission);
         }
-    }
-    if normalized.contains(&PluginPermission::SystemFsWrite) {
-        normalized.insert(PluginPermission::SystemFsRead);
     }
     normalized
 }
@@ -684,8 +683,9 @@ plugin 4fIlEsEx01 2026-12-06T00:00:00Z {
         assert!(policy
             .is_host_permission_approved("stratomicon-files", PluginPermission::SystemFsWrite));
         assert!(
-            policy.is_host_permission_approved("stratomicon-files", PluginPermission::SystemFsRead),
-            "approving system_fs:write must imply system_fs:read"
+            !policy
+                .is_host_permission_approved("stratomicon-files", PluginPermission::SystemFsRead),
+            "trust policy must not synthesize undeclared system_fs:read without manifest context"
         );
         assert!(!policy
             .is_host_permission_approved("stratomicon-files", PluginPermission::SystemFsTrash));

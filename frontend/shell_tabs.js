@@ -6,7 +6,13 @@
  * for the App Shell.
  */
 
+import { createShellIcon } from "./shell_icons.js";
 import { createShellTabDragController } from "./shell_tab_drag.js";
+
+const TAB_LIST_ESTIMATED_HEIGHT_PX = 240;
+const TAB_LIST_ESTIMATED_WIDTH_PX = 220;
+const TAB_LIST_GAP_PX = 4;
+const TAB_LIST_MARGIN_PX = 8;
 
 /**
  * Validates that a plugin-supplied `ShellTabsState` conforms to the pane-aware `{ panes: { left, right? } }` contract.
@@ -154,7 +160,7 @@ export function createShellTabsController(options) {
         }
         elements.tabListPopover.replaceChildren(fragment);
         elements.tabListPopover.setAttribute("data-tab-list-pane", resolvedPaneId);
-        positionTabListPopover(elements, resolvedPaneId);
+        positionTabListPopover(elements, resolvedPaneId, globalObject);
         elements.tabListPopover.hidden = false;
         state.tabListPane = resolvedPaneId;
         elements.tabListButton?.setAttribute("aria-expanded", String(resolvedPaneId === "left"));
@@ -203,6 +209,20 @@ export function createShellTabsController(options) {
         }
     });
 
+    addListener(
+        documentObject,
+        "keydown",
+        (event) => {
+            if (state.tabListPane === null || event.key !== "Escape") {
+                return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            closeTabListPopover();
+        },
+        true
+    );
+
     return {
         closeTabListPopover,
         dispose() {
@@ -241,10 +261,22 @@ function buildTabElement(options) {
         tabsState,
     } = options;
     const isActive = tab.id === paneTabsState.activeTabId;
+    const isClosable = tab.closable !== false;
+    const isDirty = Boolean(tab.dirty);
     const tabElement = documentObject.createElement("div");
-    tabElement.className = isActive ? "workspace-tab workspace-tab-active" : "workspace-tab";
+    const tabClasses = ["workspace-tab"];
+    if (isActive) {
+        tabClasses.push("workspace-tab-active");
+    }
+    if (isDirty) {
+        tabClasses.push("workspace-tab-dirty");
+    }
+    tabElement.className = tabClasses.join(" ");
     tabElement.setAttribute("data-tab-id", tab.id);
     tabElement.setAttribute("data-pane-id", paneId);
+    if (isDirty) {
+        tabElement.setAttribute("data-tab-dirty", "true");
+    }
 
     const selectButton = documentObject.createElement("button");
     selectButton.type = "button";
@@ -253,25 +285,43 @@ function buildTabElement(options) {
     selectButton.setAttribute("aria-selected", String(isActive));
     selectButton.title = tab.tooltip || tab.title || "New tab";
 
+    const iconName = typeof tab.icon === "string" ? tab.icon.trim() : "";
+    if (iconName.length > 0) {
+        selectButton.appendChild(
+            createShellIcon(documentObject, iconName, "ui-icon-xs workspace-tab-icon")
+        );
+    }
+
     const titleSpan = documentObject.createElement("span");
     titleSpan.className = "workspace-tab-title";
     titleSpan.textContent = tab.title || "New tab";
     selectButton.appendChild(titleSpan);
 
+    if (isDirty) {
+        const dirtyIndicator = documentObject.createElement("span");
+        dirtyIndicator.className = "workspace-tab-dirty-indicator";
+        dirtyIndicator.setAttribute("aria-hidden", "true");
+        selectButton.appendChild(dirtyIndicator);
+    }
+
     tabElement.appendChild(selectButton);
 
-    const closeButton = documentObject.createElement("button");
-    closeButton.type = "button";
-    closeButton.className = "workspace-tab-close";
-    closeButton.textContent = "×";
-    closeButton.title = "Close tab";
-    closeButton.setAttribute("aria-label", `Close ${tab.title || "tab"}`);
-    closeButton.addEventListener("click", (event) => {
-        event.stopPropagation();
-        if (typeof tabsState.onClose === "function") {
-            tabsState.onClose(paneId, tab.id);
-        }
-    });
+    /** @type {HTMLButtonElement | null} */
+    let closeButton = null;
+    if (isClosable) {
+        closeButton = documentObject.createElement("button");
+        closeButton.type = "button";
+        closeButton.className = "workspace-tab-close";
+        closeButton.textContent = "×";
+        closeButton.title = "Close tab";
+        closeButton.setAttribute("aria-label", `Close ${tab.title || "tab"}`);
+        closeButton.addEventListener("click", (event) => {
+            event.stopPropagation();
+            if (typeof tabsState.onClose === "function") {
+                tabsState.onClose(paneId, tab.id);
+            }
+        });
+    }
     tabElement.addEventListener("click", (event) => {
         if (isInsideCloseButton(event.target, closeButton)) {
             return;
@@ -285,7 +335,7 @@ function buildTabElement(options) {
         }
     });
     tabElement.addEventListener("auxclick", (event) => {
-        if (event.button === 1 && typeof tabsState.onClose === "function") {
+        if (isClosable && event.button === 1 && typeof tabsState.onClose === "function") {
             event.preventDefault();
             tabsState.onClose(paneId, tab.id);
         }
@@ -313,7 +363,9 @@ function buildTabElement(options) {
             });
         });
     }
-    tabElement.appendChild(closeButton);
+    if (closeButton !== null) {
+        tabElement.appendChild(closeButton);
+    }
     return tabElement;
 }
 
@@ -353,36 +405,75 @@ function buildTabListItem(options) {
 /**
  * Returns true when `target` is the close button or a descendant inside it.
  * @param {EventTarget | Node | null | undefined} target Event target node.
- * @param {HTMLElement} closeButton Tab close button element.
+ * @param {HTMLElement | null} closeButton Tab close button element.
  * @returns {boolean}
  */
 function isInsideCloseButton(target, closeButton) {
-    if (!target) {
+    if (!target || closeButton === null) {
         return false;
     }
     return target === closeButton || Boolean(closeButton.contains?.(/** @type {Node} */ (target)));
 }
 
 /**
- * Positions the tab-list popover horizontally aligned beneath the triggering pane's tab-list button.
+ * Positions the tab-list popover beneath the triggering pane's tab-list button, clamping both
+ * horizontal and vertical coordinates within viewport bounds.
  * @param {Record<string, any>} elements Queried App Shell DOM elements.
  * @param {ViewportPaneId} paneId Owning pane identifier.
+ * @param {StratomiconGlobalObject | null | undefined} [globalObject] Window or global scope.
  */
-function positionTabListPopover(elements, paneId) {
+function positionTabListPopover(elements, paneId, globalObject = globalThis) {
     const popover = elements.tabListPopover;
     const trigger = paneId === "right" ? elements.tabListButtonRight : elements.tabListButton;
     if (!popover?.style || !trigger || typeof trigger.getBoundingClientRect !== "function") {
         return;
     }
-    const rect = trigger.getBoundingClientRect();
-    if (!Number.isFinite(rect?.right) || rect.right <= 0) {
+    const triggerRect = trigger.getBoundingClientRect();
+    if (!Number.isFinite(triggerRect?.right) || triggerRect.right <= 0) {
         popover.style.left = "";
         popover.style.right = "";
+        popover.style.top = "";
         return;
     }
-    const leftPx = Math.max(8, Math.round(rect.right - 220));
+    const popoverRect =
+        typeof popover.getBoundingClientRect === "function"
+            ? popover.getBoundingClientRect()
+            : null;
+    const popoverWidth =
+        popoverRect && Number.isFinite(popoverRect.width) && popoverRect.width > 0
+            ? popoverRect.width
+            : TAB_LIST_ESTIMATED_WIDTH_PX;
+    const popoverHeight =
+        popoverRect && Number.isFinite(popoverRect.height) && popoverRect.height > 0
+            ? popoverRect.height
+            : TAB_LIST_ESTIMATED_HEIGHT_PX;
+    const viewportWidth =
+        Number.isFinite(globalObject?.innerWidth) && globalObject.innerWidth > 0
+            ? globalObject.innerWidth
+            : 1024;
+    const viewportHeight =
+        Number.isFinite(globalObject?.innerHeight) && globalObject.innerHeight > 0
+            ? globalObject.innerHeight
+            : 768;
+
+    const maxLeft = Math.max(TAB_LIST_MARGIN_PX, viewportWidth - popoverWidth - TAB_LIST_MARGIN_PX);
+    const leftPx = Math.max(
+        TAB_LIST_MARGIN_PX,
+        Math.min(Math.round(triggerRect.right - popoverWidth), Math.round(maxLeft))
+    );
     popover.style.left = `${leftPx}px`;
     popover.style.right = "auto";
+    if (Number.isFinite(triggerRect.bottom) && triggerRect.bottom > 0) {
+        const maxTop = Math.max(
+            TAB_LIST_MARGIN_PX,
+            viewportHeight - popoverHeight - TAB_LIST_MARGIN_PX
+        );
+        const topPx = Math.max(
+            TAB_LIST_MARGIN_PX,
+            Math.min(Math.round(triggerRect.bottom + TAB_LIST_GAP_PX), Math.round(maxTop))
+        );
+        popover.style.top = `${topPx}px`;
+    }
 }
 
 /**

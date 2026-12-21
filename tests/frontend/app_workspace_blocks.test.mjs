@@ -829,6 +829,27 @@ test("Code block supports Add block bar, optional language, verbatim Display/Edi
         autoSizeTextarea(horizontalTextarea);
         assert.equal(horizontalTextarea.style.height, "108px");
         horizontalTextarea.remove();
+
+        // 8. Code block registers STRAT-UI-014 .block-card-framed at rest and removes it while editing.
+        const restingFramedCodeCard = displayBlocks.querySelector(".block-card-code");
+        assert.equal(
+            restingFramedCodeCard?.classList.contains("block-card-framed"),
+            true,
+            "Resting code block must opt into STRAT-UI-014 .block-card-framed chrome"
+        );
+
+        // 9. Drag-selecting text on document title <h1> in Edit mode does not open inline title editor.
+        documentObject.getSelection = () => ({ isCollapsed: false, toString: () => "Welcome" });
+        const titleHeading = documentObject.getElementById("display-title-slot").querySelector("h1");
+        assert.ok(titleHeading);
+        titleHeading.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            documentObject.getElementById("display-title-slot").querySelector(".inline-title-editor"),
+            null,
+            "Clicking document title with an active text selection must not open inline title editor"
+        );
+        documentObject.getSelection = () => ({ isCollapsed: true, toString: () => "" });
     } finally {
         app.dispose();
     }

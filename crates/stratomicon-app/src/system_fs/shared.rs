@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Shared path validation, entry metadata normalization, bounded regular-file readers, and
-//! capability projection primitives for the desktop `context.systemFs` backend.
+//! Shared path validation, entry metadata normalization, bounded regular-file readers,
+//! non-symlink-following deletion, and capability projection primitives for `context.systemFs`.
 
 use std::collections::BTreeSet;
 #[cfg(not(target_os = "android"))]
@@ -27,11 +27,12 @@ use stratomicon_library::{
     system_time_to_unix_ms,
 };
 
-use crate::dto::SystemFsCapabilitiesDto;
-#[cfg(not(target_os = "android"))]
-use crate::dto::SystemFsEntryDto;
 #[cfg(not(target_os = "android"))]
 use crate::error::IpcError;
+
+use super::dto::SystemFsCapabilitiesDto;
+#[cfg(not(target_os = "android"))]
+use super::dto::SystemFsEntryDto;
 
 /// Maximum archive entries packed in a single `compressEntries` call.
 #[cfg(not(target_os = "android"))]
@@ -61,6 +62,10 @@ pub(super) const MAX_SEARCH_RESULTS: usize = 2_000;
 #[cfg(not(target_os = "android"))]
 pub(super) const MAX_SEARCH_VISITED_DIRS: usize = 20_000;
 
+/// Maximum entries copied or removed in a single recursive tree traversal.
+#[cfg(not(target_os = "android"))]
+pub(super) const MAX_TREE_OPERATIONS: usize = 100_000;
+
 /// Shared 32 KiB streaming scratch buffer size for cancelable file copies and archive packing.
 #[cfg(not(target_os = "android"))]
 pub(super) const STREAM_BUFFER_BYTES: usize = 32 * 1024;
@@ -80,6 +85,34 @@ const MAX_FILENAME_BYTES: usize = 255;
 /// Maximum UTF-8 byte length permitted for an absolute OS filesystem path argument.
 #[cfg(not(target_os = "android"))]
 const MAX_SYSTEM_PATH_BYTES: usize = 4_096;
+
+/// Normalized entry scheduled to be written into a `.zip` or `.tar.gz` archive.
+#[cfg(not(target_os = "android"))]
+pub(super) struct CollectedArchiveEntry {
+    /// Forward-slash relative path inside the archive (directories end with `/`).
+    pub(super) archive_name: String,
+    /// Kind and payload metadata for this entry without dereferencing symlinks.
+    pub(super) kind: CollectedEntryKind,
+}
+
+/// Kind of normalized entry collected for archival without dereferencing symlinks.
+#[cfg(not(target_os = "android"))]
+pub(super) enum CollectedEntryKind {
+    /// Empty or parent directory entry (`archive_name` ends with `/`).
+    Directory,
+    /// Regular file entry backed by an on-disk path.
+    File {
+        /// Recorded regular file byte length.
+        size_bytes: u64,
+        /// Verified absolute path on disk.
+        source_path: PathBuf,
+    },
+    /// Symbolic link storing its raw target text without following the link.
+    Symlink {
+        /// Raw symlink target string returned by `fs::read_link`.
+        target_text: String,
+    },
+}
 
 /// Collision resolution strategy for batch file move and copy operations.
 #[cfg(not(target_os = "android"))]
@@ -288,6 +321,25 @@ pub(super) fn map_io_error(error: &IoError) -> IpcError {
     }
 }
 
+/// Opens a verified regular, non-symlink source file for bounded streaming reads.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] when the path is missing, a symlink, not a regular file, or unreadable.
+#[cfg(not(target_os = "android"))]
+pub(super) fn open_verified_regular_file(source_path: &Path) -> Result<File, IpcError> {
+    let link_metadata = fs::symlink_metadata(source_path).map_sysfs_io()?;
+    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    let input = File::open(source_path).map_sysfs_io()?;
+    let opened_metadata = input.metadata().map_sysfs_io()?;
+    if !opened_metadata.is_file() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    Ok(input)
+}
+
 /// Returns true when `path` exists on disk (including broken symlinks) without following symlinks.
 #[cfg(not(target_os = "android"))]
 #[must_use]
@@ -322,6 +374,21 @@ pub(super) fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option
         return None;
     }
     Some(bytes)
+}
+
+/// Validates that `raw_directory` is a safe absolute path referring to an existing directory.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] when `raw_directory` fails validation, does not exist, or is not a directory.
+#[cfg(not(target_os = "android"))]
+pub(super) fn validate_existing_target_dir(raw_directory: &str) -> Result<PathBuf, IpcError> {
+    let path = validate_system_path(raw_directory)?;
+    let metadata = fs::metadata(&path).map_sysfs_io()?;
+    if !metadata.is_dir() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    Ok(path)
 }
 
 /// Validates a non-empty single file or folder name rejecting separators, traversal, and control chars.

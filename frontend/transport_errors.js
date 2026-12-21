@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Shared transport error type, primitive payload guards, URL/path helpers, native picker sanitizers,
+ * and plugin-safe command routing used across all Stratomicon transport modules.
+ */
+
+const ALLOWED_HTTP_PROTOCOLS = new Set(["http:", "https:"]);
+const DEFAULT_TIMEOUT_MS = 10000;
+const LEADING_DOT_SLASH_PATTERN = /^\.\//;
+const PLUGIN_ID_URL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const TRAILING_SLASH_PATTERN = /\/+$/;
+
+/** @type {Map<string, (adapter: StratomiconTransport, parameters: Record<string, any>) => Promise<unknown>>} */
+const TRANSPORT_CALL_HANDLERS = new Map([
+    ["get_active_schema", (adapter) => adapter.getActiveSchema()],
+    ["get_sync_rules_for", (adapter, parameters) => adapter.getSyncRulesFor(parameters.relativePath)],
+    [
+        "invoke_plugin_command",
+        (adapter, parameters) =>
+            adapter.invokePluginCommand(parameters.pluginId, parameters.command, parameters.payload),
+    ],
+    ["list_plugins", (adapter) => adapter.listPlugins()],
+    ["list_vault_files", (adapter) => adapter.listVaultFiles()],
+    [
+        "open_file_externally",
+        (adapter, parameters) => adapter.openFileExternally(parameters.relativePath),
+    ],
+    [
+        "open_vault_file",
+        (adapter, parameters) =>
+            adapter.openVaultFile(parameters.relativePath, parameters.mimeType ?? null),
+    ],
+    ["plugin_clear_logs", (adapter, parameters) => adapter.pluginClearLogs(parameters.pluginId)],
+    [
+        "plugin_clear_workspace_state",
+        (adapter, parameters) =>
+            adapter.pluginClearWorkspaceState(
+                parameters.pluginId,
+                parameters.expectedVaultEpoch ?? null
+            ),
+    ],
+    [
+        "plugin_copy_vault_file",
+        (adapter, parameters) =>
+            adapter.pluginCopyVaultFile(
+                parameters.pluginId,
+                parameters.sourceRelativePath,
+                parameters.targetRelativePath
+            ),
+    ],
+    [
+        "plugin_delete_folder",
+        (adapter, parameters) =>
+            adapter.pluginDeleteFolder(
+                parameters.pluginId,
+                parameters.relativePath,
+                Boolean(parameters.recursive)
+            ),
+    ],
+    [
+        "plugin_delete_vault_file",
+        (adapter, parameters) =>
+            adapter.pluginDeleteVaultFile(parameters.pluginId, parameters.relativePath),
+    ],
+    [
+        "plugin_get_config",
+        (adapter, parameters) =>
+            adapter.pluginGetConfig(parameters.pluginId, parameters.scope, parameters.key ?? null),
+    ],
+    ["plugin_get_logs", (adapter, parameters) => adapter.pluginGetLogs(parameters.pluginId)],
+    [
+        "plugin_get_sync_rules_for",
+        (adapter, parameters) =>
+            adapter.pluginGetSyncRulesFor(parameters.pluginId, parameters.relativePath),
+    ],
+    [
+        "plugin_get_workspace_state",
+        (adapter, parameters) => adapter.pluginGetWorkspaceState(parameters.pluginId),
+    ],
+    [
+        "plugin_log_event",
+        (adapter, parameters) =>
+            adapter.pluginLogEvent(
+                parameters.pluginId,
+                parameters.level,
+                parameters.event,
+                parameters.fields ?? {},
+                parameters.message ?? null
+            ),
+    ],
+    [
+        "plugin_move_folder",
+        (adapter, parameters) =>
+            adapter.pluginMoveFolder(
+                parameters.pluginId,
+                parameters.oldRelativePath,
+                parameters.newRelativePath
+            ),
+    ],
+    [
+        "plugin_move_vault_file",
+        (adapter, parameters) =>
+            adapter.pluginMoveVaultFile(
+                parameters.pluginId,
+                parameters.oldRelativePath,
+                parameters.newRelativePath
+            ),
+    ],
+    [
+        "plugin_read_vault_file_base64",
+        (adapter, parameters) =>
+            adapter.pluginReadVaultFileBase64(parameters.pluginId, parameters.relativePath),
+    ],
+    [
+        "plugin_remove_config_option",
+        (adapter, parameters) =>
+            adapter.pluginRemoveConfigOption(
+                parameters.pluginId,
+                parameters.key,
+                parameters.scope ?? null
+            ),
+    ],
+    [
+        "plugin_rename_folder",
+        (adapter, parameters) =>
+            adapter.pluginRenameFolder(
+                parameters.pluginId,
+                parameters.oldRelativePath,
+                parameters.newName
+            ),
+    ],
+    [
+        "plugin_save_raw_text_file",
+        (adapter, parameters) =>
+            adapter.pluginSaveRawTextFile(
+                parameters.pluginId,
+                parameters.relativePath,
+                parameters.content
+            ),
+    ],
+    [
+        "plugin_save_workspace_state",
+        (adapter, parameters) =>
+            adapter.pluginSaveWorkspaceState(
+                parameters.pluginId,
+                parameters.version,
+                parameters.data,
+                parameters.expectedVaultEpoch ?? null
+            ),
+    ],
+    [
+        "plugin_set_config_option",
+        (adapter, parameters) =>
+            adapter.pluginSetConfigOption(
+                parameters.pluginId,
+                parameters.key,
+                parameters.value,
+                parameters.scope ?? null
+            ),
+    ],
+    [
+        "read_vault_file_base64",
+        (adapter, parameters) => adapter.readVaultFileBase64(parameters.relativePath),
+    ],
+    [
+        "save_raw_text_file",
+        (adapter, parameters) =>
+            adapter.saveRawTextFile(parameters.relativePath, parameters.content),
+    ],
+]);
+
+/**
+ * Typed error raised across transport boundaries with sanitized metadata.
+ */
+export class TransportError extends Error {
+    /**
+     * Creates a typed transport error.
+     * @param {string} code Stable machine-readable error code.
+     * @param {string} message Sanitized Sentence-case message.
+     * @param {string} transportKind Origin transport identifier.
+     */
+    constructor(code, message, transportKind) {
+        super(message);
+        this.name = "TransportError";
+        this.code = code;
+        this.transportKind = transportKind;
+    }
+}
+
+/**
+ * Builds the platform-appropriate custom protocol origin for Tauri v2 (`stratomicon-plugin`).
+ *
+ * Matches Tauri v2's `convertFileSrc` contract: Windows and Android WebViews serve custom
+ * protocols over `http(s)://<scheme>.localhost`, while Linux and other desktop WebViews use
+ * `<scheme>://localhost`.
+ * @param {StratomiconGlobalObject} globalObject Window or global scope.
+ * @returns {string}
+ */
+export function buildPluginProtocolOrigin(globalObject) {
+    const userAgent = String(globalObject?.navigator?.userAgent ?? "");
+    const locationObject = globalObject?.location;
+    const isLocalhostTauriOrigin =
+        typeof locationObject?.hostname === "string" &&
+        locationObject.hostname === "tauri.localhost";
+    const usesHttpLocalhostScheme =
+        isLocalhostTauriOrigin || userAgent.includes("Windows") || userAgent.includes("Android");
+    if (!usesHttpLocalhostScheme) {
+        return "stratomicon-plugin://localhost";
+    }
+    const protocol =
+        isLocalhostTauriOrigin && locationObject?.protocol === "https:" ? "https" : "http";
+    return `${protocol}://stratomicon-plugin.localhost`;
+}
+
+/**
+ * Routes generic `transport.call(command, args)` invocations used by UI plugins onto typed methods.
+ * @param {StratomiconTransport} adapter Transport adapter instance.
+ * @param {string} command Canonical command name.
+ * @param {Record<string, any>} argumentsObject Command arguments object.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Promise<unknown>}
+ */
+export function dispatchTransportCall(adapter, command, argumentsObject, transportKind) {
+    const handler = TRANSPORT_CALL_HANDLERS.get(command);
+    if (handler === undefined) {
+        return Promise.reject(
+            new TransportError(
+                "unknown_command",
+                "Unsupported transport command requested by plugin.",
+                transportKind
+            )
+        );
+    }
+    const parameters =
+        typeof argumentsObject === "object" && argumentsObject !== null ? argumentsObject : {};
+    return handler(adapter, parameters);
+}
+
+/**
+ * Encodes a safe relative path segment-by-segment for URL construction, rejecting traversal.
+ * @param {unknown} rawPath Candidate relative path.
+ * @returns {string | null}
+ */
+export function encodeRelativePathSegments(rawPath) {
+    if (typeof rawPath !== "string") {
+        return null;
+    }
+    const cleaned = rawPath.trim().replace(LEADING_DOT_SLASH_PATTERN, "");
+    if (cleaned.length === 0 || cleaned.includes("\\") || cleaned.includes("\0")) {
+        return null;
+    }
+    const encoded = [];
+    for (const segment of cleaned.split("/")) {
+        if (segment.length === 0 || segment === "." || segment === ".." || segment.startsWith(".")) {
+            return null;
+        }
+        encoded.push(encodeURIComponent(segment));
+    }
+    return encoded.length > 0 ? encoded.join("/") : null;
+}
+
+/**
+ * Validates and normalizes an HTTP(S) base URL without embedded credentials.
+ * @param {unknown} rawUrl Candidate base URL string.
+ * @returns {string}
+ */
+export function normalizeBaseUrl(rawUrl) {
+    if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+        throw new TransportError(
+            "invalid_base_url",
+            "Backend URL must be a valid HTTP or HTTPS address.",
+            "http"
+        );
+    }
+
+    let parsedUrl = null;
+    try {
+        parsedUrl = new URL(rawUrl.trim());
+    } catch {
+        throw new TransportError(
+            "invalid_base_url",
+            "Backend URL must be a valid HTTP or HTTPS address.",
+            "http"
+        );
+    }
+
+    if (!ALLOWED_HTTP_PROTOCOLS.has(parsedUrl.protocol)) {
+        throw new TransportError(
+            "invalid_base_url",
+            "Backend URL must use the HTTP or HTTPS scheme.",
+            "http"
+        );
+    }
+
+    if (parsedUrl.username.length > 0 || parsedUrl.password.length > 0) {
+        throw new TransportError(
+            "invalid_base_url",
+            "Backend URL must not include embedded credentials.",
+            "http"
+        );
+    }
+
+    const strippedPath = parsedUrl.pathname.replace(TRAILING_SLASH_PATTERN, "");
+    return `${parsedUrl.origin}${strippedPath}`;
+}
+
+/**
+ * Normalizes an optional string argument by trimming whitespace and collapsing empty strings to null.
+ * @param {unknown} rawValue Candidate string value.
+ * @returns {string | null}
+ */
+export function normalizeOptionalTrimmedString(rawValue) {
+    if (typeof rawValue !== "string") {
+        return null;
+    }
+    const trimmed = rawValue.trim();
+    return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Normalizes a single picked filesystem path or content URI returned by a native file or folder dialog.
+ * @param {unknown} payload Raw deserialized dialog return value.
+ * @returns {string | null}
+ */
+export function normalizePickedPath(payload) {
+    if (typeof payload !== "string") {
+        return null;
+    }
+    return payload.trim().length > 0 ? payload : null;
+}
+
+/**
+ * Validates and filters a list of picked file paths or URIs returned by `pick_files`.
+ * @param {unknown} payload Raw deserialized dialog return value.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<string>}
+ */
+export function normalizePickedPathList(payload, transportKind) {
+    if (payload === null || payload === undefined) {
+        return [];
+    }
+    const entries = requireArray(payload, "Backend returned an invalid file picker list.", transportKind);
+    const normalized = [];
+    for (const entry of entries) {
+        if (typeof entry === "string" && entry.trim().length > 0) {
+            normalized.push(entry);
+        }
+    }
+    return normalized;
+}
+
+/**
+ * Validates and resolves an HTTP request timeout in milliseconds.
+ * @param {unknown} rawTimeout Candidate timeout value.
+ * @returns {number}
+ */
+export function normalizeTimeoutMs(rawTimeout) {
+    if (rawTimeout === undefined) {
+        return DEFAULT_TIMEOUT_MS;
+    }
+    if (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0) {
+        throw new TransportError(
+            "invalid_timeout",
+            "Request timeout must be a finite positive number.",
+            "http"
+        );
+    }
+    return rawTimeout;
+}
+
+/**
+ * Normalizes a backend rejection value into a typed `TransportError`.
+ * @param {unknown} rawError Caught rejection value.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {TransportError}
+ */
+export function normalizeTransportError(rawError, transportKind) {
+    if (rawError instanceof TransportError) {
+        return rawError;
+    }
+    if (typeof rawError === "object" && rawError !== null) {
+        const record = /** @type {Record<string, unknown>} */ (rawError);
+        const code =
+            typeof record.code === "string" && record.code.length > 0
+                ? record.code
+                : "transport_error";
+        const message =
+            typeof record.message === "string" && record.message.length > 0
+                ? record.message
+                : "Backend request failed.";
+        return new TransportError(code, message, transportKind);
+    }
+    return new TransportError("transport_error", "Backend request failed.", transportKind);
+}
+
+/**
+ * Validates that `payload` is an array or throws a typed `TransportError`.
+ * @param {unknown} payload Candidate response payload.
+ * @param {string} message Sanitized Sentence-case failure message.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<unknown>}
+ */
+export function requireArray(payload, message, transportKind) {
+    if (!Array.isArray(payload)) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return payload;
+}
+
+/**
+ * Validates that `payload` is a non-null, non-array object record or throws a typed `TransportError`.
+ * @param {unknown} payload Candidate response payload.
+ * @param {string} message Sanitized Sentence-case failure message.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Record<string, unknown>}
+ */
+export function requirePlainObject(payload, message, transportKind) {
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return /** @type {Record<string, unknown>} */ (payload);
+}
+
+/**
+ * Validates that `payload` is a non-null object record or throws a typed `TransportError`.
+ * @param {unknown} payload Candidate response payload.
+ * @param {string} message Sanitized Sentence-case failure message.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Record<string, unknown>}
+ */
+export function requireRecord(payload, message, transportKind) {
+    if (typeof payload !== "object" || payload === null) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return /** @type {Record<string, unknown>} */ (payload);
+}
+
+/**
+ * Sanitizes native file open or save dialog options into a deterministic camelCase payload.
+ * @param {unknown} rawOptions Candidate picker options object.
+ * @returns {{ defaultFileName: string | null, filters: Array<{ extensions: Array<string>, name: string }>, initialPath: string | null, title: string | null }}
+ */
+export function sanitizeFilePickerOptions(rawOptions) {
+    const record =
+        typeof rawOptions === "object" && rawOptions !== null
+            ? /** @type {Record<string, unknown>} */ (rawOptions)
+            : null;
+    return {
+        defaultFileName: normalizeOptionalTrimmedString(record?.defaultFileName),
+        filters: sanitizeFilePickerFilters(record?.filters),
+        initialPath: normalizeOptionalTrimmedString(record?.initialPath),
+        title: normalizeOptionalTrimmedString(record?.title),
+    };
+}
+
+/**
+ * Validates that `pluginId` matches the canonical lowercase plugin identifier grammar before URL assembly.
+ * @param {unknown} pluginId Candidate plugin identifier.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {string}
+ */
+export function validatePluginIdForUrl(pluginId, transportKind) {
+    if (typeof pluginId !== "string" || !PLUGIN_ID_URL_PATTERN.test(pluginId)) {
+        throw new TransportError(
+            "invalid_request",
+            "Plugin ID must match lowercase alphanumeric hyphen identifier syntax.",
+            transportKind
+        );
+    }
+    return pluginId;
+}
+
+/**
+ * Sanitizes one candidate file extension filter group for native OS file dialogs.
+ * @param {unknown} rawFilter Candidate filter entry.
+ * @returns {{ extensions: Array<string>, name: string } | null}
+ */
+function sanitizeFilePickerFilter(rawFilter) {
+    if (typeof rawFilter !== "object" || rawFilter === null) {
+        return null;
+    }
+    const record = /** @type {Record<string, unknown>} */ (rawFilter);
+    const name = normalizeOptionalTrimmedString(record.name);
+    if (name === null || !Array.isArray(record.extensions)) {
+        return null;
+    }
+    const extensions = [];
+    for (const candidate of record.extensions) {
+        const cleaned = normalizeOptionalTrimmedString(candidate);
+        if (cleaned !== null) {
+            extensions.push(cleaned);
+        }
+    }
+    if (extensions.length === 0) {
+        return null;
+    }
+    return { extensions, name };
+}
+
+/**
+ * Sanitizes an array of candidate file extension filters without mutating caller inputs.
+ * @param {unknown} rawFilters Candidate filter list.
+ * @returns {Array<{ extensions: Array<string>, name: string }>}
+ */
+function sanitizeFilePickerFilters(rawFilters) {
+    if (!Array.isArray(rawFilters)) {
+        return [];
+    }
+    const filters = [];
+    for (const candidate of rawFilters) {
+        const cleaned = sanitizeFilePickerFilter(candidate);
+        if (cleaned !== null) {
+            filters.push(cleaned);
+        }
+    }
+    return filters;
+}

@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Wire DTO normalizers for Layer 1 `.nom` ASTs, indexed entities, active ruleset schemas,
+ * Layer 2 validation reports, and raw `.nom` editing responses.
+ */
+
+import {
+    TransportError,
+    requireArray,
+    requirePlainObject,
+    requireRecord,
+} from "./transport_errors.js";
+
+const BACKSLASH_PATTERN = /\\/g;
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Derives an entity display title from its relative `.nom` path filename stem.
+ * @param {string} relativePath Normalized relative `.nom` path.
+ * @returns {string}
+ */
+export function extractTitleFromRelativePath(relativePath) {
+    if (typeof relativePath !== "string" || relativePath.length === 0) {
+        return "";
+    }
+    const normalized = relativePath.replace(BACKSLASH_PATTERN, "/");
+    const lastSlash = normalized.lastIndexOf("/");
+    const fileName = lastSlash === -1 ? normalized : normalized.slice(lastSlash + 1);
+    if (fileName.toLowerCase().endsWith(".nom")) {
+        return fileName.slice(0, -4);
+    }
+    return fileName;
+}
+
+/**
+ * Validates a read-only `STRAT-RULESET 0.5.0` active schema projection returned by `getActiveSchema`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {ActiveSchema}
+ */
+export function normalizeActiveSchema(payload, transportKind) {
+    const message = "Backend returned an invalid active schema payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const hasValidArrays =
+        Array.isArray(record.blockRules) &&
+        Array.isArray(record.entityRules) &&
+        Array.isArray(record.rulesets) &&
+        Array.isArray(record.subBlockRules);
+    if (!hasValidArrays) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        blockRules: /** @type {Array<BlockRule>} */ (record.blockRules),
+        entityRules: /** @type {Array<EntityRule>} */ (record.entityRules),
+        rulesets: /** @type {Array<RulesetMeta>} */ (record.rulesets),
+        subBlockRules: /** @type {Array<SubBlockRule>} */ (record.subBlockRules),
+    };
+}
+
+/**
+ * Validates a resolved `.nom` entity detail payload returned by any backend transport.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {EntityDetail}
+ */
+export function normalizeEntityDetail(payload, transportKind) {
+    const message = "Backend returned an invalid entity payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const hasValidFields =
+        typeof record.rawNom === "string" &&
+        typeof record.relativePath === "string" &&
+        Array.isArray(record.backlinks) &&
+        Array.isArray(record.outgoingLinks);
+    if (!hasValidFields) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+
+    const title =
+        typeof record.title === "string" && record.title.length > 0
+            ? record.title
+            : extractTitleFromRelativePath(/** @type {string} */ (record.relativePath));
+
+    return {
+        backlinks: /** @type {Array<BacklinkEntry>} */ (record.backlinks),
+        file: normalizeNomFile(record.file, transportKind),
+        outgoingLinks: /** @type {Array<OutgoingLinkEntry>} */ (record.outgoingLinks),
+        rawNom: /** @type {string} */ (record.rawNom),
+        relativePath: /** @type {string} */ (record.relativePath),
+        rulesetErrors: normalizeCompileErrorList(record.rulesetErrors ?? [], transportKind),
+        stats: normalizeIndexStats(record.stats, transportKind),
+        title,
+        validation: normalizeValidationReport(record.validation, transportKind),
+    };
+}
+
+/**
+ * Validates an array of indexed `.nom` entity summary rows.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<EntitySummary>}
+ */
+export function normalizeEntityList(payload, transportKind) {
+    const entries = requireArray(payload, "Backend returned an invalid entity list.", transportKind);
+    const summaries = [];
+    for (const entry of entries) {
+        summaries.push(normalizeEntitySummary(entry, transportKind));
+    }
+    return summaries;
+}
+
+/**
+ * Validates an aggregate SQLite index statistics payload.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {IndexStats}
+ */
+export function normalizeIndexStats(payload, transportKind) {
+    const message = "Backend returned invalid index statistics.";
+    const record = requireRecord(payload, message, transportKind);
+    const validNumbers =
+        Number.isFinite(record.blockCount) &&
+        Number.isFinite(record.brokenLinkCount) &&
+        Number.isFinite(record.entityCount) &&
+        Number.isFinite(record.linkCount);
+    if (!validNumbers) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+
+    return {
+        blockCount: /** @type {number} */ (record.blockCount),
+        brokenLinkCount: /** @type {number} */ (record.brokenLinkCount),
+        entityCount: /** @type {number} */ (record.entityCount),
+        entityCountsByDirective: normalizeEntityCountsMap(
+            record.entityCountsByDirective,
+            transportKind
+        ),
+        linkCount: /** @type {number} */ (record.linkCount),
+    };
+}
+
+/**
+ * Validates a structured `.nom` syntax or validation diagnostic payload.
+ * @param {unknown} payload Raw deserialized diagnostic.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {NomDiagnostic}
+ */
+export function normalizeNomDiagnostic(payload, transportKind) {
+    const message = "Backend returned an invalid .nom diagnostic payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.code === "string" &&
+        record.code.length > 0 &&
+        typeof record.message === "string" &&
+        record.message.length > 0 &&
+        Number.isFinite(record.startLine) &&
+        /** @type {number} */ (record.startLine) >= 1 &&
+        Number.isFinite(record.startColumn) &&
+        /** @type {number} */ (record.startColumn) >= 1 &&
+        Number.isFinite(record.endLine) &&
+        /** @type {number} */ (record.endLine) >= 1 &&
+        Number.isFinite(record.endColumn) &&
+        /** @type {number} */ (record.endColumn) >= 1 &&
+        Number.isFinite(record.startOffset) &&
+        /** @type {number} */ (record.startOffset) >= 0 &&
+        Number.isFinite(record.endOffset) &&
+        /** @type {number} */ (record.endOffset) >= 0;
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        code: /** @type {string} */ (record.code),
+        endColumn: /** @type {number} */ (record.endColumn),
+        endLine: /** @type {number} */ (record.endLine),
+        endOffset: /** @type {number} */ (record.endOffset),
+        message: /** @type {string} */ (record.message),
+        startColumn: /** @type {number} */ (record.startColumn),
+        startLine: /** @type {number} */ (record.startLine),
+        startOffset: /** @type {number} */ (record.startOffset),
+    };
+}
+
+/**
+ * Validates a Layer 1 `NOM Base 1.0.0` file AST payload.
+ * @param {unknown} payload Raw deserialized AST.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {NomFile}
+ */
+export function normalizeNomFile(payload, transportKind) {
+    const message = "Backend returned an invalid .nom file AST.";
+    const record = requireRecord(payload, message, transportKind);
+    const entity =
+        typeof record.entity === "object" && record.entity !== null
+            ? /** @type {Record<string, unknown>} */ (record.entity)
+            : null;
+    const valid =
+        typeof record.nomVersion === "string" &&
+        record.nomVersion.length > 0 &&
+        entity !== null &&
+        typeof entity.id === "string" &&
+        typeof entity.directive === "string" &&
+        Array.isArray(entity.fields) &&
+        Array.isArray(entity.blocks);
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        deleted: Array.isArray(record.deleted)
+            ? /** @type {Array<DeletedBlockRecord>} */ (record.deleted)
+            : [],
+        entity: {
+            blocks: /** @type {Array<NomBlock>} */ (entity.blocks),
+            directive: /** @type {string} */ (entity.directive),
+            fields: /** @type {Array<NomField>} */ (entity.fields),
+            id: /** @type {string} */ (entity.id),
+            modified: typeof entity.modified === "string" ? entity.modified : null,
+        },
+        nomVersion: /** @type {string} */ (record.nomVersion),
+    };
+}
+
+/**
+ * Validates a tagged raw `.nom` save result returned by `saveRawNomFile`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {RawNomSaveResult}
+ */
+export function normalizeRawNomSaveResult(payload, transportKind) {
+    const message = "Backend returned an invalid raw .nom save payload.";
+    const record = requireRecord(payload, message, transportKind);
+    if (record.status === "valid") {
+        return {
+            detail: normalizeEntityDetail(record.detail, transportKind),
+            status: "valid",
+        };
+    }
+    if (record.status === "invalid") {
+        if (typeof record.rawNom !== "string" || typeof record.relativePath !== "string") {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        const title =
+            typeof record.title === "string" && record.title.length > 0
+                ? record.title
+                : extractTitleFromRelativePath(record.relativePath);
+        return {
+            diagnostic: normalizeNomDiagnostic(record.diagnostic, transportKind),
+            rawNom: record.rawNom,
+            relativePath: record.relativePath,
+            stats: normalizeIndexStats(record.stats, transportKind),
+            status: "invalid",
+            title,
+        };
+    }
+    throw new TransportError(
+        "invalid_response",
+        "Backend returned an unrecognized raw .nom save status.",
+        transportKind
+    );
+}
+
+/**
+ * Validates a live raw `.nom` validation response returned by `validateRawNom`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {RawNomValidation}
+ */
+export function normalizeRawNomValidation(payload, transportKind) {
+    const message = "Backend returned an invalid raw .nom validation payload.";
+    const record = requireRecord(payload, message, transportKind);
+    if (typeof record.valid !== "boolean") {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    const diagnostic =
+        record.diagnostic !== null && record.diagnostic !== undefined
+            ? normalizeNomDiagnostic(record.diagnostic, transportKind)
+            : null;
+    if (!record.valid && diagnostic === null) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    const validation =
+        record.validation !== null && record.validation !== undefined
+            ? normalizeValidationReport(record.validation, transportKind)
+            : null;
+    const rulesetErrors = normalizeCompileErrorList(record.rulesetErrors ?? [], transportKind);
+    return {
+        diagnostic,
+        rulesetErrors,
+        valid: record.valid,
+        validation,
+    };
+}
+
+/**
+ * Validates a Layer 2 `STRAT-RULESET 0.5.0` validation report payload.
+ * @param {unknown} payload Raw deserialized validation report.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {ValidationReport}
+ */
+export function normalizeValidationReport(payload, transportKind) {
+    const message = "Backend returned an invalid Layer 2 validation report.";
+    const record = requireRecord(payload, message, transportKind);
+    const entityStatus =
+        typeof record.entityStatus === "object" && record.entityStatus !== null
+            ? /** @type {Record<string, unknown>} */ (record.entityStatus)
+            : null;
+    const valid =
+        Array.isArray(record.diagnostics) &&
+        entityStatus !== null &&
+        typeof entityStatus.kind === "string" &&
+        typeof record.hasErrors === "boolean" &&
+        typeof record.isConformant === "boolean" &&
+        typeof record.truncated === "boolean";
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        diagnostics: /** @type {Array<ValidationDiagnostic>} */ (record.diagnostics),
+        entityStatus: /** @type {EntityValidationStatus} */ (record.entityStatus),
+        hasErrors: /** @type {boolean} */ (record.hasErrors),
+        isConformant: /** @type {boolean} */ (record.isConformant),
+        truncated: /** @type {boolean} */ (record.truncated),
+    };
+}
+
+/**
+ * Validates an array of `STRAT-RULESET 0.5.0` authoring compile errors.
+ * @param {unknown} payload Raw deserialized error list.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<CompileError>}
+ */
+function normalizeCompileErrorList(payload, transportKind) {
+    return /** @type {Array<CompileError>} */ (
+        requireArray(payload, "Backend returned an invalid ruleset compile error list.", transportKind)
+    );
+}
+
+/**
+ * Validates and copies an `entityCountsByDirective` map into a null-prototype dictionary,
+ * ignoring prototype-pollution keys.
+ * @param {unknown} payload Raw directive-count object.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Record<string, number>}
+ */
+function normalizeEntityCountsMap(payload, transportKind) {
+    /** @type {Record<string, number>} */
+    const counts = Object.create(null);
+    if (payload === undefined || payload === null) {
+        return counts;
+    }
+    const message = "Backend returned invalid directive counts in index statistics.";
+    const record = requirePlainObject(payload, message, transportKind);
+    for (const [directive, count] of Object.entries(record)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(directive)) {
+            continue;
+        }
+        if (!Number.isFinite(count) || /** @type {number} */ (count) < 0) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        counts[directive] = /** @type {number} */ (count);
+    }
+    return counts;
+}
+
+/**
+ * Validates one indexed `.nom` entity summary row.
+ * @param {unknown} payload Raw deserialized summary row.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {EntitySummary}
+ */
+function normalizeEntitySummary(payload, transportKind) {
+    const message = "Backend returned an invalid entity summary.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.id === "string" &&
+        typeof record.directive === "string" &&
+        typeof record.relativePath === "string" &&
+        typeof record.titlePlain === "string" &&
+        Number.isFinite(record.blockCount);
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        blockCount: /** @type {number} */ (record.blockCount),
+        directive: /** @type {string} */ (record.directive),
+        fields: Array.isArray(record.fields) ? /** @type {Array<NomField>} */ (record.fields) : [],
+        id: /** @type {string} */ (record.id),
+        modified: typeof record.modified === "string" ? record.modified : "",
+        relativePath: /** @type {string} */ (record.relativePath),
+        titlePlain: /** @type {string} */ (record.titlePlain),
+    };
+}

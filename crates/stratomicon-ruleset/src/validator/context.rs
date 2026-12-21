@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Validation context types, rule scope projections, stack-backed occurrence counters, bounded
+//! Validation context types, rule scope projections, stack-backed [`InlineCounts`], bounded
 //! [`DiagnosticSink`], and diagnostic builders shared across the Layer 2 validator.
 
 use std::collections::BTreeSet;
@@ -18,11 +18,8 @@ use crate::model::{
 };
 use crate::registry::{BlockRule, EntityRule, SubBlockRule};
 
-/// Inline stack capacity for per-container `allow_block` / `sub_block` occurrence counts.
-const INLINE_CHILD_BLOCK_CAPACITY: usize = 16;
-
-/// Inline stack capacity for per-container named `field` occurrence counts.
-const INLINE_NAMED_FIELD_CAPACITY: usize = 16;
+/// Inline stack capacity for per-container child block and named field occurrence counts.
+const INLINE_COUNT_CAPACITY: usize = 16;
 
 /// Unified read-only view of a [`BlockRule`] or [`SubBlockRule`] during recursive tree validation.
 #[derive(Clone, Copy)]
@@ -111,58 +108,6 @@ pub(super) struct ChildBlockCodes {
     pub(super) missing: DiagnosticCode,
     /// Diagnostic emitted when more than `max` matching child blocks appear.
     pub(super) too_many: DiagnosticCode,
-}
-
-/// Stack-backed child block occurrence counter aligned with `allow_blocks()` / `sub_block_refs()`.
-pub(super) enum ChildBlockCounts {
-    /// Rule declares zero explicit child block cardinality bounds; counting is skipped.
-    Empty,
-    /// Inline stack counter array avoiding heap allocation for `1..=16` bounds.
-    Inline([usize; INLINE_CHILD_BLOCK_CAPACITY]),
-    /// Heap spill counter buffer for `17..=64` bounds.
-    Spilled(Vec<usize>),
-}
-
-impl ChildBlockCounts {
-    /// Creates an occurrence counter sized to `bound_count` explicit child block references.
-    #[must_use]
-    pub(super) fn new(bound_count: usize) -> Self {
-        if bound_count == 0 {
-            Self::Empty
-        } else if bound_count <= INLINE_CHILD_BLOCK_CAPACITY {
-            Self::Inline([0; INLINE_CHILD_BLOCK_CAPACITY])
-        } else {
-            Self::Spilled(vec![0; bound_count])
-        }
-    }
-
-    /// Returns the recorded count for the bound at `index`, or `0` if empty or out of bounds.
-    #[must_use]
-    pub(super) fn get(&self, index: usize) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::Inline(inline) => inline.get(index).copied().unwrap_or(0),
-            Self::Spilled(spilled) => spilled.get(index).copied().unwrap_or(0),
-        }
-    }
-
-    /// Increments the recorded count for the bound at `index` using saturating arithmetic.
-    pub(super) fn increment(&mut self, index: usize) {
-        let slice = match self {
-            Self::Empty => return,
-            Self::Inline(inline) => inline.as_mut_slice(),
-            Self::Spilled(spilled) => spilled.as_mut_slice(),
-        };
-        if let Some(slot) = slice.get_mut(index) {
-            *slot = slot.saturating_add(1);
-        }
-    }
-
-    /// Returns true when at least one explicit child block bound is being tracked.
-    #[must_use]
-    pub(super) const fn is_tracking(&self) -> bool {
-        !matches!(self, Self::Empty)
-    }
 }
 
 /// Canonical address, source span, and originating rule anchor for emitted diagnostics.
@@ -306,7 +251,7 @@ pub(super) struct FieldTracker<'a> {
     pub(super) seen_wildcard_keys: BTreeSet<&'a str>,
     /// Total occurrences matched by `any_field`.
     pub(super) wildcard_count: usize,
-    named_counts: NamedFieldCounts,
+    named_counts: InlineCounts,
 }
 
 impl FieldTracker<'_> {
@@ -314,7 +259,7 @@ impl FieldTracker<'_> {
     #[must_use]
     pub(super) fn new(named_field_count: usize) -> Self {
         Self {
-            named_counts: NamedFieldCounts::new(named_field_count),
+            named_counts: InlineCounts::new(named_field_count),
             seen_wildcard_keys: BTreeSet::new(),
             wildcard_count: 0,
         }
@@ -332,45 +277,43 @@ impl FieldTracker<'_> {
     }
 }
 
-/// Originating rule coordinates attached to every emitted [`ValidationDiagnostic`].
-#[derive(Clone, Copy)]
-pub(super) struct RuleOriginMeta<'a> {
-    /// Originating rule `<block_id>`.
-    pub(super) rule_id: &'a str,
-    /// Originating `ruleset` `<entity_id>`.
-    pub(super) ruleset_id: &'a str,
-}
-
-/// Inline-first named field occurrence counter avoiding heap allocation for `<= 16` named fields.
-enum NamedFieldCounts {
-    /// Stack-backed counter array for rules with up to [`INLINE_NAMED_FIELD_CAPACITY`] fields.
-    Inline([usize; INLINE_NAMED_FIELD_CAPACITY]),
-    /// Heap-backed counter buffer for rules exceeding [`INLINE_NAMED_FIELD_CAPACITY`] fields.
+/// Stack-backed occurrence counter shared by child block bounds and named field rules.
+pub(super) enum InlineCounts {
+    /// Zero tracked entries; counting is skipped without zeroing an inline buffer.
+    Empty,
+    /// Inline stack counter array avoiding heap allocation for `1..=INLINE_COUNT_CAPACITY` items.
+    Inline([usize; INLINE_COUNT_CAPACITY]),
+    /// Heap spill counter buffer for rules exceeding [`INLINE_COUNT_CAPACITY`] entries.
     Spilled(Vec<usize>),
 }
 
-impl NamedFieldCounts {
-    /// Creates a zero-initialized counter buffer for `named_field_count` fields.
-    fn new(named_field_count: usize) -> Self {
-        if named_field_count <= INLINE_NAMED_FIELD_CAPACITY {
-            Self::Inline([0; INLINE_NAMED_FIELD_CAPACITY])
+impl InlineCounts {
+    /// Creates an occurrence counter sized to `slot_count` tracked entries.
+    #[must_use]
+    pub(super) fn new(slot_count: usize) -> Self {
+        if slot_count == 0 {
+            Self::Empty
+        } else if slot_count <= INLINE_COUNT_CAPACITY {
+            Self::Inline([0; INLINE_COUNT_CAPACITY])
         } else {
-            Self::Spilled(vec![0; named_field_count])
+            Self::Spilled(vec![0; slot_count])
         }
     }
 
-    /// Returns the recorded count at `index`, or `0` if out of bounds.
-    fn get(&self, index: usize) -> usize {
-        let slice = match self {
-            Self::Inline(inline) => inline.as_slice(),
-            Self::Spilled(spilled) => spilled.as_slice(),
-        };
-        slice.get(index).copied().unwrap_or(0)
+    /// Returns the recorded count at `index`, or `0` when empty or out of bounds.
+    #[must_use]
+    pub(super) fn get(&self, index: usize) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline(inline) => inline.get(index).copied().unwrap_or(0),
+            Self::Spilled(spilled) => spilled.get(index).copied().unwrap_or(0),
+        }
     }
 
     /// Increments the recorded count at `index` using saturating arithmetic.
-    fn increment(&mut self, index: usize) {
+    pub(super) fn increment(&mut self, index: usize) {
         let slice = match self {
+            Self::Empty => return,
             Self::Inline(inline) => inline.as_mut_slice(),
             Self::Spilled(spilled) => spilled.as_mut_slice(),
         };
@@ -378,6 +321,21 @@ impl NamedFieldCounts {
             *slot = slot.saturating_add(1);
         }
     }
+
+    /// Returns true when at least one slot is being tracked.
+    #[must_use]
+    pub(super) const fn is_tracking(&self) -> bool {
+        !matches!(self, Self::Empty)
+    }
+}
+
+/// Originating rule coordinates attached to every emitted [`ValidationDiagnostic`].
+#[derive(Clone, Copy)]
+pub(super) struct RuleOriginMeta<'a> {
+    /// Originating rule `<block_id>`.
+    pub(super) rule_id: &'a str,
+    /// Originating `ruleset` `<entity_id>`.
+    pub(super) ruleset_id: &'a str,
 }
 
 /// Constructs one [`ValidationDiagnostic`] from normalized coordinates and metadata.
@@ -399,5 +357,38 @@ pub(super) fn build_diagnostic(
         rule_id: anchor.meta.rule_id.to_owned(),
         ruleset_id: anchor.meta.ruleset_id.to_owned(),
         severity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_counts_covers_empty_inline_and_spilled_boundaries() {
+        let mut empty = InlineCounts::new(0);
+        assert!(!empty.is_tracking());
+        empty.increment(0);
+        assert_eq!(empty.get(0), 0);
+
+        let mut inline = InlineCounts::new(INLINE_COUNT_CAPACITY);
+        assert!(inline.is_tracking());
+        assert!(matches!(inline, InlineCounts::Inline(_)));
+        inline.increment(0);
+        inline.increment(INLINE_COUNT_CAPACITY - 1);
+        inline.increment(INLINE_COUNT_CAPACITY);
+        assert_eq!(inline.get(0), 1);
+        assert_eq!(inline.get(INLINE_COUNT_CAPACITY - 1), 1);
+        assert_eq!(inline.get(INLINE_COUNT_CAPACITY), 0);
+
+        let spilled_len = INLINE_COUNT_CAPACITY + 2;
+        let mut spilled = InlineCounts::new(spilled_len);
+        assert!(spilled.is_tracking());
+        assert!(matches!(spilled, InlineCounts::Spilled(_)));
+        spilled.increment(spilled_len - 1);
+        spilled.increment(spilled_len - 1);
+        spilled.increment(spilled_len);
+        assert_eq!(spilled.get(spilled_len - 1), 2);
+        assert_eq!(spilled.get(spilled_len), 0);
     }
 }

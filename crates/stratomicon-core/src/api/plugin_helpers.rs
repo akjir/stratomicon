@@ -21,6 +21,17 @@ use crate::config::{
 use crate::error::CoreError;
 use crate::logging::{LogLevel, LogSource, LogStore};
 
+/// Specifies which single plugin's approval pin is being explicitly updated during policy persistence.
+#[derive(Clone, Copy)]
+pub(super) enum PolicyPinUpdate<'a> {
+    /// Update host-permission approvals and pin to the current loaded digest for one plugin.
+    HostPermissionsApproval(&'a str),
+    /// Preserve all existing stored WASM and host-permission approvals and pins verbatim.
+    PreserveExistingPins,
+    /// Update WASM approval and pin to the current loaded digest for one plugin.
+    WasmApproval(&'a str),
+}
+
 /// Converts a [`ConfigDocument`] into a least-privilege read-only JSON snapshot for WASM guests (`STRAT-CONFIG-010`).
 #[must_use]
 pub(super) fn build_plugin_config_payload(
@@ -50,54 +61,80 @@ pub(super) fn build_plugin_config_payload(
     JsonValue::Object(root)
 }
 
-/// Merges disabled plugin flags, hash-pinned WASM approvals, and host permissions for persistence.
+/// Merges disabled plugin flags with existing stored pins, updating hash-pinned WASM or host
+/// permission approvals strictly for the target plugin specified by `pin_update`.
+///
+/// Unrelated toggles preserve stale or unloaded plugin SHA-256 pins verbatim so a tampered plugin
+/// is never silently re-approved without explicit user confirmation.
 #[must_use]
 pub(super) fn build_stored_plugin_policies(
-    disabled_ids: Vec<String>,
-    approved_ids: Vec<String>,
-    approved_host_map: BTreeMap<String, BTreeSet<PluginPermission>>,
+    disabled_ids: &[String],
+    approved_ids: &[String],
+    approved_host_map: &BTreeMap<String, BTreeSet<PluginPermission>>,
     existing_policies: &BTreeMap<String, StoredPluginPolicy>,
     loaded_digests: &BTreeMap<String, String>,
+    pin_update: PolicyPinUpdate<'_>,
 ) -> BTreeMap<String, StoredPluginPolicy> {
     let now = NomUtcTimestamp::now();
-    let mut next_policies: BTreeMap<String, StoredPluginPolicy> = BTreeMap::new();
-    for plugin_id in disabled_ids {
-        next_policies.entry(plugin_id).or_default().enabled = Some(false);
-    }
-    for plugin_id in approved_ids {
-        let previous = existing_policies.get(&plugin_id);
-        let digest = loaded_digests
-            .get(&plugin_id)
-            .cloned()
-            .or_else(|| previous.and_then(|entry| entry.wasm_sha256.clone()));
-        let approved_at = previous
-            .and_then(|entry| entry.wasm_approved_at)
-            .or(Some(now));
-        let entry = next_policies.entry(plugin_id).or_default();
-        entry.wasm_approved = true;
-        entry.wasm_sha256 = digest;
-        entry.wasm_approved_at = approved_at;
-    }
-    for (plugin_id, permissions) in approved_host_map {
-        if permissions.is_empty() {
-            continue;
+    let disabled_set: BTreeSet<&str> = disabled_ids.iter().map(String::as_str).collect();
+    let mut next_policies = existing_policies.clone();
+
+    for (plugin_id, entry) in &mut next_policies {
+        if entry.enabled == Some(false) && !disabled_set.contains(plugin_id.as_str()) {
+            entry.enabled = None;
         }
-        let previous = existing_policies.get(&plugin_id);
-        let digest = loaded_digests
-            .get(&plugin_id)
-            .cloned()
-            .or_else(|| previous.and_then(|entry| entry.permissions_sha256.clone()));
-        let approved_at = previous
-            .and_then(|entry| entry.permissions_approved_at)
-            .or(Some(now));
-        let entry = next_policies.entry(plugin_id).or_default();
-        entry.approved_permissions = permissions
-            .into_iter()
-            .map(|permission| permission.as_str().to_owned())
-            .collect();
-        entry.permissions_sha256 = digest;
-        entry.permissions_approved_at = approved_at;
     }
+    for plugin_id in disabled_ids {
+        next_policies.entry(plugin_id.clone()).or_default().enabled = Some(false);
+    }
+
+    match pin_update {
+        PolicyPinUpdate::PreserveExistingPins => {}
+        PolicyPinUpdate::WasmApproval(target_id) => {
+            let is_approved = approved_ids.iter().any(|id| id == target_id);
+            let entry = next_policies.entry(target_id.to_owned()).or_default();
+            if is_approved {
+                if let Some(actual_digest) = loaded_digests.get(target_id) {
+                    entry.wasm_approved = true;
+                    entry.wasm_approved_present = true;
+                    entry.wasm_sha256 = Some(actual_digest.clone());
+                    entry.wasm_approved_at = Some(now);
+                }
+            } else {
+                entry.wasm_approved = false;
+                entry.wasm_approved_present = false;
+                entry.wasm_sha256 = None;
+                entry.wasm_approved_at = None;
+            }
+        }
+        PolicyPinUpdate::HostPermissionsApproval(target_id) => {
+            let perms = approved_host_map.get(target_id);
+            let entry = next_policies.entry(target_id.to_owned()).or_default();
+            if let (Some(granted), Some(actual_digest)) = (
+                perms.filter(|set| !set.is_empty()),
+                loaded_digests.get(target_id),
+            ) {
+                entry.approved_permissions = granted
+                    .iter()
+                    .map(|permission| permission.as_str().to_owned())
+                    .collect();
+                entry.approved_permissions_present = true;
+                entry.permissions_sha256 = Some(actual_digest.clone());
+                entry.permissions_approved_at = Some(now);
+            } else {
+                entry.approved_permissions.clear();
+                entry.approved_permissions_present = false;
+                entry.permissions_sha256 = None;
+                entry.permissions_approved_at = None;
+            }
+        }
+    }
+
+    next_policies.retain(|_, policy| {
+        policy.enabled == Some(false)
+            || policy.wasm_approved
+            || !policy.approved_permissions.is_empty()
+    });
     next_policies
 }
 
@@ -138,7 +175,8 @@ pub(super) fn compile_active_ruleset_entries(
     compile_rulesets(&compiler_inputs).map_err(|error| ("ruleset_compile_error", error.to_string()))
 }
 
-/// Returns true when stored desktop host permissions match any loaded plugin SHA-256 digest.
+/// Returns true strictly when stored desktop host permissions carry a SHA-256 pin that matches
+/// the currently loaded plugin package SHA-256 digest in constant time.
 #[must_use]
 pub(super) fn is_stored_host_permissions_approval_valid(
     policy: &StoredPluginPolicy,
@@ -151,12 +189,12 @@ pub(super) fn is_stored_host_permissions_approval_valid(
         (Some(pinned), Some(actual)) => {
             constant_time_eq_bytes(pinned.as_bytes(), actual.as_bytes())
         }
-        (None, Some(_)) => false,
-        (_, None) => true,
+        _ => false,
     }
 }
 
-/// Returns true when a stored `wasm_approved` policy matches any loaded plugin SHA-256 digest.
+/// Returns true strictly when a stored `wasm_approved` policy carries a SHA-256 pin that matches
+/// the currently loaded plugin package SHA-256 digest in constant time.
 #[must_use]
 pub(super) fn is_stored_wasm_approval_valid(
     policy: &StoredPluginPolicy,
@@ -169,8 +207,7 @@ pub(super) fn is_stored_wasm_approval_valid(
         (Some(pinned), Some(actual)) => {
             constant_time_eq_bytes(pinned.as_bytes(), actual.as_bytes())
         }
-        (None, Some(_)) => false,
-        (_, None) => true,
+        _ => false,
     }
 }
 
@@ -203,19 +240,27 @@ pub(super) fn parse_wasm_config_mutation(
 }
 
 /// Parses and records one guest-emitted JSON log object under `source` when accepted by filters.
+///
+/// Downgrades `LogLevel::Crash` emitted by external plugins to `LogLevel::Error`.
 pub(super) fn record_single_wasm_log_entry(
     logger: &mut LogStore,
     source: &LogSource,
     entry: &JsonValue,
+    allow_crash_level: bool,
 ) -> bool {
     let Some(object) = entry.as_object() else {
         return false;
     };
-    let level = object
+    let parsed_level = object
         .get("level")
         .and_then(JsonValue::as_str)
         .and_then(LogLevel::from_str_name)
         .unwrap_or(LogLevel::Info);
+    let level = if !allow_crash_level && parsed_level == LogLevel::Crash {
+        LogLevel::Error
+    } else {
+        parsed_level
+    };
     if !logger.should_record(level, source) {
         return false;
     }

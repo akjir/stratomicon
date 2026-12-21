@@ -7,9 +7,9 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use crate::dto::SystemTrashEntryDto;
 use crate::error::IpcError;
 
+use super::dto::SystemTrashEntryDto;
 use super::shared::{is_filesystem_root, validate_system_path, MAX_BATCH_PATHS};
 
 /// Maximum OS Trash entries returned by `listTrash` to bound metadata queries and memory.

@@ -4,17 +4,17 @@
 //! Scoped plain-text `config.nom` (`STRAT-CONFIG 0.8.0` on `NOM Base 1.0.0`) persistence coordinator ([`ConfigStore`]).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use stratomicon_library::NomUtcTimestamp;
 
 use crate::error::CoreError;
-use crate::storage::fs_util::write_utf8_atomically;
+use crate::fs_util::{read_regular_file_bounded_bytes, write_utf8_atomically};
 
 use super::codec::{looks_like_nom_base_file, StoredConfigFile};
-use super::legacy_migration::parse_config_nom as parse_legacy_config_nom;
+use super::legacy_codec::parse_config_nom as parse_legacy_config_nom;
 use super::types::{
     ConfigDocument, ConfigScope, ConfigSnapshot, ConfigTier, ConfigValue, StoredPluginPolicy,
     StoredVaultRecord, CONFIG_FILE_NAME, MAX_CONFIG_FILE_BYTES,
@@ -62,7 +62,7 @@ impl ConfigStore {
         self.vault_local_stored = None;
 
         let warning = match self.vault_local_path.as_deref() {
-            Some(disk_path) => match read_bounded_config_bytes(disk_path) {
+            Some(disk_path) => match read_config_bytes(disk_path) {
                 Ok(bytes) => {
                     match StoredConfigFile::parse_strict_bytes_for_vault_local(&bytes, vault_id) {
                         Ok(parsed) => {
@@ -127,16 +127,43 @@ impl ConfigStore {
         self.commit_stored_quiet(candidate)
     }
 
-    /// Attaches a vault-local `config.nom` path only when no explicit path has been configured yet.
+    /// Attaches a default `config.nom` path only when no explicit path has been configured yet.
+    ///
+    /// Never promotes an existing non-`device` file (such as a synced `tier vault_shared`
+    /// `<vault>/.stratomicon/config.nom`) to `tier device` privileges or overwrites it.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when reading or parsing an existing `config.nom` fails.
+    /// Returns [`CoreError`] when path validation, reading, or parsing fails.
     pub(crate) fn attach_default_if_unset(&mut self, path: &Path) -> Result<(), CoreError> {
         if self.config_path.is_some() {
             return Ok(());
         }
-        let _ = self.configure_path(path)?;
+        validate_config_file_path(path)?;
+        let loaded = match read_config_bytes(path) {
+            Ok(bytes) => {
+                if looks_like_nom_base_file(&bytes) {
+                    let parsed = StoredConfigFile::parse_strict_bytes(&bytes, None)?;
+                    if parsed.tier != ConfigTier::Device {
+                        return Ok(());
+                    }
+                    parsed
+                } else {
+                    load_or_migrate_config_bytes(path, bytes)?
+                }
+            }
+            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                let initial =
+                    StoredConfigFile::new_minimal(ConfigTier::Device, NomUtcTimestamp::now());
+                let canonical = initial.to_canonical_nom()?;
+                write_config_atomically(path, &canonical)?;
+                initial
+            }
+            Err(error) => return Err(error),
+        };
+        self.document = compute_effective_document(&loaded, self.vault_local_stored.as_ref());
+        self.stored = loaded;
+        self.config_path = Some(path.to_path_buf());
         Ok(())
     }
 
@@ -154,7 +181,7 @@ impl ConfigStore {
     /// Returns [`CoreError`] when path validation, reading, parsing, or atomic saving fails.
     pub(crate) fn configure_path(&mut self, path: &Path) -> Result<ConfigSnapshot, CoreError> {
         validate_config_file_path(path)?;
-        let loaded = match read_bounded_config_bytes(path) {
+        let loaded = match read_config_bytes(path) {
             Ok(bytes) => load_or_migrate_config_bytes(path, bytes)?,
             Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {
                 let initial =
@@ -365,6 +392,35 @@ impl ConfigStore {
         }
     }
 
+    /// Reads effective per-plugin policies by overlaying active `vault_local` plugin sub-blocks
+    /// onto `device` plugin policies without discarding unmentioned `device` entries.
+    #[must_use]
+    pub(crate) fn read_effective_plugin_policies(&self) -> BTreeMap<String, StoredPluginPolicy> {
+        let mut effective = self.stored.read_plugin_policies();
+        let Some(local) = self.vault_local_stored.as_ref() else {
+            return effective;
+        };
+        for (plugin_id, local_policy) in local.read_plugin_policies() {
+            let entry = effective.entry(plugin_id).or_default();
+            if local_policy.enabled.is_some() {
+                entry.enabled = local_policy.enabled;
+            }
+            if local_policy.wasm_approved_present {
+                entry.wasm_approved = local_policy.wasm_approved;
+                entry.wasm_approved_present = true;
+                entry.wasm_sha256 = local_policy.wasm_sha256;
+                entry.wasm_approved_at = local_policy.wasm_approved_at;
+            }
+            if local_policy.approved_permissions_present {
+                entry.approved_permissions = local_policy.approved_permissions;
+                entry.approved_permissions_present = true;
+                entry.permissions_sha256 = local_policy.permissions_sha256;
+                entry.permissions_approved_at = local_policy.permissions_approved_at;
+            }
+        }
+        effective
+    }
+
     /// Returns a read-only reference to the underlying `NOM Base 1.0.0` [`StoredConfigFile`].
     #[must_use]
     pub(crate) const fn stored(&self) -> &StoredConfigFile {
@@ -472,43 +528,16 @@ fn load_or_migrate_config_bytes(
 }
 
 /// Reads raw `config.nom` bytes under [`MAX_CONFIG_FILE_BYTES`], rejecting symlinks and non-files.
-fn read_bounded_config_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
-    let link_metadata = fs::symlink_metadata(path)?;
-    if link_metadata.file_type().is_symlink() || !link_metadata.file_type().is_file() {
-        return Err(CoreError::InvalidVaultPathSegment);
-    }
-    let pre_open_size = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
-    if pre_open_size > MAX_CONFIG_FILE_BYTES {
-        return Err(CoreError::ConfigFileTooLarge {
-            length: pre_open_size,
-            max_length: MAX_CONFIG_FILE_BYTES,
-        });
-    }
-
-    let mut file = File::open(path)?;
-    let open_metadata = file.metadata()?;
-    if !open_metadata.is_file() {
-        return Err(CoreError::InvalidVaultPathSegment);
-    }
-    let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
-    if open_length > MAX_CONFIG_FILE_BYTES {
-        return Err(CoreError::ConfigFileTooLarge {
-            length: open_length,
-            max_length: MAX_CONFIG_FILE_BYTES,
-        });
-    }
-
-    let mut bytes = Vec::with_capacity(open_length);
-    file.by_ref()
-        .take((MAX_CONFIG_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_CONFIG_FILE_BYTES {
-        return Err(CoreError::ConfigFileTooLarge {
-            length: bytes.len(),
-            max_length: MAX_CONFIG_FILE_BYTES,
-        });
-    }
-    Ok(bytes)
+fn read_config_bytes(path: &Path) -> Result<Vec<u8>, CoreError> {
+    read_regular_file_bounded_bytes(path, MAX_CONFIG_FILE_BYTES, |length, max_length| {
+        CoreError::ConfigFileTooLarge { length, max_length }
+    })
+    .map_err(|error| match error {
+        CoreError::Io(io_error) if io_error.kind() == ErrorKind::InvalidInput => {
+            CoreError::InvalidVaultPathSegment
+        }
+        other => other,
+    })
 }
 
 /// Rejects invalid config paths containing null bytes, empty strings, or traversal segments.
@@ -879,5 +908,136 @@ mod tests {
             document.editor_format_options().tab_width,
             MAX_EDITOR_TAB_WIDTH
         );
+    }
+
+    #[test]
+    fn vault_local_plugins_overlay_merges_over_device_policies_without_wiping_entries() {
+        let temp_dir = unique_temp_dir("config-vault-local-merge");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let device_path = temp_dir.join("device.nom");
+        let vault_local_path = temp_dir.join("vault-local.nom");
+        let vault_id = "2vAuLtId01";
+        let sha_hex = "a".repeat(64);
+
+        let mut store = ConfigStore::new();
+        let _ = store
+            .configure_path(&device_path)
+            .expect("device config init");
+        let mut device_policies = BTreeMap::new();
+        device_policies.insert(
+            "pdf".to_owned(),
+            StoredPluginPolicy {
+                enabled: Some(false),
+                ..StoredPluginPolicy::default()
+            },
+        );
+        device_policies.insert(
+            "ext-a".to_owned(),
+            StoredPluginPolicy {
+                wasm_approved: true,
+                wasm_approved_present: true,
+                wasm_sha256: Some(sha_hex.clone()),
+                ..StoredPluginPolicy::default()
+            },
+        );
+        store
+            .set_plugin_policies_quiet(false, true, &device_policies)
+            .expect("persist device policies");
+
+        // vault_local sets allow_external = true and disables ext-b without mentioning pdf or ext-a.
+        let vault_local_raw = format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "config 4kM9pQr2Tx 2026-12-05T12:10:00Z {{\n",
+                "    config_spec 0.8.0\n",
+                "    tier vault_local\n",
+                "    vault_id {vault_id}\n\n",
+                "    plugins 3xN9rT 2026-12-05T12:00:00Z {{\n",
+                "        allow_external true\n",
+                "        plugin ext-b {{\n",
+                "            enabled false\n",
+                "        }}\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            vault_id = vault_id
+        );
+        fs::write(&vault_local_path, vault_local_raw).expect("write vault_local");
+
+        assert!(store
+            .attach_vault_local(vault_id, Some(vault_local_path))
+            .is_none());
+        assert_eq!(
+            store
+                .document()
+                .get_module_bool("plugins", "allow_external"),
+            Some(true)
+        );
+        assert_eq!(
+            store
+                .document()
+                .get_module_string_list("plugins", "disabled"),
+            Some(&["ext-b".to_owned(), "pdf".to_owned()][..])
+        );
+        assert_eq!(
+            store
+                .document()
+                .get_module_string_list("plugins", "approved_external_wasm"),
+            Some(&["ext-a".to_owned()][..])
+        );
+
+        let effective_policies = store.read_effective_plugin_policies();
+        assert_eq!(
+            effective_policies.get("pdf").and_then(|p| p.enabled),
+            Some(false)
+        );
+        assert_eq!(
+            effective_policies.get("ext-b").and_then(|p| p.enabled),
+            Some(false)
+        );
+        assert_eq!(
+            effective_policies
+                .get("ext-a")
+                .and_then(|p| p.wasm_sha256.as_deref()),
+            Some(sha_hex.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn attach_default_if_unset_skips_vault_shared_file_without_granting_device_privileges() {
+        let temp_dir = unique_temp_dir("config-vault-shared-skip");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let shared_path = temp_dir.join(CONFIG_FILE_NAME);
+        let shared_raw = concat!(
+            "NOM 1.0.0\n\n",
+            "config 4kM9pQr2Tx 2026-12-05T12:10:00Z {\n",
+            "    config_spec 0.8.0\n",
+            "    tier vault_shared\n\n",
+            "    plugins 3xN9rT 2026-12-05T12:00:00Z {\n",
+            "        allow_external true\n",
+            "    }\n",
+            "}\n",
+        );
+        fs::write(&shared_path, shared_raw).expect("write vault_shared config");
+
+        let mut store = ConfigStore::new();
+        store
+            .attach_default_if_unset(&shared_path)
+            .expect("attach_default_if_unset must ignore tier vault_shared safely");
+        assert!(store.config_path().is_none());
+        assert_eq!(
+            store
+                .document()
+                .get_module_bool("plugins", "allow_external"),
+            Some(false)
+        );
+        assert_eq!(
+            fs::read_to_string(&shared_path).expect("read untouched vault_shared"),
+            shared_raw
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

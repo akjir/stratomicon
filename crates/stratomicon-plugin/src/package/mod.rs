@@ -8,6 +8,7 @@ pub(crate) mod archive;
 pub(crate) mod directory;
 pub(crate) mod version;
 pub(crate) mod whitelist;
+mod zip_codec;
 
 pub use self::archive::{
     has_nomp_extension, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES,

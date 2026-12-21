@@ -7,6 +7,7 @@ use stratomicon_library::nom_base::model::{ArgumentToken, FieldNode, SourceSpan}
 
 use crate::diagnostics::{CompileError, CompileErrorCode};
 use crate::model::MAX_DESCRIPTION_SCALARS;
+use crate::primitives::bare_word;
 
 /// Bounded error collector shared by fail-fast `compile` (`cap = 1`) and `check_ruleset` (`cap = 256`).
 pub(crate) struct ErrorSink {
@@ -50,22 +51,13 @@ impl ErrorSink {
     }
 }
 
-/// Extracts a borrowed bare-word slice from an [`ArgumentToken`].
-#[must_use]
-pub(crate) fn bare_arg(token: &ArgumentToken) -> Option<&str> {
-    match token {
-        ArgumentToken::BareWord(raw) => Some(raw.as_str()),
-        ArgumentToken::QuotedString(_) => None,
-    }
-}
-
 /// Extracts a single bare word when `field` carries exactly one `BareWord` argument.
 #[must_use]
 pub(crate) fn extract_single_bare_word(field: &FieldNode) -> Option<&str> {
     let [token] = field.arguments.as_slice() else {
         return None;
     };
-    bare_arg(token)
+    bare_word(token)
 }
 
 /// Parses `description "<text>"` (`1..=512` Unicode scalars).

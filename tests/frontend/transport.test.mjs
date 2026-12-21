@@ -21,6 +21,7 @@ import {
     createTransport,
     detectTransportKind,
 } from "../../frontend/transport.js";
+import { normalizeIndexStats } from "../../frontend/transport_normalizers.js";
 import {
     WELCOME_ENTITY_ID,
     createDefaultActiveSchema,
@@ -3247,4 +3248,349 @@ test("Transport adapters enforce parity for workspace state endpoints and block 
         [true, false],
         "HTTP transport must pass keepalive for unload payloads <= 60 KiB and omit it for oversized payloads"
     );
+});
+
+test("resolvePluginAssetUrl rejects traversal and invalid plugin IDs on both Tauri and HTTP transports", () => {
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke() {
+                return null;
+            },
+        },
+    });
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async () => {
+            throw new Error("Unexpected network request");
+        },
+    });
+
+    const invalidPluginIds = [
+        "",
+        "..",
+        "../vault",
+        "../../etc",
+        "app/base",
+        "App-Base",
+        "1plugin",
+        "bad_id",
+        "a".repeat(33),
+        null,
+        undefined,
+    ];
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        for (const badPluginId of invalidPluginIds) {
+            assert.throws(
+                () => adapter.resolvePluginAssetUrl(/** @type {any} */ (badPluginId), "ui/app.js"),
+                (error) =>
+                    error instanceof TransportError &&
+                    error.code === "invalid_request" &&
+                    error.transportKind === adapter.kind,
+                `${adapter.kind} must reject invalid pluginId: ${String(badPluginId)}`
+            );
+        }
+
+        // Valid boundary plugin IDs (1 char and 32 chars) still resolve cleanly; bad asset paths return null.
+        assert.ok(adapter.resolvePluginAssetUrl("a", "ui/entry.js")?.endsWith("/ui/entry.js"));
+        assert.ok(
+            adapter.resolvePluginAssetUrl("a".repeat(32), "ui/entry.js")?.endsWith("/ui/entry.js")
+        );
+        assert.equal(adapter.resolvePluginAssetUrl("app-base", "../escape.nom"), null);
+    }
+});
+
+test("normalizeIndexStats uses null-prototype map and strips prototype-pollution directive keys", () => {
+    const poisonedCounts = JSON.parse(
+        '{"__proto__":1,"constructor":2,"prototype":3,"document":4,"task":2}'
+    );
+    const normalized = normalizeIndexStats(
+        {
+            blockCount: 10,
+            brokenLinkCount: 0,
+            entityCount: 6,
+            entityCountsByDirective: poisonedCounts,
+            linkCount: 3,
+        },
+        "http"
+    );
+
+    assert.equal(
+        Object.getPrototypeOf(normalized.entityCountsByDirective),
+        null,
+        "entityCountsByDirective must have null prototype"
+    );
+    assert.equal(Object.hasOwn(normalized.entityCountsByDirective, "__proto__"), false);
+    assert.equal(Object.hasOwn(normalized.entityCountsByDirective, "constructor"), false);
+    assert.equal(Object.hasOwn(normalized.entityCountsByDirective, "prototype"), false);
+    assert.equal(normalized.entityCountsByDirective.document, 4);
+    assert.equal(normalized.entityCountsByDirective.task, 2);
+
+    const emptyNormalized = normalizeIndexStats(
+        {
+            blockCount: 0,
+            brokenLinkCount: 0,
+            entityCount: 0,
+            entityCountsByDirective: null,
+            linkCount: 0,
+        },
+        "tauri"
+    );
+    assert.equal(Object.getPrototypeOf(emptyNormalized.entityCountsByDirective), null);
+    assert.deepEqual(Object.keys(emptyNormalized.entityCountsByDirective), []);
+});
+
+test("HTTP SSE handles chunk-split CRLF frame delimiters and closes cleanly on buffer overflow", async () => {
+    const encoder = new TextEncoder();
+    const firstEnvelope = {
+        event: { entityId: "1eNtItYa01", type: "entity_updated" },
+        seq: 11,
+        source: "api",
+        vaultEpoch: 1,
+    };
+    const secondEnvelope = {
+        event: { entityId: "2eNtItYb02", type: "entity_updated" },
+        seq: 12,
+        source: "api",
+        vaultEpoch: 1,
+    };
+
+    // Part A: Split CRLFCRLF right between \r and \n across chunks.
+    const splitChunks = [
+        `data: ${JSON.stringify(firstEnvelope)}\r\n\r`,
+        `\ndata: ${JSON.stringify(secondEnvelope)}\r`,
+        "\n\r\n",
+    ];
+    let splitChunkIndex = 0;
+    const splitHttp = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (_url, init) => ({
+            body: {
+                getReader() {
+                    return {
+                        async cancel() {},
+                        async read() {
+                            if (splitChunkIndex < splitChunks.length) {
+                                const text = splitChunks[splitChunkIndex];
+                                splitChunkIndex += 1;
+                                return { done: false, value: encoder.encode(text) };
+                            }
+                            return new Promise((resolve) => {
+                                if (init.signal?.aborted) {
+                                    resolve({ done: true, value: undefined });
+                                    return;
+                                }
+                                init.signal?.addEventListener(
+                                    "abort",
+                                    () => resolve({ done: true, value: undefined }),
+                                    { once: true }
+                                );
+                            });
+                        },
+                    };
+                },
+            },
+            ok: true,
+        }),
+    });
+
+    const receivedSplit = [];
+    const unsubscribeSplit = splitHttp.subscribeEvents(
+        (envelope) => {
+            receivedSplit.push(envelope);
+        },
+        { retryDelayMs: 500 }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    unsubscribeSplit();
+    assert.deepEqual(
+        receivedSplit,
+        [firstEnvelope, secondEnvelope],
+        "SSE parser must assemble frames whose CRLF delimiters split across chunks"
+    );
+
+    // Part B: Unbounded frame exceeding 1 MiB must cancel reader and abort without unbounded growth.
+    let overflowReaderCancelled = false;
+    let overflowSignalAborted = false;
+    let overflowChunkCount = 0;
+    const oversizedChunk = new Uint8Array(600_000).fill(0x61);
+    const overflowHttp = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async (_url, init) => {
+            init.signal?.addEventListener(
+                "abort",
+                () => {
+                    overflowSignalAborted = true;
+                },
+                { once: true }
+            );
+            return {
+                body: {
+                    getReader() {
+                        return {
+                            async cancel() {
+                                overflowReaderCancelled = true;
+                            },
+                            async read() {
+                                if (overflowChunkCount < 3) {
+                                    overflowChunkCount += 1;
+                                    return { done: false, value: oversizedChunk };
+                                }
+                                return { done: true, value: undefined };
+                            },
+                        };
+                    },
+                },
+                ok: true,
+            };
+        },
+    });
+
+    const overflowEvents = [];
+    const unsubscribeOverflow = overflowHttp.subscribeEvents(
+        (envelope) => {
+            overflowEvents.push(envelope);
+        },
+        { retryDelayMs: 1000 }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    unsubscribeOverflow();
+    assert.equal(overflowEvents.length, 0);
+    assert.equal(
+        overflowReaderCancelled,
+        true,
+        "SSE reader must be cancelled immediately when pending buffer exceeds MAX_SSE_BUFFER_BYTES"
+    );
+    assert.equal(
+        overflowSignalAborted,
+        true,
+        "SSE fetch AbortController must abort when pending buffer exceeds MAX_SSE_BUFFER_BYTES"
+    );
+});
+
+test("Tauri event subscriptions release acquired unlisteners on synchronous listen throw and isolate handler errors", async () => {
+    // Part A: Sync unlisteners acquired before a later synchronous listen() throw are released immediately.
+    const activeSyncChannels = new Set();
+    const syncThrowingTauri = createTauriTransport({
+        core: { async invoke() { return null; } },
+        event: {
+            listen(channel) {
+                if (channel === "tauri://drag-drop") {
+                    throw new Error("Simulated synchronous Tauri listen failure");
+                }
+                activeSyncChannels.add(channel);
+                return () => {
+                    activeSyncChannels.delete(channel);
+                };
+            },
+        },
+    });
+
+    const disposeSync = syncThrowingTauri.subscribeExternalFileDrop(() => {});
+    assert.equal(typeof disposeSync, "function");
+    assert.equal(
+        activeSyncChannels.size,
+        0,
+        "already-acquired sync unlisteners must be called immediately when a later listen() throws"
+    );
+    disposeSync();
+
+    // Part B: Async unlisteners whose promises settle after a later synchronous listen() throw are also released.
+    const activeAsyncChannels = new Set();
+    const asyncThrowingTauri = createTauriTransport({
+        core: { async invoke() { return null; } },
+        event: {
+            listen(channel) {
+                if (channel === "tauri://drag-drop") {
+                    throw new Error("Simulated synchronous Tauri listen failure");
+                }
+                activeAsyncChannels.add(channel);
+                return Promise.resolve(() => {
+                    activeAsyncChannels.delete(channel);
+                });
+            },
+        },
+    });
+
+    const disposeAsync = asyncThrowingTauri.subscribeExternalFileDrop(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(
+        activeAsyncChannels.size,
+        0,
+        "already-started async unlisteners must be released on settlement when a later listen() throws"
+    );
+    disposeAsync();
+
+    // Part C: User handler exceptions are isolated for both external file drop and window close listeners.
+    const registered = new Map();
+    const healthyTauri = createTauriTransport({
+        core: { async invoke() { return null; } },
+        event: {
+            async listen(channel, callback) {
+                registered.set(channel, callback);
+                return () => {
+                    registered.delete(channel);
+                };
+            },
+        },
+    });
+
+    let dropCalls = 0;
+    const unsubDrop = healthyTauri.subscribeExternalFileDrop(() => {
+        dropCalls += 1;
+        if (dropCalls === 1) {
+            throw new Error("Drop handler failure");
+        }
+    });
+    let closeCalls = 0;
+    const unsubClose = healthyTauri.subscribeWindowCloseRequested(() => {
+        closeCalls += 1;
+        if (closeCalls === 1) {
+            throw new Error("Close handler failure");
+        }
+    });
+    await Promise.resolve();
+
+    assert.doesNotThrow(() => {
+        registered.get("tauri://drag-drop")({ payload: { paths: ["/tmp/a.txt"], position: { x: 1, y: 2 } } });
+        registered.get("tauri://drag-drop")({ payload: { paths: ["/tmp/b.txt"], position: { x: 3, y: 4 } } });
+    });
+    assert.equal(dropCalls, 2);
+
+    assert.doesNotThrow(() => {
+        registered.get("stratomicon://window-close-requested")({});
+        registered.get("stratomicon://window-close-requested")({});
+    });
+    assert.equal(closeCalls, 2);
+
+    unsubDrop();
+    unsubClose();
+    assert.equal(registered.size, 0);
+});
+
+test("HTTP transport provides subscribeExternalFileDrop no-op parity and blocks it from plugin call()", async () => {
+    let fetchCount = 0;
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async () => {
+            fetchCount += 1;
+            throw new Error("Unexpected HTTP fetch");
+        },
+    });
+    const tauriAdapter = createTauriTransport({
+        core: { async invoke() { return null; } },
+    });
+
+    assert.equal(typeof httpAdapter.subscribeExternalFileDrop, "function");
+    const unsubscribe = httpAdapter.subscribeExternalFileDrop(() => {});
+    assert.equal(typeof unsubscribe, "function");
+    unsubscribe();
+    assert.equal(fetchCount, 0);
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        await assert.rejects(
+            () => adapter.call("subscribe_external_file_drop", {}),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+    }
 });

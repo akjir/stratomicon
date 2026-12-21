@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure formatting, DOM focus, and layout helpers shared across core `app-base` UI controllers.
+ * Pure formatting, path normalization, validation, DOM focus, and layout helpers shared across
+ * core `app-base` UI controllers.
  */
 
 import { formatDirectiveLabel } from "./nom_ast_helpers.js";
@@ -68,25 +69,6 @@ export function buildMovedVaultFilePath(oldRelativePath, targetFolderPath) {
 }
 
 /**
- * Composes a normalized vault-relative path for renaming `oldFolderPath` to `nextFolderName`
- * inside its existing parent directory.
- * @param {string} oldFolderPath Current normalized relative folder path.
- * @param {string} nextFolderName New single folder name segment.
- * @returns {string | null}
- */
-export function buildRenamedVaultFolderPath(oldFolderPath, nextFolderName) {
-    const normalizedOld = normalizeVaultRelativePath(oldFolderPath);
-    const trimmedName = typeof nextFolderName === "string" ? nextFolderName.trim() : "";
-    if (normalizedOld.length === 0 || trimmedName.length === 0) {
-        return null;
-    }
-    const slashIndex = normalizedOld.lastIndexOf("/");
-    return slashIndex === -1
-        ? trimmedName
-        : `${normalizedOld.slice(0, slashIndex)}/${trimmedName}`;
-}
-
-/**
  * Composes a normalized vault-relative path for renaming `oldRelativePath` to `nextDisplayName`,
  * preserving both its parent folder and its hidden file extension.
  * @param {string} oldRelativePath Current normalized relative file path.
@@ -106,6 +88,45 @@ export function buildRenamedVaultFilePath(oldRelativePath, nextDisplayName) {
     return slashIndex === -1
         ? renamedFileName
         : `${normalizedOld.slice(0, slashIndex)}/${renamedFileName}`;
+}
+
+/**
+ * Composes a normalized vault-relative path for renaming `oldFolderPath` to `nextFolderName`
+ * inside its existing parent directory.
+ * @param {string} oldFolderPath Current normalized relative folder path.
+ * @param {string} nextFolderName New single folder name segment.
+ * @returns {string | null}
+ */
+export function buildRenamedVaultFolderPath(oldFolderPath, nextFolderName) {
+    const normalizedOld = normalizeVaultRelativePath(oldFolderPath);
+    const trimmedName = typeof nextFolderName === "string" ? nextFolderName.trim() : "";
+    if (normalizedOld.length === 0 || trimmedName.length === 0) {
+        return null;
+    }
+    const slashIndex = normalizedOld.lastIndexOf("/");
+    return slashIndex === -1
+        ? trimmedName
+        : `${normalizedOld.slice(0, slashIndex)}/${trimmedName}`;
+}
+
+/**
+ * Extracts all ancestor folder paths for a normalized relative vault file path.
+ * @param {unknown} relativePath Relative file path (for example `archive/2026/item.nom`).
+ * @returns {Array<string>}
+ */
+export function collectAncestorFolders(relativePath) {
+    const normalized = normalizeVaultRelativePath(relativePath);
+    if (normalized.length === 0) {
+        return [];
+    }
+    const segments = normalized.split("/");
+    const ancestors = [];
+    let prefix = "";
+    for (let index = 0; index < segments.length - 1; index += 1) {
+        prefix = prefix.length === 0 ? segments[index] : `${prefix}/${segments[index]}`;
+        ancestors.push(prefix);
+    }
+    return ancestors;
 }
 
 /**
@@ -300,6 +321,29 @@ export function isWindowsReservedDeviceName(segment) {
 }
 
 /**
+ * Normalizes path separators and trims leading or trailing slashes from a relative vault path.
+ * @param {unknown} rawPath Candidate vault-relative path.
+ * @returns {string}
+ */
+export function normalizeVaultRelativePath(rawPath) {
+    if (typeof rawPath !== "string") {
+        return "";
+    }
+    return rawPath.trim().replace(PATH_SEPARATOR_PATTERN, "/").replace(TRIM_SLASH_PATTERN, "");
+}
+
+/**
+ * Extracts the parent folder path for a normalized relative file path (or `""` for root files).
+ * @param {unknown} relativePath Relative vault file path.
+ * @returns {string}
+ */
+export function parentFolderPath(relativePath) {
+    const normalized = normalizeVaultRelativePath(relativePath);
+    const slashIndex = normalized.lastIndexOf("/");
+    return slashIndex === -1 ? "" : normalized.slice(0, slashIndex);
+}
+
+/**
  * Populates the new-entity selector from active `STRAT-RULESET` entity rules and indexed `.nom` templates.
  * @param {Document} documentObject DOM document factory.
  * @param {HTMLSelectElement} selectElement Target select element.
@@ -441,6 +485,17 @@ export function syncWorkspaceScrollFill(viewportElements, shouldFill) {
 }
 
 /**
+ * Expands every ancestor folder of `relativePath` inside `collapsedFolders`.
+ * @param {Set<string>} collapsedFolders Mutable collapsed-folder set.
+ * @param {unknown} relativePath Vault-relative file or folder path.
+ */
+export function uncollapseAncestorFolders(collapsedFolders, relativePath) {
+    for (const folderPath of collectAncestorFolders(relativePath)) {
+        collapsedFolders.delete(folderPath);
+    }
+}
+
+/**
  * Updates action label, mode dataset, and Raw `aria-pressed` / locked state on workspace mode controls.
  * Shows `"Edit"` while in Display mode and `"Display"` while in Edit mode.
  * @param {Record<string, any>} viewportElements Viewport DOM references.
@@ -476,54 +531,11 @@ export function updateModeButtons(viewportElements, editMode, rawMode, rawLocked
  * @returns {{ message: string | null, trimmed: string, valid: boolean }}
  */
 export function validateVaultFileNameStem(rawStem) {
-    const trimmed = typeof rawStem === "string" ? rawStem.trim() : "";
-    if (trimmed.length === 0) {
-        return {
-            message: "File name must not be empty.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (trimmed === "." || trimmed === ".." || trimmed.startsWith(".")) {
-        return {
-            message: "File name must not start with a dot.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (trimmed.endsWith(".")) {
-        return {
-            message: "File name must not end with a dot.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (hasInvalidPathSegmentCharacter(trimmed)) {
-        return {
-            message: "File name contains invalid filename characters.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (isWindowsReservedDeviceName(trimmed)) {
-        return {
-            message: "File name uses a reserved system name.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (TEXT_ENCODER.encode(trimmed).length > MAX_VAULT_FILE_STEM_BYTES) {
-        return {
-            message: "File name is too long.",
-            trimmed,
-            valid: false,
-        };
-    }
-    return {
-        message: null,
-        trimmed,
-        valid: true,
-    };
+    return validateVaultPathSegment(
+        rawStem,
+        "File name",
+        "File name contains invalid filename characters."
+    );
 }
 
 /**
@@ -532,66 +544,11 @@ export function validateVaultFileNameStem(rawStem) {
  * @returns {{ message: string | null, trimmed: string, valid: boolean }}
  */
 export function validateVaultFolderName(rawName) {
-    const trimmed = typeof rawName === "string" ? rawName.trim() : "";
-    if (trimmed.length === 0) {
-        return {
-            message: "Folder name must not be empty.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (trimmed === "." || trimmed === ".." || trimmed.startsWith(".")) {
-        return {
-            message: "Folder name must not start with a dot.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (trimmed.endsWith(".")) {
-        return {
-            message: "Folder name must not end with a dot.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (hasInvalidPathSegmentCharacter(trimmed)) {
-        return {
-            message: "Folder name contains invalid folder characters.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (isWindowsReservedDeviceName(trimmed)) {
-        return {
-            message: "Folder name uses a reserved system name.",
-            trimmed,
-            valid: false,
-        };
-    }
-    if (TEXT_ENCODER.encode(trimmed).length > MAX_VAULT_FILE_STEM_BYTES) {
-        return {
-            message: "Folder name is too long.",
-            trimmed,
-            valid: false,
-        };
-    }
-    return {
-        message: null,
-        trimmed,
-        valid: true,
-    };
-}
-
-/**
- * Normalizes path separators and trims leading or trailing slashes from a relative vault path.
- * @param {unknown} rawPath Candidate vault-relative path.
- * @returns {string}
- */
-function normalizeVaultRelativePath(rawPath) {
-    if (typeof rawPath !== "string") {
-        return "";
-    }
-    return rawPath.trim().replace(PATH_SEPARATOR_PATTERN, "/").replace(TRIM_SLASH_PATTERN, "");
+    return validateVaultPathSegment(
+        rawName,
+        "Folder name",
+        "Folder name contains invalid folder characters."
+    );
 }
 
 /**
@@ -609,4 +566,34 @@ function sortEntityRulesForCreateMenu(entityRules) {
         }
         return left.directive.localeCompare(right.directive);
     });
+}
+
+/**
+ * Validates one vault file stem or folder name segment against cross-platform filesystem constraints.
+ * @param {unknown} rawSegment Candidate user-entered segment text.
+ * @param {string} label Human-readable subject prefix (`"File name"` or `"Folder name"`).
+ * @param {string} invalidCharactersMessage Error notice used when forbidden characters are present.
+ * @returns {{ message: string | null, trimmed: string, valid: boolean }}
+ */
+function validateVaultPathSegment(rawSegment, label, invalidCharactersMessage) {
+    const trimmed = typeof rawSegment === "string" ? rawSegment.trim() : "";
+    if (trimmed.length === 0) {
+        return { message: `${label} must not be empty.`, trimmed, valid: false };
+    }
+    if (trimmed === "." || trimmed === ".." || trimmed.startsWith(".")) {
+        return { message: `${label} must not start with a dot.`, trimmed, valid: false };
+    }
+    if (trimmed.endsWith(".")) {
+        return { message: `${label} must not end with a dot.`, trimmed, valid: false };
+    }
+    if (hasInvalidPathSegmentCharacter(trimmed)) {
+        return { message: invalidCharactersMessage, trimmed, valid: false };
+    }
+    if (isWindowsReservedDeviceName(trimmed)) {
+        return { message: `${label} uses a reserved system name.`, trimmed, valid: false };
+    }
+    if (TEXT_ENCODER.encode(trimmed).length > MAX_VAULT_FILE_STEM_BYTES) {
+        return { message: `${label} is too long.`, trimmed, valid: false };
+    }
+    return { message: null, trimmed, valid: true };
 }

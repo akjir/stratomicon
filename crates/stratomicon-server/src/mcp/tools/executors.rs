@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! MCP `2026-07-28` tool argument decoding, execution handlers, and `CallToolResult` envelopes.
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
+use stratomicon_core::MAX_SEARCH_RESULTS;
+use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, NomFileDto};
+
+use crate::error::ServerError;
+use crate::mcp::protocol::build_complete_result;
+use crate::state::ServerState;
+
+/// Arguments for `delete_entity` and `get_entity`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EntityIdArguments {
+    entity_id: String,
+}
+
+/// Arguments for `invoke_plugin_command`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InvokePluginArguments {
+    command: String,
+    payload: Option<JsonValue>,
+    plugin_id: String,
+}
+
+/// Arguments for `move_entity`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveEntityArguments {
+    entity_id: String,
+    new_relative_path: String,
+}
+
+/// Arguments for `move_vault_file`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveVaultFileArguments {
+    new_relative_path: String,
+    old_relative_path: String,
+}
+
+/// Arguments for `open_vault`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenVaultArguments {
+    raw_path: Option<String>,
+    seed_if_empty: Option<bool>,
+}
+
+/// Arguments for `open_vault_file`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenVaultFileArguments {
+    mime_type: Option<String>,
+    relative_path: String,
+}
+
+/// Arguments for tools accepting a single `relativePath`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelativePathArguments {
+    relative_path: String,
+}
+
+/// Arguments for `rename_folder`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameFolderArguments {
+    new_name: String,
+    old_relative_path: String,
+}
+
+/// Arguments for `save_entity`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveEntityArguments {
+    file: NomFileDto,
+}
+
+/// Arguments for `save_raw_nom`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRawNomArguments {
+    entity_id: String,
+    raw_source: String,
+}
+
+/// Arguments for `save_raw_text_file`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRawTextArguments {
+    content: String,
+    relative_path: String,
+}
+
+/// Executes `create_entity`.
+pub(super) fn execute_create_entity(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: CreateEntityRequestDto = decode_tool_arguments(arguments)?;
+    let detail = state.core().create_entity(request)?;
+    to_json_value(detail)
+}
+
+/// Executes `create_folder`.
+pub(super) fn execute_create_folder(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: RelativePathArguments = decode_tool_arguments(arguments)?;
+    let folders = state.core().create_folder(&parsed.relative_path)?;
+    Ok(json!({ "folders": folders }))
+}
+
+/// Executes `delete_entity`.
+pub(super) fn execute_delete_entity(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: EntityIdArguments = decode_tool_arguments(arguments)?;
+    let index_stats = state.core().delete_entity(&parsed.entity_id)?;
+    to_json_value(index_stats)
+}
+
+/// Executes `get_active_schema`.
+pub(super) fn execute_get_active_schema(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    to_json_value(state.core().get_active_schema()?)
+}
+
+/// Executes `get_config`.
+pub(super) fn execute_get_config(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    to_json_value(state.core().get_config()?)
+}
+
+/// Executes `get_entity`.
+pub(super) fn execute_get_entity(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: EntityIdArguments = decode_tool_arguments(arguments)?;
+    let detail = state.core().get_entity(&parsed.entity_id)?;
+    to_json_value(detail)
+}
+
+/// Executes `get_runtime_status`.
+pub(super) fn execute_get_runtime_status(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    to_json_value(state.get_runtime_status()?)
+}
+
+/// Executes `get_sync_rules_for`.
+pub(super) fn execute_get_sync_rules_for(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: RelativePathArguments = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().get_sync_rules_for(&parsed.relative_path)?)
+}
+
+/// Executes `invoke_plugin_command`, enforcing JSON-object `payload` and object `structuredContent`.
+pub(super) fn execute_invoke_plugin_command(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let has_explicit_null_payload = arguments
+        .as_object()
+        .and_then(|object| object.get("payload"))
+        .is_some_and(JsonValue::is_null);
+    if has_explicit_null_payload {
+        return Err(ServerError::BadRequest {
+            code: "invalid_tool_arguments",
+            message: "Tool arguments do not match the declared input schema.",
+        });
+    }
+    let parsed: InvokePluginArguments = decode_tool_arguments(arguments)?;
+    let payload = match parsed.payload {
+        None => JsonValue::Object(JsonMap::new()),
+        Some(value @ JsonValue::Object(_)) => value,
+        Some(_) => {
+            return Err(ServerError::BadRequest {
+                code: "invalid_tool_arguments",
+                message: "Tool arguments do not match the declared input schema.",
+            });
+        }
+    };
+    let raw_output =
+        state
+            .core()
+            .invoke_plugin_command(&parsed.plugin_id, &parsed.command, &payload)?;
+    Ok(normalize_plugin_command_output(raw_output))
+}
+
+/// Executes `list_entities`, clamping `limit` to `1..=MAX_SEARCH_RESULTS` per schema bounds.
+pub(super) fn execute_list_entities(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let mut filter: EntityFilterDto = decode_tool_arguments(arguments)?;
+    filter.limit = Some(
+        filter
+            .limit
+            .unwrap_or(MAX_SEARCH_RESULTS)
+            .clamp(1, MAX_SEARCH_RESULTS),
+    );
+    let entities = state.core().list_entities(filter)?;
+    let mut payload = JsonMap::with_capacity(1);
+    payload.insert("entities".to_owned(), to_json_value(entities)?);
+    Ok(JsonValue::Object(payload))
+}
+
+/// Executes `list_folders`.
+pub(super) fn execute_list_folders(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    let folders = state.core().list_folders()?;
+    Ok(json!({ "folders": folders }))
+}
+
+/// Executes `list_plugins`.
+pub(super) fn execute_list_plugins(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    let plugins = state.core().list_plugins()?;
+    let mut payload = JsonMap::with_capacity(1);
+    payload.insert("plugins".to_owned(), to_json_value(plugins)?);
+    Ok(JsonValue::Object(payload))
+}
+
+/// Executes `list_vault_files`.
+pub(super) fn execute_list_vault_files(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    let files = state.core().list_vault_files()?;
+    let mut payload = JsonMap::with_capacity(1);
+    payload.insert("files".to_owned(), to_json_value(files)?);
+    Ok(JsonValue::Object(payload))
+}
+
+/// Executes `move_entity`.
+pub(super) fn execute_move_entity(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: MoveEntityArguments = decode_tool_arguments(arguments)?;
+    let detail = state
+        .core()
+        .move_entity(&parsed.entity_id, &parsed.new_relative_path)?;
+    to_json_value(detail)
+}
+
+/// Executes `move_vault_file`.
+pub(super) fn execute_move_vault_file(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: MoveVaultFileArguments = decode_tool_arguments(arguments)?;
+    let moved = state
+        .core()
+        .move_vault_file(&parsed.old_relative_path, &parsed.new_relative_path)?;
+    to_json_value(moved)
+}
+
+/// Executes `open_vault`.
+pub(super) fn execute_open_vault(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: OpenVaultArguments = decode_tool_arguments(arguments)?;
+    let snapshot = state.open_vault(
+        parsed.raw_path.as_deref(),
+        parsed.seed_if_empty.unwrap_or(true),
+    )?;
+    to_json_value(snapshot)
+}
+
+/// Executes `open_vault_file`.
+pub(super) fn execute_open_vault_file(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: OpenVaultFileArguments = decode_tool_arguments(arguments)?;
+    let opened = state
+        .core()
+        .open_vault_file(&parsed.relative_path, parsed.mime_type.as_deref())?;
+    to_json_value(opened)
+}
+
+/// Executes `rebuild_index`.
+pub(super) fn execute_rebuild_index(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    ensure_empty_arguments(arguments)?;
+    to_json_value(state.core().rebuild_index()?)
+}
+
+/// Executes `rename_folder`.
+pub(super) fn execute_rename_folder(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: RenameFolderArguments = decode_tool_arguments(arguments)?;
+    let renamed = state
+        .core()
+        .rename_folder(&parsed.old_relative_path, &parsed.new_name)?;
+    to_json_value(renamed)
+}
+
+/// Executes `save_entity`.
+pub(super) fn execute_save_entity(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: SaveEntityArguments = decode_tool_arguments(arguments)?;
+    let detail = state.core().save_entity(parsed.file)?;
+    to_json_value(detail)
+}
+
+/// Executes `save_raw_nom`.
+pub(super) fn execute_save_raw_nom(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: SaveRawNomArguments = decode_tool_arguments(arguments)?;
+    let detail = state
+        .core()
+        .save_raw_nom(&parsed.entity_id, &parsed.raw_source)?;
+    to_json_value(detail)
+}
+
+/// Executes `save_raw_text_file`.
+pub(super) fn execute_save_raw_text_file(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: SaveRawTextArguments = decode_tool_arguments(arguments)?;
+    let saved = state
+        .core()
+        .save_raw_text_file(&parsed.relative_path, &parsed.content)?;
+    to_json_value(saved)
+}
+
+/// Wraps a sanitized [`ServerError`] into an MCP `2026-07-28` `CallToolResult` with `isError: true`.
+pub(super) fn tool_error(error: &ServerError) -> JsonValue {
+    let message = error.sanitized_message();
+    let mut fields = JsonMap::with_capacity(5);
+    fields.insert(
+        "content".to_owned(),
+        json!([{ "type": "text", "text": message }]),
+    );
+    fields.insert(
+        "structuredContent".to_owned(),
+        json!({
+            "code": error.code(),
+            "message": message,
+        }),
+    );
+    fields.insert("isError".to_owned(), JsonValue::Bool(true));
+    build_complete_result(fields)
+}
+
+/// Wraps an owned structured JSON payload into an MCP `2026-07-28` `CallToolResult` without DOM cloning.
+pub(super) fn tool_success(structured: JsonValue) -> JsonValue {
+    let serialized = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_owned());
+    let mut text_block = JsonMap::with_capacity(2);
+    text_block.insert("type".to_owned(), JsonValue::String("text".to_owned()));
+    text_block.insert("text".to_owned(), JsonValue::String(serialized));
+
+    let mut fields = JsonMap::with_capacity(5);
+    fields.insert(
+        "content".to_owned(),
+        JsonValue::Array(vec![JsonValue::Object(text_block)]),
+    );
+    fields.insert("structuredContent".to_owned(), structured);
+    fields.insert("isError".to_owned(), JsonValue::Bool(false));
+    build_complete_result(fields)
+}
+
+/// Deserializes tool arguments into `T`, returning a sanitized [`ServerError`] on schema mismatch.
+fn decode_tool_arguments<T: DeserializeOwned>(arguments: JsonValue) -> Result<T, ServerError> {
+    serde_json::from_value(arguments).map_err(|_| ServerError::BadRequest {
+        code: "invalid_tool_arguments",
+        message: "Tool arguments do not match the declared input schema.",
+    })
+}
+
+/// Enforces `additionalProperties: false` for zero-parameter tools.
+fn ensure_empty_arguments(arguments: &JsonValue) -> Result<(), ServerError> {
+    if arguments.as_object().is_some_and(JsonMap::is_empty) {
+        return Ok(());
+    }
+    Err(ServerError::BadRequest {
+        code: "invalid_tool_arguments",
+        message: "Tool arguments do not match the declared input schema.",
+    })
+}
+
+/// Ensures `invoke_plugin_command` output is always a JSON object for `CallToolResult.structuredContent`.
+fn normalize_plugin_command_output(output: JsonValue) -> JsonValue {
+    match output {
+        JsonValue::Object(_) => output,
+        other => json!({ "result": other }),
+    }
+}
+
+/// Serializes any DTO into a `serde_json::Value`.
+fn to_json_value<T: serde::Serialize>(value: T) -> Result<JsonValue, ServerError> {
+    serde_json::to_value(value).map_err(|_| ServerError::StateUnavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_plugin_command_output_guarantees_json_object_structured_content() {
+        let existing = json!({ "pages": 3 });
+        assert_eq!(normalize_plugin_command_output(existing.clone()), existing);
+        assert_eq!(
+            normalize_plugin_command_output(JsonValue::Null),
+            json!({ "result": null })
+        );
+        assert_eq!(
+            normalize_plugin_command_output(json!([1, 2])),
+            json!({ "result": [1, 2] })
+        );
+        assert_eq!(
+            normalize_plugin_command_output(json!("done")),
+            json!({ "result": "done" })
+        );
+    }
+}

@@ -12,6 +12,7 @@ import test from "node:test";
 import { mountApp } from "../../frontend/app.js";
 import { mountPluginHostView } from "../../frontend/file_views.js";
 import { createScopedPluginTransport } from "../../frontend/plugin_sandbox.js";
+import { createHttpTransport, createTauriTransport } from "../../frontend/transport.js";
 import { TransportError } from "../../frontend/transport_normalizers.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
@@ -600,4 +601,42 @@ test("createScopedPluginTransport pins pluginId on workspace state methods and b
         observedCalls.every((entry) => entry.pluginId === "ext-alpha"),
         "every workspace state call must pin pluginId to the verified caller"
     );
+});
+
+test("createScopedPluginTransport strips subscribeExternalFileDrop and rejects traversal plugin IDs on real transports", async () => {
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchImpl: async () => {
+            throw new Error("Unexpected HTTP call");
+        },
+    });
+    const tauriAdapter = createTauriTransport({
+        core: { async invoke() { return null; } },
+    });
+
+    for (const adapter of [httpAdapter, tauriAdapter]) {
+        const scopedValid = createScopedPluginTransport(adapter, {
+            id: "ext-alpha",
+            origin: "external",
+            permissions: [],
+        });
+        assert.equal(/** @type {any} */ (scopedValid).subscribeExternalFileDrop, undefined);
+        await assert.rejects(
+            () => scopedValid.call("subscribe_external_file_drop", {}),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+
+        const scopedTraversal = createScopedPluginTransport(adapter, {
+            id: "../vault",
+            origin: "external",
+            permissions: [],
+        });
+        assert.throws(
+            () => scopedTraversal.resolvePluginAssetUrl("app-base", "secret.nom"),
+            (error) =>
+                error instanceof TransportError &&
+                error.code === "invalid_request" &&
+                error.transportKind === adapter.kind
+        );
+    }
 });

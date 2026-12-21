@@ -3,7 +3,6 @@
 
 //! Non-`.nom` vault file routing, raw asset access, file handler preferences, and sync rules HTTP routes.
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::header::{IF_NONE_MATCH, RANGE};
 use axum::http::{HeaderMap, Uri};
@@ -16,7 +15,8 @@ use crate::error::ServerError;
 use crate::security;
 use crate::state::{run_blocking, ServerState};
 
-use super::RelativePathBody;
+use super::binary;
+use super::middleware::{self, BoundedJson, RelativePathBody};
 
 /// Request wrapper for `POST /api/files/copy`.
 #[derive(Deserialize)]
@@ -159,37 +159,34 @@ pub(super) fn router() -> Router<ServerState> {
 /// Handles `POST /api/files/copy`.
 async fn handle_copy_vault_file(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<CopyVaultFileBody>,
 ) -> Result<Response, ServerError> {
-    let payload: CopyVaultFileBody = super::parse_json_body(&body)?;
     let copied = run_blocking(move || {
         Ok(state
             .core()
             .copy_vault_file(&payload.source_relative_path, &payload.target_relative_path)?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/files/copy.");
+    middleware::log_debug("transport", "Handled POST /api/files/copy.");
     Ok(Json(copied).into_response())
 }
 
 /// Handles `POST /api/files/delete`.
 async fn handle_delete_vault_file(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<RelativePathBody>,
 ) -> Result<Response, ServerError> {
-    let payload: RelativePathBody = super::parse_json_body(&body)?;
     let index_stats =
         run_blocking(move || Ok(state.core().delete_vault_file(&payload.relative_path)?)).await?;
-    super::log_debug("transport", "Handled POST /api/files/delete.");
+    middleware::log_debug("transport", "Handled POST /api/files/delete.");
     Ok(Json(index_stats).into_response())
 }
 
 /// Handles `POST /api/plugins/sync-rules`, enforcing `sync:rules` when `pluginId` is supplied.
 async fn handle_get_sync_rules(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<SyncRulesBody>,
 ) -> Result<Response, ServerError> {
-    let payload: SyncRulesBody = super::parse_json_body(&body)?;
     let rules = run_blocking(move || match payload.plugin_id.as_deref() {
         Some(plugin_id) => Ok(state
             .core()
@@ -197,7 +194,7 @@ async fn handle_get_sync_rules(
         None => Ok(state.core().get_sync_rules_for(&payload.relative_path)?),
     })
     .await?;
-    super::log_debug("sync", "Handled POST /api/plugins/sync-rules.");
+    middleware::log_debug("sync", "Handled POST /api/plugins/sync-rules.");
     Ok(Json(rules).into_response())
 }
 
@@ -206,7 +203,7 @@ async fn handle_list_file_handlers(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let handlers = run_blocking(move || Ok(state.core().list_file_handlers()?)).await?;
-    super::log_debug("transport", "Handled GET /api/file-handlers.");
+    middleware::log_debug("transport", "Handled GET /api/file-handlers.");
     Ok(Json(handlers).into_response())
 }
 
@@ -215,32 +212,30 @@ async fn handle_list_vault_files(
     State(state): State<ServerState>,
 ) -> Result<Response, ServerError> {
     let files = run_blocking(move || Ok(state.core().list_vault_files()?)).await?;
-    super::log_debug("transport", "Handled GET /api/files.");
+    middleware::log_debug("transport", "Handled GET /api/files.");
     Ok(Json(files).into_response())
 }
 
 /// Handles `POST /api/files/move`.
 async fn handle_move_vault_file(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<MoveVaultFileBody>,
 ) -> Result<Response, ServerError> {
-    let payload: MoveVaultFileBody = super::parse_json_body(&body)?;
     let moved = run_blocking(move || {
         Ok(state
             .core()
             .move_vault_file(&payload.old_relative_path, &payload.new_relative_path)?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/files/move.");
+    middleware::log_debug("transport", "Handled POST /api/files/move.");
     Ok(Json(moved).into_response())
 }
 
 /// Handles `POST /api/files/open-externally`, validating path safety before returning 501.
 async fn handle_open_file_externally(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<RelativePathBody>,
 ) -> Result<Response, ServerError> {
-    let payload: RelativePathBody = super::parse_json_body(&body)?;
     let _ = run_blocking(move || {
         Ok(state
             .core()
@@ -253,25 +248,23 @@ async fn handle_open_file_externally(
 /// Handles `POST /api/files/open`.
 async fn handle_open_vault_file(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<OpenVaultFileBody>,
 ) -> Result<Response, ServerError> {
-    let payload: OpenVaultFileBody = super::parse_json_body(&body)?;
     let opened = run_blocking(move || {
         Ok(state
             .core()
             .open_vault_file(&payload.relative_path, payload.mime_type.as_deref())?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/files/open.");
+    middleware::log_debug("transport", "Handled POST /api/files/open.");
     Ok(Json(opened).into_response())
 }
 
 /// Handles `POST /api/plugins/files/copy`, enforcing plugin `file:write` permission.
 async fn handle_plugin_copy_vault_file(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginCopyVaultFileBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginCopyVaultFileBody = super::parse_json_body(&body)?;
     let copied = run_blocking(move || {
         Ok(state.core().plugin_copy_vault_file(
             &payload.plugin_id,
@@ -280,32 +273,30 @@ async fn handle_plugin_copy_vault_file(
         )?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/plugins/files/copy.");
+    middleware::log_debug("transport", "Handled POST /api/plugins/files/copy.");
     Ok(Json(copied).into_response())
 }
 
 /// Handles `POST /api/plugins/files/delete`, enforcing plugin `file:write` permission.
 async fn handle_plugin_delete_vault_file(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginDeleteVaultFileBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginDeleteVaultFileBody = super::parse_json_body(&body)?;
     let index_stats = run_blocking(move || {
         Ok(state
             .core()
             .plugin_delete_vault_file(&payload.plugin_id, &payload.relative_path)?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/plugins/files/delete.");
+    middleware::log_debug("transport", "Handled POST /api/plugins/files/delete.");
     Ok(Json(index_stats).into_response())
 }
 
 /// Handles `POST /api/plugins/files/move`, enforcing plugin `file:write` permission.
 async fn handle_plugin_move_vault_file(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginMoveVaultFileBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginMoveVaultFileBody = super::parse_json_body(&body)?;
     let moved = run_blocking(move || {
         Ok(state.core().plugin_move_vault_file(
             &payload.plugin_id,
@@ -314,32 +305,30 @@ async fn handle_plugin_move_vault_file(
         )?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/plugins/files/move.");
+    middleware::log_debug("transport", "Handled POST /api/plugins/files/move.");
     Ok(Json(moved).into_response())
 }
 
 /// Handles `POST /api/plugins/files/read-base64`, enforcing plugin `file:read` permission.
 async fn handle_plugin_read_vault_file_base64(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginReadFileBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginReadFileBody = super::parse_json_body(&body)?;
     let encoded = run_blocking(move || {
         Ok(state
             .core()
             .plugin_read_vault_file_base64(&payload.plugin_id, &payload.relative_path)?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/plugins/files/read-base64.");
+    middleware::log_debug("transport", "Handled POST /api/plugins/files/read-base64.");
     Ok(Json(encoded).into_response())
 }
 
 /// Handles `POST /api/plugins/files/save-raw-text`, enforcing plugin `file:write` permission.
 async fn handle_plugin_save_raw_text(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginSaveRawTextBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginSaveRawTextBody = super::parse_json_body(&body)?;
     let saved = run_blocking(move || {
         Ok(state.core().plugin_save_raw_text_file(
             &payload.plugin_id,
@@ -348,7 +337,7 @@ async fn handle_plugin_save_raw_text(
         )?)
     })
     .await?;
-    super::log_debug(
+    middleware::log_debug(
         "transport",
         "Handled POST /api/plugins/files/save-raw-text.",
     );
@@ -382,32 +371,30 @@ async fn handle_raw_vault_file(
         )?)
     })
     .await?;
-    super::log_debug("transport", "Handled GET /api/files/raw.");
-    Ok(super::build_conditional_binary_response(outcome))
+    middleware::log_debug("transport", "Handled GET /api/files/raw.");
+    Ok(binary::build_conditional_binary_response(outcome))
 }
 
 /// Handles `POST /api/files/read-base64`.
 async fn handle_read_vault_file_base64(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<RelativePathBody>,
 ) -> Result<Response, ServerError> {
-    let payload: RelativePathBody = super::parse_json_body(&body)?;
     let encoded = run_blocking(move || {
         Ok(state
             .core()
             .read_vault_file_base64(&payload.relative_path)?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/files/read-base64.");
+    middleware::log_debug("transport", "Handled POST /api/files/read-base64.");
     Ok(Json(encoded).into_response())
 }
 
 /// Handles `POST /api/files/reveal`, validating path safety before returning 501.
 async fn handle_reveal_file_in_explorer(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<RelativePathBody>,
 ) -> Result<Response, ServerError> {
-    let payload: RelativePathBody = super::parse_json_body(&body)?;
     let _ = run_blocking(move || {
         Ok(state
             .core()
@@ -420,31 +407,29 @@ async fn handle_reveal_file_in_explorer(
 /// Handles `POST /api/files/save-raw-text`.
 async fn handle_save_raw_text(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<SaveRawTextBody>,
 ) -> Result<Response, ServerError> {
-    let payload: SaveRawTextBody = super::parse_json_body(&body)?;
     let saved = run_blocking(move || {
         Ok(state
             .core()
             .save_raw_text_file(&payload.relative_path, &payload.content)?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/files/save-raw-text.");
+    middleware::log_debug("transport", "Handled POST /api/files/save-raw-text.");
     Ok(Json(saved).into_response())
 }
 
 /// Handles `POST /api/file-handlers/set`.
 async fn handle_set_file_handler(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<SetFileHandlerBody>,
 ) -> Result<Response, ServerError> {
-    let payload: SetFileHandlerBody = super::parse_json_body(&body)?;
     let handlers = run_blocking(move || {
         Ok(state
             .core()
             .set_file_handler(&payload.extension, &payload.handler)?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/file-handlers/set.");
+    middleware::log_debug("transport", "Handled POST /api/file-handlers/set.");
     Ok(Json(handlers).into_response())
 }

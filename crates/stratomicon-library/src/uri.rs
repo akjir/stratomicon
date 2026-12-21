@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Pure, `std`-only URI percent-decoding, UTF-8 boundary truncation, and boolean env flag helpers.
+//! Pure, `std`-only URI percent-decoding, single-line label sanitization, UTF-8 boundary
+//! truncation, and boolean env flag helpers.
 
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
+
+use crate::path::is_forbidden_control_or_bidi;
 
 /// Error raised when percent-decoding a URI segment or relative path fails safety validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +77,35 @@ pub fn percent_decode_utf8(raw: &str) -> Result<String, PercentDecodeError> {
     }
 
     String::from_utf8(output).map_err(|_| PercentDecodeError::InvalidUtf8)
+}
+
+/// Maps ASCII line breaks/tabs to spaces, strips forbidden control/`BiDi` characters, trims
+/// outer whitespace, and clamps the result to at most `max_bytes` UTF-8 bytes on a char boundary.
+#[must_use]
+pub fn sanitize_single_line_label(raw: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || raw.is_empty() {
+        return String::new();
+    }
+    let mut sanitized = String::with_capacity(raw.len().min(max_bytes));
+    for character in raw.chars() {
+        let mapped = if matches!(character, '\n' | '\r' | '\t') {
+            ' '
+        } else if is_forbidden_control_or_bidi(character) {
+            continue;
+        } else {
+            character
+        };
+        if sanitized.is_empty() && mapped.is_whitespace() {
+            continue;
+        }
+        if sanitized.len().saturating_add(mapped.len_utf8()) > max_bytes {
+            break;
+        }
+        sanitized.push(mapped);
+    }
+    let trimmed_len = sanitized.trim_end().len();
+    sanitized.truncate(trimmed_len);
+    sanitized
 }
 
 /// Truncates `text` to at most `max_bytes` along a valid UTF-8 character boundary.
@@ -186,5 +218,32 @@ mod tests {
         assert_eq!(truncate_utf8("Übersicht", 1), "");
         assert_eq!(truncate_utf8("Übersicht", 2), "Ü");
         assert_eq!(truncate_utf8("Übersicht", 3), "Üb");
+    }
+
+    #[test]
+    fn sanitize_single_line_label_strips_controls_bidi_trims_and_clamps_utf8() {
+        let dirty = "bad\x1b[31m\nerror\r\t\u{202E}\u{009B}\0detail";
+        assert_eq!(
+            sanitize_single_line_label(dirty, 512),
+            "bad[31m error  detail"
+        );
+
+        let only_forbidden = "\0\x1b\u{202E}\u{009B}\r\n\t  ";
+        assert_eq!(sanitize_single_line_label(only_forbidden, 128), "");
+        assert_eq!(sanitize_single_line_label("hello", 0), "");
+
+        assert_eq!(
+            sanitize_single_line_label("  \0\x1b  hello  \r\n", 5),
+            "hello"
+        );
+
+        let multibyte = "é".repeat(10);
+        let clamped_odd = sanitize_single_line_label(&multibyte, 5);
+        assert_eq!(clamped_odd, "éé");
+        assert!(clamped_odd.len() <= 5);
+
+        let clamped_even = sanitize_single_line_label(&multibyte, 6);
+        assert_eq!(clamped_even, "ééé");
+        assert_eq!(clamped_even.len(), 6);
     }
 }

@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use crate::model::{BlocksMode, TargetSelector};
 
 pub use crate::registry::rules::{BlockRule, CompiledRulesetMeta, EntityRule, SubBlockRule};
-pub(crate) use crate::registry::rules::{BlockRuleParts, EntityRuleParts, SubBlockRuleParts};
+pub(crate) use crate::registry::rules::{
+    BlockRuleParts, EntityRuleParts, RuleCommonParts, SubBlockContainerParts, SubBlockRuleParts,
+};
 
 /// Immutable, thread-safe compiled `STRAT-RULESET 0.5.0` validation and introspection registry.
 #[derive(Clone, Debug, Default, PartialEq)]

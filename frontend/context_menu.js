@@ -270,9 +270,16 @@ export function createContextMenu(options) {
         }
     };
 
+    const handleScrollDismiss = (event) => {
+        if (rootMenuElement.hidden || containsNode(event?.target)) {
+            return;
+        }
+        close();
+    };
+
     documentObject.addEventListener("mousedown", handlePointerDown, true);
     documentObject.addEventListener("keydown", handleKeyDown, true);
-    documentObject.addEventListener("scroll", handleDismissEvent, true);
+    documentObject.addEventListener("scroll", handleScrollDismiss, { capture: true, passive: true });
     if (typeof globalObject.addEventListener === "function") {
         globalObject.addEventListener("resize", handleDismissEvent);
         globalObject.addEventListener("blur", handleDismissEvent);
@@ -285,7 +292,7 @@ export function createContextMenu(options) {
             close();
             documentObject.removeEventListener("mousedown", handlePointerDown, true);
             documentObject.removeEventListener("keydown", handleKeyDown, true);
-            documentObject.removeEventListener("scroll", handleDismissEvent, true);
+            documentObject.removeEventListener("scroll", handleScrollDismiss, true);
             if (typeof globalObject.removeEventListener === "function") {
                 globalObject.removeEventListener("resize", handleDismissEvent);
                 globalObject.removeEventListener("blur", handleDismissEvent);

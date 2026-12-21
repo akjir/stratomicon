@@ -11,13 +11,22 @@ use stratomicon_library::{
     has_unsafe_relative_path_pattern, is_valid_plugin_id, percent_decode_utf8, PercentDecodeError,
 };
 use stratomicon_protocol::ConditionalBinaryResponse;
-use tauri::http::Response as HttpResponse;
+use tauri::http::{Method as HttpMethod, Response as HttpResponse};
 
 use crate::error::IpcError;
 use crate::ipc::AppState;
 
 /// Custom protocol scheme registered by the Tauri v2 shell for plugin assets and vault previews.
 pub const PLUGIN_PROTOCOL_SCHEME: &str = "stratomicon-plugin";
+
+/// Allowed request headers exposed for `stratomicon-plugin://` CORS preflight checks.
+const CORS_ALLOW_HEADERS: &str = "Range, If-None-Match";
+
+/// Allowed HTTP methods exposed for `stratomicon-plugin://` CORS preflight checks.
+const CORS_ALLOW_METHODS: &str = "GET, HEAD, OPTIONS";
+
+/// Response headers exposed across `stratomicon-plugin://` CORS boundaries.
+const CORS_EXPOSE_HEADERS: &str = "ETag, Accept-Ranges, Content-Range, Content-Length";
 
 /// Decoded protocol route targeting either a plugin asset or a vault file.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,16 +90,26 @@ pub fn parse_protocol_route(raw_uri_path: &str) -> Result<PluginProtocolRoute, &
 }
 
 /// Builds a sanitized HTTP response for a `stratomicon-plugin://` request with validated CORS,
-/// `Cache-Control`, zero-read `ETag` / `If-None-Match` (`304 Not Modified`), and single byte-range
-/// (`206 Partial Content` / `416 Range Not Satisfiable`) support for vault files.
+/// `OPTIONS` preflight, `Cache-Control`, zero-read `ETag` / `If-None-Match` (`304 Not Modified`),
+/// and bounded HTTP byte-range (`206 Partial Content` / `416 Range Not Satisfiable`) support for
+/// both plugin assets and vault files.
 pub(crate) fn build_plugin_protocol_http_response(
     state: &AppState,
+    method: &HttpMethod,
     uri_path: &str,
     raw_origin: Option<&str>,
     raw_if_none_match: Option<&str>,
     raw_range: Option<&str>,
 ) -> HttpResponse<Vec<u8>> {
+    if *method == HttpMethod::OPTIONS {
+        return build_plugin_protocol_preflight_response(raw_origin);
+    }
+
     let allowed_origin = allowed_plugin_protocol_origin(raw_origin);
+    if *method != HttpMethod::GET && *method != HttpMethod::HEAD {
+        return build_method_not_allowed_response(allowed_origin);
+    }
+
     let route = match parse_protocol_route(uri_path) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -104,7 +123,12 @@ pub(crate) fn build_plugin_protocol_http_response(
             plugin_id,
         } => state
             .core()
-            .read_plugin_asset_conditional(&plugin_id, &asset_path, raw_if_none_match)
+            .read_plugin_asset_conditional_with_range(
+                &plugin_id,
+                &asset_path,
+                raw_if_none_match,
+                raw_range,
+            )
             .map_err(IpcError::from),
         PluginProtocolRoute::VaultFile { relative_path } => state
             .core()
@@ -112,14 +136,38 @@ pub(crate) fn build_plugin_protocol_http_response(
             .map_err(IpcError::from),
     };
 
+    let is_head = *method == HttpMethod::HEAD;
     match outcome {
-        Ok(conditional) => build_conditional_http_response(conditional, allowed_origin),
+        Ok(conditional) => build_conditional_http_response(conditional, allowed_origin, is_head),
         Err(error) => build_error_http_response(
             status_code_for_ipc_error(&error),
-            error.public_message().as_bytes().to_vec(),
+            if is_head {
+                Vec::new()
+            } else {
+                error.public_message().as_bytes().to_vec()
+            },
             allowed_origin,
         ),
     }
+}
+
+/// Builds a `204 No Content` CORS preflight response for `OPTIONS` requests without reading files.
+#[must_use]
+pub(crate) fn build_plugin_protocol_preflight_response(
+    raw_origin: Option<&str>,
+) -> HttpResponse<Vec<u8>> {
+    let mut builder = HttpResponse::builder()
+        .status(204)
+        .header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
+        .header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Vary", "Origin");
+    if let Some(origin) = allowed_plugin_protocol_origin(raw_origin) {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
+    }
+    builder
+        .body(Vec::new())
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
 /// Returns the validated Tauri `WebView` or plugin-protocol self-origin permitted to receive CORS
@@ -142,6 +190,7 @@ fn allowed_plugin_protocol_origin(raw_origin: Option<&str>) -> Option<&'static s
 fn build_conditional_http_response(
     conditional: ConditionalBinaryResponse,
     allowed_origin: Option<&'static str>,
+    is_head: bool,
 ) -> HttpResponse<Vec<u8>> {
     match conditional {
         ConditionalBinaryResponse::NotModified { etag } => {
@@ -149,6 +198,7 @@ fn build_conditional_http_response(
                 .status(304)
                 .header("Cache-Control", "no-cache")
                 .header("ETag", etag)
+                .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
             if let Some(origin) = allowed_origin {
@@ -162,6 +212,7 @@ fn build_conditional_http_response(
             let mut builder = HttpResponse::builder()
                 .status(416)
                 .header("Content-Range", format!("bytes */{total_size}"))
+                .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
             if let Some(origin) = allowed_origin {
@@ -179,21 +230,23 @@ fn build_conditional_http_response(
             start,
             total_size,
         } => {
+            let content_length = body.len().to_string();
             let mut builder = HttpResponse::builder()
                 .status(206)
                 .header("Content-Type", content_type)
                 .header("Accept-Ranges", "bytes")
                 .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
-                .header("Content-Length", body.len().to_string())
+                .header("Content-Length", content_length)
                 .header("Cache-Control", "no-cache")
                 .header("ETag", etag)
+                .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
             if let Some(origin) = allowed_origin {
                 builder = builder.header("Access-Control-Allow-Origin", origin);
             }
             builder
-                .body(body)
+                .body(if is_head { Vec::new() } else { body })
                 .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
         }
         ConditionalBinaryResponse::Full {
@@ -202,11 +255,14 @@ fn build_conditional_http_response(
             etag,
             supports_ranges,
         } => {
+            let content_length = body.len().to_string();
             let mut builder = HttpResponse::builder()
                 .status(200)
                 .header("Content-Type", content_type)
+                .header("Content-Length", content_length)
                 .header("Cache-Control", "no-cache")
                 .header("ETag", etag)
+                .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
             if supports_ranges {
@@ -216,7 +272,7 @@ fn build_conditional_http_response(
                 builder = builder.header("Access-Control-Allow-Origin", origin);
             }
             builder
-                .body(body)
+                .body(if is_head { Vec::new() } else { body })
                 .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
         }
     }
@@ -241,6 +297,24 @@ fn build_error_http_response(
         .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
+/// Builds a `405 Method Not Allowed` response for unsupported HTTP methods on `stratomicon-plugin://`.
+fn build_method_not_allowed_response(
+    allowed_origin: Option<&'static str>,
+) -> HttpResponse<Vec<u8>> {
+    let mut builder = HttpResponse::builder()
+        .status(405)
+        .header("Allow", CORS_ALLOW_METHODS)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Vary", "Origin");
+    if let Some(origin) = allowed_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
+    }
+    builder
+        .body(b"Method not allowed.".to_vec())
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+}
+
 /// Percent-decodes a URI path segment string while rejecting malformed escapes and null bytes.
 fn percent_decode_path(raw: &str) -> Result<String, &'static str> {
     percent_decode_utf8(raw).map_err(|error| match error {
@@ -253,564 +327,18 @@ fn percent_decode_path(raw: &str) -> Result<String, &'static str> {
 /// Maps a sanitized [`IpcError`] code to an appropriate HTTP status code.
 fn status_code_for_ipc_error(error: &IpcError) -> u16 {
     match error.code() {
-        "plugin_disabled" => 403,
+        "core_plugin_hash_mismatch"
+        | "core_plugin_not_whitelisted"
+        | "plugin_disabled"
+        | "plugin_permission_denied" => 403,
         "file_not_found" | "plugin_asset_not_found" | "plugin_not_found" => 404,
-        "plugin_asset_too_large" => 413,
+        "stale_vault_epoch" => 409,
+        "plugin_asset_too_large" | "raw_text_file_too_large" => 413,
         "invalid_plugin_relative_path" | "invalid_relative_vault_path" | "vault_not_open" => 400,
         _ => 500,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use stratomicon_core::RuntimeMode;
-
-    use super::*;
-
-    struct TestProtocolResponse {
-        body: Vec<u8>,
-        content_type: String,
-        status_code: u16,
-    }
-
-    fn resolve_protocol_response(state: &AppState, raw_uri_path: &str) -> TestProtocolResponse {
-        let response = build_plugin_protocol_http_response(state, raw_uri_path, None, None, None);
-        let content_type = response
-            .headers()
-            .get("Content-Type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
-        TestProtocolResponse {
-            status_code: response.status().as_u16(),
-            content_type,
-            body: response.into_body(),
-        }
-    }
-
-    #[test]
-    fn protocol_parser_accepts_valid_routes_and_rejects_traversal_and_null_smuggling() {
-        assert_eq!(
-            parse_protocol_route("/plugins/pdf/ui/pdf-viewer.js"),
-            Ok(PluginProtocolRoute::PluginAsset {
-                asset_path: "ui/pdf-viewer.js".into(),
-                plugin_id: "pdf".into(),
-            })
-        );
-        assert_eq!(
-            parse_protocol_route("/vault/docs/my%20manual.pdf?v=1"),
-            Ok(PluginProtocolRoute::VaultFile {
-                relative_path: "docs/my manual.pdf".into(),
-            })
-        );
-
-        for bad_uri in [
-            "/",
-            "/unknown/file.js",
-            "/plugins/../ui/pdf-viewer.js",
-            "/plugins/%2e%2e/ui/pdf-viewer.js",
-            "/plugins/BadId/ui/pdf-viewer.js",
-            "/plugins/pdf/../secret.txt",
-            "/plugins/pdf/%2e%2e/secret.txt",
-            "/plugins/pdf/ui/bad%00.js",
-            "/vault/..%2fetc/passwd",
-            "/vault/.stratomicon/index.sqlite3",
-            "/vault/docs\\secret.pdf",
-        ] {
-            assert!(
-                parse_protocol_route(bad_uri).is_err(),
-                "expected rejection for `{bad_uri}`"
-            );
-        }
-    }
-
-    #[test]
-    fn protocol_resolver_serves_core_pdf_assets_and_blocks_escapes() {
-        let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("plugins")
-            .join("core");
-        let state = AppState::new(RuntimeMode::LocalVault);
-        state
-            .core()
-            .configure_core_plugins_dir(&core_plugins)
-            .expect("core plugins must load");
-
-        let script = resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js");
-        assert_eq!(script.status_code, 200);
-        assert_eq!(script.content_type, "text/javascript; charset=utf-8");
-        assert!(
-            String::from_utf8_lossy(&script.body).contains("StratomiconPdfViewer"),
-            "served asset must contain Web Component source"
-        );
-
-        let missing = resolve_protocol_response(&state, "/plugins/pdf/ui/does-not-exist.js");
-        assert_eq!(missing.status_code, 404);
-
-        let escape = resolve_protocol_response(&state, "/plugins/pdf/../../Cargo.toml");
-        assert_eq!(escape.status_code, 400);
-    }
-
-    #[test]
-    fn protocol_http_response_emits_etag_cache_control_and_returns_304_on_if_none_match() {
-        let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("plugins")
-            .join("core");
-        let state = AppState::new(RuntimeMode::LocalVault);
-        state
-            .core()
-            .configure_core_plugins_dir(&core_plugins)
-            .expect("core plugins must load");
-
-        let initial = build_plugin_protocol_http_response(
-            &state,
-            "/plugins/pdf/ui/pdf-viewer.js",
-            Some("tauri://localhost"),
-            None,
-            None,
-        );
-        assert_eq!(initial.status().as_u16(), 200);
-        assert_eq!(
-            initial
-                .headers()
-                .get("Cache-Control")
-                .and_then(|value| value.to_str().ok()),
-            Some("no-cache")
-        );
-        let etag = initial
-            .headers()
-            .get("ETag")
-            .and_then(|value| value.to_str().ok())
-            .expect("200 response must emit ETag")
-            .to_owned();
-        assert!(etag.starts_with('"') && etag.ends_with('"'));
-        assert!(!initial.body().is_empty());
-
-        let cached = build_plugin_protocol_http_response(
-            &state,
-            "/plugins/pdf/ui/pdf-viewer.js",
-            Some("tauri://localhost"),
-            Some(&etag),
-            None,
-        );
-        assert_eq!(cached.status().as_u16(), 304);
-        assert!(cached.body().is_empty());
-        assert_eq!(
-            cached
-                .headers()
-                .get("ETag")
-                .and_then(|value| value.to_str().ok()),
-            Some(etag.as_str())
-        );
-
-        let weak_cached = build_plugin_protocol_http_response(
-            &state,
-            "/plugins/pdf/ui/pdf-viewer.js",
-            Some("tauri://localhost"),
-            Some(&format!("\"other\", W/{etag}")),
-            None,
-        );
-        assert_eq!(weak_cached.status().as_u16(), 304);
-        assert!(weak_cached.body().is_empty());
-
-        let mismatched_response = build_plugin_protocol_http_response(
-            &state,
-            "/plugins/pdf/ui/pdf-viewer.js",
-            Some("tauri://localhost"),
-            Some("\"00000000000000000000000000000000\""),
-            None,
-        );
-        assert_eq!(mismatched_response.status().as_u16(), 200);
-        assert!(!mismatched_response.body().is_empty());
-    }
-
-    #[test]
-    fn protocol_http_response_supports_vault_file_range_206_416_and_zero_read_304() {
-        let vault_dir =
-            std::env::temp_dir().join(format!("stratomicon-protocol-range-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&vault_dir);
-        std::fs::create_dir_all(&vault_dir).expect("create vault dir");
-        std::fs::write(vault_dir.join("sample.pdf"), b"%PDF-1.7\n0123456789ABCDEF").expect("write");
-
-        let state = AppState::new(RuntimeMode::LocalVault);
-        let _ = state
-            .core()
-            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
-            .expect("open vault");
-
-        let full = build_plugin_protocol_http_response(
-            &state,
-            "/vault/sample.pdf",
-            Some("tauri://localhost"),
-            None,
-            None,
-        );
-        assert_eq!(full.status().as_u16(), 200);
-        assert_eq!(
-            full.headers()
-                .get("Accept-Ranges")
-                .and_then(|value| value.to_str().ok()),
-            Some("bytes")
-        );
-        let etag = full
-            .headers()
-            .get("ETag")
-            .and_then(|value| value.to_str().ok())
-            .expect("vault file must emit ETag")
-            .to_owned();
-
-        let not_modified = build_plugin_protocol_http_response(
-            &state,
-            "/vault/sample.pdf",
-            Some("tauri://localhost"),
-            Some(&etag),
-            Some("bytes=0-3"),
-        );
-        assert_eq!(not_modified.status().as_u16(), 304);
-        assert!(not_modified.body().is_empty());
-
-        let partial = build_plugin_protocol_http_response(
-            &state,
-            "/vault/sample.pdf",
-            Some("tauri://localhost"),
-            None,
-            Some("bytes=0-7"),
-        );
-        assert_eq!(partial.status().as_u16(), 206);
-        assert_eq!(partial.body().as_slice(), b"%PDF-1.7");
-        assert_eq!(
-            partial
-                .headers()
-                .get("Content-Range")
-                .and_then(|value| value.to_str().ok()),
-            Some("bytes 0-7/25")
-        );
-
-        let suffix = build_plugin_protocol_http_response(
-            &state,
-            "/vault/sample.pdf",
-            Some("tauri://localhost"),
-            None,
-            Some("bytes=-6"),
-        );
-        assert_eq!(suffix.status().as_u16(), 206);
-        assert_eq!(suffix.body().as_slice(), b"ABCDEF");
-        assert_eq!(
-            suffix
-                .headers()
-                .get("Content-Range")
-                .and_then(|value| value.to_str().ok()),
-            Some("bytes 19-24/25")
-        );
-
-        let unsatisfiable = build_plugin_protocol_http_response(
-            &state,
-            "/vault/sample.pdf",
-            Some("tauri://localhost"),
-            None,
-            Some("bytes=100-200"),
-        );
-        assert_eq!(unsatisfiable.status().as_u16(), 416);
-        assert!(unsatisfiable.body().is_empty());
-        assert_eq!(
-            unsatisfiable
-                .headers()
-                .get("Content-Range")
-                .and_then(|value| value.to_str().ok()),
-            Some("bytes */25")
-        );
-
-        let _ = std::fs::remove_dir_all(&vault_dir);
-    }
-
-    fn compute_crc32(bytes: &[u8]) -> u32 {
-        let mut crc: u32 = 0xFFFF_FFFF;
-        for &byte in bytes {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
-    }
-
-    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut archive = Vec::new();
-        let mut central_dir = Vec::new();
-        for &(name, data) in entries {
-            let offset = u32::try_from(archive.len()).unwrap_or(u32::MAX);
-            let crc = compute_crc32(data);
-            let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
-            let name_bytes = name.as_bytes();
-            let name_len = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX);
-
-            archive.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
-            archive.extend_from_slice(&20_u16.to_le_bytes());
-            archive.extend_from_slice(&0_u16.to_le_bytes());
-            archive.extend_from_slice(&0_u16.to_le_bytes());
-            archive.extend_from_slice(&0_u16.to_le_bytes());
-            archive.extend_from_slice(&0_u16.to_le_bytes());
-            archive.extend_from_slice(&crc.to_le_bytes());
-            archive.extend_from_slice(&size.to_le_bytes());
-            archive.extend_from_slice(&size.to_le_bytes());
-            archive.extend_from_slice(&name_len.to_le_bytes());
-            archive.extend_from_slice(&0_u16.to_le_bytes());
-            archive.extend_from_slice(name_bytes);
-            archive.extend_from_slice(data);
-
-            central_dir.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
-            central_dir.extend_from_slice(&20_u16.to_le_bytes());
-            central_dir.extend_from_slice(&20_u16.to_le_bytes());
-            central_dir.extend_from_slice(&0_u16.to_le_bytes());
-            central_dir.extend_from_slice(&0_u16.to_le_bytes());
-            central_dir.extend_from_slice(&0_u16.to_le_bytes());
-            central_dir.extend_from_slice(&0_u16.to_le_bytes());
-            central_dir.extend_from_slice(&crc.to_le_bytes());
-            central_dir.extend_from_slice(&size.to_le_bytes());
-            central_dir.extend_from_slice(&size.to_le_bytes());
-            central_dir.extend_from_slice(&name_len.to_le_bytes());
-            central_dir.extend_from_slice(&0_u16.to_le_bytes());
-            central_dir.extend_from_slice(&0_u16.to_le_bytes());
-            central_dir.extend_from_slice(&0_u16.to_le_bytes());
-            central_dir.extend_from_slice(&0_u16.to_le_bytes());
-            central_dir.extend_from_slice(&0_u32.to_le_bytes());
-            central_dir.extend_from_slice(&offset.to_le_bytes());
-            central_dir.extend_from_slice(name_bytes);
-        }
-        let cd_offset = u32::try_from(archive.len()).unwrap_or(u32::MAX);
-        let cd_size = u32::try_from(central_dir.len()).unwrap_or(u32::MAX);
-        let count = u16::try_from(entries.len()).unwrap_or(u16::MAX);
-        archive.extend_from_slice(&central_dir);
-        archive.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
-        archive.extend_from_slice(&0_u16.to_le_bytes());
-        archive.extend_from_slice(&0_u16.to_le_bytes());
-        archive.extend_from_slice(&count.to_le_bytes());
-        archive.extend_from_slice(&count.to_le_bytes());
-        archive.extend_from_slice(&cd_size.to_le_bytes());
-        archive.extend_from_slice(&cd_offset.to_le_bytes());
-        archive.extend_from_slice(&0_u16.to_le_bytes());
-        archive
-    }
-
-    #[test]
-    fn protocol_resolver_serves_assets_directly_from_nomp_archive_with_version_precedence() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("stratomicon-protocol-nomp-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(temp_dir.join("sample").join("ui")).expect("create folder");
-        std::fs::write(
-            temp_dir.join("sample").join("plugin.nom"),
-            "NOM 1.0.0\n\nplugin 1sAmPlE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id sample\n    name \"Sample\"\n    version 0.1.0\n    origin core\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n        tag_name stratomicon-sample\n    }\n}\n",
-        )
-        .expect("write old folder manifest");
-        std::fs::write(
-            temp_dir.join("sample").join("ui").join("app.js"),
-            "export const version = '0.1.0-folder';",
-        )
-        .expect("write old folder js");
-
-        let archive_bytes = build_stored_zip(&[
-            (
-                "plugin.nom",
-                b"NOM 1.0.0\n\nplugin 1sAmPlE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id sample\n    name \"Sample\"\n    version 0.2.0\n    origin core\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n        tag_name stratomicon-sample\n    }\n}\n",
-            ),
-            ("ui/app.js", b"export const version = '0.2.0-nomp';"),
-        ]);
-        std::fs::write(temp_dir.join("sample-0.2.0.nomp"), archive_bytes)
-            .expect("write newer nomp");
-
-        let state = AppState::new(RuntimeMode::LocalVault);
-        let count = state
-            .core()
-            .configure_core_plugins_dir(&temp_dir)
-            .expect("plugins dir with folder + newer .nomp must load");
-        assert_eq!(count, 1);
-
-        let plugins = state.core().list_plugins().expect("list plugins");
-        assert_eq!(plugins[0].version, "0.2.0");
-        assert_eq!(plugins[0].package_format, "archive");
-
-        let served = resolve_protocol_response(&state, "/plugins/sample/ui/app.js");
-        assert_eq!(served.status_code, 200);
-        assert_eq!(served.content_type, "text/javascript; charset=utf-8");
-        assert_eq!(served.body, b"export const version = '0.2.0-nomp';");
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn protocol_resolver_returns_not_found_for_excluded_app_plugins_while_serving_pdf() {
-        let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("plugins")
-            .join("core");
-        let state = AppState::new(RuntimeMode::LocalVault);
-        let count = state
-            .core()
-            .configure_core_plugins_dir_excluding(&core_plugins, &["app-*"])
-            .expect("core plugins must load with app-* excluded");
-        assert!(count >= 1);
-
-        let plugins = state.core().list_plugins().expect("list plugins");
-        assert!(!plugins.iter().any(|entry| entry.id.starts_with("app-")));
-        assert!(plugins.iter().any(|entry| entry.id == "pdf"));
-
-        let excluded_base = resolve_protocol_response(&state, "/plugins/app-base/ui/app-base.js");
-        assert_eq!(excluded_base.status_code, 404);
-
-        let excluded_log = resolve_protocol_response(&state, "/plugins/app-log/ui/app-log.js");
-        assert_eq!(excluded_log.status_code, 404);
-
-        let pdf_asset = resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js");
-        assert_eq!(pdf_asset.status_code, 200);
-    }
-
-    #[test]
-    fn protocol_resolver_blocks_disabled_plugin_assets_with_forbidden() {
-        let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("plugins")
-            .join("core");
-        let state = AppState::new(RuntimeMode::LocalVault);
-        state
-            .core()
-            .configure_core_plugins_dir(&core_plugins)
-            .expect("core plugins must load");
-
-        assert_eq!(
-            resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
-            200
-        );
-        let disabled = state
-            .set_plugin_enabled("pdf", false)
-            .expect("disabling pdf plugin must succeed");
-        assert!(!disabled.active);
-        assert_eq!(
-            resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
-            403
-        );
-
-        let reenabled = state
-            .set_plugin_enabled("pdf", true)
-            .expect("re-enabling pdf plugin must succeed");
-        assert!(reenabled.active);
-        assert_eq!(
-            resolve_protocol_response(&state, "/plugins/pdf/ui/pdf-viewer.js").status_code,
-            200
-        );
-    }
-
-    #[test]
-    fn plugin_protocol_cors_allows_only_tauri_webview_and_plugin_self_origins() {
-        for allowed in [
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "https://tauri.localhost",
-            "stratomicon-plugin://localhost",
-            "http://stratomicon-plugin.localhost",
-            "https://stratomicon-plugin.localhost",
-        ] {
-            assert_eq!(
-                allowed_plugin_protocol_origin(Some(allowed)),
-                Some(allowed),
-                "expected CORS allow for `{allowed}`"
-            );
-        }
-        for blocked in [
-            None,
-            Some(""),
-            Some("*"),
-            Some("null"),
-            Some("https://evil.example"),
-            Some("http://tauri.localhost.evil.com"),
-            Some("http://stratomicon-plugin.localhost.evil.com"),
-            Some("stratomicon-plugin://evil.example"),
-            Some("http://127.0.0.1:3847"),
-        ] {
-            assert_eq!(
-                allowed_plugin_protocol_origin(blocked),
-                None,
-                "expected CORS rejection for `{blocked:?}`"
-            );
-        }
-    }
-
-    #[test]
-    fn plugin_protocol_serves_mermaid_sandbox_module_with_plugin_self_origin_cors() {
-        let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("plugins")
-            .join("core");
-        let state = AppState::new(RuntimeMode::LocalVault);
-        state
-            .core()
-            .configure_core_plugins_dir(&core_plugins)
-            .expect("core plugins must load");
-
-        for iframe_origin in [
-            "stratomicon-plugin://localhost",
-            "http://stratomicon-plugin.localhost",
-            "https://stratomicon-plugin.localhost",
-        ] {
-            let response = build_plugin_protocol_http_response(
-                &state,
-                "/plugins/mermaid/ui/mermaid-sandbox.js",
-                Some(iframe_origin),
-                None,
-                None,
-            );
-            assert_eq!(response.status().as_u16(), 200);
-            assert_eq!(
-                response
-                    .headers()
-                    .get("Access-Control-Allow-Origin")
-                    .and_then(|value| value.to_str().ok()),
-                Some(iframe_origin),
-                "sandbox iframe origin `{iframe_origin}` must receive CORS header for ES modules"
-            );
-        }
-    }
-
-    #[test]
-    fn tauri_csp_allows_all_three_plugin_protocol_origins_across_asset_directives() {
-        let config_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
-        let raw = std::fs::read_to_string(&config_path).expect("read tauri.conf.json");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse tauri.conf.json");
-        let csp = parsed["app"]["security"]["csp"]
-            .as_str()
-            .expect("tauri.conf.json must declare app.security.csp");
-        for directive in [
-            "script-src",
-            "style-src",
-            "img-src",
-            "connect-src",
-            "frame-src",
-            "object-src",
-        ] {
-            let segment = csp
-                .split(';')
-                .map(str::trim)
-                .find(|part| part.starts_with(directive))
-                .expect("CSP directive must exist");
-            for origin in [
-                "stratomicon-plugin:",
-                "http://stratomicon-plugin.localhost",
-                "https://stratomicon-plugin.localhost",
-            ] {
-                assert!(
-                    segment.contains(origin),
-                    "CSP `{directive}` must allow `{origin}`, got `{segment}`"
-                );
-            }
-        }
-    }
-}
+#[path = "protocol_tests.rs"]
+mod tests;

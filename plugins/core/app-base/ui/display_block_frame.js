@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Building block card shell, expanded inline edit frame, and plugin/generic mount orchestration
+ * for `display_view.js`.
+ */
+
+import { buildBlockReorderHandle } from "./block_drag.js";
+import { preventMouseDownFocusLoss } from "./block_ui_helpers.js";
+import { MAX_HEADING_LEVEL, MIN_HEADING_LEVEL } from "./editor_model.js";
+import { hasSelectedText } from "./inline.js";
+import {
+    findBlockRule,
+    getBlockFieldInt,
+    getBlockFieldString,
+} from "./nom_ast_helpers.js";
+import { renderGenericBlockView } from "./schema_form_view.js";
+import { createFormattingToolbar, formatBlockTypeLabel } from "./views.js";
+
+/**
+ * @typedef {import("./workspace_model.js").AppBaseDisplayCallbacks} AppBaseDisplayCallbacks
+ * @typedef {import("./workspace_model.js").AppBaseInlineTarget} AppBaseInlineTarget
+ */
+
+/**
+ * Builds and mounts one `.block-card` inside `slotContainer`, resolving its body through
+ * `shell.nomViews.mountBlockView` or falling back to `renderGenericBlockView`.
+ * @param {{
+ *   activeEntity: NomEntity,
+ *   activeFile: NomFile,
+ *   block: NomBlock,
+ *   blockIndex: number,
+ *   callbacks: AppBaseDisplayCallbacks,
+ *   detail: EntityDetail,
+ *   documentObject: Document,
+ *   editingTarget: AppBaseInlineTarget | null,
+ *   entityLookup: Map<string, EntitySummary>,
+ *   getCurrentTheme: () => string,
+ *   headingNumberMap: Map<string, string | null>,
+ *   isRenderStale: () => boolean,
+ *   mountedHandles: Array<{ handle: MountedNomPluginViewHandle, nomContext: NomHandlerViewContext }>,
+ *   readOnly: boolean,
+ *   registerFocusTarget: (element: HTMLElement | null) => void,
+ *   slotContainer: HTMLElement,
+ *   viewState: Record<string, any>,
+ * }} parameters Block mount context.
+ * @returns {Promise<void>}
+ */
+export async function mountDisplayBlockCard(parameters) {
+    const {
+        activeEntity,
+        activeFile,
+        block,
+        blockIndex,
+        callbacks,
+        detail,
+        documentObject,
+        editingTarget,
+        entityLookup,
+        getCurrentTheme,
+        headingNumberMap,
+        isRenderStale,
+        mountedHandles,
+        readOnly,
+        registerFocusTarget,
+        slotContainer,
+        viewState,
+    } = parameters;
+
+    const isBlockEditing =
+        !readOnly && editingTarget?.kind === "block" && editingTarget.blockId === block.id;
+    const isHighlighted = viewState.highlightedBlockId === block.id;
+    const card = createBlockCardShell(
+        documentObject,
+        block,
+        blockIndex,
+        isBlockEditing,
+        isHighlighted,
+        readOnly,
+        callbacks
+    );
+
+    const bodySlot = documentObject.createElement("div");
+    bodySlot.className = "block-card-body-slot";
+
+    /** @type {HTMLButtonElement | null} */
+    let doneButton = null;
+    /** @type {HTMLDivElement | null} */
+    let formatSlot = null;
+    if (isBlockEditing) {
+        attachBlockEditFrame(
+            documentObject,
+            card,
+            block,
+            blockIndex,
+            activeEntity.blocks.length,
+            activeEntity.id,
+            callbacks
+        );
+        card.appendChild(bodySlot);
+        const footerBundle = buildInlineEditorFooter(documentObject, block.directive, callbacks);
+        doneButton = footerBundle.doneButton;
+        formatSlot = footerBundle.formatSlot;
+        card.appendChild(footerBundle.footer);
+    } else {
+        if (!readOnly) {
+            card.addEventListener("click", () => {
+                if (hasSelectedText(documentObject, viewState.globalObject ?? null)) {
+                    return;
+                }
+                callbacks.onStartInlineBlock(block.id, null);
+            });
+        }
+        card.appendChild(bodySlot);
+    }
+
+    const blockRule = findBlockRule(viewState.activeSchema, activeEntity.directive, block.directive);
+    const blockDiagnostics = filterBlockDiagnostics(
+        detail.validation?.diagnostics ?? [],
+        activeEntity.id,
+        block.id
+    );
+    /** @type {NomHandlerViewContext} */
+    const blockNomContext = {
+        activeSchema: viewState.activeSchema ?? null,
+        block,
+        blockIndex,
+        blockRule,
+        createIcon: viewState.createIcon ?? null,
+        detail,
+        diagnostics: blockDiagnostics,
+        entities: Array.from(entityLookup.values()),
+        entityLookup,
+        file: activeFile,
+        focusHint: isBlockEditing ? editingTarget?.focusHint ?? null : null,
+        globalObject: viewState.globalObject ?? null,
+        headingNumberLabel: headingNumberMap.get(block.id) ?? null,
+        isEditing: isBlockEditing,
+        onApplyFormat: callbacks.onApplyFormat,
+        onCancelInline: callbacks.onCancelInline,
+        onCommitInline: callbacks.onCommitInline,
+        onCopyText: callbacks.onCopyText,
+        onDirtyChange: callbacks.onDirtyChange,
+        onMutateBlock: (updatedBlock) => callbacks.onMutateBlock(blockIndex, updatedBlock),
+        onNavigateEntity: callbacks.onNavigateLink,
+        onRegisterCardChrome: (chrome) => {
+            card.classList.toggle("block-card-framed", !isBlockEditing && chrome === "framed");
+        },
+        onRegisterCommitMode: (mode) => {
+            if (doneButton !== null) {
+                doneButton.title = mode === "ctrl-enter" ? "Done (Ctrl+Enter)" : "Done (Enter)";
+            }
+        },
+        onRegisterFocusTarget: registerFocusTarget,
+        onRegisterFormatHandler: (applyFormat) => {
+            if (formatSlot !== null && typeof applyFormat === "function") {
+                formatSlot.replaceChildren(createFormattingToolbar(documentObject, applyFormat));
+            }
+        },
+        onRerender: callbacks.onRerender,
+        onStartEdit: (focusHint) => callbacks.onStartInlineBlock(block.id, focusHint ?? null),
+        readOnly,
+        registerInlineField: callbacks.registerInlineField,
+        theme: getCurrentTheme(),
+        vaultEpoch: viewState.vaultEpoch ?? null,
+    };
+
+    slotContainer.replaceChildren(card);
+
+    const hasBlockHandler = Boolean(
+        viewState.nomViews?.resolveBlockHandler?.(activeEntity.directive, block.directive)
+    );
+    if (hasBlockHandler && typeof viewState.nomViews?.mountBlockView === "function") {
+        const handle = await viewState.nomViews.mountBlockView(
+            bodySlot,
+            activeEntity.directive,
+            block.directive,
+            blockNomContext,
+            { isCurrentEpoch: () => !isRenderStale() }
+        );
+        if (isRenderStale()) {
+            handle?.dispose();
+            return;
+        }
+        if (handle !== null) {
+            const entry = { handle, nomContext: blockNomContext };
+            mountedHandles.push(entry);
+            const latestTheme = getCurrentTheme();
+            if (latestTheme !== blockNomContext.theme) {
+                entry.nomContext = { ...entry.nomContext, theme: latestTheme };
+                handle.update?.(entry.nomContext);
+            }
+            return;
+        }
+    }
+    if (!isRenderStale()) {
+        if (blockRule === null) {
+            card.classList.add("block-card-unsupported");
+        }
+        const inactiveHandler =
+            blockRule === null
+                ? viewState.nomViews?.resolveInactiveBlockHandler?.(
+                      activeEntity.directive,
+                      block.directive
+                  ) ?? null
+                : null;
+        renderGenericBlockView(bodySlot, {
+            ...blockNomContext,
+            inactiveHandler,
+            onOpenPluginSettings: viewState.onOpenPluginSettings ?? null,
+        });
+    }
+}
+
+/**
+ * Attaches focusout, Escape, and top editor header controls onto an expanded `.block-card`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} card Block card element.
+ * @param {NomBlock} block Block AST node.
+ * @param {number} blockIndex Zero-based block index.
+ * @param {number} totalBlocks Total Top-Level Blocks in entity.
+ * @param {string} entityId Active entity ID.
+ * @param {AppBaseDisplayCallbacks} callbacks Display callbacks.
+ */
+function attachBlockEditFrame(
+    documentObject,
+    card,
+    block,
+    blockIndex,
+    totalBlocks,
+    entityId,
+    callbacks
+) {
+    card.dataset.inlineEditorRoot = "block";
+    card.addEventListener("focusout", (event) => {
+        callbacks.onInlineFocusOut(card, event, () => callbacks.onCommitInline());
+    });
+    card.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229) {
+            return;
+        }
+        if (!event.defaultPrevented && event.key === "Escape") {
+            event.preventDefault();
+            callbacks.onCancelInline();
+        }
+    });
+    card.appendChild(
+        buildBlockEditorHeader(documentObject, block, blockIndex, totalBlocks, entityId, callbacks)
+    );
+}
+
+/**
+ * Builds the compact top metadata and structural action bar shown when a block is in expanded edit mode.
+ * @param {Document} documentObject DOM document factory.
+ * @param {NomBlock} block Building block AST node.
+ * @param {number} blockIndex Position in entity.
+ * @param {number} totalBlocks Total blocks in entity.
+ * @param {string} entityId Active entity ID.
+ * @param {AppBaseDisplayCallbacks} callbacks Interaction callbacks.
+ * @returns {HTMLDivElement}
+ */
+function buildBlockEditorHeader(
+    documentObject,
+    block,
+    blockIndex,
+    totalBlocks,
+    entityId,
+    callbacks
+) {
+    const header = documentObject.createElement("div");
+    header.className = "block-card-header block-editor-header";
+
+    const identityGroup = documentObject.createElement("div");
+    identityGroup.className = "inline-group";
+
+    const typeBadge = documentObject.createElement("span");
+    typeBadge.className = "pill";
+    typeBadge.textContent = formatBlockTypeLabel(block);
+    identityGroup.appendChild(typeBadge);
+
+    const idButton = documentObject.createElement("button");
+    idButton.type = "button";
+    idButton.className = "block-id-chip block-id-button";
+    idButton.textContent = `:${block.id}`;
+    idButton.title = `Copy [[${entityId}:${block.id}]]`;
+    preventMouseDownFocusLoss(idButton);
+    idButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        callbacks.onCopyDeepLink(block.id);
+    });
+    identityGroup.appendChild(idButton);
+    header.appendChild(identityGroup);
+
+    const actions = documentObject.createElement("div");
+    actions.className = "block-editor-tools";
+
+    const upButton = buildHeaderToolButton(documentObject, "Up", blockIndex === 0, () =>
+        callbacks.onQuickMoveBlock(blockIndex, -1)
+    );
+    const downButton = buildHeaderToolButton(
+        documentObject,
+        "Down",
+        blockIndex === totalBlocks - 1,
+        () => callbacks.onQuickMoveBlock(blockIndex, 1)
+    );
+    const duplicateButton = buildHeaderToolButton(documentObject, "Duplicate", false, () =>
+        callbacks.onQuickDuplicateBlock(blockIndex)
+    );
+    const removeButton = buildHeaderToolButton(
+        documentObject,
+        "Remove",
+        false,
+        () => callbacks.onQuickRemoveBlock(blockIndex),
+        true
+    );
+
+    actions.append(upButton, downButton, duplicateButton, removeButton);
+    header.appendChild(actions);
+    return header;
+}
+
+/**
+ * Builds one compact button inside the expanded block editor header toolbar.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} label Button text label.
+ * @param {boolean} disabled Whether the action is disabled.
+ * @param {() => void} onClick Click handler.
+ * @param {boolean} [isDanger] True for destructive styling.
+ * @returns {HTMLButtonElement}
+ */
+function buildHeaderToolButton(documentObject, label, disabled, onClick, isDanger = false) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = isDanger ? "btn btn-xs btn-ghost btn-ghost-danger" : "btn btn-xs btn-ghost";
+    button.textContent = label;
+    button.disabled = disabled;
+    preventMouseDownFocusLoss(button);
+    button.addEventListener("click", onClick);
+    return button;
+}
+
+/**
+ * Builds the bottom control row for an expanded inline block editor, with a dynamic slot for an
+ * optional inline formatting toolbar registered by the mounted block Web Component.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} blockDirective Target block directive.
+ * @param {AppBaseDisplayCallbacks} callbacks Inline commit and cancel callbacks.
+ * @returns {{ doneButton: HTMLButtonElement, footer: HTMLDivElement, formatSlot: HTMLDivElement }}
+ */
+function buildInlineEditorFooter(documentObject, blockDirective, callbacks) {
+    const footer = documentObject.createElement("div");
+    footer.className = "inline-editor-footer";
+
+    const formatSlot = documentObject.createElement("div");
+    formatSlot.className = "inline-editor-format-slot";
+    footer.appendChild(formatSlot);
+
+    const buttons = documentObject.createElement("div");
+    buttons.className = "inline-group";
+
+    const cancelButton = documentObject.createElement("button");
+    cancelButton.type = "button";
+    cancelButton.className = "btn btn-xs btn-subtle";
+    cancelButton.textContent = "Cancel";
+    cancelButton.title = "Cancel (Esc)";
+    preventMouseDownFocusLoss(cancelButton);
+    cancelButton.addEventListener("click", () => callbacks.onCancelInline());
+    buttons.appendChild(cancelButton);
+
+    const doneButton = documentObject.createElement("button");
+    doneButton.type = "button";
+    doneButton.className = "btn btn-xs btn-primary";
+    doneButton.textContent = "Done";
+    doneButton.title =
+        blockDirective === "text" || blockDirective === "callout" || blockDirective === "code"
+            ? "Done (Ctrl+Enter)"
+            : "Done (Enter)";
+    preventMouseDownFocusLoss(doneButton);
+    doneButton.addEventListener("click", () => callbacks.onCommitInline());
+    buttons.appendChild(doneButton);
+
+    footer.appendChild(buttons);
+    return { doneButton, footer, formatSlot };
+}
+
+/**
+ * Creates the outer `<section class="block-card">` shell with drag handle and visual styling hooks.
+ * @param {Document} documentObject DOM document factory.
+ * @param {NomBlock} block Block AST node.
+ * @param {number} blockIndex Zero-based block position.
+ * @param {boolean} isBlockEditing True when inline edit is open on this block.
+ * @param {boolean} isHighlighted True when deep-linked or outline-selected.
+ * @param {boolean} readOnly True in Display mode.
+ * @param {AppBaseDisplayCallbacks} callbacks Display callbacks.
+ * @returns {HTMLElement}
+ */
+function createBlockCardShell(
+    documentObject,
+    block,
+    blockIndex,
+    isBlockEditing,
+    isHighlighted,
+    readOnly,
+    callbacks
+) {
+    const card = documentObject.createElement("section");
+    const classNames = ["block-card"];
+    if (isHighlighted) {
+        classNames.push("block-card-highlighted");
+    }
+    if (isBlockEditing) {
+        classNames.push("block-card-editing");
+    } else {
+        classNames.push(readOnly ? "block-card-readonly" : "block-card-resting");
+        classNames.push(`block-card-${block.directive}`);
+        if (block.directive === "callout") {
+            classNames.push(`callout-${getBlockFieldString(block, "tone", "info")}`);
+        } else if (block.directive === "heading") {
+            const rawLevel = getBlockFieldInt(block, "level", 2);
+            const headingLevel = Math.max(MIN_HEADING_LEVEL, Math.min(MAX_HEADING_LEVEL, rawLevel));
+            classNames.push(`heading-level-${headingLevel}`);
+            card.setAttribute("data-heading-level", String(headingLevel));
+        }
+    }
+    card.className = classNames.join(" ");
+    card.dataset.blockId = block.id;
+    card.dataset.blockDirective = block.directive;
+
+    if (!readOnly && typeof callbacks.onStartBlockDrag === "function") {
+        card.appendChild(
+            buildBlockReorderHandle(documentObject, {
+                blockId: block.id,
+                blockIndex,
+                cardElement: card,
+                onKeyboardMove: (delta) => callbacks.onQuickMoveBlock(blockIndex, delta),
+                onStartDrag: (event, cardElement, sourceIndex) =>
+                    callbacks.onStartBlockDrag(event, cardElement, sourceIndex),
+            })
+        );
+    }
+    return card;
+}
+
+/**
+ * Filters Layer 2 diagnostics belonging to `<entityId>:<blockId>` or its nested descendants.
+ * @param {Array<ValidationDiagnostic>} diagnostics Entity-level validation diagnostics.
+ * @param {string} entityId Root entity ID.
+ * @param {string} blockId Target Top-Level Block ID.
+ * @returns {Array<ValidationDiagnostic>}
+ */
+function filterBlockDiagnostics(diagnostics, entityId, blockId) {
+    const exactPrefix = `${entityId}:${blockId}`;
+    const nestedPrefix = `${exactPrefix}:`;
+    /** @type {Array<ValidationDiagnostic>} */
+    const matching = [];
+    for (const diagnostic of diagnostics ?? []) {
+        if (
+            diagnostic.address === exactPrefix ||
+            diagnostic.address.startsWith(nestedPrefix)
+        ) {
+            matching.push(diagnostic);
+        }
+    }
+    return matching;
+}

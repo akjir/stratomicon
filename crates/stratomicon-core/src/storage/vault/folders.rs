@@ -20,7 +20,7 @@ use crate::runtime::{RelativeFolderPath, INTERNAL_METADATA_DIRECTORY};
 use crate::storage::files::{
     delete_contained_vault_folder, discover_vault_files, discover_vault_files_and_folders,
     ensure_contained_target_parent, prepare_contained_folder_move, prepare_contained_folder_rename,
-    rename_directory_on_disk, DeletedFolder, RenamedFolder, VaultFileEntry,
+    rename_directory_on_disk, DeletedFolder, RenamedFolder, ResolvedFolderRename, VaultFileEntry,
 };
 use crate::storage::index::VaultIndex;
 
@@ -175,16 +175,16 @@ impl VaultService {
     /// Returns [`CoreError`] when the folder path is unsafe, symlinked, already exists, or creation fails.
     pub fn create_folder(&mut self, raw_relative_path: &str) -> Result<Vec<String>, CoreError> {
         let folder_path = RelativeFolderPath::parse(raw_relative_path)?;
-        let absolute_path = self.root_directory.join(folder_path.as_str());
-        if fs::symlink_metadata(&absolute_path).is_ok() {
-            return Err(CoreError::TargetPathExists);
-        }
         ensure_contained_target_parent(
             &self.canonical_root,
             &self.root_directory,
             folder_path.as_str(),
         )
         .map_err(map_folder_parent_error)?;
+        let absolute_path = self.root_directory.join(folder_path.as_str());
+        if fs::symlink_metadata(&absolute_path).is_ok() {
+            return Err(CoreError::TargetPathExists);
+        }
         if let Err(error) = fs::create_dir(&absolute_path) {
             if error.kind() == ErrorKind::AlreadyExists {
                 return Err(CoreError::TargetPathExists);
@@ -271,49 +271,11 @@ impl VaultService {
             &source_folder,
             &target_folder,
         )?;
-
-        if source_folder == target_folder {
-            return Ok(RenamedFolder {
-                folders: self.list_folders()?,
-                moved_entity_count: 0,
-                new_relative_path: target_folder.as_str().to_owned(),
-                old_relative_path: source_folder.as_str().to_owned(),
-            });
-        }
-
-        let current_folders = self.list_folders()?;
-        validate_descendant_folder_paths(
-            &current_folders,
-            source_folder.as_str(),
-            target_folder.as_str(),
-        )?;
-        let planned_updates = self
-            .index
-            .plan_folder_prefix_rename(source_folder.as_str(), target_folder.as_str())?;
-
-        rename_directory_on_disk(
-            &resolved.source_absolute,
-            &resolved.target_absolute,
-            resolved.is_case_only_same_dir,
-        )?;
-        if let Err(index_error) = self.index.apply_folder_prefix_rename(&planned_updates) {
-            let _ = rename_directory_on_disk(
-                &resolved.target_absolute,
-                &resolved.source_absolute,
-                resolved.is_case_only_same_dir,
-            );
-            return Err(index_error);
-        }
-
-        Ok(RenamedFolder {
-            folders: self.list_folders()?,
-            moved_entity_count: planned_updates.len(),
-            new_relative_path: target_folder.as_str().to_owned(),
-            old_relative_path: source_folder.as_str().to_owned(),
-        })
+        self.commit_validated_folder_rename(&source_folder, &target_folder, &resolved)
     }
 
-    /// Atomically replaces the live `SQLite` database with a finalized staging file and reopens it.
+    /// Atomically replaces the live `SQLite` database with a finalized staging file and reopens it,
+    /// preserving and restoring the previous checkpointed live database if swapping or reopening fails.
     ///
     /// # Errors
     ///
@@ -328,19 +290,43 @@ impl VaultService {
         }
         let placeholder = VaultIndex::open_in_memory()?;
         let previous_index = std::mem::replace(&mut self.index, placeholder);
-        drop(previous_index);
+        let _ = previous_index.finalize_for_rename();
 
-        let _ = remove_sqlite_sidecar_files(database_path);
+        let sequence = REBUILD_STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let backup_path = database_path.with_file_name(format!(
+            ".index-swap-backup-{}-{sequence}.sqlite3",
+            process::id()
+        ));
+        let had_live_db = match fs::rename(database_path, &backup_path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => {
+                if let Ok(restored) = VaultIndex::open(database_path.to_path_buf()) {
+                    self.index = restored;
+                }
+                return Err(CoreError::Io(error));
+            }
+        };
+
         if let Err(rename_error) = fs::rename(staging_path, database_path) {
             cleanup_sqlite_files(staging_path);
-            if let Ok(restored) = VaultIndex::open(database_path.to_path_buf()) {
-                self.index = restored;
-            }
+            self.restore_live_index_from_backup(database_path, &backup_path, had_live_db);
             return Err(CoreError::Io(rename_error));
         }
 
-        self.index = VaultIndex::open(database_path.to_path_buf())?;
-        Ok(())
+        let _ = remove_sqlite_sidecar_files(database_path);
+        match VaultIndex::open(database_path.to_path_buf()) {
+            Ok(opened) => {
+                self.index = opened;
+                cleanup_sqlite_files(&backup_path);
+                Ok(())
+            }
+            Err(open_error) => {
+                cleanup_sqlite_files(database_path);
+                self.restore_live_index_from_backup(database_path, &backup_path, had_live_db);
+                Err(open_error)
+            }
+        }
     }
 
     /// Incrementally synchronizes any files modified since the last index sync and returns fresh stats.
@@ -384,7 +370,17 @@ impl VaultService {
             &source_folder,
             &target_folder,
         )?;
+        self.commit_validated_folder_rename(&source_folder, &target_folder, &resolved)
+    }
 
+    /// Executes post-validation descendant path checks, disk rename, `SQLite` prefix update,
+    /// and disk rollback on index failure shared by [`Self::move_folder`] and [`Self::rename_folder`].
+    fn commit_validated_folder_rename(
+        &mut self,
+        source_folder: &RelativeFolderPath,
+        target_folder: &RelativeFolderPath,
+        resolved: &ResolvedFolderRename,
+    ) -> Result<RenamedFolder, CoreError> {
         if source_folder == target_folder {
             return Ok(RenamedFolder {
                 folders: self.list_folders()?,
@@ -424,6 +420,22 @@ impl VaultService {
             new_relative_path: target_folder.as_str().to_owned(),
             old_relative_path: source_folder.as_str().to_owned(),
         })
+    }
+
+    /// Restores the backed-up live `SQLite` database file and reopens `self.index` after a failed swap.
+    fn restore_live_index_from_backup(
+        &mut self,
+        database_path: &Path,
+        backup_path: &Path,
+        had_live_db: bool,
+    ) {
+        if !had_live_db {
+            return;
+        }
+        let _ = fs::rename(backup_path, database_path);
+        if let Ok(restored) = VaultIndex::open(database_path.to_path_buf()) {
+            self.index = restored;
+        }
     }
 
     /// Returns a complete untruncated snapshot and index stats for the currently open vault using

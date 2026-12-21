@@ -14,24 +14,22 @@ import {
     focusAndSelectText,
     formatErrorMessage,
     isPathInsideFolder,
-    rewriteFolderPrefix,
+    parentFolderPath,
     splitFileNameStemExtension,
+    uncollapseAncestorFolders,
     validateVaultFileNameStem,
     validateVaultFolderName,
 } from "./workspace_helpers.js";
 import {
-    collectAncestorFolders,
-    parentFolderPath,
     remapCollapsedFoldersForRename,
     updateFolderPrefixInWorkspace,
     updateVaultFilePathInWorkspace,
 } from "./workspace_model.js";
+import { rewritePanePathsForFolderRename } from "./workspace_pane_state.js";
 
 /**
- * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
- * @typedef {import("./workspace_model.js").AppBasePaneRuntime} AppBasePaneRuntime
- * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
- * @typedef {import("./workspace_model.js").AppBaseState} AppBaseState
+ * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  */
 
 /**
@@ -224,7 +222,7 @@ export async function moveVaultFileToPath(
             return false;
         }
         state.renamingFilePath = null;
-        uncollapseAncestorFolders(state, moved.newRelativePath);
+        uncollapseAncestorFolders(state.collapsedFolders, moved.newRelativePath);
         syncWorkspaceAfterVaultFileMove(runtime, moved);
 
         await controllers.save.refreshCatalogAndStats();
@@ -297,7 +295,7 @@ export async function renameVaultFolder(
             renamed.oldRelativePath,
             renamed.newRelativePath
         );
-        uncollapseAncestorFolders(state, renamed.newRelativePath);
+        uncollapseAncestorFolders(state.collapsedFolders, renamed.newRelativePath);
         syncWorkspaceAfterFolderRename(runtime, renamed.oldRelativePath, renamed.newRelativePath);
         state.vaultFolders = renamed.folders;
 
@@ -362,7 +360,7 @@ export function startInlineFileRename(runtime, controllers, relativePath) {
     runtime.fileDragController?.cancel();
     runtime.shell.setPanelOpen("left", true);
     runtime.shell.activatePanelView("left", "files");
-    uncollapseAncestorFolders(runtime.state, relativePath);
+    uncollapseAncestorFolders(runtime.state.collapsedFolders, relativePath);
     runtime.state.renamingFolderPath = null;
     runtime.state.renamingFilePath = relativePath;
     controllers.explorer.renderFileTree();
@@ -386,7 +384,7 @@ export function startInlineFolderRename(runtime, controllers, folderPath) {
     runtime.fileDragController?.cancel();
     runtime.shell.setPanelOpen("left", true);
     runtime.shell.activatePanelView("left", "files");
-    uncollapseAncestorFolders(runtime.state, folderPath);
+    uncollapseAncestorFolders(runtime.state.collapsedFolders, folderPath);
     runtime.state.renamingFilePath = null;
     runtime.state.renamingFolderPath = folderPath;
     controllers.explorer.renderFileTree();
@@ -445,12 +443,7 @@ function invokePluginRenameFolder(runtime, oldFolderPath, newFolderName) {
 async function refreshActiveEntitiesAfterFolderRename(runtime, controllers, expectedGeneration) {
     const { state, transport } = runtime;
     for (const pane of runtime.getVisiblePanes()) {
-        if (
-            pane.activeDetail === null ||
-            controllers.save.isStructuredDirty(pane.paneId) ||
-            controllers.save.isRawDirty(pane.paneId) ||
-            controllers.save.isTitleDirty(pane.paneId)
-        ) {
+        if (pane.activeDetail === null || controllers.save.isPaneNomDirty(pane.paneId)) {
             continue;
         }
         const activeId = pane.activeDetail.file.entity.id;
@@ -502,69 +495,9 @@ function rerenderVisiblePanesAfterMove(runtime, controllers) {
 function syncWorkspaceAfterFolderRename(runtime, oldFolderPath, newFolderPath) {
     updateFolderPrefixInWorkspace(runtime.state.workspace, oldFolderPath, newFolderPath);
     for (const pane of runtime.getVisiblePanes()) {
-        syncPaneAfterFolderRename(pane, oldFolderPath, newFolderPath);
-    }
-}
-
-/**
- * Rewrites one pane's in-memory active resource paths when inside a renamed folder.
- * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
- * @param {string} oldFolderPath Previous normalized relative folder path.
- * @param {string} newFolderPath Updated normalized relative folder path.
- */
-function syncPaneAfterFolderRename(pane, oldFolderPath, newFolderPath) {
-    if (pane.activeVaultFile !== null) {
-        const rewrittenFilePath = rewriteFolderPrefix(
-            pane.activeVaultFile.relativePath,
-            oldFolderPath,
-            newFolderPath
-        );
-        if (rewrittenFilePath !== null) {
-            const nextActiveFile = {
-                ...pane.activeVaultFile,
-                relativePath: rewrittenFilePath,
-            };
-            if ("folderPath" in nextActiveFile) {
-                nextActiveFile.folderPath = parentFolderPath(rewrittenFilePath);
-            }
-            pane.activeVaultFile = nextActiveFile;
-        }
-    }
-
-    if (pane.activeInvalidNom !== null) {
-        const rewrittenInvalidPath = rewriteFolderPrefix(
-            pane.activeInvalidNom.relativePath,
-            oldFolderPath,
-            newFolderPath
-        );
-        if (rewrittenInvalidPath !== null) {
-            pane.activeInvalidNom = {
-                ...pane.activeInvalidNom,
-                relativePath: rewrittenInvalidPath,
-            };
-            if (pane.viewport) {
-                pane.viewport.docPathButton.textContent = rewrittenInvalidPath;
-            }
-        }
-    }
-
-    if (pane.activeDetail !== null) {
-        const rewrittenDocPath = rewriteFolderPrefix(
-            pane.activeDetail.relativePath,
-            oldFolderPath,
-            newFolderPath
-        );
-        if (rewrittenDocPath !== null) {
-            pane.activeDetail = {
-                ...pane.activeDetail,
-                relativePath: rewrittenDocPath,
-            };
-            if (pane.viewport) {
-                pane.viewport.docPathButton.textContent = rewrittenDocPath;
-                pane.viewport.movePathInput.value = rewrittenDocPath;
-                pane.viewport.moveFileForm.hidden = true;
-            }
-        }
+        rewritePanePathsForFolderRename(pane, oldFolderPath, newFolderPath, {
+            hideMoveForm: true,
+        });
     }
 }
 
@@ -614,16 +547,5 @@ function syncWorkspaceAfterVaultFileMove(runtime, moved) {
             }
             pane.activeVaultFile = nextActiveFile;
         }
-    }
-}
-
-/**
- * Expands every ancestor folder of `relativePath` in the explorer tree.
- * @param {AppBaseState} state Shared workspace state.
- * @param {string} relativePath Vault-relative file path.
- */
-function uncollapseAncestorFolders(state, relativePath) {
-    for (const folderPath of collectAncestorFolders(relativePath)) {
-        state.collapsedFolders.delete(folderPath);
     }
 }

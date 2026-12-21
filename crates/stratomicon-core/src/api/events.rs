@@ -9,7 +9,7 @@ use crate::events::{
     CoreEvent, EventCallback, EventReplay, EventSubscriptionId, ExternalFileReconcileOutcome,
     MutationSource, VaultFileChangeKind,
 };
-use crate::runtime::{RelativeNomPath, RelativeVaultPath, NOM_EXTENSION};
+use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::vault::ExternalNomReconcile;
 
 impl CoreApi {
@@ -167,7 +167,7 @@ impl CoreApi {
         relative_path: &str,
     ) -> Result<ExternalFileReconcileOutcome, CoreError> {
         let validated = RelativeVaultPath::parse(relative_path)?;
-        if validated.as_str().ends_with(NOM_EXTENSION) {
+        if stratomicon_plugin::has_nom_extension(validated.as_str()) {
             let nom_path = RelativeNomPath::parse(validated.as_str())?;
             let reconciled = {
                 let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Pure `STRAT-CONFIG 0.8.0` header, scope, tier-matrix, identifier, and bound validators.
+//! Pure `STRAT-CONFIG 0.8.0` header, scope, tier-matrix, identifier, Core field, and bound validators.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +12,7 @@ use crate::error::CoreError;
 
 use super::types::{
     ConfigScope, ConfigTier, ConfigValue, MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_SCOPES,
-    MAX_CONFIG_STRING_BYTES,
+    MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH, MIN_EDITOR_TAB_WIDTH,
 };
 
 /// Canonical `STRAT-CONFIG` entity schema version (`STRAT-CONFIG-004`).
@@ -146,6 +146,31 @@ pub(super) fn is_valid_core_module_name(name: &str) -> bool {
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
+/// Validates a `file-handling` extension key (`[a-z0-9][a-z0-9_-]{0,31}` per `STRAT-CONFIG-008`).
+#[must_use]
+pub(super) fn is_valid_file_handling_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'_'
+    })
+}
+
+/// Validates an option key under `directive`, allowing numeric-leading extensions in `file-handling`.
+#[must_use]
+pub(super) fn is_valid_option_key_for_directive(directive: &str, key: &str) -> bool {
+    if directive == "file-handling" {
+        is_valid_file_handling_key(key)
+    } else {
+        is_valid_config_key(key)
+    }
+}
+
 /// Returns true when `plugin_id` is a valid plugin namespace identifier (`[a-z][a-z0-9-]{0,31}`, `!= "core"`).
 #[must_use]
 pub(super) fn is_valid_plugin_namespace(plugin_id: &str) -> bool {
@@ -168,6 +193,32 @@ pub(super) fn parse_config_entity_headers(
         .tier
         .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
     Ok((resolved_tier, headers.vault_id))
+}
+
+/// Parses a `NOM Base 1.0.0` [`FieldNode`] into a typed [`ConfigValue`].
+pub(super) fn parse_field_to_config_value(field: &FieldNode) -> Option<ConfigValue> {
+    if field.arguments.len() > 1 {
+        let mut items = Vec::with_capacity(field.arguments.len());
+        for token in &field.arguments {
+            items.push(token.as_str().to_owned());
+        }
+        return Some(ConfigValue::StringList(items));
+    }
+    let first = field.arguments.first()?;
+    match first {
+        ArgumentToken::QuotedString(text) => Some(ConfigValue::String(text.clone())),
+        ArgumentToken::BareWord(raw) => {
+            if raw == "true" {
+                Some(ConfigValue::Bool(true))
+            } else if raw == "false" {
+                Some(ConfigValue::Bool(false))
+            } else if let Ok(number) = raw.parse::<i64>() {
+                Some(ConfigValue::Integer(number))
+            } else {
+                Some(ConfigValue::String(raw.clone()))
+            }
+        }
+    }
 }
 
 /// Converts a [`ConfigScope`] into its canonical `STRAT-CONFIG 0.8.0` `<scope_directive>`.
@@ -258,14 +309,94 @@ pub(super) fn validate_option_entry(
     key: &str,
     value: &ConfigValue,
 ) -> Result<(), CoreError> {
-    if !is_valid_config_key(key) {
+    let directive = scope_to_directive(scope)?;
+    if !is_valid_option_key_for_directive(&directive, key) {
         return Err(CoreError::ConfigInvalidKey);
     }
     value.validate()?;
-    let ConfigScope::Module(module_name) = scope else {
+    let ConfigScope::Module(_) = scope else {
         return Ok(());
     };
-    validate_core_option_value(module_name, key, value)
+    validate_core_option_value(&directive, key, value)
+}
+
+/// Extracts the single `BareWord` token from a field or rejects invalid shapes.
+pub(super) fn expect_single_bare_word(field: &FieldNode) -> Result<&str, CoreError> {
+    let [ArgumentToken::BareWord(token)] = field.arguments.as_slice() else {
+        return Err(CoreError::ConfigInvalidValue { line: 1 });
+    };
+    Ok(token.as_str())
+}
+
+/// Enforces built-in Core section field constraints (`STRAT-CONFIG-008`).
+pub(super) fn validate_core_option_value(
+    module_name: &str,
+    key: &str,
+    value: &ConfigValue,
+) -> Result<(), CoreError> {
+    let normalized = if module_name == "file_handling" {
+        "file-handling"
+    } else {
+        module_name
+    };
+    let min_tab = i64::try_from(MIN_EDITOR_TAB_WIDTH).unwrap_or(1);
+    let max_tab = i64::try_from(MAX_EDITOR_TAB_WIDTH).unwrap_or(8);
+
+    match (normalized, key) {
+        ("app", "left_panel_open" | "right_panel_open" | "restore_workspace_state")
+        | ("core", "seed_starter_vault")
+        | ("editor", "auto_format" | "auto_indent")
+        | ("logging", "enabled" | "include_plugins")
+        | ("plugins", "allow_external" | "wasm_enabled")
+        | ("server", "allow_remote_vault_switch" | "auto_start" | "mcp_enabled") => match value {
+            ConfigValue::Bool(_) => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("app", "window_frame") => match value {
+            ConfigValue::String(mode) if matches!(mode.as_str(), "custom" | "native") => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("editor", "tab_width") => match value {
+            ConfigValue::Integer(width) if (min_tab..=max_tab).contains(width) => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("file-handling", _) => match value {
+            ConfigValue::String(raw) => {
+                let _ = split_file_handler_value(raw)?;
+                Ok(())
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("global", "language") => match value {
+            ConfigValue::String(language) if is_valid_language_tag(language) => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("global", "theme") => match value {
+            ConfigValue::String(theme) if matches!(theme.as_str(), "dark" | "light") => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("logging", "level") => match value {
+            ConfigValue::String(level)
+                if matches!(level.as_str(), "debug" | "info" | "warn" | "error") =>
+            {
+                Ok(())
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("server", "bind_address") => match value {
+            ConfigValue::String(address) if is_valid_loopback_bind_address(address) => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("sync", "tombstone_retention_days") => match value {
+            ConfigValue::Integer(days)
+                if (MIN_TOMBSTONE_RETENTION_DAYS..=MAX_TOMBSTONE_RETENTION_DAYS).contains(days) =>
+            {
+                Ok(())
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        _ => Ok(()),
+    }
 }
 
 /// Validates and records one direct `config` entity header field into `headers`.
@@ -302,15 +433,22 @@ fn apply_config_header_field(
     Ok(())
 }
 
-/// Extracts the single `BareWord` token from a config header field or rejects invalid shapes.
-fn expect_single_bare_word(field: &FieldNode) -> Result<&str, CoreError> {
-    let [ArgumentToken::BareWord(token)] = field.arguments.as_slice() else {
-        return Err(CoreError::ConfigInvalidValue { line: 1 });
-    };
-    Ok(token.as_str())
+/// Validates a BCP-47-like ASCII language tag (`2..=35` chars, letter start, alnum end).
+fn is_valid_language_tag(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 35 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphabetic() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
 }
 
-/// Validates a loopback socket address (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
+/// Validates a loopback socket address (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`)
+/// with non-zero port in `1..=65535`.
 fn is_valid_loopback_bind_address(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.len() < 3 || trimmed.len() > 256 {
@@ -319,10 +457,16 @@ fn is_valid_loopback_bind_address(raw: &str) -> bool {
     let Some((host, port_text)) = trimmed.rsplit_once(':') else {
         return false;
     };
-    if port_text.is_empty() || port_text.parse::<u16>().is_err() {
+    if port_text.is_empty()
+        || port_text.starts_with('0')
+        || !port_text.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return false;
     }
-    matches!(host, "127.0.0.1" | "[::1]" | "localhost")
+    let Ok(port) = port_text.parse::<u16>() else {
+        return false;
+    };
+    port != 0 && matches!(host, "127.0.0.1" | "[::1]" | "localhost")
 }
 
 /// Returns true when `section` is a valid plugin config section suffix (`[a-z][a-z0-9-]{0,30}`).
@@ -409,49 +553,6 @@ fn validate_config_field_bounds(field: &FieldNode) -> Result<(), CoreError> {
         }
     }
     Ok(())
-}
-
-/// Enforces built-in Core section field constraints (`STRAT-CONFIG-008`).
-fn validate_core_option_value(
-    module_name: &str,
-    key: &str,
-    value: &ConfigValue,
-) -> Result<(), CoreError> {
-    match (module_name, key) {
-        ("app", "restore_workspace_state") => match value {
-            ConfigValue::Bool(_) => Ok(()),
-            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
-        },
-        ("app", "window_frame") => match value {
-            ConfigValue::String(mode) if matches!(mode.as_str(), "custom" | "native") => Ok(()),
-            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
-        },
-        ("global", "theme") => match value {
-            ConfigValue::String(theme) if matches!(theme.as_str(), "dark" | "light") => Ok(()),
-            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
-        },
-        ("logging", "level") => match value {
-            ConfigValue::String(level)
-                if matches!(level.as_str(), "debug" | "info" | "warn" | "error") =>
-            {
-                Ok(())
-            }
-            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
-        },
-        ("server", "bind_address") => match value {
-            ConfigValue::String(address) if is_valid_loopback_bind_address(address) => Ok(()),
-            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
-        },
-        ("sync", "tombstone_retention_days") => match value {
-            ConfigValue::Integer(days)
-                if (MIN_TOMBSTONE_RETENTION_DAYS..=MAX_TOMBSTONE_RETENTION_DAYS).contains(days) =>
-            {
-                Ok(())
-            }
-            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
-        },
-        _ => Ok(()),
-    }
 }
 
 /// Validates one Top-Level Scope Block directive, duplicate constraint, and per-plugin block cap.

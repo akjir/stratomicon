@@ -5,7 +5,7 @@
  * Wire DTO normalizers for the desktop `context.systemFs` Tauri IPC boundary.
  */
 
-import { TransportError } from "./transport_normalizers.js";
+import { TransportError, requireArray, requireRecord } from "./transport_errors.js";
 
 /**
  * Normalizes a list of OS applications returned by `plugin_system_fs_list_open_with_apps`.
@@ -14,15 +14,13 @@ import { TransportError } from "./transport_normalizers.js";
  * @returns {Array<SystemAppInfo>}
  */
 export function normalizeSystemAppList(payload, transportKind) {
-    if (!Array.isArray(payload)) {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned an invalid Open With application list.",
-            transportKind
-        );
-    }
+    const rawItems = requireArray(
+        payload,
+        "Backend returned an invalid Open With application list.",
+        transportKind
+    );
     const apps = [];
-    for (const item of payload) {
+    for (const item of rawItems) {
         if (typeof item === "object" && item !== null) {
             const record = /** @type {Record<string, unknown>} */ (item);
             if (typeof record.id === "string" && typeof record.name === "string") {
@@ -44,20 +42,10 @@ export function normalizeSystemAppList(payload, transportKind) {
  * @returns {SystemDirListing}
  */
 export function normalizeSystemDirListing(payload, transportKind) {
-    if (typeof payload !== "object" || payload === null) {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned an invalid system directory listing.",
-            transportKind
-        );
-    }
-    const record = /** @type {Record<string, unknown>} */ (payload);
+    const message = "Backend returned an invalid system directory listing.";
+    const record = requireRecord(payload, message, transportKind);
     if (typeof record.path !== "string" || !Array.isArray(record.entries)) {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned an invalid system directory listing.",
-            transportKind
-        );
+        throw new TransportError("invalid_response", message, transportKind);
     }
     return {
         entries: normalizeSystemFsEntryList(record.entries, transportKind),
@@ -74,15 +62,13 @@ export function normalizeSystemDirListing(payload, transportKind) {
  * @returns {Array<SystemFsBatchOutcome>}
  */
 export function normalizeSystemFsBatchOutcomes(payload, transportKind) {
-    if (!Array.isArray(payload)) {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned an invalid transfer outcome list.",
-            transportKind
-        );
-    }
+    const rawItems = requireArray(
+        payload,
+        "Backend returned an invalid transfer outcome list.",
+        transportKind
+    );
     const outcomes = [];
-    for (const item of payload) {
+    for (const item of rawItems) {
         if (typeof item === "object" && item !== null) {
             const record = /** @type {Record<string, unknown>} */ (item);
             if (typeof record.sourcePath === "string" && typeof record.status === "string") {
@@ -106,14 +92,11 @@ export function normalizeSystemFsBatchOutcomes(payload, transportKind) {
  * @returns {SystemFsCapabilities}
  */
 export function normalizeSystemFsCapabilities(payload, transportKind) {
-    if (typeof payload !== "object" || payload === null) {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned invalid system filesystem capabilities.",
-            transportKind
-        );
-    }
-    const record = /** @type {Record<string, unknown>} */ (payload);
+    const record = requireRecord(
+        payload,
+        "Backend returned invalid system filesystem capabilities.",
+        transportKind
+    );
     return {
         canChmod: Boolean(record.canChmod),
         canCompress: Boolean(record.canCompress),
@@ -136,20 +119,10 @@ export function normalizeSystemFsCapabilities(payload, transportKind) {
  * @returns {SystemFsEntry}
  */
 export function normalizeSystemFsEntry(payload, transportKind) {
-    if (typeof payload !== "object" || payload === null) {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned an invalid system filesystem entry.",
-            transportKind
-        );
-    }
-    const record = /** @type {Record<string, unknown>} */ (payload);
+    const message = "Backend returned an invalid system filesystem entry.";
+    const record = requireRecord(payload, message, transportKind);
     if (typeof record.path !== "string" || typeof record.name !== "string") {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned an invalid system filesystem entry.",
-            transportKind
-        );
+        throw new TransportError("invalid_response", message, transportKind);
     }
     return {
         childCount: Number.isFinite(record.childCount)
@@ -184,14 +157,12 @@ export function normalizeSystemFsEntry(payload, transportKind) {
  * @returns {Array<SystemFsEntry>}
  */
 export function normalizeSystemFsEntryList(payload, transportKind) {
-    if (!Array.isArray(payload)) {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned an invalid system filesystem entry list.",
-            transportKind
-        );
-    }
-    return payload.map((entry) => normalizeSystemFsEntry(entry, transportKind));
+    const rawItems = requireArray(
+        payload,
+        "Backend returned an invalid system filesystem entry list.",
+        transportKind
+    );
+    return rawItems.map((entry) => normalizeSystemFsEntry(entry, transportKind));
 }
 
 /**
@@ -201,15 +172,13 @@ export function normalizeSystemFsEntryList(payload, transportKind) {
  * @returns {Array<SystemPlaceEntry>}
  */
 export function normalizeSystemPlaceList(payload, transportKind) {
-    if (!Array.isArray(payload)) {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned an invalid system places list.",
-            transportKind
-        );
-    }
+    const rawItems = requireArray(
+        payload,
+        "Backend returned an invalid system places list.",
+        transportKind
+    );
     const places = [];
-    for (const item of payload) {
+    for (const item of rawItems) {
         if (typeof item === "object" && item !== null) {
             const record = /** @type {Record<string, unknown>} */ (item);
             if (
@@ -237,15 +206,13 @@ export function normalizeSystemPlaceList(payload, transportKind) {
  * @returns {Array<SystemTrashEntry>}
  */
 export function normalizeSystemTrashList(payload, transportKind) {
-    if (!Array.isArray(payload)) {
-        throw new TransportError(
-            "invalid_response",
-            "Backend returned an invalid Trash entry list.",
-            transportKind
-        );
-    }
+    const rawItems = requireArray(
+        payload,
+        "Backend returned an invalid Trash entry list.",
+        transportKind
+    );
     const entries = [];
-    for (const item of payload) {
+    for (const item of rawItems) {
         if (typeof item === "object" && item !== null) {
             const record = /** @type {Record<string, unknown>} */ (item);
             if (

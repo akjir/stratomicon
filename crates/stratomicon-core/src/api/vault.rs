@@ -58,11 +58,12 @@ impl CoreApi {
 
         let had_external_plugins = self.plugins.has_origin(PluginOrigin::External);
         self.plugins.clear_origin(PluginOrigin::External);
-        if had_external_plugins {
-            self.sync_active_rulesets_from_plugins();
-        }
         self.vault = None;
         self.config.detach_vault_local();
+        let policy_changed = self.sync_plugins_policy_from_config();
+        if had_external_plugins || policy_changed {
+            self.sync_active_rulesets_from_plugins();
+        }
         self.workspace_state.detach_vault();
         self.session.mark_vault_closed();
         self.logger.set_vault_context(None);
@@ -77,7 +78,7 @@ impl CoreApi {
         self.emit_event(CoreEvent::VaultClosed {
             previous_vault_path: previous_path,
         });
-        if had_external_plugins {
+        if had_external_plugins || policy_changed {
             self.emit_event(CoreEvent::PluginsChanged);
         }
         true
@@ -208,6 +209,7 @@ impl CoreApi {
         }
         self.logger.set_vault_context(Some(validated.as_str()));
         self.sync_logger_from_config();
+        self.attach_vault_local_config(&registered.id);
 
         self.plugins.clear_origin(PluginOrigin::External);
         let external_count = match self
@@ -216,10 +218,7 @@ impl CoreApi {
         {
             Ok(count) => count,
             Err(error) => {
-                self.plugins.clear_origin(PluginOrigin::External);
-                let _ = self.sync_plugins_policy_from_config();
-                self.sync_active_rulesets_from_plugins();
-                self.logger.set_vault_context(None);
+                self.rollback_failed_vault_open();
                 return Err(error.into());
             }
         };
@@ -234,9 +233,7 @@ impl CoreApi {
         let service = match VaultService::open(validated.as_str(), &seeds, &self.rulesets) {
             Ok(opened) => opened,
             Err(error) => {
-                self.plugins.clear_origin(PluginOrigin::External);
-                self.sync_active_rulesets_from_plugins();
-                self.logger.set_vault_context(None);
+                self.rollback_failed_vault_open();
                 return Err(error);
             }
         };
@@ -244,7 +241,7 @@ impl CoreApi {
         let opened_vault_path = service.vault_path().clone();
 
         self.vault = Some(service);
-        self.attach_vault_local_storage(&registered.id);
+        self.attach_vault_workspace_state(&registered.id);
         self.session.mark_vault_open(opened_vault_path);
 
         self.record_log_lazy(
@@ -473,8 +470,6 @@ impl CoreApi {
 
         self.config
             .remap_config_path_prefix(&source_dir, &target_dir);
-        self.workspace_state
-            .remap_path_prefix(&source_dir, &target_dir);
         let open_path_after = if is_active {
             Some(target_str.to_owned())
         } else {
@@ -514,7 +509,7 @@ impl CoreApi {
         })
     }
 
-    /// Reopens a relocated active vault and refreshes session, logger, and external plugins state.
+    /// Reopens a relocated active vault and refreshes session, logger, `vault_local`, and external plugins state.
     fn reopen_moved_active_vault(
         &mut self,
         new_vault_path: &str,
@@ -523,24 +518,48 @@ impl CoreApi {
         let validated = VaultPath::parse(new_vault_path)?;
         let root_directory = PathBuf::from(validated.as_str());
         ensure_vault_directories(&root_directory)?;
-        let external_plugins_dir = root_directory
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(EXTERNAL_PLUGINS_SUBDIRECTORY);
+        let internal_dir = root_directory.join(INTERNAL_METADATA_DIRECTORY);
+        let external_plugins_dir = internal_dir.join(EXTERNAL_PLUGINS_SUBDIRECTORY);
+
+        if !self.has_explicit_log_directory {
+            let log_root = self
+                .config
+                .config_path()
+                .and_then(Path::parent)
+                .unwrap_or(internal_dir.as_path());
+            self.logger
+                .configure_directory(&log_root.join(LOGS_SUBDIRECTORY));
+        }
+        self.logger.set_vault_context(Some(validated.as_str()));
+        if let Some(ref id) = vault_id {
+            self.attach_vault_local_config(id);
+        }
+
         self.plugins.clear_origin(PluginOrigin::External);
-        let _ = self
+        if let Err(error) = self
             .plugins
-            .load_external_plugins_dir(&external_plugins_dir)?;
+            .load_external_plugins_dir(&external_plugins_dir)
+        {
+            self.rollback_failed_vault_open();
+            return Err(error.into());
+        }
         let _ = self.sync_plugins_policy_from_config();
         self.sync_active_rulesets_from_plugins();
 
-        let service = VaultService::open(validated.as_str(), &[], &self.rulesets)?;
+        let service = match VaultService::open(validated.as_str(), &[], &self.rulesets) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.rollback_failed_vault_open();
+                return Err(error);
+            }
+        };
         let snapshot = service.snapshot()?;
         let opened_vault_path = service.vault_path().clone();
         self.logger
             .set_vault_context(Some(opened_vault_path.as_str()));
         self.vault = Some(service);
         if let Some(ref id) = vault_id {
-            self.attach_vault_local_storage(id);
+            self.attach_vault_workspace_state(id);
         }
         self.session.mark_vault_open(opened_vault_path);
         self.emit_event(CoreEvent::VaultOpened {
@@ -552,8 +571,8 @@ impl CoreApi {
         Ok(snapshot)
     }
 
-    /// Attaches per-vault `vault_local` `config.nom` and disposable `workspace_state.json` fault-tolerantly.
-    fn attach_vault_local_storage(&mut self, vault_id: &str) {
+    /// Attaches per-vault `vault_local` `config.nom` fault-tolerantly before plugin and ruleset sync.
+    fn attach_vault_local_config(&mut self, vault_id: &str) {
         let local_dir = self.resolve_vault_local_dir(vault_id);
         let local_config_path = local_dir.as_ref().map(|dir| dir.join(CONFIG_FILE_NAME));
         if let Some(reason) = self.config.attach_vault_local(vault_id, local_config_path) {
@@ -568,7 +587,11 @@ impl CoreApi {
                 },
             );
         }
+    }
 
+    /// Attaches disposable per-vault `workspace_state.json` fault-tolerantly after vault open.
+    fn attach_vault_workspace_state(&mut self, vault_id: &str) {
+        let local_dir = self.resolve_vault_local_dir(vault_id);
         let state_path = local_dir
             .as_ref()
             .map(|dir| dir.join(WORKSPACE_STATE_FILE_NAME));
@@ -621,6 +644,15 @@ impl CoreApi {
                 );
             }
         }
+    }
+
+    /// Cleans up partial external plugin, `vault_local`, ruleset, and logger state after a failed vault open.
+    fn rollback_failed_vault_open(&mut self) {
+        self.plugins.clear_origin(PluginOrigin::External);
+        self.config.detach_vault_local();
+        let _ = self.sync_plugins_policy_from_config();
+        self.sync_active_rulesets_from_plugins();
+        self.logger.set_vault_context(None);
     }
 
     /// Best-effort deletes disposable device-local `workspace_state.json` and `vault_local` `config.nom`

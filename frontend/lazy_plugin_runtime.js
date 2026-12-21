@@ -17,13 +17,20 @@
 
 /**
  * @typedef {{
+ *   mounts: Set<() => void>,
+ *   origin: string,
+ * }} ActivePluginMountEntry
+ */
+
+/**
+ * @typedef {{
  *   modules: Set<LazyPluginRuntimeModule>,
  *   origin: string,
  *   packageSha256: string | null,
  * }} LazyPluginRuntimeEntry
  */
 
-/** @type {Map<string, Set<() => void>>} */
+/** @type {Map<string, ActivePluginMountEntry>} */
 const ACTIVE_PLUGIN_MOUNTS = new Map();
 /** @type {Map<string, LazyPluginRuntimeEntry>} */
 const LAZY_PLUGIN_RUNTIMES = new Map();
@@ -41,17 +48,19 @@ export function disposeAllLazyPluginRuntimes() {
 }
 
 /**
- * Disposes every tracked lazy runtime belonging to a non-Core (`origin !== "core"`) plugin.
+ * Disposes every tracked lazy runtime and active mount belonging to a non-Core (`origin !== "core"`) plugin.
  * @returns {Array<string>} Disposed plugin IDs.
  */
 export function disposeExternalLazyPluginRuntimes() {
     /** @type {Array<string>} */
     const disposedIds = [];
-    for (const [pluginId, entry] of [...LAZY_PLUGIN_RUNTIMES.entries()]) {
-        if (entry.origin !== "core") {
-            if (disposeLazyPluginRuntime(pluginId)) {
-                disposedIds.push(pluginId);
-            }
+    const trackedIds = new Set([...LAZY_PLUGIN_RUNTIMES.keys(), ...ACTIVE_PLUGIN_MOUNTS.keys()]);
+    for (const pluginId of trackedIds) {
+        const runtimeEntry = LAZY_PLUGIN_RUNTIMES.get(pluginId) ?? null;
+        const mountEntry = ACTIVE_PLUGIN_MOUNTS.get(pluginId) ?? null;
+        const origin = runtimeEntry?.origin ?? mountEntry?.origin ?? "external";
+        if (origin !== "core" && disposeLazyPluginRuntime(pluginId)) {
+            disposedIds.push(pluginId);
         }
     }
     return disposedIds;
@@ -68,14 +77,14 @@ export function disposeLazyPluginRuntime(pluginId) {
     if (typeof pluginId !== "string" || pluginId.length === 0) {
         return false;
     }
-    const activeMounts = ACTIVE_PLUGIN_MOUNTS.get(pluginId);
-    const hadActiveMounts = Boolean(activeMounts && activeMounts.size > 0);
-    if (activeMounts) {
+    const mountEntry = ACTIVE_PLUGIN_MOUNTS.get(pluginId);
+    const hadActiveMounts = Boolean(mountEntry && mountEntry.mounts.size > 0);
+    if (mountEntry) {
         ACTIVE_PLUGIN_MOUNTS.delete(pluginId);
-        for (const disposeMount of [...activeMounts]) {
+        for (const disposeMount of [...mountEntry.mounts]) {
             invokeSafeCallback(disposeMount);
         }
-        activeMounts.clear();
+        mountEntry.mounts.clear();
     }
 
     const entry = LAZY_PLUGIN_RUNTIMES.get(pluginId);
@@ -134,29 +143,33 @@ export function getTrackedLazyPluginIds() {
 }
 
 /**
- * Registers an active mounted plugin view disposer under `pluginId` so disabling or reloading the
- * plugin synchronously aborts signals and detaches elements before `disposePluginRuntime()` runs.
+ * Registers an active mounted plugin view disposer under `pluginId` so disabling, reloading, or
+ * closing a vault synchronously aborts signals and detaches elements before `disposePluginRuntime()` runs.
  * @param {string} pluginId Verified plugin identifier.
  * @param {() => void} disposeMount Idempotent mount disposal callback.
+ * @param {string} [origin] Verified plugin provenance (`"core"` or `"external"`).
  * @returns {() => void} Unregister function invoked when the mount disposes normally.
  */
-export function registerLazyPluginMount(pluginId, disposeMount) {
+export function registerLazyPluginMount(pluginId, disposeMount, origin = "external") {
     if (typeof pluginId !== "string" || pluginId.length === 0 || typeof disposeMount !== "function") {
         return () => {};
     }
-    let mountSet = ACTIVE_PLUGIN_MOUNTS.get(pluginId);
-    if (!mountSet) {
-        mountSet = new Set();
-        ACTIVE_PLUGIN_MOUNTS.set(pluginId, mountSet);
+    const normalizedOrigin = origin === "core" ? "core" : "external";
+    let mountEntry = ACTIVE_PLUGIN_MOUNTS.get(pluginId);
+    if (!mountEntry) {
+        mountEntry = { mounts: new Set(), origin: normalizedOrigin };
+        ACTIVE_PLUGIN_MOUNTS.set(pluginId, mountEntry);
+    } else {
+        mountEntry.origin = normalizedOrigin;
     }
-    mountSet.add(disposeMount);
+    mountEntry.mounts.add(disposeMount);
     return () => {
         const current = ACTIVE_PLUGIN_MOUNTS.get(pluginId);
         if (!current) {
             return;
         }
-        current.delete(disposeMount);
-        if (current.size === 0) {
+        current.mounts.delete(disposeMount);
+        if (current.mounts.size === 0) {
             ACTIVE_PLUGIN_MOUNTS.delete(pluginId);
         }
     };

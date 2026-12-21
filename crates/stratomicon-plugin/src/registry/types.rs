@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use stratomicon_library::semver::SemVer;
+use stratomicon_library::{sha256_bytes, SHA256_DIGEST_BYTES};
 
 use crate::error::PluginError;
 use crate::manifest::types::{
@@ -15,7 +17,6 @@ use crate::manifest::types::{
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec, WasmMode,
 };
 use crate::package::directory::{PluginPackageFormat, PluginPackageSource};
-use crate::package::version::PluginVersion;
 use crate::security::{PluginStatus, RiskLevel, WasmSandboxLimits};
 use crate::sync_contract::SyncRuleSpec;
 use crate::wasm_runtime::{WasmEngine, WasmFileInput, WasmModuleCacheKey};
@@ -255,7 +256,7 @@ pub(crate) struct DiscoveredPlugin {
     /// Unified read-only directory or `.nomp` archive backend.
     pub(crate) package_source: PluginPackageSource,
     /// Parsed `SemVer` 2.0.0 version for precedence ranking.
-    pub(crate) version: PluginVersion,
+    pub(crate) version: SemVer,
 }
 
 /// Internal registry record pairing a validated manifest with provenance and package backend.
@@ -266,6 +267,8 @@ pub(crate) struct RegisteredPlugin {
     pub(crate) inline_vault_seeds: BTreeMap<String, String>,
     /// Optional in-memory WebAssembly bytes attached to an inline plugin registration.
     pub(crate) inline_wasm_bytes: Option<Vec<u8>>,
+    /// Precomputed SHA-256 digest of `inline_wasm_bytes`, computed once at registration.
+    pub(crate) inline_wasm_sha256: Option<[u8; SHA256_DIGEST_BYTES]>,
     /// Validated `plugin.nom` manifest.
     pub(crate) manifest: PluginManifest,
     /// Verified loader provenance (`core` or `external`).
@@ -279,7 +282,8 @@ pub(crate) struct RegisteredPlugin {
 }
 
 impl RegisteredPlugin {
-    /// Constructs a [`RegisteredPlugin`] and caches `.wasm` artifact availability once.
+    /// Constructs a [`RegisteredPlugin`], precomputes any inline WASM SHA-256, and caches
+    /// `.wasm` artifact availability once.
     #[must_use]
     pub(crate) fn new(
         manifest: PluginManifest,
@@ -288,6 +292,7 @@ impl RegisteredPlugin {
         package_sha256: Option<String>,
         inline_wasm_bytes: Option<Vec<u8>>,
     ) -> Self {
+        let inline_wasm_sha256 = inline_wasm_bytes.as_deref().map(sha256_bytes);
         let wasm_artifact_available = manifest.wasm.as_ref().is_some_and(|wasm_spec| {
             inline_wasm_bytes.is_some() || package_source.has_file(&wasm_spec.path)
         });
@@ -295,6 +300,7 @@ impl RegisteredPlugin {
             inline_rulesets: BTreeMap::new(),
             inline_vault_seeds: BTreeMap::new(),
             inline_wasm_bytes,
+            inline_wasm_sha256,
             manifest,
             origin,
             package_sha256,

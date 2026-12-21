@@ -11,7 +11,7 @@ use stratomicon_library::nom_base::model::{
 };
 
 use crate::arg_parser::{
-    bare_arg, extract_single_bare_word, parse_description_field, parse_named_field_block,
+    extract_single_bare_word, parse_description_field, parse_named_field_block,
     parse_wildcard_field_block, push_constraint_error, push_duplicate_field, push_meta_arg_error,
     single_arg_or_field_span, ErrorSink,
 };
@@ -26,7 +26,8 @@ use crate::model::{
     MAX_FIELDS_PER_RULE, MAX_SUB_BLOCK_REFS_PER_RULE,
 };
 use crate::primitives::{
-    is_reserved_directive, is_valid_lowercase_directive, is_validly_prefixed_directive, parse_int,
+    bare_word, is_reserved_directive, is_valid_lowercase_directive, is_validly_prefixed_directive,
+    parse_int,
 };
 
 /// Outcome of validating one token inside an `applies_to` or `parent` target list.
@@ -42,11 +43,12 @@ pub(super) fn parse_block_ref_field<'a>(
     field: &'a FieldNode,
     entity_id: &str,
     rule_id: &str,
+    encountered: &mut usize,
     refs: &mut Vec<BlockRefBound>,
     seen: &mut BTreeSet<&'a str>,
     sink: &mut ErrorSink,
 ) {
-    if refs.len() >= MAX_SUB_BLOCK_REFS_PER_RULE {
+    if *encountered >= MAX_SUB_BLOCK_REFS_PER_RULE {
         sink.push(CompileError::new(
             CompileErrorCode::LimitExceeded,
             field.location(),
@@ -56,6 +58,8 @@ pub(super) fn parse_block_ref_field<'a>(
         ));
         return;
     }
+    *encountered = encountered.saturating_add(1);
+
     let [directive_token, min_token, max_token] = field.arguments.as_slice() else {
         push_meta_arg_error(
             sink,
@@ -66,7 +70,8 @@ pub(super) fn parse_block_ref_field<'a>(
         );
         return;
     };
-    let Some(directive) = bare_arg(directive_token).filter(|raw| is_valid_lowercase_directive(raw))
+    let Some(directive) =
+        bare_word(directive_token).filter(|raw| is_valid_lowercase_directive(raw))
     else {
         push_meta_arg_error(
             sink,
@@ -78,8 +83,8 @@ pub(super) fn parse_block_ref_field<'a>(
         return;
     };
     let (Some(min_value), Some(max_value)) = (
-        bare_arg(min_token).and_then(parse_int),
-        bare_arg(max_token).and_then(parse_int),
+        bare_word(min_token).and_then(parse_int),
+        bare_word(max_token).and_then(parse_int),
     ) else {
         push_meta_arg_error(
             sink,
@@ -259,7 +264,7 @@ pub(super) fn parse_rule_child_sub_block<'a>(
 ) {
     match sub_block.directive.as_str() {
         "field" => {
-            if container.fields.len() >= MAX_FIELDS_PER_RULE {
+            if container.encountered_fields >= MAX_FIELDS_PER_RULE {
                 sink.push(CompileError::new(
                     CompileErrorCode::LimitExceeded,
                     sub_block.location(),
@@ -269,6 +274,7 @@ pub(super) fn parse_rule_child_sub_block<'a>(
                 ));
                 return;
             }
+            container.encountered_fields = container.encountered_fields.saturating_add(1);
             if let Some(field_rule) = parse_named_field_block(
                 sub_block,
                 entity_id,
@@ -328,6 +334,7 @@ pub(super) fn parse_sub_block_container_field<'a>(
             field,
             entity_id,
             rule_id,
+            &mut sub_container.encountered_refs,
             &mut sub_container.sub_block_refs,
             &mut sub_container.seen_refs,
             sink,
@@ -435,7 +442,7 @@ fn parse_one_target_selector_token<'a>(
     seen: &mut BTreeSet<&'a str>,
     sink: &mut ErrorSink,
 ) -> Option<ParsedTargetToken<'a>> {
-    let Some(raw) = bare_arg(token) else {
+    let Some(raw) = bare_word(token) else {
         push_meta_arg_error(
             sink,
             field.argument_location(index),
@@ -524,4 +531,130 @@ fn parse_rule_directive_field(
         }
     }
     Some(raw.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use stratomicon_library::nom_base::parser::parse_nom_base_str;
+
+    use crate::compiler::check_ruleset;
+    use crate::diagnostics::CompileErrorCode;
+    use crate::model::{
+        RulesetOrigin, MAX_FIELDS_PER_RULE, MAX_RULES_PER_RULESET, MAX_SUB_BLOCK_REFS_PER_RULE,
+    };
+
+    #[test]
+    fn exact_cap_boundaries_succeed_for_rules_fields_and_block_refs() {
+        let mut exact_allow_blocks = String::from(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule r1 2026-12-05T12:00:00Z {\n        directive doc\n        blocks closed\n",
+        );
+        for index in 0..MAX_SUB_BLOCK_REFS_PER_RULE {
+            let _ = writeln!(exact_allow_blocks, "        allow_block b{index} 0 1");
+        }
+        exact_allow_blocks.push_str("    }\n}\n");
+        let allow_ast = parse_nom_base_str(&exact_allow_blocks).expect("valid L1");
+        assert!(check_ruleset(&allow_ast, Some((RulesetOrigin::Core, "core"))).is_ok());
+
+        let mut exact_fields = String::from(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule r1 2026-12-05T12:00:00Z {\n        directive doc\n        blocks open\n",
+        );
+        for index in 0..MAX_FIELDS_PER_RULE {
+            let _ = write!(
+                exact_fields,
+                "        field f{index} {{\n            name k{index}\n            cardinality 0 1\n            arg 1 {{\n                type int\n            }}\n        }}\n"
+            );
+        }
+        exact_fields.push_str("    }\n}\n");
+        let fields_ast = parse_nom_base_str(&exact_fields).expect("valid L1");
+        assert!(check_ruleset(&fields_ast, Some((RulesetOrigin::Core, "core"))).is_ok());
+    }
+
+    #[test]
+    fn encountered_caps_cannot_be_bypassed_by_invalid_entries() {
+        // Case 1: MAX_SUB_BLOCK_REFS_PER_RULE on entity_rule allow_block with invalid entries.
+        let mut allow_blocks_source = String::from(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule r1 2026-12-05T12:00:00Z {\n        directive doc\n        blocks closed\n",
+        );
+        let _ = writeln!(allow_blocks_source, "        allow_block bad_bounds 5 1");
+        for index in 1..=MAX_SUB_BLOCK_REFS_PER_RULE {
+            let _ = writeln!(allow_blocks_source, "        allow_block b{index} 0 1");
+        }
+        allow_blocks_source.push_str("    }\n}\n");
+        let allow_blocks_ast = parse_nom_base_str(&allow_blocks_source).expect("valid L1");
+        let allow_errors = check_ruleset(&allow_blocks_ast, Some((RulesetOrigin::Core, "core")))
+            .expect_err(
+                "MAX_SUB_BLOCK_REFS_PER_RULE + 1 encountered allow_block entries must fail",
+            );
+        assert!(
+            allow_errors
+                .iter()
+                .any(|error| error.code == CompileErrorCode::LimitExceeded),
+            "invalid allow_block entries must count toward MAX_SUB_BLOCK_REFS_PER_RULE; got {allow_errors:?}"
+        );
+
+        // Case 2: MAX_SUB_BLOCK_REFS_PER_RULE on block_rule sub_block with invalid entries.
+        let mut sub_blocks_source = String::from(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    block_rule b1 2026-12-05T12:00:00Z {\n        directive item\n        applies_to *\n        sub_blocks closed\n",
+        );
+        let _ = writeln!(sub_blocks_source, "        sub_block bad_bounds 5 1");
+        for index in 1..=MAX_SUB_BLOCK_REFS_PER_RULE {
+            let _ = writeln!(sub_blocks_source, "        sub_block s{index} 0 1");
+        }
+        sub_blocks_source.push_str("    }\n}\n");
+        let sub_blocks_ast = parse_nom_base_str(&sub_blocks_source).expect("valid L1");
+        let sub_errors = check_ruleset(&sub_blocks_ast, Some((RulesetOrigin::Core, "core")))
+            .expect_err("MAX_SUB_BLOCK_REFS_PER_RULE + 1 encountered sub_block entries must fail");
+        assert!(
+            sub_errors
+                .iter()
+                .any(|error| error.code == CompileErrorCode::LimitExceeded),
+            "invalid sub_block entries must count toward MAX_SUB_BLOCK_REFS_PER_RULE; got {sub_errors:?}"
+        );
+
+        // Case 3: MAX_FIELDS_PER_RULE with an invalid field sub-block among encountered entries.
+        let mut fields_source = String::from(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n    entity_rule r1 2026-12-05T12:00:00Z {\n        directive doc\n        blocks open\n",
+        );
+        fields_source.push_str("        field f_bad {\n            name bad_field\n        }\n");
+        for index in 1..=MAX_FIELDS_PER_RULE {
+            let _ = write!(
+                fields_source,
+                "        field f{index} {{\n            name k{index}\n            cardinality 0 1\n            arg 1 {{\n                type int\n            }}\n        }}\n"
+            );
+        }
+        fields_source.push_str("    }\n}\n");
+        let fields_ast = parse_nom_base_str(&fields_source).expect("valid L1");
+        let field_errors = check_ruleset(&fields_ast, Some((RulesetOrigin::Core, "core")))
+            .expect_err("MAX_FIELDS_PER_RULE + 1 encountered field sub-blocks must fail");
+        assert!(
+            field_errors
+                .iter()
+                .any(|error| error.code == CompileErrorCode::LimitExceeded),
+            "invalid field sub-blocks must count toward MAX_FIELDS_PER_RULE; got {field_errors:?}"
+        );
+
+        // Case 4: Parity check with MAX_RULES_PER_RULESET when an earlier rule is invalid.
+        let mut rules_source = String::from(
+            "NOM 1.0.0\nruleset 1a2b3c4d5e 2026-12-05T12:00:00Z {\n    ruleset_spec 0.5.0\n    version 1.0.0\n    namespace core\n",
+        );
+        rules_source.push_str("    entity_rule r_bad 2026-12-05T12:00:00Z {\n    }\n");
+        for index in 1..=MAX_RULES_PER_RULESET {
+            let _ = write!(
+                rules_source,
+                "    entity_rule r{index} 2026-12-05T12:00:00Z {{\n        directive ent{index}\n        blocks open\n    }}\n"
+            );
+        }
+        rules_source.push_str("}\n");
+        let rules_ast = parse_nom_base_str(&rules_source).expect("valid L1");
+        let rule_errors = check_ruleset(&rules_ast, Some((RulesetOrigin::Core, "core")))
+            .expect_err("MAX_RULES_PER_RULESET + 1 encountered rules must fail");
+        assert!(
+            rule_errors
+                .iter()
+                .any(|error| error.code == CompileErrorCode::LimitExceeded),
+            "invalid rules must count toward MAX_RULES_PER_RULESET; got {rule_errors:?}"
+        );
+    }
 }

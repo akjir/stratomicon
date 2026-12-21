@@ -60,11 +60,13 @@ export function renderCodeBlockView(host, pluginContext) {
         return;
     }
     if (nom.isEditing && !nom.readOnly) {
+        nom.onRegisterCardChrome?.("default");
         const { bodyTextarea, wrapper } = buildCodeBlockEditor(documentObject, block, nom);
         host.replaceChildren(wrapper);
         autoSizeTextarea(bodyTextarea);
         return;
     }
+    nom.onRegisterCardChrome?.("framed");
     host.replaceChildren(
         buildCodeBlockResting(documentObject, block, nom, hostState, renderGeneration)
     );
@@ -126,11 +128,12 @@ function buildBodyFieldGroup(documentObject, block, nom) {
     bodyTextarea.addEventListener("input", () => {
         const validation = validateNomStringControl(bodyTextarea.value);
         applyControlValidationState(bodyTextarea, errorCaption, validation);
-        setBlockDirectField(block, "body", [{ kind: "quoted", value: bodyTextarea.value }]);
         autoSizeTextarea(bodyTextarea);
-        if (validation.ok) {
-            nom.onDirtyChange?.();
+        if (!validation.ok) {
+            return;
         }
+        setBlockDirectField(block, "body", [{ kind: "quoted", value: bodyTextarea.value }]);
+        nom.onDirtyChange?.();
     });
     attachInlineKeyHandlers(bodyTextarea, true, nom);
     group.append(bodyTextarea, errorCaption);
@@ -520,12 +523,13 @@ function updateLanguageField(block, languageInput, errorCaption, nom) {
     const trimmed = languageInput.value.trim();
     const validation = validateNomStringControl(trimmed, MAX_CODE_LANGUAGE_SCALARS);
     applyControlValidationState(languageInput, errorCaption, validation);
+    if (!validation.ok) {
+        return;
+    }
     if (trimmed.length === 0) {
         removeBlockDirectField(block, "language");
     } else {
         setBlockDirectField(block, "language", [{ kind: "quoted", value: trimmed }]);
     }
-    if (validation.ok) {
-        nom.onDirtyChange?.();
-    }
+    nom.onDirtyChange?.();
 }

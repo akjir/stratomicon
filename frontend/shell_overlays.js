@@ -20,8 +20,8 @@ export function createShellOverlayController(options) {
     const documentObject = options.documentObject;
     const globalObject = options.globalObject ?? globalThis;
 
-    /** @type {Set<{ close: () => void, ownerPluginId: string | null }>} */
-    const activeModals = new Set();
+    /** @type {Array<{ close: () => void, ownerPluginId: string | null }>} */
+    const activeModals = [];
     /** @type {{ close: () => void, ownerPluginId: string | null } | null} */
     let activePopover = null;
 
@@ -63,7 +63,10 @@ export function createShellOverlayController(options) {
             closed = true;
             backdrop.removeEventListener("mousedown", handleBackdropMouseDown);
             documentObject.removeEventListener("keydown", handleKeyDown, true);
-            activeModals.delete(record);
+            const modalIndex = activeModals.indexOf(record);
+            if (modalIndex !== -1) {
+                activeModals.splice(modalIndex, 1);
+            }
             if (backdrop.parentNode) {
                 backdrop.parentNode.removeChild(backdrop);
             }
@@ -81,13 +84,20 @@ export function createShellOverlayController(options) {
             if (event.key !== "Escape") {
                 return;
             }
+            if (activePopover !== null) {
+                return;
+            }
+            if (activeModals[activeModals.length - 1] !== record) {
+                return;
+            }
             event.preventDefault();
             event.stopPropagation();
+            event.stopImmediatePropagation?.();
             close();
         };
 
         const record = { close, ownerPluginId };
-        activeModals.add(record);
+        activeModals.push(record);
         backdrop.addEventListener("mousedown", handleBackdropMouseDown);
         documentObject.addEventListener("keydown", handleKeyDown, true);
         return close;
@@ -168,33 +178,11 @@ export function createShellOverlayController(options) {
         });
 
     const showDialog = (spec, ownerPluginId = null) => {
-        const widthToken =
-            spec?.width === "sm" || spec?.width === "lg" ? spec.width : "md";
-        const dialog = documentObject.createElement("div");
-        dialog.className = `shell-dialog shell-dialog-${widthToken}`;
-
-        const header = documentObject.createElement("div");
-        header.className = "shell-dialog-header";
-        const heading = documentObject.createElement("h3");
-        heading.className = "shell-dialog-title";
-        heading.textContent = String(spec?.title ?? "");
-        const hint = documentObject.createElement("span");
-        hint.className = "shell-dialog-hint";
-        hint.textContent = "Escape closes";
-        header.append(heading, hint);
-
-        const bodyHost = documentObject.createElement("div");
-        bodyHost.className = "shell-dialog-body";
-        dialog.append(header, bodyHost);
-
-        let bodyCleanup = null;
-        if (typeof spec?.body === "function") {
-            const returned = spec.body(bodyHost);
-            bodyCleanup = typeof returned === "function" ? returned : null;
-        } else if (typeof spec?.body === "string") {
-            bodyHost.textContent = spec.body;
-        }
-
+        const { bodyCleanup: initialCleanup, dialog } = buildCustomDialogElement(
+            documentObject,
+            spec
+        );
+        let bodyCleanup = initialCleanup;
         const runBodyCleanup = () => {
             if (typeof bodyCleanup === "function") {
                 const cleanup = bodyCleanup;
@@ -236,6 +224,7 @@ export function createShellOverlayController(options) {
             if (event.key === "Escape") {
                 event.preventDefault();
                 event.stopPropagation();
+                event.stopImmediatePropagation?.();
                 close();
             }
         };
@@ -262,6 +251,14 @@ export function createShellOverlayController(options) {
 
         const returned = spec.mount(popover, close);
         mountCleanup = typeof returned === "function" ? returned : null;
+        if (closed) {
+            if (typeof mountCleanup === "function") {
+                const cleanup = mountCleanup;
+                mountCleanup = null;
+                cleanup();
+            }
+            return { close };
+        }
         if (documentObject.body) {
             documentObject.body.appendChild(popover);
         }
@@ -286,10 +283,10 @@ export function createShellOverlayController(options) {
             for (const modal of [...activeModals]) {
                 modal.close();
             }
-            activeModals.clear();
+            activeModals.length = 0;
         },
         isModalOpen() {
-            return activeModals.size > 0;
+            return activeModals.length > 0;
         },
         isPopoverOpen() {
             return activePopover !== null;
@@ -339,6 +336,41 @@ function buildConfirmDialogElement(documentObject, spec) {
     actions.append(cancelButton, confirmButton);
     dialog.append(title, message, actions);
     return { cancelButton, confirmButton, dialog };
+}
+
+/**
+ * Builds the safe-DOM custom dialog container, mounting its optional body callback or string.
+ * @param {Document} documentObject DOM document factory.
+ * @param {ShellDialogSpec} spec Custom dialog specification.
+ * @returns {{ bodyCleanup: (() => void) | null, dialog: HTMLDivElement }}
+ */
+function buildCustomDialogElement(documentObject, spec) {
+    const widthToken = spec?.width === "sm" || spec?.width === "lg" ? spec.width : "md";
+    const dialog = documentObject.createElement("div");
+    dialog.className = `shell-dialog shell-dialog-${widthToken}`;
+
+    const header = documentObject.createElement("div");
+    header.className = "shell-dialog-header";
+    const heading = documentObject.createElement("h3");
+    heading.className = "shell-dialog-title";
+    heading.textContent = String(spec?.title ?? "");
+    const hint = documentObject.createElement("span");
+    hint.className = "shell-dialog-hint";
+    hint.textContent = "Escape closes";
+    header.append(heading, hint);
+
+    const bodyHost = documentObject.createElement("div");
+    bodyHost.className = "shell-dialog-body";
+    dialog.append(header, bodyHost);
+
+    let bodyCleanup = null;
+    if (typeof spec?.body === "function") {
+        const returned = spec.body(bodyHost);
+        bodyCleanup = typeof returned === "function" ? returned : null;
+    } else if (typeof spec?.body === "string") {
+        bodyHost.textContent = spec.body;
+    }
+    return { bodyCleanup, dialog };
 }
 
 /**

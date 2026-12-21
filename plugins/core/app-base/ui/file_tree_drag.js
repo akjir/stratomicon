@@ -5,6 +5,11 @@
  * Pointer-based drag-and-drop controller and geometry hit-tester for moving files onto folders in the sidepanel.
  */
 
+import {
+    applyEdgeAutoScroll,
+    capturePointerSafely,
+    releasePointerCaptureSafely,
+} from "./pointer_drag_utils.js";
 import { parentFolderPath } from "./workspace_model.js";
 
 const AUTO_SCROLL_EDGE_PX = 40;
@@ -139,7 +144,7 @@ export function createFileTreeDragController(options) {
         if (activeSession === null || !Number.isFinite(pointerX) || !Number.isFinite(pointerY)) {
             return;
         }
-        applyEdgeAutoScroll(scrollContainer, pointerY);
+        applyEdgeAutoScroll(scrollContainer, pointerY, AUTO_SCROLL_EDGE_PX, AUTO_SCROLL_STEP_PX);
         positionDragGhost(activeSession.ghostElement, pointerX, pointerY);
 
         const rootElement = scrollContainer ?? treeContainer;
@@ -381,61 +386,6 @@ export function resolveFileDropTarget(
 }
 
 /**
- * Scrolls `scrollContainer` slightly when dragging near its top or bottom viewport edge.
- * @param {HTMLElement | null} scrollContainer Scrollable file-tree container.
- * @param {number} pointerY Active pointer viewport Y coordinate.
- */
-function applyEdgeAutoScroll(scrollContainer, pointerY) {
-    if (
-        scrollContainer === null ||
-        typeof scrollContainer.getBoundingClientRect !== "function" ||
-        !Number.isFinite(scrollContainer.scrollTop)
-    ) {
-        return;
-    }
-    const bounds = scrollContainer.getBoundingClientRect();
-    if (!Number.isFinite(bounds?.top) || !Number.isFinite(bounds?.bottom)) {
-        return;
-    }
-    if (pointerY < bounds.top + AUTO_SCROLL_EDGE_PX) {
-        scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - AUTO_SCROLL_STEP_PX);
-    } else if (pointerY > bounds.bottom - AUTO_SCROLL_EDGE_PX) {
-        const maxScrollTop =
-            Number.isFinite(scrollContainer.scrollHeight) &&
-            Number.isFinite(scrollContainer.clientHeight)
-                ? Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight)
-                : Number.POSITIVE_INFINITY;
-        scrollContainer.scrollTop = Math.min(
-            maxScrollTop,
-            scrollContainer.scrollTop + AUTO_SCROLL_STEP_PX
-        );
-    }
-}
-
-/**
- * Captures the active pointer on `targetElement` when supported by the runtime.
- * @param {HTMLElement | null} targetElement Element receiving `pointerdown`.
- * @param {number | null} pointerId Active pointer identifier.
- * @returns {boolean}
- */
-function capturePointerSafely(targetElement, pointerId) {
-    if (
-        targetElement === null ||
-        pointerId === null ||
-        typeof targetElement.setPointerCapture !== "function"
-    ) {
-        return false;
-    }
-    try {
-        targetElement.setPointerCapture(pointerId);
-        return true;
-    } catch {
-        // Synthetic or detached elements may reject pointer capture; document listeners remain active.
-        return false;
-    }
-}
-
-/**
  * Collects bounding-rect metrics for every rendered folder group inside `treeContainer`.
  * @param {HTMLElement | null} treeContainer File-tree root container.
  * @returns {Array<FolderDropRectMetric>}
@@ -572,24 +522,4 @@ function readBoundingRect(element) {
         right: rect.right,
         top: rect.top,
     };
-}
-
-/**
- * Releases a previously captured pointer safely on drag completion or cancellation.
- * @param {HTMLElement | null} targetElement Element holding pointer capture.
- * @param {number | null} pointerId Active pointer identifier.
- */
-function releasePointerCaptureSafely(targetElement, pointerId) {
-    if (
-        targetElement === null ||
-        pointerId === null ||
-        typeof targetElement.releasePointerCapture !== "function"
-    ) {
-        return;
-    }
-    try {
-        targetElement.releasePointerCapture(pointerId);
-    } catch {
-        // Ignore if pointer capture was already released by the browser.
-    }
 }

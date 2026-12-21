@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,13 +16,15 @@ use stratomicon_protocol::ConfigScopeDto;
 use crate::error::ServerError;
 use crate::state::{run_blocking, ServerState};
 
+use super::middleware::{self, BoundedJson};
+
 /// Request wrapper for `POST /api/logs/event`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LogEventBody {
     event: String,
     #[serde(default)]
-    fields: BTreeMap<String, String>,
+    fields: Option<BTreeMap<String, String>>,
     level: String,
     message: Option<String>,
     subsystem: String,
@@ -70,7 +71,7 @@ struct PluginIdOnlyBody {
 struct PluginLogEventBody {
     event: String,
     #[serde(default)]
-    fields: BTreeMap<String, String>,
+    fields: Option<BTreeMap<String, String>>,
     level: String,
     message: Option<String>,
     plugin_id: String,
@@ -127,36 +128,36 @@ pub(super) fn router() -> Router<ServerState> {
 /// Handles `POST /api/logs/clear`.
 async fn handle_clear_logs(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let snapshot = run_blocking(move || Ok(state.core().clear_logs()?)).await?;
-    super::log_debug("core", "Handled POST /api/logs/clear.");
+    middleware::log_debug("core", "Handled POST /api/logs/clear.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `GET /api/config`.
 async fn handle_get_config(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let snapshot = run_blocking(move || Ok(state.core().get_config()?)).await?;
-    super::log_debug("transport", "Handled GET /api/config.");
+    middleware::log_debug("transport", "Handled GET /api/config.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `GET /api/logs`.
 async fn handle_get_logs(State(state): State<ServerState>) -> Result<Response, ServerError> {
     let snapshot = run_blocking(move || Ok(state.core().get_logs()?)).await?;
-    super::log_debug("core", "Handled GET /api/logs.");
+    middleware::log_debug("core", "Handled GET /api/logs.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `POST /api/logs/event`.
 async fn handle_log_event(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<LogEventBody>,
 ) -> Result<Response, ServerError> {
-    let payload: LogEventBody = super::parse_json_body(&body)?;
+    let fields = payload.fields.unwrap_or_default();
     let response = run_blocking(move || {
         Ok(state.core().log_event(
             &payload.level,
             &payload.subsystem,
             &payload.event,
-            &payload.fields,
+            &fields,
             payload.message.as_deref(),
         )?)
     })
@@ -167,9 +168,8 @@ async fn handle_log_event(
 /// Handles `POST /api/plugins/logs/clear`.
 async fn handle_plugin_clear_logs(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginIdOnlyBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginIdOnlyBody = super::parse_json_body(&body)?;
     let snapshot =
         run_blocking(move || Ok(state.core().plugin_clear_logs(&payload.plugin_id)?)).await?;
     Ok(Json(snapshot).into_response())
@@ -178,9 +178,8 @@ async fn handle_plugin_clear_logs(
 /// Handles `POST /api/plugins/config/get`.
 async fn handle_plugin_get_config(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginConfigGetBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginConfigGetBody = super::parse_json_body(&body)?;
     let value = run_blocking(move || {
         Ok(state.core().plugin_get_config(
             &payload.plugin_id,
@@ -189,16 +188,15 @@ async fn handle_plugin_get_config(
         )?)
     })
     .await?;
-    super::log_debug("plugin", "Handled POST /api/plugins/config/get.");
+    middleware::log_debug("plugin", "Handled POST /api/plugins/config/get.");
     Ok(Json(value).into_response())
 }
 
 /// Handles `POST /api/plugins/logs/get`.
 async fn handle_plugin_get_logs(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginIdOnlyBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginIdOnlyBody = super::parse_json_body(&body)?;
     let snapshot =
         run_blocking(move || Ok(state.core().plugin_get_logs(&payload.plugin_id)?)).await?;
     Ok(Json(snapshot).into_response())
@@ -207,15 +205,15 @@ async fn handle_plugin_get_logs(
 /// Handles `POST /api/plugins/logs/emit`.
 async fn handle_plugin_log_event(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginLogEventBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginLogEventBody = super::parse_json_body(&body)?;
+    let fields = payload.fields.unwrap_or_default();
     let response = run_blocking(move || {
         Ok(state.core().plugin_log_event(
             &payload.plugin_id,
             &payload.level,
             &payload.event,
-            &payload.fields,
+            &fields,
             payload.message.as_deref(),
         )?)
     })
@@ -226,9 +224,11 @@ async fn handle_plugin_log_event(
 /// Handles `POST /api/plugins/config/remove`.
 async fn handle_plugin_remove_config_option(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginConfigRemoveBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginConfigRemoveBody = super::parse_json_body(&body)?;
+    if let Some(scope) = payload.scope.as_ref() {
+        state.ensure_config_option_mutation_allowed(scope, &payload.key)?;
+    }
     let section = run_blocking(move || {
         Ok(state.core().plugin_remove_config_option(
             &payload.plugin_id,
@@ -237,16 +237,18 @@ async fn handle_plugin_remove_config_option(
         )?)
     })
     .await?;
-    super::log_debug("plugin", "Handled POST /api/plugins/config/remove.");
+    middleware::log_debug("plugin", "Handled POST /api/plugins/config/remove.");
     Ok(Json(section).into_response())
 }
 
 /// Handles `POST /api/plugins/config/set`.
 async fn handle_plugin_set_config_option(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<PluginConfigSetBody>,
 ) -> Result<Response, ServerError> {
-    let payload: PluginConfigSetBody = super::parse_json_body(&body)?;
+    if let Some(scope) = payload.scope.as_ref() {
+        state.ensure_config_option_mutation_allowed(scope, &payload.key)?;
+    }
     let section = run_blocking(move || {
         Ok(state.core().plugin_set_config_option(
             &payload.plugin_id,
@@ -256,50 +258,48 @@ async fn handle_plugin_set_config_option(
         )?)
     })
     .await?;
-    super::log_debug("plugin", "Handled POST /api/plugins/config/set.");
+    middleware::log_debug("plugin", "Handled POST /api/plugins/config/set.");
     Ok(Json(section).into_response())
 }
 
 /// Handles `POST /api/config/remove`.
 async fn handle_remove_config_option(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<RemoveConfigBody>,
 ) -> Result<Response, ServerError> {
-    let payload: RemoveConfigBody = super::parse_json_body(&body)?;
+    state.ensure_config_option_mutation_allowed(&payload.scope, &payload.key)?;
     let snapshot = run_blocking(move || {
         Ok(state
             .core()
             .remove_config_option(payload.scope, &payload.key)?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/config/remove.");
+    middleware::log_debug("transport", "Handled POST /api/config/remove.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `POST /api/config/save-raw`.
 async fn handle_save_raw_config(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<SaveRawConfigBody>,
 ) -> Result<Response, ServerError> {
-    let payload: SaveRawConfigBody = super::parse_json_body(&body)?;
-    let snapshot =
-        run_blocking(move || Ok(state.core().save_raw_config_nom(&payload.raw_source)?)).await?;
-    super::log_debug("transport", "Handled POST /api/config/save-raw.");
+    let snapshot = run_blocking(move || state.save_raw_config_nom(&payload.raw_source)).await?;
+    middleware::log_debug("transport", "Handled POST /api/config/save-raw.");
     Ok(Json(snapshot).into_response())
 }
 
 /// Handles `POST /api/config/set`.
 async fn handle_set_config_option(
     State(state): State<ServerState>,
-    body: Bytes,
+    BoundedJson(payload): BoundedJson<SetConfigBody>,
 ) -> Result<Response, ServerError> {
-    let payload: SetConfigBody = super::parse_json_body(&body)?;
+    state.ensure_config_option_mutation_allowed(&payload.scope, &payload.key)?;
     let snapshot = run_blocking(move || {
         Ok(state
             .core()
             .set_config_option(payload.scope, &payload.key, &payload.value)?)
     })
     .await?;
-    super::log_debug("transport", "Handled POST /api/config/set.");
+    middleware::log_debug("transport", "Handled POST /api/config/set.");
     Ok(Json(snapshot).into_response())
 }

@@ -3,7 +3,7 @@
 
 /**
  * Safe-DOM File handling settings view mapping known non-`.nom` extensions to active plugins,
- * external OS launch, or built-in fallback.
+ * external OS launch, or built-in fallback while preserving search focus across re-renders.
  */
 
 import { createShellIcon } from "./shell_icons.js";
@@ -11,6 +11,85 @@ import { createShellIcon } from "./shell_icons.js";
 const HANDLER_EXTERNAL = "external";
 const HANDLER_NONE = "none";
 const HANDLER_SELECT_SELECTOR = '[data-action="select-file-handler"]';
+const MOUNT_STATE_BY_CONTAINER = new WeakMap();
+
+/**
+ * Creates the Settings File handling pane controller with transport mutations and disposal guards.
+ * @param {{ elements: Record<string, any>, formatError: (error: unknown) => string, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onNotify: (message: string, tone?: string) => void, state: Record<string, any> }} context Pane dependencies.
+ * @returns {{ refreshFileHandlers: () => Promise<Array<FileHandlerPreference>>, renderFileHandlers: () => void }}
+ */
+export function createSettingsFileHandlingController(context) {
+    const { elements, formatError, onFileHandlersChanged, onNotify, state } = context;
+
+    const renderFileHandlers = () => {
+        if (state.disposed || !elements.fileHandlingListContainer) {
+            return;
+        }
+        renderFileHandlingOverview(elements.fileHandlingListContainer, state.fileHandlers, {
+            onSearchChange: (query) => {
+                state.fileHandlingSearchQuery = query;
+            },
+            onSelectHandler: (extension, nextHandler) => {
+                void handleSelectFileHandler(extension, nextHandler);
+            },
+            searchQuery: state.fileHandlingSearchQuery,
+        });
+    };
+
+    const refreshFileHandlers = async () => {
+        if (
+            state.disposed ||
+            !state.transport ||
+            typeof state.transport.listFileHandlers !== "function"
+        ) {
+            return state.fileHandlers;
+        }
+        try {
+            const nextHandlers = await state.transport.listFileHandlers();
+            if (state.disposed) {
+                return state.fileHandlers;
+            }
+            state.fileHandlers = nextHandlers;
+            renderFileHandlers();
+        } catch (error) {
+            if (!state.disposed) {
+                onNotify(formatError(error), "error");
+            }
+        }
+        return state.fileHandlers;
+    };
+
+    const handleSelectFileHandler = async (extension, nextHandler) => {
+        if (
+            state.disposed ||
+            !state.transport ||
+            typeof state.transport.setFileHandler !== "function"
+        ) {
+            return;
+        }
+        try {
+            const nextHandlers = await state.transport.setFileHandler(extension, nextHandler);
+            if (state.disposed) {
+                return;
+            }
+            state.fileHandlers = nextHandlers;
+            renderFileHandlers();
+            onFileHandlersChanged?.(state.fileHandlers);
+            onNotify(
+                formatFileHandlerSelectionNotice(extension, nextHandler, state.fileHandlers),
+                "info"
+            );
+        } catch (error) {
+            if (state.disposed) {
+                return;
+            }
+            onNotify(formatError(error), "error");
+            await refreshFileHandlers();
+        }
+    };
+
+    return { refreshFileHandlers, renderFileHandlers };
+}
 
 /**
  * Renders the local File handling settings view with extension search and per-extension dropdowns.
@@ -20,9 +99,24 @@ const HANDLER_SELECT_SELECTOR = '[data-action="select-file-handler"]';
  */
 export function renderFileHandlingOverview(container, entries, options = {}) {
     const documentObject = container.ownerDocument;
-    const fragment = documentObject.createDocumentFragment();
     const sortedEntries = sortFileHandlingEntries(Array.isArray(entries) ? entries : []);
-    let currentQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
+    const existing = MOUNT_STATE_BY_CONTAINER.get(container) ?? null;
+
+    if (existing !== null && existing.panel.parentNode === container) {
+        existing.currentEntries = sortedEntries;
+        existing.currentOptions = options;
+        if (documentObject.activeElement === existing.searchInput) {
+            existing.currentQuery = String(existing.searchInput.value ?? "");
+        } else {
+            existing.currentQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
+            existing.searchInput.value = existing.currentQuery;
+        }
+        renderFileHandlingRows(existing.rowList, existing.currentEntries, existing.currentQuery);
+        return;
+    }
+
+    const fragment = documentObject.createDocumentFragment();
+    const initialQuery = typeof options.searchQuery === "string" ? options.searchQuery : "";
 
     const intro = documentObject.createElement("p");
     intro.className = "muted-note file-handling-intro";
@@ -42,7 +136,7 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     const searchInput = documentObject.createElement("input");
     searchInput.type = "search";
     searchInput.className = "file-handling-search-input";
-    searchInput.value = currentQuery;
+    searchInput.value = initialQuery;
     searchInput.setAttribute("placeholder", "Search file extensions...");
     searchInput.setAttribute("aria-label", "Search file extensions");
     searchInput.setAttribute("data-action", "search-file-handlers");
@@ -53,6 +147,15 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     rowList.className = "file-handling-row-list";
     panel.appendChild(rowList);
 
+    const mountState = {
+        currentEntries: sortedEntries,
+        currentOptions: options,
+        currentQuery: initialQuery,
+        panel,
+        rowList,
+        searchInput,
+    };
+
     rowList.addEventListener("change", (event) => {
         const targetElement = /** @type {HTMLElement | null} */ (event.target);
         const selectElement = /** @type {HTMLSelectElement | null} */ (
@@ -62,27 +165,29 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
             return;
         }
         const extension = selectElement.getAttribute("data-extension");
+        const onSelectHandler = mountState.currentOptions?.onSelectHandler;
         if (
             typeof extension === "string" &&
             extension.length > 0 &&
-            typeof options.onSelectHandler === "function"
+            typeof onSelectHandler === "function"
         ) {
-            options.onSelectHandler(extension, String(selectElement.value ?? HANDLER_NONE));
+            onSelectHandler(extension, String(selectElement.value ?? HANDLER_NONE));
         }
     });
-
-    renderFileHandlingRows(rowList, sortedEntries, currentQuery);
 
     searchInput.addEventListener("input", () => {
-        currentQuery = String(searchInput.value ?? "");
-        if (typeof options.onSearchChange === "function") {
-            options.onSearchChange(currentQuery);
+        mountState.currentQuery = String(searchInput.value ?? "");
+        const onSearchChange = mountState.currentOptions?.onSearchChange;
+        if (typeof onSearchChange === "function") {
+            onSearchChange(mountState.currentQuery);
         }
-        renderFileHandlingRows(rowList, sortedEntries, currentQuery);
+        renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
     });
 
+    renderFileHandlingRows(rowList, mountState.currentEntries, mountState.currentQuery);
     fragment.appendChild(panel);
     container.replaceChildren(fragment);
+    MOUNT_STATE_BY_CONTAINER.set(container, mountState);
 }
 
 /**
@@ -155,6 +260,29 @@ function buildFileHandlingRow(documentObject, entry) {
 
     row.appendChild(selectElement);
     return row;
+}
+
+/**
+ * Formats a concise Sentence-case notice after updating a file extension handler.
+ * @param {string} extension Normalized lowercase extension.
+ * @param {string} nextHandler Selected handler value.
+ * @param {Array<FileHandlerPreference>} entries Refreshed preference entries.
+ * @returns {string}
+ */
+function formatFileHandlerSelectionNotice(extension, nextHandler, entries) {
+    if (nextHandler === HANDLER_EXTERNAL) {
+        return `Set ${extension} files to open externally.`;
+    }
+    if (nextHandler === HANDLER_NONE) {
+        return `Set ${extension} files to use built-in fallback.`;
+    }
+    const matchingEntry = entries.find((entry) => entry.extension === extension) ?? null;
+    const pluginOption =
+        matchingEntry?.availablePlugins?.find((option) => option.handlerId === nextHandler) ?? null;
+    if (pluginOption) {
+        return `Set ${extension} files to open with ${pluginOption.pluginName || pluginOption.pluginId}.`;
+    }
+    return `Updated file handler for ${extension}.`;
 }
 
 /**

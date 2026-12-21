@@ -103,7 +103,11 @@ export function createOverlayService(options) {
         documentObject.addEventListener(
             "keydown",
             (event) => {
-                if (event.key !== "Escape" || !isTopMostModal(activeModalClosers, close)) {
+                if (
+                    event.key !== "Escape" ||
+                    activePopoverClose !== null ||
+                    !isTopMostModal(activeModalClosers, close)
+                ) {
                     return;
                 }
                 event.preventDefault();
@@ -550,6 +554,7 @@ function openLocalPopover(
             if (event.key === "Escape") {
                 event.preventDefault();
                 event.stopPropagation();
+                event.stopImmediatePropagation?.();
                 close();
             }
         },

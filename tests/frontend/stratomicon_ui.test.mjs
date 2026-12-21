@@ -100,6 +100,10 @@ import {
     tokenVar,
 } from "../../frontend/stratomicon-ui/theme_helpers.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
+import {
+    EXPECTED_SHELL_STYLESHEETS,
+    extractLinkedShellStylesheets,
+} from "./helpers/shell_styles.mjs";
 
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
 const STRATOMICON_UI_CSS_URL = new URL(
@@ -145,12 +149,22 @@ test("STRATOMICON_UI exports a deeply frozen 8-namespace API and stratomicon-ui.
     assert.equal(freshApi.version, STRATOMICON_UI_VERSION);
 
     const html = readFileSync(INDEX_HTML_URL, "utf8");
-    const stylesIndex = html.indexOf('<link rel="stylesheet" href="styles.css">');
+    const linkedShellSheets = extractLinkedShellStylesheets(html);
+    assert.deepEqual(
+        linkedShellSheets,
+        [...EXPECTED_SHELL_STYLESHEETS],
+        "index.html must load ordered frontend/styles/*.css sheets"
+    );
+    const lastShellHref = linkedShellSheets[linkedShellSheets.length - 1];
+    const lastShellIndex = html.indexOf(`<link rel="stylesheet" href="${lastShellHref}">`);
     const uiCssIndex = html.indexOf(
         '<link rel="stylesheet" href="stratomicon-ui/stratomicon-ui.css">'
     );
-    assert.ok(stylesIndex >= 0, "index.html must load styles.css");
-    assert.ok(uiCssIndex > stylesIndex, "index.html must load stratomicon-ui.css after styles.css");
+    assert.ok(lastShellIndex >= 0, "index.html must load shell stylesheets");
+    assert.ok(
+        uiCssIndex > lastShellIndex,
+        "index.html must load stratomicon-ui.css after frontend/styles/*.css"
+    );
 
     const uiCss = readFileSync(STRATOMICON_UI_CSS_URL, "utf8");
     for (const selector of [
@@ -1365,4 +1379,354 @@ test("shortcut_manager respects IME, active/suspended guards, editable targets, 
     controller.abort();
     doc.dispatchEvent({ key: "F2", type: "keydown" });
     assert.deepEqual(triggered, ["allowed_in_input", "blocked_in_input"]);
+});
+
+test("regression: components and shortcut_manager omit signal when null or undefined on real EventTarget", () => {
+    const realTarget = new EventTarget();
+    const shortcutHits = [];
+    const manager = createShortcutManager({
+        bindings: [{ action: () => shortcutHits.push("hit"), combo: "F2" }],
+    });
+
+    assert.doesNotThrow(() => manager.attach(/** @type {any} */ (realTarget), null));
+    assert.doesNotThrow(() => manager.attach(/** @type {any} */ (realTarget), undefined));
+    const keyEvent = Object.assign(new Event("keydown"), {
+        altKey: false,
+        ctrlKey: false,
+        isComposing: false,
+        key: "F2",
+        metaKey: false,
+        shiftKey: false,
+    });
+    realTarget.dispatchEvent(keyEvent);
+    assert.deepEqual(shortcutHits, ["hit"]);
+
+    const baseDoc = createMockDocument();
+    const strictDoc = Object.create(baseDoc);
+    strictDoc.createElement = (tagName) => {
+        const element = baseDoc.createElement(tagName);
+        const nativeTarget = new EventTarget();
+        const observedOptionArgs = [];
+        element.observedOptionArgs = observedOptionArgs;
+        element.addEventListener = (type, listener, options) => {
+            observedOptionArgs.push(options);
+            nativeTarget.addEventListener(type, listener, options);
+        };
+        element.dispatchNative = (type) => nativeTarget.dispatchEvent(new Event(type));
+        return element;
+    };
+
+    let buttonClicks = 0;
+    const button = createButton(strictDoc, {
+        label: "Save",
+        onClick: () => {
+            buttonClicks += 1;
+        },
+        signal: /** @type {any} */ (null),
+    });
+    button.dispatchNative("click");
+    assert.equal(buttonClicks, 1);
+    assert.equal(button.observedOptionArgs[0], undefined);
+
+    let iconClicks = 0;
+    const iconButton = createIconButton(strictDoc, {
+        ariaLabel: "Close",
+        onClick: () => {
+            iconClicks += 1;
+        },
+        signal: /** @type {any} */ (null),
+    });
+    iconButton.dispatchNative("click");
+    assert.equal(iconClicks, 1);
+    assert.equal(iconButton.observedOptionArgs[0], undefined);
+
+    const inputEvents = [];
+    const input = createInput(strictDoc, {
+        onChange: (value) => inputEvents.push(`change:${value}`),
+        onInput: (value) => inputEvents.push(`input:${value}`),
+        signal: /** @type {any} */ (null),
+        value: "hello",
+    });
+    input.dispatchNative("input");
+    input.dispatchNative("change");
+    assert.deepEqual(inputEvents, ["input:hello", "change:hello"]);
+
+    let rowClicks = 0;
+    const row = createListRow(strictDoc, {
+        onClick: () => {
+            rowClicks += 1;
+        },
+        signal: /** @type {any} */ (null),
+        title: "Row",
+    });
+    row.dispatchNative("click");
+    assert.equal(rowClicks, 1);
+
+    let selectValue = "";
+    const select = createSelect(strictDoc, {
+        onChange: (value) => {
+            selectValue = value;
+        },
+        options: [{ label: "A", value: "a" }],
+        signal: /** @type {any} */ (null),
+        value: "a",
+    });
+    select.dispatchNative("change");
+    assert.equal(selectValue, "a");
+
+    let textareaValue = "";
+    const textarea = createTextarea(strictDoc, {
+        onInput: (value) => {
+            textareaValue = value;
+        },
+        signal: /** @type {any} */ (null),
+        value: "body",
+    });
+    textarea.dispatchNative("input");
+    assert.equal(textareaValue, "body");
+
+    const toggleValues = [];
+    const toggle = createToggle(strictDoc, {
+        label: "Sync",
+        onChange: (checked) => toggleValues.push(checked),
+        signal: /** @type {any} */ (null),
+    });
+    toggle.button.dispatchNative("click");
+    assert.deepEqual(toggleValues, [true]);
+
+    const abortController = new AbortController();
+    let abortedClicks = 0;
+    const abortableButton = createButton(strictDoc, {
+        label: "Abortable",
+        onClick: () => {
+            abortedClicks += 1;
+        },
+        signal: abortController.signal,
+    });
+    abortableButton.dispatchNative("click");
+    abortController.abort();
+    abortableButton.dispatchNative("click");
+    assert.equal(abortedClicks, 1);
+});
+
+test("regression: dom_helpers collectSafeChildNodes flattens nested arrays and iterables with bounded depth", () => {
+    const doc = createMockDocument();
+    const span = createElement(doc, "span", { textContent: "mid" });
+    const em = createElement(doc, "em", { textContent: "set" });
+
+    const nestedArrayContainer = createElement(doc, "div", {
+        children: /** @type {any} */ (["a", ["b", [span, ["c", null, false]]]]),
+    });
+    assert.equal(nestedArrayContainer.childNodes.length, 4);
+    assert.equal(nestedArrayContainer.textContent, "abmidc");
+
+    const setContainer = doc.createElement("div");
+    appendChildren(
+        doc,
+        setContainer,
+        /** @type {any} */ (new Set(["x", new Set([em, "y"]), ["z"]]))
+    );
+    assert.equal(setContainer.childNodes.length, 4);
+    assert.equal(setContainer.textContent, "xsetyz");
+
+    function* childGenerator() {
+        yield "gen1";
+        yield ["gen2"];
+    }
+    replaceChildrenSafe(doc, setContainer, /** @type {any} */ (childGenerator()));
+    assert.equal(setContainer.childNodes.length, 2);
+    assert.equal(setContainer.textContent, "gen1gen2");
+
+    // Deep nesting beyond MAX_CHILD_DEPTH must not overflow the stack.
+    let deeplyNested = /** @type {any} */ ("too-deep");
+    for (let depth = 0; depth < 64; depth += 1) {
+        deeplyNested = [deeplyNested];
+    }
+    const boundedContainer = doc.createElement("div");
+    assert.doesNotThrow(() => appendChildren(doc, boundedContainer, deeplyNested));
+    assert.equal(boundedContainer.childNodes.length, 0);
+
+    // Self-referential cyclic arrays must terminate safely without blowing the stack.
+    const cyclic = /** @type {any[]} */ (["safe"]);
+    cyclic.push(cyclic);
+    const cyclicContainer = doc.createElement("div");
+    assert.doesNotThrow(() => appendChildren(doc, cyclicContainer, /** @type {any} */ (cyclic)));
+    assert.equal(cyclicContainer.textContent, "safe");
+});
+
+test("regression: createField binds label for/htmlFor and createToggle manages aria-disabled", () => {
+    const doc = createMockDocument();
+
+    const inputWithId = createInput(doc, { attrs: { id: "filter-query" } });
+    const fieldFromControl = createField(doc, { control: inputWithId, label: "Filter" });
+    assert.equal(fieldFromControl.labelNode.getAttribute("for"), "filter-query");
+    assert.equal(/** @type {any} */ (fieldFromControl.labelNode).htmlFor, "filter-query");
+
+    const inputWithoutId = createInput(doc);
+    const fieldFromOption = createField(
+        doc,
+        /** @type {any} */ ({ control: inputWithoutId, id: "explicit-field-id", label: "Explicit" })
+    );
+    assert.equal(fieldFromOption.labelNode.getAttribute("for"), "explicit-field-id");
+    assert.equal(/** @type {any} */ (fieldFromOption.labelNode).htmlFor, "explicit-field-id");
+    assert.equal(inputWithoutId.getAttribute("id"), "explicit-field-id");
+
+    const unboundField = createField(doc, { control: createInput(doc), label: "Unbound" });
+    assert.equal(unboundField.labelNode.getAttribute("for"), null);
+
+    const toggleEvents = [];
+    const toggle = /** @type {any} */ (
+        createToggle(doc, {
+            checked: false,
+            disabled: true,
+            label: "Auto-sync",
+            onChange: (next) => toggleEvents.push(next),
+        })
+    );
+    assert.equal(toggle.button.disabled, true);
+    assert.equal(toggle.button.getAttribute("aria-disabled"), "true");
+    toggle.button.click();
+    assert.equal(toggle.isChecked(), false);
+    assert.deepEqual(toggleEvents, []);
+
+    toggle.setDisabled(false);
+    assert.equal(toggle.button.disabled, false);
+    assert.equal(toggle.button.getAttribute("aria-disabled"), null);
+    toggle.button.click();
+    assert.equal(toggle.isChecked(), true);
+    assert.deepEqual(toggleEvents, [true]);
+
+    toggle.setDisabled(true);
+    assert.equal(toggle.button.disabled, true);
+    assert.equal(toggle.button.getAttribute("aria-disabled"), "true");
+    toggle.button.click();
+    assert.equal(toggle.isChecked(), true);
+    assert.deepEqual(toggleEvents, [true]);
+
+    const enabledToggle = createToggle(doc, { label: "Enabled by default" });
+    assert.equal(enabledToggle.button.getAttribute("aria-disabled"), null);
+});
+
+test("regression: overlay_service closes top local popover on Escape before local modal underneath", () => {
+    const doc = createMockDocument();
+    const overlay = createOverlayService({ documentObject: doc });
+    const anchor = doc.createElement("button");
+    doc.body.appendChild(anchor);
+
+    const modalOne = overlay.showCustomModal({ body: "First modal", title: "Modal 1" });
+    const modalTwo = overlay.showCustomModal({ body: "Second modal", title: "Modal 2" });
+    const popover = overlay.showPopover({
+        anchor,
+        ariaLabel: "Modal menu",
+        mount(container) {
+            container.appendChild(doc.createElement("span"));
+        },
+    });
+
+    assert.equal(overlay.isModalOpen(), true);
+    assert.equal(overlay.isPopoverOpen(), true);
+    assert.equal(doc.body.querySelectorAll(".skit-modal-backdrop").length, 2);
+    assert.equal(doc.body.querySelectorAll(".skit-popover").length, 1);
+
+    // First Escape must close ONLY the top popover, leaving both modals intact.
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(overlay.isPopoverOpen(), false, "Escape must close top popover first");
+    assert.equal(doc.body.querySelectorAll(".skit-popover").length, 0);
+    assert.equal(overlay.isModalOpen(), true, "Escape closing popover must not close modal underneath");
+    assert.equal(doc.body.querySelectorAll(".skit-modal-backdrop").length, 2);
+
+    // Second Escape closes top modal only.
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(doc.body.querySelectorAll(".skit-modal-backdrop").length, 1);
+    assert.equal(overlay.isModalOpen(), true);
+
+    // Third Escape closes remaining modal.
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(doc.body.querySelectorAll(".skit-modal-backdrop").length, 0);
+    assert.equal(overlay.isModalOpen(), false);
+
+    popover.close();
+    modalTwo.close();
+    modalOne.close();
+    overlay.dispose();
+});
+
+test("regression: split_workspace handles same-pane no-op moveTab, Array location data, and null serialization", () => {
+    const nestedArray = ["beta"];
+    const sourceData = ["alpha", nestedArray];
+    const workspace = createSplitWorkspace({
+        data: /** @type {any} */ (sourceData),
+        key: "tab:one",
+        title: "One",
+    });
+    const tabOne = getActiveTab(workspace, "left");
+    assert.ok(tabOne);
+    assert.equal(Array.isArray(tabOne.location.data), true, "Array location.data must stay an Array");
+    assert.deepEqual(tabOne.location.data, ["alpha", ["beta"]]);
+    sourceData.push("mutated-outer");
+    nestedArray.push("mutated-inner");
+    assert.deepEqual(tabOne.location.data, ["alpha", ["beta"]], "Array location.data must be cloned");
+
+    const tabTwo = openTab(workspace, "left", { key: "tab:two", title: "Two" });
+    const tabThree = openTab(workspace, "left", { key: "tab:three", title: "Three" });
+    assert.equal(activateTab(workspace, "left", tabOne.id), true);
+    assert.equal(openSplit(workspace, { data: { keep: 1 }, key: "tab:right", title: "Right" }), true);
+    assert.equal(workspace.focusedPaneId, "right");
+
+    // No-op same-pane moves must return moved: false without switching activeTabId or focusedPaneId.
+    const sameSlot = moveTab(workspace, {
+        sourcePaneId: "left",
+        tabId: tabTwo.id,
+        targetIndex: 1,
+        targetPaneId: "left",
+    });
+    assert.deepEqual(sameSlot, { moved: false, splitChanged: false });
+    assert.equal(getPane(workspace, "left")?.activeTabId, tabOne.id);
+    assert.equal(workspace.focusedPaneId, "right");
+
+    const adjacentSlot = moveTab(workspace, {
+        sourcePaneId: "left",
+        tabId: tabTwo.id,
+        targetIndex: 2,
+        targetPaneId: "left",
+    });
+    assert.deepEqual(adjacentSlot, { moved: false, splitChanged: false });
+    assert.equal(getPane(workspace, "left")?.activeTabId, tabOne.id);
+
+    const endNoOp = moveTab(workspace, {
+        sourcePaneId: "left",
+        tabId: tabThree.id,
+        targetIndex: 99,
+        targetPaneId: "left",
+    });
+    assert.deepEqual(endNoOp, { moved: false, splitChanged: false });
+    assert.equal(getPane(workspace, "left")?.activeTabId, tabOne.id);
+
+    // Real same-pane move must reorder, activate moved tab, and update focusedPaneId consistently.
+    const realReorder = moveTab(workspace, {
+        sourcePaneId: "left",
+        tabId: tabTwo.id,
+        targetIndex: 0,
+        targetPaneId: "left",
+    });
+    assert.deepEqual(realReorder, { moved: true, splitChanged: false });
+    assert.deepEqual(
+        getPane(workspace, "left")?.tabs.map((tab) => tab.id),
+        [tabTwo.id, tabOne.id, tabThree.id]
+    );
+    assert.equal(getPane(workspace, "left")?.activeTabId, tabTwo.id);
+    assert.equal(workspace.focusedPaneId, "left");
+
+    // serializeSingleLocation must preserve null data when serializeLocationData returns null.
+    const serialized = serializeSplitWorkspace(workspace, {
+        serializeLocationData: (data) =>
+            data === null ? null : Array.isArray(data) ? [...data] : { ...data, serialized: true },
+    });
+    assert.equal(
+        serialized.panes.left.tabs[0].location.data,
+        null,
+        "null location.data must remain null rather than coercing to {}"
+    );
+    assert.deepEqual(serialized.panes.left.tabs[1].location.data, ["alpha", ["beta"]]);
+    assert.deepEqual(serialized.panes.right.tabs[0].location.data, { keep: 1, serialized: true });
 });

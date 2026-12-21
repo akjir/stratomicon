@@ -7,12 +7,13 @@ use std::sync::atomic::AtomicBool;
 
 use tauri::AppHandle;
 
-use crate::dto::{
+use crate::error::IpcError;
+
+use super::dto::{
     SystemAppInfoDto, SystemDirListingDto, SystemFsBatchOutcomeDto, SystemFsCompressOptionsDto,
     SystemFsEntryDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto,
     SystemTrashEntryDto,
 };
-use crate::error::IpcError;
 
 /// Mobile stub rejecting archive compression on Android.
 ///

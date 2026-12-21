@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Structured building-block and tag mutation actions (`add`, `duplicate`, `move`, `remove`, direct
+ * block/file commits) with post-await entity and vault-generation guards for `app-base`.
+ */
+
+import {
+    cloneNomFile,
+    createBlockForEntity,
+    duplicateBlock,
+    moveBlock,
+} from "./editor_model.js";
+import {
+    cancelInlineEdit,
+    clearPendingInlineBlur,
+    ensureInlineCommitted,
+    isPaneEntityStillActive,
+} from "./inline_edit_session.js";
+import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
+
+/**
+ * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
+ */
+
+/**
+ * Inserts a new building block into `paneId`'s display draft after committing any active inline edit
+ * (including unsaved inline tags) and activates inline editing on the new block.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} blockDirective Block directive identifier.
+ * @param {number | null} insertAfterIndex Optional index after which to insert.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function handleDisplayAddBlock(
+    runtime,
+    controllers,
+    blockDirective,
+    insertAfterIndex = null,
+    paneId
+) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null || !pane.editMode) {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    if (!(await ensureInlineCommitted(runtime, controllers, pane))) {
+        return;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    const originFile = cloneNomFile(pane.activeDetail.file);
+    const draft = cloneNomFile(pane.activeDetail.file);
+    const newBlock = createBlockForEntity(
+        runtime.state.activeSchema,
+        draft.entity.directive,
+        blockDirective,
+        draft
+    );
+    if (
+        Number.isSafeInteger(insertAfterIndex) &&
+        insertAfterIndex >= 0 &&
+        insertAfterIndex < draft.entity.blocks.length
+    ) {
+        draft.entity.blocks.splice(insertAfterIndex + 1, 0, newBlock);
+    } else {
+        draft.entity.blocks.push(newBlock);
+    }
+    pane.draftFile = draft;
+    pane.draftTitle = null;
+    pane.inlineOriginFile = originFile;
+    pane.inlineAutoSaved = false;
+    pane.highlightedBlockId = null;
+    pane.inlineTarget = { blockId: newBlock.id, focusHint: null, kind: "block" };
+    controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
+    controllers.explorer.scrollToBlock(newBlock.id, pane.paneId);
+}
+
+/**
+ * Replaces one Top-Level Block in `paneId` from a direct block Web Component mutation and persists it.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {number} blockIndex Zero-based block index.
+ * @param {NomBlock} updatedBlock Updated block AST node.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function handleMutateBlock(runtime, controllers, blockIndex, updatedBlock, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null) {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    if (pane.editMode && !(await ensureInlineCommitted(runtime, controllers, pane))) {
+        return;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    if (blockIndex < 0 || blockIndex >= nextFile.entity.blocks.length) {
+        return;
+    }
+    nextFile.entity.blocks[blockIndex] = updatedBlock;
+    await controllers.save.saveStructuredEntity(
+        nextFile,
+        "Saved changes to .nom file.",
+        null,
+        pane.paneId
+    );
+}
+
+/**
+ * Commits a direct full-file AST mutation from an entity Web Component (such as entity-level metadata changes).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {NomFile} updatedFile Updated `NomFile` AST.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function handleMutateFile(runtime, controllers, updatedFile, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null) {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    if (pane.editMode && !(await ensureInlineCommitted(runtime, controllers, pane))) {
+        return;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    await controllers.save.saveStructuredEntity(
+        updatedFile,
+        "Saved changes to .nom file.",
+        null,
+        pane.paneId
+    );
+}
+
+/**
+ * Duplicates a building block in place in `paneId` and persists the updated entity.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {number} blockIndex Zero-based block index to duplicate.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function handleQuickDuplicateBlock(runtime, controllers, blockIndex, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null || !pane.editMode) {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    if (!(await ensureInlineCommitted(runtime, controllers, pane))) {
+        return;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    const duplicated = duplicateBlock(pane.activeDetail.file, blockIndex);
+    if (duplicated === null) {
+        return;
+    }
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    nextFile.entity.blocks = duplicated.blocks;
+    pane.highlightedBlockId = null;
+    await controllers.save.saveStructuredEntity(
+        nextFile,
+        `Duplicated block as :${duplicated.insertedBlockId}.`,
+        null,
+        pane.paneId
+    );
+}
+
+/**
+ * Reorders a building block by `delta` in `paneId` and restores inline editing when the moved block was active.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {number} blockIndex Zero-based source block index.
+ * @param {number} delta Signed index offset.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function handleQuickMoveBlock(runtime, controllers, blockIndex, delta, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null || !pane.editMode) {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    const activeEditingBlockId =
+        pane.inlineTarget?.kind === "block" ? pane.inlineTarget.blockId : null;
+    if (!(await ensureInlineCommitted(runtime, controllers, pane))) {
+        return;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    const moved = moveBlock(pane.activeDetail.file.entity.blocks, blockIndex, delta);
+    if (moved === null) {
+        return;
+    }
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    nextFile.entity.blocks = moved.blocks;
+    const movedBlockId = nextFile.entity.blocks[moved.movedIndex].id;
+    pane.highlightedBlockId = null;
+    const saved = await controllers.save.saveStructuredEntity(
+        nextFile,
+        "Reordered building blocks.",
+        null,
+        pane.paneId
+    );
+    if (
+        saved &&
+        activeEditingBlockId === movedBlockId &&
+        isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+    ) {
+        pane.draftFile = cloneNomFile(pane.activeDetail.file);
+        pane.inlineOriginFile = cloneNomFile(pane.activeDetail.file);
+        pane.inlineAutoSaved = false;
+        pane.inlineTarget = { blockId: movedBlockId, focusHint: null, kind: "block" };
+        controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
+    }
+}
+
+/**
+ * Removes a building block (or cancels an unsaved newly added block) in `paneId` with undo support.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {number} blockIndex Zero-based block index to remove.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function handleQuickRemoveBlock(runtime, controllers, blockIndex, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null || !pane.editMode) {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    clearPendingInlineBlur(runtime, pane.paneId);
+    if (runtime.state.inFlightSavePromise !== null) {
+        await controllers.save.waitForInFlightSave();
+        if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+            return;
+        }
+    }
+    const editingBlockId =
+        pane.inlineTarget?.kind === "block" ? pane.inlineTarget.blockId : null;
+    const savedBlockAtIndex = pane.activeDetail.file.entity.blocks[blockIndex] ?? null;
+
+    if (editingBlockId !== null && savedBlockAtIndex?.id !== editingBlockId) {
+        const isUnsavedDraftBlock =
+            pane.draftFile?.entity.blocks?.[blockIndex]?.id === editingBlockId;
+        if (isUnsavedDraftBlock) {
+            cancelInlineEdit(runtime, controllers, pane.paneId);
+            return;
+        }
+    }
+
+    if (
+        editingBlockId !== savedBlockAtIndex?.id &&
+        !(await ensureInlineCommitted(runtime, controllers, pane))
+    ) {
+        return;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    const previousSnapshot = cloneNomFile(pane.activeDetail.file);
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    const removed = nextFile.entity.blocks.splice(blockIndex, 1)[0];
+    if (!removed) {
+        return;
+    }
+    if (pane.highlightedBlockId === removed.id) {
+        pane.highlightedBlockId = null;
+    }
+    await controllers.save.saveStructuredEntity(
+        nextFile,
+        `Removed block :${removed.id}.`,
+        previousSnapshot,
+        pane.paneId
+    );
+}
+
+/**
+ * Removes one tag from `paneId`'s active entity and persists the change.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} tagToRemove Tag identifier without leading `#`.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function handleQuickRemoveTag(runtime, controllers, tagToRemove, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null || !pane.editMode) {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    if (!(await ensureInlineCommitted(runtime, controllers, pane))) {
+        return;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    const nextFile = cloneNomFile(pane.activeDetail.file);
+    const remainingTags = getEntityTags(nextFile.entity.fields).filter(
+        (tag) => tag !== tagToRemove
+    );
+    setEntityTags(nextFile.entity, remainingTags);
+    await controllers.save.saveStructuredEntity(
+        nextFile,
+        `Removed tag #${tagToRemove}.`,
+        null,
+        pane.paneId
+    );
+}

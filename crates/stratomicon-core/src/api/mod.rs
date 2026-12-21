@@ -6,9 +6,11 @@
 mod config;
 mod entities;
 mod events;
+mod file_handlers;
 pub(crate) mod files;
 mod logging;
 mod plugin_helpers;
+pub(crate) mod plugin_wasm;
 pub(crate) mod plugins;
 mod ruleset;
 pub(crate) mod vault;

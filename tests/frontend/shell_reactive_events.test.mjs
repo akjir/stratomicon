@@ -746,3 +746,225 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         app.dispose();
     }
 });
+
+test("vault_closed mid-hydration cannot resurrect closed vault, throwing event listeners stay isolated, and window IPC errors are caught", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = {
+        HTMLElement: MockElement,
+        addEventListener() {},
+        customElements: doc.customElements,
+        innerHeight: 860,
+        innerWidth: 1344,
+        removeEventListener() {},
+    };
+    let coreEventHandler = null;
+    let resolveDelayedEntities = null;
+    let vaultOpenedCount = 0;
+    const healthyListenerCalls = [];
+    const loggedWarnings = [];
+    let coreShell = null;
+
+    const transport = {
+        kind: "tauri",
+        async closeWindow() {
+            throw new Error("Window close IPC failed");
+        },
+        async getConfig() {
+            return {
+                modules: {
+                    app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+                    global: { theme: "dark" },
+                },
+                plugins: {},
+            };
+        },
+        async getRuntimeStatus() {
+            return {
+                applicationName: "Stratomicon",
+                coreVersion: "0.1.0",
+                eventSeq: 1,
+                health: "ready",
+                mode: "local_vault",
+                vaultEpoch: 1,
+                vaultPath: "/vault-one",
+                vaultState: "open",
+            };
+        },
+        async getServerStatus() {
+            return { autoStart: false, bindAddress: "127.0.0.1:3847", listenAddress: null, mcpEnabled: false, mcpUrl: null, mode: "embedded", state: "stopped" };
+        },
+        async getWindowState() {
+            return { available: true, decorated: false, frameMode: "custom", maximized: false, platform: "linux" };
+        },
+        async listEntities() {
+            if (resolveDelayedEntities === "arm") {
+                return new Promise((resolve) => {
+                    resolveDelayedEntities = () => resolve([]);
+                });
+            }
+            return [];
+        },
+        async listFileHandlers() {
+            return [];
+        },
+        async listFolders() {
+            return [];
+        },
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "listener-tester",
+                    name: "Listener tester",
+                    origin: "core",
+                    permissions: [],
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/tester.js", styles: null, tagName: null },
+                    uiSlots: [{ default: true, id: "tester-vp", region: "viewport", title: "Tester" }],
+                    wasmMode: "none",
+                },
+            ];
+        },
+        async listVaultFiles() {
+            return [];
+        },
+        async listVaults() {
+            return { activeVaultId: null, activeVaultPath: null, vaults: [] };
+        },
+        async logEvent(level, subsystem, event, fields) {
+            loggedWarnings.push({ event, fields, level, subsystem });
+            return { recorded: true };
+        },
+        async minimizeWindow() {
+            throw new Error("Minimize IPC failed");
+        },
+        async openVault(rawPath) {
+            return {
+                entities: [],
+                files: [],
+                folders: [],
+                stats: { blockCount: 0, brokenLinkCount: 0, entityCount: 0, entityCountsByDirective: {}, linkCount: 0 },
+                vaultPath: rawPath ?? "/vault-one",
+            };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock-plugin://${pluginId}/${assetPath}`;
+        },
+        async startWindowDragging() {
+            throw new Error("Drag IPC failed");
+        },
+        subscribeEvents(handler) {
+            coreEventHandler = handler;
+            return () => {
+                coreEventHandler = null;
+            };
+        },
+        async toggleMaximizeWindow() {
+            throw new Error("Maximize IPC failed");
+        },
+    };
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject,
+        importPluginModule: async () => ({
+            activate(context) {
+                coreShell = context.shell;
+                context.shell.registerViewport({
+                    default: true,
+                    id: "tester-vp",
+                    mount() {},
+                    title: "Tester",
+                });
+                context.shell.on("vault:opened", async () => {
+                    throw new Error("Rogue async vault:opened listener");
+                });
+                context.shell.on("vault:opened", (snapshot) => {
+                    vaultOpenedCount += 1;
+                    healthyListenerCalls.push(snapshot?.vaultPath);
+                });
+                context.shell.on("custom:ping", () => {
+                    throw new Error("Rogue sync listener");
+                });
+                context.shell.on("custom:ping", (payload) => {
+                    healthyListenerCalls.push(payload);
+                });
+                return { dispose() {} };
+            },
+        }),
+        transport,
+    });
+
+    const unhandledRejections = [];
+    const onUnhandled = (reason) => {
+        unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Throwing async vault:opened listener did NOT block sibling listener or wedge vault open.
+        assert.equal(vaultOpenedCount, 1);
+        assert.deepEqual(healthyListenerCalls, ["/vault-one"]);
+
+        // Throwing sync listener in emit() does NOT block sibling listeners.
+        coreShell.emit("custom:ping", "hello");
+        assert.deepEqual(healthyListenerCalls, ["/vault-one", "hello"]);
+        assert.ok(
+            loggedWarnings.some((entry) => entry.event === "shell.event_listener_failed"),
+            "throwing listeners must be logged defensively"
+        );
+
+        // Trigger external vault_opened whose listEntities() hangs, then emit vault_closed before it resolves!
+        resolveDelayedEntities = "arm";
+        coreEventHandler({
+            event: { previousVaultPath: "/vault-one", type: "vault_closed" },
+            seq: 10,
+            source: "api",
+            vaultEpoch: 2,
+        });
+        await flushMicrotasks();
+        coreEventHandler({
+            event: { type: "vault_opened", vaultPath: "/vault-stale" },
+            seq: 11,
+            source: "api",
+            vaultEpoch: 3,
+        });
+        await flushMicrotasks();
+        assert.equal(typeof resolveDelayedEntities, "function", "hydration listEntities must be in flight");
+
+        // Close vault while hydration is still in flight.
+        coreEventHandler({
+            event: { previousVaultPath: "/vault-stale", type: "vault_closed" },
+            seq: 12,
+            source: "api",
+            vaultEpoch: 4,
+        });
+        resolveDelayedEntities();
+        await flushMicrotasks();
+        await flushMicrotasks();
+
+        assert.equal(
+            coreShell.getVaultSnapshot(),
+            null,
+            "stale hydration resolving after vault_closed must never resurrect the closed vault"
+        );
+
+        // Rejecting desktop window IPC calls must NOT cause unhandled rejections.
+        doc.getElementById("window-minimize-button").dispatchEvent({ type: "click" });
+        doc.getElementById("window-maximize-button").dispatchEvent({ type: "click" });
+        doc.getElementById("window-close-button").dispatchEvent({ type: "click" });
+        doc.getElementById("titlebar").dispatchEvent({ button: 0, type: "mousedown" });
+        await flushMicrotasks();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.deepEqual(unhandledRejections, [], "window IPC errors must be caught cleanly");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+        app.dispose();
+    }
+});

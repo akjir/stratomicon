@@ -138,22 +138,37 @@ pub fn decode_base64_header_sentinel(
 /// (stripping optional `W/` prefixes from both sides and honoring `*`).
 #[must_use]
 pub fn if_none_match_matches(raw_header: Option<&str>, current_etag: &str) -> bool {
-    let Some(header_value) = raw_header.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(header_value) = raw_header
+        .map(trim_http_ows)
+        .filter(|value| !value.is_empty() && is_valid_http_field_value(value.as_bytes()))
+    else {
         return false;
     };
-    let current_opaque = current_etag.trim();
-    let current_opaque = current_opaque.strip_prefix("W/").unwrap_or(current_opaque);
+    let current_trimmed = trim_http_ows(current_etag);
+    if current_trimmed.is_empty() || !is_valid_http_field_value(current_trimmed.as_bytes()) {
+        return false;
+    }
+    let current_opaque = current_trimmed
+        .strip_prefix("W/")
+        .unwrap_or(current_trimmed);
     if current_opaque.is_empty() {
         return false;
     }
-    header_value.split(',').any(|candidate| {
-        let trimmed = candidate.trim();
+
+    let mut remainder = Some(header_value);
+    while let Some(current) = remainder {
+        let (candidate, next) = split_unquoted_delimiter(current, b',');
+        remainder = next;
+        let trimmed = trim_http_ows(candidate);
         if trimmed == "*" {
             return true;
         }
         let candidate_opaque = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-        candidate_opaque == current_opaque
-    })
+        if candidate_opaque == current_opaque {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns true when `raw_content_type` is an RFC 9110 `application/json` media type with
@@ -200,14 +215,17 @@ pub fn parse_single_byte_range(
     total_size: u64,
     max_chunk_bytes: u64,
 ) -> ByteRangeResult {
-    let trimmed = raw_range.trim();
+    if !is_valid_http_field_value(raw_range.as_bytes()) {
+        return ByteRangeResult::Ignore;
+    }
+    let trimmed = trim_http_ows(raw_range);
     let Some((unit, raw_spec)) = trimmed.split_once('=') else {
         return ByteRangeResult::Ignore;
     };
-    if !unit.trim().eq_ignore_ascii_case("bytes") {
+    if !trim_http_ows(unit).eq_ignore_ascii_case("bytes") {
         return ByteRangeResult::Ignore;
     }
-    let spec = raw_spec.trim();
+    let spec = trim_http_ows(raw_spec);
     if spec.is_empty() || spec.contains(',') {
         return ByteRangeResult::Ignore;
     }
@@ -554,6 +572,37 @@ mod tests {
         assert!(!if_none_match_matches(Some("   "), "\"abc\""));
         assert!(!if_none_match_matches(Some("\"def\""), "\"abc\""));
         assert!(!if_none_match_matches(Some("\"abc\""), ""));
+
+        // Quoted ETags containing commas must not split inside quotes or trigger wildcard `*`.
+        assert!(if_none_match_matches(Some("\"a,b\""), "\"a,b\""));
+        assert!(if_none_match_matches(Some("W/\"a,b\""), "\"a,b\""));
+        assert!(if_none_match_matches(
+            Some("\"other\", \"a,b\", \"third\""),
+            "\"a,b\""
+        ));
+        assert!(if_none_match_matches(Some(" \t\"a,b\"\t "), "\"a,b\""));
+        assert!(!if_none_match_matches(Some("\"a,*,b\""), "\"other\""));
+        assert!(!if_none_match_matches(Some("W/\"a,*,b\""), "\"other\""));
+        assert!(!if_none_match_matches(
+            Some("\"first\", \"a,*,b\""),
+            "\"other\""
+        ));
+        assert!(if_none_match_matches(Some("\"a,*,b\""), "\"a,*,b\""));
+
+        // CR/LF and other non-OWS control bytes must be rejected.
+        for bad_header in [
+            "\"abc\"\r\n",
+            "\r\n\"abc\"",
+            "*\r\n",
+            "\n*",
+            "\"abc\", \"bad\r\n\"",
+            "\"abc\"\n",
+        ] {
+            assert!(
+                !if_none_match_matches(Some(bad_header), "\"abc\""),
+                "expected rejection for If-None-Match `{bad_header:?}`"
+            );
+        }
     }
 
     #[test]
@@ -599,6 +648,10 @@ mod tests {
             parse_single_byte_range("bytes=-0", 1_000, 1_024),
             ByteRangeResult::Unsatisfiable
         );
+        assert_eq!(
+            parse_single_byte_range(" \tbytes=0-99\t ", 1_000, 1_024),
+            ByteRangeResult::Satisfied { start: 0, end: 99 }
+        );
         for ignored in [
             "",
             "items=0-10",
@@ -608,6 +661,12 @@ mod tests {
             "bytes=abc-10",
             "bytes=+0-10",
             "bytes=0-1-2",
+            "bytes=0-10\r\n",
+            "\r\nbytes=0-10",
+            "bytes\r=0-10",
+            "bytes=\n0-10",
+            "bytes=0-\n",
+            "bytes=0-10\x0b",
         ] {
             assert_eq!(
                 parse_single_byte_range(ignored, 1_000, 1_024),

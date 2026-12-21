@@ -309,6 +309,40 @@ pub(crate) fn require_active_plugin<'a>(
     Ok(entry)
 }
 
+/// Verifies that `plugin_id` is active, declares `permission`, and holds desktop host approval when required.
+pub(crate) fn require_host_permission(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    plugin_id: &str,
+    permission: PluginPermission,
+) -> Result<(), PluginError> {
+    require_permission(plugins, policy, plugin_id, permission)?;
+    if permission.is_host_privileged() && !policy.is_host_permission_approved(plugin_id, permission)
+    {
+        return Err(PluginError::HostPermissionApprovalRequired {
+            permission: permission.as_str(),
+        });
+    }
+    Ok(())
+}
+
+/// Verifies that `plugin_id` is registered, active, and declares `permission`.
+pub(crate) fn require_permission(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    policy: &PluginTrustPolicy,
+    plugin_id: &str,
+    permission: PluginPermission,
+) -> Result<(), PluginError> {
+    let entry = require_active_plugin(plugins, policy, plugin_id)?;
+    if entry.manifest.has_permission(permission) {
+        Ok(())
+    } else {
+        Err(PluginError::PermissionDenied {
+            permission: permission.as_str(),
+        })
+    }
+}
+
 /// Resolves the highest-precedence active `block_handler` for `(<entity_directive>, <block_directive>)`.
 #[must_use]
 pub(crate) fn resolve_block_handler(
@@ -426,6 +460,31 @@ pub(crate) fn sync_rules_for(
     }
 }
 
+/// Validates requested desktop host permission approvals against `entry.manifest`, adding
+/// `system_fs:read` only when `system_fs:write` is approved and `system_fs:read` is declared.
+pub(crate) fn validate_host_permissions_approval(
+    entry: &RegisteredPlugin,
+    approved_permissions: &[PluginPermission],
+) -> Result<Vec<PluginPermission>, PluginError> {
+    let mut validated = Vec::with_capacity(approved_permissions.len());
+    for &permission in approved_permissions {
+        if !permission.is_host_privileged() || !entry.manifest.has_permission(permission) {
+            return Err(PluginError::PermissionDenied {
+                permission: permission.as_str(),
+            });
+        }
+        validated.push(permission);
+    }
+    if validated.contains(&PluginPermission::SystemFsWrite)
+        && entry
+            .manifest
+            .has_permission(PluginPermission::SystemFsRead)
+    {
+        validated.push(PluginPermission::SystemFsRead);
+    }
+    Ok(validated)
+}
+
 /// Builds a [`ResolvedFileHandler`] from an already-selected active plugin and handler spec.
 fn build_resolved_file_handler(
     policy: &PluginTrustPolicy,
@@ -504,8 +563,8 @@ fn require_executable_wasm_target(
         .as_ref()
         .ok_or(PluginError::WasmNotDeclared)?;
 
-    let cache_key = if let Some(inline_bytes) = &entry.inline_wasm_bytes {
-        WasmModuleCacheKey::from_inline(Some(&entry.manifest.id), inline_bytes)
+    let cache_key = if let Some(inline_sha256) = entry.inline_wasm_sha256 {
+        WasmModuleCacheKey::from_inline_digest(Some(&entry.manifest.id), inline_sha256)
     } else if let Some(package_sha256) = &entry.package_sha256 {
         WasmModuleCacheKey::from_package(&entry.manifest.id, package_sha256, &wasm_spec.path)
     } else {

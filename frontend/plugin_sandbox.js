@@ -6,14 +6,60 @@
  * and file-handler Web Component according to manifest permissions and verified origin.
  */
 
-import { TransportError } from "./transport_normalizers.js";
+import { dispatchScopedPluginCall } from "./plugin_sandbox_dispatch.js";
+import { createScopedPluginSystemFsApi } from "./plugin_sandbox_system_fs.js";
+import { TransportError } from "./transport_errors.js";
 
 const CORE_OWNED_CONFIG_MODULES = new Map([
     ["app-base", "editor"],
     ["app-log", "logging"],
 ]);
 
-const RESERVED_SHELL_EVENT_TOPICS = new Set([
+/** @type {ReadonlyArray<readonly [string, (rawTransport: Record<string, any>, ...args: Array<any>) => Promise<any>]>} */
+const OPTIONAL_FILE_READ_METHODS = Object.freeze([
+    ["getEntity", (rawTransport, entityId) => rawTransport.getEntity(entityId)],
+    ["listEntities", (rawTransport, filter = {}) => rawTransport.listEntities(filter)],
+    ["listFolders", (rawTransport) => rawTransport.listFolders()],
+    ["listVaultFiles", (rawTransport) => rawTransport.listVaultFiles()],
+    [
+        "openVaultFile",
+        (rawTransport, relativePath, mimeType = null) =>
+            rawTransport.openVaultFile(relativePath, mimeType),
+    ],
+    [
+        "revealFileInExplorer",
+        (rawTransport, relativePath) => rawTransport.revealFileInExplorer(relativePath),
+    ],
+    [
+        "validateRawNom",
+        (rawTransport, rawSource, relativePath = null) =>
+            rawTransport.validateRawNom(rawSource, relativePath),
+    ],
+]);
+
+/** @type {ReadonlyArray<readonly [string, (rawTransport: Record<string, any>, ...args: Array<any>) => Promise<any>]>} */
+const OPTIONAL_FILE_WRITE_METHODS = Object.freeze([
+    ["createEntity", (rawTransport, request) => rawTransport.createEntity(request)],
+    ["createFolder", (rawTransport, relativePath) => rawTransport.createFolder(relativePath)],
+    ["deleteEntity", (rawTransport, entityId) => rawTransport.deleteEntity(entityId)],
+    [
+        "moveEntity",
+        (rawTransport, entityId, newRelativePath) =>
+            rawTransport.moveEntity(entityId, newRelativePath),
+    ],
+    ["saveEntity", (rawTransport, file) => rawTransport.saveEntity(file)],
+    [
+        "saveRawNom",
+        (rawTransport, entityId, rawSource) => rawTransport.saveRawNom(entityId, rawSource),
+    ],
+    [
+        "saveRawNomFile",
+        (rawTransport, relativePath, rawSource) =>
+            rawTransport.saveRawNomFile(relativePath, rawSource),
+    ],
+]);
+
+export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "config:changed",
     "file-handlers:changed",
     "index:rebuilt",
@@ -78,179 +124,6 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
 }
 
 /**
- * Builds the frozen desktop `context.systemFs` API gated strictly by BOTH manifest declarations
- * and hash-pinned per-plugin user approvals (`approvedHostPermissions`).
- *
- * Methods whose permission is unapproved (or unavailable on HTTP/mobile) are intentionally omitted
- * so plugins like `stratomicon-files` feature-detect `typeof context.systemFs?.listDirectory === "function"`
- * and degrade cleanly to Vault v1 mode without throwing during activation.
- * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
- * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
- * @returns {Readonly<SystemFsHostApi>}
- */
-export function createScopedPluginSystemFsApi(rawTransport, plugin) {
-    const pluginId = String(plugin?.id ?? "");
-    const declared = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
-    const approved = new Set(
-        Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
-    );
-    const hasApprovedHost = (permission) => declared.has(permission) && approved.has(permission);
-    const rawRecord = /** @type {Record<string, any>} */ (rawTransport);
-
-    /** @type {Record<string, any>} */
-    const api = {
-        getCapabilities() {
-            if (typeof rawRecord?.pluginSystemFsGetCapabilities === "function") {
-                return rawRecord.pluginSystemFsGetCapabilities(pluginId);
-            }
-            return Promise.resolve({
-                canChmod: false,
-                canCompress: false,
-                canOpenTerminal: false,
-                canOpenWith: false,
-                canRead: false,
-                canRecents: false,
-                canTrash: false,
-                canWatch: false,
-                canWrite: false,
-                pathSeparator: "/",
-                platform: "browser",
-            });
-        },
-    };
-
-    /** @type {Array<[string, string, string, (...args: Array<any>) => Array<any>]>} */
-    const methodBindings = [
-        ["system_fs:read", "listPlaces", "pluginSystemFsListPlaces", () => [pluginId]],
-        [
-            "system_fs:read",
-            "listDirectory",
-            "pluginSystemFsListDirectory",
-            (path, options = null) => [pluginId, path, options],
-        ],
-        ["system_fs:read", "statPath", "pluginSystemFsStatPath", (path) => [pluginId, path]],
-        [
-            "system_fs:read",
-            "searchDirectory",
-            "pluginSystemFsSearchDirectory",
-            (rootPath, options = null) => [pluginId, rootPath, options],
-        ],
-        [
-            "system_fs:read",
-            "listRecents",
-            "pluginSystemFsListRecents",
-            (options = null) => [pluginId, options],
-        ],
-        [
-            "system_fs:read",
-            "watchDirectory",
-            "pluginSystemFsWatchDirectory",
-            (path) => [pluginId, path],
-        ],
-        [
-            "system_fs:read",
-            "unwatchDirectory",
-            "pluginSystemFsUnwatchDirectory",
-            (watchId) => [pluginId, watchId],
-        ],
-        ["system_fs:read", "cancelJob", "pluginSystemFsCancelJob", (jobId) => [pluginId, jobId]],
-        [
-            "system_fs:write",
-            "createDirectory",
-            "pluginSystemFsCreateDirectory",
-            (parentPath, name) => [pluginId, parentPath, name],
-        ],
-        [
-            "system_fs:write",
-            "createFile",
-            "pluginSystemFsCreateFile",
-            (parentPath, name) => [pluginId, parentPath, name],
-        ],
-        [
-            "system_fs:write",
-            "renameEntry",
-            "pluginSystemFsRenameEntry",
-            (path, newName) => [pluginId, path, newName],
-        ],
-        [
-            "system_fs:write",
-            "moveEntries",
-            "pluginSystemFsMoveEntries",
-            (sourcePaths, targetDir, options = null) => [pluginId, sourcePaths, targetDir, options],
-        ],
-        [
-            "system_fs:write",
-            "copyEntries",
-            "pluginSystemFsCopyEntries",
-            (sourcePaths, targetDir, options = null) => [pluginId, sourcePaths, targetDir, options],
-        ],
-        [
-            "system_fs:write",
-            "deletePermanently",
-            "pluginSystemFsDeletePermanently",
-            (paths, options = null) => [pluginId, paths, options],
-        ],
-        [
-            "system_fs:write",
-            "compressEntries",
-            "pluginSystemFsCompressEntries",
-            (paths, targetArchivePath, options = null) => [
-                pluginId,
-                paths,
-                targetArchivePath,
-                options,
-            ],
-        ],
-        [
-            "system_fs:write",
-            "setExecutable",
-            "pluginSystemFsSetExecutable",
-            (path, executable) => [pluginId, path, executable],
-        ],
-        [
-            "system_fs:trash",
-            "trashEntries",
-            "pluginSystemFsTrashEntries",
-            (paths) => [pluginId, paths],
-        ],
-        ["system_fs:trash", "listTrash", "pluginSystemFsListTrash", () => [pluginId]],
-        [
-            "system_fs:trash",
-            "restoreTrashEntries",
-            "pluginSystemFsRestoreTrashEntries",
-            (ids) => [pluginId, ids],
-        ],
-        ["system_fs:trash", "emptyTrash", "pluginSystemFsEmptyTrash", () => [pluginId]],
-        [
-            "os:launch",
-            "listOpenWithApps",
-            "pluginSystemFsListOpenWithApps",
-            (path) => [pluginId, path],
-        ],
-        [
-            "os:launch",
-            "openWithApp",
-            "pluginSystemFsOpenWithApp",
-            (path, appId = null) => [pluginId, path, appId],
-        ],
-        [
-            "os:launch",
-            "openTerminal",
-            "pluginSystemFsOpenTerminal",
-            (directoryPath) => [pluginId, directoryPath],
-        ],
-    ];
-
-    for (const [permission, publicName, transportMethod, buildArgs] of methodBindings) {
-        if (hasApprovedHost(permission) && typeof rawRecord?.[transportMethod] === "function") {
-            api[publicName] = (...args) => rawRecord[transportMethod](...buildArgs(...args));
-        }
-    }
-
-    return Object.freeze(/** @type {SystemFsHostApi} */ (api));
-}
-
-/**
  * Wraps the raw Shell transport in a frozen, per-plugin capability proxy that:
  * - Pins `pluginId` on every plugin-scoped request (preventing identity spoofing).
  * - Enforces manifest permissions (`config:read`, `config:write`, `file:read`, `file:write`,
@@ -262,63 +135,167 @@ export function createScopedPluginSystemFsApi(rawTransport, plugin) {
  * @returns {Readonly<ScopedPluginTransport>}
  */
 export function createScopedPluginTransport(rawTransport, plugin) {
+    const guards = createPluginPermissionGuards(rawTransport, plugin);
+    const scoped = buildCoreScopedMethods(rawTransport, guards);
+    attachOptionalScopedMethods(scoped, rawTransport, guards);
+    return Object.freeze(/** @type {ScopedPluginTransport} */ (scoped));
+}
+
+/**
+ * Returns true when `plugin` is authorized to write configuration options inside `scope`.
+ * @param {PluginDescriptor | { id: string, origin?: string }} plugin Plugin descriptor.
+ * @param {ConfigScope | null | undefined} scope Optional explicit target config scope.
+ * @returns {boolean}
+ */
+export function isPluginAuthorizedForConfigScope(plugin, scope) {
+    if (scope === null || scope === undefined) {
+        return true;
+    }
+    if (typeof scope !== "object") {
+        return false;
+    }
     const pluginId = String(plugin?.id ?? "");
-    const isCore = plugin?.origin === "core";
-    const permissions = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
-    const transportKind = rawTransport?.kind ?? "plugin";
+    if (scope.kind === "plugin" && scope.name === pluginId) {
+        return true;
+    }
+    if (
+        plugin?.origin === "core" &&
+        (scope.kind === "module" || scope.kind === "section") &&
+        CORE_OWNED_CONFIG_MODULES.get(pluginId) === scope.name
+    ) {
+        return true;
+    }
+    return false;
+}
 
-    const createPermissionError = (permission) =>
-        new TransportError(
-            "permission_denied",
-            `Plugin ${pluginId} lacks required permission ${permission}.`,
-            transportKind
-        );
+/**
+ * Returns true when `eventName` is a Shell-owned or Core-mirror event topic that plugins must not forge.
+ * @param {unknown} eventName Candidate event topic string.
+ * @returns {boolean}
+ */
+export function isReservedShellEventTopic(eventName) {
+    if (typeof eventName !== "string") {
+        return true;
+    }
+    const trimmed = eventName.trim();
+    return (
+        trimmed.length === 0 ||
+        trimmed.startsWith("core:") ||
+        RESERVED_SHELL_EVENT_TOPICS.has(trimmed)
+    );
+}
 
-    const createOriginError = () =>
-        new TransportError(
-            "origin_mismatch",
-            `Only verified Core plugins may invoke this operation (${pluginId}).`,
-            transportKind
-        );
+/**
+ * Attaches optional capability-checked vault, document, and sync methods supported by `rawTransport`.
+ * @param {Record<string, any>} scoped Target scoped transport map.
+ * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
+ * @param {ReturnType<typeof createPluginPermissionGuards>} guards Permission guard closures.
+ */
+function attachOptionalScopedMethods(scoped, rawTransport, guards) {
+    const { permissions, pluginId, requireOrigin, requirePermission } = guards;
+    const rawRecord = /** @type {Record<string, any>} */ (rawTransport);
+    const hasCall = typeof rawTransport?.call === "function";
 
-    const requirePermission = (permission) => {
-        if (!permissions.has(permission)) {
-            throw createPermissionError(permission);
+    if (typeof rawTransport?.getActiveSchema === "function") {
+        scoped.getActiveSchema = async () => rawTransport.getActiveSchema();
+    }
+    if (typeof rawTransport?.listPlugins === "function") {
+        scoped.listPlugins = async () => {
+            requireOrigin();
+            return rawTransport.listPlugins();
+        };
+    }
+
+    attachGuardedMethodTable(
+        scoped,
+        rawRecord,
+        OPTIONAL_FILE_READ_METHODS,
+        () => requirePermission("file:read")
+    );
+
+    if (typeof rawTransport?.openFileExternally === "function" || hasCall) {
+        scoped.openFileExternally = async (relativePath) => {
+            requirePermission("file:read");
+            if (typeof rawTransport?.openFileExternally === "function") {
+                return rawTransport.openFileExternally(relativePath);
+            }
+            return rawTransport.call("open_file_externally", { relativePath });
+        };
+    }
+
+    if (
+        typeof rawTransport?.pluginReadVaultFileBase64 === "function" ||
+        typeof rawTransport?.readVaultFileBase64 === "function" ||
+        hasCall
+    ) {
+        scoped.readVaultFileBase64 = async (relativePath) =>
+            scoped.pluginReadVaultFileBase64(pluginId, relativePath);
+    }
+
+    if (typeof rawTransport?.resolveVaultFileUrl === "function") {
+        scoped.resolveVaultFileUrl = (relativePath) =>
+            permissions.has("file:read") ? rawTransport.resolveVaultFileUrl(relativePath) : null;
+    }
+
+    attachGuardedMethodTable(
+        scoped,
+        rawRecord,
+        OPTIONAL_FILE_WRITE_METHODS,
+        () => requirePermission("file:write")
+    );
+
+    if (
+        typeof rawTransport?.pluginSaveRawTextFile === "function" ||
+        typeof rawTransport?.saveRawTextFile === "function" ||
+        hasCall
+    ) {
+        scoped.saveRawTextFile = async (relativePath, content) =>
+            scoped.pluginSaveRawTextFile(pluginId, relativePath, content);
+    }
+
+    if (
+        typeof rawTransport?.pluginGetSyncRulesFor === "function" ||
+        typeof rawTransport?.getSyncRulesFor === "function" ||
+        hasCall
+    ) {
+        scoped.getSyncRulesFor = async (relativePath) =>
+            scoped.pluginGetSyncRulesFor(pluginId, relativePath);
+    }
+}
+
+/**
+ * Attaches each present method from a `[name, invokeRaw]` table wrapped with `guard`.
+ * @param {Record<string, any>} scoped Target scoped transport map.
+ * @param {Record<string, any> | null | undefined} rawRecord Underlying raw transport record.
+ * @param {ReadonlyArray<readonly [string, (rawTransport: Record<string, any>, ...args: Array<any>) => Promise<any>]>} methods Method table.
+ * @param {() => void} guard Permission check executed before invoking the raw method.
+ */
+function attachGuardedMethodTable(scoped, rawRecord, methods, guard) {
+    for (const [methodName, invokeRaw] of methods) {
+        if (typeof rawRecord?.[methodName] === "function") {
+            scoped[methodName] = async (...args) => {
+                guard();
+                return invokeRaw(rawRecord, ...args);
+            };
         }
-    };
+    }
+}
 
-    const requireCorePermission = (permission) => {
-        if (!isCore) {
-            throw createOriginError();
-        }
-        requirePermission(permission);
-    };
-
-    const requireWritableConfigScope = (scope) => {
-        if (!isPluginAuthorizedForConfigScope(plugin, scope)) {
-            throw new TransportError(
-                "config_scope_forbidden",
-                "Plugins may modify only their own configuration scope.",
-                transportKind
-            );
-        }
-    };
-
-    const invokeOptionalRaw = (methodName, args, fallbackCommand = null, fallbackArgs = null) => {
-        if (typeof rawTransport?.[methodName] === "function") {
-            return rawTransport[methodName](...args);
-        }
-        if (fallbackCommand !== null && typeof rawTransport?.call === "function") {
-            return rawTransport.call(fallbackCommand, fallbackArgs ?? {});
-        }
-        return Promise.reject(
-            new TransportError(
-                "transport_unavailable",
-                `Operation ${methodName} is unavailable in this environment.`,
-                transportKind
-            )
-        );
-    };
+/**
+ * Builds the always-present plugin-scoped methods bound to the verified plugin identity and guards.
+ * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
+ * @param {ReturnType<typeof createPluginPermissionGuards>} guards Permission guard closures.
+ * @returns {Record<string, any>}
+ */
+function buildCoreScopedMethods(rawTransport, guards) {
+    const {
+        invokeOptionalRaw,
+        pluginId,
+        requireCorePermission,
+        requirePermission,
+        requireWritableConfigScope,
+        transportKind,
+    } = guards;
 
     /** @type {Record<string, any>} */
     const scoped = {
@@ -393,21 +370,16 @@ export function createScopedPluginTransport(rawTransport, plugin) {
         },
         async pluginGetLogs() {
             requireCorePermission("log:read");
-            return invokeOptionalRaw("pluginGetLogs", [pluginId], "plugin_get_logs", {
-                pluginId,
-            });
+            return invokeOptionalRaw("pluginGetLogs", [pluginId], "plugin_get_logs", { pluginId });
         },
         async pluginGetSyncRulesFor(_ignoredPluginId, relativePath) {
             requirePermission("sync:rules");
             if (typeof rawTransport?.pluginGetSyncRulesFor === "function") {
                 return rawTransport.pluginGetSyncRulesFor(pluginId, relativePath);
             }
-            return invokeOptionalRaw(
-                "getSyncRulesFor",
-                [relativePath],
-                "get_sync_rules_for",
-                { relativePath }
-            );
+            return invokeOptionalRaw("getSyncRulesFor", [relativePath], "get_sync_rules_for", {
+                relativePath,
+            });
         },
         async pluginGetWorkspaceState() {
             return invokeOptionalRaw(
@@ -514,298 +486,81 @@ export function createScopedPluginTransport(rawTransport, plugin) {
             return rawTransport.resolvePluginAssetUrl(pluginId, assetPath);
         },
     };
+    return scoped;
+}
 
-    attachOptionalScopedMethods(scoped, rawTransport, {
-        isCore,
+/**
+ * Builds reusable permission, origin, config-scope, and raw-transport fallback guards for one plugin.
+ * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
+ * @param {PluginDescriptor | { id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ */
+function createPluginPermissionGuards(rawTransport, plugin) {
+    const pluginId = String(plugin?.id ?? "");
+    const isCore = plugin?.origin === "core";
+    const permissions = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
+    const transportKind = rawTransport?.kind ?? "plugin";
+
+    const requireOrigin = () => {
+        if (!isCore) {
+            throw new TransportError(
+                "origin_mismatch",
+                `Only verified Core plugins may invoke this operation (${pluginId}).`,
+                transportKind
+            );
+        }
+    };
+
+    const requirePermission = (permission) => {
+        if (!permissions.has(permission)) {
+            throw new TransportError(
+                "permission_denied",
+                `Plugin ${pluginId} lacks required permission ${permission}.`,
+                transportKind
+            );
+        }
+    };
+
+    const requireCorePermission = (permission) => {
+        requireOrigin();
+        requirePermission(permission);
+    };
+
+    const requireWritableConfigScope = (scope) => {
+        if (!isPluginAuthorizedForConfigScope(plugin, scope)) {
+            throw new TransportError(
+                "config_scope_forbidden",
+                "Plugins may modify only their own configuration scope.",
+                transportKind
+            );
+        }
+    };
+
+    const invokeOptionalRaw = (methodName, args, fallbackCommand = null, fallbackArgs = null) => {
+        if (typeof rawTransport?.[methodName] === "function") {
+            return rawTransport[methodName](...args);
+        }
+        if (fallbackCommand !== null && typeof rawTransport?.call === "function") {
+            return rawTransport.call(fallbackCommand, fallbackArgs ?? {});
+        }
+        return Promise.reject(
+            new TransportError(
+                "transport_unavailable",
+                `Operation ${methodName} is unavailable in this environment.`,
+                transportKind
+            )
+        );
+    };
+
+    return {
+        invokeOptionalRaw,
         permissions,
         pluginId,
-        requireOrigin: () => {
-            if (!isCore) {
-                throw createOriginError();
-            }
-        },
+        requireCorePermission,
+        requireOrigin,
         requirePermission,
-    });
-
-    return Object.freeze(/** @type {ScopedPluginTransport} */ (scoped));
+        requireWritableConfigScope,
+        transportKind,
+    };
 }
 
-/**
- * Returns true when `plugin` is authorized to write configuration options inside `scope`.
- * @param {PluginDescriptor | { id: string, origin?: string }} plugin Plugin descriptor.
- * @param {ConfigScope | null | undefined} scope Optional explicit target config scope.
- * @returns {boolean}
- */
-export function isPluginAuthorizedForConfigScope(plugin, scope) {
-    if (scope === null || scope === undefined) {
-        return true;
-    }
-    if (typeof scope !== "object") {
-        return false;
-    }
-    const pluginId = String(plugin?.id ?? "");
-    if (scope.kind === "plugin" && scope.name === pluginId) {
-        return true;
-    }
-    if (
-        plugin?.origin === "core" &&
-        (scope.kind === "module" || scope.kind === "section") &&
-        CORE_OWNED_CONFIG_MODULES.get(pluginId) === scope.name
-    ) {
-        return true;
-    }
-    return false;
-}
-
-/**
- * Returns true when `eventName` is a Shell-owned or Core-mirror event topic that plugins must not forge.
- * @param {unknown} eventName Candidate event topic string.
- * @returns {boolean}
- */
-export function isReservedShellEventTopic(eventName) {
-    if (typeof eventName !== "string") {
-        return true;
-    }
-    const trimmed = eventName.trim();
-    return (
-        trimmed.length === 0 ||
-        trimmed.startsWith("core:") ||
-        RESERVED_SHELL_EVENT_TOPICS.has(trimmed)
-    );
-}
-
-/**
- * Attaches optional capability-checked vault/document/sync methods when supported by `rawTransport`.
- * @param {Record<string, any>} scoped Target scoped transport map.
- * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
- * @param {{ isCore: boolean, permissions: Set<string>, pluginId: string, requireOrigin: () => void, requirePermission: (permission: string) => void }} guards Permission guard closures.
- */
-function attachOptionalScopedMethods(scoped, rawTransport, guards) {
-    const { permissions, requireOrigin, requirePermission } = guards;
-    const hasCall = typeof rawTransport?.call === "function";
-
-    if (typeof rawTransport?.getActiveSchema === "function") {
-        scoped.getActiveSchema = async () => rawTransport.getActiveSchema();
-    }
-
-    if (typeof rawTransport?.listPlugins === "function") {
-        scoped.listPlugins = async () => {
-            requireOrigin();
-            return rawTransport.listPlugins();
-        };
-    }
-
-    const rawRecord = /** @type {Record<string, any>} */ (rawTransport);
-    /** @type {Array<[string, (...args: Array<any>) => Promise<any>]>} */
-    const readMethods = [
-        ["getEntity", (entityId) => rawTransport.getEntity(entityId)],
-        ["listEntities", (filter = {}) => rawTransport.listEntities(filter)],
-        ["listFolders", () => rawTransport.listFolders()],
-        ["listVaultFiles", () => rawTransport.listVaultFiles()],
-        ["openVaultFile", (relativePath, mimeType = null) => rawTransport.openVaultFile(relativePath, mimeType)],
-        ["revealFileInExplorer", (relativePath) => rawTransport.revealFileInExplorer(relativePath)],
-        ["validateRawNom", (rawSource, relativePath = null) => rawTransport.validateRawNom(rawSource, relativePath)],
-    ];
-    for (const [name, invokeRaw] of readMethods) {
-        if (typeof rawRecord?.[name] === "function") {
-            scoped[name] = async (...args) => {
-                requirePermission("file:read");
-                return invokeRaw(...args);
-            };
-        }
-    }
-
-    if (typeof rawTransport?.openFileExternally === "function" || hasCall) {
-        scoped.openFileExternally = async (relativePath) => {
-            requirePermission("file:read");
-            if (typeof rawTransport?.openFileExternally === "function") {
-                return rawTransport.openFileExternally(relativePath);
-            }
-            return rawTransport.call("open_file_externally", { relativePath });
-        };
-    }
-
-    if (
-        typeof rawTransport?.pluginReadVaultFileBase64 === "function" ||
-        typeof rawTransport?.readVaultFileBase64 === "function" ||
-        hasCall
-    ) {
-        scoped.readVaultFileBase64 = async (relativePath) =>
-            scoped.pluginReadVaultFileBase64(guards.pluginId, relativePath);
-    }
-
-    if (typeof rawTransport?.resolveVaultFileUrl === "function") {
-        scoped.resolveVaultFileUrl = (relativePath) => {
-            if (!permissions.has("file:read")) {
-                return null;
-            }
-            return rawTransport.resolveVaultFileUrl(relativePath);
-        };
-    }
-
-    /** @type {Array<[string, (...args: Array<any>) => Promise<any>]>} */
-    const writeMethods = [
-        ["createEntity", (request) => rawTransport.createEntity(request)],
-        ["createFolder", (relativePath) => rawTransport.createFolder(relativePath)],
-        ["deleteEntity", (entityId) => rawTransport.deleteEntity(entityId)],
-        ["moveEntity", (entityId, newRelativePath) => rawTransport.moveEntity(entityId, newRelativePath)],
-        ["saveEntity", (file) => rawTransport.saveEntity(file)],
-        ["saveRawNom", (entityId, rawSource) => rawTransport.saveRawNom(entityId, rawSource)],
-        ["saveRawNomFile", (relativePath, rawSource) => rawTransport.saveRawNomFile(relativePath, rawSource)],
-    ];
-    for (const [name, invokeRaw] of writeMethods) {
-        if (typeof rawRecord?.[name] === "function") {
-            scoped[name] = async (...args) => {
-                requirePermission("file:write");
-                return invokeRaw(...args);
-            };
-        }
-    }
-
-    if (
-        typeof rawTransport?.pluginSaveRawTextFile === "function" ||
-        typeof rawTransport?.saveRawTextFile === "function" ||
-        hasCall
-    ) {
-        scoped.saveRawTextFile = async (relativePath, content) =>
-            scoped.pluginSaveRawTextFile(guards.pluginId, relativePath, content);
-    }
-
-    if (
-        typeof rawTransport?.pluginGetSyncRulesFor === "function" ||
-        typeof rawTransport?.getSyncRulesFor === "function" ||
-        hasCall
-    ) {
-        scoped.getSyncRulesFor = async (relativePath) =>
-            scoped.pluginGetSyncRulesFor(guards.pluginId, relativePath);
-    }
-}
-
-/**
- * Dispatches generic `context.transport.call(command, args)` strictly through the plugin-scoped proxy.
- * @param {Record<string, any>} scoped Scoped plugin transport methods.
- * @param {string} command Canonical command name.
- * @param {Record<string, any>} argumentsObject Command argument bag.
- * @param {string} transportKind Origin transport identifier.
- * @returns {Promise<unknown>}
- */
-function dispatchScopedPluginCall(scoped, command, argumentsObject, transportKind) {
-    const parameters =
-        typeof argumentsObject === "object" && argumentsObject !== null ? argumentsObject : {};
-    switch (command) {
-        case "get_active_schema":
-            return typeof scoped.getActiveSchema === "function"
-                ? scoped.getActiveSchema()
-                : rejectUnsupportedCommand(transportKind);
-        case "get_sync_rules_for":
-        case "plugin_get_sync_rules_for":
-            return scoped.pluginGetSyncRulesFor(null, parameters.relativePath);
-        case "invoke_plugin_command":
-            return scoped.invokePluginCommand(null, parameters.command, parameters.payload);
-        case "list_plugins":
-            return typeof scoped.listPlugins === "function"
-                ? scoped.listPlugins()
-                : rejectUnsupportedCommand(transportKind);
-        case "list_vault_files":
-            return typeof scoped.listVaultFiles === "function"
-                ? scoped.listVaultFiles()
-                : rejectUnsupportedCommand(transportKind);
-        case "open_file_externally":
-            return typeof scoped.openFileExternally === "function"
-                ? scoped.openFileExternally(parameters.relativePath)
-                : rejectUnsupportedCommand(transportKind);
-        case "open_vault_file":
-            return typeof scoped.openVaultFile === "function"
-                ? scoped.openVaultFile(parameters.relativePath, parameters.mimeType ?? null)
-                : rejectUnsupportedCommand(transportKind);
-        case "plugin_clear_logs":
-            return scoped.pluginClearLogs();
-        case "plugin_clear_workspace_state":
-            return scoped.pluginClearWorkspaceState(null, parameters.expectedVaultEpoch ?? null);
-        case "plugin_copy_vault_file":
-            return scoped.pluginCopyVaultFile(
-                null,
-                parameters.sourceRelativePath,
-                parameters.targetRelativePath
-            );
-        case "plugin_delete_folder":
-            return scoped.pluginDeleteFolder(
-                null,
-                parameters.relativePath,
-                Boolean(parameters.recursive)
-            );
-        case "plugin_delete_vault_file":
-            return scoped.pluginDeleteVaultFile(null, parameters.relativePath);
-        case "plugin_get_config":
-            return scoped.pluginGetConfig(null, parameters.scope, parameters.key ?? null);
-        case "plugin_get_logs":
-            return scoped.pluginGetLogs();
-        case "plugin_get_workspace_state":
-            return scoped.pluginGetWorkspaceState();
-        case "plugin_log_event":
-            return scoped.pluginLogEvent(
-                null,
-                parameters.level,
-                parameters.event,
-                parameters.fields ?? {},
-                parameters.message ?? null
-            );
-        case "plugin_move_folder":
-            return scoped.pluginMoveFolder(
-                null,
-                parameters.oldRelativePath,
-                parameters.newRelativePath
-            );
-        case "plugin_move_vault_file":
-            return scoped.pluginMoveVaultFile(
-                null,
-                parameters.oldRelativePath,
-                parameters.newRelativePath
-            );
-        case "plugin_read_vault_file_base64":
-        case "read_vault_file_base64":
-            return scoped.pluginReadVaultFileBase64(null, parameters.relativePath);
-        case "plugin_remove_config_option":
-            return scoped.pluginRemoveConfigOption(null, parameters.key, parameters.scope ?? null);
-        case "plugin_rename_folder":
-            return scoped.pluginRenameFolder(
-                null,
-                parameters.oldRelativePath,
-                parameters.newName
-            );
-        case "plugin_save_raw_text_file":
-        case "save_raw_text_file":
-            return scoped.pluginSaveRawTextFile(null, parameters.relativePath, parameters.content);
-        case "plugin_save_workspace_state":
-            return scoped.pluginSaveWorkspaceState(
-                null,
-                parameters.version,
-                parameters.data,
-                parameters.expectedVaultEpoch ?? null
-            );
-        case "plugin_set_config_option":
-            return scoped.pluginSetConfigOption(
-                null,
-                parameters.key,
-                parameters.value,
-                parameters.scope ?? null
-            );
-        default:
-            return rejectUnsupportedCommand(transportKind);
-    }
-}
-
-/**
- * Returns a rejected `TransportError` for unsupported or shell-restricted commands.
- * @param {string} transportKind Origin transport identifier.
- * @returns {Promise<never>}
- */
-function rejectUnsupportedCommand(transportKind) {
-    return Promise.reject(
-        new TransportError(
-            "unknown_command",
-            "Unsupported transport command requested by plugin.",
-            transportKind
-        )
-    );
-}
+export { createScopedPluginSystemFsApi, dispatchScopedPluginCall };

@@ -6,12 +6,12 @@
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use axum::response::sse::Event;
 use futures_core::Stream;
-use stratomicon_core::{CoreEventEnvelope, EventReplay};
+use stratomicon_core::{CoreApi, CoreEventEnvelope, EventReplay, EventSubscriptionId};
 use stratomicon_protocol::{CoreEventDto, CoreEventEnvelopeDto};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -153,6 +153,44 @@ struct SseBridgeCursor {
     latest_vault_epoch: Arc<AtomicU64>,
 }
 
+/// Registers the server's pre-serializing fan-out listener on the managed [`CoreApi`] event bus.
+pub(crate) fn subscribe_core_event_bus(
+    core: &Arc<Mutex<CoreApi>>,
+    event_broadcast: &broadcast::Sender<Arc<PreparedSseEvent>>,
+    latest_event_sequence: &Arc<AtomicU64>,
+    latest_vault_epoch: &Arc<AtomicU64>,
+) -> Option<EventSubscriptionId> {
+    let event_sender = event_broadcast.clone();
+    let sequence_tracker = Arc::clone(latest_event_sequence);
+    let epoch_tracker = Arc::clone(latest_vault_epoch);
+    let subscription_result = core.lock().map(|mut guard| {
+        sequence_tracker.store(guard.current_event_seq(), Ordering::Release);
+        epoch_tracker.store(guard.vault_epoch(), Ordering::Release);
+        guard.subscribe_events(Arc::new(move |envelope| {
+            sequence_tracker.store(envelope.seq, Ordering::Release);
+            epoch_tracker.store(envelope.vault_epoch, Ordering::Release);
+            if event_sender.receiver_count() == 0 {
+                return;
+            }
+            if let Some(prepared) = PreparedSseEvent::from_envelope(envelope.clone()) {
+                let _ = event_sender.send(Arc::new(prepared));
+            }
+        }))
+    });
+
+    match subscription_result {
+        Ok(Ok(subscription_id)) => Some(subscription_id),
+        Ok(Err(error)) => {
+            eprintln!("[warn][transport] Failed to subscribe server to core event bus: {error}");
+            None
+        }
+        Err(_) => {
+            eprintln!("[warn][transport] Failed to lock core while subscribing to core event bus.");
+            None
+        }
+    }
+}
+
 /// Formats a synthetic `resync_required` SSE frame signaling that the client must refresh snapshots.
 fn format_resync_sse_event(current_sequence: u64, vault_epoch: u64, reason: &str) -> Option<Event> {
     let envelope_dto = CoreEventEnvelopeDto {
@@ -258,7 +296,7 @@ async fn run_sse_bridge(setup: EventStreamSetup, sender: mpsc::Sender<Event>) {
         latest_vault_epoch: setup.latest_vault_epoch,
     };
 
-    if *shutdown_receiver.borrow() {
+    if *shutdown_receiver.borrow() || sender.is_closed() {
         return;
     }
 
@@ -272,6 +310,7 @@ async fn run_sse_bridge(setup: EventStreamSetup, sender: mpsc::Sender<Event>) {
         let outcome = tokio::select! {
             biased;
             () = wait_for_shutdown(&mut shutdown_receiver) => break,
+            () = sender.closed() => break,
             received = broadcast_receiver.recv() => received,
         };
         if !handle_broadcast_outcome(outcome, &mut cursor, &sender, &mut shutdown_receiver).await {
@@ -305,5 +344,52 @@ async fn wait_for_shutdown(shutdown_receiver: &mut watch::Receiver<bool>) {
         if *shutdown_receiver.borrow() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn sse_bridge_exits_and_drops_receivers_when_stream_dropped_while_idle() {
+        let (broadcast_sender, broadcast_receiver) = broadcast::channel(16);
+        let (shutdown_sender, shutdown_receiver) = watch::channel(false);
+        let active_connections = Arc::new(AtomicUsize::new(1));
+        let setup = EventStreamSetup {
+            broadcast_receiver,
+            current_sequence: 0,
+            latest_sequence: Arc::new(AtomicU64::new(0)),
+            latest_vault_epoch: Arc::new(AtomicU64::new(0)),
+            replay: None,
+            shutdown_receiver,
+            vault_epoch: 0,
+        };
+        let stream = SseEventStream::spawn(
+            setup,
+            SseConnectionGuard::new(Arc::clone(&active_connections)),
+        );
+
+        assert_eq!(broadcast_sender.receiver_count(), 1);
+        assert_eq!(shutdown_sender.receiver_count(), 1);
+
+        drop(stream);
+        assert_eq!(active_connections.load(Ordering::Acquire), 0);
+
+        let cleaned_up = tokio::time::timeout(Duration::from_millis(250), async {
+            while broadcast_sender.receiver_count() > 0 || shutdown_sender.receiver_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        assert!(
+            cleaned_up.is_ok(),
+            "SSE bridge task leaked receivers after idle client disconnect (broadcast={}, shutdown={})",
+            broadcast_sender.receiver_count(),
+            shutdown_sender.receiver_count()
+        );
     }
 }

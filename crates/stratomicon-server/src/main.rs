@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use stratomicon_core::RuntimeMode;
-use stratomicon_server::config::{usage_text, CliParseOutcome, ServerConfig, TransportMode};
+use stratomicon_server::config::{
+    parse_loopback_bind_address, usage_text, CliParseOutcome, ServerConfig, TransportMode,
+};
 use stratomicon_server::error::ServerError;
 use stratomicon_server::{run_http_server, run_stdio_server, ServerState};
 
@@ -66,7 +68,7 @@ fn resolve_effective_bind_address(
         .config_document()
         .get_module_str("server", "bind_address")
     {
-        if let Ok(parsed) = raw_address.trim().parse::<SocketAddr>() {
+        if let Ok(parsed) = parse_loopback_bind_address(raw_address) {
             return Ok(parsed);
         }
     }
@@ -136,5 +138,35 @@ async fn try_run() -> Result<(), ServerError> {
             run_http_server(bind_address, state).await
         }
         TransportMode::Stdio => run_stdio_server(state).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use stratomicon_protocol::ConfigScopeDto;
+
+    use super::*;
+
+    #[test]
+    fn resolve_effective_bind_address_resolves_localhost_from_config_nom() {
+        let config = ServerConfig::parse_args_and_env(["stratomicon-server"], |_| None)
+            .expect("default config");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let _ = state
+            .core()
+            .set_config_option(
+                ConfigScopeDto {
+                    kind: "module".to_owned(),
+                    name: "server".to_owned(),
+                },
+                "bind_address",
+                &json!("localhost:4567"),
+            )
+            .expect("set localhost bind_address in config.nom");
+
+        let resolved =
+            resolve_effective_bind_address(&config, &state).expect("resolve bind address");
+        assert_eq!(resolved.to_string(), "127.0.0.1:4567");
     }
 }

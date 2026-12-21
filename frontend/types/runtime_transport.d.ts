@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Ambient TypeScript contracts for Tauri v2 runtime bridges, vaults, server lifecycle,
+ * native file pickers, and frontend-to-core transport adapters.
+ */
+
+/** Minimal Tauri v2 `core` bridge contract exposed on `window.__TAURI__`. */
+interface TauriCoreBridge {
+    invoke: (command: string, payload?: Record<string, unknown>) => Promise<unknown>;
+}
+
+/** Minimal Tauri v2 `event` bridge contract exposed on `window.__TAURI__`. */
+interface TauriEventBridge {
+    listen: (
+        channel: string,
+        handler: (event: unknown) => void
+    ) => Promise<() => void> | (() => void);
+}
+
+/** Minimal Tauri v2 global runtime bridge injected into WebViews. */
+interface TauriGlobal {
+    core?: TauriCoreBridge;
+    event?: TauriEventBridge;
+}
+
+/** Host global/window shape accepted by transport and App Shell adapters. */
+interface StratomiconGlobalObject {
+    ResizeObserver?: typeof ResizeObserver;
+    STRATOMICON_API_URL?: string;
+    __TAURI__?: TauriGlobal;
+    __TAURI_INTERNALS__?: Record<string, unknown>;
+    addEventListener?: Window["addEventListener"];
+    clearInterval?: typeof clearInterval;
+    clearTimeout?: typeof clearTimeout;
+    customElements?: CustomElementRegistry;
+    document?: Document;
+    fetch?: typeof fetch;
+    innerHeight?: number;
+    innerWidth?: number;
+    location?: Location;
+    navigator?: Navigator;
+    removeEventListener?: Window["removeEventListener"];
+    setInterval?: typeof setInterval;
+    setTimeout?: typeof setTimeout;
+    [key: string]: unknown;
+}
+
+/** Augment global `Window` with optional Stratomicon and Tauri v2 bridge properties. */
+interface Window {
+    STRATOMICON_API_URL?: string;
+    __TAURI__?: TauriGlobal;
+    __TAURI_INTERNALS__?: Record<string, unknown>;
+}
+
+/** Augment ambient global scope for `globalThis` property access in transport adapters. */
+declare var STRATOMICON_API_URL: string | undefined;
+declare var __TAURI__: TauriGlobal | undefined;
+declare var __TAURI_INTERNALS__: Record<string, unknown> | undefined;
+
+/** Aggregate rule-blind SQLite index statistics DTO. */
+interface IndexStats {
+    blockCount: number;
+    brokenLinkCount: number;
+    entityCount: number;
+    entityCountsByDirective: Record<string, number>;
+    linkCount: number;
+}
+
+interface MemoryTrimReport {
+    clearedWasmModules: number;
+    trimmedIndex: boolean;
+}
+
+/** Runtime status snapshot DTO returned across Tauri IPC and HTTP. */
+interface RuntimeStatus {
+    applicationName: string;
+    coreVersion: string;
+    eventSeq: number;
+    externalPluginsPath: string | null;
+    health: string;
+    mode: string;
+    vaultEpoch: number;
+    vaultPath: string | null;
+    vaultState: string;
+}
+
+/** Embedded or standalone HTTP/MCP server lifecycle status DTO. */
+interface ServerStatus {
+    allowRemoteVaultSwitch: boolean;
+    autoStart: boolean;
+    bindAddress: string;
+    listenAddress: string | null;
+    mcpEnabled: boolean;
+    mcpUrl: string | null;
+    mode: string;
+    state: string;
+}
+
+/** Desktop or mobile window frame state DTO. */
+interface WindowState {
+    available: boolean;
+    decorated: boolean;
+    frameMode: string;
+    maximized: boolean;
+    platform: string;
+}
+
+/** Native OS dialog and external opener capabilities DTO. */
+interface PlatformCapabilities {
+    externalOpenSupported: boolean;
+    fileChooserSupported: boolean;
+    folderPickerSupported: boolean;
+    iosArchitectedUntested: boolean;
+    platform: string;
+    revealInExplorerSupported: boolean;
+}
+
+/** Registered local vault metadata DTO. */
+interface VaultEntry {
+    id: string;
+    name: string;
+    parentPath: string;
+    path: string;
+}
+
+/** Known-vault registry snapshot DTO. */
+interface VaultRegistrySnapshot {
+    activeVaultId: string | null;
+    activeVaultPath: string | null;
+    vaults: VaultEntry[];
+}
+
+/** High-level vault snapshot DTO returned when opening or switching a vault. */
+interface VaultSnapshot {
+    entities: EntitySummary[];
+    files: VaultFileEntry[];
+    folders: string[];
+    stats: IndexStats;
+    vaultPath: string;
+}
+
+/** Response DTO returned after creating, renaming, or moving a registered vault. */
+interface VaultMutationResult {
+    activeVaultChanged: boolean;
+    registry: VaultRegistrySnapshot;
+    snapshot: VaultSnapshot | null;
+    vault: VaultEntry;
+}
+
+/** Native OS file dialog filter group. */
+interface FilePickerFilter {
+    extensions: string[];
+    name: string;
+}
+
+/** Options accepted by native OS file open and save dialogs. */
+interface FilePickerOptions {
+    defaultFileName?: string | null;
+    filters?: FilePickerFilter[];
+    initialPath?: string | null;
+    title?: string | null;
+}
+
+/** Unified frontend-to-core transport contract implemented by Tauri IPC and HTTP adapters. */
+interface StratomiconTransport {
+    call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
+    clearLogs: () => Promise<LogSnapshot>;
+    clearWorkspaceState?: () => Promise<WorkspaceStateMutation>;
+    closeVault: () => Promise<RuntimeStatus>;
+    closeWindow: () => Promise<null>;
+    copyVaultFile?: (
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<VaultFileEntry>;
+    createEntity: (request: CreateEntityRequest) => Promise<EntityDetail>;
+    createFolder: (relativePath: string) => Promise<string[]>;
+    createVault: (
+        parentPath: string,
+        vaultName: string,
+        seedIfEmpty?: boolean
+    ) => Promise<VaultMutationResult>;
+    deleteEntity: (entityId: string) => Promise<IndexStats>;
+    deleteFolder?: (relativePath: string, recursive?: boolean) => Promise<DeletedFolder>;
+    deleteVaultFile?: (relativePath: string) => Promise<IndexStats>;
+    getActiveSchema: () => Promise<ActiveSchema>;
+    getConfig: () => Promise<ConfigSnapshot>;
+    getEntity: (entityId: string) => Promise<EntityDetail>;
+    getLogs: () => Promise<LogSnapshot>;
+    getPlatformCapabilities: () => Promise<PlatformCapabilities>;
+    getRuntimeStatus: () => Promise<RuntimeStatus>;
+    getServerStatus: () => Promise<ServerStatus>;
+    getSyncRulesFor: (relativePath: string) => Promise<ResolvedSyncRules>;
+    getWindowState: () => Promise<WindowState>;
+    getWorkspaceState?: () => Promise<WorkspaceStateSnapshot>;
+    invokePluginCommand: (
+        pluginId: string,
+        command: string,
+        payload?: Record<string, unknown>
+    ) => Promise<unknown>;
+    kind: "http" | "tauri" | string;
+    listEntities: (filter?: EntityFilter) => Promise<EntitySummary[]>;
+    listFileHandlers: () => Promise<FileHandlerPreference[]>;
+    listFolders: () => Promise<string[]>;
+    listPlugins: () => Promise<PluginDescriptor[]>;
+    listVaultFiles: () => Promise<VaultFileEntry[]>;
+    listVaults: () => Promise<VaultRegistrySnapshot>;
+    logEvent: (
+        level: string,
+        subsystem: string,
+        event: string,
+        fields?: Record<string, unknown>,
+        message?: string | null
+    ) => Promise<LogRecordResponse>;
+    minimizeWindow: () => Promise<null>;
+    moveEntity: (entityId: string, newRelativePath: string) => Promise<EntityDetail>;
+    moveFolder?: (oldRelativePath: string, newRelativePath: string) => Promise<RenamedFolder>;
+    moveVault: (vaultId: string, newParentPath: string) => Promise<VaultMutationResult>;
+    moveVaultFile: (oldRelativePath: string, newRelativePath: string) => Promise<MovedVaultFile>;
+    openFileExternally: (relativePath: string) => Promise<null>;
+    openVault: (
+        rawPath?: string | null,
+        seedIfEmpty?: boolean,
+        mustExist?: boolean
+    ) => Promise<VaultSnapshot>;
+    openVaultFile: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
+    pickFile: (options?: FilePickerOptions) => Promise<string | null>;
+    pickFiles: (options?: FilePickerOptions) => Promise<string[]>;
+    pickFolder: (initialPath?: string | null, title?: string | null) => Promise<string | null>;
+    pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginClearWorkspaceState?: (
+        pluginId: string,
+        expectedVaultEpoch?: number | null
+    ) => Promise<WorkspaceStateMutation>;
+    pluginCopyVaultFile?: (
+        pluginId: string,
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<VaultFileEntry>;
+    pluginDeleteFolder?: (
+        pluginId: string,
+        relativePath: string,
+        recursive?: boolean
+    ) => Promise<DeletedFolder>;
+    pluginDeleteVaultFile?: (pluginId: string, relativePath: string) => Promise<IndexStats>;
+    pluginGetConfig: (
+        pluginId: string,
+        scope: ConfigScope,
+        key?: string | null
+    ) => Promise<unknown>;
+    pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
+    pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
+    pluginLogEvent: (
+        pluginId: string,
+        level: string,
+        event: string,
+        fields?: Record<string, unknown>,
+        message?: string | null
+    ) => Promise<LogRecordResponse>;
+    pluginMoveFolder?: (
+        pluginId: string,
+        oldRelativePath: string,
+        newRelativePath: string
+    ) => Promise<RenamedFolder>;
+    pluginMoveVaultFile: (
+        pluginId: string,
+        oldRelativePath: string,
+        newRelativePath: string
+    ) => Promise<MovedVaultFile>;
+    pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
+    pluginRemoveConfigOption: (
+        pluginId: string,
+        key: string,
+        scope?: ConfigScope | null
+    ) => Promise<unknown>;
+    pluginRenameFolder: (
+        pluginId: string,
+        oldRelativePath: string,
+        newName: string
+    ) => Promise<RenamedFolder>;
+    pluginSaveRawTextFile: (
+        pluginId: string,
+        relativePath: string,
+        content: string
+    ) => Promise<RawTextFileDetail>;
+    pluginSaveWorkspaceState?: (
+        pluginId: string,
+        version: number,
+        data: unknown,
+        expectedVaultEpoch?: number | null,
+        requestOptions?: { keepalive?: boolean } | null
+    ) => Promise<WorkspaceStateMutation>;
+    pluginSetConfigOption: (
+        pluginId: string,
+        key: string,
+        value: ConfigValue,
+        scope?: ConfigScope | null
+    ) => Promise<unknown>;
+    pluginSystemFsCancelJob?: (pluginId: string, jobId: string) => Promise<boolean>;
+    pluginSystemFsCompressEntries?: (
+        pluginId: string,
+        paths: string[],
+        targetArchivePath: string,
+        options?: SystemCompressOptions | null
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsCopyEntries?: (
+        pluginId: string,
+        sourcePaths: string[],
+        targetDir: string,
+        options?: SystemTransferOptions | null
+    ) => Promise<SystemFsBatchOutcome[]>;
+    pluginSystemFsCreateDirectory?: (
+        pluginId: string,
+        parentPath: string,
+        name: string
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsCreateFile?: (
+        pluginId: string,
+        parentPath: string,
+        name: string
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsDeletePermanently?: (
+        pluginId: string,
+        paths: string[],
+        options?: SystemDeleteOptions | null
+    ) => Promise<null>;
+    pluginSystemFsEmptyTrash?: (pluginId: string) => Promise<null>;
+    pluginSystemFsGetCapabilities?: (pluginId: string) => Promise<SystemFsCapabilities>;
+    pluginSystemFsListDirectory?: (
+        pluginId: string,
+        path: string,
+        options?: SystemListDirectoryOptions | null
+    ) => Promise<SystemDirListing>;
+    pluginSystemFsListOpenWithApps?: (pluginId: string, path: string) => Promise<SystemAppInfo[]>;
+    pluginSystemFsListPlaces?: (pluginId: string) => Promise<SystemPlaceEntry[]>;
+    pluginSystemFsListRecents?: (
+        pluginId: string,
+        options?: SystemRecentsOptions | null
+    ) => Promise<SystemFsEntry[]>;
+    pluginSystemFsListTrash?: (pluginId: string) => Promise<SystemTrashEntry[]>;
+    pluginSystemFsMoveEntries?: (
+        pluginId: string,
+        sourcePaths: string[],
+        targetDir: string,
+        options?: SystemTransferOptions | null
+    ) => Promise<SystemFsBatchOutcome[]>;
+    pluginSystemFsOpenTerminal?: (pluginId: string, directoryPath: string) => Promise<null>;
+    pluginSystemFsOpenWithApp?: (
+        pluginId: string,
+        path: string,
+        appId?: string | null
+    ) => Promise<null>;
+    pluginSystemFsRenameEntry?: (
+        pluginId: string,
+        path: string,
+        newName: string
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsRestoreTrashEntries?: (pluginId: string, ids: string[]) => Promise<null>;
+    pluginSystemFsSearchDirectory?: (
+        pluginId: string,
+        rootPath: string,
+        options?: SystemSearchOptions | null
+    ) => Promise<SystemFsEntry[]>;
+    pluginSystemFsSetExecutable?: (
+        pluginId: string,
+        path: string,
+        executable: boolean
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsStatPath?: (pluginId: string, path: string) => Promise<SystemFsEntry>;
+    pluginSystemFsTrashEntries?: (pluginId: string, paths: string[]) => Promise<null>;
+    pluginSystemFsUnwatchDirectory?: (pluginId: string, watchId: string) => Promise<boolean>;
+    pluginSystemFsWatchDirectory?: (pluginId: string, path: string) => Promise<string | null>;
+    readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
+    rebuildIndex: () => Promise<IndexStats>;
+    removeConfigOption: (scope: ConfigScope, key: string) => Promise<ConfigSnapshot>;
+    removeVaultFromList: (vaultId: string) => Promise<VaultRegistrySnapshot>;
+    renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
+    renameVault: (vaultId: string, newName: string) => Promise<VaultMutationResult>;
+    resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
+    resolveVaultFileUrl: (relativePath: string) => string | null;
+    revealFileInExplorer: (relativePath: string) => Promise<null>;
+    revealVaultInExplorer: (vaultId: string) => Promise<null>;
+    saveEntity: (file: NomFile) => Promise<EntityDetail>;
+    saveFile: (options?: FilePickerOptions) => Promise<string | null>;
+    saveRawConfigNom: (rawSource: string) => Promise<ConfigSnapshot>;
+    saveRawNom: (entityId: string, rawSource: string) => Promise<EntityDetail>;
+    saveRawNomFile: (relativePath: string, rawSource: string) => Promise<RawNomSaveResult>;
+    saveRawTextFile: (relativePath: string, content: string) => Promise<RawTextFileDetail>;
+    saveShellWorkspaceState?: (
+        version: number,
+        data: unknown,
+        expectedVaultEpoch?: number | null,
+        requestOptions?: { keepalive?: boolean } | null
+    ) => Promise<WorkspaceStateMutation>;
+    saveWorkspaceStateBatch?: (
+        update: WorkspaceStateBatchUpdate,
+        requestOptions?: { keepalive?: boolean } | null
+    ) => Promise<WorkspaceStateMutation>;
+    setAllowExternalPlugins: (allowed: boolean) => Promise<PluginDescriptor[]>;
+    setConfigOption: (
+        scope: ConfigScope,
+        key: string,
+        value: ConfigValue
+    ) => Promise<ConfigSnapshot>;
+    setFileHandler: (extension: string, handler: string) => Promise<FileHandlerPreference[]>;
+    setGlobalWasmEnabled: (enabled: boolean) => Promise<PluginDescriptor[]>;
+    setPluginEnabled: (pluginId: string, enabled: boolean) => Promise<PluginDescriptor>;
+    setPluginHostPermissions?: (
+        pluginId: string,
+        permissions: string[]
+    ) => Promise<PluginDescriptor>;
+    setPluginWasmApproval: (pluginId: string, approved: boolean) => Promise<PluginDescriptor>;
+    setVaultPath: (rawPath: string) => Promise<RuntimeStatus>;
+    startServer: () => Promise<ServerStatus>;
+    startWindowDragging: () => Promise<null>;
+    stopServer: () => Promise<ServerStatus>;
+    subscribeEvents: (
+        handler: (envelope: CoreEventEnvelope) => void,
+        options?: { retryDelayMs?: number; since?: number }
+    ) => () => void;
+    subscribeExternalFileDrop?: (
+        handler: (event: ExternalFileDropTransportEvent) => void
+    ) => () => void;
+    subscribeWindowCloseRequested?: (handler: () => void) => () => void;
+    toggleMaximizeWindow: () => Promise<WindowState>;
+    trimMemory?: () => Promise<MemoryTrimReport>;
+    validateRawNom: (
+        rawSource: string,
+        relativePath?: string | null
+    ) => Promise<RawNomValidation>;
+    writeClipboardText?: (text: string) => Promise<boolean>;
+}
+
+/** Capability-scoped transport proxy exposed to UI plugins and file-handler Web Components. */
+interface ScopedPluginTransport {
+    call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
+    createEntity?: (request: CreateEntityRequest) => Promise<EntityDetail>;
+    createFolder?: (relativePath: string) => Promise<string[]>;
+    deleteEntity?: (entityId: string) => Promise<IndexStats>;
+    getActiveSchema?: () => Promise<ActiveSchema>;
+    getEntity?: (entityId: string) => Promise<EntityDetail>;
+    getSyncRulesFor?: (relativePath: string) => Promise<ResolvedSyncRules>;
+    hasEventStream?: boolean;
+    invokePluginCommand: (
+        pluginId: string,
+        command: string,
+        payload?: Record<string, unknown>
+    ) => Promise<unknown>;
+    kind: "http" | "tauri" | string;
+    listEntities?: (filter?: EntityFilter) => Promise<EntitySummary[]>;
+    listFolders?: () => Promise<string[]>;
+    listPlugins?: () => Promise<PluginDescriptor[]>;
+    listVaultFiles?: () => Promise<VaultFileEntry[]>;
+    moveEntity?: (entityId: string, newRelativePath: string) => Promise<EntityDetail>;
+    openFileExternally?: (relativePath: string) => Promise<null>;
+    openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
+    pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginClearWorkspaceState?: (
+        pluginId: string,
+        expectedVaultEpoch?: number | null
+    ) => Promise<WorkspaceStateMutation>;
+    pluginCopyVaultFile: (
+        pluginId: string,
+        sourceRelativePath: string,
+        targetRelativePath: string
+    ) => Promise<VaultFileEntry>;
+    pluginDeleteFolder: (
+        pluginId: string,
+        relativePath: string,
+        recursive?: boolean
+    ) => Promise<DeletedFolder>;
+    pluginDeleteVaultFile: (pluginId: string, relativePath: string) => Promise<IndexStats>;
+    pluginGetConfig: (
+        pluginId: string,
+        scope: ConfigScope,
+        key?: string | null
+    ) => Promise<unknown>;
+    pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
+    pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
+    pluginLogEvent: (
+        pluginId: string,
+        level: string,
+        event: string,
+        fields?: Record<string, unknown>,
+        message?: string | null
+    ) => Promise<LogRecordResponse>;
+    pluginMoveFolder: (
+        pluginId: string,
+        oldRelativePath: string,
+        newRelativePath: string
+    ) => Promise<RenamedFolder>;
+    pluginMoveVaultFile: (
+        pluginId: string,
+        oldRelativePath: string,
+        newRelativePath: string
+    ) => Promise<MovedVaultFile>;
+    pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
+    pluginRemoveConfigOption: (
+        pluginId: string,
+        key: string,
+        scope?: ConfigScope | null
+    ) => Promise<unknown>;
+    pluginRenameFolder: (
+        pluginId: string,
+        oldRelativePath: string,
+        newName: string
+    ) => Promise<RenamedFolder>;
+    pluginSaveRawTextFile: (
+        pluginId: string,
+        relativePath: string,
+        content: string
+    ) => Promise<RawTextFileDetail>;
+    pluginSaveWorkspaceState?: (
+        pluginId: string,
+        version: number,
+        data: unknown,
+        expectedVaultEpoch?: number | null,
+        requestOptions?: { keepalive?: boolean } | null
+    ) => Promise<WorkspaceStateMutation>;
+    pluginSetConfigOption: (
+        pluginId: string,
+        key: string,
+        value: ConfigValue,
+        scope?: ConfigScope | null
+    ) => Promise<unknown>;
+    readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
+    resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
+    resolveVaultFileUrl?: (relativePath: string) => string | null;
+    revealFileInExplorer?: (relativePath: string) => Promise<null>;
+    saveEntity?: (file: NomFile) => Promise<EntityDetail>;
+    saveRawNom?: (entityId: string, rawSource: string) => Promise<EntityDetail>;
+    saveRawNomFile?: (relativePath: string, rawSource: string) => Promise<RawNomSaveResult>;
+    saveRawTextFile?: (relativePath: string, content: string) => Promise<RawTextFileDetail>;
+    validateRawNom?: (
+        rawSource: string,
+        relativePath?: string | null
+    ) => Promise<RawNomValidation>;
+}

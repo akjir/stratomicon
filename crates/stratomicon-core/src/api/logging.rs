@@ -130,11 +130,17 @@ impl CoreApi {
         if !self.plugins.is_plugin_active(plugin_id) {
             return Err(CoreError::Plugin(PluginError::PluginDisabled));
         }
-        if !self.logger.is_enabled() {
+        let effective_level = if level == LogLevel::Crash && !self.plugins.is_core_plugin(plugin_id)
+        {
+            LogLevel::Error
+        } else {
+            level
+        };
+        if !self.logger.should_record_plugin(effective_level) {
             return Ok(false);
         }
         let recorded = self.logger.record(
-            level,
+            effective_level,
             &LogSource::Plugin(plugin_id.to_owned()),
             event,
             fields,

@@ -1278,3 +1278,512 @@ test("generic schema_form_view edits entity fields and variadic tags without mut
         app.dispose();
     }
 });
+
+test("save serializer executes 3 overlapping saves strictly sequentially in FIFO order", async () => {
+    const { createSaveController } = await import(
+        "../../plugins/core/app-base/ui/save_controller.js"
+    );
+    const { createWorkspacePaneRuntime } = await import(
+        "../../plugins/core/app-base/ui/workspace_pane_state.js"
+    );
+    const { createTabWorkspace } = await import(
+        "../../plugins/core/app-base/ui/workspace_model.js"
+    );
+
+    const baseTransport = createFakeTransport();
+    const initialDetail = await baseTransport.getEntity(WELCOME_ENTITY_ID);
+    const events = [];
+    let activeSaves = 0;
+    let maxConcurrency = 0;
+    const resolvers = [];
+
+    const transport = {
+        ...baseTransport,
+        saveEntity(file) {
+            const label = getBlockFieldString(file.entity.blocks[1], "body", "");
+            events.push(`start:${label}`);
+            activeSaves += 1;
+            maxConcurrency = Math.max(maxConcurrency, activeSaves);
+            return new Promise((resolve) => {
+                resolvers.push(async () => {
+                    const result = await baseTransport.saveEntity(file);
+                    activeSaves -= 1;
+                    events.push(`end:${label}`);
+                    resolve(result);
+                });
+            });
+        },
+    };
+
+    const leftPane = createWorkspacePaneRuntime("left");
+    leftPane.activeDetail = initialDetail;
+    leftPane.draftFile = JSON.parse(JSON.stringify(initialDetail.file));
+    leftPane.editMode = true;
+    const rightPane = createWorkspacePaneRuntime("right");
+
+    const runtime = {
+        autoSaveDebounceMs: 20,
+        disposed: false,
+        elements: { statsNode: null },
+        getFocusedPane: () => leftPane,
+        getMountedPanes: () => [],
+        getPane: (paneId) => (paneId === "right" ? rightPane : leftPane),
+        getVisiblePanes: () => [leftPane],
+        panes: { left: leftPane, right: rightPane },
+        shell: {
+            getActivePanelViewId: () => "files",
+            setStatus() {},
+        },
+        state: {
+            allEntities: [],
+            collapsedFolders: new Set(),
+            editorConfig: { autoFormat: true, autoIndent: true, tabWidth: 4 },
+            inFlightSavePromise: null,
+            saveQueueTail: Promise.resolve(),
+            stats: initialDetail.stats,
+            vaultFiles: [],
+            vaultFolders: [],
+            vaultGeneration: 1,
+            workspace: createTabWorkspace(),
+        },
+        transport,
+    };
+
+    const controllers = {
+        explorer: { rebuildLookupAndSelectors() {}, syncRightPanelViews() {} },
+        inline: null,
+        navigation: { pushTabsToShell() {} },
+        reactive: { hideExternalChangeBanner() {} },
+        renderer: { renderActiveWorkspace() {} },
+        save: null,
+    };
+    controllers.save = createSaveController(runtime, controllers);
+
+    const makePayload = (text) => {
+        const cloned = JSON.parse(JSON.stringify(initialDetail.file));
+        cloned.entity.blocks[1].children[0].arguments[0].value = text;
+        return cloned;
+    };
+
+    const save1 = controllers.save.saveStructuredEntity(makePayload("first"), "Saved 1", null, "left");
+    const save2 = controllers.save.saveStructuredEntity(makePayload("second"), "Saved 2", null, "left");
+    const save3 = controllers.save.saveStructuredEntity(makePayload("third"), "Saved 3", null, "left");
+
+    await flushMicrotasks();
+    assert.equal(resolvers.length, 1, "only save 1 may enter transport while in flight");
+    assert.equal(maxConcurrency, 1, "initial concurrency must be 1");
+
+    await resolvers.shift()();
+    await flushMicrotasks();
+    assert.equal(resolvers.length, 1, "save 2 must enter transport without save 3 running concurrently");
+    assert.equal(maxConcurrency, 1, "save 2 and save 3 must never overlap after save 1 resolves");
+
+    await resolvers.shift()();
+    await flushMicrotasks();
+    assert.equal(resolvers.length, 1, "save 3 must run after save 2 completes");
+    assert.equal(maxConcurrency, 1);
+
+    await resolvers.shift()();
+    await Promise.all([save1, save2, save3]);
+
+    assert.equal(maxConcurrency, 1, "serialized saves must maintain concurrency <= 1");
+    assert.deepEqual(events, [
+        "start:first",
+        "end:first",
+        "start:second",
+        "end:second",
+        "start:third",
+        "end:third",
+    ]);
+});
+
+test("status-bar Undo refuses cross-vault saves and preserves another active entity in the same vault", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport();
+    let subscribedHandler = null;
+    const transport = {
+        ...baseTransport,
+        subscribeEvents(handler) {
+            subscribedHandler = handler;
+            return () => {
+                subscribedHandler = null;
+            };
+        },
+    };
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Enter Edit mode on Welcome, click text block to expand controls, and remove it to arm Status-bar Undo.
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const textSurface = documentObject.getElementById("display-blocks").querySelector(".block-text-body");
+        textSurface.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const removeButton = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Remove");
+        assert.ok(removeButton, "expanded block card must expose Remove button");
+        removeButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(baseTransport.calls.saveEntity.length, 1);
+        const undoButton = documentObject.getElementById("undo-action-button");
+        assert.equal(undoButton.hidden, false, "removing a block must expose Status-bar Undo");
+
+        // Switch to Core architecture in the SAME vault, then click Undo.
+        const coreItem = documentObject
+            .getElementById("document-list")
+            .querySelectorAll(".tree-file-item")
+            .find((button) => button.dataset.entityId === CORE_DESIGN_ENTITY_ID);
+        coreItem.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("doc-id-badge").textContent, CORE_DESIGN_ENTITY_ID);
+
+        undoButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(
+            baseTransport.calls.saveEntity.length,
+            2,
+            "Undo in the same vault must still persist restored Entity A on disk"
+        );
+        assert.equal(baseTransport.calls.saveEntity[1].entity.id, WELCOME_ENTITY_ID);
+        assert.equal(
+            documentObject.getElementById("doc-id-badge").textContent,
+            CORE_DESIGN_ENTITY_ID,
+            "Undo for Entity A must NOT overwrite Entity B currently displayed in the active pane"
+        );
+
+        // Tab stays in Edit mode on Core architecture: click its text block and remove it to arm Undo again.
+        const coreTextSurface = documentObject.getElementById("display-blocks").querySelector(".block-text-body");
+        coreTextSurface.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const coreRemove = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Remove");
+        coreRemove.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(baseTransport.calls.saveEntity.length, 3);
+        assert.equal(undoButton.hidden, false);
+
+        // Simulate vault close + new vault generation before Undo is clicked.
+        subscribedHandler({
+            event: { type: "vault_closed" },
+            seq: 1,
+            source: "ui",
+            vaultEpoch: 2,
+        });
+        await flushMicrotasks();
+
+        undoButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(
+            baseTransport.calls.saveEntity.length,
+            3,
+            "Status-bar Undo must refuse to save an entity from a previous vault generation"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("external entity sync preserves edits typed while getEntity is in flight and treats dirty inline tags as dirty", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport();
+    let subscribedHandler = null;
+    let releaseDelayedGet = null;
+    let interceptNextGet = false;
+
+    const transport = {
+        ...baseTransport,
+        getEntity(entityId) {
+            if (interceptNextGet && entityId === WELCOME_ENTITY_ID) {
+                interceptNextGet = false;
+                return new Promise((resolve) => {
+                    releaseDelayedGet = async () => {
+                        resolve(await baseTransport.getEntity(entityId));
+                    };
+                });
+            }
+            return baseTransport.getEntity(entityId);
+        },
+        subscribeEvents(handler) {
+            subscribedHandler = handler;
+            return () => {
+                subscribedHandler = null;
+            };
+        },
+    };
+    const app = mountApp({
+        autoSaveDebounceMs: 500,
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        // Enter Edit mode on Welcome.
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // 1. Trigger external update with delayed getEntity, then type into text block while IPC is in flight.
+        interceptNextGet = true;
+        subscribedHandler({
+            event: { entityId: WELCOME_ENTITY_ID, type: "entity_updated" },
+            seq: 1,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await waitMs(70);
+        assert.equal(typeof releaseDelayedGet, "function", "external sync must be awaiting getEntity");
+
+        const textSurface = documentObject.getElementById("display-blocks").querySelector(".block-text-body");
+        textSurface.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        textarea.value = "Typed during getEntity round-trip";
+        textarea.dispatchEvent({ type: "input" });
+
+        await releaseDelayedGet();
+        await flushMicrotasks();
+
+        const currentTextarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        assert.ok(currentTextarea, "active inline editor must not be torn down by stale external reload");
+        assert.equal(
+            currentTextarea.value,
+            "Typed during getEntity round-trip",
+            "draft typed while getEntity was in flight must be preserved"
+        );
+        assert.equal(
+            documentObject.getElementById("external-change-banner").hidden,
+            false,
+            "conflict banner must appear instead of overwriting draft typed during IPC"
+        );
+
+        // Dismiss banner and cancel text edit cleanly.
+        documentObject.getElementById("external-change-keep-button").dispatchEvent({ type: "click" });
+        currentTextarea.dispatchEvent({ key: "Escape", type: "keydown" });
+        await flushMicrotasks();
+
+        // 2. Open inline tags, type an uncommitted tag, then trigger external update.
+        const addTagButton = documentObject.getElementById("display-header-meta-slot").querySelector(".tag-chip-add");
+        assert.ok(addTagButton, "Edit mode must expose + Add tag button");
+        addTagButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const tagInput = documentObject.getElementById("display-header-meta-slot").querySelector(".inline-tag-input");
+        assert.ok(tagInput, "clicking + Tag must open .inline-tag-input");
+        tagInput.value = "unsaved_tag";
+        tagInput.dispatchEvent({ type: "input" });
+
+        subscribedHandler({
+            event: { entityId: WELCOME_ENTITY_ID, type: "entity_updated" },
+            seq: 2,
+            source: "mcp",
+            vaultEpoch: 1,
+        });
+        await waitMs(80);
+        await flushMicrotasks();
+
+        assert.equal(
+            documentObject.getElementById("external-change-banner").hidden,
+            false,
+            "dirty .inline-tag-input must surface conflict banner on external update"
+        );
+        const survivingTagInput = documentObject
+            .getElementById("display-header-meta-slot")
+            .querySelector(".inline-tag-input");
+        assert.ok(survivingTagInput, "external update must not wipe active .inline-tag-input");
+        assert.equal(survivingTagInput.value, "unsaved_tag");
+    } finally {
+        app.dispose();
+    }
+});
+
+test("adding a block commits unsaved inline tags and post-await inline actions survive vault close", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport();
+    let subscribedHandler = null;
+    let releaseSlowSave = null;
+    let pauseNextSave = false;
+
+    const transport = {
+        ...baseTransport,
+        saveEntity(file) {
+            if (pauseNextSave) {
+                pauseNextSave = false;
+                return new Promise((resolve) => {
+                    releaseSlowSave = async () => {
+                        resolve(await baseTransport.saveEntity(file));
+                    };
+                });
+            }
+            return baseTransport.saveEntity(file);
+        },
+        subscribeEvents(handler) {
+            subscribedHandler = handler;
+            return () => {
+                subscribedHandler = null;
+            };
+        },
+    };
+    const app = mountApp({
+        autoSaveDebounceMs: 500,
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        // 1. Open inline tags, enter a new tag without pressing Enter, then click "+ Text" in Add block bar.
+        const addTagButton = documentObject.getElementById("display-header-meta-slot").querySelector(".tag-chip-add");
+        assert.ok(addTagButton, "Edit mode must expose + Add tag button");
+        addTagButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const tagInput = documentObject.getElementById("display-header-meta-slot").querySelector(".inline-tag-input");
+        tagInput.value = "priority";
+        tagInput.dispatchEvent({ type: "input" });
+
+        const addTextBlockButton = documentObject.querySelector('[data-display-add-block="text"]');
+        assert.ok(addTextBlockButton, "display-add-block-bar must expose text block button");
+        addTextBlockButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(
+            baseTransport.calls.saveEntity.length,
+            1,
+            "Add block must commit unsaved inline tags before inserting the new block"
+        );
+        assert.ok(
+            getEntityTags(baseTransport.calls.saveEntity[0].entity.fields).includes("priority"),
+            "unsaved tag entered in .inline-tag-input must be saved rather than discarded"
+        );
+        assert.ok(
+            documentObject.getElementById("display-blocks").querySelector(".block-card-editing"),
+            "newly added block must open in inline edit mode after tags commit"
+        );
+
+        // 2. Trigger a slow inline commit via duplicate block while closing the vault mid-await -> zero TypeError.
+        const editingTextarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        editingTextarea.value = "Draft before vault close";
+        editingTextarea.dispatchEvent({ type: "input" });
+
+        pauseNextSave = true;
+        const duplicateButton = documentObject
+            .getElementById("display-blocks")
+            .querySelector(".block-card-editing")
+            .querySelectorAll("button")
+            .find((button) => button.textContent === "Duplicate");
+        assert.ok(duplicateButton);
+        duplicateButton.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        subscribedHandler({
+            event: { type: "vault_closed" },
+            seq: 1,
+            source: "ui",
+            vaultEpoch: 2,
+        });
+        await flushMicrotasks();
+
+        if (typeof releaseSlowSave === "function") {
+            await releaseSlowSave();
+        }
+        await flushMicrotasks();
+        assert.equal(documentObject.getElementById("empty-state").hidden, false);
+    } finally {
+        app.dispose();
+    }
+});
+
+test("Ctrl+Shift+B/I/E and IME composing shortcuts do not hijack inline text formatting", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        documentObject.getElementById("mode-toggle-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const textSurface = documentObject.getElementById("display-blocks").querySelector(".block-text-body");
+        textSurface.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const textarea = documentObject.getElementById("display-blocks").querySelector("textarea");
+        textarea.value = "hello";
+        textarea.setSelectionRange(0, 5);
+
+        for (const key of ["I", "B", "E"]) {
+            let prevented = false;
+            textarea.dispatchEvent({
+                ctrlKey: true,
+                key,
+                preventDefault() {
+                    prevented = true;
+                },
+                shiftKey: true,
+                type: "keydown",
+            });
+            assert.equal(prevented, false, `Ctrl+Shift+${key} must not be hijacked by inline formatting`);
+            assert.equal(textarea.value, "hello", `Ctrl+Shift+${key} must not mutate textarea value`);
+        }
+
+        let composingPrevented = false;
+        textarea.dispatchEvent({
+            ctrlKey: true,
+            isComposing: true,
+            key: "b",
+            preventDefault() {
+                composingPrevented = true;
+            },
+            shiftKey: false,
+            type: "keydown",
+        });
+        assert.equal(composingPrevented, false, "IME composing Ctrl+B must not trigger formatting");
+        assert.equal(textarea.value, "hello");
+
+        // Plain Ctrl+B still applies bold formatting.
+        let boldPrevented = false;
+        textarea.dispatchEvent({
+            ctrlKey: true,
+            isComposing: false,
+            key: "b",
+            preventDefault() {
+                boldPrevented = true;
+            },
+            shiftKey: false,
+            type: "keydown",
+        });
+        assert.equal(boldPrevented, true, "plain Ctrl+B must still format bold");
+        assert.equal(textarea.value, "**hello**");
+    } finally {
+        app.dispose();
+    }
+});

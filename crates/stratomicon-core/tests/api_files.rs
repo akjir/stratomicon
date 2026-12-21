@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use stratomicon_core::{
     ConfigScope, ConfigValue, ConflictResolutionPolicy, CoreApi, CoreError, CoreEvent,
-    FileDispatchResult, FileHandlerPreferenceEntry, OpenedVaultFile, PluginError, RuntimeMode,
-    SyncStrategy,
+    ExternalFileReconcileOutcome, FileDispatchResult, FileHandlerPreferenceEntry, MutationSource,
+    OpenedVaultFile, PluginError, RuntimeMode, SyncStrategy,
 };
 
 fn assert_invalid_move_targets_rejected(core: &mut CoreApi) {
@@ -747,4 +747,89 @@ fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
     ));
 
     let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn cross_parent_folder_move_rejects_case_insensitive_sibling_collision_and_uppercase_nom_opens_natively(
+) {
+    let vault_dir = common::unique_temp_vault("folder-collision-and-upper-nom");
+    fs::create_dir_all(vault_dir.join("a").join("Notes")).expect("create a/Notes");
+    fs::create_dir_all(vault_dir.join("b").join("Notes")).expect("create b/Notes");
+    fs::write(
+        vault_dir.join("UpperNote.NOM"),
+        "NOM 1.0.0\n\nrecord 4uPpErNo01 2026-12-06T12:00:00Z {\n}\n",
+    )
+    .expect("write UpperNote.NOM");
+
+    let mut core = common::core_with_app_plugins();
+    let opened_vault = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    assert_eq!(opened_vault.stats.entity_count, 1);
+
+    // Cross-parent move a/Notes -> b/notes must detect existing b/Notes via canonical comparison.
+    assert!(matches!(
+        core.move_folder("a/Notes", "b/notes"),
+        Err(CoreError::FolderAlreadyExists)
+    ));
+
+    // Uppercase .NOM file opens natively and reconciles as an entity consistently.
+    let opened = core
+        .open_vault_file("UpperNote.NOM", None)
+        .expect("UpperNote.NOM must open natively");
+    assert!(matches!(
+        opened,
+        OpenedVaultFile::NomEntity { ref detail, .. } if detail.file.entity.id == "4uPpErNo01" && detail.title == "UpperNote"
+    ));
+
+    fs::write(
+        vault_dir.join("ExternalAdd.NOM"),
+        "NOM 1.0.0\n\nrecord 5eXtAdD002 2026-12-06T12:00:00Z {\n}\n",
+    )
+    .expect("write ExternalAdd.NOM");
+    let reconciled = core
+        .reconcile_external_file_change("ExternalAdd.NOM", MutationSource::FileWatcher)
+        .expect("reconcile ExternalAdd.NOM");
+    assert!(matches!(
+        reconciled,
+        ExternalFileReconcileOutcome::EntityCreated { ref entity_id, .. } if entity_id == "5eXtAdD002"
+    ));
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_parent_checks_precede_target_metadata_probes_without_existence_oracle() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = common::unique_temp_vault("symlink-parent-oracle");
+    let vault_dir = workspace.join("vault");
+    let outside_dir = workspace.join("outside");
+    fs::create_dir_all(&vault_dir).expect("vault dir");
+    fs::create_dir_all(outside_dir.join("existing_subdir")).expect("outside subdir");
+    fs::write(outside_dir.join("existing_file.txt"), "secret").expect("outside file");
+    fs::write(vault_dir.join("inside.txt"), "local").expect("inside file");
+    symlink(&outside_dir, vault_dir.join("escape_dir")).expect("symlink parent");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    // Must return InvalidRelativeFolderPath / InvalidRelativeVaultPath, NEVER TargetPathExists!
+    assert!(matches!(
+        core.create_folder("escape_dir/existing_subdir"),
+        Err(CoreError::InvalidRelativeFolderPath)
+    ));
+    assert!(matches!(
+        core.copy_vault_file("inside.txt", "escape_dir/existing_file.txt"),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+    assert!(matches!(
+        core.move_vault_file("inside.txt", "escape_dir/existing_file.txt"),
+        Err(CoreError::InvalidRelativeVaultPath)
+    ));
+
+    let _ = fs::remove_dir_all(&workspace);
 }

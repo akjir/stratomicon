@@ -17,9 +17,9 @@ use stratomicon_ruleset::{
 };
 
 use crate::error::CoreError;
+use crate::fs_util::read_regular_file_bounded_utf8;
 use crate::nom::{extract_plain_text_and_links, EntityLink, LinkKind};
 use crate::runtime::RelativeNomPath;
-use crate::storage::fs_util::read_regular_file_bounded_utf8;
 
 use super::schema::{
     DiscoveredNomFile, FileStatSignature, PreparedBlockFieldRow, PreparedBlockRow,
@@ -94,6 +94,21 @@ impl<'a> ActiveRuleContext<'a> {
     }
 }
 
+/// Mutable accumulators populated while extracting one flattened block's fields, links, and FTS text.
+struct BlockExtractionSink<'a> {
+    block_fields: &'a mut Vec<PreparedBlockFieldRow>,
+    fts_buffer: &'a mut String,
+    links: &'a mut Vec<EntityLink>,
+    plain_buffer: &'a mut String,
+}
+
+/// Mutable accumulators populated while extracting direct entity fields, links, and FTS text.
+struct EntityExtractionSink<'a> {
+    entity_fields: &'a mut Vec<PreparedEntityFieldRow>,
+    fts_buffer: &'a mut String,
+    links: &'a mut Vec<EntityLink>,
+}
+
 /// Flattened block item paired with its resolved optional ruleset context for single-pass indexing.
 struct FlattenedBlock<'a> {
     block: &'a BlockNode,
@@ -138,25 +153,27 @@ pub(super) fn prepare_entity_rows(
 
     let mut entity_fields = Vec::with_capacity(entity.fields.len().min(MAX_INDEXED_ENTITY_FIELDS));
     let mut links = Vec::new();
-    for (field_index, field) in entity.fields.iter().enumerate() {
-        extract_direct_entity_field(
-            field_index,
-            field,
-            entity_context,
-            &mut entity_fields,
-            &mut links,
-        );
+    let mut fts_body_lower = String::new();
+    {
+        let mut entity_sink = EntityExtractionSink {
+            entity_fields: &mut entity_fields,
+            fts_buffer: &mut fts_body_lower,
+            links: &mut links,
+        };
+        for (field_index, field) in entity.fields.iter().enumerate() {
+            extract_direct_entity_field(field_index, field, entity_context, &mut entity_sink);
+        }
     }
 
     let flattened = flatten_entity_blocks_with_rules(entity, entity_rule, registry);
     let mut blocks = Vec::with_capacity(flattened.len());
     let mut block_fields = Vec::new();
     for item in flattened {
-        let block_row = extract_flattened_block(&item, &mut block_fields, &mut links);
+        let block_row =
+            extract_flattened_block(&item, &mut block_fields, &mut links, &mut fts_body_lower);
         blocks.push(block_row);
     }
 
-    let fts_body_lower = build_fts_body_lower(&entity_fields, &blocks, &block_fields);
     PreparedEntityRows {
         block_count: i64::try_from(entity.blocks.len()).unwrap_or(i64::MAX),
         block_fields,
@@ -191,26 +208,6 @@ fn append_fts_fragment(fts_buffer: &mut String, fragment: &str) {
     fts_buffer.push_str(truncate_utf8(&lowered, remaining));
 }
 
-/// Builds the bounded lowercased `entity_search_fts.body_text` document matching all field and block text.
-fn build_fts_body_lower(
-    entity_fields: &[PreparedEntityFieldRow],
-    blocks: &[PreparedBlockRow],
-    block_fields: &[PreparedBlockFieldRow],
-) -> String {
-    let mut fts_buffer = String::new();
-    for field in entity_fields {
-        append_fts_fragment(&mut fts_buffer, &field.value_plain);
-    }
-    for block in blocks {
-        append_fts_fragment(&mut fts_buffer, &block.plain_text);
-    }
-    for field in block_fields {
-        append_fts_fragment(&mut fts_buffer, &field.field_name);
-        append_fts_fragment(&mut fts_buffer, &field.value_plain);
-    }
-    fts_buffer
-}
-
 /// Appends one trimmed plain-text fragment to `plain_buffer` separated by a single ASCII space.
 fn append_plain_fragment(plain_buffer: &mut String, fragment: &str) {
     let trimmed = fragment.trim();
@@ -223,45 +220,37 @@ fn append_plain_fragment(plain_buffer: &mut String, fragment: &str) {
     plain_buffer.push_str(trimmed);
 }
 
-/// Extracts bounded block-field rows, plain text, and links for one direct [`FieldNode`] of a block.
+/// Extracts bounded block-field rows, plain text, links, and single-copy untruncated FTS text
+/// for one direct [`FieldNode`] of a block.
 fn extract_block_field(
     item: &FlattenedBlock<'_>,
     field: &FieldNode,
-    plain_buffer: &mut String,
-    block_fields: &mut Vec<PreparedBlockFieldRow>,
-    links: &mut Vec<EntityLink>,
+    sink: &mut BlockExtractionSink<'_>,
 ) {
+    append_fts_fragment(sink.fts_buffer, &field.name);
     for (argument_index, token) in field.arguments.iter().enumerate() {
-        extract_block_field_argument(
-            item,
-            &field.name,
-            argument_index,
-            token,
-            plain_buffer,
-            block_fields,
-            links,
-        );
+        extract_block_field_argument(item, &field.name, argument_index, token, sink);
     }
 }
 
-/// Projects one positional argument token of a block field into plain text, a bounded row, and links.
+/// Projects one positional argument token of a block field into plain text, a bounded row, links,
+/// and untruncated FTS body text (bounded globally by `MAX_FTS_BODY_BYTES`).
 fn extract_block_field_argument(
     item: &FlattenedBlock<'_>,
     field_name: &str,
     argument_index: usize,
     token: &ArgumentToken,
-    plain_buffer: &mut String,
-    block_fields: &mut Vec<PreparedBlockFieldRow>,
-    links: &mut Vec<EntityLink>,
+    sink: &mut BlockExtractionSink<'_>,
 ) {
     let argument_index_i64 = i64::try_from(argument_index).unwrap_or(i64::MAX);
-    let record_row = block_fields.len() < MAX_INDEXED_BLOCK_FIELDS_PER_FILE;
+    let record_row = sink.block_fields.len() < MAX_INDEXED_BLOCK_FIELDS_PER_FILE;
     match token {
         ArgumentToken::BareWord(raw) => {
-            append_plain_fragment(plain_buffer, raw);
+            append_plain_fragment(sink.plain_buffer, raw);
+            append_fts_fragment(sink.fts_buffer, raw);
             if record_row {
                 let capped = truncate_utf8(raw, MAX_INDEXED_VALUE_BYTES).to_owned();
-                block_fields.push(PreparedBlockFieldRow {
+                sink.block_fields.push(PreparedBlockFieldRow {
                     argument_index: argument_index_i64,
                     block_directive: item.block.directive.clone(),
                     block_path: item.block_path.clone(),
@@ -277,15 +266,20 @@ fn extract_block_field_argument(
                 field_name,
                 argument_index,
                 item.rule_context,
-                links,
+                sink.links,
             );
         }
         ArgumentToken::QuotedString(text) => {
-            let plain =
-                extract_quoted_plain_and_links(text, Some(&item.block_path), field_name, links);
-            append_plain_fragment(plain_buffer, &plain);
+            let plain = extract_quoted_plain_and_links(
+                text,
+                Some(&item.block_path),
+                field_name,
+                sink.links,
+            );
+            append_plain_fragment(sink.plain_buffer, &plain);
+            append_fts_fragment(sink.fts_buffer, &plain);
             if record_row {
-                block_fields.push(PreparedBlockFieldRow {
+                sink.block_fields.push(PreparedBlockFieldRow {
                     argument_index: argument_index_i64,
                     block_directive: item.block.directive.clone(),
                     block_path: item.block_path.clone(),
@@ -299,13 +293,12 @@ fn extract_block_field_argument(
     }
 }
 
-/// Extracts bounded `entity_fields` rows and links for one direct Entity [`FieldNode`].
+/// Extracts bounded `entity_fields` rows, links, and untruncated FTS text for one direct Entity [`FieldNode`].
 fn extract_direct_entity_field(
     field_index: usize,
     field: &FieldNode,
     entity_context: Option<ActiveRuleContext<'_>>,
-    entity_fields: &mut Vec<PreparedEntityFieldRow>,
-    links: &mut Vec<EntityLink>,
+    sink: &mut EntityExtractionSink<'_>,
 ) {
     for (argument_index, token) in field.arguments.iter().enumerate() {
         extract_direct_entity_field_argument(
@@ -314,30 +307,29 @@ fn extract_direct_entity_field(
             argument_index,
             token,
             entity_context,
-            entity_fields,
-            links,
+            sink,
         );
     }
 }
 
-/// Projects one positional argument token of a direct Entity field into a bounded row and links.
+/// Projects one positional argument token of a direct Entity field into a bounded row, links, and FTS text.
 fn extract_direct_entity_field_argument(
     field_index: usize,
     field_name: &str,
     argument_index: usize,
     token: &ArgumentToken,
     entity_context: Option<ActiveRuleContext<'_>>,
-    entity_fields: &mut Vec<PreparedEntityFieldRow>,
-    links: &mut Vec<EntityLink>,
+    sink: &mut EntityExtractionSink<'_>,
 ) {
     let record_field_rows = field_index < MAX_INDEXED_ENTITY_FIELDS;
     let field_index_i64 = i64::try_from(field_index).unwrap_or(i64::MAX);
     let argument_index_i64 = i64::try_from(argument_index).unwrap_or(i64::MAX);
     match token {
         ArgumentToken::BareWord(raw) => {
+            append_fts_fragment(sink.fts_buffer, raw);
             if record_field_rows {
                 let capped = truncate_utf8(raw, MAX_INDEXED_VALUE_BYTES).to_owned();
-                entity_fields.push(PreparedEntityFieldRow {
+                sink.entity_fields.push(PreparedEntityFieldRow {
                     argument_index: argument_index_i64,
                     field_index: field_index_i64,
                     field_name: field_name.to_owned(),
@@ -346,12 +338,20 @@ fn extract_direct_entity_field_argument(
                     value_raw: capped,
                 });
             }
-            maybe_push_field_ref_link(raw, None, field_name, argument_index, entity_context, links);
+            maybe_push_field_ref_link(
+                raw,
+                None,
+                field_name,
+                argument_index,
+                entity_context,
+                sink.links,
+            );
         }
         ArgumentToken::QuotedString(text) => {
-            let plain = extract_quoted_plain_and_links(text, None, field_name, links);
+            let plain = extract_quoted_plain_and_links(text, None, field_name, sink.links);
+            append_fts_fragment(sink.fts_buffer, &plain);
             if record_field_rows {
-                entity_fields.push(PreparedEntityFieldRow {
+                sink.entity_fields.push(PreparedEntityFieldRow {
                     argument_index: argument_index_i64,
                     field_index: field_index_i64,
                     field_name: field_name.to_owned(),
@@ -364,16 +364,25 @@ fn extract_direct_entity_field_argument(
     }
 }
 
-/// Projects one flattened block node into its [`PreparedBlockRow`], block fields, and links.
+/// Projects one flattened block node into its [`PreparedBlockRow`], block fields, links, and FTS text.
 fn extract_flattened_block(
     item: &FlattenedBlock<'_>,
     block_fields: &mut Vec<PreparedBlockFieldRow>,
     links: &mut Vec<EntityLink>,
+    fts_buffer: &mut String,
 ) -> PreparedBlockRow {
     let mut plain_buffer = String::new();
-    for member in &item.block.children {
-        if let BlockMember::Field(field) = member {
-            extract_block_field(item, field, &mut plain_buffer, block_fields, links);
+    {
+        let mut sink = BlockExtractionSink {
+            block_fields,
+            fts_buffer,
+            links,
+            plain_buffer: &mut plain_buffer,
+        };
+        for member in &item.block.children {
+            if let BlockMember::Field(field) = member {
+                extract_block_field(item, field, &mut sink);
+            }
         }
     }
     let plain_text = truncate_utf8(&plain_buffer, MAX_INDEXED_VALUE_BYTES).to_owned();
@@ -689,6 +698,40 @@ acme_board 4bOaRd0001 2026-12-06T12:00:00Z {
                     target_entity_id: "7tPlN0tE1a".to_owned(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn fts_body_keeps_text_past_column_cap_without_duplicating_block_fields() {
+        let padding = "a".repeat(MAX_INDEXED_VALUE_BYTES + 256);
+        let source = format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "record 4fTsLoNg01 2026-12-06T12:00:00Z {{\n",
+                "    note n1 2026-12-06T12:00:00Z {{\n",
+                "        body \"{padding} TailMarkerOnce\"\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            padding = padding
+        );
+        let parsed = parse_nom_base_str(&source).expect("parse long note");
+        let path = RelativeNomPath::parse("notes/Long.nom").expect("path");
+        let prepared = prepare_entity_rows(
+            &path,
+            &parsed,
+            &CompiledRegistry::empty(),
+            FileStatSignature::default(),
+        );
+        assert_eq!(
+            prepared.fts_body_lower.matches("tailmarkeronce").count(),
+            1,
+            "FTS body must contain untruncated text past 1,024 bytes exactly once without 2x duplication"
+        );
+        assert_eq!(
+            prepared.blocks[0].plain_text.len(),
+            MAX_INDEXED_VALUE_BYTES,
+            "relational blocks.plain_text stays bounded at MAX_INDEXED_VALUE_BYTES"
         );
     }
 }

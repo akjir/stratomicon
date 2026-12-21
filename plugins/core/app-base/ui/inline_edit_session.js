@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Per-pane inline display-mode editing session lifecycle, deferred blur coordination, tag/title/block
+ * commit transitions, and post-await entity guards for `app-base`.
+ */
+
+import { cloneNomFile, nomFilesEqual, parseTagsInput } from "./editor_model.js";
+import { getEntityTags, setEntityTags } from "./nom_ast_helpers.js";
+
+/**
+ * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_types.js").AppBaseInlineTarget} AppBaseInlineTarget
+ * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
+ * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
+ */
+
+/**
+ * Cancels the active inline edit in `paneId` and reverts disk state when autosave already persisted draft edits.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ */
+export function cancelInlineEdit(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    const { autocomplete, state } = runtime;
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    clearPendingInlineBlur(runtime, pane.paneId);
+    if (pane.activeDetail === null) {
+        return;
+    }
+    autocomplete.close();
+    const wasTitleEdit = pane.inlineTarget?.kind === "title";
+    const originFile = pane.inlineOriginFile;
+    const needsDiskRevert =
+        !wasTitleEdit &&
+        (pane.inlineAutoSaved || state.inFlightSavePromise !== null) &&
+        originFile !== null;
+    pane.inlineTarget = null;
+    pane.draftTitle = null;
+    pane.inlineOriginFile = null;
+    pane.inlineAutoSaved = false;
+
+    if (needsDiskRevert) {
+        pane.draftFile = cloneNomFile(originFile);
+        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        void revertInlineEditToOrigin(runtime, controllers, pane, originFile);
+        return;
+    }
+    pane.draftFile = cloneNomFile(pane.activeDetail.file);
+    controllers.renderer.renderActiveWorkspace(pane.paneId);
+    controllers.save.setNotice("Canceled inline edit.", "info");
+}
+
+/**
+ * Clears any pending deferred inline blur commit task and timer on `paneId` (or `"all"` panes).
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId | "all"} [paneId] Target pane ID or `"all"`.
+ */
+export function clearPendingInlineBlur(runtime, paneId) {
+    if (paneId === "all") {
+        for (const pane of [runtime.panes.left, runtime.panes.right]) {
+            clearPaneBlurState(pane);
+        }
+        return;
+    }
+    clearPaneBlurState(runtime.getPane(paneId));
+}
+
+/**
+ * Commits the currently active inline title or building-block edit in `paneId` to disk.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<boolean>}
+ */
+export async function commitInlineEdit(runtime, controllers, paneId) {
+    const pane = runtime.getPane(paneId);
+    const { autocomplete, state } = runtime;
+    if (pane.isCommittingInline) {
+        return true;
+    }
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    clearPendingInlineBlur(runtime, pane.paneId);
+    if (pane.activeDetail === null || pane.draftFile === null) {
+        return false;
+    }
+    const capturedGeneration = state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    pane.isCommittingInline = true;
+    try {
+        autocomplete.close();
+        if (state.inFlightSavePromise !== null) {
+            await controllers.save.waitForInFlightSave();
+        }
+        if (
+            !isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId) ||
+            pane.draftFile === null
+        ) {
+            return false;
+        }
+        if (pane.inlineTarget?.kind === "title") {
+            return await controllers.save.commitTitleRename(pane.paneId);
+        }
+        if (!controllers.save.isStructuredDirty(pane.paneId)) {
+            pane.inlineTarget = null;
+            pane.draftTitle = null;
+            pane.inlineOriginFile = null;
+            pane.inlineAutoSaved = false;
+            controllers.renderer.renderActiveWorkspace(pane.paneId);
+            return true;
+        }
+        return await controllers.save.saveStructuredEntity(
+            pane.draftFile,
+            "Saved changes to .nom file.",
+            null,
+            pane.paneId
+        );
+    } finally {
+        pane.isCommittingInline = false;
+    }
+}
+
+/**
+ * Parses and appends tags entered in the inline tags editor of `paneId`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} rawTags Raw comma or space-separated tag input.
+ * @param {boolean} fromBlur Whether triggered by focus loss instead of explicit submit.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function commitInlineTags(runtime, controllers, rawTags, fromBlur = false, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.isCommittingInline) {
+        return;
+    }
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    clearPendingInlineBlur(runtime, pane.paneId);
+    if (pane.activeDetail === null) {
+        return;
+    }
+    const addedTags = parseTagsInput(rawTags);
+    if (addedTags.length === 0) {
+        if (fromBlur) {
+            pane.inlineTarget = null;
+            pane.inlineOriginFile = null;
+            pane.inlineAutoSaved = false;
+            controllers.renderer.renderActiveWorkspace(pane.paneId);
+        } else {
+            cancelInlineEdit(runtime, controllers, pane.paneId);
+        }
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    pane.isCommittingInline = true;
+    try {
+        if (runtime.state.inFlightSavePromise !== null) {
+            await controllers.save.waitForInFlightSave();
+        }
+        if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+            return;
+        }
+        const nextFile = cloneNomFile(pane.activeDetail.file);
+        const mergedTags = getEntityTags(nextFile.entity.fields);
+        const existingSet = new Set(mergedTags);
+        for (const tag of addedTags) {
+            if (!existingSet.has(tag)) {
+                existingSet.add(tag);
+                mergedTags.push(tag);
+            }
+        }
+        setEntityTags(nextFile.entity, mergedTags);
+        await controllers.save.saveStructuredEntity(
+            nextFile,
+            "Updated entity tags.",
+            null,
+            pane.paneId
+        );
+    } finally {
+        pane.isCommittingInline = false;
+    }
+}
+
+/**
+ * Commits any currently active inline edit in `pane` before performing a quick block or tag mutation.
+ * Re-verifies vault generation and active entity identity after awaiting so callers never dereference `null`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @returns {Promise<boolean>}
+ */
+export async function ensureInlineCommitted(runtime, controllers, pane) {
+    if (pane.activeDetail === null) {
+        return false;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    clearPendingInlineBlur(runtime, pane.paneId);
+    if (runtime.state.inFlightSavePromise !== null) {
+        await controllers.save.waitForInFlightSave();
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return false;
+    }
+    if (pane.inlineTarget?.kind === "title") {
+        if (controllers.save.isTitleDirty(pane.paneId)) {
+            const committed = await commitInlineEdit(runtime, controllers, pane.paneId);
+            return (
+                committed &&
+                isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+            );
+        }
+        pane.inlineTarget = null;
+        pane.draftTitle = null;
+        return true;
+    }
+    if (pane.inlineTarget?.kind === "tags") {
+        const rawTags =
+            pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
+        await commitInlineTags(runtime, controllers, rawTags, true, pane.paneId);
+        return isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId);
+    }
+    if (pane.inlineTarget !== null && controllers.save.isStructuredDirty(pane.paneId)) {
+        const committed = await commitInlineEdit(runtime, controllers, pane.paneId);
+        return (
+            committed &&
+            isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+        );
+    }
+    return true;
+}
+
+/**
+ * Records pointer-down state during capture so clicks inside inline overlays do not prematurely blur.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {MouseEvent} event Capture-phase mouse down event.
+ */
+export function handleCapturePointerDown(runtime, event) {
+    runtime.pointerState.pointerDown = true;
+    runtime.pointerState.pointerDownTarget = event.target ?? null;
+}
+
+/**
+ * Clears capture-phase pointer state and flushes any deferred inline blur commit across panes.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ */
+export function handleCapturePointerUp(runtime) {
+    runtime.pointerState.pointerDown = false;
+    runtime.pointerState.pointerDownTarget = null;
+    for (const pane of [runtime.panes.left, runtime.panes.right]) {
+        if (pane.inlineBlurState.pendingTask !== null) {
+            schedulePendingInlineBlur(runtime, pane);
+        }
+    }
+}
+
+/**
+ * Schedules an inline commit when focus moves outside `editorRoot`, autocomplete, and context menus.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {HTMLElement} editorRoot Active inline editor root element.
+ * @param {FocusEvent} event Focus-out event.
+ * @param {() => void} commitAction Commit callback to run if focus leaves.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ */
+export function handleInlineFocusOut(runtime, editorRoot, event, commitAction, paneId) {
+    const pane = runtime.getPane(paneId);
+    const { pointerState, shell } = runtime;
+    const targetReference = pane.inlineTarget;
+    if (
+        targetReference === null ||
+        !pane.editMode ||
+        pane.rawMode ||
+        pane.isCommittingInline ||
+        shell.isContextMenuOpen()
+    ) {
+        return;
+    }
+    const relatedTarget = event.relatedTarget ?? null;
+    if (isInsideEditorOrOverlay(runtime, relatedTarget, editorRoot)) {
+        return;
+    }
+    if (
+        relatedTarget === null &&
+        pointerState.pointerDown &&
+        isInsideEditorOrOverlay(runtime, pointerState.pointerDownTarget, editorRoot)
+    ) {
+        return;
+    }
+
+    pane.inlineBlurState.pendingTask = {
+        commitAction,
+        editorRoot,
+        sourceTarget: event.target ?? null,
+        targetReference,
+    };
+    if (pointerState.pointerDown) {
+        return;
+    }
+    schedulePendingInlineBlur(runtime, pane);
+}
+
+/**
+ * Updates `paneId`'s working draft `NomFile` on live input from an entity view and schedules autosave.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {NomFile} updatedFile Updated working draft `NomFile`.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ */
+export function handleInputFile(runtime, controllers, updatedFile, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null || !pane.editMode) {
+        return;
+    }
+    pane.draftFile = updatedFile;
+    controllers.save.scheduleAutoSave(pane.paneId);
+}
+
+/**
+ * Returns true when `runtime` is live on `capturedGeneration` and `pane` still displays `expectedEntityId`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {number} capturedGeneration Vault generation captured prior to awaiting.
+ * @param {string} expectedEntityId Entity identifier captured prior to awaiting.
+ * @returns {boolean}
+ */
+export function isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId) {
+    return (
+        !runtime.disposed &&
+        runtime.state.vaultGeneration === capturedGeneration &&
+        pane.activeDetail !== null &&
+        pane.activeDetail.file.entity.id === expectedEntityId
+    );
+}
+
+/**
+ * Commits any prior inline target in `paneId` and opens inline editing on `nextTarget`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBaseInlineTarget} nextTarget Inline target descriptor (`title`, `tags`, or `block`).
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function startInlineEdit(runtime, controllers, nextTarget, paneId) {
+    const pane = runtime.getPane(paneId);
+    if (pane.activeDetail === null || !pane.editMode) {
+        return;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    controllers.save.clearAutoSaveTimer(pane.paneId);
+    clearPendingInlineBlur(runtime, pane.paneId);
+    if (runtime.state.inFlightSavePromise !== null) {
+        await controllers.save.waitForInFlightSave();
+        if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+            return;
+        }
+    }
+    if (
+        needsAsyncCommitForPriorTarget(controllers, pane) &&
+        !(await commitPriorInlineTarget(runtime, controllers, pane))
+    ) {
+        return;
+    }
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)) {
+        return;
+    }
+    pane.draftFile = cloneNomFile(pane.activeDetail.file);
+    pane.draftTitle =
+        nextTarget?.kind === "title"
+            ? controllers.save.getActiveEntityTitle(pane.paneId)
+            : null;
+    pane.inlineOriginFile = cloneNomFile(pane.activeDetail.file);
+    pane.inlineAutoSaved = false;
+    pane.highlightedBlockId = null;
+    pane.inlineTarget = nextTarget;
+    controllers.renderer.renderActiveWorkspace(pane.paneId, { focusInlineTarget: true });
+}
+
+/**
+ * Clears deferred blur task and timer fields on one pane.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ */
+function clearPaneBlurState(pane) {
+    pane.inlineBlurState.pendingTask = null;
+    if (pane.inlineBlurState.pendingTimerId !== null) {
+        clearTimeout(pane.inlineBlurState.pendingTimerId);
+        pane.inlineBlurState.pendingTimerId = null;
+    }
+}
+
+/**
+ * Commits any currently open inline edit target in `pane` before switching to a new inline target.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @returns {Promise<boolean>}
+ */
+async function commitPriorInlineTarget(runtime, controllers, pane) {
+    if (pane.activeDetail === null) {
+        return false;
+    }
+    const capturedGeneration = runtime.state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    if (pane.inlineTarget?.kind === "title") {
+        if (controllers.save.isTitleDirty(pane.paneId)) {
+            const committed = await commitInlineEdit(runtime, controllers, pane.paneId);
+            return (
+                committed &&
+                isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+            );
+        }
+        pane.draftTitle = null;
+        return true;
+    }
+    if (pane.inlineTarget?.kind === "tags") {
+        const rawTags =
+            pane.viewport?.displayPane?.querySelector?.(".inline-tag-input")?.value ?? "";
+        await commitInlineTags(runtime, controllers, rawTags, true, pane.paneId);
+        return isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId);
+    }
+    if (pane.inlineTarget !== null && controllers.save.isStructuredDirty(pane.paneId)) {
+        const committed = await commitInlineEdit(runtime, controllers, pane.paneId);
+        return (
+            committed &&
+            isPaneEntityStillActive(runtime, pane, capturedGeneration, expectedEntityId)
+        );
+    }
+    return true;
+}
+
+/**
+ * Executes a deferred inline blur commit on `pane` when focus truly left the editor and its overlays.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ */
+function flushPendingInlineBlur(runtime, pane) {
+    const { documentObject, shell } = runtime;
+    const task = pane.inlineBlurState.pendingTask;
+    clearPaneBlurState(pane);
+    if (task === null) {
+        return;
+    }
+    if (
+        !pane.editMode ||
+        pane.rawMode ||
+        pane.isCommittingInline ||
+        pane.inlineTarget !== task.targetReference ||
+        shell.isContextMenuOpen()
+    ) {
+        return;
+    }
+    const activeElement = documentObject.activeElement ?? null;
+    if (
+        activeElement !== task.sourceTarget &&
+        isInsideEditorOrOverlay(runtime, activeElement, task.editorRoot)
+    ) {
+        return;
+    }
+    task.commitAction();
+}
+
+/**
+ * Returns true when `candidateNode` sits inside the active inline editor, autocomplete popover, or context menu.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {EventTarget | Node | null | undefined} candidateNode Node receiving focus or pointer input.
+ * @param {HTMLElement} editorRoot Active inline editor container.
+ * @returns {boolean}
+ */
+function isInsideEditorOrOverlay(runtime, candidateNode, editorRoot) {
+    if (candidateNode === null || candidateNode === undefined) {
+        return false;
+    }
+    const node = /** @type {Node} */ (candidateNode);
+    return (
+        editorRoot.contains(node) ||
+        runtime.autocomplete.containsNode(node) ||
+        runtime.shell.isNodeInContextMenu(node)
+    );
+}
+
+/**
+ * Returns true when leaving the current inline edit target in `pane` requires an asynchronous commit.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @returns {boolean}
+ */
+function needsAsyncCommitForPriorTarget(controllers, pane) {
+    if (pane.inlineTarget === null) {
+        return false;
+    }
+    if (pane.inlineTarget.kind === "title") {
+        if (controllers.save.isTitleDirty(pane.paneId)) {
+            return true;
+        }
+        pane.draftTitle = null;
+        return false;
+    }
+    if (pane.inlineTarget.kind === "tags") {
+        return true;
+    }
+    return controllers.save.isStructuredDirty(pane.paneId);
+}
+
+/**
+ * Reverts an already-autosaved inline edit in `pane` back to `originFile` on disk.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {NomFile} originFile File AST snapshot taken when inline editing started.
+ * @returns {Promise<void>}
+ */
+async function revertInlineEditToOrigin(runtime, controllers, pane, originFile) {
+    const capturedGeneration = runtime.state.vaultGeneration;
+    await controllers.save.waitForInFlightSave();
+    if (!isPaneEntityStillActive(runtime, pane, capturedGeneration, originFile.entity.id)) {
+        return;
+    }
+    if (nomFilesEqual(originFile, pane.activeDetail.file)) {
+        pane.draftFile = cloneNomFile(pane.activeDetail.file);
+        controllers.renderer.renderActiveWorkspace(pane.paneId);
+        controllers.save.setNotice("Canceled inline edit.", "info");
+        return;
+    }
+    await controllers.save.saveStructuredEntity(
+        originFile,
+        "Canceled inline edit.",
+        null,
+        pane.paneId
+    );
+}
+
+/**
+ * Schedules a zero-delay timer to flush the pending inline blur task on `pane` after focus settles.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Target viewport pane runtime.
+ */
+function schedulePendingInlineBlur(runtime, pane) {
+    if (pane.inlineBlurState.pendingTask === null) {
+        return;
+    }
+    if (pane.inlineBlurState.pendingTimerId !== null) {
+        clearTimeout(pane.inlineBlurState.pendingTimerId);
+    }
+    pane.inlineBlurState.pendingTimerId = setTimeout(() => {
+        pane.inlineBlurState.pendingTimerId = null;
+        flushPendingInlineBlur(runtime, pane);
+    }, 0);
+}

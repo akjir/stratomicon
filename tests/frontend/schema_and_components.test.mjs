@@ -8,6 +8,7 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { registerCoreNomComponents } from "../../plugins/core/app-base/ui/block_components.js";
@@ -15,6 +16,8 @@ import { validateNomStringControl } from "../../plugins/core/app-base/ui/block_u
 import { validateDraftNomFile } from "../../plugins/core/app-base/ui/editor_model.js";
 import {
     allocateBase62BlockId,
+    defaultArgTokenForSlot,
+    getBlockField,
     getBlockFieldBool,
     getBlockFieldInt,
     getBlockFieldString,
@@ -1213,4 +1216,562 @@ test("context menu suppresses inline prose formatting actions for data-nom-plain
     assert.equal(labels.includes("Insert interlink"), false);
     assert.equal(labels.includes("Copy"), true);
     assert.equal(labels.includes("Select all"), true);
+});
+
+test("resting checklist supports rapid multi-item toggles and reverts checkbox state when onMutateBlock fails or rejects", async () => {
+    const documentObject = createMockDocument();
+    registerCoreNomComponents({
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    });
+
+    const checklistBlock = makeBlock("checklist", "cHkR", [
+        {
+            arguments: [
+                { kind: "bare", value: "false" },
+                { kind: "quoted", value: "First item" },
+            ],
+            name: "item",
+        },
+        {
+            arguments: [
+                { kind: "bare", value: "false" },
+                { kind: "quoted", value: "Second item" },
+            ],
+            name: "item",
+        },
+    ]);
+
+    const mutations = [];
+    const checkEl = documentObject.createElement("stratomicon-checklist-block");
+    checkEl.setPluginContext({
+        nom: {
+            block: checklistBlock,
+            isEditing: false,
+            onMutateBlock(nextBlock) {
+                mutations.push(nextBlock);
+                return true;
+            },
+            readOnly: false,
+        },
+    });
+
+    const checkboxes = checkEl.querySelectorAll('input[type="checkbox"]');
+    assert.equal(checkboxes.length, 2);
+
+    // Rapid toggles on both items before re-render must preserve BOTH toggles.
+    checkboxes[0].dispatchEvent({ type: "change" });
+    checkboxes[1].dispatchEvent({ type: "change" });
+    assert.equal(mutations.length, 2);
+    assert.equal(
+        mutations[1].children[0].arguments[0].value,
+        "true",
+        "Second rapid toggle must preserve first item toggled state"
+    );
+    assert.equal(mutations[1].children[1].arguments[0].value, "true");
+
+    // Rapid second toggle on item 0 must flip back to false instead of sticking on true.
+    checkboxes[0].dispatchEvent({ type: "change" });
+    assert.equal(mutations.length, 3);
+    assert.equal(mutations[2].children[0].arguments[0].value, "false");
+    assert.equal(checkboxes[0].checked, false);
+
+    // Synchronous false return reverts checkbox.checked and row done class.
+    checkEl.updateNomContext({
+        block: checklistBlock,
+        isEditing: false,
+        onMutateBlock() {
+            return false;
+        },
+        readOnly: false,
+    });
+    const syncRevertCheckbox = checkEl.querySelectorAll('input[type="checkbox"]')[0];
+    syncRevertCheckbox.dispatchEvent({ type: "change" });
+    assert.equal(
+        syncRevertCheckbox.checked,
+        false,
+        "Checkbox must revert when onMutateBlock returns false"
+    );
+
+    // Rejected promise reverts checkbox.checked asynchronously.
+    checkEl.updateNomContext({
+        block: checklistBlock,
+        isEditing: false,
+        onMutateBlock() {
+            return Promise.reject(new Error("disk write failed"));
+        },
+        readOnly: false,
+    });
+    const asyncRevertCheckbox = checkEl.querySelectorAll('input[type="checkbox"]')[0];
+    asyncRevertCheckbox.dispatchEvent({ type: "change" });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(
+        asyncRevertCheckbox.checked,
+        false,
+        "Checkbox must revert when onMutateBlock rejects"
+    );
+});
+
+test("STRAT-DOC-005 heading editor omits canonical default numbered=false and continuous=true fields", () => {
+    const documentObject = createMockDocument();
+    registerCoreNomComponents({
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    });
+
+    const headingBlock = makeBlock("heading", "hDgC", [
+        { arguments: [{ kind: "bare", value: "2" }], name: "level" },
+        { arguments: [{ kind: "quoted", value: "Section" }], name: "text" },
+        { arguments: [{ kind: "bare", value: "true" }], name: "numbered" },
+        { arguments: [{ kind: "bare", value: "false" }], name: "continuous" },
+    ]);
+    const headingEl = documentObject.createElement("stratomicon-heading-block");
+    headingEl.setPluginContext({
+        nom: {
+            block: headingBlock,
+            isEditing: true,
+            onDirtyChange() {},
+            readOnly: false,
+        },
+    });
+
+    const [numberedBox, continuousBox] = headingEl.querySelectorAll('input[type="checkbox"]');
+    // Checking continuous (true = canonical default) must remove continuous field.
+    continuousBox.checked = true;
+    continuousBox.dispatchEvent({ type: "change" });
+    assert.equal(
+        getBlockField(headingBlock, "continuous"),
+        null,
+        "continuous=true canonical default must be omitted from heading AST"
+    );
+
+    // Unchecking continuous (false = non-default) writes explicit continuous false.
+    continuousBox.checked = false;
+    continuousBox.dispatchEvent({ type: "change" });
+    assert.equal(getBlockField(headingBlock, "continuous")?.arguments?.[0]?.value, "false");
+
+    // Unchecking numbered (false = canonical default) must remove numbered field.
+    numberedBox.checked = false;
+    numberedBox.dispatchEvent({ type: "change" });
+    assert.equal(
+        getBlockField(headingBlock, "numbered"),
+        null,
+        "numbered=false canonical default must be omitted from heading AST"
+    );
+});
+
+test("<stratomicon-code-block> preserves AST on invalid input and registers STRAT-UI-014 framed chrome", () => {
+    const documentObject = createMockDocument();
+    registerCoreNomComponents({
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    });
+
+    const codeBlock = makeBlock("code", "cOdF", [
+        { arguments: [{ kind: "quoted", value: "rust" }], name: "language" },
+        { arguments: [{ kind: "quoted", value: "fn main() {}" }], name: "body" },
+    ]);
+    const registeredChromes = [];
+    const codeEl = documentObject.createElement("stratomicon-code-block");
+    codeEl.setPluginContext({
+        nom: {
+            block: codeBlock,
+            isEditing: false,
+            onRegisterCardChrome(chrome) {
+                registeredChromes.push(chrome);
+            },
+            readOnly: false,
+        },
+    });
+    assert.deepEqual(registeredChromes, ["framed"]);
+
+    codeEl.updateNomContext({
+        block: codeBlock,
+        isEditing: true,
+        onDirtyChange() {},
+        onRegisterCardChrome(chrome) {
+            registeredChromes.push(chrome);
+        },
+        readOnly: false,
+    });
+    assert.deepEqual(registeredChromes, ["framed", "default"]);
+
+    const langInput = codeEl.querySelector(".code-language-input");
+    const bodyArea = codeEl.querySelector(".code-body-area");
+    langInput.value = "🚀".repeat(65);
+    langInput.dispatchEvent({ type: "input" });
+    assert.equal(
+        getBlockFieldString(codeBlock, "language", ""),
+        "rust",
+        "Invalid language input must NOT mutate live block AST"
+    );
+
+    bodyArea.value = "bad\u001b[31m";
+    bodyArea.dispatchEvent({ type: "input" });
+    assert.equal(
+        getBlockFieldString(codeBlock, "body", ""),
+        "fn main() {}",
+        "Invalid body input must NOT mutate live block AST"
+    );
+});
+
+test("defaultArgTokenForSlot satisfies string lengthRange.min bounds and schema_form_view handles + Value dirty, deep sub-blocks, and IME guards", () => {
+    assert.equal(
+        defaultArgTokenForSlot({ defaultValue: null, lengthRange: null, primitiveType: "string" }).value,
+        ""
+    );
+    const minOne = defaultArgTokenForSlot({
+        defaultValue: null,
+        lengthRange: { max: 64, min: 1 },
+        primitiveType: "string",
+    });
+    assert.equal(minOne.kind, "quoted");
+    assert.ok(minOne.value.length >= 1 && minOne.value.length <= 64);
+
+    const minOneMaxTwo = defaultArgTokenForSlot({
+        defaultValue: null,
+        lengthRange: { max: 2, min: 1 },
+        primitiveType: "string",
+    });
+    assert.ok(minOneMaxTwo.value.length >= 1 && minOneMaxTwo.value.length <= 2);
+
+    const minTenMaxTwenty = defaultArgTokenForSlot({
+        defaultValue: null,
+        lengthRange: { max: 20, min: 10 },
+        primitiveType: "string",
+    });
+    assert.ok(minTenMaxTwenty.value.length >= 10 && minTenMaxTwenty.value.length <= 20);
+
+    // Schema with variadic arg rest AND recursive sub-blocks down to depth 9 (to test MAX_BLOCK_DEPTH = 8 cap).
+    const documentObject = createMockDocument();
+    const deepSchema = {
+        blockRules: [
+            {
+                anyField: null,
+                appliesTo: { kind: "wildcard" },
+                description: "Container",
+                directive: "container",
+                fields: [
+                    {
+                        description: "Variadic labels",
+                        fixedArgs: [],
+                        maxOccurrences: 1,
+                        minOccurrences: 0,
+                        name: "labels",
+                        restArg: {
+                            defaultValue: null,
+                            description: null,
+                            enumValues: [],
+                            floatRange: null,
+                            intRange: null,
+                            kind: "rest",
+                            lengthRange: { max: 32, min: 1 },
+                            maxArgs: 8,
+                            minArgs: 1,
+                            optional: false,
+                            position: null,
+                            primitiveType: "string",
+                        },
+                    },
+                ],
+                maxStmts: 32,
+                namespace: "acme",
+                origin: "external",
+                ruleId: "cNt001",
+                rulesetId: "dEePrUlE01",
+                subBlockRefs: [{ directive: "node", max: 8, min: 0 }],
+                subBlocksMode: "closed",
+                unknownFields: "preserve",
+                unknownSubBlocks: "preserve",
+            },
+        ],
+        entityRules: [],
+        subBlockRules: [
+            {
+                anyField: null,
+                description: "Recursive node",
+                directive: "node",
+                fields: [
+                    {
+                        description: "Title",
+                        fixedArgs: [
+                            {
+                                defaultValue: null,
+                                description: null,
+                                enumValues: [],
+                                floatRange: null,
+                                intRange: null,
+                                kind: "fixed",
+                                lengthRange: null,
+                                maxArgs: null,
+                                minArgs: null,
+                                optional: false,
+                                position: 1,
+                                primitiveType: "string",
+                            },
+                        ],
+                        maxOccurrences: 1,
+                        minOccurrences: 1,
+                        name: "title",
+                        restArg: null,
+                    },
+                ],
+                isPluginPrivate: false,
+                maxStmts: 16,
+                namespace: "acme",
+                origin: "external",
+                parents: { directives: ["container", "node"], kind: "explicit" },
+                ruleId: "nOd001",
+                rulesetId: "dEePrUlE01",
+                subBlockRefs: [{ directive: "node", max: 8, min: 0 }],
+                subBlocksMode: "closed",
+                unknownFields: "preserve",
+                unknownSubBlocks: "preserve",
+            },
+        ],
+    };
+
+    // Build nested sub-blocks from depth 2 down to depth 9.
+    let deepest = {
+        children: [{ arguments: [{ kind: "quoted", value: "depth-9-too-deep" }], kind: "field", name: "title" }],
+        directive: "node",
+        id: "nOd9",
+        kind: "sub_block",
+        modified: null,
+    };
+    for (let depth = 8; depth >= 2; depth -= 1) {
+        deepest = {
+            children: [
+                { arguments: [{ kind: "quoted", value: `depth-${depth}` }], kind: "field", name: "title" },
+                deepest,
+            ],
+            directive: "node",
+            id: `nOd${depth}`,
+            kind: "sub_block",
+            modified: null,
+        };
+    }
+    const containerBlock = {
+        children: [
+            { arguments: [{ kind: "quoted", value: "one" }], kind: "field", name: "labels" },
+            deepest,
+        ],
+        directive: "container",
+        id: "cNt1",
+        modified: null,
+    };
+
+    let dirtyEvents = 0;
+    let rerenderEvents = 0;
+    let commitEvents = 0;
+    let cancelEvents = 0;
+    const host = documentObject.createElement("div");
+    renderGenericBlockView(host, {
+        activeSchema: deepSchema,
+        block: containerBlock,
+        blockRule: deepSchema.blockRules[0],
+        diagnostics: [],
+        file: { deleted: [], entity: { blocks: [containerBlock], directive: "document", fields: [], id: WELCOME_ENTITY_ID }, nomVersion: "1.0.0" },
+        isEditing: true,
+        onCancelInline() {
+            cancelEvents += 1;
+        },
+        onCommitInline() {
+            commitEvents += 1;
+        },
+        onDirtyChange() {
+            dirtyEvents += 1;
+        },
+        onRerender() {
+            rerenderEvents += 1;
+        },
+        readOnly: false,
+    });
+
+    // + Value must mark dirty BEFORE/WITH rerender.
+    const addValueBtn = host.querySelectorAll("button").find((btn) => btn.textContent === "+ Value");
+    assert.ok(addValueBtn, "Variadic rest field must render + Value button");
+    addValueBtn.dispatchEvent({ type: "click" });
+    assert.equal(dirtyEvents, 1, "Clicking + Value must invoke onDirtyChange");
+    assert.equal(rerenderEvents, 1);
+
+    // Depths 2..8 must render editable inputs; depth 9 must be omitted by MAX_BLOCK_DEPTH = 8.
+    const inputs = host.querySelectorAll("input");
+    assert.ok(inputs.some((input) => input.value === "depth-2"), "Depth 2 sub-block must render");
+    assert.ok(inputs.some((input) => input.value === "depth-3"), "Depth 3 sub-block must render");
+    assert.ok(inputs.some((input) => input.value === "depth-8"), "Depth 8 sub-block must render");
+    assert.equal(
+        inputs.some((input) => input.value === "depth-9-too-deep"),
+        false,
+        "Depth 9 sub-block must be bounded by MAX_BLOCK_DEPTH = 8"
+    );
+
+    // IME composition Enter/Escape must not trigger commit/cancel.
+    const firstInput = inputs[0];
+    firstInput.dispatchEvent({ isComposing: true, key: "Enter", type: "keydown" });
+    firstInput.dispatchEvent({ key: "Enter", keyCode: 229, type: "keydown" });
+    firstInput.dispatchEvent({ isComposing: true, key: "Escape", type: "keydown" });
+    firstInput.dispatchEvent({ key: "Escape", keyCode: 229, type: "keydown" });
+    assert.equal(commitEvents, 0);
+    assert.equal(cancelEvents, 0);
+});
+
+test("interaction and accessibility guards suppress edit on text selection and support Enter/Space on role=link elements", () => {
+    const documentObject = createMockDocument();
+    registerCoreNomComponents({
+        HTMLElement: MockElement,
+        customElements: documentObject.customElements,
+    });
+
+    // 1. Callout heading click respects hasSelectedText.
+    let calloutEdits = 0;
+    const calloutEl = documentObject.createElement("stratomicon-callout-block");
+    calloutEl.setPluginContext({
+        nom: {
+            block: makeBlock("callout", "cAlS", [
+                { arguments: [{ kind: "bare", value: "info" }], name: "tone" },
+                { arguments: [{ kind: "quoted", value: "Heading text" }], name: "heading" },
+                { arguments: [{ kind: "quoted", value: "Body text" }], name: "body" },
+            ]),
+            isEditing: false,
+            onStartEdit() {
+                calloutEdits += 1;
+            },
+            readOnly: false,
+        },
+    });
+    documentObject.getSelection = () => ({ isCollapsed: false, toString: () => "Heading" });
+    calloutEl.querySelector(".callout-heading").dispatchEvent({ type: "click" });
+    assert.equal(calloutEdits, 0, "Selecting text on callout heading must not open inline edit");
+
+    // 2. Properties <dt> and <dd> clicks respect hasSelectedText.
+    let propEdits = 0;
+    const propsEl = documentObject.createElement("stratomicon-properties-block");
+    propsEl.setPluginContext({
+        nom: {
+            block: makeBlock("properties", "pRpS", [
+                { arguments: [{ kind: "quoted", value: "active" }], name: "status" },
+            ]),
+            isEditing: false,
+            onStartEdit() {
+                propEdits += 1;
+            },
+            readOnly: false,
+        },
+    });
+    propsEl.querySelector("dt").dispatchEvent({ type: "click" });
+    propsEl.querySelector("dd").dispatchEvent({ type: "click" });
+    assert.equal(propEdits, 0, "Selecting text on properties dt/dd must not open inline edit");
+    documentObject.getSelection = () => ({ isCollapsed: true, toString: () => "" });
+
+    // 3. Template provenance role="link" activates on Enter and Space.
+    const navigatedIds = [];
+    const docEl = documentObject.createElement("stratomicon-document-view");
+    docEl.setPluginContext({
+        nom: {
+            entityLookup: new Map([
+                [TASK_TEMPLATE_ENTITY_ID, { id: TASK_TEMPLATE_ENTITY_ID, titlePlain: "Task tpl" }],
+            ]),
+            file: {
+                deleted: [],
+                entity: {
+                    blocks: [],
+                    directive: "document",
+                    fields: [
+                        { arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" },
+                        { arguments: [{ kind: "bare", value: TASK_TEMPLATE_ENTITY_ID }], name: "template" },
+                    ],
+                    id: WELCOME_ENTITY_ID,
+                },
+                nomVersion: "1.0.0",
+            },
+            onNavigateEntity(targetId) {
+                navigatedIds.push(targetId);
+            },
+            readOnly: true,
+        },
+    });
+    const provLink = docEl.querySelector(".doc-provenance-line").querySelector(".nom-link");
+    provLink.dispatchEvent({ key: "Enter", type: "keydown" });
+    provLink.dispatchEvent({ key: " ", type: "keydown" });
+    assert.deepEqual(
+        navigatedIds,
+        [TASK_TEMPLATE_ENTITY_ID, TASK_TEMPLATE_ENTITY_ID],
+        "Template provenance link must activate on Enter and Space"
+    );
+
+    // 4. Schema address link chip activates on Enter and Space.
+    const externalSchema = makeExternalBoardSchema();
+    const chipNavs = [];
+    const entityHost = documentObject.createElement("div");
+    renderGenericEntityView(entityHost, {
+        activeSchema: externalSchema,
+        detail: null,
+        diagnostics: [],
+        entityLookup: new Map([[WELCOME_ENTITY_ID, { id: WELCOME_ENTITY_ID, titlePlain: "Welcome" }]]),
+        entityRule: externalSchema.entityRules[0],
+        file: {
+            deleted: [],
+            entity: {
+                blocks: [],
+                directive: "acme_board",
+                fields: [{ arguments: [{ kind: "bare", value: WELCOME_ENTITY_ID }], name: "owner" }],
+                id: "2bOaRdEx02",
+            },
+            nomVersion: "1.0.0",
+        },
+        mountBlock() {
+            return Promise.resolve(null);
+        },
+        onNavigateEntity(targetId) {
+            chipNavs.push(targetId);
+        },
+        readOnly: true,
+    });
+    const addressChip = entityHost.querySelector(".nom-link");
+    assert.ok(addressChip);
+    addressChip.dispatchEvent({ key: "Enter", type: "keydown" });
+    addressChip.dispatchEvent({ key: " ", type: "keydown" });
+    assert.deepEqual(
+        chipNavs,
+        [WELCOME_ENTITY_ID, WELCOME_ENTITY_ID],
+        "Schema address link chip must activate on Enter and Space"
+    );
+});
+
+test("app-base.css enforces STRAT-UI-005 tokens, STRAT-UI-007 LTR raw editor isolation, and STRAT-UI-009 popover shadow", () => {
+    const cssText = readFileSync(
+        new URL("../../plugins/core/app-base/ui/app-base.css", import.meta.url),
+        "utf8"
+    );
+
+    assert.equal(
+        cssText.includes("--shadow-md"),
+        false,
+        "app-base.css must not reference undefined --shadow-md"
+    );
+    const ghostMatch = cssText.match(/(?:^|\n)\.tree-drag-ghost\s*\{([^}]*)\}/);
+    assert.ok(ghostMatch !== null && ghostMatch[1].includes("box-shadow: var(--shadow-popover);"));
+
+    // Zero literal hex/rgb/rgba colors outside the permitted .quick-switcher-overlay modal scrim.
+    const withoutScrim = cssText.replace(
+        /\.quick-switcher-overlay\s*\{[^}]*\}/,
+        ".quick-switcher-overlay { /* modal scrim permitted */ }"
+    );
+    assert.equal(
+        /#[0-9a-fA-F]{3,8}|rgba?\(|hsla?\(/.test(withoutScrim),
+        false,
+        "app-base.css must contain zero literal colors outside permitted modal scrims"
+    );
+
+    const rawEditorMatch = cssText.match(/(?:^|\n\n)\.raw-nom-editor\s*\{([^}]*)\}/);
+    assert.ok(rawEditorMatch !== null);
+    assert.ok(rawEditorMatch[1].includes("direction: ltr;"));
+    assert.ok(rawEditorMatch[1].includes("unicode-bidi: isolate;"));
+
+    const rawHighlightsMatch = cssText.match(/(?:^|\n)\.raw-editor-highlights\s*\{([^}]*)\}/);
+    assert.ok(rawHighlightsMatch !== null);
+    assert.ok(rawHighlightsMatch[1].includes("direction: ltr;"));
+    assert.ok(rawHighlightsMatch[1].includes("unicode-bidi: isolate;"));
 });

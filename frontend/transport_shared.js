@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Shared declarative RPC argument builders, DTO normalizer bindings, clipboard text validation,
+ * and plugin/vault URL builders shared between the Tauri IPC and HTTP transport adapters.
+ */
+
+import { validateClipboardText } from "./shell_clipboard.js";
+import {
+    TransportError,
+    encodeRelativePathSegments,
+    validatePluginIdForUrl,
+} from "./transport_errors.js";
+import {
+    normalizeActiveSchema,
+    normalizeEntityDetail,
+    normalizeEntityList,
+    normalizeIndexStats,
+    normalizeRawNomSaveResult,
+    normalizeRawNomValidation,
+} from "./transport_norm_nom.js";
+import {
+    normalizeConfigSnapshot,
+    normalizeLogRecordResponse,
+    normalizeLogSnapshot,
+    normalizeMemoryTrimReport,
+    normalizePluginDescriptor,
+    normalizePluginList,
+    normalizeRuntimeStatus,
+    normalizeServerStatus,
+    normalizeWorkspaceStateEntry,
+    normalizeWorkspaceStateMutation,
+    normalizeWorkspaceStateSnapshot,
+} from "./transport_norm_platform.js";
+import {
+    normalizeDeletedFolder,
+    normalizeFileHandlerList,
+    normalizeFolderList,
+    normalizeMovedVaultFile,
+    normalizeOpenedVaultFile,
+    normalizeRawTextFileDetail,
+    normalizeRenamedFolder,
+    normalizeSyncRules,
+    normalizeVaultBinaryFile,
+    normalizeVaultFileEntry,
+    normalizeVaultFileList,
+    normalizeVaultMutationResult,
+    normalizeVaultRegistrySnapshot,
+    normalizeVaultSnapshot,
+} from "./transport_norm_vault_files.js";
+
+/** @type {() => null} */
+const NORMALIZE_NULL = () => null;
+
+/**
+ * Declarative argument-coercion and response-normalization contracts for all RPC methods
+ * shared verbatim across Tauri IPC and HTTP transport adapters.
+ * @type {Readonly<Record<string, { buildArgs?: (...args: Array<any>) => any, getRequestOptions?: (...args: Array<any>) => { keepalive?: boolean } | null, normalize?: (payload: unknown, transportKind: string) => unknown }>>}
+ */
+const SHARED_RPC_SPECS = Object.freeze({
+    clearLogs: { normalize: normalizeLogSnapshot },
+    clearWorkspaceState: { normalize: normalizeWorkspaceStateMutation },
+    closeVault: { normalize: normalizeRuntimeStatus },
+    copyVaultFile: {
+        buildArgs: (sourceRelativePath, targetRelativePath) => ({
+            sourceRelativePath,
+            targetRelativePath,
+        }),
+        normalize: normalizeVaultFileEntry,
+    },
+    createEntity: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeEntityDetail,
+    },
+    createFolder: {
+        buildArgs: (relativePath) => ({ relativePath }),
+        normalize: normalizeFolderList,
+    },
+    createVault: {
+        buildArgs: (parentPath, vaultName, seedIfEmpty = false) => ({
+            parentPath,
+            seedIfEmpty: Boolean(seedIfEmpty),
+            vaultName,
+        }),
+        normalize: normalizeVaultMutationResult,
+    },
+    deleteEntity: {
+        buildArgs: (entityId) => ({ entityId }),
+        normalize: normalizeIndexStats,
+    },
+    deleteFolder: {
+        buildArgs: (relativePath, recursive = false) => ({
+            recursive: Boolean(recursive),
+            relativePath,
+        }),
+        normalize: normalizeDeletedFolder,
+    },
+    deleteVaultFile: {
+        buildArgs: (relativePath) => ({ relativePath }),
+        normalize: normalizeIndexStats,
+    },
+    getActiveSchema: { normalize: normalizeActiveSchema },
+    getConfig: { normalize: normalizeConfigSnapshot },
+    getEntity: {
+        buildArgs: (entityId) => ({ entityId }),
+        normalize: normalizeEntityDetail,
+    },
+    getLogs: { normalize: normalizeLogSnapshot },
+    getRuntimeStatus: { normalize: normalizeRuntimeStatus },
+    getServerStatus: { normalize: normalizeServerStatus },
+    getSyncRulesFor: {
+        buildArgs: (relativePath) => ({ relativePath }),
+        normalize: normalizeSyncRules,
+    },
+    getWorkspaceState: { normalize: normalizeWorkspaceStateSnapshot },
+    invokePluginCommand: {
+        buildArgs: (pluginId, command, payload = {}) => ({ command, payload, pluginId }),
+    },
+    listEntities: {
+        buildArgs: (filter = {}) => ({ filter }),
+        normalize: normalizeEntityList,
+    },
+    listFileHandlers: { normalize: normalizeFileHandlerList },
+    listFolders: { normalize: normalizeFolderList },
+    listPlugins: { normalize: normalizePluginList },
+    listVaultFiles: { normalize: normalizeVaultFileList },
+    listVaults: { normalize: normalizeVaultRegistrySnapshot },
+    logEvent: {
+        buildArgs: (level, subsystem, event, fields = {}, message = null) => ({
+            event,
+            fields,
+            level,
+            message,
+            subsystem,
+        }),
+        normalize: normalizeLogRecordResponse,
+    },
+    moveEntity: {
+        buildArgs: (entityId, newRelativePath) => ({ entityId, newRelativePath }),
+        normalize: normalizeEntityDetail,
+    },
+    moveFolder: {
+        buildArgs: (oldRelativePath, newRelativePath) => ({ newRelativePath, oldRelativePath }),
+        normalize: normalizeRenamedFolder,
+    },
+    moveVault: {
+        buildArgs: (vaultId, newParentPath) => ({ newParentPath, vaultId }),
+        normalize: normalizeVaultMutationResult,
+    },
+    moveVaultFile: {
+        buildArgs: (oldRelativePath, newRelativePath) => ({ newRelativePath, oldRelativePath }),
+        normalize: normalizeMovedVaultFile,
+    },
+    openFileExternally: {
+        buildArgs: (relativePath) => ({ relativePath }),
+        normalize: NORMALIZE_NULL,
+    },
+    openVault: {
+        buildArgs: (rawPath = null, seedIfEmpty = true, mustExist = false) => ({
+            mustExist: Boolean(mustExist),
+            rawPath,
+            seedIfEmpty,
+        }),
+        normalize: normalizeVaultSnapshot,
+    },
+    openVaultFile: {
+        buildArgs: (relativePath, mimeType = null) => ({ mimeType, relativePath }),
+        normalize: normalizeOpenedVaultFile,
+    },
+    pluginClearLogs: {
+        buildArgs: (pluginId) => ({ pluginId }),
+        normalize: normalizeLogSnapshot,
+    },
+    pluginClearWorkspaceState: {
+        buildArgs: (pluginId, expectedVaultEpoch = null) => ({ expectedVaultEpoch, pluginId }),
+        normalize: normalizeWorkspaceStateMutation,
+    },
+    pluginCopyVaultFile: {
+        buildArgs: (pluginId, sourceRelativePath, targetRelativePath) => ({
+            pluginId,
+            sourceRelativePath,
+            targetRelativePath,
+        }),
+        normalize: normalizeVaultFileEntry,
+    },
+    pluginDeleteFolder: {
+        buildArgs: (pluginId, relativePath, recursive = false) => ({
+            pluginId,
+            recursive: Boolean(recursive),
+            relativePath,
+        }),
+        normalize: normalizeDeletedFolder,
+    },
+    pluginDeleteVaultFile: {
+        buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
+        normalize: normalizeIndexStats,
+    },
+    pluginGetConfig: {
+        buildArgs: (pluginId, scope, key = null) => ({ key, pluginId, scope }),
+    },
+    pluginGetLogs: {
+        buildArgs: (pluginId) => ({ pluginId }),
+        normalize: normalizeLogSnapshot,
+    },
+    pluginGetSyncRulesFor: {
+        buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
+        normalize: normalizeSyncRules,
+    },
+    pluginGetWorkspaceState: {
+        buildArgs: (pluginId) => ({ pluginId }),
+        normalize: normalizeWorkspaceStateEntry,
+    },
+    pluginLogEvent: {
+        buildArgs: (pluginId, level, event, fields = {}, message = null) => ({
+            event,
+            fields,
+            level,
+            message,
+            pluginId,
+        }),
+        normalize: normalizeLogRecordResponse,
+    },
+    pluginMoveFolder: {
+        buildArgs: (pluginId, oldRelativePath, newRelativePath) => ({
+            newRelativePath,
+            oldRelativePath,
+            pluginId,
+        }),
+        normalize: normalizeRenamedFolder,
+    },
+    pluginMoveVaultFile: {
+        buildArgs: (pluginId, oldRelativePath, newRelativePath) => ({
+            newRelativePath,
+            oldRelativePath,
+            pluginId,
+        }),
+        normalize: normalizeMovedVaultFile,
+    },
+    pluginReadVaultFileBase64: {
+        buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
+        normalize: normalizeVaultBinaryFile,
+    },
+    pluginRemoveConfigOption: {
+        buildArgs: (pluginId, key, scope = null) => ({ key, pluginId, scope }),
+    },
+    pluginRenameFolder: {
+        buildArgs: (pluginId, oldRelativePath, newName) => ({
+            newName,
+            oldRelativePath,
+            pluginId,
+        }),
+        normalize: normalizeRenamedFolder,
+    },
+    pluginSaveRawTextFile: {
+        buildArgs: (pluginId, relativePath, content) => ({ content, pluginId, relativePath }),
+        normalize: normalizeRawTextFileDetail,
+    },
+    pluginSaveWorkspaceState: {
+        buildArgs: (pluginId, version, data, expectedVaultEpoch = null) => ({
+            data,
+            expectedVaultEpoch,
+            pluginId,
+            version,
+        }),
+        getRequestOptions: (
+            _pluginId,
+            _version,
+            _data,
+            _expectedVaultEpoch = null,
+            requestOptions = null
+        ) => requestOptions,
+        normalize: normalizeWorkspaceStateMutation,
+    },
+    pluginSetConfigOption: {
+        buildArgs: (pluginId, key, value, scope = null) => ({ key, pluginId, scope, value }),
+    },
+    readVaultFileBase64: {
+        buildArgs: (relativePath) => ({ relativePath }),
+        normalize: normalizeVaultBinaryFile,
+    },
+    rebuildIndex: { normalize: normalizeIndexStats },
+    removeConfigOption: {
+        buildArgs: (scope, key) => ({ key, scope }),
+        normalize: normalizeConfigSnapshot,
+    },
+    removeVaultFromList: {
+        buildArgs: (vaultId) => ({ vaultId }),
+        normalize: normalizeVaultRegistrySnapshot,
+    },
+    renameFolder: {
+        buildArgs: (oldRelativePath, newName) => ({ newName, oldRelativePath }),
+        normalize: normalizeRenamedFolder,
+    },
+    renameVault: {
+        buildArgs: (vaultId, newName) => ({ newName, vaultId }),
+        normalize: normalizeVaultMutationResult,
+    },
+    revealFileInExplorer: {
+        buildArgs: (relativePath) => ({ relativePath }),
+        normalize: NORMALIZE_NULL,
+    },
+    revealVaultInExplorer: {
+        buildArgs: (vaultId) => ({ vaultId }),
+        normalize: NORMALIZE_NULL,
+    },
+    saveEntity: {
+        buildArgs: (file) => ({ file }),
+        normalize: normalizeEntityDetail,
+    },
+    saveRawConfigNom: {
+        buildArgs: (rawSource) => ({ rawSource }),
+        normalize: normalizeConfigSnapshot,
+    },
+    saveRawNom: {
+        buildArgs: (entityId, rawSource) => ({ entityId, rawSource }),
+        normalize: normalizeEntityDetail,
+    },
+    saveRawNomFile: {
+        buildArgs: (relativePath, rawSource) => ({ rawSource, relativePath }),
+        normalize: normalizeRawNomSaveResult,
+    },
+    saveRawTextFile: {
+        buildArgs: (relativePath, content) => ({ content, relativePath }),
+        normalize: normalizeRawTextFileDetail,
+    },
+    saveShellWorkspaceState: {
+        buildArgs: (version, data, expectedVaultEpoch = null) => ({
+            data,
+            expectedVaultEpoch,
+            version,
+        }),
+        getRequestOptions: (_version, _data, _expectedVaultEpoch = null, requestOptions = null) =>
+            requestOptions,
+        normalize: normalizeWorkspaceStateMutation,
+    },
+    saveWorkspaceStateBatch: {
+        buildArgs: (update) => update ?? {},
+        getRequestOptions: (_update, requestOptions = null) => requestOptions,
+        normalize: normalizeWorkspaceStateMutation,
+    },
+    setAllowExternalPlugins: {
+        buildArgs: (allowed) => ({ allowed: Boolean(allowed) }),
+        normalize: normalizePluginList,
+    },
+    setConfigOption: {
+        buildArgs: (scope, key, value) => ({ key, scope, value }),
+        normalize: normalizeConfigSnapshot,
+    },
+    setFileHandler: {
+        buildArgs: (extension, handler) => ({ extension, handler }),
+        normalize: normalizeFileHandlerList,
+    },
+    setGlobalWasmEnabled: {
+        buildArgs: (enabled) => ({ enabled: Boolean(enabled) }),
+        normalize: normalizePluginList,
+    },
+    setPluginEnabled: {
+        buildArgs: (pluginId, enabled) => ({ enabled: Boolean(enabled), pluginId }),
+        normalize: normalizePluginDescriptor,
+    },
+    setPluginHostPermissions: {
+        buildArgs: (pluginId, permissions) => ({
+            permissions: Array.isArray(permissions) ? permissions : [],
+            pluginId,
+        }),
+        normalize: normalizePluginDescriptor,
+    },
+    setPluginWasmApproval: {
+        buildArgs: (pluginId, approved) => ({ approved: Boolean(approved), pluginId }),
+        normalize: normalizePluginDescriptor,
+    },
+    setVaultPath: {
+        buildArgs: (rawPath) => ({ rawPath }),
+        normalize: normalizeRuntimeStatus,
+    },
+    startServer: { normalize: normalizeServerStatus },
+    stopServer: { normalize: normalizeServerStatus },
+    trimMemory: { normalize: normalizeMemoryTrimReport },
+    validateRawNom: {
+        buildArgs: (rawSource, relativePath = null) => ({ rawSource, relativePath }),
+        normalize: normalizeRawNomValidation,
+    },
+});
+
+/**
+ * Validates clipboard text before writing through any transport adapter.
+ * @param {unknown} text Candidate clipboard string.
+ * @param {string} transportKind Origin transport identifier.
+ */
+export function assertValidClipboardText(text, transportKind) {
+    const validation = validateClipboardText(text);
+    if (!validation.ok) {
+        throw new TransportError(validation.code, validation.message, transportKind);
+    }
+}
+
+/**
+ * Binds all shared core, vault, plugin, and workspace-state RPC methods onto an adapter
+ * by pairing declarative argument/normalizer specs with transport-specific executors.
+ * @param {string} transportKind Origin transport identifier (`"http"` or `"tauri"`).
+ * @param {Record<string, (args: any, requestOptions: { keepalive?: boolean } | null) => Promise<unknown>>} executors Per-method backend executors.
+ * @returns {Partial<StratomiconTransport>}
+ */
+export function bindSharedRpcMethods(transportKind, executors) {
+    /** @type {Record<string, (...args: Array<any>) => Promise<any>>} */
+    const boundMethods = {};
+    for (const [methodName, spec] of Object.entries(SHARED_RPC_SPECS)) {
+        const execute = executors[methodName];
+        if (typeof execute !== "function") {
+            continue;
+        }
+        boundMethods[methodName] = async (...callArgs) => {
+            const payloadArgs = spec.buildArgs ? spec.buildArgs(...callArgs) : undefined;
+            const requestOptions = spec.getRequestOptions
+                ? spec.getRequestOptions(...callArgs)
+                : null;
+            const response = await execute(payloadArgs, requestOptions);
+            return spec.normalize ? spec.normalize(response, transportKind) : response;
+        };
+    }
+    return /** @type {Partial<StratomiconTransport>} */ (boundMethods);
+}
+
+/**
+ * Validates `pluginId` and encodes `assetPath` to assemble a safe plugin asset URL.
+ * @param {string} basePrefix Trusted origin/route prefix without trailing slash.
+ * @param {string} assetPathPrefix Optional segment inserted between plugin ID and asset path.
+ * @param {unknown} pluginId Candidate plugin identifier.
+ * @param {unknown} assetPath Candidate relative asset path.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {string | null}
+ */
+export function resolvePluginAssetUrl(
+    basePrefix,
+    assetPathPrefix,
+    pluginId,
+    assetPath,
+    transportKind
+) {
+    const validPluginId = validatePluginIdForUrl(pluginId, transportKind);
+    const encodedAsset = encodeRelativePathSegments(assetPath);
+    if (!encodedAsset) {
+        return null;
+    }
+    return `${basePrefix}/${validPluginId}${assetPathPrefix}/${encodedAsset}`;
+}
+
+/**
+ * Encodes a vault-relative file path onto a trusted URL prefix, rejecting traversal.
+ * @param {string} basePrefix Trusted origin/route prefix without trailing slash.
+ * @param {unknown} relativePath Candidate relative vault file path.
+ * @returns {string | null}
+ */
+export function resolveVaultFileUrl(basePrefix, relativePath) {
+    const encodedPath = encodeRelativePathSegments(relativePath);
+    if (!encodedPath) {
+        return null;
+    }
+    return `${basePrefix}/${encodedPath}`;
+}

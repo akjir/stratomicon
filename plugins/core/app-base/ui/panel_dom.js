@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Safe-DOM builders for `app-base` left/right panel views, quick switcher dialog, and shared buttons.
+ */
+
+import { formatDirectiveLabel } from "./nom_ast_helpers.js";
+
+/**
+ * Builds the Left panel `Files` explorer DOM inside `container`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} container Mount container.
+ * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
+ * @returns {Record<string, HTMLElement>}
+ */
+export function buildFilesPaneDom(documentObject, container, createIcon) {
+    const toolbarBundle = buildExplorerToolbar(documentObject, createIcon);
+    const folderBundle = buildCreateFolderDrawer(documentObject);
+    const docBundle = buildCreateDocDrawer(documentObject);
+
+    const treeScroll = documentObject.createElement("div");
+    treeScroll.className = "file-tree-scroll";
+    const documentList = documentObject.createElement("div");
+    documentList.className = "file-tree";
+    documentList.id = "document-list";
+    documentList.setAttribute("role", "tree");
+    documentList.setAttribute("aria-label", "Vault files");
+    treeScroll.appendChild(documentList);
+
+    container.replaceChildren(
+        toolbarBundle.toolbar,
+        folderBundle.createFolderDrawer,
+        docBundle.createDocDrawer,
+        treeScroll
+    );
+
+    return {
+        cancelCreateButton: docBundle.cancelCreateButton,
+        cancelFolderButton: folderBundle.cancelFolderButton,
+        createDocDrawer: docBundle.createDocDrawer,
+        createDocForm: docBundle.createDocForm,
+        createFolderDrawer: folderBundle.createFolderDrawer,
+        createFolderForm: folderBundle.createFolderForm,
+        createFolderInput: folderBundle.createFolderInput,
+        createPathInput: docBundle.createPathInput,
+        createTemplateSelect: docBundle.createTemplateSelect,
+        createTitleInput: docBundle.createTitleInput,
+        documentList,
+        explorerNewEmptyFileButton: toolbarBundle.explorerNewEmptyFileButton,
+        explorerNewFolderButton: toolbarBundle.explorerNewFolderButton,
+        explorerNewTemplateButton: toolbarBundle.explorerNewTemplateButton,
+        toggleCollapseFoldersButton: toolbarBundle.toggleCollapseFoldersButton,
+        toggleCreateDrawerButton: toolbarBundle.toggleCreateDrawerButton,
+        treeScroll,
+    };
+}
+
+/**
+ * Builds one icon button element using safe DOM APIs.
+ * @param {Document} documentObject DOM document factory.
+ * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
+ * @param {{ className: string, icon: string, id?: string, label: string, title?: string }} spec Button attributes.
+ * @returns {HTMLButtonElement}
+ */
+export function buildIconButton(documentObject, createIcon, spec) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = spec.className;
+    if (spec.id) {
+        button.id = spec.id;
+    }
+    button.setAttribute("aria-label", spec.label);
+    button.title = spec.title ?? spec.label;
+    button.appendChild(createIcon(spec.icon));
+    return button;
+}
+
+/**
+ * Builds the floating Quick Switcher dialog attached to `documentObject.body`.
+ * @param {Document} documentObject DOM document factory.
+ * @returns {Record<string, HTMLElement>}
+ */
+export function buildQuickSwitcherDom(documentObject) {
+    const quickSwitcherOverlay = documentObject.createElement("div");
+    quickSwitcherOverlay.className = "quick-switcher-overlay";
+    quickSwitcherOverlay.id = "quick-switcher-overlay";
+    quickSwitcherOverlay.setAttribute("role", "dialog");
+    quickSwitcherOverlay.setAttribute("aria-modal", "true");
+    quickSwitcherOverlay.setAttribute("aria-label", "Go to file");
+    quickSwitcherOverlay.hidden = true;
+
+    const modal = documentObject.createElement("div");
+    modal.className = "quick-switcher-modal";
+
+    const inputRow = documentObject.createElement("div");
+    inputRow.className = "quick-switcher-input-row";
+    const quickSwitcherInput = documentObject.createElement("input");
+    quickSwitcherInput.id = "quick-switcher-input";
+    quickSwitcherInput.className = "quick-switcher-input";
+    quickSwitcherInput.type = "search";
+    quickSwitcherInput.setAttribute("placeholder", "Find or open a .nom file...");
+    quickSwitcherInput.setAttribute("aria-label", "Find a .nom file");
+    const quickSwitcherClose = buildTextButton(
+        documentObject,
+        "Esc",
+        "btn btn-subtle btn-xs",
+        "button",
+        "quick-switcher-close"
+    );
+    inputRow.appendChild(quickSwitcherInput);
+    inputRow.appendChild(quickSwitcherClose);
+    modal.appendChild(inputRow);
+
+    const quickSwitcherList = documentObject.createElement("div");
+    quickSwitcherList.className = "quick-switcher-list";
+    quickSwitcherList.id = "quick-switcher-list";
+    quickSwitcherList.setAttribute("role", "listbox");
+    quickSwitcherList.setAttribute("aria-label", "Matching documents");
+    modal.appendChild(quickSwitcherList);
+
+    const footer = documentObject.createElement("div");
+    footer.className = "quick-switcher-footer";
+    const hint = documentObject.createElement("span");
+    hint.className = "muted-note";
+    hint.textContent = "Enter to open · Ctrl+Enter to open in new tab · Esc to close";
+    footer.appendChild(hint);
+    modal.appendChild(footer);
+
+    quickSwitcherOverlay.appendChild(modal);
+    if (documentObject.body) {
+        documentObject.body.appendChild(quickSwitcherOverlay);
+    }
+
+    return {
+        quickSwitcherClose,
+        quickSwitcherInput,
+        quickSwitcherList,
+        quickSwitcherOverlay,
+    };
+}
+
+/**
+ * Builds one Obsidian-style Right panel view pane (header + count + filter input + list).
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} container Mount container.
+ * @param {{ countId: string, filterPlaceholder: string, heading: string, listClassName: string, listId: string }} spec View configuration.
+ * @returns {{ countNode: HTMLElement, filterInput: HTMLInputElement, listNode: HTMLElement }}
+ */
+export function buildRightListPaneDom(documentObject, container, spec) {
+    const headerRow = documentObject.createElement("div");
+    headerRow.className = "right-view-header";
+
+    const heading = documentObject.createElement("h2");
+    heading.className = "section-heading";
+    heading.textContent = spec.heading;
+    headerRow.appendChild(heading);
+
+    const countNode = documentObject.createElement("span");
+    countNode.className = "count-pill";
+    countNode.id = spec.countId;
+    countNode.textContent = "0";
+    headerRow.appendChild(countNode);
+
+    const filterInput = documentObject.createElement("input");
+    filterInput.className = "text-input right-view-filter";
+    filterInput.type = "search";
+    filterInput.setAttribute("placeholder", spec.filterPlaceholder);
+    filterInput.setAttribute("aria-label", spec.filterPlaceholder);
+
+    const scrollWrap = documentObject.createElement("div");
+    scrollWrap.className = "right-view-scroll";
+    const listNode = documentObject.createElement("div");
+    listNode.className = spec.listClassName;
+    listNode.id = spec.listId;
+    scrollWrap.appendChild(listNode);
+
+    container.replaceChildren(headerRow, filterInput, scrollWrap);
+    return { countNode, filterInput, listNode };
+}
+
+/**
+ * Builds the Left panel `Search` pane DOM inside `container`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} container Mount container.
+ * @returns {{ filterRow: HTMLDivElement, searchInput: HTMLInputElement, searchResultsList: HTMLElement }}
+ */
+export function buildSearchPaneDom(documentObject, container) {
+    const searchInput = documentObject.createElement("input");
+    searchInput.id = "search-input";
+    searchInput.className = "text-input";
+    searchInput.type = "search";
+    searchInput.setAttribute("placeholder", "Search titles, blocks, fields, tags");
+    searchInput.setAttribute("aria-label", "Search entities");
+
+    const filterRow = documentObject.createElement("div");
+    filterRow.className = "segmented-row segmented-compact";
+    filterRow.setAttribute("role", "group");
+    filterRow.setAttribute("aria-label", "Filter by entity type");
+
+    const searchResultsList = documentObject.createElement("div");
+    searchResultsList.className = "search-results-list";
+    searchResultsList.id = "search-results-list";
+
+    container.replaceChildren(searchInput, filterRow, searchResultsList);
+    return { filterRow, searchInput, searchResultsList };
+}
+
+/**
+ * Builds one plain text button element.
+ * @param {Document} documentObject DOM document factory.
+ * @param {string} label Button label text.
+ * @param {string} className CSS classes.
+ * @param {"button" | "reset" | "submit"} [type] HTML button type.
+ * @param {string} [id] Optional element ID.
+ * @returns {HTMLButtonElement}
+ */
+export function buildTextButton(documentObject, label, className, type = "button", id = "") {
+    const button = documentObject.createElement("button");
+    button.type = type;
+    button.className = className;
+    if (id) {
+        button.id = id;
+    }
+    button.textContent = label;
+    return button;
+}
+
+/**
+ * Rebuilds the Search pane directive filter pills dynamically from `ActiveSchema.entityRules`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement | null | undefined} filterRow Target segmented filter row.
+ * @param {ActiveSchema | null | undefined} activeSchema Active compiled ruleset schema.
+ * @param {string} activeDirective Currently selected directive filter (`"all"` or `<directive>`).
+ * @param {(directive: string) => void} onSelectDirective Filter click callback.
+ */
+export function syncSearchDirectiveFilters(
+    documentObject,
+    filterRow,
+    activeSchema,
+    activeDirective,
+    onSelectDirective
+) {
+    if (!filterRow) {
+        return;
+    }
+    const fragment = documentObject.createDocumentFragment();
+    /** @type {Array<[string, string]>} */
+    const entries = [["all", "All"]];
+    const sortedRules = [...(activeSchema?.entityRules ?? [])].sort((left, right) => {
+        const leftWeight = left.directive === "document" ? 0 : left.directive === "template" ? 1 : 2;
+        const rightWeight =
+            right.directive === "document" ? 0 : right.directive === "template" ? 1 : 2;
+        if (leftWeight !== rightWeight) {
+            return leftWeight - rightWeight;
+        }
+        return left.directive.localeCompare(right.directive);
+    });
+    for (const rule of sortedRules) {
+        entries.push([rule.directive, formatDirectiveLabel(rule.directive)]);
+    }
+
+    for (const [directive, label] of entries) {
+        const button = buildTextButton(documentObject, label, "btn btn-subtle btn-xs", "button");
+        button.setAttribute("data-filter-directive", directive);
+        button.setAttribute("aria-pressed", String(directive === activeDirective));
+        button.addEventListener("click", () => {
+            onSelectDirective(directive);
+        });
+        fragment.appendChild(button);
+    }
+    filterRow.replaceChildren(fragment);
+}
+
+/**
+ * Builds the collapsible New entity / template drawer for the explorer sidebar.
+ * @param {Document} documentObject DOM document factory.
+ * @returns {{ cancelCreateButton: HTMLButtonElement, createDocDrawer: HTMLElement, createDocForm: HTMLFormElement, createPathInput: HTMLInputElement, createTemplateSelect: HTMLSelectElement, createTitleInput: HTMLInputElement }}
+ */
+function buildCreateDocDrawer(documentObject) {
+    const createDocDrawer = documentObject.createElement("section");
+    createDocDrawer.className = "create-drawer";
+    createDocDrawer.id = "create-doc-drawer";
+    createDocDrawer.hidden = true;
+
+    const createDocForm = documentObject.createElement("form");
+    createDocForm.className = "field-stack";
+    createDocForm.id = "create-doc-form";
+
+    const createTitleInput = documentObject.createElement("input");
+    createTitleInput.id = "create-title-input";
+    createTitleInput.className = "text-input";
+    createTitleInput.type = "text";
+    createTitleInput.setAttribute("placeholder", "File name");
+    createTitleInput.setAttribute("aria-label", "New file name");
+    createDocForm.appendChild(createTitleInput);
+
+    const createTemplateSelect = documentObject.createElement("select");
+    createTemplateSelect.id = "create-template-select";
+    createTemplateSelect.className = "select-input";
+    createTemplateSelect.setAttribute("aria-label", "Entity type or template");
+    createDocForm.appendChild(createTemplateSelect);
+
+    const createPathInput = documentObject.createElement("input");
+    createPathInput.id = "create-path-input";
+    createPathInput.className = "text-input";
+    createPathInput.type = "text";
+    createPathInput.setAttribute("placeholder", "Optional path, e.g. tasks/demo.nom");
+    createPathInput.setAttribute("aria-label", "Optional relative .nom path");
+    createDocForm.appendChild(createPathInput);
+
+    const createDocActions = documentObject.createElement("div");
+    createDocActions.className = "inline-group";
+    const submitDocButton = buildTextButton(documentObject, "Create", "btn btn-primary btn-xs", "submit");
+    const cancelCreateButton = buildTextButton(
+        documentObject,
+        "Cancel",
+        "btn btn-subtle btn-xs",
+        "button",
+        "cancel-create-button"
+    );
+    createDocActions.appendChild(submitDocButton);
+    createDocActions.appendChild(cancelCreateButton);
+    createDocForm.appendChild(createDocActions);
+    createDocDrawer.appendChild(createDocForm);
+
+    return {
+        cancelCreateButton,
+        createDocDrawer,
+        createDocForm,
+        createPathInput,
+        createTemplateSelect,
+        createTitleInput,
+    };
+}
+
+/**
+ * Builds the collapsible New folder drawer for the explorer sidebar.
+ * @param {Document} documentObject DOM document factory.
+ * @returns {{ cancelFolderButton: HTMLButtonElement, createFolderDrawer: HTMLElement, createFolderForm: HTMLFormElement, createFolderInput: HTMLInputElement }}
+ */
+function buildCreateFolderDrawer(documentObject) {
+    const createFolderDrawer = documentObject.createElement("section");
+    createFolderDrawer.className = "create-drawer";
+    createFolderDrawer.id = "create-folder-drawer";
+    createFolderDrawer.hidden = true;
+
+    const createFolderForm = documentObject.createElement("form");
+    createFolderForm.className = "field-stack";
+    createFolderForm.id = "create-folder-form";
+
+    const createFolderInput = documentObject.createElement("input");
+    createFolderInput.id = "create-folder-input";
+    createFolderInput.className = "text-input mono-input";
+    createFolderInput.type = "text";
+    createFolderInput.setAttribute("placeholder", "Folder path, e.g. projects/q4");
+    createFolderInput.setAttribute("aria-label", "New folder path");
+    createFolderForm.appendChild(createFolderInput);
+
+    const folderActions = documentObject.createElement("div");
+    folderActions.className = "inline-group";
+    const submitFolderButton = buildTextButton(
+        documentObject,
+        "Create folder",
+        "btn btn-primary btn-xs",
+        "submit"
+    );
+    const cancelFolderButton = buildTextButton(
+        documentObject,
+        "Cancel",
+        "btn btn-subtle btn-xs",
+        "button",
+        "cancel-folder-button"
+    );
+    folderActions.appendChild(submitFolderButton);
+    folderActions.appendChild(cancelFolderButton);
+    createFolderForm.appendChild(folderActions);
+    createFolderDrawer.appendChild(createFolderForm);
+
+    return {
+        cancelFolderButton,
+        createFolderDrawer,
+        createFolderForm,
+        createFolderInput,
+    };
+}
+
+/**
+ * Builds the top explorer action icon bar.
+ * @param {Document} documentObject DOM document factory.
+ * @param {(iconName: string, extraClass?: string) => SVGElement} createIcon Safe icon factory.
+ * @returns {{ explorerNewEmptyFileButton: HTMLButtonElement, explorerNewFolderButton: HTMLButtonElement, explorerNewTemplateButton: HTMLButtonElement, toggleCollapseFoldersButton: HTMLButtonElement, toggleCreateDrawerButton: HTMLButtonElement, toolbar: HTMLDivElement }}
+ */
+function buildExplorerToolbar(documentObject, createIcon) {
+    const toolbar = documentObject.createElement("div");
+    toolbar.className = "explorer-toolbar";
+
+    const explorerNewEmptyFileButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "edit",
+        id: "explorer-new-empty-file-button",
+        label: "New empty file",
+    });
+    const explorerNewFolderButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "folder-plus",
+        id: "explorer-new-folder-button",
+        label: "New folder",
+    });
+    explorerNewFolderButton.setAttribute("aria-expanded", "false");
+
+    const toggleCreateDrawerButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "file-text",
+        id: "toggle-create-drawer-button",
+        label: "New entity or from template",
+        title: "New entity or from template (Ctrl+N)",
+    });
+    toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
+
+    const explorerNewTemplateButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "template",
+        id: "explorer-new-template-button",
+        label: "New template",
+    });
+    const toggleCollapseFoldersButton = buildIconButton(documentObject, createIcon, {
+        className: "icon-btn icon-btn-sm",
+        icon: "collapse-all",
+        id: "toggle-collapse-folders-button",
+        label: "Collapse all folders",
+    });
+    toggleCollapseFoldersButton.dataset.collapsed = "false";
+
+    toolbar.appendChild(explorerNewEmptyFileButton);
+    toolbar.appendChild(explorerNewFolderButton);
+    toolbar.appendChild(toggleCreateDrawerButton);
+    toolbar.appendChild(explorerNewTemplateButton);
+    toolbar.appendChild(toggleCollapseFoldersButton);
+
+    return {
+        explorerNewEmptyFileButton,
+        explorerNewFolderButton,
+        explorerNewTemplateButton,
+        toggleCollapseFoldersButton,
+        toggleCreateDrawerButton,
+        toolbar,
+    };
+}

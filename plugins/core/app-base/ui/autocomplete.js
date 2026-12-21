@@ -22,6 +22,7 @@ const MAX_SUGGESTIONS = 8;
 const POPOVER_MARGIN_PX = 8;
 const POPOVER_MAX_WIDTH_PX = 340;
 const POPOVER_OFFSET_PX = 6;
+const POPOVER_NAVIGATION_KEYS = new Set(["ArrowDown", "ArrowUp", "Enter", "Escape", "Tab"]);
 
 /**
  * Creates a leak-free delegated interlink autocomplete and formatting shortcut controller.
@@ -34,15 +35,7 @@ export function createLinkAutocomplete(options) {
     const getContext = options.getContext;
 
     const fieldUpdaters = new WeakMap();
-    const popover = documentObject.createElement("div");
-    popover.className = "link-autocomplete";
-    popover.setAttribute("role", "listbox");
-    popover.setAttribute("aria-label", "Interlink suggestions");
-    popover.hidden = true;
-    if (documentObject.body) {
-        documentObject.body.appendChild(popover);
-    }
-
+    const popover = createAutocompletePopover(documentObject);
     const state = {
         activeInput: null,
         candidates: [],
@@ -50,152 +43,15 @@ export function createLinkAutocomplete(options) {
         trigger: null,
     };
 
-    const close = () => {
-        state.activeInput = null;
-        state.candidates = [];
-        state.selectedIndex = 0;
-        state.trigger = null;
-        popover.hidden = true;
-        popover.replaceChildren();
-    };
-
-    const applyCandidate = (candidate) => {
-        const inputElement = state.activeInput;
-        const trigger = state.trigger;
-        if (inputElement === null || trigger === null) {
-            return;
-        }
-        const updater = fieldUpdaters.get(inputElement);
-        const cursorOffset = Number.isFinite(inputElement.selectionStart)
-            ? inputElement.selectionStart
-            : inputElement.value.length;
-        const result = insertLinkSuggestion(
-            inputElement.value,
-            trigger.triggerStart,
-            cursorOffset,
-            candidate.entityId,
-            candidate.blockId
-        );
-        inputElement.value = result.text;
-        if (typeof inputElement.setSelectionRange === "function") {
-            inputElement.setSelectionRange(result.cursorOffset, result.cursorOffset);
-        }
-        if (typeof updater === "function") {
-            updater(result.text);
-        }
-        close();
-        if (typeof inputElement.focus === "function") {
-            inputElement.focus();
-        }
-    };
-
-    const renderPopover = () => {
-        if (state.activeInput === null || state.candidates.length === 0) {
-            close();
-            return;
-        }
-
-        const fragment = documentObject.createDocumentFragment();
-        state.candidates.forEach((candidate, index) => {
-            const optionButton = documentObject.createElement("button");
-            optionButton.type = "button";
-            optionButton.className =
-                index === state.selectedIndex
-                    ? "link-autocomplete-item link-autocomplete-item-active"
-                    : "link-autocomplete-item";
-            optionButton.setAttribute("role", "option");
-            optionButton.setAttribute("aria-selected", String(index === state.selectedIndex));
-
-            const labelNode = documentObject.createElement("span");
-            labelNode.className = "link-autocomplete-label";
-            labelNode.textContent = candidate.label;
-            optionButton.appendChild(labelNode);
-
-            const subtitleNode = documentObject.createElement("span");
-            subtitleNode.className = "link-autocomplete-meta";
-            subtitleNode.textContent = candidate.subtitle;
-            optionButton.appendChild(subtitleNode);
-
-            optionButton.addEventListener("mousedown", (event) => {
-                event.preventDefault();
-            });
-            optionButton.addEventListener("click", () => {
-                applyCandidate(candidate);
-            });
-            fragment.appendChild(optionButton);
-        });
-
-        popover.replaceChildren(fragment);
-        popover.hidden = false;
-        positionPopover(popover, state.activeInput, globalObject);
-    };
-
-    const refreshForInput = (inputElement) => {
-        if (!fieldUpdaters.has(inputElement)) {
-            close();
-            return;
-        }
-        const cursorOffset = Number.isFinite(inputElement.selectionStart)
-            ? inputElement.selectionStart
-            : inputElement.value.length;
-        const trigger = extractLinkTrigger(inputElement.value, cursorOffset);
-        if (trigger === null) {
-            close();
-            return;
-        }
-
-        const context = getContext();
-        const candidates = filterLinkCandidates(
-            context.entities,
-            context.activeBlocks,
-            context.activeEntityId,
-            trigger,
-            MAX_SUGGESTIONS
-        );
-        if (candidates.length === 0) {
-            close();
-            return;
-        }
-
-        state.activeInput = inputElement;
-        state.candidates = candidates;
-        state.selectedIndex = Math.min(state.selectedIndex, candidates.length - 1);
-        state.trigger = trigger;
-        renderPopover();
-    };
-
-    const applyFormatToField = (inputElement, formatKind) => {
-        if (inputElement === null || inputElement === undefined || !fieldUpdaters.has(inputElement)) {
-            return false;
-        }
-        const selectionStart = Number.isFinite(inputElement.selectionStart)
-            ? inputElement.selectionStart
-            : inputElement.value.length;
-        const selectionEnd = Number.isFinite(inputElement.selectionEnd)
-            ? inputElement.selectionEnd
-            : inputElement.value.length;
-        const result = applyInlineFormat(
-            inputElement.value,
-            selectionStart,
-            selectionEnd,
-            formatKind
-        );
-        inputElement.value = result.text;
-        if (typeof inputElement.focus === "function") {
-            inputElement.focus();
-        }
-        if (typeof inputElement.setSelectionRange === "function") {
-            inputElement.setSelectionRange(result.selectionStart, result.selectionEnd);
-        }
-        const updater = fieldUpdaters.get(inputElement);
-        if (typeof updater === "function") {
-            updater(result.text);
-        }
-        if (formatKind === "link") {
-            refreshForInput(inputElement);
-        }
-        return true;
-    };
+    const close = () => closeAutocompletePopover(popover, state);
+    const applyCandidate = (candidate) =>
+        applyAutocompleteCandidate(candidate, state, fieldUpdaters, close);
+    const render = () =>
+        renderAutocompletePopover(documentObject, globalObject, popover, state, applyCandidate, close);
+    const refreshForInput = (inputElement) =>
+        refreshAutocompleteForInput(inputElement, fieldUpdaters, getContext, state, render, close);
+    const applyFormatToField = (inputElement, formatKind) =>
+        applyFormatToRegisteredField(inputElement, formatKind, fieldUpdaters, refreshForInput);
 
     const handleInput = (event) => {
         const target = event.target;
@@ -204,63 +60,24 @@ export function createLinkAutocomplete(options) {
             refreshForInput(target);
         }
     };
-
     const handleKeyup = (event) => {
         const target = event.target;
-        if (!fieldUpdaters.has(target)) {
-            return;
-        }
-        if (
-            event.key === "ArrowUp" ||
-            event.key === "ArrowDown" ||
-            event.key === "Enter" ||
-            event.key === "Tab" ||
-            event.key === "Escape"
-        ) {
+        if (!fieldUpdaters.has(target) || POPOVER_NAVIGATION_KEYS.has(event.key)) {
             return;
         }
         refreshForInput(target);
     };
-
-    const handleKeydown = (event) => {
-        const target = event.target;
-        if (!fieldUpdaters.has(target)) {
-            return;
-        }
-
-        if ((event.ctrlKey || event.metaKey) && !event.altKey) {
-            const shortcutFormat = FORMAT_SHORTCUTS.get(String(event.key ?? "").toLowerCase());
-            if (shortcutFormat) {
-                event.preventDefault();
-                applyFormatToField(target, shortcutFormat);
-                return;
-            }
-        }
-
-        if (popover.hidden || state.activeInput !== target || state.candidates.length === 0) {
-            return;
-        }
-
-        if (event.key === "ArrowDown") {
-            event.preventDefault();
-            state.selectedIndex = (state.selectedIndex + 1) % state.candidates.length;
-            renderPopover();
-        } else if (event.key === "ArrowUp") {
-            event.preventDefault();
-            state.selectedIndex =
-                (state.selectedIndex - 1 + state.candidates.length) % state.candidates.length;
-            renderPopover();
-        } else if (event.key === "Enter" || event.key === "Tab") {
-            event.preventDefault();
-            event.stopPropagation();
-            applyCandidate(state.candidates[state.selectedIndex]);
-        } else if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            close();
-        }
-    };
-
+    const handleKeydown = (event) =>
+        dispatchAutocompleteKeydown(
+            event,
+            fieldUpdaters,
+            popover,
+            state,
+            applyFormatToField,
+            applyCandidate,
+            render,
+            close
+        );
     const handlePointerDown = (event) => {
         if (popover.hidden) {
             return;
@@ -271,13 +88,11 @@ export function createLinkAutocomplete(options) {
         }
         close();
     };
-
     const handleFocusOut = (event) => {
         if (event.target === state.activeInput) {
             close();
         }
     };
-
     const handleViewportChange = () => {
         if (!popover.hidden && state.activeInput !== null) {
             positionPopover(popover, state.activeInput, globalObject);
@@ -328,6 +143,175 @@ export function createLinkAutocomplete(options) {
 }
 
 /**
+ * Inserts a selected autocomplete interlink candidate into the active text field.
+ * @param {any} candidate Selected suggestion entry.
+ * @param {{ activeInput: HTMLInputElement | HTMLTextAreaElement | null, trigger: any }} state Live popover state.
+ * @param {WeakMap<object, (nextValue: string) => void>} fieldUpdaters Registered field value callbacks.
+ * @param {() => void} close Popover close callback.
+ */
+function applyAutocompleteCandidate(candidate, state, fieldUpdaters, close) {
+    const inputElement = state.activeInput;
+    const trigger = state.trigger;
+    if (inputElement === null || trigger === null) {
+        return;
+    }
+    const updater = fieldUpdaters.get(inputElement);
+    const cursorOffset = Number.isFinite(inputElement.selectionStart)
+        ? inputElement.selectionStart
+        : inputElement.value.length;
+    const result = insertLinkSuggestion(
+        inputElement.value,
+        trigger.triggerStart,
+        cursorOffset,
+        candidate.entityId,
+        candidate.blockId
+    );
+    inputElement.value = result.text;
+    if (typeof inputElement.setSelectionRange === "function") {
+        inputElement.setSelectionRange(result.cursorOffset, result.cursorOffset);
+    }
+    if (typeof updater === "function") {
+        updater(result.text);
+    }
+    close();
+    if (typeof inputElement.focus === "function") {
+        inputElement.focus();
+    }
+}
+
+/**
+ * Applies inline formatting syntax (`bold`, `italic`, `code`, `link`) to a registered text field.
+ * @param {HTMLInputElement | HTMLTextAreaElement | null | undefined} inputElement Target text control.
+ * @param {"bold" | "code" | "italic" | "link"} formatKind Formatting kind.
+ * @param {WeakMap<object, (nextValue: string) => void>} fieldUpdaters Registered field value callbacks.
+ * @param {(inputElement: HTMLInputElement | HTMLTextAreaElement) => void} refreshForInput Suggestion refresher.
+ * @returns {boolean}
+ */
+function applyFormatToRegisteredField(inputElement, formatKind, fieldUpdaters, refreshForInput) {
+    if (inputElement === null || inputElement === undefined || !fieldUpdaters.has(inputElement)) {
+        return false;
+    }
+    const selectionStart = Number.isFinite(inputElement.selectionStart)
+        ? inputElement.selectionStart
+        : inputElement.value.length;
+    const selectionEnd = Number.isFinite(inputElement.selectionEnd)
+        ? inputElement.selectionEnd
+        : inputElement.value.length;
+    const result = applyInlineFormat(inputElement.value, selectionStart, selectionEnd, formatKind);
+    inputElement.value = result.text;
+    if (typeof inputElement.focus === "function") {
+        inputElement.focus();
+    }
+    if (typeof inputElement.setSelectionRange === "function") {
+        inputElement.setSelectionRange(result.selectionStart, result.selectionEnd);
+    }
+    const updater = fieldUpdaters.get(inputElement);
+    if (typeof updater === "function") {
+        updater(result.text);
+    }
+    if (formatKind === "link") {
+        refreshForInput(inputElement);
+    }
+    return true;
+}
+
+/**
+ * Resets autocomplete state and hides the floating listbox node.
+ * @param {HTMLElement} popover Floating listbox element.
+ * @param {{ activeInput: any, candidates: Array<any>, selectedIndex: number, trigger: any }} state Mutable state record.
+ */
+function closeAutocompletePopover(popover, state) {
+    state.activeInput = null;
+    state.candidates = [];
+    state.selectedIndex = 0;
+    state.trigger = null;
+    popover.hidden = true;
+    popover.replaceChildren();
+}
+
+/**
+ * Creates and mounts the hidden floating autocomplete listbox DOM node on `documentObject.body`.
+ * @param {Document} documentObject Active DOM document.
+ * @returns {HTMLElement}
+ */
+function createAutocompletePopover(documentObject) {
+    const popover = documentObject.createElement("div");
+    popover.className = "link-autocomplete";
+    popover.setAttribute("role", "listbox");
+    popover.setAttribute("aria-label", "Interlink suggestions");
+    popover.hidden = true;
+    if (documentObject.body) {
+        documentObject.body.appendChild(popover);
+    }
+    return popover;
+}
+
+/**
+ * Dispatches inline formatting shortcuts (`Ctrl/Cmd+B/I/E/L` without Shift or IME composition)
+ * and keyboard navigation inside the open autocomplete listbox.
+ * @param {KeyboardEvent} event Capture-phase keydown event.
+ * @param {WeakMap<object, (nextValue: string) => void>} fieldUpdaters Registered field value callbacks.
+ * @param {HTMLElement} popover Floating listbox element.
+ * @param {{ activeInput: any, candidates: Array<any>, selectedIndex: number, trigger: any }} state Mutable state record.
+ * @param {(inputElement: any, formatKind: any) => boolean} applyFormatToField Formatting helper.
+ * @param {(candidate: any) => void} applyCandidate Candidate insertion callback.
+ * @param {() => void} render Popover render callback.
+ * @param {() => void} close Popover close callback.
+ */
+function dispatchAutocompleteKeydown(
+    event,
+    fieldUpdaters,
+    popover,
+    state,
+    applyFormatToField,
+    applyCandidate,
+    render,
+    close
+) {
+    const target = event.target;
+    if (!fieldUpdaters.has(target)) {
+        return;
+    }
+
+    if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !event.isComposing
+    ) {
+        const shortcutFormat = FORMAT_SHORTCUTS.get(String(event.key ?? "").toLowerCase());
+        if (shortcutFormat) {
+            event.preventDefault();
+            applyFormatToField(target, shortcutFormat);
+            return;
+        }
+    }
+
+    if (popover.hidden || state.activeInput !== target || state.candidates.length === 0) {
+        return;
+    }
+
+    if (event.key === "ArrowDown") {
+        event.preventDefault();
+        state.selectedIndex = (state.selectedIndex + 1) % state.candidates.length;
+        render();
+    } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        state.selectedIndex =
+            (state.selectedIndex - 1 + state.candidates.length) % state.candidates.length;
+        render();
+    } else if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        event.stopPropagation();
+        applyCandidate(state.candidates[state.selectedIndex]);
+    } else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+    }
+}
+
+/**
  * Positions the floating autocomplete popover cleanly near `inputElement` inside viewport bounds.
  * @param {HTMLElement} popover Floating listbox node.
  * @param {HTMLElement} inputElement Active input or textarea node.
@@ -356,4 +340,104 @@ function positionPopover(popover, inputElement, globalObject) {
     popover.style.width = `${Math.round(width)}px`;
     popover.style.top = `${Math.round(topPosition)}px`;
     popover.dataset.placement = placeAbove ? "above" : "below";
+}
+
+/**
+ * Evaluates `[[` interlink trigger state at the caret of `inputElement` and updates the suggestion list.
+ * @param {HTMLInputElement | HTMLTextAreaElement} inputElement Active input or textarea node.
+ * @param {WeakMap<object, (nextValue: string) => void>} fieldUpdaters Registered field callbacks.
+ * @param {() => { activeBlocks: Array<NomBlock>, activeEntityId: string | null, entities: Array<EntitySummary> }} getContext Context provider.
+ * @param {{ activeInput: any, candidates: Array<any>, selectedIndex: number, trigger: any }} state Mutable state record.
+ * @param {() => void} render Popover render callback.
+ * @param {() => void} close Popover close callback.
+ */
+function refreshAutocompleteForInput(inputElement, fieldUpdaters, getContext, state, render, close) {
+    if (!fieldUpdaters.has(inputElement)) {
+        close();
+        return;
+    }
+    const cursorOffset = Number.isFinite(inputElement.selectionStart)
+        ? inputElement.selectionStart
+        : inputElement.value.length;
+    const trigger = extractLinkTrigger(inputElement.value, cursorOffset);
+    if (trigger === null) {
+        close();
+        return;
+    }
+
+    const context = getContext();
+    const candidates = filterLinkCandidates(
+        context.entities,
+        context.activeBlocks,
+        context.activeEntityId,
+        trigger,
+        MAX_SUGGESTIONS
+    );
+    if (candidates.length === 0) {
+        close();
+        return;
+    }
+
+    state.activeInput = inputElement;
+    state.candidates = candidates;
+    state.selectedIndex = Math.min(state.selectedIndex, candidates.length - 1);
+    state.trigger = trigger;
+    render();
+}
+
+/**
+ * Renders the current suggestion list into `popover` using safe DOM APIs and positions it near the field.
+ * @param {Document} documentObject Active DOM document.
+ * @param {StratomiconGlobalObject} globalObject Host window/global scope.
+ * @param {HTMLElement} popover Floating listbox element.
+ * @param {{ activeInput: any, candidates: Array<any>, selectedIndex: number }} state Live popover state.
+ * @param {(candidate: any) => void} applyCandidate Candidate insertion callback.
+ * @param {() => void} close Popover close callback.
+ */
+function renderAutocompletePopover(
+    documentObject,
+    globalObject,
+    popover,
+    state,
+    applyCandidate,
+    close
+) {
+    if (state.activeInput === null || state.candidates.length === 0) {
+        close();
+        return;
+    }
+
+    const fragment = documentObject.createDocumentFragment();
+    state.candidates.forEach((candidate, index) => {
+        const optionButton = documentObject.createElement("button");
+        optionButton.type = "button";
+        optionButton.className =
+            index === state.selectedIndex
+                ? "link-autocomplete-item link-autocomplete-item-active"
+                : "link-autocomplete-item";
+        optionButton.setAttribute("role", "option");
+        optionButton.setAttribute("aria-selected", String(index === state.selectedIndex));
+
+        const labelNode = documentObject.createElement("span");
+        labelNode.className = "link-autocomplete-label";
+        labelNode.textContent = candidate.label;
+        optionButton.appendChild(labelNode);
+
+        const subtitleNode = documentObject.createElement("span");
+        subtitleNode.className = "link-autocomplete-meta";
+        subtitleNode.textContent = candidate.subtitle;
+        optionButton.appendChild(subtitleNode);
+
+        optionButton.addEventListener("mousedown", (event) => {
+            event.preventDefault();
+        });
+        optionButton.addEventListener("click", () => {
+            applyCandidate(candidate);
+        });
+        fragment.appendChild(optionButton);
+    });
+
+    popover.replaceChildren(fragment);
+    popover.hidden = false;
+    positionPopover(popover, state.activeInput, globalObject);
 }

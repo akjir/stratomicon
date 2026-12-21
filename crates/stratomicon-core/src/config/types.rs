@@ -545,6 +545,8 @@ impl Default for NomFormatOptions {
 pub(crate) struct StoredPluginPolicy {
     /// Sorted list of explicitly approved desktop host permissions (`system_fs:*`, `os:launch`).
     pub(crate) approved_permissions: Vec<String>,
+    /// True when an `approved_permissions` field appeared explicitly in the source sub-block.
+    pub(crate) approved_permissions_present: bool,
     /// Explicit enablement flag (`Some(false)` disables; `None` or `Some(true)` enables).
     pub(crate) enabled: Option<bool>,
     /// Optional UTC timestamp when desktop host permissions were approved.
@@ -555,6 +557,8 @@ pub(crate) struct StoredPluginPolicy {
     pub(crate) wasm_approved: bool,
     /// Optional UTC timestamp when `wasm_approved` was granted.
     pub(crate) wasm_approved_at: Option<NomUtcTimestamp>,
+    /// True when a `wasm_approved` field appeared explicitly in the source sub-block.
+    pub(crate) wasm_approved_present: bool,
     /// Optional 64-char lowercase SHA-256 hex digest pinned at WASM approval time.
     pub(crate) wasm_sha256: Option<String>,
 }

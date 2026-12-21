@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! HTTP security middleware, bounded JSON body extractors, and shared transport utilities.
+
+use std::env;
+use std::sync::OnceLock;
+
+use axum::body::{to_bytes, Bytes};
+use axum::extract::{FromRequest, Request, State};
+use axum::http::header::{
+    HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, AUTHORIZATION, CONTENT_LENGTH,
+    HOST, ORIGIN, VARY, WWW_AUTHENTICATE,
+};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use tokio::sync::watch;
+
+use crate::config::LOG_LEVEL_ENV_VAR;
+use crate::error::ServerError;
+use crate::security;
+use crate::state::ServerState;
+
+/// Maximum permitted HTTP JSON request body size (4 MiB).
+pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Cached flag indicating whether `STRATOMICON_LOG=debug` was enabled at process start.
+static DEBUG_LOG_ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// Axum extractor reading a bounded required JSON request body up to [`MAX_HTTP_BODY_BYTES`].
+pub(super) struct BoundedJson<T>(pub(super) T);
+
+impl<S, T> FromRequest<S> for BoundedJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ServerError;
+
+    async fn from_request(request: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = read_bounded_body(request).await?;
+        let parsed = serde_json::from_slice(&bytes).map_err(|_| ServerError::InvalidJsonPayload)?;
+        Ok(Self(parsed))
+    }
+}
+
+/// Axum extractor reading a bounded optional JSON request body up to [`MAX_HTTP_BODY_BYTES`],
+/// defaulting to `T::default()` when the body is empty or ASCII whitespace.
+pub(super) struct BoundedOptionalJson<T>(pub(super) T);
+
+impl<S, T> FromRequest<S> for BoundedOptionalJson<T>
+where
+    S: Send + Sync,
+    T: Default + DeserializeOwned,
+{
+    type Rejection = ServerError;
+
+    async fn from_request(request: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = read_bounded_body(request).await?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(T::default()));
+        }
+        let parsed = serde_json::from_slice(&bytes).map_err(|_| ServerError::InvalidJsonPayload)?;
+        Ok(Self(parsed))
+    }
+}
+
+/// Request wrapper for endpoints accepting a single `relativePath` string.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RelativePathBody {
+    /// Vault-relative target path.
+    pub relative_path: String,
+}
+
+/// Rejects requests whose declared `Content-Length` already exceeds [`MAX_HTTP_BODY_BYTES`].
+pub(super) fn check_declared_content_length(headers: &HeaderMap) -> Result<(), ServerError> {
+    let Some(raw_length) = headers.get(CONTENT_LENGTH) else {
+        return Ok(());
+    };
+    let max_bytes = u64::try_from(MAX_HTTP_BODY_BYTES).unwrap_or(u64::MAX);
+    if let Ok(text) = raw_length.to_str() {
+        if let Ok(declared_bytes) = text.trim().parse::<u64>() {
+            if declared_bytes > max_bytes {
+                return Err(ServerError::PayloadTooLarge);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Classifies `axum::body::to_bytes` failures into `413 Payload Too Large` vs `400 Bad Request`.
+pub(super) fn classify_body_read_error(error: &axum::Error) -> ServerError {
+    if error.to_string().contains("length limit") {
+        ServerError::PayloadTooLarge
+    } else {
+        ServerError::InvalidJsonPayload
+    }
+}
+
+/// Emits a structured stderr debug log line when `STRATOMICON_LOG=debug` is set.
+pub(super) fn log_debug(subsystem: &str, message: &str) {
+    let is_debug = *DEBUG_LOG_ENABLED.get_or_init(|| {
+        env::var_os(LOG_LEVEL_ENV_VAR)
+            .and_then(|value| value.into_string().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("debug"))
+    });
+    if is_debug {
+        eprintln!("[debug][{subsystem}] {message}");
+    }
+}
+
+/// Enforces loopback `Host`/`Origin` DNS-rebinding protection, CORS preflight, and optional bearer auth.
+pub(super) async fn security_middleware(
+    State(state): State<ServerState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(error) = validate_request_host(request.uri(), request.headers()) {
+        return error.into_response();
+    }
+    let validated_origin = match validate_request_origin(request.headers()) {
+        Ok(origin) => origin,
+        Err(error) => return error.into_response(),
+    };
+
+    if request.method() == Method::OPTIONS {
+        let mut preflight = StatusCode::NO_CONTENT.into_response();
+        let headers = preflight.headers_mut();
+        apply_loopback_cors_headers(headers, validated_origin.as_deref());
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(
+                "Authorization, Content-Type, Accept, If-None-Match, Range, Last-Event-ID, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
+            ),
+        );
+        return preflight;
+    }
+
+    let bearer_token = match extract_single_bearer_token(request.headers()) {
+        Ok(token) => token,
+        Err(error) => return build_unauthorized_response(error, validated_origin.as_deref()),
+    };
+    if state.requires_auth()
+        && is_auth_protected_path(request.uri().path())
+        && !state.verify_auth_token(bearer_token)
+    {
+        return build_unauthorized_response(ServerError::AuthRequired, validated_origin.as_deref());
+    }
+
+    let mut response = next.run(request).await;
+    apply_loopback_cors_headers(response.headers_mut(), validated_origin.as_deref());
+    response
+}
+
+/// Resolves as soon as the server shutdown watch flips to `true` or its sender drops.
+pub(super) async fn wait_for_shutdown(shutdown_receiver: &mut watch::Receiver<bool>) {
+    while !*shutdown_receiver.borrow_and_update() {
+        if shutdown_receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Attaches safe loopback CORS headers onto `headers` when a validated origin is supplied.
+fn apply_loopback_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
+    headers.insert(VARY, HeaderValue::from_static("Origin"));
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("ETag, Accept-Ranges, Content-Range, Content-Length"),
+    );
+    if let Some(allowed_origin) = origin {
+        if let Ok(value) = HeaderValue::from_str(allowed_origin) {
+            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        }
+    }
+}
+
+/// Builds a `401 Unauthorized` response with `WWW-Authenticate: Bearer` and loopback CORS headers.
+fn build_unauthorized_response(error: ServerError, origin: Option<&str>) -> Response {
+    let mut unauthorized = error.into_response();
+    unauthorized
+        .headers_mut()
+        .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    apply_loopback_cors_headers(unauthorized.headers_mut(), origin);
+    unauthorized
+}
+
+/// Extracts at most one bearer token from `headers`, rejecting duplicate `Authorization` headers.
+fn extract_single_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, ServerError> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ServerError::AuthRequired);
+    }
+    Ok(first.to_str().ok().and_then(security::extract_bearer_token))
+}
+
+/// Returns true when the requested URI path requires bearer authentication if configured.
+fn is_auth_protected_path(path: &str) -> bool {
+    path == "/mcp" || path == "/api" || path.starts_with("/api/")
+}
+
+/// Reads at most `MAX_HTTP_BODY_BYTES + 1` bytes from `request`, returning `413` on overflow.
+async fn read_bounded_body(request: Request) -> Result<Bytes, ServerError> {
+    check_declared_content_length(request.headers())?;
+    let bytes = to_bytes(request.into_body(), MAX_HTTP_BODY_BYTES.saturating_add(1))
+        .await
+        .map_err(|error| classify_body_read_error(&error))?;
+    if bytes.len() > MAX_HTTP_BODY_BYTES {
+        return Err(ServerError::PayloadTooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Validates the optional `Host` header and absolute-form URI authority against loopback policy.
+fn validate_request_host(uri: &Uri, headers: &HeaderMap) -> Result<(), ServerError> {
+    if let Some(authority) = uri.authority() {
+        if !security::is_allowed_loopback_host(authority.as_str()) {
+            return Err(ServerError::ForbiddenHost);
+        }
+    }
+    let mut values = headers.get_all(HOST).iter();
+    let Some(raw_host) = values.next() else {
+        return Ok(());
+    };
+    if values.next().is_some() {
+        return Err(ServerError::ForbiddenHost);
+    }
+    let host_text = raw_host.to_str().map_err(|_| ServerError::ForbiddenHost)?;
+    if !security::is_allowed_loopback_host(host_text) {
+        return Err(ServerError::ForbiddenHost);
+    }
+    Ok(())
+}
+
+/// Validates the optional `Origin` header against the strict local loopback allowlist.
+fn validate_request_origin(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
+    let mut values = headers.get_all(ORIGIN).iter();
+    let Some(raw_origin) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ServerError::ForbiddenOrigin);
+    }
+    let origin_text = raw_origin
+        .to_str()
+        .map_err(|_| ServerError::ForbiddenOrigin)?;
+    if !security::is_allowed_loopback_origin(origin_text) {
+        return Err(ServerError::ForbiddenOrigin);
+    }
+    Ok(Some(origin_text.to_owned()))
+}

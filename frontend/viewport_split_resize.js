@@ -9,6 +9,15 @@
  * disposable workspace state without writing to `config.nom`.
  */
 
+import {
+    attachPointerSessionListeners,
+    capturePointerSafely,
+    isUnrelatedPointer,
+    measureElementWidth,
+    releasePointerCaptureSafely,
+    setCssCustomProperty,
+} from "./pointer_session_helpers.js";
+
 export const DEFAULT_SPLIT_RATIO = 0.5;
 export const KEYBOARD_RATIO_FAST_STEP = 0.1;
 export const KEYBOARD_RATIO_STEP = 0.04;
@@ -59,6 +68,7 @@ export function createViewportSplitResizeController(options) {
 
     let ratio = DEFAULT_SPLIT_RATIO;
     let activeSession = null;
+    let detachSession = () => {};
 
     const addListener = (target, eventName, handler, useCapture = false) => {
         if (target === null || target === undefined || typeof target.addEventListener !== "function") {
@@ -91,18 +101,9 @@ export function createViewportSplitResizeController(options) {
         setRatio(ratio);
     };
 
-    const detachSessionListeners = () => {
-        documentObject.removeEventListener("pointermove", handlePointerMove);
-        documentObject.removeEventListener("pointerup", handlePointerUp);
-        documentObject.removeEventListener("pointercancel", handleSessionCancel);
-        documentObject.removeEventListener("keydown", handleSessionKeyDown, true);
-        if (typeof globalObject.removeEventListener === "function") {
-            globalObject.removeEventListener("blur", handleSessionCancel);
-        }
-    };
-
     const endSession = (restoreStartRatio, shouldCommit = false) => {
-        detachSessionListeners();
+        detachSession();
+        detachSession = () => {};
         if (activeSession === null) {
             return;
         }
@@ -143,7 +144,14 @@ export function createViewportSplitResizeController(options) {
         endSession(false, true);
     };
 
-    const handleSessionCancel = () => {
+    const handlePointerCancel = (event) => {
+        if (activeSession === null || isUnrelatedPointer(activeSession, event)) {
+            return;
+        }
+        endSession(true);
+    };
+
+    const handleBlurCancel = () => {
         endSession(true);
     };
 
@@ -185,13 +193,13 @@ export function createViewportSplitResizeController(options) {
         handleElement?.classList?.add("is-resizing");
         documentObject.body?.classList?.add("is-resizing-panel");
 
-        documentObject.addEventListener("pointermove", handlePointerMove);
-        documentObject.addEventListener("pointerup", handlePointerUp);
-        documentObject.addEventListener("pointercancel", handleSessionCancel);
-        documentObject.addEventListener("keydown", handleSessionKeyDown, true);
-        if (typeof globalObject.addEventListener === "function") {
-            globalObject.addEventListener("blur", handleSessionCancel);
-        }
+        detachSession = attachPointerSessionListeners(documentObject, globalObject, {
+            onBlur: handleBlurCancel,
+            onKeyDown: handleSessionKeyDown,
+            onPointerCancel: handlePointerCancel,
+            onPointerMove: handlePointerMove,
+            onPointerUp: handlePointerUp,
+        });
     };
 
     const handleSeparatorKeyDown = (event) => {
@@ -265,96 +273,10 @@ export function createViewportSplitResizeController(options) {
 }
 
 /**
- * Captures an active pointer on `targetElement` when pointer capture is supported.
- * @param {HTMLElement | null} targetElement Resize handle element.
- * @param {number | null} pointerId Active pointer identifier.
- */
-function capturePointerSafely(targetElement, pointerId) {
-    if (
-        targetElement === null ||
-        pointerId === null ||
-        typeof targetElement.setPointerCapture !== "function"
-    ) {
-        return;
-    }
-    try {
-        targetElement.setPointerCapture(pointerId);
-    } catch {
-        // Synthetic or detached elements may reject pointer capture; document listeners remain active.
-    }
-}
-
-/**
- * Returns true when an incoming pointer event belongs to a different active pointer ID.
- * @param {{ pointerId: number | null }} session Active drag session.
- * @param {PointerEvent} event Incoming pointer event.
- * @returns {boolean}
- */
-function isUnrelatedPointer(session, event) {
-    return (
-        session.pointerId !== null &&
-        Number.isFinite(event?.pointerId) &&
-        event.pointerId !== session.pointerId
-    );
-}
-
-/**
- * Measures a positive finite pixel width from `element.getBoundingClientRect()`, or returns `0`.
- * @param {HTMLElement | null | undefined} element Target DOM element.
- * @returns {number}
- */
-function measureElementWidth(element) {
-    if (element !== null && element !== undefined && typeof element.getBoundingClientRect === "function") {
-        const bounds = element.getBoundingClientRect();
-        if (Number.isFinite(bounds?.width) && bounds.width > 0) {
-            return bounds.width;
-        }
-    }
-    return 0;
-}
-
-/**
- * Releases a previously captured pointer safely when a drag finishes or cancels.
- * @param {HTMLElement | null} targetElement Resize handle element.
- * @param {number | null} pointerId Active pointer identifier.
- */
-function releasePointerCaptureSafely(targetElement, pointerId) {
-    if (
-        targetElement === null ||
-        pointerId === null ||
-        typeof targetElement.releasePointerCapture !== "function"
-    ) {
-        return;
-    }
-    try {
-        targetElement.releasePointerCapture(pointerId);
-    } catch {
-        // Ignore if pointer capture was already released.
-    }
-}
-
-/**
  * Rounds a split ratio to four decimal places to avoid floating-point drift.
  * @param {number} value Raw split fraction.
  * @returns {number}
  */
 function roundRatio(value) {
     return Math.round(value * 10000) / 10000;
-}
-
-/**
- * Updates a CSS custom property on `element.style` safely across real browsers and test mocks.
- * @param {HTMLElement | null | undefined} element Target element carrying CSS variables.
- * @param {string} propertyName CSS custom property name.
- * @param {string} value CSS value string.
- */
-function setCssCustomProperty(element, propertyName, value) {
-    if (!element?.style) {
-        return;
-    }
-    if (typeof element.style.setProperty === "function") {
-        element.style.setProperty(propertyName, value);
-    } else {
-        element.style[propertyName] = value;
-    }
 }

@@ -6,15 +6,15 @@
 //! search, and incremental sync.
 
 mod extract;
+mod fingerprint;
 mod query;
 mod schema;
+mod sync;
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use stratomicon_library::nom_base::FileNode;
 use stratomicon_library::rewrite_relative_path_prefix;
 use stratomicon_ruleset::CompiledRegistry;
@@ -23,17 +23,17 @@ use crate::error::CoreError;
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::runtime::RelativeNomPath;
 
-use self::extract::{parse_and_prepare_nom_file_for_index, prepare_entity_rows};
+use self::extract::prepare_entity_rows;
 use self::query::{
     attach_fields_to_summaries, build_list_entities_query, collect_rows, folder_prefix_bounds,
     map_backlink_row, map_entity_summary_row, map_outgoing_link_row, query_count,
     query_directive_counts,
 };
 use self::schema::{
-    compute_ruleset_fingerprint, discover_nom_files, wrap_sqlite_error, DiscoveredNomFile,
-    InsertStatements, PreparedEntityRows, INDEX_BATCH_SIZE, INDEX_CONNECTION_PRAGMAS_SQL,
-    INDEX_RESET_SQL, INDEX_SCHEMA_SQL, INDEX_SCHEMA_VERSION, RULESET_FINGERPRINT_META_KEY,
+    wrap_sqlite_error, InsertStatements, INDEX_CONNECTION_PRAGMAS_SQL, INDEX_RESET_SQL,
+    INDEX_SCHEMA_SQL, INDEX_SCHEMA_VERSION,
 };
+use self::sync::{rebuild_connection_from_vault_directory, sync_connection_from_vault_directory};
 
 pub use self::schema::{
     EntityFilter, INDEX_FILE_NAME, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
@@ -41,12 +41,6 @@ pub use self::schema::{
 };
 
 pub(crate) use self::schema::{EntityPathMetadata, FileStatSignature};
-
-/// Existing `SQLite` stat state loaded for one relative `.nom` path during incremental sync.
-struct IndexedPathState {
-    id: String,
-    stat: FileStatSignature,
-}
 
 /// Manages the local disposable `SQLite` cache for a single Stratomicon vault.
 pub struct VaultIndex {
@@ -436,37 +430,7 @@ impl VaultIndex {
         vault_root: &Path,
         registry: &CompiledRegistry,
     ) -> Result<IndexStats, CoreError> {
-        let discovered = discover_nom_files(vault_root)?;
-        let fingerprint = compute_ruleset_fingerprint(registry);
-
-        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
-        transaction
-            .execute_batch(
-                "DELETE FROM links;
-                 DELETE FROM block_fields;
-                 DELETE FROM blocks;
-                 DELETE FROM entity_fields;
-                 DELETE FROM entities;
-                 DELETE FROM entity_search_fts;",
-            )
-            .map_err(wrap_sqlite_error)?;
-        {
-            let mut statements = InsertStatements::prepare(&transaction)?;
-            let mut seen_ids = HashSet::with_capacity(discovered.len());
-            for chunk in discovered.chunks(INDEX_BATCH_SIZE) {
-                let batch = parse_chunk_in_parallel(chunk, registry);
-                insert_rebuild_batch(&mut statements, &mut seen_ids, &batch)?;
-            }
-        }
-        {
-            let mut meta_statement = transaction
-                .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
-                .map_err(wrap_sqlite_error)?;
-            meta_statement
-                .execute(params![RULESET_FINGERPRINT_META_KEY, fingerprint])
-                .map_err(wrap_sqlite_error)?;
-        }
-        transaction.commit().map_err(wrap_sqlite_error)?;
+        rebuild_connection_from_vault_directory(&mut self.connection, vault_root, registry)?;
         self.get_stats()
     }
 
@@ -484,42 +448,7 @@ impl VaultIndex {
         vault_root: &Path,
         registry: &CompiledRegistry,
     ) -> Result<IndexStats, CoreError> {
-        let fingerprint = compute_ruleset_fingerprint(registry);
-        let stored_fingerprint = self.read_meta(RULESET_FINGERPRINT_META_KEY)?;
-        if stored_fingerprint.as_deref() != Some(fingerprint.as_str()) {
-            return self.rebuild_from_vault_directory(vault_root, registry);
-        }
-
-        let discovered = discover_nom_files(vault_root)?;
-        let indexed_by_path = self.load_indexed_path_states()?;
-        let (unchanged_ids, to_parse, removed_ids) =
-            partition_incremental_changes(&discovered, &indexed_by_path);
-
-        if to_parse.is_empty() && removed_ids.is_empty() {
-            return self.get_stats();
-        }
-
-        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
-        delete_entity_ids_in_tx(&transaction, &removed_ids)?;
-        {
-            let mut delete_statement = transaction
-                .prepare("DELETE FROM entities WHERE id = ?1")
-                .map_err(wrap_sqlite_error)?;
-            let mut statements = InsertStatements::prepare(&transaction)?;
-            let mut inserted_ids: HashSet<String> = HashSet::with_capacity(to_parse.len());
-            for chunk in to_parse.chunks(INDEX_BATCH_SIZE) {
-                let batch = parse_incremental_chunk_in_parallel(chunk, registry);
-                insert_incremental_batch(
-                    &mut delete_statement,
-                    &mut statements,
-                    &indexed_by_path,
-                    &unchanged_ids,
-                    &mut inserted_ids,
-                    &batch,
-                )?;
-            }
-        }
-        transaction.commit().map_err(wrap_sqlite_error)?;
+        sync_connection_from_vault_directory(&mut self.connection, vault_root, registry)?;
         self.get_stats()
     }
 
@@ -626,162 +555,6 @@ impl VaultIndex {
         drop(self.connection);
         Ok(())
     }
-
-    /// Loads `(relative_path -> (id, stat))` for all currently indexed entities.
-    fn load_indexed_path_states(&self) -> Result<HashMap<String, IndexedPathState>, CoreError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT id, relative_path, file_mtime_ns, file_size_bytes FROM entities")
-            .map_err(wrap_sqlite_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(1)?,
-                    IndexedPathState {
-                        id: row.get(0)?,
-                        stat: FileStatSignature {
-                            mtime_ns: row.get(2)?,
-                            size_bytes: row.get(3)?,
-                        },
-                    },
-                ))
-            })
-            .map_err(wrap_sqlite_error)?;
-        let mut map = HashMap::new();
-        for pair in collect_rows(rows)? {
-            map.insert(pair.0, pair.1);
-        }
-        Ok(map)
-    }
-
-    /// Reads one value from `index_meta` by key.
-    fn read_meta(&self, key: &str) -> Result<Option<String>, CoreError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT value FROM index_meta WHERE key = ?1")
-            .map_err(wrap_sqlite_error)?;
-        statement
-            .query_row(params![key], |row| row.get(0))
-            .optional()
-            .map_err(wrap_sqlite_error)
-    }
-}
-
-/// Inserts one incremental parallel-parsed batch into the active transaction without retaining
-/// earlier batches in memory.
-fn insert_incremental_batch(
-    delete_statement: &mut rusqlite::Statement<'_>,
-    statements: &mut InsertStatements<'_>,
-    indexed_by_path: &HashMap<String, IndexedPathState>,
-    unchanged_ids: &HashSet<String>,
-    inserted_ids: &mut HashSet<String>,
-    batch: &[(String, Option<PreparedEntityRows>)],
-) -> Result<(), CoreError> {
-    for (disk_path, maybe_prepared) in batch {
-        if let Some(previous) = indexed_by_path.get(disk_path) {
-            delete_statement
-                .execute(params![previous.id])
-                .map_err(wrap_sqlite_error)?;
-        }
-        let Some(prepared) = maybe_prepared else {
-            continue;
-        };
-        if unchanged_ids.contains(&prepared.id) || !inserted_ids.insert(prepared.id.clone()) {
-            continue;
-        }
-        delete_statement
-            .execute(params![prepared.id])
-            .map_err(wrap_sqlite_error)?;
-        statements.insert_prepared(prepared)?;
-    }
-    Ok(())
-}
-
-/// Inserts one full-rebuild parallel-parsed batch into the active transaction, deduplicating entity IDs.
-fn insert_rebuild_batch(
-    statements: &mut InsertStatements<'_>,
-    seen_ids: &mut HashSet<String>,
-    batch: &[Option<PreparedEntityRows>],
-) -> Result<(), CoreError> {
-    for maybe_record in batch {
-        let Some(record) = maybe_record else {
-            continue;
-        };
-        if seen_ids.insert(record.id.clone()) {
-            statements.insert_prepared(record)?;
-        }
-    }
-    Ok(())
-}
-
-/// Parses one bounded slice of discovered `.nom` files in parallel (capped at 4 worker threads on Android).
-fn parse_chunk_in_parallel(
-    chunk: &[DiscoveredNomFile],
-    registry: &CompiledRegistry,
-) -> Vec<Option<PreparedEntityRows>> {
-    run_bounded_parallel(|| {
-        chunk
-            .par_iter()
-            .map(|entry| parse_and_prepare_nom_file_for_index(entry, registry))
-            .collect()
-    })
-}
-
-/// Parses one bounded incremental-update slice of `.nom` files in parallel.
-fn parse_incremental_chunk_in_parallel(
-    chunk: &[&DiscoveredNomFile],
-    registry: &CompiledRegistry,
-) -> Vec<(String, Option<PreparedEntityRows>)> {
-    run_bounded_parallel(|| {
-        chunk
-            .par_iter()
-            .map(|entry| {
-                (
-                    entry.relative_path.as_str().to_owned(),
-                    parse_and_prepare_nom_file_for_index(entry, registry),
-                )
-            })
-            .collect()
-    })
-}
-
-/// Executes `work` on a 4-thread capped `rayon` pool on Android to bound mobile RSS and CPU spikes.
-#[cfg(target_os = "android")]
-fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    use std::sync::OnceLock;
-
-    static ANDROID_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    let pool =
-        ANDROID_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok());
-    match pool {
-        Some(bounded) => bounded.install(work),
-        None => work(),
-    }
-}
-
-/// Executes `work` on `rayon`'s global work-stealing thread pool on desktop platforms.
-#[cfg(not(target_os = "android"))]
-fn run_bounded_parallel<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    work()
-}
-
-/// Deletes a slice of entity IDs inside an open `SQLite` transaction.
-fn delete_entity_ids_in_tx(
-    transaction: &Transaction<'_>,
-    entity_ids: &[String],
-) -> Result<(), CoreError> {
-    if entity_ids.is_empty() {
-        return Ok(());
-    }
-    let mut statement = transaction
-        .prepare("DELETE FROM entities WHERE id = ?1")
-        .map_err(wrap_sqlite_error)?;
-    for entity_id in entity_ids {
-        statement
-            .execute(params![entity_id])
-            .map_err(wrap_sqlite_error)?;
-    }
-    Ok(())
 }
 
 /// Upgrades or initializes the disposable `SQLite` schema to [`INDEX_SCHEMA_VERSION`].
@@ -803,39 +576,6 @@ fn initialize_index_schema(connection: &Connection) -> Result<(), CoreError> {
             .map_err(wrap_sqlite_error)?;
     }
     Ok(())
-}
-
-/// Partitions discovered `.nom` files against indexed rows into `(unchanged_ids, to_parse, removed_ids)`.
-fn partition_incremental_changes<'a>(
-    discovered: &'a [DiscoveredNomFile],
-    indexed_by_path: &HashMap<String, IndexedPathState>,
-) -> (HashSet<String>, Vec<&'a DiscoveredNomFile>, Vec<String>) {
-    let mut discovered_paths: HashSet<&str> = HashSet::with_capacity(discovered.len());
-    let mut unchanged_ids: HashSet<String> = HashSet::with_capacity(discovered.len());
-    let mut to_parse: Vec<&'a DiscoveredNomFile> = Vec::new();
-
-    for entry in discovered {
-        let relative = entry.relative_path.as_str();
-        discovered_paths.insert(relative);
-        let unchanged = indexed_by_path.get(relative).filter(|indexed| {
-            indexed.stat.size_bytes > 0
-                && indexed.stat.size_bytes == entry.stat.size_bytes
-                && indexed.stat.mtime_ns == entry.stat.mtime_ns
-        });
-        if let Some(existing) = unchanged {
-            unchanged_ids.insert(existing.id.clone());
-        } else {
-            to_parse.push(entry);
-        }
-    }
-
-    let mut removed_ids = Vec::new();
-    for (indexed_path, state) in indexed_by_path {
-        if !discovered_paths.contains(indexed_path.as_str()) {
-            removed_ids.push(state.id.clone());
-        }
-    }
-    (unchanged_ids, to_parse, removed_ids)
 }
 
 #[cfg(test)]
@@ -1105,5 +845,115 @@ record 5fTsBeTa02 2026-12-06T12:00:00Z {
         index.trim_memory().expect("trim_memory must succeed");
 
         let _ = fs::remove_dir_all(db_path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn incremental_sync_preserves_entities_across_swaps_and_renames_and_searches_unicode_and_long_blocks(
+    ) {
+        let vault_root = temp_index_path("sync-swap")
+            .parent()
+            .expect("parent")
+            .to_path_buf();
+        fs::create_dir_all(&vault_root).expect("vault dir");
+        let db_path = vault_root.join(".stratomicon").join(INDEX_FILE_NAME);
+        let mut index = VaultIndex::open(db_path).expect("open sqlite v5");
+        let registry = CompiledRegistry::empty();
+
+        let long_padding = "x".repeat(2_048);
+        let doc_a = format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "record 4sWaPa0001 2026-12-06T12:00:00Z {{\n",
+                "    note n1 2026-12-06T12:00:00Z {{\n",
+                "        body \"{long_padding} DeepNeedleToken\"\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            long_padding = long_padding
+        );
+        let doc_b = concat!(
+            "NOM 1.0.0\n\n",
+            "record 5sWaPb0002 2026-12-06T12:00:00Z {\n",
+            "    note n2 2026-12-06T12:00:00Z {\n",
+            "        body \"Ölquelle\"\n",
+            "    }\n",
+            "}\n",
+        );
+
+        let path_a = vault_root.join("a.nom");
+        let path_b = vault_root.join("b.nom");
+        let path_unicode = vault_root.join("Über.nom");
+        let path_upper = vault_root.join("Upper.NOM");
+        fs::write(&path_a, &doc_a).expect("write a.nom");
+        fs::write(&path_b, doc_b).expect("write b.nom");
+        fs::write(
+            &path_unicode,
+            "NOM 1.0.0\n\nrecord 6uNiCoD003 2026-12-06T12:00:00Z {\n}\n",
+        )
+        .expect("write Über.nom");
+        fs::write(
+            &path_upper,
+            "NOM 1.0.0\n\nrecord 7uPpErN004 2026-12-06T12:00:00Z {\n}\n",
+        )
+        .expect("write Upper.NOM");
+
+        let initial_stats = index
+            .sync_from_vault_directory(&vault_root, &registry)
+            .expect("initial sync");
+        assert_eq!(initial_stats.entity_count, 4);
+
+        // Search past 1,024-byte block truncation must find DeepNeedleToken in FTS5.
+        let deep_hits = index
+            .list_entities(&EntityFilter {
+                search_query: Some("DeepNeedleToken".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("deep block search");
+        assert_eq!(deep_hits.len(), 1);
+        assert_eq!(deep_hits[0].id, "4sWaPa0001");
+
+        // Short 1-2 char non-ASCII Unicode case-insensitive search must match Über.nom and Ölquelle.
+        let ueber_hits = index
+            .list_entities(&EntityFilter {
+                search_query: Some("Üb".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("unicode short search");
+        assert_eq!(ueber_hits.len(), 1);
+        assert_eq!(ueber_hits[0].id, "6uNiCoD003");
+        let oel_hits = index
+            .list_entities(&EntityFilter {
+                search_query: Some("öl".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("unicode lowercase short search");
+        assert_eq!(oel_hits.len(), 1);
+        assert_eq!(oel_hits[0].id, "5sWaPb0002");
+
+        // Swap a.nom <-> b.nom contents so a.nom now carries ID_2 and b.nom carries ID_1.
+        let swapped_a = format!("{doc_b}\n");
+        let swapped_b = format!("{doc_a}\n");
+        fs::write(&path_a, swapped_a).expect("swap a.nom");
+        fs::write(&path_b, swapped_b).expect("swap b.nom");
+        let swapped_stats = index
+            .sync_from_vault_directory(&vault_root, &registry)
+            .expect("incremental swap sync");
+        assert_eq!(swapped_stats.entity_count, 4);
+        assert_eq!(
+            index
+                .find_relative_path("5sWaPb0002")
+                .expect("lookup swapped b")
+                .map(|p| p.as_str().to_owned()),
+            Some("a.nom".to_owned())
+        );
+        assert_eq!(
+            index
+                .find_relative_path("4sWaPa0001")
+                .expect("lookup swapped a")
+                .map(|p| p.as_str().to_owned()),
+            Some("b.nom".to_owned())
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
     }
 }

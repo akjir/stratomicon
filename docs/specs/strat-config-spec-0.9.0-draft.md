@@ -44,7 +44,10 @@ Base lexical syntax, four-level structural framing, identifier generation, canon
 
 ## 1. Scope, Conformance, and Tiered Configuration Model
 
-`STRAT-CONFIG 0.8.0` specifies how Stratomicon stores, validates, resolves, mediates, and synchronizes application, vault, and plugin configuration using standard `NOM 1.0.0` files rather than a bespoke syntax.
+`STRAT-CONFIG 0.9.0-draft` specifies how Stratomicon stores, validates, resolves, mediates, and synchronizes application, vault, and plugin configuration using standard `NOM 1.0.0` files rather than a bespoke syntax.
+
+> [!NOTE]
+> **Current `0.9.0-draft` Implementation Baseline:** `stratomicon-core` implements the `device` and `vault_local` tiers (including per-vault `app.restore_workspace_state` and `vault_local` `plugins` policy overrides), Core module option and raw-save validation (`editor.tab_width`, `global.language`, loopback `server.bind_address` port `1..=65535`, `file-handling` numeric-leading extensions and removals, hash-pinned `plugin <id>` invariants), and primary `<plugin_id>_config` reads/writes. `vault_shared` tier loading/resolution, multi-section `<plugin_id>_<section>` sub-block APIs, `STRAT-RULESET` write validation on config blocks, fine-grained Appendix A.1 error variant splits, and key-wise `STRAT-CONFIG-015` merge are tracked for completion prior to `0.9.0` finalization.
 
 ### 1.1 Design Principles
 
@@ -263,9 +266,9 @@ Controls runtime plugin trust, external plugin opt-in, per-plugin enablement, an
 - Nested Sub-Block `plugin <plugin_id> { ... }` (`0..=128`, `local_only`, `<plugin_id>` matching `[a-z][a-z0-9-]{0,31}`):
   - `enabled` (`bool`, Optional, default `true`): Explicitly disables (`false`) or re-enables (`true`, for example overriding a `device` disable inside `vault_local`) a non-required plugin. Setting `enabled false` on a `required` Core plugin (such as `app-base` or `app-log`) MUST fail writes with `RequiredPluginCannotBeDisabled` and MUST be ignored during load with a warning diagnostic.
   - `wasm_approved` (`bool`, Optional, default `false`): Explicit user approval for an **External** plugin to execute its sandboxed `.wasm` binary. Setting `wasm_approved` on a `Core` plugin MUST fail with `OriginMismatch`.
-  - `wasm_sha256` (`string`, `length 64 64`, lowercase ASCII hex `[0-9a-f]{64}`): REQUIRED whenever `wasm_approved == true` and FORBIDDEN otherwise (`ConfigValidationFailed`). Pins the exact canonical `stratomicon-plugin-sha256-v1` digest of the approved external plugin package as specified by [`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md). If the external plugin on disk or after sync produces a different SHA-256 digest, effective WASM approval MUST evaluate to `false` (`PendingWasmApproval`) until the user explicitly approves the new digest.
+  - `wasm_sha256` (`string`, `length 64 64`, lowercase ASCII hex `[0-9a-f]{64}`): REQUIRED whenever `wasm_approved == true` and FORBIDDEN otherwise (`ConfigValidationFailed`). Pins the exact canonical `stratomicon-plugin-sha256-v1` digest of the approved external plugin package as specified by [`STRAT-PLUGIN 0.4.0-draft`](strat-plugin-spec-0.4.0-draft.md). If the external plugin on disk or after sync produces a different SHA-256 digest, effective WASM approval MUST evaluate to `false` (`PendingWasmApproval`) until the user explicitly approves the new digest.
   - `wasm_approved_at` (`utc_timestamp`, Optional): Records the UTC instant when the user granted `wasm_approved true`. Permitted ONLY when `wasm_approved == true` (`ConfigValidationFailed` otherwise).
-  - `approved_permissions` (Optional list of unique `BareWord` tokens drawn from `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`): Explicit user-approved desktop host permissions for the plugin (Core or External). Approving `system_fs:write` implies `system_fs:read`.
+  - `approved_permissions` (Optional list of unique `BareWord` tokens drawn from `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`): Explicit user-approved desktop host permissions for the plugin (Core or External). Approving `system_fs:write` implies `system_fs:read` when `system_fs:read` is declared by the manifest.
   - `permissions_sha256` (`string`, `length 64 64`, lowercase ASCII hex `[0-9a-f]{64}`): REQUIRED whenever `approved_permissions` is non-empty and FORBIDDEN otherwise (`ConfigValidationFailed`). Pins the exact canonical `stratomicon-plugin-sha256-v1` digest of the approved plugin package. If the plugin package changes on disk or after sync, effective host permissions MUST evaluate to empty until the user explicitly re-approves the new package digest.
   - `permissions_approved_at` (`utc_timestamp`, Optional): Records the UTC instant when the user approved `approved_permissions`. Permitted ONLY when `approved_permissions` is non-empty (`ConfigValidationFailed` otherwise).
 
@@ -273,7 +276,7 @@ Controls runtime plugin trust, external plugin opt-in, per-plugin enablement, an
 
 Controls the local-first `axum` HTTP/SSE and MCP server (desktop Windows/Linux embedded mode and standalone CLI; excluded at compile time on Android mobile, where status reports `unavailable` and start/stop return `server_unavailable_on_mobile`):
 
-- `allow_remote_vault_switch` (`bool`, default `false`): Permits HTTP API and MCP callers to open, switch, create, move, rename, or close vaults while the embedded desktop app is running (otherwise blocked with `409 Conflict` / `vault_switch_locked_by_app`; always permitted in standalone mode).
+- `allow_remote_vault_switch` (`bool`, default `false`): Permits HTTP API and MCP callers to open, switch, create, move, rename, or close vaults while the embedded desktop app is running (otherwise blocked with `409 Conflict` / `vault_switch_locked_by_app`; always permitted in standalone mode). In `ServerHostMode::Embedded`, remote HTTP config write endpoints (`POST /api/config/{set,remove,save-raw}`, `POST /api/plugins/config/{set,remove}`) MUST NOT modify `server.allow_remote_vault_switch` (`409 Conflict` / `vault_switch_locked_by_app`).
 - `auto_start` (`bool`, default `false`): Automatically starts the embedded HTTP/MCP server when the desktop app launches.
 - `bind_address` (`string`, `length 3 256`, default `"127.0.0.1:3847"`): Loopback socket address (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`, valid port `1..=65535`). Non-loopback host addresses MUST be rejected (`InvalidConfigField`) because public internet hosting is out of scope.
 - `mcp_enabled` (`bool`, default `true`): Controls whether Streamable HTTP `/mcp` endpoints are active.
@@ -309,10 +312,10 @@ Every active plugin (`Core` or `External`) with verified identifier `<plugin_id>
      - **Write-Time Enforcement:** When an active `block_rule` matches `<scope_directive>`, the **Config Writer** MUST validate the full candidate block against the compiled `CompiledRegistry` before committing; any `Error`-severity diagnostic rejects the write atomically with `ConfigValidationFailed`.
      - **Default Resolution:** When resolving `EffectiveConfig`, omitted optional fields (`cardinality 0 1`) or omitted optional positional arguments expose their ruleset-declared `default` value via read-only Schema Introspection (`STRAT-RULESET-009`), without writing defaults into `config.nom`.
      - **Generic Fallback UI and AI Introspection:** Downstream host Settings modals MAY render generic forms from compiled `block_rule` descriptors (`name`, `type`, `range`, `length`, `values`, `default`, `description`) when a plugin registers no custom `settings` UI slot, and read-only MCP schema endpoints MAY expose the same descriptors.
-   - **Schemaless Mode:** If a plugin ships no `block_rule` for `<plugin_id>_config`, the host permits arbitrary valid `NOM Base 1.0.0` Fields and Nested Sub-Blocks inside `<plugin_id>_config` (subject to `STRAT-CONFIG-006`, `STRAT-CONFIG-012`, and `STRAT-CONFIG-013`). Additional named blocks `<plugin_id>_<section>` beyond `<plugin_id>_config` SHOULD declare a matching `block_rule` (or a `config_section` block in `plugin.nom` per [`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md)) so host tooling can inspect their tier policy and schema.
+   - **Schemaless Mode:** If a plugin ships no `block_rule` for `<plugin_id>_config`, the host permits arbitrary valid `NOM Base 1.0.0` Fields and Nested Sub-Blocks inside `<plugin_id>_config` (subject to `STRAT-CONFIG-006`, `STRAT-CONFIG-012`, and `STRAT-CONFIG-013`). Additional named blocks `<plugin_id>_<section>` beyond `<plugin_id>_config` SHOULD declare a matching `block_rule` (or a `config_section` block in `plugin.nom` per [`STRAT-PLUGIN 0.4.0-draft`](strat-plugin-spec-0.4.0-draft.md)) so host tooling can inspect their tier policy and schema.
 4. **Plugin Tier Policy:**
    - By default, `<plugin_id>_*` blocks carry `portable` tier policy (writable in `device`, `vault_shared` when a vault is open, and `vault_local` when a vault is open).
-   - A plugin MAY restrict a specific `<plugin_id>_<section>` block to `device_only` or `local_only` via a `config_section` manifest declaration ([`STRAT-PLUGIN 0.3.0`](strat-plugin-spec-0.3.0.md)), causing the Config Resolver and Writer to reject that block in `vault_shared` identically to Core `device_only`/`local_only` sections.
+   - A plugin MAY restrict a specific `<plugin_id>_<section>` block to `device_only` or `local_only` via a `config_section` manifest declaration ([`STRAT-PLUGIN 0.4.0-draft`](strat-plugin-spec-0.4.0-draft.md)), causing the Config Resolver and Writer to reject that block in `vault_shared` identically to Core `device_only`/`local_only` sections.
    - A plugin MUST specify (or default to) an explicit target tier on every write (`device` default when no vault is open, or explicit `device` | `vault_shared` | `vault_local`). Writing to `vault_shared` or `vault_local` while no vault is open MUST fail with `NoActiveVault`.
 
 ### 4.2 Capability-Gated Plugin Access Control and Least-Privilege Read Policy (`STRAT-CONFIG-010`)
@@ -1006,9 +1009,9 @@ ruleset 6xYzAbCdEf 2026-12-05T12:00:00Z {
 
 ## Appendix C: Migration Mapping From Pre-1.0 `config.nom` *(Informative)*
 
-Hosts upgrading an existing pre-1.0 Draft v0.1 `config.nom` perform a one-time atomic migration into `tier device` `STRAT-CONFIG 0.8.0`:
+Hosts upgrading an existing pre-1.0 Draft v0.1 `config.nom` perform a one-time atomic migration into `tier device` `STRAT-CONFIG 0.9.0-draft` (retaining `config_spec 0.8.0` on disk):
 
-| Pre-1.0 Draft v0.1 Construct | `STRAT-CONFIG 0.8.0` Equivalent |
+| Pre-1.0 Draft v0.1 Construct | `STRAT-CONFIG 0.9.0-draft` Equivalent |
 | :--- | :--- |
 | Root `config { ... }` (no header) | `NOM 1.0.0` + `config <new_entity_id> <now_utc> { config_spec 0.8.0; tier device; ... }` |
 | `section "<module>" { ... }` (except `file_handling`) | `<module> <new_block_id> <now_utc> { ... }` |

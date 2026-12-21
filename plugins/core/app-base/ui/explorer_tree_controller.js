@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Left-panel vault file tree rendering, folder collapse controls, create/folder/move drawers,
+ * and template/entity creation flows for `app-base`.
+ */
+
+import {
+    cloneNomFile,
+    extractTitleFromRelativePath,
+    validateEntityFilenameTitle,
+} from "./editor_model.js";
+import {
+    cancelInlineFileRename,
+    cancelInlineFolderRename,
+    commitInlineFileRename,
+    commitInlineFolderRename,
+    moveFileToFolder,
+    startInlineFileRename,
+    startInlineFolderRename,
+} from "./file_actions.js";
+import { instantiateTemplateRequest, scaffoldEntityRequest } from "./nom_ast_helpers.js";
+import { renderVaultFileTree } from "./views.js";
+import {
+    focusAndPlaceCaret,
+    formatErrorMessage,
+    populateEntityCreateSelect,
+    uncollapseAncestorFolders,
+} from "./workspace_helpers.js";
+import {
+    allocateUntitledEntityPath,
+    buildVaultFileTree,
+    collectFolderPaths,
+    openEntityInWorkspace,
+    setActiveTabEditMode,
+    setActiveTabRawMode,
+} from "./workspace_model.js";
+
+/**
+ * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
+ * @typedef {import("./workspace_types.js").AppBasePaneRuntime} AppBasePaneRuntime
+ * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
+ */
+
+/**
+ * Creates an untitled empty `.nom` file inside `folderPath` and focuses its inline title editor in the focused pane.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} [folderPath] Relative folder prefix or empty string for vault root.
+ * @returns {Promise<void>}
+ */
+export async function createEmptyFileInFolder(runtime, controllers, folderPath = "") {
+    const { elements, state, transport } = runtime;
+    const targetPane = runtime.getFocusedPane();
+    if (!(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
+        return;
+    }
+    const relativePath = allocateUntitledEntityPath(state.allEntities, folderPath);
+    const title = extractTitleFromRelativePath(relativePath);
+    const request = scaffoldEntityRequest(state.activeSchema, "document", title, relativePath);
+    try {
+        const created = await transport.createEntity(request);
+        if (elements.files) {
+            elements.files.createDocDrawer.hidden = true;
+            elements.files.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
+            elements.files.createFolderDrawer.hidden = true;
+            elements.files.explorerNewFolderButton.setAttribute("aria-expanded", "false");
+        }
+        await mountNewlyCreatedEntity(runtime, controllers, targetPane, created, {
+            focusTitle: true,
+        });
+        controllers.save.setNotice(`Created empty file ${created.relativePath}.`, "success");
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Creates a new folder path in the vault, expands its ancestors, and rebuilds the explorer tree.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} rawFolderPath User-entered folder name or relative path.
+ * @returns {Promise<void>}
+ */
+export async function createFolderPath(runtime, controllers, rawFolderPath) {
+    const { elements, state, transport } = runtime;
+    const trimmed = String(rawFolderPath ?? "").trim();
+    if (trimmed.length === 0) {
+        controllers.save.setNotice("Enter a folder name or relative path first.", "error");
+        return;
+    }
+    try {
+        state.vaultFolders = await transport.createFolder(trimmed);
+        if (elements.files) {
+            elements.files.createFolderInput.value = "";
+            elements.files.createFolderDrawer.hidden = true;
+            elements.files.explorerNewFolderButton.setAttribute("aria-expanded", "false");
+        }
+        uncollapseAncestorFolders(state.collapsedFolders, `${trimmed}/placeholder.nom`);
+        rebuildLookupAndSelectors(runtime, controllers);
+        controllers.save.setNotice(`Created folder ${trimmed}.`, "success");
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Instantiates a new entity from `templateDetail` per `STRAT-DOC-008` in `app-base` and opens it in Edit mode.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {EntityDetail} templateDetail Loaded template entity detail.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function createFromTemplate(runtime, controllers, templateDetail, paneId) {
+    const { state, transport } = runtime;
+    const targetPane = runtime.getPane(paneId);
+    if (!(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
+        return;
+    }
+    const relativePath = allocateUntitledEntityPath(state.allEntities, "");
+    const title = extractTitleFromRelativePath(relativePath);
+    const request = instantiateTemplateRequest(
+        templateDetail,
+        state.activeSchema,
+        title,
+        relativePath
+    );
+    try {
+        const created = await transport.createEntity(request);
+        await mountNewlyCreatedEntity(runtime, controllers, targetPane, created, {
+            focusTitle: true,
+        });
+        controllers.save.setNotice(
+            `Created ${created.relativePath} from template ${templateDetail.title || templateDetail.file.entity.id}.`,
+            "success"
+        );
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Handles submission of the left-panel Create Entity / Template drawer form in the focused pane.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {SubmitEvent} event Form submit event.
+ * @returns {Promise<void>}
+ */
+export async function handleCreateEntitySubmit(runtime, controllers, event) {
+    const { elements, state, transport } = runtime;
+    event.preventDefault();
+    const targetPane = runtime.getFocusedPane();
+    if (!elements.files || !(await controllers.save.ensureActiveChangesSaved(targetPane.paneId))) {
+        return;
+    }
+    const resolved = resolveCreateEntityInputs(runtime, controllers);
+    if (resolved === null) {
+        return;
+    }
+    try {
+        /** @type {CreateEntityRequest} */
+        let request;
+        if (resolved.selection.startsWith("template:")) {
+            const templateId = resolved.selection.slice("template:".length);
+            const templateDetail = await transport.getEntity(templateId);
+            request = instantiateTemplateRequest(
+                templateDetail,
+                state.activeSchema,
+                resolved.title,
+                resolved.relativePath
+            );
+        } else {
+            const directive = resolved.selection.startsWith("entity:")
+                ? resolved.selection.slice("entity:".length)
+                : "document";
+            request = scaffoldEntityRequest(
+                state.activeSchema,
+                directive,
+                resolved.title,
+                resolved.relativePath
+            );
+        }
+        const created = await transport.createEntity(request);
+        elements.files.createTitleInput.value = "";
+        elements.files.createPathInput.value = "";
+        elements.files.createDocDrawer.hidden = true;
+        elements.files.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
+        await mountNewlyCreatedEntity(runtime, controllers, targetPane, created, {
+            focusTitle: false,
+        });
+        controllers.save.setNotice(`Created ${created.relativePath}.`, "success");
+    } catch (error) {
+        controllers.save.setNotice(formatErrorMessage(error), "error");
+    }
+}
+
+/**
+ * Handles submission of `paneId`'s viewport Move / Rename path form while preserving the stable entity ID.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {SubmitEvent} event Form submit event.
+ * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @returns {Promise<void>}
+ */
+export async function handleMoveEntitySubmit(runtime, controllers, event, paneId) {
+    const pane = runtime.getPane(paneId);
+    const { state, transport } = runtime;
+    event.preventDefault();
+    if (
+        pane.activeDetail === null ||
+        !pane.viewport ||
+        !(await controllers.save.ensureActiveChangesSaved(pane.paneId))
+    ) {
+        return;
+    }
+    const capturedGeneration = state.vaultGeneration;
+    const expectedEntityId = pane.activeDetail.file.entity.id;
+    try {
+        const moved = await transport.moveEntity(
+            expectedEntityId,
+            pane.viewport.movePathInput.value.trim()
+        );
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== capturedGeneration ||
+            pane.activeDetail?.file.entity.id !== expectedEntityId
+        ) {
+            return;
+        }
+        pane.activeDetail = moved;
+        pane.draftFile = cloneNomFile(moved.file);
+        pane.draftTitle = null;
+        pane.inlineTarget = null;
+        pane.inlineOriginFile = null;
+        pane.inlineAutoSaved = false;
+        state.stats = moved.stats;
+        if (pane.viewport) {
+            pane.viewport.moveFileForm.hidden = true;
+        }
+        uncollapseAncestorFolders(state.collapsedFolders, moved.relativePath);
+        await controllers.save.refreshCatalogAndStats();
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return;
+        }
+        controllers.save.refreshStatsBar();
+        if (pane.activeDetail?.file.entity.id === expectedEntityId) {
+            controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: true });
+        }
+        controllers.save.syncSiblingPaneAfterEntitySave(pane, moved);
+        controllers.save.setNotice(
+            `Moved file to ${moved.relativePath}. Stable ID ${moved.file.entity.id} and all interlinks preserved.`,
+            "success"
+        );
+    } catch (error) {
+        if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
+            controllers.save.setNotice(formatErrorMessage(error), "error");
+        }
+    }
+}
+
+/**
+ * Opens the left-panel Create Entity drawer with optional entity/template preset and folder prefix.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} [preset] Optional preset (`"entity:<directive>"` or `"template:<id>"`).
+ * @param {string} [folderPrefix] Optional relative folder prefix.
+ */
+export function openCreateDrawer(runtime, preset = "entity:document", folderPrefix = "") {
+    runtime.shell.activatePanelView("left", "files");
+    const filesElements = runtime.elements.files;
+    if (!filesElements) {
+        return;
+    }
+    filesElements.createFolderDrawer.hidden = true;
+    filesElements.explorerNewFolderButton.setAttribute("aria-expanded", "false");
+    filesElements.createDocDrawer.hidden = false;
+    filesElements.toggleCreateDrawerButton.setAttribute("aria-expanded", "true");
+    if (preset) {
+        filesElements.createTemplateSelect.value = preset;
+    }
+    filesElements.createPathInput.value = folderPrefix ? `${folderPrefix}/` : "";
+    focusAndPlaceCaret(filesElements.createTitleInput);
+}
+
+/**
+ * Opens the left-panel Create Folder drawer with an optional parent folder prefix.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string} [folderPrefix] Optional parent folder prefix.
+ */
+export function openFolderDrawer(runtime, folderPrefix = "") {
+    runtime.shell.activatePanelView("left", "files");
+    const filesElements = runtime.elements.files;
+    if (!filesElements) {
+        return;
+    }
+    filesElements.createDocDrawer.hidden = true;
+    filesElements.toggleCreateDrawerButton.setAttribute("aria-expanded", "false");
+    filesElements.createFolderDrawer.hidden = false;
+    filesElements.explorerNewFolderButton.setAttribute("aria-expanded", "true");
+    filesElements.createFolderInput.value = folderPrefix ? `${folderPrefix}/` : "";
+    focusAndPlaceCaret(filesElements.createFolderInput);
+}
+
+/**
+ * Rebuilds the `entityLookup` map, nested file tree model, create-entity dropdown, search filters, and explorer view.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+export function rebuildLookupAndSelectors(runtime, controllers) {
+    const { documentObject, elements, state } = runtime;
+    const lookup = new Map();
+    for (const summary of state.allEntities) {
+        lookup.set(summary.id, summary);
+    }
+    state.entityLookup = lookup;
+    state.fileTree = buildVaultFileTree(
+        state.allEntities,
+        state.vaultFolders,
+        state.vaultFiles
+    );
+    if (elements.files) {
+        populateEntityCreateSelect(
+            documentObject,
+            elements.files.createTemplateSelect,
+            state.activeSchema,
+            state.allEntities
+        );
+    }
+    controllers.explorer.syncSearchFilters();
+    renderFileTree(runtime, controllers);
+}
+
+/**
+ * Renders the left-panel hierarchical vault file tree reflecting the focused pane's active file.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+export function renderFileTree(runtime, controllers) {
+    const filesElements = runtime.elements.files;
+    if (!filesElements) {
+        return;
+    }
+    const { state } = runtime;
+    const focusedPane = runtime.getFocusedPane();
+    renderVaultFileTree(
+        filesElements.documentList,
+        state.fileTree,
+        {
+            activeEntityId: focusedPane.activeDetail?.file.entity.id ?? null,
+            activeInvalidNomPath: focusedPane.activeInvalidNom?.relativePath ?? null,
+            activeVaultFilePath: focusedPane.activeVaultFile?.relativePath ?? null,
+            collapsedFolders: state.collapsedFolders,
+            renamingFilePath: state.renamingFilePath,
+            renamingFolderPath: state.renamingFolderPath,
+        },
+        {
+            onCancelFolderRename: () => {
+                cancelInlineFolderRename(runtime, controllers);
+            },
+            onCancelRename: () => {
+                cancelInlineFileRename(runtime, controllers);
+            },
+            onCommitFolderRename: (folderPath, nextFolderName, options) => {
+                void commitInlineFolderRename(
+                    runtime,
+                    controllers,
+                    folderPath,
+                    nextFolderName,
+                    options
+                );
+            },
+            onCommitRename: (relativePath, nextDisplayName, options) => {
+                void commitInlineFileRename(
+                    runtime,
+                    controllers,
+                    relativePath,
+                    nextDisplayName,
+                    options
+                );
+            },
+            onSelectEntity: (entityId, openInNewTab) => {
+                void controllers.navigation.openEntityById(entityId, null, {
+                    inNewTab: openInNewTab,
+                });
+            },
+            onSelectVaultFile: (relativePath, openInNewTab) => {
+                void controllers.navigation.openVaultFileByPath(relativePath, {
+                    inNewTab: openInNewTab,
+                });
+            },
+            onStartFileDrag: (event, itemElement, fileDescriptor) => {
+                if (
+                    state.renamingFilePath !== null ||
+                    state.renamingFolderPath !== null ||
+                    state.isCommittingRename
+                ) {
+                    return;
+                }
+                runtime.fileDragController?.beginDrag(event, {
+                    displayName: fileDescriptor.displayName,
+                    itemElement,
+                    onDropToFolder: (sourceRelativePath, targetFolderPath) => {
+                        void moveFileToFolder(
+                            runtime,
+                            controllers,
+                            sourceRelativePath,
+                            targetFolderPath
+                        );
+                    },
+                    relativePath: fileDescriptor.relativePath,
+                });
+            },
+            onStartFolderRename: (folderPath) => {
+                startInlineFolderRename(runtime, controllers, folderPath);
+            },
+            onStartRename: (relativePath) => {
+                startInlineFileRename(runtime, controllers, relativePath);
+            },
+            onToggleFolder: (folderPath) => {
+                toggleFolderCollapsed(runtime, controllers, folderPath);
+            },
+            shouldSuppressClick: () => Boolean(runtime.fileDragController?.shouldSuppressClick()),
+        }
+    );
+    updateCollapseFoldersButton(runtime);
+}
+
+/**
+ * Collapses all folders when any are expanded, or expands all folders when all are collapsed.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ */
+export function toggleCollapseAllFolders(runtime, controllers) {
+    const { state } = runtime;
+    const allFolderPaths = collectFolderPaths(state.fileTree);
+    const allCollapsed =
+        allFolderPaths.length > 0 &&
+        allFolderPaths.every((folderPath) => state.collapsedFolders.has(folderPath));
+    state.collapsedFolders.clear();
+    if (!allCollapsed) {
+        for (const folderPath of allFolderPaths) {
+            state.collapsedFolders.add(folderPath);
+        }
+    }
+    renderFileTree(runtime, controllers);
+    runtime.markSessionStateDirty();
+}
+
+/**
+ * Toggles the collapsed state of a single folder in the file tree and re-renders.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {string} folderPath Relative folder path.
+ */
+export function toggleFolderCollapsed(runtime, controllers, folderPath) {
+    if (runtime.state.collapsedFolders.has(folderPath)) {
+        runtime.state.collapsedFolders.delete(folderPath);
+    } else {
+        runtime.state.collapsedFolders.add(folderPath);
+    }
+    updateCollapseFoldersButton(runtime);
+    renderFileTree(runtime, controllers);
+    runtime.markSessionStateDirty();
+}
+
+/**
+ * Activates and renders a newly created `.nom` entity in `targetPane`.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {AppBasePaneRuntime} targetPane Destination viewport pane.
+ * @param {EntityDetail} created Created entity detail returned by core.
+ * @param {{ focusTitle: boolean }} options Focus preference after creation.
+ * @returns {Promise<void>}
+ */
+async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created, options) {
+    const { shell, state } = runtime;
+    targetPane.loadSequence += 1;
+    shell.activateViewport("nom-workspace");
+    openEntityInWorkspace(state.workspace, created.file.entity.id, {
+        blockId: null,
+        paneId: targetPane.paneId,
+    });
+    setActiveTabEditMode(state.workspace, true, targetPane.paneId);
+    setActiveTabRawMode(state.workspace, false, targetPane.paneId);
+
+    targetPane.activeDetail = created;
+    targetPane.activeInvalidNom = null;
+    targetPane.activeNomDiagnostic = null;
+    targetPane.activeLayer2Validation = created.validation ?? null;
+    targetPane.activeRulesetErrors = created.rulesetErrors ?? [];
+    targetPane.activeVaultFile = null;
+    targetPane.rawTextEditor = null;
+    controllers.renderer.disposeActivePluginHost(targetPane.paneId);
+    controllers.save.clearRawValidationTimer(targetPane.paneId);
+    targetPane.draftFile = cloneNomFile(created.file);
+    targetPane.draftTitle = options.focusTitle
+        ? created.title || extractTitleFromRelativePath(created.relativePath)
+        : null;
+    targetPane.inlineOriginFile = cloneNomFile(created.file);
+    targetPane.inlineAutoSaved = false;
+    state.stats = created.stats;
+    targetPane.editMode = true;
+    targetPane.rawMode = false;
+    const firstBlock = created.file.entity.blocks[0] ?? null;
+    targetPane.inlineTarget = options.focusTitle
+        ? { kind: "title" }
+        : firstBlock
+          ? { blockId: firstBlock.id, focusHint: null, kind: "block" }
+          : null;
+    uncollapseAncestorFolders(state.collapsedFolders, created.relativePath);
+    await controllers.save.refreshCatalogAndStats();
+    controllers.save.refreshStatsBar();
+    controllers.renderer.renderActiveWorkspace(targetPane.paneId, {
+        focusInlineTarget: true,
+        syncRawText: true,
+    });
+    runtime.markSessionStateDirty();
+}
+
+/**
+ * Validates and resolves payload fields from the Create Entity drawer inputs.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {{ relativePath: string | null, selection: string, title: string } | null}
+ */
+function resolveCreateEntityInputs(runtime, controllers) {
+    const filesElements = runtime.elements.files;
+    const rawTitle = filesElements.createTitleInput.value.trim();
+    const rawRelativePath = filesElements.createPathInput.value.trim();
+    const hasFullExplicitPath = rawRelativePath.length > 0 && !rawRelativePath.endsWith("/");
+    let resolvedRelativePath = hasFullExplicitPath ? rawRelativePath : null;
+    let resolvedTitle = rawTitle;
+
+    if (!hasFullExplicitPath) {
+        const titleCheck = validateEntityFilenameTitle(rawTitle);
+        if (!titleCheck.valid) {
+            controllers.save.setNotice(titleCheck.message, "error");
+            return null;
+        }
+        resolvedTitle = titleCheck.trimmed;
+        if (rawRelativePath.endsWith("/")) {
+            resolvedRelativePath = `${rawRelativePath}${titleCheck.trimmed}.nom`;
+        }
+    }
+
+    const selection = filesElements.createTemplateSelect.value || "entity:document";
+    return {
+        relativePath: resolvedRelativePath,
+        selection,
+        title: resolvedTitle,
+    };
+}
+
+/**
+ * Synchronizes the label, tooltip, and `data-collapsed` attribute of the collapse-all-folders button.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ */
+function updateCollapseFoldersButton(runtime) {
+    const filesElements = runtime.elements.files;
+    if (!filesElements) {
+        return;
+    }
+    const allFolderPaths = collectFolderPaths(runtime.state.fileTree);
+    const allCollapsed =
+        allFolderPaths.length > 0 &&
+        allFolderPaths.every((folderPath) => runtime.state.collapsedFolders.has(folderPath));
+    filesElements.toggleCollapseFoldersButton.dataset.collapsed = String(allCollapsed);
+    const label = allCollapsed ? "Expand all folders" : "Collapse all folders";
+    filesElements.toggleCollapseFoldersButton.title = label;
+    filesElements.toggleCollapseFoldersButton.setAttribute("aria-label", label);
+}

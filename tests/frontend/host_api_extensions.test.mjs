@@ -1242,3 +1242,124 @@ test("App Shell injects deeply frozen context.ui (stratomicon-ui) into UI plugin
 
     host.dispose();
 });
+
+test("shell overlays avoid synchronous-close popover leaks, close stacked modals top-first on Escape, and respect open popovers", async () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = { innerHeight: 800, innerWidth: 1200 };
+    const overlays = createShellOverlayController({ documentObject, globalObject });
+    const anchor = documentObject.createElement("button");
+    documentObject.body.appendChild(anchor);
+
+    const baselineListeners = documentObject.listenerCount();
+    let syncCleanupCalls = 0;
+    overlays.showPopover(
+        {
+            anchor,
+            mount(_container, close) {
+                close();
+                return () => {
+                    syncCleanupCalls += 1;
+                };
+            },
+        },
+        "plugin-sync"
+    );
+    assert.equal(overlays.isPopoverOpen(), false, "synchronously closed popover must not stay open");
+    assert.equal(documentObject.body.querySelectorAll(".shell-popover").length, 0);
+    assert.equal(
+        documentObject.listenerCount(),
+        baselineListeners,
+        "synchronously closed popover must not leak document listeners"
+    );
+    assert.equal(syncCleanupCalls, 1);
+
+    // Stacked modals: single Escape closes ONLY the top-most modal; popover on top closes before modal.
+    let modal1Closed = false;
+    let modal2Closed = false;
+    overlays.showDialog(
+        {
+            body() {
+                return () => {
+                    modal1Closed = true;
+                };
+            },
+            title: "Modal 1",
+        },
+        "plugin-a"
+    );
+    overlays.showDialog(
+        {
+            body() {
+                return () => {
+                    modal2Closed = true;
+                };
+            },
+            title: "Modal 2",
+        },
+        "plugin-a"
+    );
+    overlays.showPopover(
+        {
+            anchor,
+            mount(container) {
+                container.textContent = "Nested popover";
+            },
+        },
+        "plugin-a"
+    );
+
+    assert.equal(overlays.isModalOpen(), true);
+    assert.equal(overlays.isPopoverOpen(), true);
+
+    // Escape #1 closes only the popover on top.
+    documentObject.dispatchEvent(createKeyEvent("Escape"));
+    assert.equal(overlays.isPopoverOpen(), false);
+    assert.equal(modal2Closed, false, "Escape closing popover must not also close modal 2");
+    assert.equal(modal1Closed, false, "Escape closing popover must not also close modal 1");
+
+    // Escape #2 closes only top-most modal 2.
+    documentObject.dispatchEvent(createKeyEvent("Escape"));
+    assert.equal(modal2Closed, true);
+    assert.equal(modal1Closed, false, "single Escape must close only top-most stacked modal");
+    assert.equal(overlays.isModalOpen(), true);
+
+    // Escape #3 closes bottom modal 1.
+    documentObject.dispatchEvent(createKeyEvent("Escape"));
+    assert.equal(modal1Closed, true);
+    assert.equal(overlays.isModalOpen(), false);
+
+    overlays.dispose();
+});
+
+test("context menu uses passive scroll capture and ignores scroll events originating inside the menu", () => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = { innerHeight: 700, innerWidth: 1000 };
+    const listenerRegistrations = [];
+    const origAdd = documentObject.addEventListener.bind(documentObject);
+    documentObject.addEventListener = (type, handler, opts) => {
+        listenerRegistrations.push({ opts, type });
+        return origAdd(type, handler, opts);
+    };
+
+    const controller = createContextMenu({ documentObject, globalObject });
+    const scrollReg = listenerRegistrations.find((entry) => entry.type === "scroll");
+    assert.ok(scrollReg, "context menu must register scroll listener");
+    assert.equal(scrollReg.opts?.capture, true);
+    assert.equal(scrollReg.opts?.passive, true, "scroll capture listener must be passive");
+
+    controller.open(40, 40, [{ label: "Item 1" }, { label: "Item 2" }]);
+    const menuItem = documentObject.body.querySelector(".context-menu-item");
+    assert.equal(controller.isOpen(), true);
+
+    // Scroll originating inside the menu must NOT dismiss the menu.
+    documentObject.dispatchEvent({ target: menuItem, type: "scroll" });
+    assert.equal(controller.isOpen(), true, "scrolling inside a tall context menu must keep it open");
+
+    // Scroll originating outside the menu MUST dismiss it.
+    const outside = documentObject.createElement("div");
+    documentObject.body.appendChild(outside);
+    documentObject.dispatchEvent({ target: outside, type: "scroll" });
+    assert.equal(controller.isOpen(), false, "scrolling outside context menu must dismiss it");
+
+    controller.dispose();
+});

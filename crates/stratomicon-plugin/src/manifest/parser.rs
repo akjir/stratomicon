@@ -3,6 +3,7 @@
 
 //! Top-level `STRAT-PLUGIN 0.3.0` `plugin.nom` manifest decoder built directly on `NOM Base 1.0.0`.
 
+use stratomicon_library::semver::SemVer;
 use stratomicon_library::{parse_nom_base_str, ArgumentToken, BlockNode, FieldNode};
 
 use crate::error::PluginError;
@@ -16,7 +17,6 @@ use crate::manifest::types::{
     MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, PLUGIN_SPEC_VERSION,
 };
 use crate::manifest::validate;
-use crate::package::version::PluginVersion;
 use crate::sync_contract::SyncRuleSpec;
 
 /// Seen-field bitflags for top-level direct fields inside `plugin`.
@@ -42,7 +42,7 @@ struct ManifestBuilder {
     id: Option<String>,
     name: Option<String>,
     origin: Option<PluginOrigin>,
-    parsed_version: Option<PluginVersion>,
+    parsed_version: Option<SemVer>,
     permissions: Vec<PluginPermission>,
     plugin_spec: Option<String>,
     required: bool,
@@ -169,7 +169,8 @@ impl ManifestBuilder {
                 blocks::mark_unique_field(&mut self.seen_fields, SEEN_VERSION, "version", line)?;
                 let raw =
                     blocks::single_bare_argument(field).map_err(|_| PluginError::InvalidVersion)?;
-                self.parsed_version = Some(PluginVersion::parse(raw)?);
+                self.parsed_version =
+                    Some(SemVer::parse(raw).map_err(|_| PluginError::InvalidVersion)?);
                 self.version = Some(raw.to_owned());
             }
             other => {
@@ -232,7 +233,7 @@ impl ManifestBuilder {
     }
 
     /// Finalizes and validates the constructed [`PluginManifest`] and returns its parsed version.
-    fn build(self, entity_line: usize) -> Result<(PluginManifest, PluginVersion), PluginError> {
+    fn build(self, entity_line: usize) -> Result<(PluginManifest, SemVer), PluginError> {
         let plugin_spec = self
             .plugin_spec
             .ok_or(PluginError::UnsupportedPluginSpec { line: entity_line })?;
@@ -289,10 +290,10 @@ pub fn parse_plugin_manifest(source: &str) -> Result<PluginManifest, PluginError
 }
 
 /// Parses a `STRAT-PLUGIN 0.3.0` `plugin.nom` file returning both the validated [`PluginManifest`]
-/// and its pre-parsed [`PluginVersion`] so callers avoid redundant version parsing.
+/// and its pre-parsed [`SemVer`] so callers avoid redundant version parsing.
 pub(crate) fn parse_plugin_manifest_with_version(
     source: &str,
-) -> Result<(PluginManifest, PluginVersion), PluginError> {
+) -> Result<(PluginManifest, SemVer), PluginError> {
     if source.len() > MAX_MANIFEST_BYTES {
         return Err(PluginError::ManifestFileTooLarge {
             length: source.len(),
@@ -395,11 +396,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::manifest::paths::{normalize_plugin_relative_path, validate_manifest_runtime_path};
     use crate::manifest::types::{
         ConfigTierPolicy, FileHandlerMode, UiRegion, WasmDependencyMode, DEFAULT_HANDLER_PRIORITY,
-    };
-    use crate::manifest::validate::{
-        normalize_plugin_relative_path, validate_manifest_runtime_path,
     };
     use crate::sync_contract::{
         ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, SyncHookKind, SyncStrategy,
@@ -842,5 +841,35 @@ plugin 9aCmEbRd05 2026-12-06T00:00:00Z {
                 "expected excluded dev dir rejection for `{excluded}`"
             );
         }
+    }
+
+    #[test]
+    fn parser_rejects_reserved_handler_directives_with_real_source_line_numbers() {
+        let entity_reserved = "NOM 1.0.0\n\nplugin 9rEsErVe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id app-res\n    name \"Reserved\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    entity_handler eh-bad 2026-12-06T00:00:00Z {\n        directive deleted\n        tag_name app-res-view\n    }\n}\n";
+        assert!(
+            matches!(
+                parse_plugin_manifest(entity_reserved),
+                Err(PluginError::ManifestInvalidValue { line: 13 })
+            ),
+            "reserved entity_handler.directive must report source line 13"
+        );
+
+        let block_reserved = "NOM 1.0.0\n\nplugin 9rEsErVe02 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id app-res\n    name \"Reserved\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    block_handler bh-bad 2026-12-06T00:00:00Z {\n        directive ruleset\n        tag_name app-res-block\n    }\n}\n";
+        assert!(
+            matches!(
+                parse_plugin_manifest(block_reserved),
+                Err(PluginError::ManifestInvalidValue { line: 13 })
+            ),
+            "reserved block_handler.directive must report source line 13"
+        );
+
+        let applies_to_reserved = "NOM 1.0.0\n\nplugin 9rEsErVe03 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id app-res\n    name \"Reserved\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/a.js\"\n    }\n    block_handler bh-bad 2026-12-06T00:00:00Z {\n        directive custom\n        applies_to deleted\n        tag_name app-res-block\n    }\n}\n";
+        assert!(
+            matches!(
+                parse_plugin_manifest(applies_to_reserved),
+                Err(PluginError::ManifestInvalidValue { line: 14 })
+            ),
+            "reserved block_handler.applies_to must report source line 14"
+        );
     }
 }
