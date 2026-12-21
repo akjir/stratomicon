@@ -57,12 +57,19 @@ impl WorkspaceStateStore {
         }
     }
 
+    /// Returns the attached vault identifier when workspace state storage is attached to a registered vault.
+    #[must_use]
+    pub(crate) fn active_vault_id(&self) -> Option<&str> {
+        self.active_vault_id.as_deref()
+    }
+
     /// Attaches an active vault and optionally loads its persisted `workspace_state.json` fault-tolerantly.
     pub(crate) fn attach_vault(
         &mut self,
         vault_id: &str,
         file_path: Option<PathBuf>,
         load_enabled: bool,
+        plugin_quota: &dyn Fn(&str) -> usize,
     ) -> WorkspaceStateLoadOutcome {
         self.active_vault_id = Some(vault_id.to_owned());
         self.file_path = file_path;
@@ -96,7 +103,7 @@ impl WorkspaceStateStore {
             }
         };
 
-        match parse_and_sanitize_envelope(&bytes, vault_id) {
+        match parse_and_sanitize_envelope(&bytes, vault_id, plugin_quota) {
             Ok((envelope, dropped_entries)) => {
                 let plugin_count = envelope.plugins.len();
                 self.stored = Some(envelope);
@@ -148,6 +155,12 @@ impl WorkspaceStateStore {
         self.active_vault_id = None;
         self.file_path = None;
         self.stored = None;
+    }
+
+    /// Returns true when this store is currently attached to a registered open vault.
+    #[must_use]
+    pub(crate) const fn is_attached(&self) -> bool {
+        self.active_vault_id.is_some()
     }
 
     /// Returns a cloned plugin state entry for `plugin_id` when present.
@@ -414,7 +427,9 @@ mod tests {
 
         let mut store = WorkspaceStateStore::new();
         assert_eq!(
-            store.attach_vault(vault_id, Some(file_path.clone()), true),
+            store.attach_vault(vault_id, Some(file_path.clone()), true, &|_| {
+                MAX_EXTERNAL_PLUGIN_STATE_BYTES
+            }),
             WorkspaceStateLoadOutcome::Empty
         );
         let _ = store
@@ -431,7 +446,9 @@ mod tests {
 
         let mut reloaded = WorkspaceStateStore::new();
         assert_eq!(
-            reloaded.attach_vault(vault_id, Some(file_path.clone()), true),
+            reloaded.attach_vault(vault_id, Some(file_path.clone()), true, &|_| {
+                MAX_EXTERNAL_PLUGIN_STATE_BYTES
+            }),
             WorkspaceStateLoadOutcome::Loaded {
                 dropped_entries: Vec::new(),
                 plugin_count: 1,
@@ -450,7 +467,9 @@ mod tests {
         fs::write(&file_path, "{corrupt json").expect("write corrupt state");
         let mut corrupt_reload = WorkspaceStateStore::new();
         assert_eq!(
-            corrupt_reload.attach_vault(vault_id, Some(file_path.clone()), true),
+            corrupt_reload.attach_vault(vault_id, Some(file_path.clone()), true, &|_| {
+                MAX_EXTERNAL_PLUGIN_STATE_BYTES
+            }),
             WorkspaceStateLoadOutcome::Corrupt {
                 reason: "invalid_json",
             }

@@ -438,8 +438,8 @@ function registerShellEventListeners(shell, disposers, handlers) {
                 }
             });
         }),
-        shell.on("vault:opened", () => {
-            void Promise.all([
+        shell.on("vault:opened", () =>
+            Promise.all([
                 handlers.syncKnownPlugins(),
                 handlers.readLoggingConfigSection(),
             ]).then(([, section]) => {
@@ -449,7 +449,7 @@ function registerShellEventListeners(shell, disposers, handlers) {
                 if (handlers.viewerController.isMounted()) {
                     void handlers.refreshSnapshot({ silent: true });
                 }
-            });
-        })
+            })
+        )
     );
 }

@@ -222,14 +222,14 @@ async function restoreSavedWorkspaceState(runtime, controllers, saved) {
     controllers.explorer.syncSearchFilters();
     controllers.navigation.pushTabsToShell();
 
-    await controllers.navigation.loadActiveTabFromBackend("left", false);
+    await controllers.navigation.loadActiveTabFromBackend("left", false, { fromRestore: true });
     if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
         return true;
     }
     applyRestoredPaneScrollTop(runtime, "left");
 
     if (state.workspace.split) {
-        await controllers.navigation.loadActiveTabFromBackend("right", false);
+        await controllers.navigation.loadActiveTabFromBackend("right", false, { fromRestore: true });
         if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
             return true;
         }

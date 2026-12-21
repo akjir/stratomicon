@@ -65,6 +65,8 @@ const BROWSER_WINDOW_STATE = Object.freeze({
 const CRLF_PATTERN = /\r\n/g;
 const DEFAULT_SSE_MAX_RETRY_DELAY_MS = 10000;
 const DEFAULT_SSE_RETRY_DELAY_MS = 500;
+const MAX_HTTP_KEEPALIVE_BODY_BYTES = 60_000;
+const UTF8_ENCODER = new TextEncoder();
 
 /**
  * Creates an HTTP transport adapter compatible with the core runtime, vault, and plugin contract.
@@ -87,10 +89,11 @@ export function createHttpTransport(configuration) {
             ? rawFetchFunction.bind(globalThis)
             : rawFetchFunction;
 
-    const sendJson = (method, routePath, body) =>
+    const sendJson = (method, routePath, body, requestOptions = null) =>
         requestHttpJson({
             body,
             fetchFunction,
+            keepalive: Boolean(requestOptions?.keepalive),
             method,
             timeoutMs,
             url: `${normalizedBaseUrl}${routePath}`,
@@ -408,13 +411,24 @@ export function createHttpTransport(configuration) {
             });
             return normalizeRawTextFileDetail(payload, "http");
         },
-        async pluginSaveWorkspaceState(pluginId, version, data, expectedVaultEpoch = null) {
-            const payload = await sendJson("POST", "/api/plugins/workspace-state/save", {
-                data,
-                expectedVaultEpoch,
-                pluginId,
-                version,
-            });
+        async pluginSaveWorkspaceState(
+            pluginId,
+            version,
+            data,
+            expectedVaultEpoch = null,
+            requestOptions = null
+        ) {
+            const payload = await sendJson(
+                "POST",
+                "/api/plugins/workspace-state/save",
+                {
+                    data,
+                    expectedVaultEpoch,
+                    pluginId,
+                    version,
+                },
+                requestOptions
+            );
             return normalizeWorkspaceStateMutation(payload, "http");
         },
         async pluginSetConfigOption(pluginId, key, value, scope = null) {
@@ -528,16 +542,31 @@ export function createHttpTransport(configuration) {
             });
             return normalizeRawTextFileDetail(payload, "http");
         },
-        async saveShellWorkspaceState(version, data, expectedVaultEpoch = null) {
-            const payload = await sendJson("POST", "/api/workspace-state/shell", {
-                data,
-                expectedVaultEpoch,
-                version,
-            });
+        async saveShellWorkspaceState(
+            version,
+            data,
+            expectedVaultEpoch = null,
+            requestOptions = null
+        ) {
+            const payload = await sendJson(
+                "POST",
+                "/api/workspace-state/shell",
+                {
+                    data,
+                    expectedVaultEpoch,
+                    version,
+                },
+                requestOptions
+            );
             return normalizeWorkspaceStateMutation(payload, "http");
         },
-        async saveWorkspaceStateBatch(update) {
-            const payload = await sendJson("POST", "/api/workspace-state/batch", update ?? {});
+        async saveWorkspaceStateBatch(update, requestOptions = null) {
+            const payload = await sendJson(
+                "POST",
+                "/api/workspace-state/batch",
+                update ?? {},
+                requestOptions
+            );
             return normalizeWorkspaceStateMutation(payload, "http");
         },
         async setAllowExternalPlugins(allowed) {
@@ -611,6 +640,9 @@ export function createHttpTransport(configuration) {
                 options: subscribeOptions,
             });
         },
+        subscribeWindowCloseRequested() {
+            return () => {};
+        },
         async toggleMaximizeWindow() {
             return { ...BROWSER_WINDOW_STATE };
         },
@@ -678,8 +710,8 @@ function parseSseFrame(rawFrame) {
 }
 
 /**
- * Sends a bounded JSON HTTP request with an abort timeout.
- * @param {{ body?: object, fetchFunction: typeof fetch, method: string, timeoutMs: number, url: string }} request Request parameters.
+ * Sends a bounded JSON HTTP request with an abort timeout and optional unload `keepalive` flag.
+ * @param {{ body?: object, fetchFunction: typeof fetch, keepalive?: boolean, method: string, timeoutMs: number, url: string }} request Request parameters.
  * @returns {Promise<unknown>}
  */
 async function requestHttpJson(request) {
@@ -687,6 +719,7 @@ async function requestHttpJson(request) {
     const timerId = setTimeout(() => controller.abort(), request.timeoutMs);
 
     try {
+        /** @type {RequestInit} */
         const init = {
             headers: {
                 accept: "application/json",
@@ -697,6 +730,13 @@ async function requestHttpJson(request) {
         if (request.body !== undefined) {
             init.headers["content-type"] = "application/json";
             init.body = JSON.stringify(request.body);
+        }
+        if (
+            request.keepalive &&
+            (typeof init.body !== "string" ||
+                UTF8_ENCODER.encode(init.body).byteLength <= MAX_HTTP_KEEPALIVE_BODY_BYTES)
+        ) {
+            init.keepalive = true;
         }
 
         const { fetchFunction } = request;

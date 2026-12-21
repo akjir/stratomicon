@@ -182,9 +182,7 @@ impl CoreApi {
         } else {
             self.config.remove_option(scope, key)?
         };
-        if !self.is_workspace_state_enabled() {
-            let _ = self.workspace_state.clear_active();
-        }
+        self.clear_workspace_state_when_disabled();
         self.sync_logger_from_config();
         let plugins_changed = self.sync_plugins_policy_from_config();
         self.emit_event(CoreEvent::ConfigChanged {
@@ -205,9 +203,7 @@ impl CoreApi {
     /// Returns [`CoreError`] on syntax, validation, bound, or persistence failures.
     pub fn save_raw_config_nom(&mut self, raw_source: &str) -> Result<ConfigSnapshot, CoreError> {
         let snapshot = self.config.save_raw_nom(raw_source)?;
-        if !self.is_workspace_state_enabled() {
-            let _ = self.workspace_state.clear_active();
-        }
+        self.clear_workspace_state_when_disabled();
         self.sync_logger_from_config();
         let plugins_changed = self.sync_plugins_policy_from_config();
         self.emit_event(CoreEvent::ConfigChanged {
@@ -239,9 +235,7 @@ impl CoreApi {
         } else {
             self.config.set_option(&scope, key, value)?
         };
-        if !self.is_workspace_state_enabled() {
-            let _ = self.workspace_state.clear_active();
-        }
+        self.clear_workspace_state_when_disabled();
         self.sync_logger_from_config();
         let plugins_changed = self.sync_plugins_policy_from_config();
         self.emit_event(CoreEvent::ConfigChanged {

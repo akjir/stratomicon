@@ -354,8 +354,8 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   handleNewEmptyTab: (paneId?: ViewportPaneId) => Promise<void>,
  *   handleSplitPane: (sourcePaneId?: ViewportPaneId, sourceTabId?: string | null) => Promise<void>,
  *   handleToggleAlwaysOpenExternally: (extension: string, enabled: boolean, checkboxElement: HTMLInputElement, paneId?: ViewportPaneId) => Promise<void>,
- *   loadActiveTabFromBackend: (paneId?: ViewportPaneId, announceBlock?: boolean) => Promise<void>,
- *   loadVaultFileIntoActiveTab: (relativePath: string, paneId?: ViewportPaneId) => Promise<void>,
+ *   loadActiveTabFromBackend: (paneId?: ViewportPaneId, announceBlock?: boolean, loadOptions?: { fromRestore?: boolean }) => Promise<void>,
+ *   loadVaultFileIntoActiveTab: (relativePath: string, paneId?: ViewportPaneId, loadOptions?: { fromRestore?: boolean }) => Promise<void>,
  *   openEntityById: (entityId: string, blockId?: string | null, openOptions?: { announceBlock?: boolean, inNewTab?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
  *   openExternalVaultFile: (relativePath: string) => Promise<void>,
  *   openVaultFileByPath: (relativePath: string, openOptions?: { inNewTab?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
@@ -954,6 +954,7 @@ export function navigateTabHistory(workspace, delta, paneId = null) {
     activeTab.entityId = activeTab.history[nextIndex];
     activeTab.vaultFilePath = null;
     activeTab.highlightedBlockId = null;
+    activeTab.scrollTop = 0;
     return activeTab.entityId;
 }
 
@@ -1025,6 +1026,7 @@ export function openEntityInWorkspace(workspace, entityId, options = {}) {
     activeTab.highlightedBlockId = blockId;
     activeTab.history = truncatedHistory;
     activeTab.historyIndex = truncatedHistory.length - 1;
+    activeTab.scrollTop = 0;
     return { opened: true, paneId: targetPaneId, splitChanged: false, tab: activeTab };
 }
 
@@ -1073,6 +1075,9 @@ export function openVaultFileInWorkspace(workspace, relativePath, options = {}) 
         return { opened: false, paneId: targetPaneId, splitChanged: false, tab: null };
     }
     workspace.focusedPaneId = targetPaneId;
+    if (activeTab.vaultFilePath !== normalizedPath || activeTab.entityId !== null) {
+        activeTab.scrollTop = 0;
+    }
     activeTab.entityId = null;
     activeTab.highlightedBlockId = null;
     activeTab.vaultFilePath = normalizedPath;

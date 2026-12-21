@@ -810,6 +810,26 @@ function buildMetadataStrip(documentObject) {
 }
 
 /**
+ * Returns true when every currently known plugin ID is included in the active plugin filter set.
+ * @param {LogViewerState} viewerState Active viewer filter state.
+ * @returns {boolean}
+ */
+function areAllKnownPluginsSelected(viewerState) {
+    if (!viewerState.hasCustomPluginSelection) {
+        return true;
+    }
+    if (viewerState.knownPluginIds.size === 0) {
+        return false;
+    }
+    for (const pluginId of viewerState.knownPluginIds) {
+        if (!viewerState.selectedPlugins.has(pluginId)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * Filters snapshot log lines against the active viewer severity, source, and search criteria.
  * @param {LogViewerState} viewerState Active viewer filter state.
  * @param {{ lines?: Array<LogLineEntry> } | null | undefined} snapshot Latest diagnostic log snapshot.
@@ -820,7 +840,7 @@ function collectFilteredLines(viewerState, snapshot) {
     const minimumRank = LEVEL_RANK.get(viewerState.minimumLevel) ?? 0;
     const normalizedQuery = viewerState.searchText.trim().toLowerCase();
     const allSubsystemsSelected = viewerState.selectedSubsystems.size === CORE_SUBSYSTEMS.length;
-    const allPluginsSelected = viewerState.selectedPlugins.size === viewerState.knownPluginIds.size;
+    const allPluginsSelected = areAllKnownPluginsSelected(viewerState);
     const results = [];
 
     for (const entry of allLines) {

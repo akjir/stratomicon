@@ -17,8 +17,14 @@ mod server_manager;
 mod system_fs;
 
 use std::process;
+#[cfg(not(target_os = "android"))]
+use std::thread;
+#[cfg(not(target_os = "android"))]
+use std::time::Duration;
 
 use stratomicon_core::RuntimeMode;
+#[cfg(not(target_os = "android"))]
+use tauri::Emitter;
 use tauri::Manager;
 
 use crate::ipc::AppState;
@@ -28,6 +34,13 @@ pub use crate::error::IpcError;
 
 /// Canonical Tauri IPC event channel carrying normalized [`crate::dto::CoreEventEnvelopeDto`] payloads.
 pub const CORE_EVENT_IPC_CHANNEL: &str = "stratomicon://core-event";
+
+/// Canonical Tauri IPC event channel notifying the frontend of native desktop close requests so
+/// pending workspace state can flush cleanly before the window destroys.
+pub const WINDOW_CLOSE_REQUESTED_IPC_CHANNEL: &str = "stratomicon://window-close-requested";
+
+#[cfg(not(target_os = "android"))]
+const WINDOW_CLOSE_FLUSH_FALLBACK_MS: u64 = 350;
 
 /// Launches the Tauri v2 application shell and exits with status 1 on startup failure.
 #[cfg_attr(target_os = "android", tauri::mobile_entry_point)]
@@ -53,6 +66,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
+        .on_window_event(handle_window_event)
         .setup(|app| {
             bootstrap::initialize_core_event_bridge(app.handle());
             bootstrap::initialize_config(app.handle());
@@ -93,4 +107,38 @@ pub fn try_run() -> Result<(), tauri::Error> {
             },
         );
     commands::register_ipc_handlers(builder).run(context)
+}
+
+/// Intercepts native desktop close requests on the main window so the frontend can flush pending
+/// workspace state within a bounded fallback timeout before the window destroys.
+fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    #[cfg(not(target_os = "android"))]
+    {
+        if window.label() != "main" {
+            return;
+        }
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            let state = window.state::<AppState>().inner().clone();
+            if state.is_window_close_allowed() {
+                return;
+            }
+            api.prevent_close();
+            if !state.try_begin_window_close_flush() {
+                return;
+            }
+            let _ = window.emit(WINDOW_CLOSE_REQUESTED_IPC_CHANNEL, ());
+            let window_handle = window.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                thread::sleep(Duration::from_millis(WINDOW_CLOSE_FLUSH_FALLBACK_MS));
+                if !state.is_window_close_allowed() {
+                    state.mark_window_close_allowed();
+                    let _ = window_handle.close();
+                }
+            });
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (window, event);
+    }
 }

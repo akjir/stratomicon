@@ -245,7 +245,7 @@ context.state.registerProvider({
     version: 1,
     capture: () => ui.splitWorkspace.serializeSplitWorkspace(workspace),
     restore(entry) {
-        const hydrated = ui.splitWorkspace.hydrateSplitWorkspace(entry?.data, {
+        const hydrated = ui.splitWorkspace.hydrateSplitWorkspace(entry?.data, defaultLocation, {
             reconcileLocation: (location) => (isKnownView(location.key) ? location : null),
         });
         if (!hydrated) {

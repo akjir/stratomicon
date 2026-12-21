@@ -1074,6 +1074,7 @@ interface WorkspaceStateSnapshot {
 
 /** Plugin-owned state provider registered through `context.state.registerProvider(...)`. */
 interface PluginStateProvider {
+    autoRestore?: boolean;
     capture: () => unknown;
     resetToDefault?: () => Promise<void> | void;
     restore: (saved: { data: unknown; version: number }) => Promise<boolean | void> | boolean | void;
@@ -1217,7 +1218,8 @@ interface StratomiconTransport {
         pluginId: string,
         version: number,
         data: unknown,
-        expectedVaultEpoch?: number | null
+        expectedVaultEpoch?: number | null,
+        requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
     pluginSetConfigOption: (
         pluginId: string,
@@ -1318,10 +1320,12 @@ interface StratomiconTransport {
     saveShellWorkspaceState?: (
         version: number,
         data: unknown,
-        expectedVaultEpoch?: number | null
+        expectedVaultEpoch?: number | null,
+        requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
     saveWorkspaceStateBatch?: (
-        update: WorkspaceStateBatchUpdate
+        update: WorkspaceStateBatchUpdate,
+        requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
     setAllowExternalPlugins: (allowed: boolean) => Promise<PluginDescriptor[]>;
     setConfigOption: (
@@ -1348,6 +1352,7 @@ interface StratomiconTransport {
     subscribeExternalFileDrop?: (
         handler: (event: ExternalFileDropTransportEvent) => void
     ) => () => void;
+    subscribeWindowCloseRequested?: (handler: () => void) => () => void;
     toggleMaximizeWindow: () => Promise<WindowState>;
     trimMemory?: () => Promise<MemoryTrimReport>;
     validateRawNom: (
@@ -1441,7 +1446,8 @@ interface ScopedPluginTransport {
         pluginId: string,
         version: number,
         data: unknown,
-        expectedVaultEpoch?: number | null
+        expectedVaultEpoch?: number | null,
+        requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
     pluginSetConfigOption: (
         pluginId: string,
@@ -2806,6 +2812,10 @@ interface StratomiconUiSplitWorkspaceApi {
         defaultLocation: UiWorkspaceLocationInput,
         options?:
             | (UiSplitWorkspaceOptions & {
+                  hydrateTabState?: (
+                      rawState: Record<string, unknown>,
+                      location: UiWorkspaceLocation
+                  ) => Record<string, unknown>;
                   reconcileLocation?: (location: UiWorkspaceLocation) => UiWorkspaceLocation | null;
               })
             | null
@@ -2829,7 +2839,19 @@ interface StratomiconUiSplitWorkspaceApi {
         paneId: ViewportPaneId,
         location?: UiWorkspaceLocationInput | null
     ) => UiWorkspaceTab;
-    serializeSplitWorkspace: (workspace: UiSplitWorkspaceState) => UiSerializedSplitWorkspace;
+    serializeSplitWorkspace: (
+        workspace: UiSplitWorkspaceState,
+        serializeOptions?: {
+            serializeLocationData?: (
+                data: Record<string, unknown>,
+                location: UiWorkspaceLocation
+            ) => Record<string, unknown>;
+            serializeTabState?: (
+                state: Record<string, unknown>,
+                location: UiWorkspaceLocation
+            ) => Record<string, unknown>;
+        } | null
+    ) => UiSerializedSplitWorkspace;
     setHistoryState: (
         workspace: UiSplitWorkspaceState,
         paneId: ViewportPaneId,
@@ -2977,6 +2999,7 @@ interface ShellHostState {
     };
     viewportSplit: boolean;
     viewports: ShellViewportEntry[];
+    windowCloseRequestedUnsubscribe: (() => void) | null;
     windowState: WindowState;
 }
 

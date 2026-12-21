@@ -32,7 +32,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
 
 /**
  * Creates the core event, config reconciliation, and vault hydration controller.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, isCompactViewport?: () => boolean, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { clearVaultContext: () => void, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, setStatus: (message: string, tone?: string) => void, setTheme: (theme: string) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, isCompactViewport?: () => boolean, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, setStatus: (message: string, tone?: string) => void, setTheme: (theme: string) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
  * @returns {{ applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null) => Promise<VaultSnapshot | null> }}
  */
 export function createShellEventController(options) {
@@ -61,7 +61,7 @@ export function createShellEventController(options) {
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
     };
 
-    const applyConfigSnapshotToShell = (config) => {
+    const applyConfigSnapshotToShell = (config, applyOptions = {}) => {
         if (!config || typeof config !== "object") {
             return;
         }
@@ -82,12 +82,23 @@ export function createShellEventController(options) {
             setPanelOpen("right", appConfiguration.right_panel_open, { persist: false });
         }
         if (typeof appConfiguration?.restore_workspace_state === "boolean") {
-            state.restoreWorkspaceState = appConfiguration.restore_workspace_state;
-            sessionStateController?.setEnabled(appConfiguration.restore_workspace_state);
+            const previousEnabled =
+                sessionStateController?.isEnabled() ?? state.restoreWorkspaceState;
+            const nextEnabled = appConfiguration.restore_workspace_state;
+            state.restoreWorkspaceState = nextEnabled;
+            sessionStateController?.setEnabled(nextEnabled);
             settingsController.setRestoreWorkspaceState?.(
-                appConfiguration.restore_workspace_state,
+                nextEnabled,
                 state.vaultSnapshot !== null
             );
+            if (
+                applyOptions.captureOnEnable &&
+                !previousEnabled &&
+                nextEnabled &&
+                state.vaultSnapshot !== null
+            ) {
+                void sessionStateController?.captureAndFlushAll();
+            }
         }
         const pluginsConfiguration = config?.modules?.plugins;
         if (pluginsConfiguration && typeof pluginsConfiguration === "object") {
@@ -175,7 +186,7 @@ export function createShellEventController(options) {
         if (typeof state.transport?.getConfig === "function") {
             try {
                 const config = await state.transport.getConfig();
-                applyConfigSnapshotToShell(config);
+                applyConfigSnapshotToShell(config, { captureOnEnable: true });
                 emit("config:changed", config);
             } catch {
                 // Keep existing shell state if config reload fails transiently.

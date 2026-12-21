@@ -69,6 +69,7 @@ const TAURI_DRAG_CHANNELS = [
     ["tauri://drag-drop", "drop"],
     ["tauri://drag-leave", "leave"],
 ];
+const WINDOW_CLOSE_REQUESTED_CHANNEL = "stratomicon://window-close-requested";
 
 /**
  * Creates a Tauri IPC transport adapter bound to the provided Tauri runtime object.
@@ -762,6 +763,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         subscribeExternalFileDrop(handler) {
             return subscribeTauriExternalFileDrop(tauriGlobal, handler);
         },
+        subscribeWindowCloseRequested(handler) {
+            return subscribeTauriWindowCloseRequested(tauriGlobal, handler);
+        },
         async toggleMaximizeWindow() {
             const payload = await invokeCommand("window_toggle_maximize");
             return normalizeWindowState(payload, "tauri");
@@ -938,5 +942,49 @@ function subscribeTauriExternalFileDrop(tauriGlobal, handler) {
             unlisten();
         }
         unlisteners.length = 0;
+    };
+}
+
+/**
+ * Subscribes to native desktop close requests (`stratomicon://window-close-requested`) so the
+ * App Shell can flush pending workspace state before confirming window close.
+ * @param {unknown} tauriGlobal Global Tauri bridge object.
+ * @param {() => void} handler Close-request callback.
+ * @returns {() => void}
+ */
+function subscribeTauriWindowCloseRequested(tauriGlobal, handler) {
+    const listenFunction = resolveTauriEventListener(tauriGlobal);
+    if (listenFunction === null || typeof handler !== "function") {
+        return () => {};
+    }
+
+    let disposed = false;
+    let unlistenFunction = null;
+
+    Promise.resolve(
+        listenFunction(WINDOW_CLOSE_REQUESTED_CHANNEL, () => {
+            if (!disposed) {
+                handler();
+            }
+        })
+    )
+        .then((unlisten) => {
+            if (disposed) {
+                if (typeof unlisten === "function") {
+                    unlisten();
+                }
+            } else if (typeof unlisten === "function") {
+                unlistenFunction = unlisten;
+            }
+        })
+        .catch(() => {});
+
+    return () => {
+        disposed = true;
+        if (typeof unlistenFunction === "function") {
+            const disposeHandle = unlistenFunction;
+            unlistenFunction = null;
+            disposeHandle();
+        }
     };
 }

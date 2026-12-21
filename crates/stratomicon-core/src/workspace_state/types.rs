@@ -180,6 +180,7 @@ impl StoredWorkspaceStateFile {
 pub(crate) fn parse_and_sanitize_envelope(
     bytes: &[u8],
     expected_vault_id: &str,
+    plugin_quota: &dyn Fn(&str) -> usize,
 ) -> Result<(StoredWorkspaceStateFile, Vec<String>), &'static str> {
     if bytes.len() > MAX_WORKSPACE_STATE_FILE_BYTES {
         return Err("file_too_large");
@@ -212,7 +213,7 @@ pub(crate) fn parse_and_sanitize_envelope(
 
     let mut dropped = Vec::new();
     let shell = sanitize_shell_entry(object.get("shell"), &mut dropped);
-    let plugins = sanitize_plugin_entries(object.get("plugins"), &mut dropped);
+    let plugins = sanitize_plugin_entries(object.get("plugins"), &mut dropped, plugin_quota);
 
     Ok((
         StoredWorkspaceStateFile {
@@ -277,6 +278,7 @@ fn parse_single_entry(raw: &JsonValue, max_bytes: usize) -> Option<WorkspaceStat
 fn sanitize_plugin_entries(
     raw_plugins: Option<&JsonValue>,
     dropped: &mut Vec<String>,
+    plugin_quota: &dyn Fn(&str) -> usize,
 ) -> BTreeMap<String, WorkspaceStateEntry> {
     let mut sanitized = BTreeMap::new();
     let Some(value) = raw_plugins else {
@@ -289,7 +291,7 @@ fn sanitize_plugin_entries(
         dropped.push("plugins".to_owned());
         return sanitized;
     };
-    collect_sanitized_plugin_map(map, &mut sanitized, dropped);
+    collect_sanitized_plugin_map(map, &mut sanitized, dropped, plugin_quota);
     sanitized
 }
 
@@ -298,6 +300,7 @@ fn collect_sanitized_plugin_map(
     map: &JsonMap<String, JsonValue>,
     sanitized: &mut BTreeMap<String, WorkspaceStateEntry>,
     dropped: &mut Vec<String>,
+    plugin_quota: &dyn Fn(&str) -> usize,
 ) {
     for (plugin_id, raw_entry) in map {
         if sanitized.len() >= MAX_WORKSPACE_STATE_PLUGINS {
@@ -308,7 +311,8 @@ fn collect_sanitized_plugin_map(
             dropped.push("invalid_plugin_id".to_owned());
             continue;
         }
-        if let Some(entry) = parse_single_entry(raw_entry, MAX_CORE_PLUGIN_STATE_BYTES) {
+        let max_bytes = plugin_quota(plugin_id);
+        if let Some(entry) = parse_single_entry(raw_entry, max_bytes) {
             sanitized.insert(plugin_id.clone(), entry);
         } else {
             dropped.push(format!("plugin:{plugin_id}"));
@@ -403,7 +407,8 @@ mod tests {
         });
         let bytes = serde_json::to_vec(&payload).expect("serialize envelope");
         let (parsed, dropped) =
-            parse_and_sanitize_envelope(&bytes, "8pQr2mK4nV").expect("valid envelope");
+            parse_and_sanitize_envelope(&bytes, "8pQr2mK4nV", &|_| MAX_CORE_PLUGIN_STATE_BYTES)
+                .expect("valid envelope");
 
         assert!(parsed.shell.is_some());
         assert!(parsed.plugins.contains_key("app-base"));
@@ -412,16 +417,62 @@ mod tests {
     }
 
     #[test]
+    fn parse_and_sanitize_envelope_enforces_per_plugin_quota_on_load() {
+        let medium_blob = "a".repeat(MAX_EXTERNAL_PLUGIN_STATE_BYTES + 1024);
+        let payload = json!({
+            "schemaVersion": 1,
+            "vaultId": "8pQr2mK4nV",
+            "updatedUtc": "2026-12-21T20:00:00Z",
+            "plugins": {
+                "app-base": {
+                    "version": 1,
+                    "data": { "blob": medium_blob }
+                },
+                "sample-ext": {
+                    "version": 1,
+                    "data": { "blob": medium_blob }
+                }
+            }
+        });
+        let bytes = serde_json::to_vec(&payload).expect("serialize envelope");
+        let quota = |plugin_id: &str| {
+            if plugin_id == "app-base" {
+                MAX_CORE_PLUGIN_STATE_BYTES
+            } else {
+                MAX_EXTERNAL_PLUGIN_STATE_BYTES
+            }
+        };
+        let (parsed, dropped) =
+            parse_and_sanitize_envelope(&bytes, "8pQr2mK4nV", &quota).expect("valid envelope");
+
+        assert!(
+            parsed.plugins.contains_key("app-base"),
+            "core plugin entry under 256 KiB must survive load"
+        );
+        assert!(
+            !parsed.plugins.contains_key("sample-ext"),
+            "external plugin entry over 64 KiB must be dropped on load"
+        );
+        assert_eq!(dropped, vec!["plugin:sample-ext".to_owned()]);
+    }
+
+    #[test]
     fn parse_and_sanitize_envelope_rejects_wrong_schema_and_mismatched_vault_id() {
         let wrong_schema = br#"{"schemaVersion":99,"vaultId":"8pQr2mK4nV"}"#;
         assert_eq!(
-            parse_and_sanitize_envelope(wrong_schema, "8pQr2mK4nV").unwrap_err(),
+            parse_and_sanitize_envelope(wrong_schema, "8pQr2mK4nV", &|_| {
+                MAX_CORE_PLUGIN_STATE_BYTES
+            })
+            .unwrap_err(),
             "unsupported_schema_version"
         );
 
         let wrong_vault = br#"{"schemaVersion":1,"vaultId":"1aBc2dEf3g"}"#;
         assert_eq!(
-            parse_and_sanitize_envelope(wrong_vault, "8pQr2mK4nV").unwrap_err(),
+            parse_and_sanitize_envelope(wrong_vault, "8pQr2mK4nV", &|_| {
+                MAX_CORE_PLUGIN_STATE_BYTES
+            })
+            .unwrap_err(),
             "vault_id_mismatch"
         );
     }

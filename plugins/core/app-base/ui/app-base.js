@@ -96,6 +96,7 @@ export function activate(context) {
     if (typeof context.state?.registerProvider === "function") {
         disposers.push(
             context.state.registerProvider({
+                autoRestore: false,
                 capture: () => captureAppBaseWorkspaceState(runtime),
                 resetToDefault: () => controllers.reactive.openDefaultInitialTab(),
                 restore: (saved) => controllers.reactive.restoreSavedWorkspaceState(saved),

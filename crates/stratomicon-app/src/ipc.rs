@@ -4,6 +4,7 @@
 //! Tauri IPC state management composing [`CoreBridge`] with desktop server and `SystemFsRuntime`.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use stratomicon_core::{
@@ -21,9 +22,11 @@ pub use crate::error::IpcError;
 /// Thread-safe application state composing [`CoreBridge`], embedded server, and `SystemFsRuntime`.
 #[derive(Clone)]
 pub struct AppState {
+    allow_window_close: Arc<AtomicBool>,
     bridge: CoreBridge,
     server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
+    window_close_flush_started: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -34,9 +37,11 @@ impl AppState {
         let system_fs = Arc::new(SystemFsRuntime::new());
         subscribe_system_fs_revocations(&bridge, &system_fs);
         Self {
+            allow_window_close: Arc::new(AtomicBool::new(false)),
             bridge,
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs,
+            window_close_flush_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -79,6 +84,17 @@ impl AppState {
             "embedded",
             EmbeddedServerManager::is_desktop_supported(),
         )?)
+    }
+
+    /// Returns true when a close request should proceed without intercepting for a frontend state flush.
+    #[must_use]
+    pub fn is_window_close_allowed(&self) -> bool {
+        self.allow_window_close.load(Ordering::SeqCst)
+    }
+
+    /// Marks the main window as ready to close after the frontend completed or timed out its flush.
+    pub fn mark_window_close_allowed(&self) {
+        self.allow_window_close.store(true, Ordering::SeqCst);
     }
 
     /// Starts the embedded desktop server automatically if `server.auto_start` is true in `config.nom`.
@@ -230,6 +246,12 @@ impl AppState {
             self.system_fs.unwatch_all_for_plugin(&descriptor.id);
         }
         Ok(descriptor)
+    }
+
+    /// Atomically claims the one-shot close-flush handshake so repeated close signals never spawn duplicate timers.
+    #[must_use]
+    pub fn try_begin_window_close_flush(&self) -> bool {
+        !self.window_close_flush_started.swap(true, Ordering::SeqCst)
     }
 
     /// Starts the embedded HTTP/MCP server on desktop targets using `server.bind_address` from `config.nom`.
@@ -1743,5 +1765,27 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_state_window_close_handshake_is_one_shot_until_allowed() {
+        let state = AppState::new(RuntimeMode::LocalVault);
+        assert!(
+            !state.is_window_close_allowed(),
+            "native close must initially intercept for frontend state flush"
+        );
+        assert!(
+            state.try_begin_window_close_flush(),
+            "first native close request must claim close-flush handshake"
+        );
+        assert!(
+            !state.try_begin_window_close_flush(),
+            "duplicate native close requests must not spawn parallel fallback timers"
+        );
+        state.mark_window_close_allowed();
+        assert!(
+            state.is_window_close_allowed(),
+            "window close must proceed after frontend flush or fallback timeout completes"
+        );
     }
 }

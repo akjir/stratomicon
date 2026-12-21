@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value as JsonValue;
+use stratomicon_plugin::PluginRegistry;
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
@@ -41,7 +42,7 @@ impl CoreApi {
     /// Returns the active vault's resolved workspace state snapshot (empty when disabled or closed).
     #[must_use]
     pub fn get_workspace_state(&self) -> WorkspaceStateSnapshot {
-        let enabled = self.is_workspace_state_enabled();
+        let enabled = self.workspace_state.is_attached() && self.is_workspace_state_enabled();
         self.workspace_state
             .snapshot(enabled, self.session.vault_epoch())
     }
@@ -89,7 +90,7 @@ impl CoreApi {
             return Err(CoreError::VaultNotOpen);
         }
         self.plugins.require_active(plugin_id)?;
-        if !self.is_workspace_state_enabled() {
+        if !self.workspace_state.is_attached() || !self.is_workspace_state_enabled() {
             return Ok(None);
         }
         Ok(self.workspace_state.plugin_entry(plugin_id))
@@ -112,7 +113,7 @@ impl CoreApi {
     ) -> Result<bool, CoreError> {
         self.require_open_vault_and_epoch(expected_vault_epoch)?;
         self.plugins.require_active(plugin_id)?;
-        if !self.is_workspace_state_enabled() {
+        if !self.workspace_state.is_attached() || !self.is_workspace_state_enabled() {
             return Ok(false);
         }
         let max_bytes = self.workspace_state_quota_for_plugin(plugin_id);
@@ -147,7 +148,7 @@ impl CoreApi {
         expected_vault_epoch: Option<u64>,
     ) -> Result<bool, CoreError> {
         self.require_open_vault_and_epoch(expected_vault_epoch)?;
-        if !self.is_workspace_state_enabled() {
+        if !self.workspace_state.is_attached() || !self.is_workspace_state_enabled() {
             return Ok(false);
         }
         let bytes_written = self.workspace_state.save_shell(version, data)?;
@@ -176,7 +177,7 @@ impl CoreApi {
         update: &WorkspaceStateBatchUpdate,
     ) -> Result<bool, CoreError> {
         self.require_open_vault_and_epoch(update.expected_vault_epoch)?;
-        if !self.is_workspace_state_enabled() {
+        if !self.workspace_state.is_attached() || !self.is_workspace_state_enabled() {
             return Ok(false);
         }
         let mut validated_plugins: BTreeMap<String, Option<(&WorkspaceStatePayload, usize)>> =
@@ -206,6 +207,25 @@ impl CoreApi {
             },
         );
         Ok(true)
+    }
+
+    /// Clears active vault workspace state when `app.restore_workspace_state` is disabled,
+    /// recording a structured warning if disk removal fails instead of failing config writes.
+    pub(crate) fn clear_workspace_state_when_disabled(&mut self) {
+        if self.is_workspace_state_enabled() {
+            return;
+        }
+        if let Err(error) = self.workspace_state.clear_active() {
+            self.record_log_lazy(
+                LogLevel::Warn,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "workspace_state.clear_failed",
+                None,
+                |fields| {
+                    fields.insert("error_code".to_owned(), error.code().to_owned());
+                },
+            );
+        }
     }
 
     /// Returns whether workspace state persistence is enabled for the active vault (default `true`).
@@ -240,5 +260,28 @@ impl CoreApi {
         } else {
             MAX_EXTERNAL_PLUGIN_STATE_BYTES
         }
+    }
+}
+
+/// Resolves the maximum permitted workspace state byte quota while loading `workspace_state.json`.
+///
+/// Enforces [`MAX_EXTERNAL_PLUGIN_STATE_BYTES`] (`64 KiB`) for registered External plugins and
+/// unknown non-`app-*` IDs while preserving [`MAX_CORE_PLUGIN_STATE_BYTES`] (`256 KiB`) for
+/// verified Core plugins and Core `app-*` IDs temporarily excluded in skeleton mode.
+#[must_use]
+pub(crate) fn resolve_workspace_state_load_quota(
+    plugins: &PluginRegistry,
+    plugin_id: &str,
+) -> usize {
+    if plugins.is_core_plugin(plugin_id) {
+        return MAX_CORE_PLUGIN_STATE_BYTES;
+    }
+    if plugins.contains_plugin(plugin_id) {
+        return MAX_EXTERNAL_PLUGIN_STATE_BYTES;
+    }
+    if plugin_id.starts_with("app-") {
+        MAX_CORE_PLUGIN_STATE_BYTES
+    } else {
+        MAX_EXTERNAL_PLUGIN_STATE_BYTES
     }
 }

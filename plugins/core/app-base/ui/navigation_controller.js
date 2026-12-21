@@ -79,10 +79,10 @@ export function createNavigationController(runtime, controllers) {
                 checkboxElement,
                 paneId
             ),
-        loadActiveTabFromBackend: (paneId, announceBlock = false) =>
-            loadActiveTabFromBackend(runtime, controllers, paneId, announceBlock),
-        loadVaultFileIntoActiveTab: (relativePath, paneId) =>
-            loadVaultFileIntoActiveTab(runtime, controllers, relativePath, paneId),
+        loadActiveTabFromBackend: (paneId, announceBlock = false, loadOptions = {}) =>
+            loadActiveTabFromBackend(runtime, controllers, paneId, announceBlock, loadOptions),
+        loadVaultFileIntoActiveTab: (relativePath, paneId, loadOptions = {}) =>
+            loadVaultFileIntoActiveTab(runtime, controllers, relativePath, paneId, loadOptions),
         openEntityById: (entityId, blockId, openOptions = {}) =>
             openEntityById(runtime, controllers, entityId, blockId, openOptions),
         openExternalVaultFile: (relativePath) =>
@@ -103,6 +103,38 @@ export function createNavigationController(runtime, controllers) {
             return setRawMode(runtime, controllers, !pane.rawMode, pane.paneId);
         },
     };
+}
+
+/**
+ * Applies `activeTab.scrollTop` (or resets scroll to `0`) on `pane`'s scroll container when no
+ * deep-linked block scroll overrides it.
+ * @param {import("./workspace_model.js").AppBasePaneRuntime} pane Target viewport pane runtime.
+ * @param {WorkspaceTab | null} activeTab Active tab state in `pane`.
+ */
+function applyActiveTabScrollTop(pane, activeTab) {
+    const scrollElement = pane.viewport?.workspaceScroll;
+    if (!scrollElement || activeTab?.highlightedBlockId) {
+        return;
+    }
+    const targetScrollTop =
+        activeTab !== null && Number.isFinite(activeTab.scrollTop) && activeTab.scrollTop > 0
+            ? Math.round(activeTab.scrollTop)
+            : 0;
+    scrollElement.scrollTop = targetScrollTop;
+}
+
+/**
+ * Snapshots the live scroll offset of `paneId`'s active tab before switching tabs.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {ViewportPaneId} paneId Source pane ID.
+ */
+function capturePaneScrollTop(runtime, paneId) {
+    const pane = runtime.getPane(paneId);
+    const activeTab = getActiveTab(runtime.state.workspace, paneId);
+    const scrollTop = pane.viewport?.workspaceScroll?.scrollTop;
+    if (activeTab !== null && Number.isFinite(scrollTop)) {
+        activeTab.scrollTop = Math.max(0, Math.round(scrollTop));
+    }
 }
 
 /**
@@ -342,6 +374,7 @@ function displayOpenedVaultFile(runtime, controllers, paneId, opened) {
         state.collapsedFolders.delete(folderPath);
     }
     controllers.renderer.renderActiveVaultFilePane(pane.paneId);
+    applyActiveTabScrollTop(pane, getActiveTab(state.workspace, pane.paneId));
 }
 
 /**
@@ -365,6 +398,7 @@ async function handleActivateTab(runtime, controllers, paneId, tabId) {
     if (!(await controllers.save.ensureActiveChangesSaved(resolvedPaneId))) {
         return;
     }
+    capturePaneScrollTop(runtime, resolvedPaneId);
     if (activateTab(state.workspace, tabId, resolvedPaneId)) {
         if (state.workspace.split) {
             shell.setFocusedViewportPane(resolvedPaneId);
@@ -732,14 +766,27 @@ async function launchExternalVaultFile(runtime, opened) {
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
  * @param {boolean} [announceBlock] Whether to post a status notice when scrolling to a deep-linked block.
+ * @param {{ fromRestore?: boolean }} [loadOptions] Optional restore-mode flags.
  * @returns {Promise<void>}
  */
-async function loadActiveTabFromBackend(runtime, controllers, paneId, announceBlock = false) {
+async function loadActiveTabFromBackend(
+    runtime,
+    controllers,
+    paneId,
+    announceBlock = false,
+    loadOptions = {}
+) {
     const pane = runtime.getPane(paneId);
     const { autocomplete, shell, state, transport } = runtime;
     const activeTab = getActiveTab(state.workspace, pane.paneId);
     if (activeTab !== null && activeTab.vaultFilePath) {
-        await loadVaultFileIntoActiveTab(runtime, controllers, activeTab.vaultFilePath, pane.paneId);
+        await loadVaultFileIntoActiveTab(
+            runtime,
+            controllers,
+            activeTab.vaultFilePath,
+            pane.paneId,
+            loadOptions
+        );
         return;
     }
     controllers.renderer.disposeActivePluginHost(pane.paneId);
@@ -748,6 +795,7 @@ async function loadActiveTabFromBackend(runtime, controllers, paneId, announceBl
 
     if (activeTab === null || activeTab.entityId === null) {
         clearEmptyTabWorkspaceState(runtime, controllers, pane.paneId);
+        applyActiveTabScrollTop(pane, activeTab);
         return;
     }
 
@@ -789,6 +837,8 @@ async function loadActiveTabFromBackend(runtime, controllers, paneId, announceBl
                     "info"
                 );
             }
+        } else {
+            applyActiveTabScrollTop(pane, activeTab);
         }
     } catch (error) {
         const fallbackPath =
@@ -820,9 +870,16 @@ async function loadActiveTabFromBackend(runtime, controllers, paneId, announceBl
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
  * @param {ViewportPaneId} [paneId] Target pane ID (defaults to focused pane).
+ * @param {{ fromRestore?: boolean }} [loadOptions] Optional restore-mode flags preventing automatic OS launches.
  * @returns {Promise<void>}
  */
-async function loadVaultFileIntoActiveTab(runtime, controllers, relativePath, paneId) {
+async function loadVaultFileIntoActiveTab(
+    runtime,
+    controllers,
+    relativePath,
+    paneId,
+    loadOptions = {}
+) {
     const pane = runtime.getPane(paneId);
     if (typeof runtime.transport.openVaultFile !== "function") {
         return;
@@ -840,6 +897,15 @@ async function loadVaultFileIntoActiveTab(runtime, controllers, relativePath, pa
             return;
         }
         if (opened.kind === "external_open") {
+            if (loadOptions?.fromRestore) {
+                displayOpenedVaultFile(
+                    runtime,
+                    controllers,
+                    pane.paneId,
+                    buildExternalFallbackFile(opened)
+                );
+                return;
+            }
             const outcome = await launchExternalVaultFile(runtime, opened);
             displayOpenedVaultFile(
                 runtime,

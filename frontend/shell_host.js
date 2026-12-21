@@ -848,6 +848,20 @@ export function createShellHost(options) {
         }, idleMemoryTrimDelayMs);
     };
 
+    let closingWindow = false;
+    const flushAndCloseWindow = async () => {
+        if (closingWindow || typeof state.transport?.closeWindow !== "function") {
+            return;
+        }
+        closingWindow = true;
+        try {
+            await flushWithTimeout(sessionStateController, WINDOW_CLOSE_FLUSH_TIMEOUT_MS);
+            await state.transport?.closeWindow();
+        } finally {
+            closingWindow = false;
+        }
+    };
+
     addListener(documentObject, "visibilitychange", () => {
         if (documentObject.visibilityState === "hidden") {
             void sessionStateController.flush({ immediate: true });
@@ -857,10 +871,10 @@ export function createShellHost(options) {
         }
     });
     addListener(globalObject, "pagehide", () => {
-        void sessionStateController.flush({ immediate: true });
+        void sessionStateController.flush({ immediate: true, keepalive: true });
     });
     addListener(globalObject, "beforeunload", () => {
-        void sessionStateController.flush({ immediate: true });
+        void sessionStateController.flush({ immediate: true, keepalive: true });
     });
     disposers.push(clearIdleMemoryTrimTimer);
 
@@ -869,8 +883,7 @@ export function createShellHost(options) {
         elements,
         globalObject,
         isPanelAvailable,
-        onBeforeCloseWindow: () =>
-            flushWithTimeout(sessionStateController, WINDOW_CLOSE_FLUSH_TIMEOUT_MS),
+        onRequestCloseWindow: flushAndCloseWindow,
         setFocusedViewportPane: viewportController.setFocusedViewportPane,
         setPanelOpen,
         state,
@@ -982,6 +995,16 @@ export function createShellHost(options) {
                     (dropEvent) => handleExternalFileDropEvent(dropEvent)
                 );
             }
+            if (typeof transport.subscribeWindowCloseRequested === "function") {
+                if (typeof state.windowCloseRequestedUnsubscribe === "function") {
+                    state.windowCloseRequestedUnsubscribe();
+                }
+                state.windowCloseRequestedUnsubscribe = transport.subscribeWindowCloseRequested(
+                    () => {
+                        void flushAndCloseWindow();
+                    }
+                );
+            }
             if (typeof transport.logEvent === "function") {
                 void transport
                     .logEvent("info", "ui", "shell.bootstrap", { transport: transport.kind }, null)
@@ -1000,6 +1023,10 @@ export function createShellHost(options) {
             if (typeof state.externalFileDropUnsubscribe === "function") {
                 state.externalFileDropUnsubscribe();
                 state.externalFileDropUnsubscribe = null;
+            }
+            if (typeof state.windowCloseRequestedUnsubscribe === "function") {
+                state.windowCloseRequestedUnsubscribe();
+                state.windowCloseRequestedUnsubscribe = null;
             }
             clearExternalDragHighlight();
             sessionStateController.dispose();
@@ -1030,7 +1057,7 @@ export function createShellHost(options) {
 
 /**
  * Registers static App Shell panel toggle, viewport pane focus, undo notice, and desktop window chrome listeners.
- * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, globalObject: StratomiconGlobalObject, isPanelAvailable: (side: "left" | "right") => boolean, onBeforeCloseWindow?: () => Promise<void>, setFocusedViewportPane: (paneId: ViewportPaneId) => boolean, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, state: ShellHostState, syncWindowChrome: () => void }} context Shell chrome binding context.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, globalObject: StratomiconGlobalObject, isPanelAvailable: (side: "left" | "right") => boolean, onRequestCloseWindow?: () => Promise<void>, setFocusedViewportPane: (paneId: ViewportPaneId) => boolean, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, state: ShellHostState, syncWindowChrome: () => void }} context Shell chrome binding context.
  */
 function bindShellChromeListeners(context) {
     const {
@@ -1038,7 +1065,7 @@ function bindShellChromeListeners(context) {
         elements,
         globalObject,
         isPanelAvailable,
-        onBeforeCloseWindow,
+        onRequestCloseWindow,
         setFocusedViewportPane,
         setPanelOpen,
         state,
@@ -1125,16 +1152,13 @@ function bindShellChromeListeners(context) {
     });
     addListener(elements.windowMaximizeButton, "click", toggleWindowMaximize);
     addListener(elements.windowCloseButton, "click", () => {
-        if (typeof state.transport?.closeWindow !== "function") {
+        if (typeof onRequestCloseWindow === "function") {
+            void onRequestCloseWindow();
             return;
         }
-        const closeAfterFlush = async () => {
-            if (typeof onBeforeCloseWindow === "function") {
-                await onBeforeCloseWindow();
-            }
-            await state.transport?.closeWindow();
-        };
-        void closeAfterFlush();
+        if (typeof state.transport?.closeWindow === "function") {
+            void state.transport.closeWindow();
+        }
     });
     addListener(elements.titlebar, "mousedown", (event) => {
         if (

@@ -89,6 +89,12 @@ impl ConfigStore {
         self.document = compute_effective_document(&self.stored, None);
     }
 
+    /// Returns the attached per-vault `vault_local` vault identifier when present.
+    #[must_use]
+    pub(crate) fn vault_local_id(&self) -> Option<&str> {
+        self.vault_local_id.as_deref()
+    }
+
     /// Applies a batch of set/remove mutations to `scope` with one clone, one serialization,
     /// one atomic disk write, and one [`ConfigDocument`] rebuild.
     ///

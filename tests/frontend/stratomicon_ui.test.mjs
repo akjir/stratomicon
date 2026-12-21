@@ -794,6 +794,70 @@ test("split_workspace is domain-agnostic with custom plugin state, history state
         hydrateSplitWorkspace({ version: 99 }, { key: "board:main", title: "Main" }),
         null
     );
+
+    // Pruning the active history entry keeps tab.location === tab.history[tab.historyIndex],
+    // and serializeLocationData / serializeTabState / hydrateTabState hooks round-trip cleanly.
+    const serializedWithHooks = serializeSplitWorkspace(workspace, {
+        serializeLocationData: (data) => ({ ...data, serialized: true }),
+        serializeTabState: (state) => ({
+            ...state,
+            filters: [.../** @type {string[]} */ (state.filters ?? [])],
+            serializedTag: "v1",
+        }),
+    });
+    assert.equal(serializedWithHooks.panes.left.tabs[0].location.data.serialized, true);
+    assert.equal(serializedWithHooks.panes.left.tabs[0].state.serializedTag, "v1");
+
+    const mismatchedSnapshot = {
+        focusedPaneId: "left",
+        panes: {
+            left: {
+                activeTabIndex: 0,
+                tabs: [
+                    {
+                        history: [
+                            { key: "board:first", kind: "board", title: "First" },
+                            { key: "board:removed", kind: "board", title: "Removed" },
+                            { key: "board:future", kind: "board", title: "Future" },
+                        ],
+                        historyIndex: 1,
+                        location: { key: "board:current", kind: "board", title: "Current" },
+                        state: { filters: ["active"] },
+                    },
+                ],
+            },
+            right: { activeTabIndex: 0, tabs: [] },
+        },
+        split: false,
+        version: 1,
+    };
+    const reconciledHistory = hydrateSplitWorkspace(
+        mismatchedSnapshot,
+        { key: "board:main", kind: "board", title: "Main board" },
+        {
+            hydrateTabState: (rawState) => ({
+                filters: [.../** @type {string[]} */ (rawState.filters ?? [])],
+                hydrated: true,
+            }),
+            reconcileLocation: (location) =>
+                location.key === "board:removed" ? null : location,
+        }
+    );
+    assert.ok(reconciledHistory);
+    const hydratedTab = getActiveTab(reconciledHistory, "left");
+    assert.ok(hydratedTab);
+    assert.equal(hydratedTab.location.key, "board:current");
+    assert.equal(
+        hydratedTab.history[hydratedTab.historyIndex].key,
+        hydratedTab.location.key,
+        "hydrated tab historyIndex must always point to tab.location"
+    );
+    assert.deepEqual(
+        hydratedTab.history.map((entry) => entry.key),
+        ["board:first", "board:current", "board:future"]
+    );
+    assert.equal(hydratedTab.historyIndex, 1);
+    assert.equal(hydratedTab.state.hydrated, true);
 });
 
 test("selection_engine supports single, range, toggle, ordered getSelectedIds, cursor move, and marquee hit-test", () => {

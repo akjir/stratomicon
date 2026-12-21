@@ -34,7 +34,7 @@ const MAX_PLUGIN_STATE_VERSION = 1_000_000;
  *   clearVaultContext: () => void,
  *   createPluginStateApi: (plugin: PluginDescriptor, registrationDisposers: Set<() => void>, isAlive: () => boolean) => Readonly<PluginStateApi>,
  *   dispose: () => void,
- *   flush: (flushOptions?: { immediate?: boolean }) => Promise<boolean>,
+ *   flush: (flushOptions?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>,
  *   hasPendingChanges: () => boolean,
  *   isEnabled: () => boolean,
  *   markShellDirty: () => void,
@@ -73,10 +73,13 @@ export function createShellSessionStateController(options) {
     let cachedVaultEpoch = -1;
     let dirtyShell = false;
     let preservedDesktopPanelWidths = null;
+    let pendingShellViewportData = null;
     let restoreDepth = 0;
     let activatingVault = false;
     let debounceTimer = null;
     let inFlightFlush = null;
+    let queuedFlush = null;
+    let queuedFlushKeepalive = false;
     let disposed = false;
 
     const isRestoring = () => restoreDepth > 0;
@@ -169,6 +172,9 @@ export function createShellSessionStateController(options) {
         let pluginCount = 0;
 
         for (const pluginId of pluginIds) {
+            if (!pendingManualPayloads.has(pluginId) && !isPluginLoadedAndActive(state, pluginId)) {
+                continue;
+            }
             const captured = captureSinglePluginPayload(
                 pluginId,
                 providers,
@@ -190,19 +196,26 @@ export function createShellSessionStateController(options) {
         };
     };
 
-    const updateCacheFromBatch = (batch, targetEpoch) => {
+    const updateCacheFromBatch = (persistedBatch, targetEpoch) => {
         if (cachedSnapshot === null || cachedVaultEpoch !== targetEpoch) {
             return;
         }
-        if (batch.shell) {
+        if (persistedBatch.shell) {
             cachedSnapshot = {
                 ...cachedSnapshot,
-                shell: { data: batch.shell.data, updatedUtc: null, version: batch.shell.version },
+                shell: {
+                    data: persistedBatch.shell.data,
+                    updatedUtc: null,
+                    version: persistedBatch.shell.version,
+                },
             };
         }
-        if (batch.plugins) {
-            const nextPlugins = { ...cachedSnapshot.plugins };
-            for (const [pluginId, payload] of Object.entries(batch.plugins)) {
+        if (persistedBatch.plugins && Object.keys(persistedBatch.plugins).length > 0) {
+            const nextPlugins = cloneNullPrototypePluginMap(cachedSnapshot.plugins);
+            for (const [pluginId, payload] of Object.entries(persistedBatch.plugins)) {
+                if (isUnsafeObjectKey(pluginId)) {
+                    continue;
+                }
                 nextPlugins[pluginId] = {
                     data: payload.data,
                     updatedUtc: null,
@@ -213,7 +226,7 @@ export function createShellSessionStateController(options) {
         }
     };
 
-    const executeFlush = async () => {
+    const executeFlush = async (keepalive = false) => {
         clearDebounceTimer();
         if (!enabled || state.vaultSnapshot === null || !state.transport) {
             dirtyShell = false;
@@ -227,31 +240,52 @@ export function createShellSessionStateController(options) {
         }
         const activeTransport = state.transport;
         const targetEpoch = batch.expectedVaultEpoch;
-        updateCacheFromBatch(batch, targetEpoch);
-        return persistBatchToTransport(activeTransport, batch, logUiWarning);
+        const outcome = await persistBatchToTransport(activeTransport, batch, {
+            keepalive,
+            logPluginWarning,
+            logUiWarning,
+        });
+        if (outcome.savedAny) {
+            updateCacheFromBatch(
+                { plugins: outcome.savedPlugins, shell: outcome.savedShell },
+                targetEpoch
+            );
+        }
+        return outcome.savedAny;
     };
 
-    const flush = async (flushOptions = {}) => {
-        clearDebounceTimer();
-        if (inFlightFlush !== null && !flushOptions.immediate) {
-            return inFlightFlush;
-        }
-        const prior = inFlightFlush;
-        const run = async () => {
-            if (prior !== null) {
-                await prior.catch(() => {});
-            }
-            return executeFlush();
-        };
-        const current = run();
+    const startFlush = (keepalive) => {
+        const current = executeFlush(keepalive);
         inFlightFlush = current;
-        try {
-            return await current;
-        } finally {
+        return current.finally(() => {
             if (inFlightFlush === current) {
                 inFlightFlush = null;
             }
+        });
+    };
+
+    const flush = (flushOptions = {}) => {
+        clearDebounceTimer();
+        const keepalive = Boolean(flushOptions?.keepalive);
+        if (inFlightFlush !== null) {
+            queuedFlushKeepalive = queuedFlushKeepalive || keepalive;
+            if (queuedFlush === null) {
+                const prior = inFlightFlush;
+                const nextRun = prior
+                    .catch(() => false)
+                    .then(() => {
+                        if (queuedFlush === nextRun) {
+                            queuedFlush = null;
+                        }
+                        const nextKeepalive = queuedFlushKeepalive;
+                        queuedFlushKeepalive = false;
+                        return startFlush(nextKeepalive);
+                    });
+                queuedFlush = nextRun;
+            }
+            return queuedFlush;
         }
+        return startFlush(keepalive);
     };
 
     const runProviderReset = async (pluginId, provider) => {
@@ -274,7 +308,7 @@ export function createShellSessionStateController(options) {
         logPluginWarning(pluginId, "plugin.session_state.restore_failed", fields);
         await runProviderReset(pluginId, provider);
         if (cachedSnapshot?.plugins && Object.hasOwn(cachedSnapshot.plugins, pluginId)) {
-            const nextPlugins = { ...cachedSnapshot.plugins };
+            const nextPlugins = cloneNullPrototypePluginMap(cachedSnapshot.plugins);
             delete nextPlugins[pluginId];
             cachedSnapshot = { ...cachedSnapshot, plugins: nextPlugins };
         }
@@ -300,8 +334,11 @@ export function createShellSessionStateController(options) {
         provider.lastRestoreSucceeded = false;
 
         const entry =
-            enabled && cachedVaultEpoch === targetEpoch
-                ? (cachedSnapshot?.plugins?.[pluginId] ?? null)
+            enabled &&
+            cachedVaultEpoch === targetEpoch &&
+            cachedSnapshot?.plugins &&
+            Object.hasOwn(cachedSnapshot.plugins, pluginId)
+                ? cachedSnapshot.plugins[pluginId]
                 : null;
 
         restoreDepth += 1;
@@ -356,17 +393,17 @@ export function createShellSessionStateController(options) {
         }
     };
 
-    const applyShellState = () => {
+    const applyShellLayoutState = () => {
         restoreDepth += 1;
         try {
             preservedDesktopPanelWidths = null;
+            pendingShellViewportData = null;
             panelResizeController.resetPanelWidths();
             state.activeLeftViewsByPlugin.clear();
             state.activeRightViewsByPlugin.clear();
 
             const entry = enabled ? (cachedSnapshot?.shell ?? null) : null;
             if (!enabled || entry === null) {
-                activateDefaultViewportSafely(activateDefaultViewport, logUiWarning);
                 syncActivePluginSurfaces();
                 return;
             }
@@ -378,7 +415,6 @@ export function createShellSessionStateController(options) {
                 logUiWarning("shell.session_state.invalid_shell_state", {
                     version: String(entry?.version ?? ""),
                 });
-                activateDefaultViewportSafely(activateDefaultViewport, logUiWarning);
                 syncActivePluginSurfaces();
                 return;
             }
@@ -392,6 +428,23 @@ export function createShellSessionStateController(options) {
                 },
             });
             applySavedSideViews(state, shellData.activeSideViews);
+            pendingShellViewportData = shellData;
+            syncActivePluginSurfaces();
+        } finally {
+            restoreDepth = Math.max(0, restoreDepth - 1);
+        }
+    };
+
+    const applySavedShellViewport = () => {
+        const shellData = pendingShellViewportData;
+        pendingShellViewportData = null;
+        restoreDepth += 1;
+        try {
+            if (!enabled || shellData === null) {
+                activateDefaultViewportSafely(activateDefaultViewport, logUiWarning);
+                syncActivePluginSurfaces();
+                return;
+            }
             applySavedViewport(shellData, {
                 activateDefaultViewport,
                 activateViewport,
@@ -410,6 +463,7 @@ export function createShellSessionStateController(options) {
         dirtyShell = false;
         dirtyPlugins.clear();
         pendingManualPayloads.clear();
+        pendingShellViewportData = null;
         activatingVault = true;
         const targetEpoch = state.activeVaultEpoch;
 
@@ -433,7 +487,7 @@ export function createShellSessionStateController(options) {
         cachedSnapshot = snapshot;
         cachedVaultEpoch = targetEpoch;
         settingsController.setRestoreWorkspaceState?.(enabled, state.vaultSnapshot !== null);
-        applyShellState();
+        applyShellLayoutState();
     };
 
     const restoreAllPendingPlugins = async () => {
@@ -441,10 +495,15 @@ export function createShellSessionStateController(options) {
         if (disposed || state.vaultSnapshot === null) {
             return;
         }
+        const targetEpoch = state.activeVaultEpoch;
         const pluginIds = [...providers.keys()];
         for (const pluginId of pluginIds) {
             await restorePlugin(pluginId);
         }
+        if (disposed || state.vaultSnapshot === null || state.activeVaultEpoch !== targetEpoch) {
+            return;
+        }
+        applySavedShellViewport();
     };
 
     const captureAndFlushAll = async () => {
@@ -462,6 +521,7 @@ export function createShellSessionStateController(options) {
 
     const setEnabled = (nextEnabled) => {
         const normalized = Boolean(nextEnabled);
+        const wasEnabled = enabled;
         enabled = normalized;
         state.restoreWorkspaceState = normalized;
         if (!normalized) {
@@ -469,11 +529,20 @@ export function createShellSessionStateController(options) {
             dirtyShell = false;
             dirtyPlugins.clear();
             pendingManualPayloads.clear();
+            pendingShellViewportData = null;
             cachedSnapshot = null;
             cachedVaultEpoch = -1;
+        } else if (
+            state.vaultSnapshot !== null &&
+            (cachedSnapshot === null || cachedVaultEpoch !== state.activeVaultEpoch)
+        ) {
+            cachedSnapshot = createEmptyWorkspaceSnapshot(true, state.activeVaultEpoch);
+            cachedVaultEpoch = state.activeVaultEpoch;
         }
         settingsController.setRestoreWorkspaceState?.(normalized, state.vaultSnapshot !== null);
-        emit("session-state:changed", { enabled: normalized });
+        if (wasEnabled !== normalized) {
+            emit("session-state:changed", { enabled: normalized });
+        }
     };
 
     const clearVaultContext = () => {
@@ -481,6 +550,7 @@ export function createShellSessionStateController(options) {
         dirtyShell = false;
         dirtyPlugins.clear();
         pendingManualPayloads.clear();
+        pendingShellViewportData = null;
         cachedSnapshot = null;
         cachedVaultEpoch = -1;
         preservedDesktopPanelWidths = null;
@@ -496,21 +566,35 @@ export function createShellSessionStateController(options) {
         dirtyShell = false;
         dirtyPlugins.clear();
         pendingManualPayloads.clear();
+        pendingShellViewportData = null;
         preservedDesktopPanelWidths = null;
         if (cachedSnapshot !== null) {
-            cachedSnapshot = { ...cachedSnapshot, plugins: {}, shell: null };
+            cachedSnapshot = {
+                ...cachedSnapshot,
+                plugins: createNullPrototypePluginMap(),
+                shell: null,
+            };
         }
+        const cleared =
+            typeof state.transport?.clearWorkspaceState === "function"
+                ? Boolean((await state.transport.clearWorkspaceState())?.saved)
+                : true;
         restoreDepth += 1;
         try {
             panelResizeController.resetPanelWidths();
+            state.activeLeftViewsByPlugin.clear();
+            state.activeRightViewsByPlugin.clear();
+            for (const [pluginId, provider] of [...providers.entries()]) {
+                if (provider.isAlive()) {
+                    await runProviderReset(pluginId, provider);
+                }
+            }
+            activateDefaultViewportSafely(activateDefaultViewport, logUiWarning);
+            syncActivePluginSurfaces();
         } finally {
             restoreDepth = Math.max(0, restoreDepth - 1);
         }
-        if (typeof state.transport?.clearWorkspaceState !== "function") {
-            return true;
-        }
-        const result = await state.transport.clearWorkspaceState();
-        return Boolean(result?.saved);
+        return cleared;
     };
 
     const createPluginStateApi = (plugin, registrationDisposers, isAlive) => {
@@ -525,7 +609,7 @@ export function createShellSessionStateController(options) {
                 dirtyPlugins.delete(pluginId);
                 pendingManualPayloads.delete(pluginId);
                 if (cachedSnapshot?.plugins && Object.hasOwn(cachedSnapshot.plugins, pluginId)) {
-                    const nextPlugins = { ...cachedSnapshot.plugins };
+                    const nextPlugins = cloneNullPrototypePluginMap(cachedSnapshot.plugins);
                     delete nextPlugins[pluginId];
                     cachedSnapshot = { ...cachedSnapshot, plugins: nextPlugins };
                 }
@@ -544,7 +628,10 @@ export function createShellSessionStateController(options) {
                     return null;
                 }
                 if (cachedSnapshot !== null && cachedVaultEpoch === state.activeVaultEpoch) {
-                    const cachedEntry = cachedSnapshot.plugins?.[pluginId] ?? null;
+                    const cachedEntry =
+                        cachedSnapshot.plugins && Object.hasOwn(cachedSnapshot.plugins, pluginId)
+                            ? cachedSnapshot.plugins[pluginId]
+                            : null;
                     if (!isValidWorkspaceStateEntry(cachedEntry)) {
                         return null;
                     }
@@ -612,7 +699,9 @@ export function createShellSessionStateController(options) {
                 };
                 registrationDisposers.add(unregister);
 
+                const autoRestore = provider.autoRestore !== false;
                 if (
+                    autoRestore &&
                     !activatingVault &&
                     state.vaultSnapshot !== null &&
                     cachedSnapshot !== null &&
@@ -660,12 +749,13 @@ export function createShellSessionStateController(options) {
                     targetEpoch
                 );
                 if (result?.saved && cachedSnapshot !== null && cachedVaultEpoch === targetEpoch) {
+                    const nextPlugins = cloneNullPrototypePluginMap(cachedSnapshot.plugins);
+                    if (!isUnsafeObjectKey(pluginId)) {
+                        nextPlugins[pluginId] = { data: cloned.value, updatedUtc: null, version };
+                    }
                     cachedSnapshot = {
                         ...cachedSnapshot,
-                        plugins: {
-                            ...cachedSnapshot.plugins,
-                            [pluginId]: { data: cloned.value, updatedUtc: null, version },
-                        },
+                        plugins: nextPlugins,
                     };
                 }
                 return Boolean(result?.saved);
@@ -681,16 +771,37 @@ export function createShellSessionStateController(options) {
             if (disposed) {
                 return;
             }
-            if (enabled && state.vaultSnapshot !== null && (dirtyShell || dirtyPlugins.size > 0)) {
-                void flush({ immediate: true });
-            }
+            const finalBatch =
+                enabled &&
+                state.vaultSnapshot !== null &&
+                state.transport !== null &&
+                (dirtyShell || dirtyPlugins.size > 0)
+                    ? collectPendingBatch()
+                    : null;
+            const finalTransport = state.transport;
+            const priorFlush = queuedFlush ?? inFlightFlush;
             disposed = true;
             clearDebounceTimer();
             dirtyShell = false;
             dirtyPlugins.clear();
             pendingManualPayloads.clear();
+            pendingShellViewportData = null;
             providers.clear();
             cachedSnapshot = null;
+            cachedVaultEpoch = -1;
+            if (finalBatch !== null && finalTransport !== null) {
+                const persistFinalBatch = () =>
+                    persistBatchToTransport(finalTransport, finalBatch, {
+                        keepalive: true,
+                        logPluginWarning,
+                        logUiWarning,
+                    });
+                if (priorFlush !== null) {
+                    void priorFlush.catch(() => false).then(persistFinalBatch);
+                } else {
+                    void persistFinalBatch();
+                }
+            }
         },
         flush,
         hasPendingChanges: () => dirtyShell || dirtyPlugins.size > 0,
@@ -915,6 +1026,48 @@ function cloneJsonValue(value) {
 }
 
 /**
+ * Clones a plugin workspace state entry map into a null-prototype dictionary, filtering unsafe keys.
+ * @param {unknown} source Candidate plugin entry map.
+ * @returns {Record<string, WorkspaceStateEntry>}
+ */
+function cloneNullPrototypePluginMap(source) {
+    const map = createNullPrototypePluginMap();
+    if (!isPlainRecord(source)) {
+        return map;
+    }
+    for (const [key, value] of Object.entries(source)) {
+        if (!isUnsafeObjectKey(key)) {
+            map[key] = /** @type {WorkspaceStateEntry} */ (value);
+        }
+    }
+    return map;
+}
+
+/**
+ * Creates an empty null-prototype workspace state snapshot for `targetEpoch`.
+ * @param {boolean} isEnabled Effective `restore_workspace_state` flag.
+ * @param {number} targetEpoch Active vault epoch.
+ * @returns {WorkspaceStateSnapshot}
+ */
+function createEmptyWorkspaceSnapshot(isEnabled, targetEpoch) {
+    return {
+        enabled: isEnabled,
+        plugins: createNullPrototypePluginMap(),
+        shell: null,
+        vaultEpoch: targetEpoch,
+        vaultId: null,
+    };
+}
+
+/**
+ * Creates an empty null-prototype map for per-plugin workspace state entries.
+ * @returns {Record<string, WorkspaceStateEntry>}
+ */
+function createNullPrototypePluginMap() {
+    return Object.create(null);
+}
+
+/**
  * Formats an unknown error cleanly into a short diagnostic string.
  * @param {unknown} error Caught rejection or exception.
  * @returns {string}
@@ -950,6 +1103,28 @@ function isPluginLoadedAndActive(state, pluginId) {
 }
 
 /**
+ * Returns true when `key` is a reserved JavaScript prototype property name.
+ * @param {string} key Candidate object property name.
+ * @returns {boolean}
+ */
+function isUnsafeObjectKey(key) {
+    return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
+/**
+ * Returns true when `error` signals that the active vault closed or changed epoch.
+ * @param {unknown} error Caught transport rejection.
+ * @returns {boolean}
+ */
+function isVaultLifecycleAbortError(error) {
+    const code =
+        typeof error === "object" && error !== null && "code" in error
+            ? /** @type {{ code?: unknown }} */ (error).code
+            : null;
+    return code === "stale_vault_epoch" || code === "vault_not_open";
+}
+
+/**
  * Returns true when `entry` is a well-formed workspace state entry with a positive integer version.
  * @param {unknown} entry Candidate entry DTO.
  * @returns {entry is WorkspaceStateEntry}
@@ -979,20 +1154,14 @@ async function loadWorkspaceSnapshotFromTransport(
     logUiWarning
 ) {
     if (typeof transport?.getWorkspaceState !== "function") {
-        return {
-            enabled: fallbackEnabled !== false,
-            plugins: {},
-            shell: null,
-            vaultEpoch: targetEpoch,
-            vaultId: null,
-        };
+        return createEmptyWorkspaceSnapshot(fallbackEnabled !== false, targetEpoch);
     }
     try {
         const snapshot = await transport.getWorkspaceState();
         if (isPlainRecord(snapshot)) {
             return {
                 enabled: snapshot.enabled !== false,
-                plugins: isPlainRecord(snapshot.plugins) ? snapshot.plugins : {},
+                plugins: cloneNullPrototypePluginMap(snapshot.plugins),
                 shell: isValidWorkspaceStateEntry(snapshot.shell) ? snapshot.shell : null,
                 vaultEpoch: Number.isFinite(snapshot.vaultEpoch) ? snapshot.vaultEpoch : targetEpoch,
                 vaultId: typeof snapshot.vaultId === "string" ? snapshot.vaultId : null,
@@ -1003,13 +1172,7 @@ async function loadWorkspaceSnapshotFromTransport(
             error: formatSessionStateError(error),
         });
     }
-    return {
-        enabled: fallbackEnabled !== false,
-        plugins: {},
-        shell: null,
-        vaultEpoch: targetEpoch,
-        vaultId: null,
-    };
+    return createEmptyWorkspaceSnapshot(fallbackEnabled !== false, targetEpoch);
 }
 
 /**
@@ -1030,48 +1193,185 @@ function normalizeEntryVersion(rawVersion) {
 }
 
 /**
- * Persists a prepared batch update through `saveWorkspaceStateBatch` or individual fallback endpoints.
+ * Persists a prepared batch update atomically, isolating individual Shell and plugin slices if
+ * one invalid, inactive, or oversized plugin causes the combined batch write to fail.
  * @param {StratomiconTransport} transport Active transport adapter.
  * @param {WorkspaceStateBatchUpdate} batch Prepared batch payload.
- * @param {(eventName: string, fields: Record<string, unknown>) => void} logUiWarning Diagnostic logger.
- * @returns {Promise<boolean>}
+ * @param {{ keepalive: boolean, logPluginWarning: (pluginId: string, eventName: string, fields: Record<string, unknown>) => void, logUiWarning: (eventName: string, fields: Record<string, unknown>) => void }} options Persistence callbacks and options.
+ * @returns {Promise<{ savedAny: boolean, savedPlugins: Record<string, WorkspaceStatePayload>, savedShell: WorkspaceStatePayload | null }>}
  */
-async function persistBatchToTransport(transport, batch, logUiWarning) {
-    try {
-        if (typeof transport.saveWorkspaceStateBatch === "function") {
-            const result = await transport.saveWorkspaceStateBatch(batch);
-            return Boolean(result?.saved);
-        }
-        let savedAny = false;
-        if (batch.shell && typeof transport.saveShellWorkspaceState === "function") {
-            const result = await transport.saveShellWorkspaceState(
-                batch.shell.version,
-                batch.shell.data,
-                batch.expectedVaultEpoch
+async function persistBatchToTransport(transport, batch, options) {
+    const { keepalive, logPluginWarning, logUiWarning } = options;
+    const requestOptions = keepalive ? { keepalive: true } : undefined;
+    if (typeof transport.saveWorkspaceStateBatch === "function") {
+        try {
+            const result = await transport.saveWorkspaceStateBatch(batch, requestOptions);
+            if (!result?.saved) {
+                return { savedAny: false, savedPlugins: {}, savedShell: null };
+            }
+            return {
+                savedAny: true,
+                savedPlugins: batch.plugins ?? {},
+                savedShell: batch.shell ?? null,
+            };
+        } catch (error) {
+            if (isVaultLifecycleAbortError(error)) {
+                return { savedAny: false, savedPlugins: {}, savedShell: null };
+            }
+            logUiWarning("shell.session_state.batch_fallback", {
+                error: formatSessionStateError(error),
+            });
+            return persistEntriesIndividually(
+                transport,
+                batch,
+                requestOptions,
+                logPluginWarning,
+                logUiWarning
             );
-            savedAny = savedAny || Boolean(result?.saved);
         }
-        if (batch.plugins && typeof transport.pluginSaveWorkspaceState === "function") {
-            for (const [pluginId, payload] of Object.entries(batch.plugins)) {
-                if (!payload) {
-                    continue;
-                }
-                const result = await transport.pluginSaveWorkspaceState(
+    }
+    return persistEntriesIndividually(
+        transport,
+        batch,
+        requestOptions,
+        logPluginWarning,
+        logUiWarning
+    );
+}
+
+/**
+ * Persists Shell and each plugin slice independently so one faulty plugin cannot block sibling saves.
+ * @param {StratomiconTransport} transport Active transport adapter.
+ * @param {WorkspaceStateBatchUpdate} batch Prepared batch payload.
+ * @param {{ keepalive?: boolean } | undefined} requestOptions Optional transport request options.
+ * @param {(pluginId: string, eventName: string, fields: Record<string, unknown>) => void} logPluginWarning Plugin logger.
+ * @param {(eventName: string, fields: Record<string, unknown>) => void} logUiWarning Shell logger.
+ * @returns {Promise<{ savedAny: boolean, savedPlugins: Record<string, WorkspaceStatePayload>, savedShell: WorkspaceStatePayload | null }>}
+ */
+async function persistEntriesIndividually(
+    transport,
+    batch,
+    requestOptions,
+    logPluginWarning,
+    logUiWarning
+) {
+    /** @type {Record<string, WorkspaceStatePayload>} */
+    const savedPlugins = {};
+    /** @type {WorkspaceStatePayload | null} */
+    let savedShell = null;
+    let savedAny = false;
+
+    if (batch.shell) {
+        try {
+            const shellResult = await persistSingleShellSlice(transport, batch, requestOptions);
+            if (shellResult) {
+                savedShell = batch.shell;
+                savedAny = true;
+            }
+        } catch (error) {
+            if (isVaultLifecycleAbortError(error)) {
+                return { savedAny, savedPlugins, savedShell };
+            }
+            logUiWarning("shell.session_state.save_failed", {
+                error: formatSessionStateError(error),
+            });
+        }
+    }
+
+    if (batch.plugins) {
+        for (const [pluginId, payload] of Object.entries(batch.plugins)) {
+            if (!payload) {
+                continue;
+            }
+            try {
+                const pluginResult = await persistSinglePluginSlice(
+                    transport,
                     pluginId,
-                    payload.version,
-                    payload.data,
-                    batch.expectedVaultEpoch
+                    payload,
+                    batch.expectedVaultEpoch,
+                    requestOptions
                 );
-                savedAny = savedAny || Boolean(result?.saved);
+                if (pluginResult) {
+                    savedPlugins[pluginId] = payload;
+                    savedAny = true;
+                }
+            } catch (error) {
+                if (isVaultLifecycleAbortError(error)) {
+                    return { savedAny, savedPlugins, savedShell };
+                }
+                logPluginWarning(pluginId, "plugin.session_state.save_failed", {
+                    error: formatSessionStateError(error),
+                });
             }
         }
-        return savedAny;
-    } catch (error) {
-        logUiWarning("shell.session_state.save_failed", {
-            error: formatSessionStateError(error),
-        });
+    }
+    return { savedAny, savedPlugins, savedShell };
+}
+
+/**
+ * Saves one plugin workspace state slice via direct endpoint or single-entry batch fallback.
+ * @param {StratomiconTransport} transport Active transport adapter.
+ * @param {string} pluginId Target plugin ID.
+ * @param {WorkspaceStatePayload} payload Serialized plugin state payload.
+ * @param {number | null | undefined} expectedVaultEpoch Expected active vault epoch.
+ * @param {{ keepalive?: boolean } | undefined} requestOptions Optional request flags.
+ * @returns {Promise<boolean>}
+ */
+async function persistSinglePluginSlice(
+    transport,
+    pluginId,
+    payload,
+    expectedVaultEpoch,
+    requestOptions
+) {
+    if (typeof transport.pluginSaveWorkspaceState === "function") {
+        const result = await transport.pluginSaveWorkspaceState(
+            pluginId,
+            payload.version,
+            payload.data,
+            expectedVaultEpoch,
+            requestOptions
+        );
+        return Boolean(result?.saved);
+    }
+    if (typeof transport.saveWorkspaceStateBatch === "function") {
+        const result = await transport.saveWorkspaceStateBatch(
+            { expectedVaultEpoch, plugins: { [pluginId]: payload } },
+            requestOptions
+        );
+        return Boolean(result?.saved);
+    }
+    return false;
+}
+
+/**
+ * Saves the Shell workspace state slice via direct endpoint or single-entry batch fallback.
+ * @param {StratomiconTransport} transport Active transport adapter.
+ * @param {WorkspaceStateBatchUpdate} batch Source batch containing `shell`.
+ * @param {{ keepalive?: boolean } | undefined} requestOptions Optional request flags.
+ * @returns {Promise<boolean>}
+ */
+async function persistSingleShellSlice(transport, batch, requestOptions) {
+    if (!batch.shell) {
         return false;
     }
+    if (typeof transport.saveShellWorkspaceState === "function") {
+        const result = await transport.saveShellWorkspaceState(
+            batch.shell.version,
+            batch.shell.data,
+            batch.expectedVaultEpoch,
+            requestOptions
+        );
+        return Boolean(result?.saved);
+    }
+    if (typeof transport.saveWorkspaceStateBatch === "function") {
+        const result = await transport.saveWorkspaceStateBatch(
+            { expectedVaultEpoch: batch.expectedVaultEpoch, shell: batch.shell },
+            requestOptions
+        );
+        return Boolean(result?.saved);
+    }
+    return false;
 }
 
 /**

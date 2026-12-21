@@ -144,6 +144,7 @@ export function createInitialShellState(documentObject) {
         viewportPaneCleanups: { left: null, right: null },
         viewportSplit: false,
         viewports: [],
+        windowCloseRequestedUnsubscribe: null,
         windowState: createDefaultWindowState(),
     };
 }

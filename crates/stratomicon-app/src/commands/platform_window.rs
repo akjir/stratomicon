@@ -215,17 +215,18 @@ pub(crate) async fn save_file(
     Ok(selected)
 }
 
-/// Closes the main desktop window cleanly (no-op on Android).
+/// Closes the main desktop window cleanly after allowing close without re-intercepting (no-op on Android).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn window_close(window: WebviewWindow) {
+pub(crate) fn window_close(window: WebviewWindow, state: State<'_, AppState>) {
     #[cfg(not(target_os = "android"))]
     {
+        state.mark_window_close_allowed();
         let _ = window.close();
     }
     #[cfg(target_os = "android")]
     {
-        let _ = window;
+        let _ = (window, state);
     }
 }
 

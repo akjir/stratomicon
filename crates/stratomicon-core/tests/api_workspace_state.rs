@@ -308,3 +308,155 @@ fn workspace_state_enforces_stale_epoch_active_plugin_external_quota_and_corrupt
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn removing_open_vault_detaches_local_storage_without_recreating_deleted_state() {
+    let root = common::unique_temp_vault("ws-remove-open");
+    let config_path = root.join(CONFIG_FILE_NAME);
+    let vault_dir = root.join("open-vault");
+
+    let mut core = common::core_with_app_plugins();
+    core.configure_config_path(&config_path)
+        .expect("configure config");
+    core.open_vault(&vault_dir.to_string_lossy(), false)
+        .expect("open vault");
+    let initial = core.get_workspace_state();
+    let vault_id = initial.vault_id.expect("vault id");
+    assert!(core
+        .save_shell_workspace_state(1, json!({ "activeViewportId": "nom-workspace" }), None)
+        .expect("save initial shell state"));
+
+    let vault_local_dir = root.join("vaults").join(&vault_id);
+    let state_file = vault_local_dir.join(WORKSPACE_STATE_FILE_NAME);
+    assert!(state_file.is_file());
+
+    let _ = core
+        .remove_vault_from_list(&vault_id)
+        .expect("remove open vault from list");
+    assert!(!state_file.exists(), "workspace_state.json must be removed");
+    assert!(
+        !vault_local_dir.exists(),
+        "empty local vault directory must be removed"
+    );
+
+    // Subsequent saves while removed vault remains open must no-op and never recreate deleted files.
+    let mut batch = WorkspaceStateBatchUpdate {
+        expected_vault_epoch: Some(core.vault_epoch()),
+        plugins: BTreeMap::new(),
+        shell: Some(WorkspaceStatePayload {
+            data: json!({ "activeViewportId": "nom-workspace" }),
+            version: 1,
+        }),
+    };
+    batch.plugins.insert(
+        "app-base".to_owned(),
+        Some(WorkspaceStatePayload {
+            data: json!({ "split": true }),
+            version: 1,
+        }),
+    );
+    assert!(
+        !core
+            .save_workspace_state_batch(&batch)
+            .expect("detached batch save must no-op cleanly"),
+        "detached vault must not persist workspace state"
+    );
+    assert!(!core
+        .save_shell_workspace_state(1, json!({ "activeViewportId": "nom-workspace" }), None)
+        .expect("detached shell save must no-op cleanly"));
+    assert!(
+        !vault_local_dir.exists() && !state_file.exists(),
+        "detached vault saves must not recreate removed vault local directory or workspace_state.json"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn load_enforces_external_64kib_quota_and_disable_logs_clear_failure() {
+    let root = common::unique_temp_vault("ws-load-quota-clear-log");
+    let config_path = root.join(CONFIG_FILE_NAME);
+    let vault_dir = root.join("vault");
+    let external_plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("sample-ext");
+    fs::create_dir_all(&external_plugin_dir).expect("create external plugin dir");
+    fs::write(
+        external_plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7sMpLeExT2 2026-12-21T00:00:00Z {\n    plugin_spec 0.3.0\n    id sample-ext\n    name \"Sample external\"\n    version 0.1.0\n    origin external\n}\n",
+    )
+    .expect("write external manifest");
+
+    let mut core = common::core_with_app_plugins();
+    core.configure_config_path(&config_path)
+        .expect("configure config");
+    core.open_vault(&vault_dir.to_string_lossy(), false)
+        .expect("open vault");
+    let vault_id = core.get_workspace_state().vault_id.expect("vault id");
+    let local_dir = root.join("vaults").join(&vault_id);
+    fs::create_dir_all(&local_dir).expect("create local dir");
+    let state_file = local_dir.join(WORKSPACE_STATE_FILE_NAME);
+
+    // 70 KiB entry exceeds 64 KiB External cap but fits inside 256 KiB Core cap.
+    let seventy_kib = "x".repeat(MAX_EXTERNAL_PLUGIN_STATE_BYTES + 4096);
+    let envelope = json!({
+        "schemaVersion": 1,
+        "vaultId": vault_id,
+        "updatedUtc": "2026-12-21T20:00:00Z",
+        "plugins": {
+            "app-base": { "version": 1, "data": { "blob": seventy_kib } },
+            "sample-ext": { "version": 1, "data": { "blob": seventy_kib } }
+        }
+    });
+    fs::write(
+        &state_file,
+        serde_json::to_string(&envelope).expect("encode envelope"),
+    )
+    .expect("write envelope");
+
+    core.open_vault(&vault_dir.to_string_lossy(), false)
+        .expect("reopen vault with oversized external state on disk");
+    let loaded = core.get_workspace_state();
+    assert!(
+        loaded.plugins.contains_key("app-base"),
+        "core plugin entry under 256 KiB must load"
+    );
+    assert!(
+        !loaded.plugins.contains_key("sample-ext"),
+        "external plugin entry over 64 KiB must be dropped on load"
+    );
+
+    // Enable logging, replace workspace_state.json with a directory so clear_active fails,
+    // and verify disabling restore_workspace_state logs workspace_state.clear_failed instead of failing silently.
+    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let _ = core
+        .set_config_option(logging_scope, "enabled", ConfigValue::Bool(true))
+        .expect("enable diagnostic logging");
+    fs::remove_file(&state_file).expect("remove regular state file");
+    fs::create_dir(&state_file).expect("replace state file with directory");
+
+    let app_scope = ConfigScope::module("app").expect("app scope");
+    let updated = core
+        .set_config_option(
+            app_scope,
+            "restore_workspace_state",
+            ConfigValue::Bool(false),
+        )
+        .expect("config disable must still succeed when state path is non-regular");
+    assert_eq!(
+        updated
+            .document
+            .get_module_bool("app", "restore_workspace_state"),
+        Some(false)
+    );
+    let logs = core.get_log_snapshot();
+    assert!(
+        logs.lines
+            .iter()
+            .any(|line| line.text.contains("workspace_state.clear_failed")),
+        "failed workspace_state deletion on config disable must record workspace_state.clear_failed warning"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

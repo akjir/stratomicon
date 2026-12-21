@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use stratomicon_library::is_valid_entity_id;
 use stratomicon_plugin::PluginOrigin;
 
+use crate::api::workspace_state::resolve_workspace_state_load_quota;
 use crate::api::{CoreApi, RuntimeStatus, LOGS_SUBDIRECTORY, VAULTS_LOCAL_SUBDIRECTORY};
 use crate::config::{delete_regular_config_file, CONFIG_FILE_NAME};
 use crate::error::CoreError;
@@ -297,6 +298,12 @@ impl CoreApi {
             .map(|service| service.vault_path().as_str().to_owned());
         let snapshot =
             registry::remove_vault_entry(&mut self.config, vault_id, open_path.as_deref())?;
+        if self.workspace_state.active_vault_id() == Some(vault_id) {
+            self.workspace_state.detach_vault();
+        }
+        if self.config.vault_local_id() == Some(vault_id) {
+            self.config.detach_vault_local();
+        }
         self.cleanup_removed_vault_local_storage(vault_id);
         self.emit_event(CoreEvent::VaultRegistryChanged);
         Ok(snapshot)
@@ -566,10 +573,13 @@ impl CoreApi {
             .as_ref()
             .map(|dir| dir.join(WORKSPACE_STATE_FILE_NAME));
         let restore_enabled = self.is_workspace_state_enabled();
-        match self
-            .workspace_state
-            .attach_vault(vault_id, state_path, restore_enabled)
-        {
+        let plugins = &self.plugins;
+        match self.workspace_state.attach_vault(
+            vault_id,
+            state_path,
+            restore_enabled,
+            &|plugin_id| resolve_workspace_state_load_quota(plugins, plugin_id),
+        ) {
             WorkspaceStateLoadOutcome::Empty => {}
             WorkspaceStateLoadOutcome::Loaded {
                 dropped_entries,
@@ -615,12 +625,35 @@ impl CoreApi {
 
     /// Best-effort deletes disposable device-local `workspace_state.json` and `vault_local` `config.nom`
     /// when a vault is removed from the known-vault registry.
-    fn cleanup_removed_vault_local_storage(&self, vault_id: &str) {
+    fn cleanup_removed_vault_local_storage(&mut self, vault_id: &str) {
         let Some(local_dir) = self.resolve_vault_local_dir(vault_id) else {
             return;
         };
-        let _ = delete_workspace_state_file(&local_dir.join(WORKSPACE_STATE_FILE_NAME));
-        let _ = delete_regular_config_file(&local_dir.join(CONFIG_FILE_NAME));
+        if let Err(error) = delete_workspace_state_file(&local_dir.join(WORKSPACE_STATE_FILE_NAME))
+        {
+            self.record_log_lazy(
+                LogLevel::Warn,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "workspace_state.cleanup_failed",
+                None,
+                |fields| {
+                    fields.insert("error_code".to_owned(), error.code().to_owned());
+                    fields.insert("vault_id".to_owned(), vault_id.to_owned());
+                },
+            );
+        }
+        if let Err(error) = delete_regular_config_file(&local_dir.join(CONFIG_FILE_NAME)) {
+            self.record_log_lazy(
+                LogLevel::Warn,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "config.vault_local.cleanup_failed",
+                None,
+                |fields| {
+                    fields.insert("error_code".to_owned(), error.code().to_owned());
+                    fields.insert("vault_id".to_owned(), vault_id.to_owned());
+                },
+            );
+        }
         let _ = fs::remove_dir(&local_dir);
     }
 

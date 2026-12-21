@@ -3194,4 +3194,57 @@ test("Transport adapters enforce parity for workspace state endpoints and block 
             );
         }
     }
+
+    // Window close requested subscription parity + HTTP keepalive forwarding within size bounds.
+    const registeredChannels = new Map();
+    const closeTauri = createTauriTransport({
+        core: { async invoke() { return null; } },
+        event: {
+            async listen(channel, callback) {
+                registeredChannels.set(channel, callback);
+                return () => registeredChannels.delete(channel);
+            },
+        },
+    });
+    let closeRequestedCount = 0;
+    const unsubscribeClose = closeTauri.subscribeWindowCloseRequested(() => {
+        closeRequestedCount += 1;
+    });
+    await Promise.resolve();
+    assert.ok(
+        registeredChannels.has("stratomicon://window-close-requested"),
+        "Tauri adapter must subscribe to stratomicon://window-close-requested"
+    );
+    registeredChannels.get("stratomicon://window-close-requested")({});
+    assert.equal(closeRequestedCount, 1);
+    unsubscribeClose();
+    assert.equal(registeredChannels.has("stratomicon://window-close-requested"), false);
+
+    const observedKeepalive = [];
+    const keepaliveHttp = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(_url, init = {}) {
+            observedKeepalive.push(Boolean(init.keepalive));
+            return { ok: true, async json() { return { saved: true }; } };
+        },
+    });
+    const httpCloseUnsub = keepaliveHttp.subscribeWindowCloseRequested(() => {});
+    assert.equal(typeof httpCloseUnsub, "function");
+    httpCloseUnsub();
+    await keepaliveHttp.saveWorkspaceStateBatch(
+        { expectedVaultEpoch: 1, shell: { data: { small: true }, version: 1 } },
+        { keepalive: true }
+    );
+    await keepaliveHttp.saveWorkspaceStateBatch(
+        {
+            expectedVaultEpoch: 1,
+            shell: { data: { large: "x".repeat(65_000) }, version: 1 },
+        },
+        { keepalive: true }
+    );
+    assert.deepEqual(
+        observedKeepalive,
+        [true, false],
+        "HTTP transport must pass keepalive for unload payloads <= 60 KiB and omit it for oversized payloads"
+    );
 });

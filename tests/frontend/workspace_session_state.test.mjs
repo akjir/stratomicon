@@ -18,9 +18,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp as mountShellApp } from "../../frontend/app.js";
+import { createShellSessionStateController } from "../../frontend/shell_session_state.js";
 import * as appBasePluginModule from "../../plugins/core/app-base/ui/app-base.js";
+import {
+    createTabWorkspace,
+    navigateTabHistory,
+    openEntityInWorkspace,
+    openVaultFileInWorkspace,
+} from "../../plugins/core/app-base/ui/workspace_model.js";
 import { reconcileAppBaseWorkspaceState } from "../../plugins/core/app-base/ui/workspace_session_state.js";
 import * as appLogPluginModule from "../../plugins/core/app-log/ui/app-log.js";
+import { createLogViewerController } from "../../plugins/core/app-log/ui/log_viewer.js";
 import {
     CORE_DESIGN_ENTITY_ID,
     TASK_TEMPLATE_ENTITY_ID,
@@ -1102,4 +1110,1049 @@ test("compact Android viewport preserves desktop widths without overwriting and 
         { split: true },
         "bare skeleton mode must never clobber saved plugin state"
     );
+});
+
+test("late app-base activation against an open vault restores saved tabs instead of wiping state", async () => {
+    const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: false });
+    transport.vaults.get("/tmp/vault-a").state = {
+        plugins: {
+            "app-base": {
+                data: {
+                    collapsedFolders: [],
+                    explorer: { filterDirective: "all", searchQuery: "" },
+                    focusedPaneId: "left",
+                    panes: {
+                        left: {
+                            activeTabIndex: 1,
+                            tabs: [
+                                {
+                                    editMode: false,
+                                    entityId: WELCOME_ENTITY_ID,
+                                    history: [WELCOME_ENTITY_ID],
+                                    historyIndex: 0,
+                                    kind: "entity",
+                                    rawMode: false,
+                                    scrollTop: 0,
+                                    vaultFilePath: null,
+                                },
+                                {
+                                    editMode: false,
+                                    entityId: CORE_DESIGN_ENTITY_ID,
+                                    history: [CORE_DESIGN_ENTITY_ID],
+                                    historyIndex: 0,
+                                    kind: "entity",
+                                    rawMode: false,
+                                    scrollTop: 180,
+                                    vaultFilePath: null,
+                                },
+                            ],
+                        },
+                        right: { activeTabIndex: 0, tabs: [] },
+                    },
+                    rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
+                    split: false,
+                    splitRatio: 0.5,
+                },
+                updatedUtc: "2026-12-21T00:00:00Z",
+                version: 1,
+            },
+        },
+        shell: {
+            data: {
+                activeSideViews: {},
+                activeViewportId: "nom-workspace",
+                activeViewportPluginId: "app-base",
+                panelWidths: { left: 260, right: 280 },
+            },
+            updatedUtc: "2026-12-21T00:00:00Z",
+            version: 1,
+        },
+    };
+
+    // Simulate reload of app-base while vault-a is already open by bumping packageSha256 via core:plugins:changed.
+    let appBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let eventHandler = null;
+    const baseListPlugins = transport.listPlugins.bind(transport);
+    transport.listPlugins = async () => {
+        const list = await baseListPlugins();
+        return list.map((plugin) =>
+            plugin.id === "app-base" ? { ...plugin, packageSha256: appBaseSha } : plugin
+        );
+    };
+    transport.subscribeEvents = (handler) => {
+        eventHandler = handler;
+        return () => {
+            eventHandler = null;
+        };
+    };
+
+    const session = mountFullSession(transport, {}, {
+        importPluginModule: async (url) => {
+            if (url.startsWith("mock-plugin://app-base/ui/app-base.js")) {
+                return appBasePluginModule;
+            }
+            if (url.startsWith("mock-plugin://app-log/ui/app-log.js")) {
+                return appLogPluginModule;
+            }
+            return null;
+        },
+    });
+    try {
+        await session.app.ready;
+        await flushMicrotasks();
+
+        // Trigger late reactivation of app-base while vault is already open (activatingVault === false).
+        appBaseSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert.ok(eventHandler, "core event listener must be subscribed");
+        eventHandler({
+            event: { type: "plugins_changed" },
+            seq: 10,
+            source: "api",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await flushMicrotasks();
+
+        assert.ok(
+            transport.vaults.get("/tmp/vault-a").state.plugins["app-base"],
+            "late app-base activation must not delete its own saved state on disk"
+        );
+        const restoredTabs = session.doc
+            .getElementById("tab-strip")
+            .querySelectorAll(".workspace-tab");
+        assert.equal(restoredTabs.length, 2, "both saved tabs must survive late reactivation");
+    } finally {
+        session.app.dispose();
+    }
+});
+
+test("batch save failure isolates bad plugin so Shell and healthy sibling persist without poisoning cache", async () => {
+    const savedShellEntries = [];
+    const savedPluginEntries = new Map();
+    const loggedWarnings = [];
+    const state = {
+        activeLeftViewsByPlugin: new Map(),
+        activeRightViewsByPlugin: new Map(),
+        activeVaultEpoch: 2,
+        activeViewportId: "nom-workspace",
+        loadedPlugins: new Map([
+            ["app-base", {}],
+            ["bad-ext", {}],
+        ]),
+        pluginDescriptors: new Map([
+            ["app-base", { active: true, id: "app-base", origin: "core" }],
+            ["bad-ext", { active: true, id: "bad-ext", origin: "external" }],
+        ]),
+        restoreWorkspaceState: true,
+        transport: {
+            async getWorkspaceState() {
+                return {
+                    enabled: true,
+                    plugins: Object.create(null),
+                    shell: null,
+                    vaultEpoch: 2,
+                    vaultId: "vAuLtA0001",
+                };
+            },
+            async logEvent(level, subsystem, event, fields) {
+                loggedWarnings.push({ event, fields, level, subsystem });
+                return { recorded: true };
+            },
+            async pluginLogEvent(pluginId, level, event, fields) {
+                loggedWarnings.push({ event, fields, level, pluginId });
+                return { recorded: true };
+            },
+            async pluginSaveWorkspaceState(pluginId, version, data) {
+                if (pluginId === "bad-ext") {
+                    const error = new Error("Payload exceeds 64 KiB quota");
+                    error.code = "workspace_state_too_large";
+                    throw error;
+                }
+                savedPluginEntries.set(pluginId, { data, version });
+                return { saved: true };
+            },
+            async saveShellWorkspaceState(version, data) {
+                savedShellEntries.push({ data, version });
+                return { saved: true };
+            },
+            async saveWorkspaceStateBatch() {
+                const error = new Error("Batch rejected due to bad-ext");
+                error.code = "workspace_state_too_large";
+                throw error;
+            },
+        },
+        vaultSnapshot: { vaultPath: "/tmp/vault-a" },
+    };
+
+    const controller = createShellSessionStateController({
+        activateDefaultViewport: () => true,
+        activateViewport: () => true,
+        debounceMs: 0,
+        emit() {},
+        findViewport: () => ({ id: "nom-workspace", pluginId: "app-base" }),
+        isCompactViewport: () => false,
+        panelResizeController: {
+            clampToContainer() {},
+            getPanelWidth: (side) => (side === "left" ? 310 : 290),
+            resetPanelWidths() {},
+            setPanelWidth: (_side, width) => width,
+        },
+        settingsController: { setRestoreWorkspaceState() {} },
+        state,
+        syncActivePluginSurfaces() {},
+    });
+
+    await controller.prepareForOpenVault();
+    await controller.restoreAllPendingPlugins();
+
+    const baseApi = controller.createPluginStateApi(
+        { id: "app-base", origin: "core" },
+        new Set(),
+        () => true
+    );
+    const badApi = controller.createPluginStateApi(
+        { id: "bad-ext", origin: "external" },
+        new Set(),
+        () => true
+    );
+    baseApi.registerProvider({
+        capture: () => ({ ok: "healthy" }),
+        restore: () => true,
+        version: 1,
+    });
+    badApi.registerProvider({
+        capture: () => ({ huge: "oversized" }),
+        restore: () => true,
+        version: 1,
+    });
+
+    controller.markShellDirty();
+    baseApi.markDirty();
+    badApi.markDirty();
+    const flushed = await controller.flush({ immediate: true });
+
+    assert.equal(flushed, true, "healthy entries must persist despite bad-ext failure");
+    assert.equal(savedShellEntries.length, 1, "Shell state must persist via isolated fallback");
+    assert.deepEqual(savedPluginEntries.get("app-base")?.data, { ok: "healthy" });
+    assert.equal(savedPluginEntries.has("bad-ext"), false);
+    assert.deepEqual((await baseApi.load())?.data, { ok: "healthy" });
+    assert.equal(
+        await badApi.load(),
+        null,
+        "failed plugin payload must not pollute cachedSnapshot"
+    );
+    assert.ok(
+        loggedWarnings.some(
+            (entry) => entry.pluginId === "bad-ext" && entry.event === "plugin.session_state.save_failed"
+        ),
+        "bad-ext failure must record a plugin-attributed warning"
+    );
+    controller.dispose();
+});
+
+test("debounced flush and dispose preserve queued dirty mutations while an earlier flush is in flight", async () => {
+    /** @type {Array<{ batch: any, resolve: (value: { saved: boolean }) => void }>} */
+    const pendingWrites = [];
+    const committedValues = [];
+    let counter = 1;
+
+    const state = {
+        activeLeftViewsByPlugin: new Map(),
+        activeRightViewsByPlugin: new Map(),
+        activeVaultEpoch: 1,
+        activeViewportId: "nom-workspace",
+        loadedPlugins: new Map([["app-base", {}]]),
+        pluginDescriptors: new Map([
+            ["app-base", { active: true, id: "app-base", origin: "core" }],
+        ]),
+        restoreWorkspaceState: true,
+        transport: {
+            async getWorkspaceState() {
+                return {
+                    enabled: true,
+                    plugins: Object.create(null),
+                    shell: null,
+                    vaultEpoch: 1,
+                    vaultId: "vAuLtA0001",
+                };
+            },
+            saveWorkspaceStateBatch(batch) {
+                return new Promise((resolve) => {
+                    pendingWrites.push({
+                        batch,
+                        resolve: (result) => {
+                            committedValues.push(batch.plugins?.["app-base"]?.data?.counter ?? null);
+                            resolve(result);
+                        },
+                    });
+                });
+            },
+        },
+        vaultSnapshot: { vaultPath: "/tmp/vault-a" },
+    };
+
+    const controller = createShellSessionStateController({
+        activateDefaultViewport: () => true,
+        activateViewport: () => true,
+        debounceMs: 5,
+        emit() {},
+        findViewport: () => ({ id: "nom-workspace", pluginId: "app-base" }),
+        isCompactViewport: () => false,
+        panelResizeController: {
+            clampToContainer() {},
+            getPanelWidth: () => 260,
+            resetPanelWidths() {},
+            setPanelWidth: (_side, width) => width,
+        },
+        settingsController: { setRestoreWorkspaceState() {} },
+        state,
+        syncActivePluginSurfaces() {},
+    });
+
+    await controller.prepareForOpenVault();
+    await controller.restoreAllPendingPlugins();
+
+    const api = controller.createPluginStateApi(
+        { id: "app-base", origin: "core" },
+        new Set(),
+        () => true
+    );
+    api.registerProvider({
+        capture: () => ({ counter }),
+        restore: () => true,
+        version: 1,
+    });
+
+    // Start Flush 1 (in flight).
+    api.markDirty();
+    const firstFlush = controller.flush();
+    assert.equal(pendingWrites.length, 1);
+
+    // Mutate state and trigger a debounced flush while Flush 1 is still in flight.
+    counter = 2;
+    api.markDirty();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(pendingWrites.length, 1, "follow-up write must wait for in-flight flush");
+
+    // Resolve Flush 1 -> queued debounced flush MUST automatically run and persist counter=2.
+    pendingWrites.shift().resolve({ saved: true });
+    await firstFlush;
+    await flushMicrotasks();
+    assert.equal(pendingWrites.length, 1, "queued debounced mutation must start follow-up flush");
+
+    // While Flush 2 is still in flight, mutate to counter=3 and call dispose(), then clear transport.
+    counter = 3;
+    api.markDirty();
+    controller.dispose();
+    state.transport = null;
+
+    // Resolve Flush 2 -> dispose() final batch MUST still run and persist counter=3.
+    pendingWrites.shift().resolve({ saved: true });
+    await flushMicrotasks();
+    assert.equal(pendingWrites.length, 1, "dispose() must persist final dirty batch after in-flight flush");
+    pendingWrites.shift().resolve({ saved: true });
+    await flushMicrotasks();
+
+    assert.deepEqual(committedValues, [1, 2, 3]);
+});
+
+test("native window close request flushes dirty state before closing and beforeunload sends keepalive", async () => {
+    const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: false });
+    let closeRequestedHandler = null;
+    let closeWindowCalls = 0;
+    const batchCalls = [];
+    const originalBatch = transport.saveWorkspaceStateBatch.bind(transport);
+    transport.saveWorkspaceStateBatch = async (batch, requestOptions) => {
+        batchCalls.push({ batch, keepalive: Boolean(requestOptions?.keepalive) });
+        return originalBatch(batch, requestOptions);
+    };
+    transport.subscribeWindowCloseRequested = (handler) => {
+        closeRequestedHandler = handler;
+        return () => {
+            closeRequestedHandler = null;
+        };
+    };
+    transport.closeWindow = async () => {
+        closeWindowCalls += 1;
+        return null;
+    };
+
+    const listeners = new Map();
+    const globalObject = {
+        ...createDesktopGlobal(1400),
+        addEventListener(name, handler) {
+            if (!listeners.has(name)) {
+                listeners.set(name, new Set());
+            }
+            listeners.get(name).add(handler);
+        },
+        removeEventListener(name, handler) {
+            listeners.get(name)?.delete(handler);
+        },
+    };
+    const session = mountFullSession(transport, {}, { globalObject, sessionStateDebounceMs: 5000 });
+    try {
+        await session.app.ready;
+        await flushMicrotasks();
+
+        // Trigger a debounced mutation (5000 ms timer) and immediately send native close request.
+        session.doc
+            .querySelector(`[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`)
+            .dispatchEvent({ ctrlKey: true, type: "click" });
+        await flushMicrotasks();
+        assert.ok(closeRequestedHandler, "shell host must subscribe to native close requests");
+        closeRequestedHandler();
+        await flushMicrotasks();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        assert.equal(closeWindowCalls, 1, "shell must confirm window close after flushing");
+        assert.ok(batchCalls.length >= 1, "pending debounced state must flush before native close");
+
+        // Trigger another mutation and fire beforeunload -> must forward keepalive: true.
+        session.doc
+            .querySelector(`[data-entity-id="${TASK_TEMPLATE_ENTITY_ID}"]`)
+            .dispatchEvent({ ctrlKey: true, type: "click" });
+        await flushMicrotasks();
+        for (const handler of listeners.get("beforeunload") ?? []) {
+            handler();
+        }
+        await flushMicrotasks();
+        assert.ok(
+            batchCalls.some((entry) => entry.keepalive === true),
+            "beforeunload flush must forward keepalive: true"
+        );
+    } finally {
+        session.app.dispose();
+    }
+});
+
+test("restoring an external_open file tab displays fallback without launching external OS process", async () => {
+    const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: false });
+    let externalOpenCalls = 0;
+    const vaultBase = transport.vaults.get("/tmp/vault-a").base;
+    const originalListVaultFiles = vaultBase.listVaultFiles.bind(vaultBase);
+    vaultBase.listVaultFiles = async () => [
+        ...(await originalListVaultFiles()),
+        {
+            fileName: "report.bin",
+            isNom: false,
+            relativePath: "files/report.bin",
+            sizeBytes: 128,
+        },
+    ];
+    const originalOpenVaultFile = vaultBase.openVaultFile.bind(vaultBase);
+    vaultBase.openVaultFile = async (relativePath) => {
+        if (relativePath === "files/report.bin") {
+            return {
+                detectedType: "Binary data",
+                extension: "bin",
+                fileName: "report.bin",
+                folderPath: "files",
+                kind: "external_open",
+                relativePath: "files/report.bin",
+                sizeBytes: 128,
+            };
+        }
+        return originalOpenVaultFile(relativePath);
+    };
+    transport.openFileExternally = async () => {
+        externalOpenCalls += 1;
+        return null;
+    };
+    transport.vaults.get("/tmp/vault-a").state = {
+        plugins: {
+            "app-base": {
+                data: {
+                    collapsedFolders: [],
+                    explorer: { filterDirective: "all", searchQuery: "" },
+                    focusedPaneId: "left",
+                    panes: {
+                        left: {
+                            activeTabIndex: 0,
+                            tabs: [
+                                {
+                                    editMode: false,
+                                    entityId: null,
+                                    history: [],
+                                    historyIndex: -1,
+                                    kind: "vault_file",
+                                    rawMode: false,
+                                    scrollTop: 0,
+                                    vaultFilePath: "files/report.bin",
+                                },
+                            ],
+                        },
+                        right: { activeTabIndex: 0, tabs: [] },
+                    },
+                    rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
+                    split: false,
+                    splitRatio: 0.5,
+                },
+                updatedUtc: "2026-12-21T00:00:00Z",
+                version: 1,
+            },
+        },
+        shell: {
+            data: {
+                activeSideViews: {},
+                activeViewportId: "nom-workspace",
+                activeViewportPluginId: "app-base",
+                panelWidths: { left: 260, right: 280 },
+            },
+            updatedUtc: "2026-12-21T00:00:00Z",
+            version: 1,
+        },
+    };
+
+    const session = mountFullSession(transport);
+    try {
+        await session.app.ready;
+        await flushMicrotasks();
+        assert.equal(
+            externalOpenCalls,
+            0,
+            "automatic session restore must never launch an external OS application"
+        );
+        assert.equal(
+            session.doc.getElementById("binary-fallback-pane")?.hidden,
+            false,
+            "restored external_open tab must display inspectable fallback view"
+        );
+    } finally {
+        session.app.dispose();
+    }
+});
+
+test("inactive restored tab applies saved scrollTop on activation and same-tab navigation resets scrollTop", async () => {
+    // Pure model verification: navigating existing tab resets scrollTop to 0.
+    const model = createTabWorkspace();
+    openEntityInWorkspace(model, WELCOME_ENTITY_ID);
+    model.panes.left.tabs[0].scrollTop = 420;
+    openEntityInWorkspace(model, CORE_DESIGN_ENTITY_ID);
+    assert.equal(model.panes.left.tabs[0].scrollTop, 0, "navigating entity must reset scrollTop");
+    model.panes.left.tabs[0].scrollTop = 310;
+    navigateTabHistory(model, -1);
+    assert.equal(model.panes.left.tabs[0].scrollTop, 0, "history navigation must reset scrollTop");
+    model.panes.left.tabs[0].scrollTop = 190;
+    openVaultFileInWorkspace(model, "notes/readme.txt");
+    assert.equal(model.panes.left.tabs[0].scrollTop, 0, "opening vault file must reset scrollTop");
+
+    // End-to-end tab switch applies restored scrollTop for previously inactive tab.
+    const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: false });
+    transport.vaults.get("/tmp/vault-a").state = {
+        plugins: {
+            "app-base": {
+                data: {
+                    collapsedFolders: [],
+                    explorer: { filterDirective: "all", searchQuery: "" },
+                    focusedPaneId: "left",
+                    panes: {
+                        left: {
+                            activeTabIndex: 0,
+                            tabs: [
+                                {
+                                    editMode: false,
+                                    entityId: WELCOME_ENTITY_ID,
+                                    history: [WELCOME_ENTITY_ID],
+                                    historyIndex: 0,
+                                    kind: "entity",
+                                    rawMode: false,
+                                    scrollTop: 95,
+                                    vaultFilePath: null,
+                                },
+                                {
+                                    editMode: false,
+                                    entityId: CORE_DESIGN_ENTITY_ID,
+                                    history: [CORE_DESIGN_ENTITY_ID],
+                                    historyIndex: 0,
+                                    kind: "entity",
+                                    rawMode: false,
+                                    scrollTop: 540,
+                                    vaultFilePath: null,
+                                },
+                            ],
+                        },
+                        right: { activeTabIndex: 0, tabs: [] },
+                    },
+                    rightPanelFilters: { backlinks: "", outgoing: "", outline: "" },
+                    split: false,
+                    splitRatio: 0.5,
+                },
+                updatedUtc: "2026-12-21T00:00:00Z",
+                version: 1,
+            },
+        },
+        shell: {
+            data: {
+                activeSideViews: {},
+                activeViewportId: "nom-workspace",
+                activeViewportPluginId: "app-base",
+                panelWidths: { left: 260, right: 280 },
+            },
+            updatedUtc: "2026-12-21T00:00:00Z",
+            version: 1,
+        },
+    };
+
+    const session = mountFullSession(transport);
+    try {
+        await session.app.ready;
+        await flushMicrotasks();
+
+        const scrollContainer = session.doc.querySelector(".workspace-scroll");
+        assert.equal(scrollContainer.scrollTop, 95);
+
+        // Click the second (previously inactive) restored tab -> must apply its saved scrollTop=540.
+        const tabs = session.doc.getElementById("tab-strip").querySelectorAll(".workspace-tab");
+        assert.equal(tabs.length, 2);
+        tabs[1].dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            scrollContainer.scrollTop,
+            540,
+            "activating an inactive restored tab must apply its persisted scrollTop"
+        );
+    } finally {
+        session.app.dispose();
+    }
+});
+
+test("reset saved state resets active providers, side views, widths, and active viewport without re-persisting", async () => {
+    const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: true });
+    let customResetCount = 0;
+    const extraPlugin = {
+        active: true,
+        enabled: true,
+        id: "ext-custom",
+        name: "Custom",
+        origin: "external",
+        permissions: [],
+        required: false,
+        riskLevel: "medium",
+        status: "active",
+        ui: { entry: "ui/entry.js", styles: null, tagName: null },
+        uiSlots: [{ id: "custom-vp", order: 50, region: "viewport", title: "Custom" }],
+        version: "0.1.0",
+        wasmMode: "none",
+    };
+    transport.setExtraPlugins([extraPlugin]);
+    transport.vaults.get("/tmp/vault-a").state = {
+        plugins: {
+            "ext-custom": { data: { page: 7 }, updatedUtc: "2026-12-21T00:00:00Z", version: 1 },
+        },
+        shell: {
+            data: {
+                activeSideViews: { "app-base": { left: "search", right: "outline" } },
+                activeViewportId: "custom-vp",
+                activeViewportPluginId: "ext-custom",
+                panelWidths: { left: 360, right: 340 },
+            },
+            updatedUtc: "2026-12-21T00:00:00Z",
+            version: 1,
+        },
+    };
+
+    const extraModules = {
+        "mock-plugin://ext-custom/ui/entry.js": {
+            activate(context) {
+                const unregVp = context.shell.registerViewport({
+                    id: "custom-vp",
+                    mount({ container }) {
+                        const node = context.documentObject.createElement("div");
+                        node.id = "custom-vp-root";
+                        container.replaceChildren(node);
+                        return () => {};
+                    },
+                    title: "Custom",
+                });
+                const unregState = context.state.registerProvider({
+                    capture: () => ({ page: 7 }),
+                    resetToDefault() {
+                        customResetCount += 1;
+                    },
+                    restore: () => true,
+                    version: 1,
+                });
+                return {
+                    dispose() {
+                        unregState();
+                        unregVp();
+                    },
+                };
+            },
+        },
+    };
+
+    const session = mountFullSession(transport, extraModules);
+    try {
+        await session.app.ready;
+        await flushMicrotasks();
+
+        assert.ok(session.doc.getElementById("custom-vp-root"), "saved custom viewport should mount");
+        session.doc
+            .getElementById("settings-reset-workspace-state-button")
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        assert.equal(customResetCount, 1, "reset saved state must invoke provider.resetToDefault()");
+        assert.equal(
+            session.doc.getElementById("custom-vp-root"),
+            null,
+            "reset saved state must switch back to default Core viewport"
+        );
+        assert.equal(
+            session.doc.getElementById("app-shell").style.getPropertyValue("--left-panel-width"),
+            "260px"
+        );
+        assert.equal(
+            transport.vaults.get("/tmp/vault-a").state.shell,
+            null,
+            "reset saved state must not immediately re-persist cleared shell state"
+        );
+    } finally {
+        session.app.dispose();
+    }
+});
+
+test("shell restores plugin providers and awaits app-log vault:opened before activating saved viewport", async () => {
+    const order = [];
+    const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: true });
+    const extraPlugin = {
+        active: true,
+        enabled: true,
+        id: "ext-ordered",
+        name: "Ordered",
+        origin: "external",
+        permissions: [],
+        required: false,
+        riskLevel: "medium",
+        status: "active",
+        ui: { entry: "ui/entry.js", styles: null, tagName: null },
+        uiSlots: [{ id: "ordered-vp", order: 60, region: "viewport", title: "Ordered" }],
+        version: "0.1.0",
+        wasmMode: "none",
+    };
+    transport.setExtraPlugins([extraPlugin]);
+    transport.vaults.get("/tmp/vault-a").state = {
+        plugins: {
+            "ext-ordered": { data: { ready: true }, updatedUtc: "2026-12-21T00:00:00Z", version: 1 },
+        },
+        shell: {
+            data: {
+                activeSideViews: {},
+                activeViewportId: "ordered-vp",
+                activeViewportPluginId: "ext-ordered",
+                panelWidths: { left: 260, right: 280 },
+            },
+            updatedUtc: "2026-12-21T00:00:00Z",
+            version: 1,
+        },
+    };
+
+    const extraModules = {
+        "mock-plugin://ext-ordered/ui/entry.js": {
+            activate(context) {
+                const unregVp = context.shell.registerViewport({
+                    id: "ordered-vp",
+                    mount({ container }) {
+                        order.push("viewport:mount");
+                        const node = context.documentObject.createElement("div");
+                        node.id = "ordered-vp-node";
+                        container.replaceChildren(node);
+                        return () => {};
+                    },
+                    title: "Ordered",
+                });
+                const unregState = context.state.registerProvider({
+                    capture: () => ({ ready: true }),
+                    restore() {
+                        order.push("provider:restore");
+                        return true;
+                    },
+                    version: 1,
+                });
+                return {
+                    dispose() {
+                        unregState();
+                        unregVp();
+                    },
+                };
+            },
+        },
+    };
+
+    const session = mountFullSession(transport, extraModules);
+    try {
+        await session.app.ready;
+        await flushMicrotasks();
+        assert.deepEqual(
+            order,
+            ["provider:restore", "viewport:mount"],
+            "plugin provider restore must complete before activating saved viewport"
+        );
+    } finally {
+        session.app.dispose();
+    }
+
+    // Also verify app-log vault:opened config refresh is awaited before canRestore evaluates on vault open.
+    const logTransport = createMultiVaultWorkspaceTransport({ loggingEnabled: true });
+    let readCount = 0;
+    const origPluginGetConfig = logTransport.pluginGetConfig.bind(logTransport);
+    logTransport.pluginGetConfig = async (pluginId, scope, key) => {
+        if (scope?.kind === "module" && scope.name === "logging") {
+            readCount += 1;
+            // First read during plugin activate sees enabled=true; second read during vault:opened sees enabled=false!
+            const enabledNow = readCount === 1;
+            return key ? (key === "enabled" ? enabledNow : "debug") : { enabled: enabledNow, include_plugins: true, level: "debug" };
+        }
+        return origPluginGetConfig(pluginId, scope, key);
+    };
+    logTransport.vaults.get("/tmp/vault-a").state = {
+        plugins: {},
+        shell: {
+            data: {
+                activeSideViews: {},
+                activeViewportId: "app-log:log-viewer",
+                activeViewportPluginId: "app-log",
+                panelWidths: { left: 260, right: 280 },
+            },
+            updatedUtc: "2026-12-21T00:00:00Z",
+            version: 1,
+        },
+    };
+
+    const logSession = mountFullSession(logTransport);
+    try {
+        await logSession.app.ready;
+        await flushMicrotasks();
+        assert.equal(
+            logSession.doc.getElementById("log-viewer-console"),
+            null,
+            "awaited app-log vault:opened reload must disable canRestore and fall back to default viewport"
+        );
+    } finally {
+        logSession.app.dispose();
+    }
+});
+
+test("re-enabling restore_workspace_state re-initializes null-prototype cache, deduplicates events, and captures on external toggle", async () => {
+    const emittedEvents = [];
+    const transport = createMultiVaultWorkspaceTransport({ loggingEnabled: false });
+    let coreEventListener = null;
+    transport.subscribeEvents = (handler) => {
+        coreEventListener = handler;
+        return () => {
+            coreEventListener = null;
+        };
+    };
+
+    let capturedApi = null;
+    const extraPlugin = {
+        active: true,
+        enabled: true,
+        id: "ext-cache",
+        name: "Cache test",
+        origin: "external",
+        permissions: [],
+        required: false,
+        riskLevel: "medium",
+        status: "active",
+        ui: { entry: "ui/entry.js", styles: null, tagName: null },
+        uiSlots: [],
+        version: "0.1.0",
+        wasmMode: "none",
+    };
+    transport.setExtraPlugins([extraPlugin]);
+    const extraModules = {
+        "mock-plugin://ext-cache/ui/entry.js": {
+            activate(context) {
+                capturedApi = context.state;
+                const unsub = context.shell.on("session-state:changed", (payload) => {
+                    emittedEvents.push(Boolean(payload?.enabled));
+                });
+                const unreg = context.state.registerProvider({
+                    capture: () => ({ step: "captured" }),
+                    restore: () => true,
+                    version: 1,
+                });
+                return {
+                    dispose() {
+                        unreg();
+                        unsub();
+                    },
+                };
+            },
+        },
+    };
+
+    const session = mountFullSession(transport, extraModules);
+    try {
+        await session.app.ready;
+        await flushMicrotasks();
+
+        const toggle = session.doc.getElementById("settings-restore-workspace-state-checkbox");
+        // Disable via Settings UI, then echo core:config:changed -> event emitted once.
+        toggle.checked = false;
+        toggle.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        coreEventListener?.({
+            event: { keys: ["restore_workspace_state"], scope: { kind: "module", name: "app" }, type: "config_changed" },
+            seq: 20,
+            source: "ui",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+
+        // Re-enable externally via core:config:changed -> must capture & flush AND re-initialize cache.
+        transport.vaults.get("/tmp/vault-a").restoreEnabled = true;
+        coreEventListener?.({
+            event: { keys: ["restore_workspace_state"], scope: { kind: "module", name: "app" }, type: "config_changed" },
+            seq: 21,
+            source: "api",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        assert.deepEqual(emittedEvents, [false, true], "session-state:changed must deduplicate identical states");
+        assert.deepEqual(
+            transport.vaults.get("/tmp/vault-a").state.plugins["ext-cache"]?.data,
+            { step: "captured" },
+            "external config re-enable must immediately capture and flush state"
+        );
+
+        // Verify cache hits after re-enable and null-prototype safety blocks Object.prototype lookups.
+        let directLoadCalls = 0;
+        transport.pluginGetWorkspaceState = async () => {
+            directLoadCalls += 1;
+            return null;
+        };
+        const loaded = await capturedApi.load();
+        assert.deepEqual(loaded?.data, { step: "captured" });
+        assert.equal(
+            directLoadCalls,
+            0,
+            "context.state.load() must read re-initialized cachedSnapshot instead of bypassing cache"
+        );
+
+        await capturedApi.save({ updated: true });
+        const afterSave = await capturedApi.load();
+        assert.deepEqual(afterSave?.data, { updated: true });
+        assert.equal(directLoadCalls, 0);
+
+        const protoProbeApi = createShellSessionStateController({
+            activateDefaultViewport: () => true,
+            activateViewport: () => true,
+            emit() {},
+            findViewport: () => null,
+            isCompactViewport: () => false,
+            panelResizeController: {
+                clampToContainer() {},
+                getPanelWidth: () => 260,
+                resetPanelWidths() {},
+                setPanelWidth: (_s, w) => w,
+            },
+            settingsController: { setRestoreWorkspaceState() {} },
+            state: {
+                activeLeftViewsByPlugin: new Map(),
+                activeRightViewsByPlugin: new Map(),
+                activeVaultEpoch: 1,
+                activeViewportId: null,
+                loadedPlugins: new Map(),
+                pluginDescriptors: new Map(),
+                restoreWorkspaceState: true,
+                transport: {
+                    async getWorkspaceState() {
+                        return {
+                            enabled: true,
+                            plugins: Object.create(null),
+                            shell: null,
+                            vaultEpoch: 1,
+                            vaultId: "vAuLtA0001",
+                        };
+                    },
+                    async pluginSaveWorkspaceState() {
+                        return { saved: true };
+                    },
+                },
+                vaultSnapshot: { vaultPath: "/tmp/vault-a" },
+            },
+            syncActivePluginSurfaces() {},
+        });
+        await protoProbeApi.prepareForOpenVault();
+        const regularPluginApi = protoProbeApi.createPluginStateApi(
+            { id: "sample", origin: "external" },
+            new Set(),
+            () => true
+        );
+        await regularPluginApi.save({ ok: true });
+        const toStringApi = protoProbeApi.createPluginStateApi(
+            { id: "toString", origin: "external" },
+            new Set(),
+            () => true
+        );
+        assert.equal(
+            await toStringApi.load(),
+            null,
+            "null-prototype plugin cache must never resolve Object.prototype properties after writes"
+        );
+        protoProbeApi.dispose();
+    } finally {
+        session.app.dispose();
+    }
+});
+
+test("app-log plugin filter checks known-plugin set containment rather than size equality", () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const container = doc.createElement("div");
+    const snapshot = {
+        activeFileName: "stratomicon.log",
+        activeFilePath: null,
+        enabled: true,
+        errorCount: 0,
+        headerSummary: "Logs ready",
+        includePlugins: true,
+        lines: [
+            { isHeader: false, level: "info", sourceLabel: "PLUGIN:app-base", text: "[info][PLUGIN:app-base] Base message" },
+            { isHeader: false, level: "info", sourceLabel: "PLUGIN:app-log", text: "[info][PLUGIN:app-log] Log message" },
+        ],
+        pluginSources: ["app-base", "app-log"],
+        revision: 1,
+        totalEntries: 2,
+        warningCount: 0,
+    };
+    const viewer = createLogViewerController({
+        documentObject: doc,
+        getSnapshot: () => snapshot,
+        globalObject: createDesktopGlobal(1400),
+        onClearLogs() {},
+        onMounted() {},
+        onRefresh() {},
+        onUnmounted() {},
+        shell: { createIcon: () => doc.createElement("span"), setStatus() {} },
+    });
+    viewer.registerPluginIds(["app-base", "app-log"]);
+    // Restored selection has size 2 (same as knownPluginIds.size), but includes an uninstalled plugin instead of app-log.
+    assert.equal(
+        viewer.applyFilterState({
+            data: {
+                autoFollow: true,
+                minimumLevel: "debug",
+                searchText: "",
+                selectedPlugins: ["app-base", "removed-ext"],
+                selectedSubsystems: ["core", "nom", "index", "sync", "mcp", "plugin", "transport", "ui"],
+            },
+            version: 1,
+        }),
+        true
+    );
+    const unmount = viewer.mount(container);
+    const renderedRows = container.querySelectorAll(".log-line-row").map((node) => node.textContent);
+    assert.deepEqual(
+        renderedRows,
+        ["[info][PLUGIN:app-base] Base message"],
+        "deselected active plugin app-log must stay filtered out even when an uninstalled plugin ID inflates selectedPlugins.size"
+    );
+    unmount();
 });
