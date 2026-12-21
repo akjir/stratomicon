@@ -524,3 +524,80 @@ test("mountPluginHostView scopes file-handler Web Component transport to its own
     assert.equal(doc.head.querySelector('[data-plugin-style="limited-viewer"]'), null);
     failedHost.dispose();
 });
+
+test("createScopedPluginTransport pins pluginId on workspace state methods and blocks host-only state routes", async () => {
+    const observedCalls = [];
+    const baseTransport = {
+        kind: "tauri",
+        async clearWorkspaceState() {
+            return { saved: true };
+        },
+        async getWorkspaceState() {
+            return { enabled: true, plugins: {}, shell: null, vaultEpoch: 1, vaultId: "v1" };
+        },
+        async pluginClearWorkspaceState(pluginId, epoch) {
+            observedCalls.push({ command: "clear", epoch, pluginId });
+            return { saved: true };
+        },
+        async pluginGetWorkspaceState(pluginId) {
+            observedCalls.push({ command: "get", pluginId });
+            return { data: { own: true }, updatedUtc: null, version: 1 };
+        },
+        async pluginSaveWorkspaceState(pluginId, version, data, epoch) {
+            observedCalls.push({ command: "save", data, epoch, pluginId, version });
+            return { saved: true };
+        },
+        resolvePluginAssetUrl(pluginId, assetPath) {
+            return `mock://${pluginId}/${assetPath}`;
+        },
+        async saveShellWorkspaceState() {
+            return { saved: true };
+        },
+        async saveWorkspaceStateBatch() {
+            return { saved: true };
+        },
+    };
+
+    const scoped = createScopedPluginTransport(baseTransport, {
+        id: "ext-alpha",
+        origin: "external",
+        permissions: [],
+    });
+
+    assert.equal(scoped.getWorkspaceState, undefined);
+    assert.equal(scoped.saveShellWorkspaceState, undefined);
+    assert.equal(scoped.saveWorkspaceStateBatch, undefined);
+    assert.equal(scoped.clearWorkspaceState, undefined);
+
+    // Passing a spoofed pluginId ("app-base") must always be pinned to the verified pluginId ("ext-alpha").
+    assert.deepEqual(await scoped.pluginGetWorkspaceState("app-base"), {
+        data: { own: true },
+        updatedUtc: null,
+        version: 1,
+    });
+    assert.deepEqual(await scoped.pluginSaveWorkspaceState("app-base", 1, { count: 2 }, 1), {
+        saved: true,
+    });
+    assert.deepEqual(await scoped.pluginClearWorkspaceState("app-base", 1), { saved: true });
+    assert.deepEqual(await scoped.call("plugin_get_workspace_state", { pluginId: "app-base" }), {
+        data: { own: true },
+        updatedUtc: null,
+        version: 1,
+    });
+    for (const hostOnly of [
+        "get_workspace_state",
+        "save_shell_workspace_state",
+        "save_workspace_state_batch",
+        "clear_workspace_state",
+    ]) {
+        await assert.rejects(
+            () => scoped.call(hostOnly, {}),
+            (error) => error instanceof TransportError && error.code === "unknown_command"
+        );
+    }
+    assert.equal(observedCalls.length, 4);
+    assert.ok(
+        observedCalls.every((entry) => entry.pluginId === "ext-alpha"),
+        "every workspace state call must pin pluginId to the verified caller"
+    );
+});

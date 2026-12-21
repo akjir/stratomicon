@@ -266,11 +266,11 @@ test("skeleton resizes left and right panels session-only while persisting and r
         docOne.dispatchEvent({ clientX: 1024, pointerId: 2, type: "pointerup" });
         assert.equal(appShell.style.getPropertyValue("--right-panel-width"), "320px");
 
-        // Resizing must NEVER write width options to config.nom.
+        // Resizing must NEVER write width options to config.nom (persists via workspace_state.json).
         assert.equal(
             transport.configWrites.length,
             0,
-            "resizing side panels must remain session-only without persisting widths"
+            "resizing side panels must never write widths to config.nom"
         );
 
         // Collapse left panel -> persists app.left_panel_open = false and hides handle.
@@ -290,8 +290,8 @@ test("skeleton resizes left and right panels session-only while persisting and r
         appOne.dispose();
     }
 
-    // Session 2: remount fresh App Shell with same config.nom store.
-    // Open/closed state restores (left collapsed, right open); widths reset to defaults without extra writes.
+    // Session 2: remount fresh App Shell with same config.nom + workspace_state store.
+    // Open/closed state restores from config.nom and desktop widths restore from workspace_state.json.
     transport.configWrites.length = 0;
     const docTwo = createMockDocumentFromIndexHtml();
     const appTwo = mountApp({
@@ -319,15 +319,38 @@ test("skeleton resizes left and right panels session-only while persisting and r
             docTwo.getElementById("right-panel-toggle-button").getAttribute("aria-pressed"),
             "true"
         );
-        assert.equal(appShellTwo.style.getPropertyValue("--left-panel-width"), "260px");
-        assert.equal(appShellTwo.style.getPropertyValue("--right-panel-width"), "264px");
+        assert.equal(appShellTwo.style.getPropertyValue("--left-panel-width"), "330px");
+        assert.equal(appShellTwo.style.getPropertyValue("--right-panel-width"), "320px");
         assert.equal(
             transport.configWrites.length,
             0,
-            "restoring persisted panel open/closed state must not re-write config.nom"
+            "restoring persisted panel open/closed state and widths must not re-write config.nom"
         );
+
+        // Clicking Reset saved state clears persisted widths and restores default widths cleanly.
+        docTwo.getElementById("settings-reset-workspace-state-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(appShellTwo.style.getPropertyValue("--left-panel-width"), "260px");
+        assert.equal(appShellTwo.style.getPropertyValue("--right-panel-width"), "264px");
     } finally {
         appTwo.dispose();
+    }
+
+    // Session 3: remounting after reset starts with default panel widths.
+    const docThree = createMockDocumentFromIndexHtml();
+    const appThree = mountApp({
+        documentObject: docThree,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        importPluginModule: async () => panelHostModule,
+        transport,
+    });
+    try {
+        await appThree.ready;
+        const appShellThree = docThree.getElementById("app-shell");
+        assert.equal(appShellThree.style.getPropertyValue("--left-panel-width"), "260px");
+        assert.equal(appShellThree.style.getPropertyValue("--right-panel-width"), "264px");
+    } finally {
+        appThree.dispose();
     }
 });
 

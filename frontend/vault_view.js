@@ -21,7 +21,7 @@ export { createStratomiconBrandLogo };
 
 /**
  * Creates the Vault Switcher and Manage Vaults controller bound to App Shell skeleton elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, contextMenu: ContextMenuController, documentObject: Document, elements: Record<string, any>, globalObject: StratomiconGlobalObject, onCopyText?: (text: string) => Promise<boolean>, onLanguageChange: (languageCode: string) => void, onNotify: (message: string, tone?: string) => void, onOpenVault: (rawPath: string | null, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, onVaultActivated: (snapshot: VaultSnapshot, statusMessage?: string) => Promise<VaultSnapshot | void> }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, contextMenu: ContextMenuController, documentObject: Document, elements: Record<string, any>, globalObject: StratomiconGlobalObject, onBeforeVaultChange?: () => Promise<void> | void, onCopyText?: (text: string) => Promise<boolean>, onLanguageChange: (languageCode: string) => void, onNotify: (message: string, tone?: string) => void, onOpenVault: (rawPath: string | null, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, onVaultActivated: (snapshot: VaultSnapshot, statusMessage?: string) => Promise<VaultSnapshot | void> }} options Controller dependencies.
  * @returns {ShellVaultController}
  */
 export function createVaultViewController(options) {
@@ -31,6 +31,7 @@ export function createVaultViewController(options) {
         documentObject,
         elements,
         globalObject,
+        onBeforeVaultChange,
         onCopyText,
         onLanguageChange,
         onNotify,
@@ -423,6 +424,9 @@ export function createVaultViewController(options) {
                 setInlineError(errorBanner, "Creating vaults is unavailable on this transport.");
                 return;
             }
+            if (typeof onBeforeVaultChange === "function") {
+                await onBeforeVaultChange();
+            }
             const result = await state.transport.createVault(
                 parentPath,
                 vaultName,
@@ -518,6 +522,9 @@ export function createVaultViewController(options) {
                 setInlineError(errorBanner, "Renaming vaults is unavailable on this transport.");
                 return;
             }
+            if (typeof onBeforeVaultChange === "function") {
+                await onBeforeVaultChange();
+            }
             const result = await state.transport.renameVault(vaultEntry.id, nextName);
             await completeVaultMutation(result, `Renamed vault to ${result.vault.name}.`);
         });
@@ -568,6 +575,9 @@ export function createVaultViewController(options) {
             if (!state.transport || typeof state.transport.moveVault !== "function") {
                 setInlineError(errorBanner, "Moving vaults is unavailable on this transport.");
                 return;
+            }
+            if (typeof onBeforeVaultChange === "function") {
+                await onBeforeVaultChange();
             }
             const result = await state.transport.moveVault(vaultEntry.id, destination);
             await completeVaultMutation(result, `Moved vault to ${result.vault.path}.`);

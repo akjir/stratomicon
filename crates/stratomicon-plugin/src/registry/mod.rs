@@ -527,6 +527,17 @@ impl PluginRegistry {
         Ok(())
     }
 
+    /// Verifies that `plugin_id` is registered and currently active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::PluginNotFound`] if the plugin is missing or
+    /// [`PluginError::PluginDisabled`] when the plugin is inactive.
+    pub fn require_active(&self, plugin_id: &str) -> Result<(), PluginError> {
+        let _ = dispatch::require_active_plugin(&self.plugins, &self.policy, plugin_id)?;
+        Ok(())
+    }
+
     /// Verifies that `plugin_id` is registered, active, and declares `permission`.
     ///
     /// # Errors

@@ -284,6 +284,9 @@ export async function activate(context) {
         onRefresh: () => {
             void syncKnownPlugins().then(() => refreshSnapshot({ silent: false }));
         },
+        onStateChanged: () => {
+            context.state?.markDirty();
+        },
         onUnmounted: () => {
             clearLogRefreshTimer();
             stopPolling();
@@ -309,6 +312,7 @@ export async function activate(context) {
 
     disposers.push(
         shell.registerViewport({
+            canRestore: () => state.loggingEnabled,
             default: false,
             id: VIEWPORT_ID,
             mount: ({ container }) => viewerController.mount(container),
@@ -318,6 +322,17 @@ export async function activate(context) {
             title: "Diagnostic logs",
         })
     );
+
+    if (typeof context.state?.registerProvider === "function") {
+        disposers.push(
+            context.state.registerProvider({
+                capture: () => viewerController.getFilterState(),
+                resetToDefault: () => viewerController.resetFilterState(),
+                restore: (saved) => viewerController.applyFilterState(saved),
+                version: 1,
+            })
+        );
+    }
 
     const eventHandlers = {
         applyLoggingConfigSection,

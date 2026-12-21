@@ -46,6 +46,9 @@ import {
     normalizeVaultRegistrySnapshot,
     normalizeVaultSnapshot,
     normalizeWindowState,
+    normalizeWorkspaceStateEntry,
+    normalizeWorkspaceStateMutation,
+    normalizeWorkspaceStateSnapshot,
     sanitizeFilePickerOptions,
 } from "./transport_normalizers.js";
 import {
@@ -102,6 +105,10 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         async clearLogs() {
             const payload = await invokeCommand("clear_logs");
             return normalizeLogSnapshot(payload, "tauri");
+        },
+        async clearWorkspaceState() {
+            const payload = await invokeCommand("clear_workspace_state");
+            return normalizeWorkspaceStateMutation(payload, "tauri");
         },
         async closeVault() {
             const payload = await invokeCommand("close_vault");
@@ -184,6 +191,10 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         async getWindowState() {
             const payload = await invokeCommand("window_get_state");
             return normalizeWindowState(payload, "tauri");
+        },
+        async getWorkspaceState() {
+            const payload = await invokeCommand("get_workspace_state");
+            return normalizeWorkspaceStateSnapshot(payload, "tauri");
         },
         async invokePluginCommand(pluginId, command, payload = {}) {
             return invokeCommand("invoke_plugin_command", {
@@ -300,6 +311,13 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             const payload = await invokeCommand("plugin_clear_logs", { pluginId });
             return normalizeLogSnapshot(payload, "tauri");
         },
+        async pluginClearWorkspaceState(pluginId, expectedVaultEpoch = null) {
+            const payload = await invokeCommand("plugin_clear_workspace_state", {
+                expectedVaultEpoch,
+                pluginId,
+            });
+            return normalizeWorkspaceStateMutation(payload, "tauri");
+        },
         async pluginCopyVaultFile(pluginId, sourceRelativePath, targetRelativePath) {
             const payload = await invokeCommand("plugin_copy_vault_file", {
                 pluginId,
@@ -340,6 +358,10 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 relativePath,
             });
             return normalizeSyncRules(payload, "tauri");
+        },
+        async pluginGetWorkspaceState(pluginId) {
+            const payload = await invokeCommand("plugin_get_workspace_state", { pluginId });
+            return normalizeWorkspaceStateEntry(payload, "tauri");
         },
         async pluginLogEvent(pluginId, level, event, fields = {}, message = null) {
             const payload = await invokeCommand("plugin_log_event", {
@@ -396,6 +418,15 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 relativePath,
             });
             return normalizeRawTextFileDetail(payload, "tauri");
+        },
+        async pluginSaveWorkspaceState(pluginId, version, data, expectedVaultEpoch = null) {
+            const payload = await invokeCommand("plugin_save_workspace_state", {
+                data,
+                expectedVaultEpoch,
+                pluginId,
+                version,
+            });
+            return normalizeWorkspaceStateMutation(payload, "tauri");
         },
         async pluginSetConfigOption(pluginId, key, value, scope = null) {
             return invokeCommand("plugin_set_config_option", {
@@ -646,6 +677,20 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 relativePath,
             });
             return normalizeRawTextFileDetail(payload, "tauri");
+        },
+        async saveShellWorkspaceState(version, data, expectedVaultEpoch = null) {
+            const payload = await invokeCommand("save_shell_workspace_state", {
+                data,
+                expectedVaultEpoch,
+                version,
+            });
+            return normalizeWorkspaceStateMutation(payload, "tauri");
+        },
+        async saveWorkspaceStateBatch(update) {
+            const payload = await invokeCommand("save_workspace_state_batch", {
+                update: update ?? {},
+            });
+            return normalizeWorkspaceStateMutation(payload, "tauri");
         },
         async setAllowExternalPlugins(allowed) {
             const payload = await invokeCommand("set_allow_external_plugins", {

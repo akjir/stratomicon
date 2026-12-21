@@ -36,6 +36,7 @@ import { createViewportSplitResizeController } from "./viewport_split_resize.js"
  *   dispose: () => void,
  *   disposeViewportPanes: () => void,
  *   ensureActiveViewport: () => void,
+ *   getSplitRatio: () => number,
  *   mountEmptySkeletonViewport: () => void,
  *   setFocusedViewportPane: (paneId: ViewportPaneId) => boolean,
  *   setViewportSplit: (split: boolean, splitOptions?: { focusPane?: ViewportPaneId, ratio?: number }) => boolean,
@@ -61,6 +62,14 @@ export function createShellViewportController(options) {
         elements,
         globalObject,
         isSplit: () => state.viewportSplit,
+        onRatioCommit: (ratio) => {
+            const activeViewport = findViewport(state.activeViewportId);
+            emit("viewport:split-ratio-changed", {
+                pluginId: activeViewport?.pluginId ?? null,
+                ratio,
+                viewportId: state.activeViewportId,
+            });
+        },
     });
 
     const emitDebugLog = (eventName, fields) => {
@@ -293,7 +302,12 @@ export function createShellViewportController(options) {
         const sorted = sortByOrderThenId(state.viewports).filter(
             (entry) => entry.id !== excludedViewportId
         );
-        const preferred = sorted.find((entry) => entry.default) ?? sorted[0] ?? null;
+        const preferred =
+            sorted.find((entry) => entry.default && entry.origin === "core") ??
+            sorted.find((entry) => entry.default) ??
+            sorted.find((entry) => entry.origin === "core") ??
+            sorted[0] ??
+            null;
         if (preferred !== null) {
             return activateViewport(preferred.id);
         }
@@ -326,6 +340,7 @@ export function createShellViewportController(options) {
         },
         disposeViewportPanes,
         ensureActiveViewport,
+        getSplitRatio: () => splitResizeController.getRatio(),
         mountEmptySkeletonViewport,
         setFocusedViewportPane,
         setViewportSplit,

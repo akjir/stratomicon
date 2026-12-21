@@ -8,6 +8,7 @@ mod entities;
 mod files;
 mod plugins;
 mod vaults;
+mod workspace_state;
 
 use std::env;
 use std::net::SocketAddr;
@@ -156,6 +157,7 @@ pub fn build_router(state: ServerState) -> Router {
         .merge(entities::router())
         .merge(files::router())
         .merge(plugins::router())
+        .merge(workspace_state::router())
         .route(
             "/mcp",
             post(handle_mcp_post).fallback(handle_mcp_method_not_allowed),

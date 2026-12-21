@@ -20,12 +20,14 @@ const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "panel-view:changed",
     "panel:toggled",
     "plugins:changed",
+    "session-state:changed",
     "shell:external-file-drop",
     "theme:changed",
     "vault:opened",
     "viewport:changed",
     "viewport:focus-changed",
     "viewport:split-changed",
+    "viewport:split-ratio-changed",
 ]);
 
 /**
@@ -345,6 +347,14 @@ export function createScopedPluginTransport(rawTransport, plugin) {
                 pluginId,
             });
         },
+        async pluginClearWorkspaceState(_ignoredPluginId, expectedVaultEpoch = null) {
+            return invokeOptionalRaw(
+                "pluginClearWorkspaceState",
+                [pluginId, expectedVaultEpoch],
+                "plugin_clear_workspace_state",
+                { expectedVaultEpoch, pluginId }
+            );
+        },
         async pluginCopyVaultFile(_ignoredPluginId, sourceRelativePath, targetRelativePath) {
             requirePermission("file:write");
             return invokeOptionalRaw(
@@ -397,6 +407,14 @@ export function createScopedPluginTransport(rawTransport, plugin) {
                 [relativePath],
                 "get_sync_rules_for",
                 { relativePath }
+            );
+        },
+        async pluginGetWorkspaceState() {
+            return invokeOptionalRaw(
+                "pluginGetWorkspaceState",
+                [pluginId],
+                "plugin_get_workspace_state",
+                { pluginId }
             );
         },
         async pluginLogEvent(_ignoredPluginId, level, event, fields = {}, message = null) {
@@ -467,6 +485,14 @@ export function createScopedPluginTransport(rawTransport, plugin) {
                 [relativePath, content],
                 "save_raw_text_file",
                 { content, relativePath }
+            );
+        },
+        async pluginSaveWorkspaceState(_ignoredPluginId, version, data, expectedVaultEpoch = null) {
+            return invokeOptionalRaw(
+                "pluginSaveWorkspaceState",
+                [pluginId, version, data, expectedVaultEpoch],
+                "plugin_save_workspace_state",
+                { data, expectedVaultEpoch, pluginId, version }
             );
         },
         async pluginSetConfigOption(_ignoredPluginId, key, value, scope = null) {
@@ -694,6 +720,8 @@ function dispatchScopedPluginCall(scoped, command, argumentsObject, transportKin
                 : rejectUnsupportedCommand(transportKind);
         case "plugin_clear_logs":
             return scoped.pluginClearLogs();
+        case "plugin_clear_workspace_state":
+            return scoped.pluginClearWorkspaceState(null, parameters.expectedVaultEpoch ?? null);
         case "plugin_copy_vault_file":
             return scoped.pluginCopyVaultFile(
                 null,
@@ -712,6 +740,8 @@ function dispatchScopedPluginCall(scoped, command, argumentsObject, transportKin
             return scoped.pluginGetConfig(null, parameters.scope, parameters.key ?? null);
         case "plugin_get_logs":
             return scoped.pluginGetLogs();
+        case "plugin_get_workspace_state":
+            return scoped.pluginGetWorkspaceState();
         case "plugin_log_event":
             return scoped.pluginLogEvent(
                 null,
@@ -746,6 +776,13 @@ function dispatchScopedPluginCall(scoped, command, argumentsObject, transportKin
         case "plugin_save_raw_text_file":
         case "save_raw_text_file":
             return scoped.pluginSaveRawTextFile(null, parameters.relativePath, parameters.content);
+        case "plugin_save_workspace_state":
+            return scoped.pluginSaveWorkspaceState(
+                null,
+                parameters.version,
+                parameters.data,
+                parameters.expectedVaultEpoch ?? null
+            );
         case "plugin_set_config_option":
             return scoped.pluginSetConfigOption(
                 null,

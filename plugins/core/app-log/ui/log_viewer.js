@@ -24,6 +24,9 @@ const LEVEL_RANK = new Map([
     ["error", 3],
     ["crash", 4],
 ]);
+const LOG_VIEWER_STATE_VERSION = 1;
+const MAX_LOG_FILTER_SEARCH_LENGTH = 512;
+const MAX_LOG_FILTER_PLUGINS = 128;
 const LOG_ROW_STRIDE_PX = 24;
 const SCROLL_END_PROXIMITY_PX = 24;
 const VIEWER_LEVEL_OPTIONS = Object.freeze([
@@ -62,6 +65,7 @@ const VIRTUAL_WINDOW_THRESHOLD = 80;
  * @typedef {{
  *   autoFollow: boolean,
  *   filteredLines: Array<LogLineEntry>,
+ *   hasCustomPluginSelection: boolean,
  *   knownPluginIds: Set<string>,
  *   lastPillsSignature: string,
  *   lastVirtualRange: { endIndex: number, startIndex: number, totalCount: number } | null,
@@ -181,14 +185,15 @@ export function classifyRowClassName(entry) {
 
 /**
  * Creates the mount, filter, render, and toolbar controller for the Diagnostic logs viewport.
- * @param {{ documentObject: Document, getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onMounted: () => void, onRefresh: () => void, onUnmounted: () => void, shell: ShellPluginApi }} options Controller dependencies.
- * @returns {{ isMounted: () => boolean, mount: (container: HTMLElement) => () => void, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void }}
+ * @param {{ documentObject: Document, getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onMounted: () => void, onRefresh: () => void, onStateChanged?: () => void, onUnmounted: () => void, shell: ShellPluginApi }} options Controller dependencies.
+ * @returns {{ applyFilterState: (saved: { data: unknown, version: number }) => boolean, getFilterState: () => Record<string, unknown>, isMounted: () => boolean, mount: (container: HTMLElement) => () => void, registerPluginIds: (pluginIds: Iterable<string>) => void, render: () => void, resetFilterState: () => void }}
  */
 export function createLogViewerController(options) {
     /** @type {LogViewerState} */
     const viewerState = {
         autoFollow: true,
         filteredLines: [],
+        hasCustomPluginSelection: false,
         knownPluginIds: new Set(),
         lastPillsSignature: "",
         lastVirtualRange: null,
@@ -200,6 +205,12 @@ export function createLogViewerController(options) {
         viewportMounted: false,
     };
 
+    const notifyStateChanged = () => {
+        if (typeof options.onStateChanged === "function") {
+            options.onStateChanged();
+        }
+    };
+
     const isMounted = () => viewerState.viewportMounted;
 
     const registerPluginIds = (pluginIds) => {
@@ -209,7 +220,9 @@ export function createLogViewerController(options) {
             }
             if (!viewerState.knownPluginIds.has(pluginId)) {
                 viewerState.knownPluginIds.add(pluginId);
-                viewerState.selectedPlugins.add(pluginId);
+                if (!viewerState.hasCustomPluginSelection) {
+                    viewerState.selectedPlugins.add(pluginId);
+                }
             }
         }
     };
@@ -231,7 +244,16 @@ export function createLogViewerController(options) {
             `Entries: ${totalEntries} · Warnings: ${warningCount} · Errors: ${errorCount}`;
 
         elements.levelSelect.value = viewerState.minimumLevel;
-        renderFilterPills(options.documentObject, elements, viewerState, render);
+        if (elements.searchInput.value !== viewerState.searchText) {
+            elements.searchInput.value = viewerState.searchText;
+        }
+        renderFilterPills(
+            options.documentObject,
+            elements,
+            viewerState,
+            render,
+            notifyStateChanged
+        );
         renderConsoleLines(
             options.documentObject,
             elements,
@@ -241,18 +263,70 @@ export function createLogViewerController(options) {
         );
     };
 
+    const getFilterState = () => ({
+        autoFollow: Boolean(viewerState.autoFollow),
+        minimumLevel: viewerState.minimumLevel,
+        searchText: viewerState.searchText.slice(0, MAX_LOG_FILTER_SEARCH_LENGTH),
+        selectedPlugins: viewerState.hasCustomPluginSelection
+            ? [...viewerState.selectedPlugins].sort().slice(0, MAX_LOG_FILTER_PLUGINS)
+            : null,
+        selectedSubsystems: [...viewerState.selectedSubsystems].sort(),
+    });
+
+    const resetFilterState = () => {
+        viewerState.autoFollow = true;
+        viewerState.hasCustomPluginSelection = false;
+        viewerState.minimumLevel = "debug";
+        viewerState.searchText = "";
+        viewerState.selectedSubsystems = new Set(CORE_SUBSYSTEMS);
+        viewerState.selectedPlugins = new Set(viewerState.knownPluginIds);
+        viewerState.lastPillsSignature = "";
+        if (viewerState.viewportMounted) {
+            render();
+        }
+    };
+
+    const applyFilterState = (saved) => {
+        const parsed = validateLogViewerFilterState(saved);
+        if (parsed === null) {
+            return false;
+        }
+        viewerState.autoFollow = parsed.autoFollow;
+        viewerState.minimumLevel = parsed.minimumLevel;
+        viewerState.searchText = parsed.searchText;
+        viewerState.selectedSubsystems = new Set(parsed.selectedSubsystems);
+        if (parsed.selectedPlugins === null) {
+            viewerState.hasCustomPluginSelection = false;
+            viewerState.selectedPlugins = new Set(viewerState.knownPluginIds);
+        } else {
+            viewerState.hasCustomPluginSelection = true;
+            viewerState.selectedPlugins = new Set(parsed.selectedPlugins);
+        }
+        viewerState.lastPillsSignature = "";
+        if (viewerState.viewportMounted) {
+            render();
+        }
+        return true;
+    };
+
     const mount = (container) => {
         const disposers = [];
         const elements = buildLogViewerDom(options.documentObject, options.shell);
         container.replaceChildren(elements.root);
         viewerState.viewportElements = elements;
         viewerState.viewportMounted = true;
-        viewerState.autoFollow = true;
         viewerState.lastPillsSignature = "";
         viewerState.lastVirtualRange = null;
 
-        bindViewerToolbarListeners(disposers, elements, viewerState, options);
-        bindViewerFilterListeners(disposers, options.documentObject, elements, viewerState, render);
+        bindViewerToolbarListeners(disposers, elements, viewerState, options, notifyStateChanged);
+        bindViewerFilterListeners(
+            disposers,
+            options.documentObject,
+            elements,
+            viewerState,
+            render,
+            notifyStateChanged
+        );
 
         render();
         options.onMounted();
@@ -268,7 +342,15 @@ export function createLogViewerController(options) {
         };
     };
 
-    return { isMounted, mount, registerPluginIds, render };
+    return {
+        applyFilterState,
+        getFilterState,
+        isMounted,
+        mount,
+        registerPluginIds,
+        render,
+        resetFilterState,
+    };
 }
 
 /**
@@ -387,33 +469,50 @@ export function toggleSetEntry(targetSet, value) {
  * @param {LogViewerElements} elements Mounted log viewer elements.
  * @param {LogViewerState} viewerState Mutable viewer filter and scroll state.
  * @param {() => void} render Re-render callback.
+ * @param {() => void} notifyStateChanged State mutation callback.
  */
-function bindViewerFilterListeners(disposers, documentObject, elements, viewerState, render) {
+function bindViewerFilterListeners(
+    disposers,
+    documentObject,
+    elements,
+    viewerState,
+    render,
+    notifyStateChanged
+) {
     registerDomListener(disposers, elements.levelSelect, "change", () => {
         viewerState.minimumLevel = elements.levelSelect.value || "debug";
         render();
+        notifyStateChanged();
     });
     registerDomListener(disposers, elements.searchInput, "input", () => {
         viewerState.searchText = elements.searchInput.value ?? "";
         render();
+        notifyStateChanged();
     });
     registerDomListener(disposers, elements.subsystemsAllButton, "click", () => {
         viewerState.selectedSubsystems = new Set(CORE_SUBSYSTEMS);
         render();
+        notifyStateChanged();
     });
     registerDomListener(disposers, elements.subsystemsNoneButton, "click", () => {
         viewerState.selectedSubsystems.clear();
         render();
+        notifyStateChanged();
     });
     registerDomListener(disposers, elements.pluginsAllButton, "click", () => {
+        viewerState.hasCustomPluginSelection = false;
         viewerState.selectedPlugins = new Set(viewerState.knownPluginIds);
         render();
+        notifyStateChanged();
     });
     registerDomListener(disposers, elements.pluginsNoneButton, "click", () => {
+        viewerState.hasCustomPluginSelection = true;
         viewerState.selectedPlugins.clear();
         render();
+        notifyStateChanged();
     });
     registerDomListener(disposers, elements.consoleBody, "scroll", () => {
+        const previousAutoFollow = viewerState.autoFollow;
         const totalHeight =
             viewerState.filteredLines.length > VIRTUAL_WINDOW_THRESHOLD
                 ? viewerState.filteredLines.length * LOG_ROW_STRIDE_PX
@@ -421,6 +520,9 @@ function bindViewerFilterListeners(disposers, documentObject, elements, viewerSt
         const viewportHeight = resolveConsoleViewportHeight(elements.consoleBody);
         const distanceFromEnd = totalHeight - elements.consoleBody.scrollTop - viewportHeight;
         viewerState.autoFollow = distanceFromEnd <= SCROLL_END_PROXIMITY_PX;
+        if (viewerState.autoFollow !== previousAutoFollow) {
+            notifyStateChanged();
+        }
         if (viewerState.filteredLines.length > VIRTUAL_WINDOW_THRESHOLD) {
             renderVirtualizedConsoleWindow(documentObject, elements, viewerState, false);
         }
@@ -433,8 +535,9 @@ function bindViewerFilterListeners(disposers, documentObject, elements, viewerSt
  * @param {LogViewerElements} elements Mounted log viewer elements.
  * @param {LogViewerState} viewerState Mutable viewer state.
  * @param {{ documentObject: Document, getSnapshot: () => LogSnapshot | null, globalObject: StratomiconGlobalObject, onClearLogs: () => Promise<void> | void, onRefresh: () => void, shell: ShellPluginApi }} options Toolbar dependencies.
+ * @param {() => void} notifyStateChanged State mutation callback.
  */
-function bindViewerToolbarListeners(disposers, elements, viewerState, options) {
+function bindViewerToolbarListeners(disposers, elements, viewerState, options, notifyStateChanged) {
     registerDomListener(disposers, elements.refreshButton, "click", () => {
         options.onRefresh();
     });
@@ -463,7 +566,11 @@ function bindViewerToolbarListeners(disposers, elements, viewerState, options) {
         );
     });
     registerDomListener(disposers, elements.scrollBottomButton, "click", () => {
+        const wasAutoFollow = viewerState.autoFollow;
         viewerState.autoFollow = true;
+        if (!wasAutoFollow) {
+            notifyStateChanged();
+        }
         if (viewerState.filteredLines.length > VIRTUAL_WINDOW_THRESHOLD) {
             const totalHeight = viewerState.filteredLines.length * LOG_ROW_STRIDE_PX;
             const viewportHeight = resolveConsoleViewportHeight(elements.consoleBody);
@@ -862,8 +969,9 @@ function renderConsoleLines(documentObject, elements, viewerState, snapshot, fil
  * @param {LogViewerElements} elements Mounted viewer elements.
  * @param {LogViewerState} viewerState Viewer source filter state.
  * @param {() => void} render Re-render callback.
+ * @param {() => void} notifyStateChanged State mutation callback.
  */
-function renderFilterPills(documentObject, elements, viewerState, render) {
+function renderFilterPills(documentObject, elements, viewerState, render, notifyStateChanged) {
     const sortedPlugins = [...viewerState.knownPluginIds].sort((left, right) =>
         left.localeCompare(right)
     );
@@ -881,6 +989,7 @@ function renderFilterPills(documentObject, elements, viewerState, render) {
         (subsystem) => {
             toggleSetEntry(viewerState.selectedSubsystems, subsystem);
             render();
+            notifyStateChanged();
         }
     );
 
@@ -897,8 +1006,10 @@ function renderFilterPills(documentObject, elements, viewerState, render) {
         sortedPlugins,
         viewerState.selectedPlugins,
         (targetPluginId) => {
+            viewerState.hasCustomPluginSelection = true;
             toggleSetEntry(viewerState.selectedPlugins, targetPluginId);
             render();
+            notifyStateChanged();
         }
     );
 }
@@ -965,4 +1076,71 @@ function renderVirtualizedConsoleWindow(documentObject, elements, viewerState, f
 function resolveConsoleViewportHeight(consoleBody) {
     const measured = Number(consoleBody?.clientHeight);
     return Number.isFinite(measured) && measured > 0 ? measured : DEFAULT_VIRTUAL_VIEWPORT_PX;
+}
+
+/**
+ * Validates and normalizes persisted `app-log` filter state, returning `null` on invalid data.
+ * @param {{ data: unknown, version: number } | null | undefined} saved Persisted state envelope entry.
+ * @returns {{ autoFollow: boolean, minimumLevel: string, searchText: string, selectedPlugins: Array<string> | null, selectedSubsystems: Array<string> } | null}
+ */
+function validateLogViewerFilterState(saved) {
+    if (
+        !saved ||
+        saved.version !== LOG_VIEWER_STATE_VERSION ||
+        typeof saved.data !== "object" ||
+        saved.data === null ||
+        Array.isArray(saved.data)
+    ) {
+        return null;
+    }
+    const raw = /** @type {Record<string, unknown>} */ (saved.data);
+    if (typeof raw.minimumLevel !== "string" || !LEVEL_RANK.has(raw.minimumLevel)) {
+        return null;
+    }
+    if (raw.autoFollow !== undefined && typeof raw.autoFollow !== "boolean") {
+        return null;
+    }
+    if (raw.searchText !== undefined && typeof raw.searchText !== "string") {
+        return null;
+    }
+    if (!Array.isArray(raw.selectedSubsystems)) {
+        return null;
+    }
+    const allowedSubsystems = new Set(CORE_SUBSYSTEMS);
+    /** @type {Array<string>} */
+    const selectedSubsystems = [];
+    for (const token of raw.selectedSubsystems) {
+        if (typeof token !== "string") {
+            return null;
+        }
+        if (allowedSubsystems.has(token)) {
+            selectedSubsystems.push(token);
+        }
+    }
+    /** @type {Array<string> | null} */
+    let selectedPlugins = null;
+    if (raw.selectedPlugins !== null && raw.selectedPlugins !== undefined) {
+        if (!Array.isArray(raw.selectedPlugins)) {
+            return null;
+        }
+        selectedPlugins = [];
+        for (const pluginToken of raw.selectedPlugins) {
+            if (typeof pluginToken !== "string" || pluginToken.length === 0) {
+                return null;
+            }
+            if (selectedPlugins.length < MAX_LOG_FILTER_PLUGINS) {
+                selectedPlugins.push(pluginToken);
+            }
+        }
+    }
+    return {
+        autoFollow: raw.autoFollow !== false,
+        minimumLevel: raw.minimumLevel,
+        searchText:
+            typeof raw.searchText === "string"
+                ? raw.searchText.slice(0, MAX_LOG_FILTER_SEARCH_LENGTH)
+                : "",
+        selectedPlugins,
+        selectedSubsystems,
+    };
 }

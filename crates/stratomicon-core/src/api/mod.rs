@@ -12,6 +12,7 @@ mod plugin_helpers;
 pub(crate) mod plugins;
 mod ruleset;
 pub(crate) mod vault;
+mod workspace_state;
 
 use std::sync::Arc;
 
@@ -27,9 +28,13 @@ use crate::runtime::{
     INTERNAL_METADATA_DIRECTORY,
 };
 use crate::storage::vault::VaultService;
+use crate::workspace_state::WorkspaceStateStore;
 
 /// Subdirectory name storing daily diagnostic log files alongside `config.nom`.
 const LOGS_SUBDIRECTORY: &str = "logs";
+
+/// Subdirectory name storing per-vault device-local state and `vault_local` overrides.
+const VAULTS_LOCAL_SUBDIRECTORY: &str = "vaults";
 
 /// Single public entry point for all external consumers of `stratomicon-core`.
 ///
@@ -47,6 +52,7 @@ pub struct CoreApi {
     rulesets: Arc<CompiledRegistry>,
     session: CoreSession,
     vault: Option<VaultService>,
+    workspace_state: WorkspaceStateStore,
 }
 
 impl CoreApi {
@@ -64,6 +70,7 @@ impl CoreApi {
             rulesets: Arc::new(CompiledRegistry::empty()),
             session: CoreSession::new(mode),
             vault: None,
+            workspace_state: WorkspaceStateStore::new(),
         }
     }
 

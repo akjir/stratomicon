@@ -37,16 +37,18 @@ import {
 import { createShellEventController } from "./shell_events.js";
 import { createShellOverlayController } from "./shell_overlays.js";
 import { createShellPluginManager } from "./shell_plugins.js";
+import { createShellSessionStateController } from "./shell_session_state.js";
 import { createShellTabsController } from "./shell_tabs.js";
 import { createShellViewportController } from "./shell_viewport.js";
 import { createVaultViewController } from "./vault_view.js";
 
 const COMPACT_MOBILE_BREAKPOINT_PX = 900;
 const DEFAULT_IDLE_MEMORY_TRIM_DELAY_MS = 30_000;
+const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 250;
 
 /**
  * Creates the minimal 6-region App Shell skeleton and Plugin GUI Framework runtime.
- * @param {{ autoSaveDebounceMs?: number, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown> }} options Shell host options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, sessionStateDebounceMs?: number }} options Shell host options.
  * @returns {ShellHost}
  */
 export function createShellHost(options) {
@@ -174,11 +176,18 @@ export function createShellHost(options) {
     const isPanelVisible = (side) =>
         (side === "left" ? state.leftPanelOpen : state.rightPanelOpen) && isPanelAvailable(side);
 
+    let sessionStateController = null;
+
     const panelResizeController = createPanelResizeController({
         documentObject,
         elements,
         globalObject,
         isPanelOpen: (side) => isPanelVisible(side),
+        onWidthCommit: () => {
+            if (!isCompactMobileViewport(globalObject, state.windowState)) {
+                sessionStateController?.markShellDirty();
+            }
+        },
     });
 
     const syncPanelLayout = () => {
@@ -466,7 +475,15 @@ export function createShellHost(options) {
             target.onActivate();
         }
         emit("panel-view:changed", { side, viewId });
+        sessionStateController?.markShellDirty();
         return true;
+    };
+
+    const flushSessionStateBeforeVaultChange = async () => {
+        if (state.vaultSnapshot === null || sessionStateController === null) {
+            return;
+        }
+        await sessionStateController.flush({ immediate: true });
     };
 
     const activateVaultSnapshot = async (snapshot, statusMessage = null) => {
@@ -490,13 +507,23 @@ export function createShellHost(options) {
                 // Retain existing epoch and event sequence on transient runtime status lookup error.
             }
         }
+        if (typeof state.transport?.getConfig === "function") {
+            try {
+                const config = await state.transport.getConfig();
+                eventController.applyConfigSnapshotToShell(config);
+            } catch {
+                // Keep existing config snapshot on transient config fetch error.
+            }
+        }
         vaultController.setVaultPath(snapshot.vaultPath);
         settingsController.setExternalPluginsPath(deriveExternalPluginsPath(snapshot.vaultPath));
         await vaultController.refreshVaults();
         const plugins = await settingsController.refreshPluginsList();
         await settingsController.refreshFileHandlers();
         await pluginManager.reconcileUiPlugins(plugins);
+        await sessionStateController.prepareForOpenVault();
         await emitAsync("vault:opened", snapshot);
+        await sessionStateController.restoreAllPendingPlugins();
         setStatus(statusMessage ?? `Opened vault at ${snapshot.vaultPath}.`, "info");
         return snapshot;
     };
@@ -505,6 +532,7 @@ export function createShellHost(options) {
         if (!state.transport) {
             return null;
         }
+        await flushSessionStateBeforeVaultChange();
         const seedIfEmpty = openOptions.seedIfEmpty !== undefined ? openOptions.seedIfEmpty : true;
         const mustExist = Boolean(openOptions.mustExist);
         state.openingVaultPath = typeof rawPath === "string" ? rawPath : null;
@@ -541,6 +569,55 @@ export function createShellHost(options) {
         }
     };
 
+    const handleRestoreWorkspaceStateChange = async (nextEnabled) => {
+        const normalized = Boolean(nextEnabled);
+        if (
+            state.vaultSnapshot === null ||
+            typeof state.transport?.setConfigOption !== "function"
+        ) {
+            settingsController.setRestoreWorkspaceState?.(
+                state.restoreWorkspaceState,
+                state.vaultSnapshot !== null
+            );
+            return;
+        }
+        try {
+            await state.transport.setConfigOption(
+                { kind: "module", name: "app" },
+                "restore_workspace_state",
+                normalized
+            );
+            sessionStateController.setEnabled(normalized);
+            if (normalized) {
+                await sessionStateController.captureAndFlushAll();
+                setStatus("Enabled workspace state restoration for this vault.", "success");
+            } else {
+                setStatus(
+                    "Disabled workspace state restoration and cleared saved state for this vault.",
+                    "info"
+                );
+            }
+        } catch (error) {
+            settingsController.setRestoreWorkspaceState?.(
+                state.restoreWorkspaceState,
+                state.vaultSnapshot !== null
+            );
+            setStatus(formatShellError(error), "error");
+        }
+    };
+
+    const handleResetWorkspaceState = async () => {
+        if (state.vaultSnapshot === null || sessionStateController === null) {
+            return;
+        }
+        try {
+            await sessionStateController.resetSavedState();
+            setStatus("Cleared saved workspace state for this vault.", "info");
+        } catch (error) {
+            setStatus(formatShellError(error), "error");
+        }
+    };
+
     const settingsController = createShellSettingsController({
         addListener,
         documentObject,
@@ -555,6 +632,8 @@ export function createShellHost(options) {
             await settingsController.refreshFileHandlers();
             emit("plugins:changed", { plugins });
         },
+        onResetWorkspaceState: handleResetWorkspaceState,
+        onRestoreWorkspaceStateChange: handleRestoreWorkspaceStateChange,
         onThemeChange: (nextTheme) => {
             setTheme(nextTheme);
             if (typeof state.transport?.setConfigOption === "function") {
@@ -566,12 +645,31 @@ export function createShellHost(options) {
         onWindowFrameChange: handleWindowFrameChange,
     });
 
+    sessionStateController = createShellSessionStateController({
+        activateDefaultViewport: viewportController.activateDefaultViewport,
+        activateViewport: viewportController.activateViewport,
+        debounceMs: options.sessionStateDebounceMs,
+        emit,
+        findViewport,
+        isCompactViewport: () => isCompactMobileViewport(globalObject, state.windowState),
+        panelResizeController,
+        settingsController,
+        state,
+        syncActivePluginSurfaces,
+    });
+
+    const disposeViewportDirtyListener = on("viewport:changed", () => {
+        sessionStateController.markShellDirty();
+    });
+    disposers.push(disposeViewportDirtyListener);
+
     const vaultController = createVaultViewController({
         addListener,
         contextMenu,
         documentObject,
         elements,
         globalObject,
+        onBeforeVaultChange: flushSessionStateBeforeVaultChange,
         onCopyText: copyText,
         onLanguageChange: (languageCode) => {
             if (typeof state.transport?.setConfigOption === "function") {
@@ -677,6 +775,7 @@ export function createShellHost(options) {
         emit,
         ensureActiveViewport: viewportController.ensureActiveViewport,
         getActivePluginId,
+        getViewportSplitRatio: viewportController.getSplitRatio,
         globalObject,
         importPluginModule,
         isModalOpen,
@@ -695,6 +794,7 @@ export function createShellHost(options) {
         setStatus,
         setTheme,
         setViewportSplit: viewportController.setViewportSplit,
+        sessionStateController,
         settingsController,
         state,
         syncActivePluginSurfaces,
@@ -707,8 +807,10 @@ export function createShellHost(options) {
     const eventController = createShellEventController({
         emit,
         emitAsync,
+        isCompactViewport: () => isCompactMobileViewport(globalObject, state.windowState),
         pluginManager,
         refreshWindowState,
+        sessionStateController,
         setPanelOpen,
         setStatus,
         setTheme,
@@ -748,10 +850,17 @@ export function createShellHost(options) {
 
     addListener(documentObject, "visibilitychange", () => {
         if (documentObject.visibilityState === "hidden") {
+            void sessionStateController.flush({ immediate: true });
             scheduleIdleMemoryTrim();
         } else {
             clearIdleMemoryTrimTimer();
         }
+    });
+    addListener(globalObject, "pagehide", () => {
+        void sessionStateController.flush({ immediate: true });
+    });
+    addListener(globalObject, "beforeunload", () => {
+        void sessionStateController.flush({ immediate: true });
     });
     disposers.push(clearIdleMemoryTrimTimer);
 
@@ -760,6 +869,8 @@ export function createShellHost(options) {
         elements,
         globalObject,
         isPanelAvailable,
+        onBeforeCloseWindow: () =>
+            flushWithTimeout(sessionStateController, WINDOW_CLOSE_FLUSH_TIMEOUT_MS),
         setFocusedViewportPane: viewportController.setFocusedViewportPane,
         setPanelOpen,
         state,
@@ -841,6 +952,7 @@ export function createShellHost(options) {
             }
             if (openedVault === null) {
                 vaultController.setVaultPath(null);
+                settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
                 vaultController.openVaultManager();
                 if (startupTarget === null) {
                     setStatus(
@@ -890,6 +1002,7 @@ export function createShellHost(options) {
                 state.externalFileDropUnsubscribe = null;
             }
             clearExternalDragHighlight();
+            sessionStateController.dispose();
             tabsController.dispose();
             vaultController.dispose();
             settingsController.setTransport(null);
@@ -917,7 +1030,7 @@ export function createShellHost(options) {
 
 /**
  * Registers static App Shell panel toggle, viewport pane focus, undo notice, and desktop window chrome listeners.
- * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, globalObject: StratomiconGlobalObject, isPanelAvailable: (side: "left" | "right") => boolean, setFocusedViewportPane: (paneId: ViewportPaneId) => boolean, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, state: ShellHostState, syncWindowChrome: () => void }} context Shell chrome binding context.
+ * @param {{ addListener: (target: any, eventName: string, handler: Function, useCapture?: boolean) => void, elements: Record<string, any>, globalObject: StratomiconGlobalObject, isPanelAvailable: (side: "left" | "right") => boolean, onBeforeCloseWindow?: () => Promise<void>, setFocusedViewportPane: (paneId: ViewportPaneId) => boolean, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, state: ShellHostState, syncWindowChrome: () => void }} context Shell chrome binding context.
  */
 function bindShellChromeListeners(context) {
     const {
@@ -925,6 +1038,7 @@ function bindShellChromeListeners(context) {
         elements,
         globalObject,
         isPanelAvailable,
+        onBeforeCloseWindow,
         setFocusedViewportPane,
         setPanelOpen,
         state,
@@ -1011,9 +1125,16 @@ function bindShellChromeListeners(context) {
     });
     addListener(elements.windowMaximizeButton, "click", toggleWindowMaximize);
     addListener(elements.windowCloseButton, "click", () => {
-        if (typeof state.transport?.closeWindow === "function") {
-            void state.transport.closeWindow();
+        if (typeof state.transport?.closeWindow !== "function") {
+            return;
         }
+        const closeAfterFlush = async () => {
+            if (typeof onBeforeCloseWindow === "function") {
+                await onBeforeCloseWindow();
+            }
+            await state.transport?.closeWindow();
+        };
+        void closeAfterFlush();
     });
     addListener(elements.titlebar, "mousedown", (event) => {
         if (
@@ -1038,6 +1159,28 @@ function bindShellChromeListeners(context) {
         }
         toggleWindowMaximize();
     });
+}
+
+/**
+ * Flushes pending session state before closing the desktop window, bounded by `timeoutMs`.
+ * @param {{ flush: (options?: { immediate?: boolean }) => Promise<boolean> }} controller Session state controller.
+ * @param {number} timeoutMs Upper bound wait time in milliseconds.
+ * @returns {Promise<void>}
+ */
+async function flushWithTimeout(controller, timeoutMs) {
+    let timerId = null;
+    try {
+        await Promise.race([
+            controller.flush({ immediate: true }).catch(() => false),
+            new Promise((resolve) => {
+                timerId = setTimeout(resolve, timeoutMs);
+            }),
+        ]);
+    } finally {
+        if (timerId !== null) {
+            clearTimeout(timerId);
+        }
+    }
 }
 
 /**

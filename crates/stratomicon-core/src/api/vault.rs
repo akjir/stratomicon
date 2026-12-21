@@ -3,12 +3,14 @@
 
 //! Vault lifecycle, registry management, and runtime status methods on [`CoreApi`].
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
+use stratomicon_library::is_valid_entity_id;
 use stratomicon_plugin::PluginOrigin;
 
-use crate::api::{CoreApi, RuntimeStatus, LOGS_SUBDIRECTORY};
-use crate::config::CONFIG_FILE_NAME;
+use crate::api::{CoreApi, RuntimeStatus, LOGS_SUBDIRECTORY, VAULTS_LOCAL_SUBDIRECTORY};
+use crate::config::{delete_regular_config_file, CONFIG_FILE_NAME};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
@@ -19,6 +21,9 @@ use crate::storage::vault::registry::{
     self, VaultEntry, VaultMutationResult, VaultRegistrySnapshot,
 };
 use crate::storage::vault::{ensure_vault_directories, VaultService, VaultSnapshot};
+use crate::workspace_state::{
+    delete_workspace_state_file, WorkspaceStateLoadOutcome, WORKSPACE_STATE_FILE_NAME,
+};
 
 /// Summary returned by [`CoreApi::trim_memory`] reporting reclaimed runtime cache resources.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,6 +61,8 @@ impl CoreApi {
             self.sync_active_rulesets_from_plugins();
         }
         self.vault = None;
+        self.config.detach_vault_local();
+        self.workspace_state.detach_vault();
         self.session.mark_vault_closed();
         self.logger.set_vault_context(None);
 
@@ -236,6 +243,7 @@ impl CoreApi {
         let opened_vault_path = service.vault_path().clone();
 
         self.vault = Some(service);
+        self.attach_vault_local_storage(&registered.id);
         self.session.mark_vault_open(opened_vault_path);
 
         self.record_log_lazy(
@@ -289,6 +297,7 @@ impl CoreApi {
             .map(|service| service.vault_path().as_str().to_owned());
         let snapshot =
             registry::remove_vault_entry(&mut self.config, vault_id, open_path.as_deref())?;
+        self.cleanup_removed_vault_local_storage(vault_id);
         self.emit_event(CoreEvent::VaultRegistryChanged);
         Ok(snapshot)
     }
@@ -457,6 +466,8 @@ impl CoreApi {
 
         self.config
             .remap_config_path_prefix(&source_dir, &target_dir);
+        self.workspace_state
+            .remap_path_prefix(&source_dir, &target_dir);
         let open_path_after = if is_active {
             Some(target_str.to_owned())
         } else {
@@ -521,6 +532,9 @@ impl CoreApi {
         self.logger
             .set_vault_context(Some(opened_vault_path.as_str()));
         self.vault = Some(service);
+        if let Some(ref id) = vault_id {
+            self.attach_vault_local_storage(id);
+        }
         self.session.mark_vault_open(opened_vault_path);
         self.emit_event(CoreEvent::VaultOpened {
             stats: snapshot.stats.clone(),
@@ -529,5 +543,93 @@ impl CoreApi {
         });
         self.emit_event(CoreEvent::PluginsChanged);
         Ok(snapshot)
+    }
+
+    /// Attaches per-vault `vault_local` `config.nom` and disposable `workspace_state.json` fault-tolerantly.
+    fn attach_vault_local_storage(&mut self, vault_id: &str) {
+        let local_dir = self.resolve_vault_local_dir(vault_id);
+        let local_config_path = local_dir.as_ref().map(|dir| dir.join(CONFIG_FILE_NAME));
+        if let Some(reason) = self.config.attach_vault_local(vault_id, local_config_path) {
+            self.record_log_lazy(
+                LogLevel::Warn,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "config.vault_local.load_failed",
+                None,
+                |fields| {
+                    fields.insert("reason".to_owned(), reason.to_owned());
+                    fields.insert("vault_id".to_owned(), vault_id.to_owned());
+                },
+            );
+        }
+
+        let state_path = local_dir
+            .as_ref()
+            .map(|dir| dir.join(WORKSPACE_STATE_FILE_NAME));
+        let restore_enabled = self.is_workspace_state_enabled();
+        match self
+            .workspace_state
+            .attach_vault(vault_id, state_path, restore_enabled)
+        {
+            WorkspaceStateLoadOutcome::Empty => {}
+            WorkspaceStateLoadOutcome::Loaded {
+                dropped_entries,
+                plugin_count,
+            } => {
+                if !dropped_entries.is_empty() {
+                    self.record_log_lazy(
+                        LogLevel::Warn,
+                        &LogSource::CoreSubsystem(LogSubsystem::Core),
+                        "workspace_state.entries_dropped",
+                        None,
+                        |fields| {
+                            fields.insert("dropped".to_owned(), dropped_entries.join(","));
+                            fields.insert("vault_id".to_owned(), vault_id.to_owned());
+                        },
+                    );
+                }
+                self.record_log_lazy(
+                    LogLevel::Debug,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "workspace_state.loaded",
+                    None,
+                    |fields| {
+                        fields.insert("plugin_count".to_owned(), plugin_count.to_string());
+                        fields.insert("vault_id".to_owned(), vault_id.to_owned());
+                    },
+                );
+            }
+            WorkspaceStateLoadOutcome::Corrupt { reason } => {
+                self.record_log_lazy(
+                    LogLevel::Warn,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "workspace_state.load_failed",
+                    None,
+                    |fields| {
+                        fields.insert("reason".to_owned(), reason.to_owned());
+                        fields.insert("vault_id".to_owned(), vault_id.to_owned());
+                    },
+                );
+            }
+        }
+    }
+
+    /// Best-effort deletes disposable device-local `workspace_state.json` and `vault_local` `config.nom`
+    /// when a vault is removed from the known-vault registry.
+    fn cleanup_removed_vault_local_storage(&self, vault_id: &str) {
+        let Some(local_dir) = self.resolve_vault_local_dir(vault_id) else {
+            return;
+        };
+        let _ = delete_workspace_state_file(&local_dir.join(WORKSPACE_STATE_FILE_NAME));
+        let _ = delete_regular_config_file(&local_dir.join(CONFIG_FILE_NAME));
+        let _ = fs::remove_dir(&local_dir);
+    }
+
+    /// Resolves `<state_root>/vaults/<vault_id>` for a validated 10-character Base62 `vault_id`.
+    fn resolve_vault_local_dir(&self, vault_id: &str) -> Option<PathBuf> {
+        if !is_valid_entity_id(vault_id) {
+            return None;
+        }
+        let parent = self.config.config_path()?.parent()?;
+        Some(parent.join(VAULTS_LOCAL_SUBDIRECTORY).join(vault_id))
     }
 }

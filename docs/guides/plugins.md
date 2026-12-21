@@ -91,7 +91,7 @@ flowchart LR
 2. **Cross-plugin side-panel open persistence:** Disabling an unused side panel never overwrites `app.left_panel_open` or `app.right_panel_open` in `config.nom`. Switching from Plugin A (panel open) to Plugin C (no panel) hides the panel; switching next to Plugin B (uses panel) restores it open.
 3. **Plugin-managed dynamic visibility for Bottom panel (`bottom`, no Shell button):** Like the side panels, `bottom_panel` can be dynamically shown and hidden via `shell.setPanelOpen("bottom", true | false)` (and queried via `shell.isPanelOpen("bottom")` / `panel:toggled`), and auto-hides whenever the active Viewport plugin registers zero bottom views. However, the App Shell exposes **no toggle button** for `bottom_panel` and persists no global `section "app"` flag for it; the plugin itself provides its own trigger (button, command, or shortcut) and persists any open/closed preference inside its own `plugin "<id>"` scope in `config.nom`.
 4. **Skeleton-owned resizing and plugin-locked Bottom sizing (desktop `> 900px`):**
-   - **Side panels (`left`, `right`):** The shell owns `#left-panel-resize-handle` and `#right-panel-resize-handle` (`180px` to `640px`, default `260px` left / `264px` right, reserving at least `280px` central Viewport width). Dragging and keyboard controls (`ArrowLeft`/`ArrowRight` by `16px`, `Shift` by `48px`, `Home`/`End`, `Enter` or double-click to reset, `Escape` to cancel) update session-only `--left-panel-width` and `--right-panel-width`. Plugins must not mutate those CSS properties directly.
+   - **Side panels (`left`, `right`):** The shell owns `#left-panel-resize-handle` and `#right-panel-resize-handle` (`180px` to `640px`, default `260px` left / `264px` right, reserving at least `280px` central Viewport width). Dragging and keyboard controls (`ArrowLeft`/`ArrowRight` by `16px`, `Shift` by `48px`, `Home`/`End`, `Enter` or double-click to reset, `Escape` to cancel) update `--left-panel-width` and `--right-panel-width` (persisted per vault on desktop inside disposable `workspace_state.json` when `app.restore_workspace_state` is enabled, never in `config.nom`). Plugins must not mutate those CSS properties directly.
    - **Bottom panel (`bottom`):** Supports both user resizing (`resizable: true`, default: top-edge `#bottom-panel-resize-handle` from `120px` to `480px`, default `220px`, keyboard `ArrowUp`/`ArrowDown` `16px`/`48px`, `Home`/`End`, `Enter`/double-click reset, `Escape` cancel, session-only `--bottom-panel-height`) **and** plugin-locked or plugin-designed sizing (`resizable: false`, hiding the handle and rendering the plugin's declared or intrinsic design height). In both modes, the App Shell clamps the height so the central Viewport preserves at least `180px` height.
 5. **Compact and Android drawer mode (`<= 900px` or Android):** Left and Right panels start collapsed on launch without mutating `config.nom`, while Bottom panel stays plugin-toggled. All three open as mutually exclusive slide-over drawers or a bottom sheet (`min(270px, calc(100vw - 42px))` for side drawers), and tapping the visible Viewport dismisses any open drawer/sheet (emitting `panel:toggled`). Resize handles and desktop window controls hide automatically.
 6. **Bottom panel implementation status:** Region 7 (`bottom_panel`) is currently unused by bundled Core plugins (`app-base`, `app-log`, `mermaid`, `pdf`); its runtime wiring in `stratomicon-plugin` and `frontend/` follows [`docs/specs/strat-ui-framework-spec-0.1.0.md`](../specs/strat-ui-framework-spec-0.1.0.md).
@@ -117,7 +117,8 @@ flowchart LR
    - `context.config`: `get(scope, key?)`, `setOption(key, value, scope?)`, `removeOption(key, scope?)` (requires `config:read` / `config:write`; writes are restricted strictly to `plugin "<own_id>"` in `config.nom`, except verified Core module owners `app-base` -> `editor` and `app-log` -> `logging`).
    - `context.files`: `copyVaultFile`, `deleteVaultFile`, `deleteFolder`, `moveFolder`, `moveVaultFile`, and `renameFolder` (requires `file:write`).
    - `context.log`: `debug`, `info`, `warn`, `error`, `event` (always available to active plugins and file-handler Web Components; core stamps verified `PLUGIN:<id>`).
-   - `context.transport`: frozen `ScopedPluginTransport` exposing only operations allowed by the plugin's manifest permissions (plus read-only `hasEventStream` and own-plugin `resolvePluginAssetUrl`).
+   - `context.state`: `isEnabled`, `load`, `save`, `clear`, `markDirty`, `registerProvider`, `runRestore` (always available to active UI plugins; persists disposable non-synced per-vault JSON session state inside `workspace_state.json` under `<plugin_id>` with bounded quotas and automatic fallback when `app.restore_workspace_state` is enabled).
+   - `context.transport`: frozen `ScopedPluginTransport` exposing only operations allowed by the plugin's manifest permissions (plus read-only `hasEventStream`, pinned own-plugin workspace state calls, and own-plugin `resolvePluginAssetUrl`).
    - `context.ui`: deeply frozen built-in `stratomicon-ui` (`version: "1.0.0"`) UI kit namespace (`components`, `dom`, `overlays`, `pointerDrag`, `selection`, `shortcuts`, `splitWorkspace`, `theme`) backed by `frontend/stratomicon-ui/` and host-loaded `stratomicon-ui/stratomicon-ui.css` (`.skit-*` classes). Injected into `activate(context)`, `.nom` handler Web Components, and file-handler Web Components. See [`docs/guides/ui-kit.md`](ui-kit.md) for practical recipes and [`docs/specs/strat-ui-kit-spec-0.1.0-draft.md`](../specs/strat-ui-kit-spec-0.1.0-draft.md) for normative contracts.
 
 #### Permission Enforcement Matrix
@@ -135,9 +136,10 @@ Every manifest permission is enforced at both the frontend sandbox (`frontend/pl
 | `log:read` | **Core-only** (`OriginMismatch` for External) | `CoreApi::plugin_get_logs` | `pluginGetLogs` | Read the full unified diagnostic log buffer. |
 | `log:manage` | **Core-only** (`OriginMismatch` for External) | `CoreApi::plugin_clear_logs` | `pluginClearLogs` | Clear memory buffer and delete local daily log files. |
 | *(none required)* | Core or External | `CoreApi::record_plugin_log` (rate-limited, sanitized) | `context.log.*` / `pluginLogEvent` | Emit structured log events stamped `PLUGIN:<own_id>`. |
+| *(none required)* | Core or External | `CoreApi::plugin_{get,save,clear}_workspace_state` (active check, `256 KiB` Core / `64 KiB` External quota) | `context.state.*` / `plugin{Get,Save,Clear}WorkspaceState` | Persist and restore disposable per-vault plugin UI session state under `plugins.<own_id>` (zero secrets). |
 
 2. **Shell surface and event boundaries:**
-   - `shell.emit` blocks reserved `core:*` and shell lifecycle topics (`config:changed`, `file-handlers:changed`, `panel-view:changed`, `panel:toggled`, `plugins:changed`, `theme:changed`, `vault:opened`, `viewport:changed`, `viewport:focus-changed`, `viewport:split-changed`).
+   - `shell.emit` blocks reserved `core:*` and shell lifecycle topics (`config:changed`, `file-handlers:changed`, `panel-view:changed`, `panel:toggled`, `plugins:changed`, `session-state:changed`, `shell:external-file-drop`, `theme:changed`, `vault:opened`, `viewport:changed`, `viewport:focus-changed`, `viewport:split-changed`, `viewport:split-ratio-changed`).
    - Core-only host actions (`openVault`, `openVaultSwitcher`, `rebuildIndex`, `setTheme`, `toggleTheme`) throw for External plugins.
    - Custom global DOM IDs (`elementId`, `paneElementId`, `tabElementId`) are accepted only from verified Core plugins; duplicate viewport IDs and duplicate settings section IDs are rejected; External `default: true` viewports cannot displace an active Core default viewport.
    - Non-Core plugins may call `setStatus`, `setPanelOpen`, `activatePanelView`, `showContextMenu`, `setViewportSplit`, `setFocusedViewportPane`, and `closeSettings` only while owning the active Viewport, may call `activateViewport` only for their own viewports, and may call `openSettings(tabId)` only for their own settings section (or without a tab ID).
@@ -408,6 +410,41 @@ export async function activate(context) {
     };
 }
 ```
+
+### Step 3: Persist Disposable Per-Vault Session State (`context.state`)
+
+Use `context.state.registerProvider(...)` to persist ephemeral per-vault UI state (active view, filters, open tabs, scroll offsets) separately from durable preferences in `config.nom`. Never store secrets, tokens, or unsaved document buffers in `context.state`:
+
+```js
+disposers.push(
+    context.state.registerProvider({
+        version: 1,
+        capture() {
+            return {
+                filterText: state.filterText,
+                selectedColumnId: state.selectedColumnId,
+            };
+        },
+        restore(entry) {
+            if (!entry || entry.version !== 1 || !entry.data || typeof entry.data !== "object") {
+                return false;
+            }
+            state.filterText = typeof entry.data.filterText === "string" ? entry.data.filterText : "";
+            state.selectedColumnId =
+                typeof entry.data.selectedColumnId === "string" ? entry.data.selectedColumnId : null;
+            renderBoard();
+            return true;
+        },
+        resetToDefault() {
+            state.filterText = "";
+            state.selectedColumnId = null;
+            renderBoard();
+        },
+    })
+);
+```
+
+Call `context.state.markDirty()` whenever user interaction changes restorable state (the Shell debounces and batches writes every `450 ms` and flushes before vault switches, page hide, or app exit). If a Viewport requires a runtime precondition before restoring (for example a feature toggle), pass `canRestore: () => isFeatureEnabled` to `shell.registerViewport(...)`. If `restore(entry)` returns `false`, throws, or rejects, the Shell logs a warning, calls `resetToDefault()`, clears only your plugin's broken entry, and isolates sibling plugins.
 
 ## 5. Blueprint: Authoring `.nom` Block-Handler Plugins (Optional Core and External)
 

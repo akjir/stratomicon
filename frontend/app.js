@@ -10,7 +10,7 @@ import { createTransport } from "./transport.js";
 
 /**
  * Mounts the Stratomicon App Shell skeleton, connects transport, and activates discovered UI plugins.
- * @param {{ autoSaveDebounceMs?: number, documentObject?: Document, globalObject?: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, transport?: StratomiconTransport }} [options] Mount options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject?: Document, globalObject?: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, sessionStateDebounceMs?: number, transport?: StratomiconTransport }} [options] Mount options.
  * @returns {{ dispose: () => void, ready: Promise<void> }}
  */
 export function mountApp(options = {}) {
@@ -22,6 +22,7 @@ export function mountApp(options = {}) {
         globalObject,
         idleMemoryTrimDelayMs: options.idleMemoryTrimDelayMs,
         importPluginModule: options.importPluginModule,
+        sessionStateDebounceMs: options.sessionStateDebounceMs,
     });
 
     const initialize = async () => {

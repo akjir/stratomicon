@@ -240,6 +240,28 @@ shell.setTabsState(
         },
     })
 );
+// Persist and restore split tabs cleanly with `context.state.registerProvider(...)`.
+context.state.registerProvider({
+    version: 1,
+    capture: () => ui.splitWorkspace.serializeSplitWorkspace(workspace),
+    restore(entry) {
+        const hydrated = ui.splitWorkspace.hydrateSplitWorkspace(entry?.data, {
+            reconcileLocation: (location) => (isKnownView(location.key) ? location : null),
+        });
+        if (!hydrated) {
+            return false;
+        }
+        workspace = hydrated;
+        shell.setViewportSplit(workspace.split, { focusPane: workspace.focusedPaneId });
+        render();
+        return true;
+    },
+    resetToDefault() {
+        workspace = createDefaultWorkspace();
+        shell.setViewportSplit(false);
+        render();
+    },
+});
 ```
 
 ## 5. Multi-Selection and Generalized Pointer Drag

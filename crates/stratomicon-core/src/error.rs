@@ -228,6 +228,15 @@ pub enum CoreError {
         /// Maximum allowed byte length.
         max_length: usize,
     },
+    /// Workspace session state payload failed JSON schema, NUL-byte, or depth validation.
+    WorkspaceStateInvalidPayload,
+    /// Workspace session state payload or file exceeded the maximum allowed byte or entry cap.
+    WorkspaceStateTooLarge {
+        /// Actual byte length or entry count.
+        length: usize,
+        /// Maximum permitted byte length or entry count.
+        max_length: usize,
+    },
 }
 
 impl CoreError {
@@ -279,7 +288,8 @@ impl Display for CoreError {
             | Self::ConfigValueTooLarge { length, max_length }
             | Self::NomFileTooLarge { length, max_length }
             | Self::RawTextFileTooLarge { length, max_length }
-            | Self::VaultPathTooLong { length, max_length } => {
+            | Self::VaultPathTooLong { length, max_length }
+            | Self::WorkspaceStateTooLarge { length, max_length } => {
                 write!(
                     formatter,
                     "{} ({length} > {max_length} bytes)",
@@ -454,6 +464,14 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::UnsupportedFileHandlerExtension => ErrorPresentation::new(
             "unsupported_file_handler_extension",
             MSG_UNSUPPORTED_FILE_HANDLER_EXT,
+        ),
+        CoreError::WorkspaceStateInvalidPayload => ErrorPresentation::new(
+            "workspace_state_invalid_payload",
+            "Workspace state payload is invalid or exceeds nesting limits.",
+        ),
+        CoreError::WorkspaceStateTooLarge { .. } => ErrorPresentation::new(
+            "workspace_state_too_large",
+            "Workspace state payload exceeds the maximum allowed size.",
         ),
         _ => ErrorPresentation::new("internal_core_error", "Core operation failed."),
     }
@@ -679,6 +697,8 @@ mod tests {
             CoreError::VaultNotFound => "vault_not_found",
             CoreError::VaultNotOpen => "vault_not_open",
             CoreError::VaultPathTooLong { .. } => "vault_path_too_long",
+            CoreError::WorkspaceStateInvalidPayload => "workspace_state_invalid_payload",
+            CoreError::WorkspaceStateTooLarge { .. } => "workspace_state_too_large",
         }
     }
 
@@ -751,6 +771,12 @@ mod tests {
             CoreError::VaultNotFound => "Requested vault was not found.",
             CoreError::VaultNotOpen => "No vault is currently open.",
             CoreError::VaultPathTooLong { .. } => "Vault path exceeds the maximum allowed length.",
+            CoreError::WorkspaceStateInvalidPayload => {
+                "Workspace state payload is invalid or exceeds nesting limits."
+            }
+            CoreError::WorkspaceStateTooLarge { .. } => {
+                "Workspace state payload exceeds the maximum allowed size."
+            }
         }
     }
 

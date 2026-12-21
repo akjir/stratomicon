@@ -9,6 +9,7 @@ mod entities;
 mod files;
 mod plugins;
 mod vault;
+mod workspace_state;
 
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};

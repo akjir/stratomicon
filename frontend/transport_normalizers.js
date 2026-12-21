@@ -86,6 +86,11 @@ export function dispatchTransportCall(adapter, command, argumentsObject, transpo
             return adapter.openVaultFile(parameters.relativePath, parameters.mimeType ?? null);
         case "plugin_clear_logs":
             return adapter.pluginClearLogs(parameters.pluginId);
+        case "plugin_clear_workspace_state":
+            return adapter.pluginClearWorkspaceState(
+                parameters.pluginId,
+                parameters.expectedVaultEpoch ?? null
+            );
         case "plugin_copy_vault_file":
             return adapter.pluginCopyVaultFile(
                 parameters.pluginId,
@@ -110,6 +115,8 @@ export function dispatchTransportCall(adapter, command, argumentsObject, transpo
             return adapter.pluginGetLogs(parameters.pluginId);
         case "plugin_get_sync_rules_for":
             return adapter.pluginGetSyncRulesFor(parameters.pluginId, parameters.relativePath);
+        case "plugin_get_workspace_state":
+            return adapter.pluginGetWorkspaceState(parameters.pluginId);
         case "plugin_log_event":
             return adapter.pluginLogEvent(
                 parameters.pluginId,
@@ -149,6 +156,13 @@ export function dispatchTransportCall(adapter, command, argumentsObject, transpo
                 parameters.pluginId,
                 parameters.relativePath,
                 parameters.content
+            );
+        case "plugin_save_workspace_state":
+            return adapter.pluginSaveWorkspaceState(
+                parameters.pluginId,
+                parameters.version,
+                parameters.data,
+                parameters.expectedVaultEpoch ?? null
             );
         case "plugin_set_config_option":
             return adapter.pluginSetConfigOption(
@@ -1767,6 +1781,123 @@ export function normalizeWindowState(payload, transportKind) {
         frameMode: /** @type {string} */ (record.frameMode),
         maximized: /** @type {boolean} */ (record.maximized),
         platform: /** @type {string} */ (record.platform),
+    };
+}
+
+/**
+ * Validates one optional versioned Shell or plugin workspace state entry returned by backend transports.
+ * @param {unknown} payload Raw deserialized entry or `null`/`undefined`.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WorkspaceStateEntry | null}
+ */
+export function normalizeWorkspaceStateEntry(payload, transportKind) {
+    if (payload === null || payload === undefined) {
+        return null;
+    }
+    if (typeof payload !== "object" || Array.isArray(payload)) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid workspace state entry.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    if (
+        !Number.isInteger(record.version) ||
+        /** @type {number} */ (record.version) < 1 ||
+        !Object.hasOwn(record, "data") ||
+        (record.updatedUtc !== undefined &&
+            record.updatedUtc !== null &&
+            typeof record.updatedUtc !== "string")
+    ) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid workspace state entry.",
+            transportKind
+        );
+    }
+    return {
+        data: record.data,
+        updatedUtc: /** @type {string | null} */ (record.updatedUtc ?? null),
+        version: /** @type {number} */ (record.version),
+    };
+}
+
+/**
+ * Validates a boolean mutation acknowledgment returned by workspace state save/clear endpoints.
+ * @param {unknown} payload Raw deserialized mutation payload.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WorkspaceStateMutation}
+ */
+export function normalizeWorkspaceStateMutation(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid workspace state mutation response.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    if (typeof record.saved !== "boolean") {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid workspace state mutation response.",
+            transportKind
+        );
+    }
+    return { saved: record.saved };
+}
+
+/**
+ * Validates the active vault's complete workspace state snapshot returned by `getWorkspaceState`.
+ * @param {unknown} payload Raw deserialized snapshot payload.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {WorkspaceStateSnapshot}
+ */
+export function normalizeWorkspaceStateSnapshot(payload, transportKind) {
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid workspace state snapshot.",
+            transportKind
+        );
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    const hasValidMeta =
+        typeof record.enabled === "boolean" &&
+        Number.isFinite(record.vaultEpoch) &&
+        (record.vaultId === null ||
+            record.vaultId === undefined ||
+            typeof record.vaultId === "string") &&
+        typeof record.plugins === "object" &&
+        record.plugins !== null &&
+        !Array.isArray(record.plugins);
+    if (!hasValidMeta) {
+        throw new TransportError(
+            "invalid_response",
+            "Backend returned an invalid workspace state snapshot.",
+            transportKind
+        );
+    }
+    /** @type {Record<string, WorkspaceStateEntry>} */
+    const plugins = Object.create(null);
+    for (const [pluginId, rawEntry] of Object.entries(
+        /** @type {Record<string, unknown>} */ (record.plugins)
+    )) {
+        if (pluginId === "__proto__" || pluginId === "constructor" || pluginId === "prototype") {
+            continue;
+        }
+        const normalizedEntry = normalizeWorkspaceStateEntry(rawEntry, transportKind);
+        if (normalizedEntry !== null) {
+            plugins[pluginId] = normalizedEntry;
+        }
+    }
+    return {
+        enabled: /** @type {boolean} */ (record.enabled),
+        plugins,
+        shell: normalizeWorkspaceStateEntry(record.shell, transportKind),
+        vaultEpoch: /** @type {number} */ (record.vaultEpoch),
+        vaultId: /** @type {string | null} */ (record.vaultId ?? null),
     };
 }
 

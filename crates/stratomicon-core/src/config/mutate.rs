@@ -19,9 +19,9 @@ use super::types::{
     ConfigScope, ConfigTier, ConfigValue, StoredPluginPolicy, StoredVaultRecord, MAX_CONFIG_SCOPES,
 };
 use super::validation::{
-    ensure_tier_allows_directive, is_valid_config_key, scope_to_directive,
-    split_file_handler_value, validate_config_bounds, validate_option_entry, MAX_BLOCKS_PER_PLUGIN,
-    MAX_PLUGIN_CONFIG_BYTES,
+    ensure_tier_allows_directive, ensure_tier_allows_option, is_valid_config_key,
+    scope_to_directive, split_file_handler_value, validate_config_bounds, validate_option_entry,
+    MAX_BLOCKS_PER_PLUGIN, MAX_PLUGIN_CONFIG_BYTES,
 };
 
 impl StoredConfigFile {
@@ -89,6 +89,7 @@ impl StoredConfigFile {
         let directive = scope_to_directive(scope)?;
         ensure_tier_allows_directive(self.tier, &directive)?;
         for (key, value) in options {
+            ensure_tier_allows_option(self.tier, &directive, key)?;
             validate_option_entry(scope, key, value)?;
         }
         self.consolidate_duplicate_scope(&directive, now)?;
@@ -192,7 +193,7 @@ impl StoredConfigFile {
         now: NomUtcTimestamp,
     ) -> Result<(), CoreError> {
         let directive = scope_to_directive(scope)?;
-        ensure_tier_allows_directive(self.tier, &directive)?;
+        ensure_tier_allows_option(self.tier, &directive, key)?;
         validate_option_entry(scope, key, &value)?;
         self.consolidate_duplicate_scope(&directive, now)?;
 

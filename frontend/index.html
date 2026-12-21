@@ -477,6 +477,33 @@
                                 <option value="native">Native OS frame</option>
                             </select>
                         </div>
+
+                        <div class="settings-row" id="settings-restore-workspace-state-row">
+                            <div class="settings-row-info">
+                                <label class="settings-label" for="settings-restore-workspace-state-checkbox">Restore workspace state</label>
+                                <p class="muted-note">Reopen tabs, split panes, side panels, and plugin views for the active vault on launch. Disabling clears saved state for this vault.</p>
+                            </div>
+                            <label class="settings-checkbox-toggle" for="settings-restore-workspace-state-checkbox">
+                                <input
+                                    id="settings-restore-workspace-state-checkbox"
+                                    type="checkbox"
+                                    checked
+                                >
+                                <span>Enabled</span>
+                            </label>
+                        </div>
+
+                        <div class="settings-row" id="settings-reset-workspace-state-row">
+                            <div class="settings-row-info">
+                                <span class="settings-label">Reset saved workspace state</span>
+                                <p class="muted-note">Delete saved tabs, panel widths, and plugin UI state for the active vault without changing notes.</p>
+                            </div>
+                            <button
+                                class="btn btn-subtle btn-xs"
+                                id="settings-reset-workspace-state-button"
+                                type="button"
+                            >Reset saved state</button>
+                        </div>
                     </div>
 
                     <div class="settings-pane" id="settings-pane-file-handling" hidden>

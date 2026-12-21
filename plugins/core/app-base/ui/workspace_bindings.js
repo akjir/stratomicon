@@ -13,6 +13,7 @@ import {
 } from "./raw_editor_editing.js";
 import { syncAutoSizeTextareas } from "./views.js";
 import { computeCursorLineColumn, focusAndPlaceCaret } from "./workspace_helpers.js";
+import { getActiveTab } from "./workspace_model.js";
 
 /**
  * @typedef {import("./workspace_model.js").AppBaseControllers} AppBaseControllers
@@ -20,6 +21,7 @@ import { computeCursorLineColumn, focusAndPlaceCaret } from "./workspace_helpers
  * @typedef {import("./workspace_model.js").AppBaseRuntime} AppBaseRuntime
  */
 
+const SCROLL_STATE_DEBOUNCE_MS = 180;
 const SEARCH_DEBOUNCE_MS = 160;
 
 /**
@@ -149,6 +151,8 @@ export function bindSearchPaneListeners(runtime, controllers, disposers) {
         searchElements.searchInput,
         "input",
         () => {
+            runtime.state.searchQuery = searchElements.searchInput.value ?? "";
+            runtime.markSessionStateDirty();
             if (runtime.state.searchTimerId !== null) {
                 clearTimeout(runtime.state.searchTimerId);
             }
@@ -223,7 +227,44 @@ function bindAutoSizeResizeSync(runtime, pane) {
  */
 function bindViewportBodyListeners(runtime, controllers, pane) {
     bindAutoSizeResizeSync(runtime, pane);
+    bindWorkspaceScrollTracking(runtime, pane);
     bindRawEditorListeners(runtime, controllers, pane);
+}
+
+/**
+ * Tracks passive viewport scroll changes onto the active tab and marks workspace state dirty.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBasePaneRuntime} pane Mounted viewport pane runtime.
+ */
+function bindWorkspaceScrollTracking(runtime, pane) {
+    const scrollContainer = pane.viewport?.workspaceScroll;
+    if (!scrollContainer || typeof scrollContainer.addEventListener !== "function") {
+        return;
+    }
+    let scrollTimerId = null;
+    const handleScroll = () => {
+        const activeTab = getActiveTab(runtime.state.workspace, pane.paneId);
+        if (activeTab !== null && Number.isFinite(scrollContainer.scrollTop)) {
+            activeTab.scrollTop = Math.max(0, Math.round(scrollContainer.scrollTop));
+        }
+        if (scrollTimerId !== null) {
+            clearTimeout(scrollTimerId);
+        }
+        scrollTimerId = setTimeout(() => {
+            scrollTimerId = null;
+            if (!runtime.disposed) {
+                runtime.markSessionStateDirty();
+            }
+        }, SCROLL_STATE_DEBOUNCE_MS);
+    };
+    scrollContainer.addEventListener("scroll", handleScroll, { passive: true });
+    pane.disposers.push(() => {
+        if (scrollTimerId !== null) {
+            clearTimeout(scrollTimerId);
+            scrollTimerId = null;
+        }
+        scrollContainer.removeEventListener("scroll", handleScroll);
+    });
 }
 
 /**

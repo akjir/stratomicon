@@ -456,6 +456,98 @@ export function openTab(workspace, paneId, location = null) {
 }
 
 /**
+ * Serializes `workspace` into a JSON-compatible snapshot suitable for `context.state`.
+ * @param {UiSplitWorkspaceState} workspace Workspace state to serialize.
+ * @returns {UiSerializedSplitWorkspace}
+ */
+export function serializeSplitWorkspace(workspace) {
+    const config = getWorkspaceConfig(workspace);
+    const leftSerialized = serializeWorkspacePane(workspace.panes.left, config);
+    const rightSerialized = workspace.split
+        ? serializeWorkspacePane(workspace.panes.right, config)
+        : { activeTabIndex: 0, tabs: [] };
+    return {
+        focusedPaneId: workspace.split && workspace.focusedPaneId === "right" ? "right" : "left",
+        panes: {
+            left: leftSerialized,
+            right: rightSerialized,
+        },
+        split: Boolean(workspace.split),
+        version: 1,
+    };
+}
+
+/**
+ * Reconstructs a `UiSplitWorkspaceState` from a serialized snapshot, pruning invalid tabs via
+ * optional `options.reconcileLocation` and collapsing empty split panes cleanly.
+ * Returns `null` when the snapshot is structurally invalid or zero tabs survive reconciliation.
+ * @param {unknown} rawSnapshot Candidate serialized workspace snapshot.
+ * @param {UiWorkspaceLocationInput} defaultLocation Default location metadata for the workspace.
+ * @param {(UiSplitWorkspaceOptions & { reconcileLocation?: (location: UiWorkspaceLocation) => UiWorkspaceLocation | null }) | null} [options] Optional workspace config and location validator.
+ * @returns {UiSplitWorkspaceState | null}
+ */
+export function hydrateSplitWorkspace(rawSnapshot, defaultLocation, options = {}) {
+    if (
+        !rawSnapshot ||
+        typeof rawSnapshot !== "object" ||
+        Array.isArray(rawSnapshot) ||
+        /** @type {any} */ (rawSnapshot).version !== 1
+    ) {
+        return null;
+    }
+    const rawRecord = /** @type {Record<string, any>} */ (rawSnapshot);
+    if (
+        !rawRecord.panes ||
+        typeof rawRecord.panes !== "object" ||
+        !rawRecord.panes.left ||
+        !Array.isArray(rawRecord.panes.left.tabs)
+    ) {
+        return null;
+    }
+    const config = normalizeWorkspaceConfig(options);
+    const reconcileLocation =
+        typeof options?.reconcileLocation === "function" ? options.reconcileLocation : null;
+    const workspace = createSplitWorkspace(defaultLocation, options);
+    workspace.panes.left.tabs = [];
+    workspace.panes.left.activeTabId = null;
+    workspace.nextTabNumber = 1;
+
+    const leftPane = hydrateWorkspacePane(
+        rawRecord.panes.left,
+        workspace,
+        config,
+        reconcileLocation
+    );
+    const rightPane =
+        rawRecord.split && rawRecord.panes.right && Array.isArray(rawRecord.panes.right.tabs)
+            ? hydrateWorkspacePane(rawRecord.panes.right, workspace, config, reconcileLocation)
+            : { activeTabId: null, tabs: [] };
+
+    if (leftPane.tabs.length === 0 && rightPane.tabs.length === 0) {
+        return null;
+    }
+    if (leftPane.tabs.length === 0) {
+        workspace.panes.left.tabs = rightPane.tabs;
+        workspace.panes.left.activeTabId = rightPane.activeTabId;
+        workspace.split = false;
+        workspace.focusedPaneId = "left";
+    } else if (rightPane.tabs.length === 0) {
+        workspace.panes.left.tabs = leftPane.tabs;
+        workspace.panes.left.activeTabId = leftPane.activeTabId;
+        workspace.split = false;
+        workspace.focusedPaneId = "left";
+    } else {
+        workspace.panes.left.tabs = leftPane.tabs;
+        workspace.panes.left.activeTabId = leftPane.activeTabId;
+        workspace.panes.right.tabs = rightPane.tabs;
+        workspace.panes.right.activeTabId = rightPane.activeTabId;
+        workspace.split = true;
+        workspace.focusedPaneId = rawRecord.focusedPaneId === "right" ? "right" : "left";
+    }
+    return workspace;
+}
+
+/**
  * Stores an opaque per-history-entry state value on the active history slot of `paneId`.
  * @param {UiSplitWorkspaceState} workspace Mutable workspace state.
  * @param {ViewportPaneId} paneId Target pane identifier.
@@ -642,6 +734,137 @@ function normalizeWorkspaceConfig(rawOptions) {
         onNavigateTab:
             typeof safeOptions.onNavigateTab === "function" ? safeOptions.onNavigateTab : null,
         tabIdPrefix: rawPrefix.length > 0 ? rawPrefix : DEFAULT_TAB_ID_PREFIX,
+    };
+}
+
+/**
+ * Hydrates one serialized split-workspace pane with bounded tab/history limits and optional location filtering.
+ * @param {{ activeTabIndex?: unknown, tabs: Array<unknown> }} rawPane Serialized pane record.
+ * @param {UiSplitWorkspaceState} workspace Target workspace ID allocator.
+ * @param {WorkspaceRuntimeConfig} config Normalized workspace config.
+ * @param {((location: UiWorkspaceLocation) => UiWorkspaceLocation | null) | null} reconcileLocation Optional location filter.
+ * @returns {UiWorkspacePaneTabState}
+ */
+function hydrateWorkspacePane(rawPane, workspace, config, reconcileLocation) {
+    const requestedActiveIndex = Number.isInteger(rawPane.activeTabIndex)
+        ? Number(rawPane.activeTabIndex)
+        : 0;
+    /** @type {Array<UiWorkspaceTab>} */
+    const tabs = [];
+    let resolvedActiveIndex = -1;
+
+    for (
+        let index = 0;
+        index < rawPane.tabs.length && tabs.length < config.maxTabsPerPane;
+        index += 1
+    ) {
+        const rawTab = /** @type {any} */ (rawPane.tabs[index]);
+        if (!rawTab || typeof rawTab !== "object" || !rawTab.location) {
+            continue;
+        }
+        const hydratedTab = hydrateSingleWorkspaceTab(rawTab, workspace, config, reconcileLocation);
+        if (hydratedTab === null) {
+            continue;
+        }
+        if (index === requestedActiveIndex) {
+            resolvedActiveIndex = tabs.length;
+        } else if (resolvedActiveIndex === -1 && index > requestedActiveIndex) {
+            resolvedActiveIndex = tabs.length;
+        }
+        tabs.push(hydratedTab);
+    }
+
+    if (tabs.length === 0) {
+        return { activeTabId: null, tabs: [] };
+    }
+    if (resolvedActiveIndex < 0 || resolvedActiveIndex >= tabs.length) {
+        resolvedActiveIndex = tabs.length - 1;
+    }
+    return {
+        activeTabId: tabs[resolvedActiveIndex].id,
+        tabs,
+    };
+}
+
+/**
+ * Hydrates one serialized workspace tab and reconciles its location and history entries.
+ * @param {Record<string, any>} rawTab Serialized tab object.
+ * @param {UiSplitWorkspaceState} workspace Target workspace allocator.
+ * @param {WorkspaceRuntimeConfig} config Normalized workspace config.
+ * @param {((location: UiWorkspaceLocation) => UiWorkspaceLocation | null) | null} reconcileLocation Optional validator.
+ * @returns {UiWorkspaceTab | null}
+ */
+function hydrateSingleWorkspaceTab(rawTab, workspace, config, reconcileLocation) {
+    const normalizedLocation = cloneLocation(rawTab.location, config);
+    const verifiedLocation = reconcileLocation
+        ? reconcileLocation(normalizedLocation)
+        : normalizedLocation;
+    if (verifiedLocation === null) {
+        return null;
+    }
+    const finalLocation = cloneLocation(verifiedLocation, config);
+    const tab = createTabRecord(workspace, finalLocation, config);
+
+    const rawHistory = Array.isArray(rawTab.history) ? rawTab.history : [];
+    const sourceIndex = Number.isInteger(rawTab.historyIndex)
+        ? Number(rawTab.historyIndex)
+        : rawHistory.length - 1;
+    /** @type {Array<UiWorkspaceLocation>} */
+    const history = [];
+    let historyIndex = -1;
+    for (
+        let index = 0;
+        index < rawHistory.length && history.length < config.maxHistoryEntries;
+        index += 1
+    ) {
+        const entry = rawHistory[index];
+        if (!entry || typeof entry !== "object") {
+            continue;
+        }
+        const candidate = cloneLocation(entry, config);
+        const checked = reconcileLocation ? reconcileLocation(candidate) : candidate;
+        if (checked === null) {
+            continue;
+        }
+        history.push(cloneLocation(checked, config));
+        if (index <= sourceIndex) {
+            historyIndex = history.length - 1;
+        }
+    }
+    if (history.length > 0) {
+        tab.history = history;
+        tab.historyIndex = Math.max(0, Math.min(history.length - 1, historyIndex));
+        tab.historyStates = history.map(() => null);
+    }
+    if (rawTab.state && typeof rawTab.state === "object" && !Array.isArray(rawTab.state)) {
+        tab.state = config.cloneTabState
+            ? config.cloneTabState(rawTab.state, finalLocation)
+            : { ...rawTab.state };
+    }
+    return tab;
+}
+
+/**
+ * Serializes one pane's tab array and active index into a JSON-friendly snapshot object.
+ * @param {UiWorkspacePaneTabState} pane Source pane state.
+ * @param {WorkspaceRuntimeConfig} config Normalized workspace config.
+ * @returns {{ activeTabIndex: number, tabs: Array<UiSerializedWorkspaceTab> }}
+ */
+function serializeWorkspacePane(pane, config) {
+    const tabs = pane.tabs.slice(0, config.maxTabsPerPane);
+    const activeTabIndex = tabs.findIndex((tab) => tab.id === pane.activeTabId);
+    return {
+        activeTabIndex: activeTabIndex >= 0 ? activeTabIndex : 0,
+        tabs: tabs.map((tab) => ({
+            history: tab.history
+                .slice(0, config.maxHistoryEntries)
+                .map((entry) => cloneLocation(entry, config)),
+            historyIndex: Math.max(0, Math.min(tab.history.length - 1, tab.historyIndex)),
+            location: cloneLocation(tab.location, config),
+            state: config.cloneTabState
+                ? config.cloneTabState(tab.state, tab.location)
+                : { ...tab.state },
+        })),
     };
 }
 

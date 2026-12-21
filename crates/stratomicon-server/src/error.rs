@@ -340,7 +340,8 @@ const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusC
         | CoreError::RawTextFileTooLarge { .. }
         | CoreError::VaultFileLimitExceeded { .. }
         | CoreError::VaultLimitExceeded { .. }
-        | CoreError::VaultPathTooLong { .. } => Some(StatusCode::PAYLOAD_TOO_LARGE),
+        | CoreError::VaultPathTooLong { .. }
+        | CoreError::WorkspaceStateTooLarge { .. } => Some(StatusCode::PAYLOAD_TOO_LARGE),
         CoreError::EventSubscriberLimitExceeded { .. } => Some(StatusCode::SERVICE_UNAVAILABLE),
         CoreError::IndexFailure(_) | CoreError::Io(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
         CoreError::Plugin(plugin_error) => Some(status_code_for_plugin_error(plugin_error)),
@@ -434,7 +435,8 @@ mod tests {
             | CoreError::RawTextFileTooLarge { .. }
             | CoreError::VaultFileLimitExceeded { .. }
             | CoreError::VaultLimitExceeded { .. }
-            | CoreError::VaultPathTooLong { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            | CoreError::VaultPathTooLong { .. }
+            | CoreError::WorkspaceStateTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             CoreError::EventSubscriberLimitExceeded { .. } => StatusCode::SERVICE_UNAVAILABLE,
             CoreError::IndexFailure(_) | CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             CoreError::Plugin(plugin_error) => {
@@ -470,7 +472,8 @@ mod tests {
             | CoreError::SchemaValidationFailed { .. }
             | CoreError::UnsupportedFileHandlerExtension
             | CoreError::VaultMoveIntoSelf
-            | CoreError::VaultNotOpen => StatusCode::BAD_REQUEST,
+            | CoreError::VaultNotOpen
+            | CoreError::WorkspaceStateInvalidPayload => StatusCode::BAD_REQUEST,
         }
     }
 

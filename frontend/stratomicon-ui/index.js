@@ -71,10 +71,12 @@ import {
     getPane,
     goBack,
     goForward,
+    hydrateSplitWorkspace,
     moveTab,
     navigateTab,
     openSplit,
     openTab,
+    serializeSplitWorkspace,
     setHistoryState,
 } from "./split_workspace.js";
 import {
@@ -164,10 +166,12 @@ export function createStratomiconUiApi() {
             getPane,
             goBack,
             goForward,
+            hydrateSplitWorkspace,
             moveTab,
             navigateTab,
             openSplit,
             openTab,
+            serializeSplitWorkspace,
             setHistoryState,
         }),
         theme: Object.freeze({

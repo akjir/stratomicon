@@ -2116,4 +2116,144 @@ mod tests {
 
         let _ = fs::remove_dir_all(&vault_dir);
     }
+
+    async fn assert_workspace_state_disabled_and_excluded_from_mcp(router: &axum::Router) {
+        let (toggle_status, _) = send_json(
+            router,
+            Method::POST,
+            "/api/config/set",
+            Some(json!({
+                "scope": { "kind": "module", "name": "app" },
+                "key": "restore_workspace_state",
+                "value": false
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(toggle_status, StatusCode::OK);
+
+        let (reload_status, reload_snapshot) =
+            send_json(router, Method::GET, "/api/workspace-state", None, &[]).await;
+        assert_eq!(reload_status, StatusCode::OK);
+        assert_eq!(reload_snapshot["enabled"], json!(false));
+        assert!(reload_snapshot["shell"].is_null());
+
+        let (mcp_status, mcp_tools) = send_json(
+            router,
+            Method::POST,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            })),
+            &[
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "tools/list"),
+            ],
+        )
+        .await;
+        assert_eq!(mcp_status, StatusCode::OK);
+        assert!(
+            !mcp_tools.to_string().contains("workspace_state"),
+            "MCP must exclude UI-only workspace state tools"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_api_manages_workspace_state_and_excludes_it_from_mcp() {
+        let workspace = unique_temp_dir("workspace-state-http");
+        let config_path = workspace.join("config.nom");
+        let vault_a = workspace.join("VaultA");
+        fs::create_dir_all(&vault_a).expect("vault dir");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("core plugins");
+        let _ = state
+            .configure_config_path(&config_path)
+            .expect("config path");
+        let _ = state
+            .open_vault(Some(vault_a.to_str().expect("utf8")), false)
+            .expect("open vault");
+        let router = build_router(state);
+
+        let (initial_status, initial_snapshot) =
+            send_json(&router, Method::GET, "/api/workspace-state", None, &[]).await;
+        assert_eq!(initial_status, StatusCode::OK);
+        assert_eq!(initial_snapshot["enabled"], json!(true));
+        assert!(initial_snapshot["shell"].is_null());
+        let vault_epoch = initial_snapshot["vaultEpoch"].as_u64().expect("epoch");
+
+        let (batch_status, batch_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/workspace-state/batch",
+            Some(json!({
+                "expectedVaultEpoch": vault_epoch,
+                "shell": { "version": 1, "data": { "activeViewportId": "nom-workspace" } },
+                "plugins": {
+                    "app-base": { "version": 1, "data": { "split": true } }
+                }
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(batch_status, StatusCode::OK);
+        assert_eq!(batch_body["saved"], json!(true));
+
+        let (plugin_get_status, plugin_entry) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/workspace-state/get",
+            Some(json!({ "pluginId": "app-base" })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_get_status, StatusCode::OK);
+        assert_eq!(plugin_entry["data"]["split"], json!(true));
+
+        let (stale_status, stale_err) = send_json(
+            &router,
+            Method::POST,
+            "/api/workspace-state/shell",
+            Some(json!({
+                "version": 1,
+                "data": { "activeViewportId": "nom-workspace" },
+                "expectedVaultEpoch": vault_epoch + 99
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(stale_status, StatusCode::CONFLICT);
+        assert_eq!(stale_err["code"], json!("stale_vault_epoch"));
+
+        let (inactive_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/workspace-state/save",
+            Some(json!({
+                "pluginId": "nonexistent-plugin",
+                "version": 1,
+                "data": {},
+                "expectedVaultEpoch": vault_epoch
+            })),
+            &[],
+        )
+        .await;
+        assert!(
+            inactive_status == StatusCode::FORBIDDEN || inactive_status == StatusCode::NOT_FOUND
+        );
+
+        assert_workspace_state_disabled_and_excluded_from_mcp(&router).await;
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }

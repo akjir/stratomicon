@@ -64,6 +64,7 @@ export function createShellPluginManager(context) {
         emit,
         ensureActiveViewport,
         getActivePluginId,
+        getViewportSplitRatio,
         globalObject,
         isModalOpen,
         isPanelAvailable,
@@ -201,6 +202,8 @@ export function createShellPluginManager(context) {
             getViewportLayout: () => ({
                 focusedPaneId: state.focusedViewportPane,
                 split: state.viewportSplit,
+                splitRatio:
+                    typeof getViewportSplitRatio === "function" ? getViewportSplitRatio() : 0.5,
                 viewportId: state.activeViewportId,
             }),
             isContextMenuOpen: () => contextMenu.isOpen(),
@@ -978,6 +981,7 @@ function createViewportRegistrar(context, plugin) {
             throw new Error(`Viewport ID ${viewportId} is already registered.`);
         }
         const entry = {
+            canRestore: typeof spec.canRestore === "function" ? spec.canRestore : null,
             default: Boolean(spec.default),
             id: viewportId,
             mount: spec.mount,
@@ -1052,6 +1056,7 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
         documentObject,
         globalObject,
         importPluginModule,
+        sessionStateController,
         setStatus,
         state,
     } = context;
@@ -1094,6 +1099,15 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
             return;
         }
         const scopedTransport = createScopedPluginTransport(state.transport, plugin);
+        let stateRevoked = false;
+        const revokeStateCapability = () => {
+            stateRevoked = true;
+        };
+        /** @type {(() => void) & { isRevocation?: boolean }} */ (
+            revokeStateCapability
+        ).isRevocation = true;
+        registrationDisposers.add(revokeStateCapability);
+        const isContextAlive = () => !stateRevoked && !abortController.signal.aborted;
         const pluginContext = Object.freeze({
             autoSaveDebounceMs,
             config: createScopedPluginConfigApi(scopedTransport, plugin),
@@ -1105,6 +1119,13 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin) {
             plugin,
             shell: createShellApiForPlugin(plugin, registrationDisposers, abortController.signal),
             signal: abortController.signal,
+            state: sessionStateController
+                ? sessionStateController.createPluginStateApi(
+                      plugin,
+                      registrationDisposers,
+                      isContextAlive
+                  )
+                : undefined,
             systemFs: createScopedPluginSystemFsApi(state.transport, plugin),
             transport: scopedTransport,
             ui: STRATOMICON_UI,

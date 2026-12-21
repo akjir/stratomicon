@@ -32,15 +32,17 @@ const CORE_EVENT_TOPIC_MAP = new Map([
 
 /**
  * Creates the core event, config reconciliation, and vault hydration controller.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, setStatus: (message: string, tone?: string) => void, setTheme: (theme: string) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, isCompactViewport?: () => boolean, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { clearVaultContext: () => void, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, setStatus: (message: string, tone?: string) => void, setTheme: (theme: string) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
  * @returns {{ applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null) => Promise<VaultSnapshot | null> }}
  */
 export function createShellEventController(options) {
     const {
         emit,
         emitAsync,
+        isCompactViewport,
         pluginManager,
         refreshWindowState,
+        sessionStateController,
         setPanelOpen,
         setStatus,
         setTheme,
@@ -50,11 +52,13 @@ export function createShellEventController(options) {
     } = options;
 
     const clearOpenVaultState = () => {
+        sessionStateController?.clearVaultContext();
         pluginManager.unloadExternalUiPlugins();
         pluginManager.trimLazyPluginRuntimes?.();
         state.vaultSnapshot = null;
         vaultController.setVaultPath(null);
         settingsController.setExternalPluginsPath(null);
+        settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
     };
 
     const applyConfigSnapshotToShell = (config) => {
@@ -70,11 +74,20 @@ export function createShellEventController(options) {
             vaultController.setLanguage(savedLanguage);
         }
         const appConfiguration = config?.modules?.app;
-        if (typeof appConfiguration?.left_panel_open === "boolean") {
+        const compactViewport = typeof isCompactViewport === "function" && isCompactViewport();
+        if (!compactViewport && typeof appConfiguration?.left_panel_open === "boolean") {
             setPanelOpen("left", appConfiguration.left_panel_open, { persist: false });
         }
-        if (typeof appConfiguration?.right_panel_open === "boolean") {
+        if (!compactViewport && typeof appConfiguration?.right_panel_open === "boolean") {
             setPanelOpen("right", appConfiguration.right_panel_open, { persist: false });
+        }
+        if (typeof appConfiguration?.restore_workspace_state === "boolean") {
+            state.restoreWorkspaceState = appConfiguration.restore_workspace_state;
+            sessionStateController?.setEnabled(appConfiguration.restore_workspace_state);
+            settingsController.setRestoreWorkspaceState?.(
+                appConfiguration.restore_workspace_state,
+                state.vaultSnapshot !== null
+            );
         }
         const pluginsConfiguration = config?.modules?.plugins;
         if (pluginsConfiguration && typeof pluginsConfiguration === "object") {
@@ -114,9 +127,19 @@ export function createShellEventController(options) {
             vaultPath,
         };
         state.vaultSnapshot = hydratedSnapshot;
+        if (typeof state.transport.getConfig === "function") {
+            try {
+                const config = await state.transport.getConfig();
+                applyConfigSnapshotToShell(config);
+            } catch {
+                // Keep existing config snapshot on transient config fetch error.
+            }
+        }
         vaultController.setVaultPath(vaultPath);
         settingsController.setExternalPluginsPath(deriveExternalPluginsPath(vaultPath));
+        await sessionStateController?.prepareForOpenVault();
         await emitAsync("vault:opened", hydratedSnapshot);
+        await sessionStateController?.restoreAllPendingPlugins();
         setStatus(`Opened vault at ${vaultPath}.`, "info");
         return hydratedSnapshot;
     };

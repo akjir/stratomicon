@@ -40,6 +40,10 @@ import {
     syncPaneHeaderSplitButtons,
 } from "./workspace_pane_state.js";
 import { createWorkspaceRenderer } from "./workspace_renderer.js";
+import {
+    APP_BASE_STATE_VERSION,
+    captureAppBaseWorkspaceState,
+} from "./workspace_session_state.js";
 
 const DEFAULT_AUTO_SAVE_DEBOUNCE_MS = 450;
 
@@ -89,6 +93,16 @@ export function activate(context) {
     bindQuickSwitcherListeners(runtime, controllers, disposers);
     bindGlobalWorkspaceListeners(runtime, controllers, contextMenuActions, disposers);
     controllers.reactive.registerCoreEventHandlers(disposers);
+    if (typeof context.state?.registerProvider === "function") {
+        disposers.push(
+            context.state.registerProvider({
+                capture: () => captureAppBaseWorkspaceState(runtime),
+                resetToDefault: () => controllers.reactive.openDefaultInitialTab(),
+                restore: (saved) => controllers.reactive.restoreSavedWorkspaceState(saved),
+                version: APP_BASE_STATE_VERSION,
+            })
+        );
+    }
     void controllers.save.refreshEditorConfig();
 
     const initialVault = runtime.shell.getVaultSnapshot();
@@ -386,7 +400,9 @@ function createWorkspaceRuntime(context) {
         reactiveRefreshTimerId: null,
         renamingFilePath: null,
         renamingFolderPath: null,
+        searchQuery: "",
         searchTimerId: null,
+        splitRatio: 0.5,
         stats: null,
         vaultFiles: [],
         vaultFolders: [],
@@ -493,6 +509,9 @@ function createWorkspaceRuntime(context) {
         getVisiblePanes,
         globalObject,
         importPluginModule: context.importPluginModule,
+        markSessionStateDirty: () => {
+            context.state?.markDirty();
+        },
         ownedContainers: new Set([elements.quickSwitcher.quickSwitcherOverlay]),
         panes,
         pluginId: context.plugin?.id ?? "app-base",
@@ -503,6 +522,7 @@ function createWorkspaceRuntime(context) {
         resolvePaneForNode,
         shell: context.shell,
         state,
+        stateApi: context.state ?? null,
         transport: context.transport,
     };
 }
@@ -799,6 +819,7 @@ function registerRightListPanelView(runtime, controllers, disposers, descriptor)
                     () => {
                         state[descriptor.filterStateKey] = paneElements.filterInput.value ?? "";
                         controllers.explorer.syncRightPanelViews();
+                        runtime.markSessionStateDirty();
                     },
                     disposers
                 );
@@ -946,16 +967,39 @@ function registerViewport(runtime, controllers, disposers) {
                         syncRawText: true,
                     });
                 }
+                const mountedActiveTab = getActiveTab(state.workspace, resolvedPaneId);
+                if (
+                    mountedActiveTab !== null &&
+                    mountedActiveTab.highlightedBlockId === null &&
+                    Number.isFinite(mountedActiveTab.scrollTop) &&
+                    mountedActiveTab.scrollTop > 0 &&
+                    pane.viewport?.workspaceScroll
+                ) {
+                    pane.viewport.workspaceScroll.scrollTop = mountedActiveTab.scrollTop;
+                }
 
                 if (
                     resolvedPaneId === "left" &&
                     state.workspace.split &&
                     !shell.isViewportSplit?.()
                 ) {
-                    shell.setViewportSplit(true, { focusPane: state.workspace.focusedPaneId });
+                    shell.setViewportSplit(true, {
+                        focusPane: state.workspace.focusedPaneId,
+                        ratio: state.splitRatio,
+                    });
                 }
 
                 return () => {
+                    const activeTabOnUnmount = getActiveTab(state.workspace, resolvedPaneId);
+                    if (
+                        activeTabOnUnmount !== null &&
+                        Number.isFinite(pane.viewport?.workspaceScroll?.scrollTop)
+                    ) {
+                        activeTabOnUnmount.scrollTop = Math.max(
+                            0,
+                            Math.round(pane.viewport.workspaceScroll.scrollTop)
+                        );
+                    }
                     runtime.ownedContainers.delete(container);
                     controllers.renderer.disposeActiveDisplayView(resolvedPaneId);
                     controllers.renderer.disposeActivePluginHost(resolvedPaneId);
@@ -975,6 +1019,7 @@ function registerViewport(runtime, controllers, disposers) {
                 autocomplete.close();
                 controllers.explorer.syncRightPanelViews();
                 controllers.explorer.renderFileTree();
+                runtime.markSessionStateDirty();
             },
             order: 10,
             splittable: true,

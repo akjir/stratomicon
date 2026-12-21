@@ -256,6 +256,7 @@ async function deleteEntityById(runtime, controllers, targetId) {
             }
         }
         controllers.save.setNotice(`Deleted ${targetId}.`, "info");
+        runtime.markSessionStateDirty();
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
@@ -369,6 +370,7 @@ async function handleActivateTab(runtime, controllers, paneId, tabId) {
             shell.setFocusedViewportPane(resolvedPaneId);
         }
         await loadActiveTabFromBackend(runtime, controllers, resolvedPaneId, false);
+        runtime.markSessionStateDirty();
     }
 }
 
@@ -395,6 +397,7 @@ async function handleCloseOtherTabs(runtime, controllers, paneId, keepTabId) {
     } else {
         pushTabsToShell(runtime, controllers);
     }
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -418,6 +421,7 @@ async function handleCloseSplitPane(runtime, controllers, paneId) {
         return;
     }
     collapseSplitInShell(runtime, controllers, closed.promotedRightToLeft);
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -442,6 +446,7 @@ async function handleCloseTab(runtime, controllers, paneId, tabId) {
     const closed = closeTab(state.workspace, tabId, resolvedPaneId);
     if (closed.collapsedSplit) {
         collapseSplitInShell(runtime, controllers, closed.promotedRightToLeft);
+        runtime.markSessionStateDirty();
         return;
     }
     if (closed.closedActive) {
@@ -449,6 +454,7 @@ async function handleCloseTab(runtime, controllers, paneId, tabId) {
     } else {
         pushTabsToShell(runtime, controllers);
     }
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -474,6 +480,7 @@ async function handleMoveTab(runtime, controllers, moveRequest) {
         const reordered = moveTabBetweenPanes(state.workspace, tabId, targetPaneId, targetIndex);
         if (reordered.moved) {
             pushTabsToShell(runtime, controllers);
+            runtime.markSessionStateDirty();
         }
         return;
     }
@@ -499,6 +506,7 @@ async function handleMoveTab(runtime, controllers, moveRequest) {
             await loadActiveTabFromBackend(runtime, controllers, "left", false);
         }
         await loadActiveTabFromBackend(runtime, controllers, "right", false);
+        runtime.markSessionStateDirty();
         return;
     }
 
@@ -529,6 +537,7 @@ async function handleMoveTab(runtime, controllers, moveRequest) {
         } else {
             await loadActiveTabFromBackend(runtime, controllers, "left", false);
         }
+        runtime.markSessionStateDirty();
         return;
     }
 
@@ -537,6 +546,7 @@ async function handleMoveTab(runtime, controllers, moveRequest) {
         await loadActiveTabFromBackend(runtime, controllers, actualSourcePaneId, false);
     }
     await loadActiveTabFromBackend(runtime, controllers, targetPaneId, false);
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -555,6 +565,7 @@ async function handleNavigateHistory(runtime, controllers, delta, paneId) {
     const targetEntityId = navigateTabHistory(runtime.state.workspace, delta, pane.paneId);
     if (targetEntityId !== null) {
         await loadActiveTabFromBackend(runtime, controllers, pane.paneId, false);
+        runtime.markSessionStateDirty();
     }
 }
 
@@ -604,6 +615,7 @@ async function handleNewEmptyTab(runtime, controllers, paneId) {
     }
     syncPaneHeaderSplitButtons(runtime);
     await loadActiveTabFromBackend(runtime, controllers, targetPaneId, false);
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -639,6 +651,7 @@ async function handleSplitPane(runtime, controllers, sourcePaneId, sourceTabId =
     }
     syncPaneHeaderSplitButtons(runtime);
     await loadActiveTabFromBackend(runtime, controllers, splitResult.paneId, false);
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -903,6 +916,7 @@ async function openEntityById(runtime, controllers, entityId, blockId, openOptio
         result.paneId,
         openOptions.announceBlock ?? blockId !== null
     );
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -954,6 +968,7 @@ async function openExternalFallbackTab(
         buildExternalFallbackFile(opened)
     );
     controllers.save.setNotice(formatErrorMessage(error), "error");
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -1033,6 +1048,7 @@ async function openVaultFileByPath(runtime, controllers, relativePath, openOptio
             }
             syncPaneHeaderSplitButtons(runtime);
             displayOpenedInvalidNom(runtime, controllers, result.paneId, opened);
+            runtime.markSessionStateDirty();
             return;
         }
         if (opened.kind === "external_open") {
@@ -1076,6 +1092,7 @@ async function openVaultFileByPath(runtime, controllers, relativePath, openOptio
         }
         syncPaneHeaderSplitButtons(runtime);
         displayOpenedVaultFile(runtime, controllers, result.paneId, opened);
+        runtime.markSessionStateDirty();
     } catch (error) {
         controllers.save.setNotice(formatErrorMessage(error), "error");
     }
@@ -1240,6 +1257,7 @@ async function setEditMode(runtime, controllers, nextEditMode, paneId) {
     controllers.renderer.renderActiveWorkspace(pane.paneId, {
         syncRawText: pane.rawMode && !nextEditMode,
     });
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -1290,4 +1308,5 @@ async function setRawMode(runtime, controllers, nextRawMode, paneId) {
     pane.rawMode = nextRawMode;
     setActiveTabRawMode(state.workspace, nextRawMode, pane.paneId);
     controllers.renderer.renderActiveWorkspace(pane.paneId, { syncRawText: nextRawMode });
+    runtime.markSessionStateDirty();
 }

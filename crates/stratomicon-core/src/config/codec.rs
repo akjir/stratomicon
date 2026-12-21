@@ -22,9 +22,9 @@ use super::types::{
     MAX_CONFIG_FILE_BYTES,
 };
 use super::validation::{
-    directive_to_scope, is_tier_allowed_for_directive, is_valid_config_key,
-    is_valid_plugin_namespace, parse_config_entity_headers, validate_config_bounds,
-    validate_config_scopes, CONFIG_SPEC_VERSION,
+    directive_to_scope, is_tier_allowed_for_directive, is_tier_allowed_for_option,
+    is_valid_config_key, is_valid_plugin_namespace, parse_config_entity_headers,
+    validate_config_bounds, validate_config_scopes, CONFIG_SPEC_VERSION,
 };
 
 /// Validated in-memory `STRAT-CONFIG 0.8.0` file backed directly by a lossless `NOM Base 1.0.0` [`FileNode`].
@@ -34,13 +34,43 @@ pub(crate) struct StoredConfigFile {
     pub(super) file_node: FileNode,
     /// Verified tier declared in the file's `tier` direct Entity Field.
     pub(super) tier: ConfigTier,
+    /// Optional validated 10-character Base62 vault identifier (`tier == vault_local` only).
+    pub(super) vault_id: Option<String>,
 }
 
 impl StoredConfigFile {
     /// Creates a minimal valid `STRAT-CONFIG 0.8.0` file with zero blocks (`STRAT-CONFIG-014`).
     #[must_use]
     pub(crate) fn new_minimal(tier: ConfigTier, now: NomUtcTimestamp) -> Self {
-        let fields = vec![
+        Self::new_minimal_with_vault_id(tier, None, now)
+    }
+
+    /// Creates a minimal valid `tier vault_local` `config.nom` bound to `vault_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ConfigInvalidValue`] when `vault_id` is not a valid 10-char Base62 ID.
+    pub(crate) fn new_minimal_for_vault_local(
+        vault_id: &str,
+        now: NomUtcTimestamp,
+    ) -> Result<Self, CoreError> {
+        if !is_valid_entity_id(vault_id) {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        }
+        Ok(Self::new_minimal_with_vault_id(
+            ConfigTier::VaultLocal,
+            Some(vault_id.to_owned()),
+            now,
+        ))
+    }
+
+    /// Creates a minimal valid `STRAT-CONFIG 0.8.0` file with optional `vault_id` header.
+    fn new_minimal_with_vault_id(
+        tier: ConfigTier,
+        vault_id: Option<String>,
+        now: NomUtcTimestamp,
+    ) -> Self {
+        let mut fields = vec![
             FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::BareWord(CONFIG_SPEC_VERSION.to_owned())],
@@ -54,6 +84,14 @@ impl StoredConfigFile {
                 span: None,
             },
         ];
+        if let Some(ref id) = vault_id {
+            fields.push(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord(id.clone())],
+                name: "vault_id".to_owned(),
+                span: None,
+            });
+        }
         let file_node = FileNode {
             deleted: Vec::new(),
             entity: EntityNode {
@@ -66,7 +104,41 @@ impl StoredConfigFile {
             },
             nom_version: NOM_BASE_VERSION.to_owned(),
         };
-        Self { file_node, tier }
+        Self {
+            file_node,
+            tier,
+            vault_id,
+        }
+    }
+
+    /// Overlays this tier file's permitted options onto `document` (`STRAT-CONFIG-014`).
+    pub(crate) fn apply_overlay_to_document(&self, document: &mut ConfigDocument) {
+        let folded_blocks = self.ordered_scope_blocks_folded();
+        for (directive, blocks) in folded_blocks {
+            if !is_tier_allowed_for_directive(self.tier, &directive) {
+                continue;
+            }
+            let Some(scope) = directive_to_scope(&directive) else {
+                continue;
+            };
+            apply_folded_blocks_to_document(document, self.tier, &scope, &directive, &blocks);
+        }
+    }
+
+    /// Parses UTF-8 bytes of a `tier vault_local` `config.nom` and verifies `vault_id` matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when parsing, framing, tier verification, or `vault_id` check fails.
+    pub(crate) fn parse_strict_bytes_for_vault_local(
+        bytes: &[u8],
+        expected_vault_id: &str,
+    ) -> Result<Self, CoreError> {
+        let parsed = Self::parse_strict_bytes(bytes, Some(ConfigTier::VaultLocal))?;
+        if parsed.vault_id.as_deref() != Some(expected_vault_id) {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        }
+        Ok(parsed)
     }
 
     /// Parses UTF-8 bytes of a `STRAT-CONFIG 0.8.0` `NOM Base 1.0.0` file for read-only loading.
@@ -156,17 +228,7 @@ impl StoredConfigFile {
     #[must_use]
     pub(crate) fn to_effective_document(&self) -> ConfigDocument {
         let mut document = ConfigDocument::with_defaults();
-        let folded_blocks = self.ordered_scope_blocks_folded();
-
-        for (directive, blocks) in folded_blocks {
-            if !is_tier_allowed_for_directive(self.tier, &directive) {
-                continue;
-            }
-            let Some(scope) = directive_to_scope(&directive) else {
-                continue;
-            };
-            apply_folded_blocks_to_document(&mut document, &scope, &directive, &blocks);
-        }
+        self.apply_overlay_to_document(&mut document);
         document
     }
 
@@ -259,6 +321,7 @@ pub(super) fn map_nom_base_error(error: NomBaseError) -> CoreError {
 /// Projects one folded scope directive's blocks onto `document`.
 fn apply_folded_blocks_to_document(
     document: &mut ConfigDocument,
+    tier: ConfigTier,
     scope: &ConfigScope,
     directive: &str,
     blocks: &[&BlockNode],
@@ -269,11 +332,11 @@ fn apply_folded_blocks_to_document(
                 project_file_handling_block(document, scope, block);
             }
         }
-        "plugins" => project_plugins_blocks(document, scope, blocks),
+        "plugins" => project_plugins_blocks(document, tier, scope, blocks),
         "vaults" => project_vaults_blocks(document, scope, blocks),
         _ => {
             for block in blocks {
-                project_scalar_fields(document, scope, block);
+                project_scalar_fields(document, tier, scope, directive, block);
             }
         }
     }
@@ -493,12 +556,13 @@ fn project_handler_sub_block(sub_block: &BlockNode) -> Option<String> {
 /// Projects folded `plugins` Top-Level Blocks into flat `ConfigDocument` fields and policy lists.
 fn project_plugins_blocks(
     document: &mut ConfigDocument,
+    tier: ConfigTier,
     scope: &ConfigScope,
     blocks: &[&BlockNode],
 ) {
     let mut policies = BTreeMap::new();
     for block in blocks {
-        project_scalar_fields(document, scope, block);
+        project_scalar_fields(document, tier, scope, "plugins", block);
         collect_plugin_policy_sub_blocks(block, &mut policies);
     }
     let disabled: Vec<String> = policies
@@ -519,12 +583,21 @@ fn project_plugins_blocks(
     );
 }
 
-/// Projects direct scalar/list Fields of `block` into `document`.
-fn project_scalar_fields(document: &mut ConfigDocument, scope: &ConfigScope, block: &BlockNode) {
+/// Projects direct scalar/list Fields of `block` into `document`, enforcing field-level tier policy.
+fn project_scalar_fields(
+    document: &mut ConfigDocument,
+    tier: ConfigTier,
+    scope: &ConfigScope,
+    directive: &str,
+    block: &BlockNode,
+) {
     for member in &block.children {
         let BlockMember::Field(field) = member else {
             continue;
         };
+        if !is_tier_allowed_for_option(tier, directive, &field.name) {
+            continue;
+        }
         if let Some(value) = parse_field_to_config_value(field) {
             let _ = document.set(scope.clone(), &field.name, value);
         }
@@ -604,5 +677,9 @@ fn validate_config_file_node(
 
     validate_config_scopes(&file_node.entity.blocks, reject_duplicate_scopes)?;
     validate_config_bounds(&file_node)?;
-    Ok(StoredConfigFile { file_node, tier })
+    Ok(StoredConfigFile {
+        file_node,
+        tier,
+        vault_id,
+    })
 }

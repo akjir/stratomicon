@@ -20,12 +20,15 @@ use super::types::{
     StoredVaultRecord, CONFIG_FILE_NAME, MAX_CONFIG_FILE_BYTES,
 };
 
-/// Internal `CoreApi` coordinator combining `NOM Base 1.0.0` [`StoredConfigFile`], resolved
-/// [`ConfigDocument`], and optional atomic disk persistence.
+/// Internal `CoreApi` coordinator combining `NOM Base 1.0.0` [`StoredConfigFile`], optional
+/// per-vault `tier vault_local` overlay, resolved [`ConfigDocument`], and atomic disk persistence.
 pub(crate) struct ConfigStore {
     config_path: Option<PathBuf>,
     document: ConfigDocument,
     stored: StoredConfigFile,
+    vault_local_id: Option<String>,
+    vault_local_path: Option<PathBuf>,
+    vault_local_stored: Option<StoredConfigFile>,
 }
 
 impl ConfigStore {
@@ -34,12 +37,56 @@ impl ConfigStore {
     #[must_use]
     pub(crate) fn new() -> Self {
         let stored = StoredConfigFile::new_minimal(ConfigTier::Device, NomUtcTimestamp::now());
-        let document = stored.to_effective_document();
+        let document = compute_effective_document(&stored, None);
         Self {
             config_path: None,
             document,
             stored,
+            vault_local_id: None,
+            vault_local_path: None,
+            vault_local_stored: None,
         }
+    }
+
+    /// Attaches the active vault's optional `tier vault_local` `config.nom` overlay fault-tolerantly.
+    ///
+    /// Returns a static diagnostic reason string only when an existing file on disk was corrupt or
+    /// unreadable and ignored in favor of defaults.
+    pub(crate) fn attach_vault_local(
+        &mut self,
+        vault_id: &str,
+        path: Option<PathBuf>,
+    ) -> Option<&'static str> {
+        self.vault_local_id = Some(vault_id.to_owned());
+        self.vault_local_path = path;
+        self.vault_local_stored = None;
+
+        let warning = match self.vault_local_path.as_deref() {
+            Some(disk_path) => match read_bounded_config_bytes(disk_path) {
+                Ok(bytes) => {
+                    match StoredConfigFile::parse_strict_bytes_for_vault_local(&bytes, vault_id) {
+                        Ok(parsed) => {
+                            self.vault_local_stored = Some(parsed);
+                            None
+                        }
+                        Err(_) => Some("invalid_vault_local_config"),
+                    }
+                }
+                Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => None,
+                Err(_) => Some("vault_local_read_failed"),
+            },
+            None => None,
+        };
+        self.document = compute_effective_document(&self.stored, self.vault_local_stored.as_ref());
+        warning
+    }
+
+    /// Detaches any active per-vault `vault_local` config overlay without modifying files on disk.
+    pub(crate) fn detach_vault_local(&mut self) {
+        self.vault_local_id = None;
+        self.vault_local_path = None;
+        self.vault_local_stored = None;
+        self.document = compute_effective_document(&self.stored, None);
     }
 
     /// Applies a batch of set/remove mutations to `scope` with one clone, one serialization,
@@ -113,7 +160,7 @@ impl ConfigStore {
             Err(error) => return Err(error),
         };
 
-        self.document = loaded.to_effective_document();
+        self.document = compute_effective_document(&loaded, self.vault_local_stored.as_ref());
         self.stored = loaded;
         self.config_path = Some(path.to_path_buf());
         Ok(self.snapshot())
@@ -125,14 +172,64 @@ impl ConfigStore {
         &self.document
     }
 
-    /// Updates the attached on-disk `config.nom` path when its parent vault directory moved or renamed.
+    /// Updates the attached on-disk `config.nom` paths when a parent vault directory moved or renamed.
     pub(crate) fn remap_config_path_prefix(&mut self, old_prefix: &Path, new_prefix: &Path) {
-        let Some(current_path) = self.config_path.as_deref() else {
-            return;
-        };
-        if let Ok(suffix) = current_path.strip_prefix(old_prefix) {
-            self.config_path = Some(new_prefix.join(suffix));
+        if let Some(current_path) = self.config_path.as_deref() {
+            if let Ok(suffix) = current_path.strip_prefix(old_prefix) {
+                self.config_path = Some(new_prefix.join(suffix));
+            }
         }
+        if let Some(local_path) = self.vault_local_path.as_deref() {
+            if let Ok(suffix) = local_path.strip_prefix(old_prefix) {
+                self.vault_local_path = Some(new_prefix.join(suffix));
+            }
+        }
+    }
+
+    /// Removes one `local_only` option from the active vault's `vault_local` `config.nom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] on persistence failure.
+    pub(crate) fn remove_vault_local_option(
+        &mut self,
+        scope: &ConfigScope,
+        key: &str,
+    ) -> Result<ConfigSnapshot, CoreError> {
+        if self.vault_local_id.is_none() {
+            return Err(CoreError::VaultNotOpen);
+        }
+        let Some(mut candidate) = self.vault_local_stored.clone() else {
+            return Ok(self.snapshot());
+        };
+        let _ = candidate.remove_option(scope, key, NomUtcTimestamp::now())?;
+        self.commit_vault_local(candidate)?;
+        Ok(self.snapshot())
+    }
+
+    /// Sets one `local_only` option inside the active vault's `vault_local` `config.nom` atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] when tier policy,
+    /// validation, or disk persistence fails.
+    pub(crate) fn set_vault_local_option(
+        &mut self,
+        scope: &ConfigScope,
+        key: &str,
+        value: ConfigValue,
+    ) -> Result<ConfigSnapshot, CoreError> {
+        let Some(vault_id) = self.vault_local_id.as_deref() else {
+            return Err(CoreError::VaultNotOpen);
+        };
+        let now = NomUtcTimestamp::now();
+        let mut candidate = match self.vault_local_stored.clone() {
+            Some(existing) => existing,
+            None => StoredConfigFile::new_minimal_for_vault_local(vault_id, now)?,
+        };
+        candidate.set_option(scope, key, value, false, now)?;
+        self.commit_vault_local(candidate)?;
+        Ok(self.snapshot())
     }
 
     /// Removes one option from `scope` and atomically persists canonical `NOM 1.0.0` `config.nom`.
@@ -287,9 +384,28 @@ impl ConfigStore {
         if let Some(path) = self.config_path.as_deref() {
             write_config_atomically(path, &raw_nom)?;
         }
-        self.document = candidate.to_effective_document();
+        self.document = compute_effective_document(&candidate, self.vault_local_stored.as_ref());
         self.stored = candidate;
         Ok(raw_nom)
+    }
+
+    /// Persists `candidate` atomically to the active vault's `vault_local` `config.nom` (pruning when empty).
+    fn commit_vault_local(&mut self, candidate: StoredConfigFile) -> Result<(), CoreError> {
+        if candidate.file_node.entity.blocks.is_empty() {
+            if let Some(path) = self.vault_local_path.as_deref() {
+                delete_regular_config_file(path)?;
+            }
+            self.vault_local_stored = None;
+            self.document = compute_effective_document(&self.stored, None);
+            return Ok(());
+        }
+        let raw_nom = candidate.to_canonical_nom()?;
+        if let Some(path) = self.vault_local_path.as_deref() {
+            write_config_atomically(path, &raw_nom)?;
+        }
+        self.document = compute_effective_document(&self.stored, Some(&candidate));
+        self.vault_local_stored = Some(candidate);
+        Ok(())
     }
 
     /// Persists `candidate` atomically and commits in-memory state without cloning a [`ConfigSnapshot`].
@@ -303,6 +419,32 @@ impl Default for ConfigStore {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Computes the effective resolved [`ConfigDocument`] by overlaying `vault_local` over `device`.
+fn compute_effective_document(
+    device: &StoredConfigFile,
+    vault_local: Option<&StoredConfigFile>,
+) -> ConfigDocument {
+    let mut document = device.to_effective_document();
+    if let Some(local_override) = vault_local {
+        local_override.apply_overlay_to_document(&mut document);
+    }
+    document
+}
+
+/// Safely deletes a single non-symlink regular `config.nom` file when present.
+pub(crate) fn delete_regular_config_file(path: &Path) -> Result<bool, CoreError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(CoreError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    fs::remove_file(path)?;
+    Ok(true)
 }
 
 /// Parses existing `STRAT-CONFIG 0.8.0` bytes or migrates legacy pre-1.0 bytes atomically on disk.

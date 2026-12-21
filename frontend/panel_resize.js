@@ -4,8 +4,9 @@
 /**
  * Skeleton-owned horizontal drag and keyboard resize controller for symmetric Left and Right panels.
  *
- * Panel widths live strictly in session memory via CSS custom properties (`--left-panel-width`,
- * `--right-panel-width`) and are never persisted to `config.nom` or browser storage.
+ * Panel widths update live via CSS custom properties (`--left-panel-width`, `--right-panel-width`)
+ * and notify `onWidthCommit` on resize commit for optional disposable workspace session state
+ * persistence on desktop viewports. Widths are never persisted to `config.nom` or browser storage.
  */
 
 export const COMPACT_BREAKPOINT_PX = 900;
@@ -60,15 +61,16 @@ export function computeMaxPanelWidth(containerWidth, otherPanelWidth, ribbonWidt
 }
 
 /**
- * Creates a leak-free session-only resize controller for the App Shell Left and Right panels.
- * @param {{ documentObject: Document, elements: Record<string, any>, globalObject?: StratomiconGlobalObject, isPanelOpen: (side: "left" | "right") => boolean }} options Controller options.
- * @returns {{ cancel: (side?: "left" | "right") => void, clampToContainer: () => void, dispose: () => void, getPanelWidth: (side: "left" | "right") => number, setPanelWidth: (side: "left" | "right", width: number) => number }}
+ * Creates a leak-free resize controller for the App Shell Left and Right panels.
+ * @param {{ documentObject: Document, elements: Record<string, any>, globalObject?: StratomiconGlobalObject, isPanelOpen: (side: "left" | "right") => boolean, onWidthCommit?: (side: "left" | "right", width: number) => void }} options Controller options.
+ * @returns {{ cancel: (side?: "left" | "right") => void, clampToContainer: () => void, dispose: () => void, getPanelWidth: (side: "left" | "right") => number, resetPanelWidths: () => void, setPanelWidth: (side: "left" | "right", width: number) => number }}
  */
 export function createPanelResizeController(options) {
     const documentObject = options.documentObject;
     const elements = options.elements;
     const globalObject = options.globalObject ?? globalThis;
     const isPanelOpen = options.isPanelOpen;
+    const onWidthCommit = typeof options.onWidthCommit === "function" ? options.onWidthCommit : null;
     const disposers = [];
 
     const widths = {
@@ -130,6 +132,20 @@ export function createPanelResizeController(options) {
         const defaultWidth =
             side === "left" ? DEFAULT_LEFT_PANEL_WIDTH_PX : DEFAULT_RIGHT_PANEL_WIDTH_PX;
         setPanelWidth(side, defaultWidth);
+    };
+
+    const resetPanelWidths = () => {
+        widths.left = DEFAULT_LEFT_PANEL_WIDTH_PX;
+        widths.right = DEFAULT_RIGHT_PANEL_WIDTH_PX;
+        applyWidthCss("left");
+        applyWidthCss("right");
+        syncAccessibility();
+    };
+
+    const notifyWidthCommit = (side) => {
+        if (onWidthCommit !== null) {
+            onWidthCommit(side, widths[side]);
+        }
     };
 
     const clampToContainer = () => {
@@ -198,7 +214,7 @@ export function createPanelResizeController(options) {
         }
     };
 
-    const endSession = (restoreStartWidth) => {
+    const endSession = (restoreStartWidth, shouldCommit = false) => {
         detachSessionListeners();
         if (activeSession === null) {
             return;
@@ -210,6 +226,10 @@ export function createPanelResizeController(options) {
         documentObject.body?.classList?.remove("is-resizing-panel");
         if (restoreStartWidth) {
             setPanelWidth(finished.side, finished.startWidth);
+            return;
+        }
+        if (shouldCommit && widths[finished.side] !== finished.startWidth) {
+            notifyWidthCommit(finished.side);
         }
     };
 
@@ -234,7 +254,7 @@ export function createPanelResizeController(options) {
             return;
         }
         applyPointerPosition(event.clientX);
-        endSession(false);
+        endSession(false, true);
     };
 
     const handleSessionCancel = () => {
@@ -291,6 +311,7 @@ export function createPanelResizeController(options) {
         if (!isPanelOpen(side)) {
             return;
         }
+        const previousWidth = widths[side];
         const step = event.shiftKey ? KEYBOARD_RESIZE_FAST_STEP_PX : KEYBOARD_RESIZE_STEP_PX;
         if (event.key === "ArrowLeft") {
             event.preventDefault();
@@ -310,6 +331,9 @@ export function createPanelResizeController(options) {
             event.preventDefault();
             resetPanelWidth(side);
         }
+        if (widths[side] !== previousWidth) {
+            notifyWidthCommit(side);
+        }
     };
 
     const bindHandle = (side, handleElement) => {
@@ -320,8 +344,13 @@ export function createPanelResizeController(options) {
             beginDrag(side, handleElement, event);
         });
         addListener(handleElement, "dblclick", () => {
-            if (isPanelOpen(side)) {
-                resetPanelWidth(side);
+            if (!isPanelOpen(side)) {
+                return;
+            }
+            const previousWidth = widths[side];
+            resetPanelWidth(side);
+            if (widths[side] !== previousWidth) {
+                notifyWidthCommit(side);
             }
         });
         addListener(handleElement, "keydown", (event) => {
@@ -356,6 +385,7 @@ export function createPanelResizeController(options) {
         getPanelWidth(side) {
             return side === "left" ? widths.left : widths.right;
         },
+        resetPanelWidths,
         setPanelWidth,
     };
 }

@@ -55,6 +55,10 @@ impl ConfigDocument {
 
         let mut app = BTreeMap::new();
         app.insert("left_panel_open".to_owned(), ConfigValue::Bool(true));
+        app.insert(
+            "restore_workspace_state".to_owned(),
+            ConfigValue::Bool(true),
+        );
         app.insert("right_panel_open".to_owned(), ConfigValue::Bool(true));
         app.insert(
             "window_frame".to_owned(),

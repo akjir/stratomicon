@@ -127,6 +127,7 @@ export function createInitialShellState(documentObject) {
         openingVaultPath: null,
         platformCapabilities: null,
         pluginDescriptors: new Map(),
+        restoreWorkspaceState: true,
         ribbonActions: [],
         ribbonBottomActions: [],
         rightFooterItems: [],
@@ -350,6 +351,12 @@ export function queryShellElements(documentObject) {
         settingsPluginNavList: documentObject.getElementById("settings-plugin-nav-list"),
         settingsPluginNavSection: documentObject.getElementById("settings-plugin-nav-section"),
         settingsPluginPanes: documentObject.getElementById("settings-plugin-panes"),
+        settingsResetWorkspaceStateButton: documentObject.getElementById(
+            "settings-reset-workspace-state-button"
+        ),
+        settingsRestoreWorkspaceStateCheckbox: documentObject.getElementById(
+            "settings-restore-workspace-state-checkbox"
+        ),
         settingsTabAppearance: documentObject.getElementById("settings-tab-appearance"),
         settingsTabFileHandling: documentObject.getElementById("settings-tab-file-handling"),
         settingsTabPlugins: documentObject.getElementById("settings-tab-plugins"),

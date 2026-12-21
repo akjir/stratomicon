@@ -82,10 +82,12 @@ import {
     getPane,
     goBack,
     goForward,
+    hydrateSplitWorkspace,
     moveTab,
     navigateTab,
     openSplit,
     openTab,
+    serializeSplitWorkspace,
     setHistoryState,
 } from "../../frontend/stratomicon-ui/split_workspace.js";
 import {
@@ -721,6 +723,77 @@ test("split_workspace is domain-agnostic with custom plugin state, history state
     assert.deepEqual(rightCloned.state.filters, ["pinned"]);
     rightCloned.state.filters.push("extra");
     assert.deepEqual(soloTab.state.filters, ["pinned"], "cloneTabState must isolate cloned state");
+
+    // serializeSplitWorkspace + hydrateSplitWorkspace round-trip, pruning, and split collapse.
+    const serialized = serializeSplitWorkspace(workspace);
+    assert.equal(serialized.version, 1);
+    assert.equal(serialized.split, true);
+    const hydrated = hydrateSplitWorkspace(
+        serialized,
+        { key: "board:main", kind: "board", title: "Main board" },
+        {
+            cloneTabState: (state) => ({ ...state, filters: [.../** @type {string[]} */ (state.filters)] }),
+            tabIdPrefix: "board-tab",
+        }
+    );
+    assert.ok(hydrated);
+    assert.equal(hydrated.split, true);
+    assert.equal(hydrated.focusedPaneId, "right");
+    assert.deepEqual(getActiveTab(hydrated, "left")?.state.filters, ["pinned"]);
+    assert.deepEqual(getActiveTab(hydrated, "right")?.state.filters, ["pinned", "extra"]);
+
+    // Pruning all right-pane locations collapses split cleanly; pruning all tabs returns null.
+    const collapsed = hydrateSplitWorkspace(
+        serialized,
+        { key: "board:main", kind: "board", title: "Main board" },
+        {
+            reconcileLocation: (location) =>
+                location.key === "board:two" ? location : null,
+        }
+    );
+    assert.ok(collapsed);
+    assert.equal(collapsed.split, true);
+
+    const singlePane = hydrateSplitWorkspace(
+        {
+            ...serialized,
+            panes: {
+                left: serialized.panes.left,
+                right: {
+                    activeTabIndex: 0,
+                    tabs: [
+                        {
+                            history: [{ key: "board:gone", kind: "board", title: "Gone" }],
+                            historyIndex: 0,
+                            location: { key: "board:gone", kind: "board", title: "Gone" },
+                            state: {},
+                        },
+                    ],
+                },
+            },
+        },
+        { key: "board:main", kind: "board", title: "Main board" },
+        {
+            reconcileLocation: (location) =>
+                location.key === "board:gone" ? null : location,
+        }
+    );
+    assert.ok(singlePane);
+    assert.equal(singlePane.split, false);
+    assert.equal(singlePane.focusedPaneId, "left");
+
+    assert.equal(
+        hydrateSplitWorkspace(
+            serialized,
+            { key: "board:main", kind: "board", title: "Main board" },
+            { reconcileLocation: () => null }
+        ),
+        null
+    );
+    assert.equal(
+        hydrateSplitWorkspace({ version: 99 }, { key: "board:main", title: "Main" }),
+        null
+    );
 });
 
 test("selection_engine supports single, range, toggle, ordered getSelectedIds, cursor move, and marquee hit-test", () => {

@@ -3055,3 +3055,143 @@ test("Transport adapters enforce parity for writeClipboardText and keep it block
     }
     assert.equal(writtenPayloads.length, 1, "Invalid clipboard payloads must fail before Tauri IPC");
 });
+
+test("Transport adapters enforce parity for workspace state endpoints and block host-only routes from call()", async () => {
+    const sampleSnapshot = {
+        enabled: true,
+        plugins: {
+            "app-base": {
+                data: { split: false },
+                updatedUtc: "2026-12-21T10:00:00Z",
+                version: 1,
+            },
+        },
+        shell: {
+            data: { activeViewportId: "nom-workspace" },
+            updatedUtc: "2026-12-21T10:00:00Z",
+            version: 1,
+        },
+        vaultEpoch: 3,
+        vaultId: "8pQr2mK4nV",
+    };
+    const pluginEntry = sampleSnapshot.plugins["app-base"];
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command, payload) {
+                switch (command) {
+                    case "get_workspace_state":
+                        return sampleSnapshot;
+                    case "save_shell_workspace_state":
+                        assert.equal(payload.version, 1);
+                        return { saved: true };
+                    case "save_workspace_state_batch":
+                        assert.equal(payload.update.expectedVaultEpoch, 3);
+                        return { saved: true };
+                    case "clear_workspace_state":
+                        return { saved: true };
+                    case "plugin_get_workspace_state":
+                        assert.equal(payload.pluginId, "app-base");
+                        return pluginEntry;
+                    case "plugin_save_workspace_state":
+                        assert.equal(payload.pluginId, "app-base");
+                        assert.equal(payload.version, 1);
+                        return { saved: true };
+                    case "plugin_clear_workspace_state":
+                        assert.equal(payload.pluginId, "app-base");
+                        return { saved: true };
+                    default:
+                        throw new Error(`Unexpected Tauri command: ${command}`);
+                }
+            },
+        },
+    });
+
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url, init = {}) {
+            const parsedUrl = new URL(url);
+            const okJson = (value) => ({
+                ok: true,
+                async json() {
+                    return value;
+                },
+            });
+            if (parsedUrl.pathname === "/api/workspace-state" && init.method === "GET") {
+                return okJson(sampleSnapshot);
+            }
+            if (parsedUrl.pathname === "/api/workspace-state/shell" && init.method === "POST") {
+                return okJson({ saved: true });
+            }
+            if (parsedUrl.pathname === "/api/workspace-state/batch" && init.method === "POST") {
+                return okJson({ saved: true });
+            }
+            if (parsedUrl.pathname === "/api/workspace-state/clear" && init.method === "POST") {
+                return okJson({ saved: true });
+            }
+            if (
+                parsedUrl.pathname === "/api/plugins/workspace-state/get" &&
+                init.method === "POST"
+            ) {
+                return okJson(pluginEntry);
+            }
+            if (
+                parsedUrl.pathname === "/api/plugins/workspace-state/save" &&
+                init.method === "POST"
+            ) {
+                return okJson({ saved: true });
+            }
+            if (
+                parsedUrl.pathname === "/api/plugins/workspace-state/clear" &&
+                init.method === "POST"
+            ) {
+                return okJson({ saved: true });
+            }
+            throw new Error(`Unexpected HTTP call: ${init.method} ${parsedUrl.pathname}`);
+        },
+    });
+
+    const tauriSnapshot = await tauriAdapter.getWorkspaceState();
+    const httpSnapshot = await httpAdapter.getWorkspaceState();
+    assert.deepEqual(tauriSnapshot, httpSnapshot);
+    assert.equal(Object.getPrototypeOf(tauriSnapshot.plugins), null);
+    assert.deepEqual({ ...tauriSnapshot.plugins }, sampleSnapshot.plugins);
+    assert.deepEqual(tauriSnapshot.shell, sampleSnapshot.shell);
+
+    for (const adapter of [tauriAdapter, httpAdapter]) {
+        assert.deepEqual(
+            await adapter.saveShellWorkspaceState(1, { activeViewportId: "nom-workspace" }, 3),
+            { saved: true }
+        );
+        assert.deepEqual(
+            await adapter.saveWorkspaceStateBatch({
+                expectedVaultEpoch: 3,
+                plugins: { "app-base": { data: { split: false }, version: 1 } },
+                shell: { data: { activeViewportId: "nom-workspace" }, version: 1 },
+            }),
+            { saved: true }
+        );
+        assert.deepEqual(await adapter.clearWorkspaceState(), { saved: true });
+        assert.deepEqual(await adapter.pluginGetWorkspaceState("app-base"), pluginEntry);
+        assert.deepEqual(
+            await adapter.pluginSaveWorkspaceState("app-base", 1, { split: false }, 3),
+            { saved: true }
+        );
+        assert.deepEqual(await adapter.pluginClearWorkspaceState("app-base", 3), { saved: true });
+        assert.deepEqual(
+            await adapter.call("plugin_get_workspace_state", { pluginId: "app-base" }),
+            pluginEntry
+        );
+        for (const hostOnly of [
+            "get_workspace_state",
+            "save_shell_workspace_state",
+            "save_workspace_state_batch",
+            "clear_workspace_state",
+        ]) {
+            await assert.rejects(
+                () => adapter.call(hostOnly, {}),
+                (error) => error instanceof TransportError && error.code === "unknown_command"
+            );
+        }
+    }
+});

@@ -36,6 +36,7 @@ mod logging;
 mod nom;
 mod runtime;
 mod storage;
+mod workspace_state;
 
 pub use serde_json::Value as JsonValue;
 pub use stratomicon_library::{
@@ -106,4 +107,10 @@ pub use crate::storage::index::{
 pub use crate::storage::vault::{
     BuiltIndexRebuild, PreparedIndexRebuild, VaultEntry, VaultMutationResult,
     VaultRegistrySnapshot, VaultSnapshot, MAX_KNOWN_VAULTS, MAX_VAULT_NAME_BYTES,
+};
+pub use crate::workspace_state::{
+    WorkspaceStateBatchUpdate, WorkspaceStateEntry, WorkspaceStatePayload, WorkspaceStateSnapshot,
+    MAX_CORE_PLUGIN_STATE_BYTES, MAX_EXTERNAL_PLUGIN_STATE_BYTES, MAX_SHELL_STATE_BYTES,
+    MAX_WORKSPACE_STATE_FILE_BYTES, MAX_WORKSPACE_STATE_JSON_DEPTH, MAX_WORKSPACE_STATE_PLUGINS,
+    WORKSPACE_STATE_FILE_NAME, WORKSPACE_STATE_SCHEMA_VERSION,
 };

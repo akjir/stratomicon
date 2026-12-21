@@ -1038,10 +1038,64 @@ interface FilePickerOptions {
     title?: string | null;
 }
 
+/** One persisted versioned Shell or plugin workspace state entry. */
+interface WorkspaceStateEntry {
+    data: unknown;
+    updatedUtc: string | null;
+    version: number;
+}
+
+/** Input payload for saving a Shell or plugin workspace state entry. */
+interface WorkspaceStatePayload {
+    data: unknown;
+    version: number;
+}
+
+/** Batch update payload committing Shell and active plugin state entries atomically. */
+interface WorkspaceStateBatchUpdate {
+    expectedVaultEpoch?: number | null;
+    plugins?: Record<string, WorkspaceStatePayload | null>;
+    shell?: WorkspaceStatePayload | null;
+}
+
+/** Boolean acknowledgment returned when saving or clearing workspace state. */
+interface WorkspaceStateMutation {
+    saved: boolean;
+}
+
+/** Complete resolved per-vault workspace state snapshot returned by `getWorkspaceState`. */
+interface WorkspaceStateSnapshot {
+    enabled: boolean;
+    plugins: Record<string, WorkspaceStateEntry>;
+    shell: WorkspaceStateEntry | null;
+    vaultEpoch: number;
+    vaultId: string | null;
+}
+
+/** Plugin-owned state provider registered through `context.state.registerProvider(...)`. */
+interface PluginStateProvider {
+    capture: () => unknown;
+    resetToDefault?: () => Promise<void> | void;
+    restore: (saved: { data: unknown; version: number }) => Promise<boolean | void> | boolean | void;
+    version?: number;
+}
+
+/** Frozen capability-scoped plugin session state API injected as `context.state`. */
+interface PluginStateApi {
+    clear: () => Promise<boolean>;
+    isEnabled: () => boolean;
+    load: () => Promise<WorkspaceStateEntry | null>;
+    markDirty: () => void;
+    registerProvider: (provider: PluginStateProvider) => () => void;
+    runRestore: () => Promise<boolean>;
+    save: (data: unknown, options?: { immediate?: boolean; version?: number }) => Promise<boolean>;
+}
+
 /** Unified frontend-to-core transport contract implemented by Tauri IPC and HTTP adapters. */
 interface StratomiconTransport {
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
     clearLogs: () => Promise<LogSnapshot>;
+    clearWorkspaceState?: () => Promise<WorkspaceStateMutation>;
     closeVault: () => Promise<RuntimeStatus>;
     closeWindow: () => Promise<null>;
     copyVaultFile?: (
@@ -1067,6 +1121,7 @@ interface StratomiconTransport {
     getServerStatus: () => Promise<ServerStatus>;
     getSyncRulesFor: (relativePath: string) => Promise<ResolvedSyncRules>;
     getWindowState: () => Promise<WindowState>;
+    getWorkspaceState?: () => Promise<WorkspaceStateSnapshot>;
     invokePluginCommand: (
         pluginId: string,
         command: string,
@@ -1102,6 +1157,10 @@ interface StratomiconTransport {
     pickFiles: (options?: FilePickerOptions) => Promise<string[]>;
     pickFolder: (initialPath?: string | null, title?: string | null) => Promise<string | null>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginClearWorkspaceState?: (
+        pluginId: string,
+        expectedVaultEpoch?: number | null
+    ) => Promise<WorkspaceStateMutation>;
     pluginCopyVaultFile?: (
         pluginId: string,
         sourceRelativePath: string,
@@ -1120,6 +1179,7 @@ interface StratomiconTransport {
     ) => Promise<unknown>;
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
+    pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
     pluginLogEvent: (
         pluginId: string,
         level: string,
@@ -1153,6 +1213,12 @@ interface StratomiconTransport {
         relativePath: string,
         content: string
     ) => Promise<RawTextFileDetail>;
+    pluginSaveWorkspaceState?: (
+        pluginId: string,
+        version: number,
+        data: unknown,
+        expectedVaultEpoch?: number | null
+    ) => Promise<WorkspaceStateMutation>;
     pluginSetConfigOption: (
         pluginId: string,
         key: string,
@@ -1249,6 +1315,14 @@ interface StratomiconTransport {
     saveRawNom: (entityId: string, rawSource: string) => Promise<EntityDetail>;
     saveRawNomFile: (relativePath: string, rawSource: string) => Promise<RawNomSaveResult>;
     saveRawTextFile: (relativePath: string, content: string) => Promise<RawTextFileDetail>;
+    saveShellWorkspaceState?: (
+        version: number,
+        data: unknown,
+        expectedVaultEpoch?: number | null
+    ) => Promise<WorkspaceStateMutation>;
+    saveWorkspaceStateBatch?: (
+        update: WorkspaceStateBatchUpdate
+    ) => Promise<WorkspaceStateMutation>;
     setAllowExternalPlugins: (allowed: boolean) => Promise<PluginDescriptor[]>;
     setConfigOption: (
         scope: ConfigScope,
@@ -1307,6 +1381,10 @@ interface ScopedPluginTransport {
     openFileExternally?: (relativePath: string) => Promise<null>;
     openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
+    pluginClearWorkspaceState?: (
+        pluginId: string,
+        expectedVaultEpoch?: number | null
+    ) => Promise<WorkspaceStateMutation>;
     pluginCopyVaultFile: (
         pluginId: string,
         sourceRelativePath: string,
@@ -1325,6 +1403,7 @@ interface ScopedPluginTransport {
     ) => Promise<unknown>;
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
+    pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
     pluginLogEvent: (
         pluginId: string,
         level: string,
@@ -1358,6 +1437,12 @@ interface ScopedPluginTransport {
         relativePath: string,
         content: string
     ) => Promise<RawTextFileDetail>;
+    pluginSaveWorkspaceState?: (
+        pluginId: string,
+        version: number,
+        data: unknown,
+        expectedVaultEpoch?: number | null
+    ) => Promise<WorkspaceStateMutation>;
     pluginSetConfigOption: (
         pluginId: string,
         key: string,
@@ -1487,6 +1572,7 @@ interface ShellViewportPaneMountContext {
 interface ShellViewportLayout {
     focusedPaneId: ViewportPaneId;
     split: boolean;
+    splitRatio: number;
     viewportId: string | null;
 }
 
@@ -1912,6 +1998,7 @@ interface ShellPluginApi {
         pane?: ViewportPaneId;
     }) => () => void;
     registerViewport: (spec: {
+        canRestore?: () => boolean;
         default?: boolean;
         id: string;
         mount: (
@@ -1954,6 +2041,7 @@ interface ShellPluginContext {
     plugin: PluginDescriptor;
     shell: ShellPluginApi;
     readonly signal: AbortSignal;
+    state?: Readonly<PluginStateApi>;
     systemFs?: Readonly<SystemFsHostApi>;
     transport: Readonly<ScopedPluginTransport>;
     ui: Readonly<StratomiconUiApi>;
@@ -2532,6 +2620,25 @@ interface UiSplitWorkspaceTabCallbacks {
     onNewTab: (paneId: ViewportPaneId) => void;
 }
 
+/** Serialized tab record produced by `context.ui.splitWorkspace.serializeSplitWorkspace`. */
+interface UiSerializedWorkspaceTab {
+    history: UiWorkspaceLocation[];
+    historyIndex: number;
+    location: UiWorkspaceLocation;
+    state: Record<string, unknown>;
+}
+
+/** Serialized dual-pane workspace snapshot produced by `context.ui.splitWorkspace.serializeSplitWorkspace`. */
+interface UiSerializedSplitWorkspace {
+    focusedPaneId: ViewportPaneId;
+    panes: {
+        left: { activeTabIndex: number; tabs: UiSerializedWorkspaceTab[] };
+        right: { activeTabIndex: number; tabs: UiSerializedWorkspaceTab[] };
+    };
+    split: boolean;
+    version: 1;
+}
+
 /** Mutable dual-pane split workspace state managed by `context.ui.splitWorkspace`. */
 interface UiSplitWorkspaceState {
     defaultLocation: UiWorkspaceLocation;
@@ -2694,6 +2801,15 @@ interface StratomiconUiSplitWorkspaceApi {
     ) => UiWorkspacePaneTabState | null;
     goBack: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
     goForward: (workspace: UiSplitWorkspaceState, paneId: ViewportPaneId) => boolean;
+    hydrateSplitWorkspace: (
+        rawSnapshot: unknown,
+        defaultLocation: UiWorkspaceLocationInput,
+        options?:
+            | (UiSplitWorkspaceOptions & {
+                  reconcileLocation?: (location: UiWorkspaceLocation) => UiWorkspaceLocation | null;
+              })
+            | null
+    ) => UiSplitWorkspaceState | null;
     moveTab: (
         workspace: UiSplitWorkspaceState,
         moveRequest: ShellTabMoveRequest
@@ -2713,6 +2829,7 @@ interface StratomiconUiSplitWorkspaceApi {
         paneId: ViewportPaneId,
         location?: UiWorkspaceLocationInput | null
     ) => UiWorkspaceTab;
+    serializeSplitWorkspace: (workspace: UiSplitWorkspaceState) => UiSerializedSplitWorkspace;
     setHistoryState: (
         workspace: UiSplitWorkspaceState,
         paneId: ViewportPaneId,
@@ -2794,6 +2911,7 @@ interface ShellStatusItemEntry extends ShellSlotItemEntry {
 
 /** Registered viewport contribution tracked by the App Shell host. */
 interface ShellViewportEntry {
+    canRestore?: (() => boolean) | null;
     default: boolean;
     id: string;
     mount: (
@@ -2839,6 +2957,7 @@ interface ShellHostState {
     openingVaultPath: string | null;
     platformCapabilities: PlatformCapabilities | null;
     pluginDescriptors: Map<string, PluginDescriptor>;
+    restoreWorkspaceState: boolean;
     ribbonActions: ShellRibbonActionEntry[];
     ribbonBottomActions: ShellRibbonActionEntry[];
     rightFooterItems: ShellSlotItemEntry[];
@@ -2890,6 +3009,7 @@ interface ShellSettingsController {
         globalWasmEnabled?: boolean;
     }) => void;
     setPlugins: (plugins: PluginDescriptor[]) => void;
+    setRestoreWorkspaceState?: (enabled: boolean, hasActiveVault?: boolean) => void;
     setTheme: (theme: string) => void;
     setTransport: (transport: StratomiconTransport | null) => void;
     setWindowState: (windowState: WindowState) => void;
@@ -2939,6 +3059,7 @@ interface ShellPluginManagerContext {
     emit: (eventName: string, payload?: unknown) => void;
     ensureActiveViewport: () => void;
     getActivePluginId: () => string | null;
+    getViewportSplitRatio?: () => number;
     globalObject: StratomiconGlobalObject;
     importPluginModule: (url: string) => Promise<unknown>;
     isModalOpen?: () => boolean;
@@ -2967,6 +3088,13 @@ interface ShellPluginManagerContext {
         split: boolean,
         splitOptions?: { focusPane?: ViewportPaneId; ratio?: number }
     ) => boolean;
+    sessionStateController?: {
+        createPluginStateApi: (
+            plugin: PluginDescriptor,
+            registrationDisposers: Set<() => void>,
+            isAlive: () => boolean
+        ) => Readonly<PluginStateApi>;
+    };
     settingsController: ShellSettingsController;
     state: ShellHostState;
     syncActivePluginSurfaces: () => void;

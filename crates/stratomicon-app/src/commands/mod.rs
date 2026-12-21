@@ -10,6 +10,7 @@ pub(crate) mod platform_window;
 pub(crate) mod plugins;
 pub(crate) mod system_fs;
 pub(crate) mod vault;
+pub(crate) mod workspace_state;
 
 use std::env;
 use std::sync::OnceLock;
@@ -130,6 +131,13 @@ macro_rules! build_tauri_invoke_handler {
             vault::start_server,
             vault::stop_server,
             vault::trim_memory,
+            workspace_state::clear_workspace_state,
+            workspace_state::get_workspace_state,
+            workspace_state::plugin_clear_workspace_state,
+            workspace_state::plugin_get_workspace_state,
+            workspace_state::plugin_save_workspace_state,
+            workspace_state::save_shell_workspace_state,
+            workspace_state::save_workspace_state_batch,
         ]
     };
 }

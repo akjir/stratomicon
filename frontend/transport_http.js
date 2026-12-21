@@ -42,6 +42,9 @@ import {
     normalizeVaultMutationResult,
     normalizeVaultRegistrySnapshot,
     normalizeVaultSnapshot,
+    normalizeWorkspaceStateEntry,
+    normalizeWorkspaceStateMutation,
+    normalizeWorkspaceStateSnapshot,
 } from "./transport_normalizers.js";
 
 const BROWSER_PLATFORM_CAPABILITIES = Object.freeze({
@@ -102,6 +105,10 @@ export function createHttpTransport(configuration) {
         async clearLogs() {
             const payload = await sendJson("POST", "/api/logs/clear", {});
             return normalizeLogSnapshot(payload, "http");
+        },
+        async clearWorkspaceState() {
+            const payload = await sendJson("POST", "/api/workspace-state/clear", {});
+            return normalizeWorkspaceStateMutation(payload, "http");
         },
         async closeVault() {
             const payload = await sendJson("POST", "/api/vault/close", {});
@@ -182,6 +189,10 @@ export function createHttpTransport(configuration) {
         },
         async getWindowState() {
             return { ...BROWSER_WINDOW_STATE };
+        },
+        async getWorkspaceState() {
+            const payload = await sendJson("GET", "/api/workspace-state");
+            return normalizeWorkspaceStateSnapshot(payload, "http");
         },
         async invokePluginCommand(pluginId, command, payload = {}) {
             return sendJson("POST", "/api/plugins/invoke", {
@@ -287,6 +298,13 @@ export function createHttpTransport(configuration) {
             const payload = await sendJson("POST", "/api/plugins/logs/clear", { pluginId });
             return normalizeLogSnapshot(payload, "http");
         },
+        async pluginClearWorkspaceState(pluginId, expectedVaultEpoch = null) {
+            const payload = await sendJson("POST", "/api/plugins/workspace-state/clear", {
+                expectedVaultEpoch,
+                pluginId,
+            });
+            return normalizeWorkspaceStateMutation(payload, "http");
+        },
         async pluginCopyVaultFile(pluginId, sourceRelativePath, targetRelativePath) {
             const payload = await sendJson("POST", "/api/plugins/files/copy", {
                 pluginId,
@@ -327,6 +345,12 @@ export function createHttpTransport(configuration) {
                 relativePath,
             });
             return normalizeSyncRules(payload, "http");
+        },
+        async pluginGetWorkspaceState(pluginId) {
+            const payload = await sendJson("POST", "/api/plugins/workspace-state/get", {
+                pluginId,
+            });
+            return normalizeWorkspaceStateEntry(payload, "http");
         },
         async pluginLogEvent(pluginId, level, event, fields = {}, message = null) {
             const payload = await sendJson("POST", "/api/plugins/logs/emit", {
@@ -383,6 +407,15 @@ export function createHttpTransport(configuration) {
                 relativePath,
             });
             return normalizeRawTextFileDetail(payload, "http");
+        },
+        async pluginSaveWorkspaceState(pluginId, version, data, expectedVaultEpoch = null) {
+            const payload = await sendJson("POST", "/api/plugins/workspace-state/save", {
+                data,
+                expectedVaultEpoch,
+                pluginId,
+                version,
+            });
+            return normalizeWorkspaceStateMutation(payload, "http");
         },
         async pluginSetConfigOption(pluginId, key, value, scope = null) {
             return sendJson("POST", "/api/plugins/config/set", {
@@ -494,6 +527,18 @@ export function createHttpTransport(configuration) {
                 relativePath,
             });
             return normalizeRawTextFileDetail(payload, "http");
+        },
+        async saveShellWorkspaceState(version, data, expectedVaultEpoch = null) {
+            const payload = await sendJson("POST", "/api/workspace-state/shell", {
+                data,
+                expectedVaultEpoch,
+                version,
+            });
+            return normalizeWorkspaceStateMutation(payload, "http");
+        },
+        async saveWorkspaceStateBatch(update) {
+            const payload = await sendJson("POST", "/api/workspace-state/batch", update ?? {});
+            return normalizeWorkspaceStateMutation(payload, "http");
         },
         async setAllowExternalPlugins(allowed) {
             const payload = await sendJson("POST", "/api/plugins/external-allowed", {

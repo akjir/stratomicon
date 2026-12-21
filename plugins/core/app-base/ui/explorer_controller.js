@@ -466,6 +466,7 @@ async function mountNewlyCreatedEntity(runtime, controllers, targetPane, created
         focusInlineTarget: true,
         syncRawText: true,
     });
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -882,6 +883,7 @@ function syncSearchFilters(runtime, controllers) {
             state.filterDirective = directive;
             syncSearchFilters(runtime, controllers);
             void applySearchAndFilter(runtime, controllers);
+            runtime.markSessionStateDirty();
         }
     );
 }
@@ -904,6 +906,7 @@ function toggleCollapseAllFolders(runtime, controllers) {
         }
     }
     renderFileTree(runtime, controllers);
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -920,6 +923,7 @@ function toggleFolderCollapsed(runtime, controllers, folderPath) {
     }
     updateCollapseFoldersButton(runtime);
     renderFileTree(runtime, controllers);
+    runtime.markSessionStateDirty();
 }
 
 /**
@@ -940,6 +944,7 @@ function toggleOutlineBlockHighlight(runtime, controllers, blockId) {
     if (nextBlockId !== null) {
         scrollToBlock(runtime, nextBlockId, focusedPane.paneId);
     }
+    runtime.markSessionStateDirty();
 }
 
 /**

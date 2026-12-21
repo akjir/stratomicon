@@ -16,6 +16,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   historyIndex: number,
  *   id: string,
  *   rawMode: boolean,
+ *   scrollTop: number,
  *   vaultFilePath: string | null,
  * }} WorkspaceTab
  */
@@ -223,7 +224,9 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   reactiveRefreshTimerId: ReturnType<typeof setTimeout> | null,
  *   renamingFilePath: string | null,
  *   renamingFolderPath: string | null,
+ *   searchQuery: string,
  *   searchTimerId: ReturnType<typeof setTimeout> | null,
+ *   splitRatio: number,
  *   stats: IndexStats | null,
  *   vaultFiles: Array<VaultFileEntry>,
  *   vaultFolders: Array<string>,
@@ -263,6 +266,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   getVisiblePanes: () => Array<AppBasePaneRuntime>,
  *   globalObject: StratomiconGlobalObject,
  *   importPluginModule: (url: string) => Promise<unknown>,
+ *   markSessionStateDirty: () => void,
  *   ownedContainers: Set<HTMLElement>,
  *   panes: {
  *     left: AppBasePaneRuntime,
@@ -276,6 +280,7 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   resolvePaneForNode: (node: EventTarget | Node | null | undefined) => AppBasePaneRuntime,
  *   shell: ShellPluginApi,
  *   state: AppBaseState,
+ *   stateApi: Readonly<PluginStateApi> | null,
  *   transport: Readonly<ScopedPluginTransport>,
  * }} AppBaseRuntime
  */
@@ -368,9 +373,11 @@ import { rewriteFolderPrefix, splitFileNameStemExtension } from "./workspace_hel
  *   applyVaultSnapshot: (snapshot: VaultSnapshot | null | undefined) => Promise<void>,
  *   clearReactiveRefreshTimer: () => void,
  *   hideExternalChangeBanner: (paneId?: ViewportPaneId | "all") => void,
+ *   openDefaultInitialTab: () => Promise<void>,
  *   registerCoreEventHandlers: (disposers: Array<() => void>) => void,
  *   reloadActiveEntityFromDisk: (reloadOptions?: { force?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
  *   reloadActiveVaultFileFromDisk: (reloadOptions?: { force?: boolean, paneId?: ViewportPaneId }) => Promise<void>,
+ *   restoreSavedWorkspaceState: (saved: { data: unknown, version: number }) => Promise<boolean>,
  *   showExternalChangeBanner: (paneId: ViewportPaneId, message: string, conflictInfo: { deleted?: boolean, entityId?: string | null, message?: string, relativePath?: string }) => void,
  * }} AppBaseReactiveController
  */
@@ -1335,6 +1342,7 @@ function createEmptyTab(workspace) {
         historyIndex: -1,
         id: tabId,
         rawMode: false,
+        scrollTop: 0,
         vaultFilePath: null,
     };
 }

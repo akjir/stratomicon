@@ -20,7 +20,7 @@ const SETTINGS_TAB_TITLES = new Map([
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void> }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void> }} options Controller dependencies.
  * @returns {ShellSettingsController}
  */
 export function createShellSettingsController(options) {
@@ -31,6 +31,8 @@ export function createShellSettingsController(options) {
         onFileHandlersChanged,
         onNotify,
         onPluginsChanged,
+        onResetWorkspaceState,
+        onRestoreWorkspaceStateChange,
         onThemeChange,
         onWindowFrameChange,
     } = options;
@@ -43,8 +45,10 @@ export function createShellSettingsController(options) {
         fileHandlers: [],
         fileHandlingSearchQuery: "",
         globalWasmEnabled: true,
+        hasActiveVault: false,
         pluginSections: [],
         plugins: [],
+        restoreWorkspaceState: true,
         searchQuery: "",
         serverStatus: null,
         transport: null,
@@ -171,6 +175,7 @@ export function createShellSettingsController(options) {
             }
         }
         renderPluginSettingsSections();
+    syncRestoreWorkspaceStateControls();
 
         if (normalized === "file_handling") {
             void refreshFileHandlers();
@@ -641,6 +646,7 @@ export function createShellSettingsController(options) {
         };
         state.pluginSections.push(entry);
         renderPluginSettingsSections();
+    syncRestoreWorkspaceStateControls();
         renderPlugins();
 
         let disposed = false;
@@ -656,6 +662,7 @@ export function createShellSettingsController(options) {
             }
             const wasActive = state.activeTab === entry.id;
             renderPluginSettingsSections();
+    syncRestoreWorkspaceStateControls();
             renderPlugins();
             if (wasActive) {
                 setActiveSettingsTab("appearance");
@@ -689,10 +696,35 @@ export function createShellSettingsController(options) {
         onThemeChange(nextTheme);
     });
 
+    const syncRestoreWorkspaceStateControls = () => {
+        if (elements.settingsRestoreWorkspaceStateCheckbox) {
+            elements.settingsRestoreWorkspaceStateCheckbox.checked = Boolean(
+                state.restoreWorkspaceState
+            );
+            elements.settingsRestoreWorkspaceStateCheckbox.disabled = !state.hasActiveVault;
+        }
+        if (elements.settingsResetWorkspaceStateButton) {
+            elements.settingsResetWorkspaceStateButton.disabled = !state.hasActiveVault;
+        }
+    };
+
     addListener(elements.settingsWindowFrameSelect, "change", () => {
         const nextFrame =
             elements.settingsWindowFrameSelect.value === "native" ? "native" : "custom";
         void onWindowFrameChange(nextFrame);
+    });
+
+    addListener(elements.settingsRestoreWorkspaceStateCheckbox, "change", () => {
+        const nextEnabled = Boolean(elements.settingsRestoreWorkspaceStateCheckbox?.checked);
+        if (typeof onRestoreWorkspaceStateChange === "function") {
+            void onRestoreWorkspaceStateChange(nextEnabled);
+        }
+    });
+
+    addListener(elements.settingsResetWorkspaceStateButton, "click", () => {
+        if (typeof onResetWorkspaceState === "function") {
+            void onResetWorkspaceState();
+        }
     });
 
     addListener(elements.serverToggleButton, "click", () => {
@@ -745,6 +777,7 @@ export function createShellSettingsController(options) {
     });
 
     renderPluginSettingsSections();
+    syncRestoreWorkspaceStateControls();
 
     return {
         closeSettings,
@@ -792,6 +825,13 @@ export function createShellSettingsController(options) {
         setPlugins(plugins) {
             state.plugins = Array.isArray(plugins) ? plugins : [];
             renderPlugins();
+        },
+        setRestoreWorkspaceState(enabled, hasActiveVault) {
+            state.restoreWorkspaceState = Boolean(enabled);
+            if (typeof hasActiveVault === "boolean") {
+                state.hasActiveVault = hasActiveVault;
+            }
+            syncRestoreWorkspaceStateControls();
         },
         setTheme(theme) {
             if (elements.settingsThemeSelect) {

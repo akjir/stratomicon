@@ -14,6 +14,8 @@ pub use stratomicon_protocol::{
     RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
     RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultFileEntryDto,
     VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+    WorkspaceStateBatchUpdateDto, WorkspaceStateEntryDto, WorkspaceStateMutationDto,
+    WorkspaceStateSnapshotDto,
 };
 
 pub use crate::system_fs::dto::{

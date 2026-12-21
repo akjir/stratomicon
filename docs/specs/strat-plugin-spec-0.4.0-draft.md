@@ -36,6 +36,7 @@ Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, 
   - [5.4 Declarative Sync Rules and Programmatic Sync Hooks (`STRAT-PLUGIN-017`)](#54-declarative-sync-rules-and-programmatic-sync-hooks-strat-plugin-017)
   - [5.5 Sandboxed WASM Runtime and Host-Guest ABI v2 (`STRAT-PLUGIN-018`)](#55-sandboxed-wasm-runtime-and-host-guest-abi-v2-strat-plugin-018)
   - [5.6 `.nom` Entity/Block Handlers and Core Vault Seeds (`STRAT-PLUGIN-019`)](#56-nom-entityblock-handlers-and-core-vault-seeds-strat-plugin-019)
+  - [5.7 Disposable Per-Vault Plugin Session State (`STRAT-PLUGIN-020`)](#57-disposable-per-vault-plugin-session-state-strat-plugin-020)
 - [Appendix A: Error Codes and Normative Rule ID Index](#appendix-a-error-codes-and-normative-rule-id-index)
   - [A.1 Plugin Runtime Error Codes (`STRAT-PLUGIN-ERR-001`)](#a1-plugin-runtime-error-codes-strat-plugin-err-001)
   - [A.2 Normative Rule ID Index (`STRAT-PLUGIN-TRACE-001`)](#a2-normative-rule-id-index-strat-plugin-trace-001)
@@ -508,6 +509,14 @@ Sandboxed WASM execution is encapsulated behind the `WasmEngine` trait and Cargo
      4. **Shadow DOM Encapsulation:** Mounted sanitized SVGs MUST be encapsulated inside an open `ShadowRoot` whenever supported by the runtime DOM so SVG `<style>` rules and `@keyframes` cannot leak into the App Shell Light DOM.
 2. **Core-Only Starter Vault Seeding (`PluginRegistry::read_active_core_vault_seeds`):** Returns `(plugin_id, source, target, raw_nom)` entries strictly from active `PluginOrigin::Core` plugins in deterministic `(plugin_id, target)` order. Core validates every seed via Layer 1 `NOM Base 1.0.0` before writing into an empty vault, keeping `stratomicon-core` free of hardcoded domain files.
 
+### 5.7 Disposable Per-Vault Plugin Session State (`STRAT-PLUGIN-020`)
+
+Active UI plugins MAY persist disposable, non-synced per-vault UI session state (such as open views, active selections, scroll offsets, or panel filters) inside `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json` via `context.state` without declaring additional manifest permissions:
+
+1. **Active-Plugin Gate (`PluginRegistry::require_active`):** Every `CoreApi::plugin_{get,save,clear}_workspace_state` call verifies that `<plugin_id>` is currently registered and active (`PluginError::PluginNotFound` / `PluginError::PluginDisabled` otherwise), while `frontend/plugin_sandbox.js` pins `<plugin_id>` to the verified caller and blocks host-only batch/clear routes.
+2. **Quota Isolation and Payload Bounds:** Each plugin owns exclusively its own `plugins.<plugin_id>` JSON slice (`version >= 1`, JSON nesting depth `<= 16`, zero NUL bytes). Per-entry serialized UTF-8 byte caps are `MAX_CORE_PLUGIN_STATE_BYTES` (`256 KiB`) for verified Core plugins and `MAX_EXTERNAL_PLUGIN_STATE_BYTES` (`64 KiB`) for External plugins, within `MAX_WORKSPACE_STATE_PLUGINS` (`128`) entries and `MAX_WORKSPACE_STATE_FILE_BYTES` (`1 MiB`) total per vault. Oversized writes fail with `CoreError::WorkspaceStateTooLarge`; malformed payloads fail with `CoreError::WorkspaceStateInvalidPayload`.
+3. **Non-Destructive Lifecycle and Fault Tolerance:** Disabling or uninstalling a plugin MUST NOT erase its saved slice on disk so re-enabling the plugin can restore state cleanly, while the App Shell falls back deterministically when that plugin's viewport is unavailable. If a plugin's `restore()` handler throws, rejects, returns `false`, or encounters an unsupported schema version, the Shell invokes its `resetToDefault()` hook, clears only that plugin's broken slice, and isolates sibling plugins. Plugins MUST NEVER store secrets, tokens, passwords, or unsaved document contents in disposable session state (`STRAT-CONFIG-013`).
+
 ## Appendix A: Error Codes and Normative Rule ID Index
 
 ### A.1 Plugin Runtime Error Codes (`STRAT-PLUGIN-ERR-001`)
@@ -585,6 +594,7 @@ Layer 1 `plugin.nom` decoding errors preserve underlying [NOM Base Appendix A.1 
 | `STRAT-PLUGIN-017` | Declarative Sync Rules and Programmatic Sync Hooks | [Section 5.4](#54-declarative-sync-rules-and-programmatic-sync-hooks-strat-plugin-017) |
 | `STRAT-PLUGIN-018` | Sandboxed WASM Runtime and Host-Guest ABI v2 | [Section 5.5](#55-sandboxed-wasm-runtime-and-host-guest-abi-v2-strat-plugin-018) |
 | `STRAT-PLUGIN-019` | `.nom` Entity/Block Handlers and Core Vault Seeds | [Section 5.6](#56-nom-entityblock-handlers-and-core-vault-seeds-strat-plugin-019) |
+| `STRAT-PLUGIN-020` | Disposable Per-Vault Plugin Session State | [Section 5.7](#57-disposable-per-vault-plugin-session-state-strat-plugin-020) |
 | `STRAT-PLUGIN-ERR-001` | Plugin Runtime Error Codes | [Appendix A.1](#a1-plugin-runtime-error-codes-strat-plugin-err-001) |
 | `STRAT-PLUGIN-TRACE-001` | Normative Rule ID Index | [Appendix A.2](#a2-normative-rule-id-index-strat-plugin-trace-001) |
 

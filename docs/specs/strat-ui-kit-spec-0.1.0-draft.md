@@ -171,10 +171,12 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 
 1. **Zero Domain Leakage:** Locations use `{ key, kind?, title?, tooltip?, icon?, data? }` (defaulting `kind` to `"default"` and `title` to `defaultTitle` / `"Tab"`, preserving cloned `data`). Tabs store `{ id, location, history, historyIndex, historyStates, state }` with zero hardcoded file-manager or document fields.
 2. **Plugin Hooks & Bounds:** `createSplitWorkspace(initialLocation, options?)` accepts optional `tabIdPrefix` (default `"skit-tab"`), `defaultTitle` (default `"Tab"`), `maxTabsPerPane` (clamped `1..=64`, default `32`), `maxHistoryEntries` (clamped `1..=256`, default `64`), `createTabState`, `cloneTabState`, `cloneLocationData`, `isSameLocation`, and `onNavigateTab(tab, location, reason)` (`"navigate" | "back" | "forward" | "reuse"`), stored out-of-band in a `WeakMap` to keep state objects monomorphic and serializable.
-3. **History State and Shell Tab Mapping:**
+3. **History State, Serialization, and Shell Tab Mapping:**
    - `getHistoryState(workspace, paneId)` and `setHistoryState(workspace, paneId, state)` attach arbitrary per-history-entry state (scroll position, focused ID, active filter) to each history step.
+   - `serializeSplitWorkspace(workspace, options?)` produces a JSON-safe snapshot of panes, tabs, active tabs, focused pane, split flag, and bounded navigation history (supporting optional `serializeLocationData` and `serializeTabState` hooks).
+   - `hydrateSplitWorkspace(snapshot, options?)` reconstructs a valid split workspace from a serialized snapshot using optional `reconcileLocation`, `hydrateTabState`, and `createSplitWorkspace` options: prunes invalid or unresolvable tabs, collapses an empty split pane automatically (promoting surviving right-pane tabs into `"left"` when `"left"` empties), and returns `null` when zero tabs survive so callers fall back cleanly to their default workspace.
    - `buildShellTabsPayload(workspace, callbacks)` supports an optional `mapTab(tab, paneId)` projection for `closable`, `dirty`, `icon`, `kind`, `title`, and `tooltip` while always pinning `id` to `tab.id`.
-   - Exports: `activateTab`, `buildShellTabsPayload`, `canGoBack`, `canGoForward`, `closeOtherTabs`, `closeSplit`, `closeTab`, `createSplitWorkspace`, `getActiveTab`, `getHistoryState`, `getOppositePaneId`, `getPane`, `goBack`, `goForward`, `moveTab`, `navigateTab`, `openSplit`, `openTab`, `setHistoryState`.
+   - Exports: `activateTab`, `buildShellTabsPayload`, `canGoBack`, `canGoForward`, `closeOtherTabs`, `closeSplit`, `closeTab`, `createSplitWorkspace`, `getActiveTab`, `getHistoryState`, `getOppositePaneId`, `getPane`, `goBack`, `goForward`, `hydrateSplitWorkspace`, `moveTab`, `navigateTab`, `openSplit`, `openTab`, `serializeSplitWorkspace`, `setHistoryState`.
 
 ## Appendix A: Normative Rule ID Index (`STRAT-UIKIT-TRACE-001`)
 

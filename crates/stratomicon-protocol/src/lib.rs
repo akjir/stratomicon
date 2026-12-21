@@ -16,6 +16,7 @@ mod logging;
 mod plugins;
 mod ruleset;
 mod vault;
+mod workspace_state;
 
 use serde::Serialize;
 
@@ -47,6 +48,10 @@ pub use crate::ruleset::{
 pub use crate::vault::{
     build_server_status, MemoryTrimReportDto, RuntimeStatusDto, ServerStatusDto, VaultEntryDto,
     VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+};
+pub use crate::workspace_state::{
+    WorkspaceStateBatchUpdateDto, WorkspaceStateEntryDto, WorkspaceStateMutationDto,
+    WorkspaceStatePayloadDto, WorkspaceStateSnapshotDto,
 };
 
 /// Sanitized JSON wire error envelope shared by Tauri IPC and HTTP REST boundaries.

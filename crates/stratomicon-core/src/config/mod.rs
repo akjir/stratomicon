@@ -18,7 +18,7 @@ pub use self::types::{
     MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH, MIN_EDITOR_TAB_WIDTH,
 };
 
-pub(crate) use self::store::ConfigStore;
+pub(crate) use self::store::{delete_regular_config_file, ConfigStore};
 pub(crate) use self::types::{
     config_section_to_json, NomFormatOptions, StoredPluginPolicy, StoredVaultRecord,
 };

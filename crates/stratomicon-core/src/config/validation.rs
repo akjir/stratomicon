@@ -80,12 +80,36 @@ pub(super) fn ensure_tier_allows_directive(
     }
 }
 
+/// Rejects writes of `device_only` or `local_only` options to disallowed tiers (`STRAT-CONFIG-007`).
+pub(super) fn ensure_tier_allows_option(
+    tier: ConfigTier,
+    directive: &str,
+    key: &str,
+) -> Result<(), CoreError> {
+    if is_tier_allowed_for_option(tier, directive, key) {
+        Ok(())
+    } else {
+        Err(CoreError::ConfigScopeForbidden)
+    }
+}
+
 /// Evaluates the `STRAT-CONFIG-007` tier policy matrix for one `<scope_directive>`.
 pub(super) fn is_tier_allowed_for_directive(tier: ConfigTier, directive: &str) -> bool {
     match directive {
-        "app" | "file-handling" | "logging" | "server" | "vaults" => tier == ConfigTier::Device,
-        "plugins" => matches!(tier, ConfigTier::Device | ConfigTier::VaultLocal),
+        "file-handling" | "logging" | "server" | "vaults" => tier == ConfigTier::Device,
+        "app" | "plugins" => matches!(tier, ConfigTier::Device | ConfigTier::VaultLocal),
         _ => true,
+    }
+}
+
+/// Evaluates the `STRAT-CONFIG-007` field-level tier policy for `(directive, key)`.
+pub(super) fn is_tier_allowed_for_option(tier: ConfigTier, directive: &str, key: &str) -> bool {
+    match (directive, key) {
+        ("app", "restore_workspace_state") => {
+            matches!(tier, ConfigTier::Device | ConfigTier::VaultLocal)
+        }
+        ("app", _) | ("plugins", "wasm_enabled") => tier == ConfigTier::Device,
+        _ => is_tier_allowed_for_directive(tier, directive),
     }
 }
 
@@ -394,6 +418,10 @@ fn validate_core_option_value(
     value: &ConfigValue,
 ) -> Result<(), CoreError> {
     match (module_name, key) {
+        ("app", "restore_workspace_state") => match value {
+            ConfigValue::Bool(_) => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
         ("app", "window_frame") => match value {
             ConfigValue::String(mode) if matches!(mode.as_str(), "custom" | "native") => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),

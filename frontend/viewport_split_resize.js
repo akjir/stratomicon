@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Session-only vertical viewport split divider resize controller for the App Shell.
+ * Vertical viewport split divider resize controller for the App Shell.
  *
- * Updates `--viewport-split-ratio` (`0.2` to `0.8`, subject to minimum pane widths) strictly in
- * session memory without persisting split ratios to `config.nom`.
+ * Updates `--viewport-split-ratio` (`0.2` to `0.8`, subject to minimum pane widths) and notifies
+ * `onRatioCommit` on resize commit so viewport plugins can persist split ratios in their own
+ * disposable workspace state without writing to `config.nom`.
  */
 
 export const DEFAULT_SPLIT_RATIO = 0.5;
@@ -45,7 +46,7 @@ export function clampSplitRatio(proposedRatio, containerWidth) {
 
 /**
  * Creates a leak-free drag and keyboard resize controller for `#viewport-split-resize-handle`.
- * @param {{ documentObject: Document, elements: Record<string, any>, globalObject?: StratomiconGlobalObject, isSplit: () => boolean }} options Controller dependencies.
+ * @param {{ documentObject: Document, elements: Record<string, any>, globalObject?: StratomiconGlobalObject, isSplit: () => boolean, onRatioCommit?: (ratio: number) => void }} options Controller dependencies.
  * @returns {{ cancel: () => void, clampToContainer: () => void, dispose: () => void, getRatio: () => number, resetRatio: () => number, setRatio: (proposedRatio: number) => number }}
  */
 export function createViewportSplitResizeController(options) {
@@ -53,6 +54,7 @@ export function createViewportSplitResizeController(options) {
     const elements = options.elements;
     const globalObject = options.globalObject ?? globalThis;
     const isSplit = options.isSplit;
+    const onRatioCommit = typeof options.onRatioCommit === "function" ? options.onRatioCommit : null;
     const disposers = [];
 
     let ratio = DEFAULT_SPLIT_RATIO;
@@ -99,7 +101,7 @@ export function createViewportSplitResizeController(options) {
         }
     };
 
-    const endSession = (restoreStartRatio) => {
+    const endSession = (restoreStartRatio, shouldCommit = false) => {
         detachSessionListeners();
         if (activeSession === null) {
             return;
@@ -111,6 +113,10 @@ export function createViewportSplitResizeController(options) {
         documentObject.body?.classList?.remove("is-resizing-panel");
         if (restoreStartRatio) {
             setRatio(finished.startRatio);
+            return;
+        }
+        if (shouldCommit && ratio !== finished.startRatio && onRatioCommit !== null) {
+            onRatioCommit(ratio);
         }
     };
 
@@ -134,7 +140,7 @@ export function createViewportSplitResizeController(options) {
             return;
         }
         applyPointerPosition(event.clientX);
-        endSession(false);
+        endSession(false, true);
     };
 
     const handleSessionCancel = () => {
@@ -192,6 +198,7 @@ export function createViewportSplitResizeController(options) {
         if (!isSplit()) {
             return;
         }
+        const previousRatio = ratio;
         const step = event.shiftKey ? KEYBOARD_RATIO_FAST_STEP : KEYBOARD_RATIO_STEP;
         if (event.key === "ArrowLeft") {
             event.preventDefault();
@@ -209,14 +216,22 @@ export function createViewportSplitResizeController(options) {
             event.preventDefault();
             resetRatio();
         }
+        if (ratio !== previousRatio && onRatioCommit !== null) {
+            onRatioCommit(ratio);
+        }
     };
 
     const handleElement = elements.viewportSplitResizeHandle;
     if (handleElement) {
         addListener(handleElement, "pointerdown", (event) => beginDrag(handleElement, event));
         addListener(handleElement, "dblclick", () => {
-            if (isSplit()) {
-                resetRatio();
+            if (!isSplit()) {
+                return;
+            }
+            const previousRatio = ratio;
+            resetRatio();
+            if (ratio !== previousRatio && onRatioCommit !== null) {
+                onRatioCommit(ratio);
             }
         });
         addListener(handleElement, "keydown", handleSeparatorKeyDown);
