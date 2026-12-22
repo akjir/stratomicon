@@ -76,13 +76,13 @@ Build an Android APK, install or update Stratomicon on Linux (isolated from loca
 
 ## Verification
 
-Run the full workspace verification suite (hygiene/rules, `rustfmt`, `clippy`, Rust tests, frontend Node tests, and `tsc --noEmit` when available):
+Run workspace verification (rules, shell syntax, `rustfmt`, `clippy`, `rustdoc`, Rust and frontend tests, and `tsc --noEmit` when available; pass `--full` for strict CI gates or `--cross` for cross-OS Clippy):
 
 ```bash
 ./scripts/verify.sh
 ```
 
-Run fast inner-loop checks (rules, formatting, frontend tests, and static JS type checks):
+Run fast inner-loop checks (rules, shell syntax, formatting, frontend tests, and `tsc --noEmit`):
 
 ```bash
 ./scripts/verify.sh --fast

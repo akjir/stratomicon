@@ -95,7 +95,7 @@ async fn try_run() -> Result<(), ServerError> {
             eprintln!("{}", usage_text());
             return Ok(());
         }
-        CliParseOutcome::Config(config) => config,
+        CliParseOutcome::Config(config) => *config,
     };
     let state = ServerState::new(RuntimeMode::LocalVault)
         .with_auth_token(config.auth_token.clone())

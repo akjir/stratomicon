@@ -105,7 +105,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `.cargo/config.toml`, `build/`, `dist/`: Intermediate Cargo builds (`build/cargo/`), WASM (`build/wasm/`), packaged outputs (`dist/<platform>/`).
 - `stratomicon.code-workspace`: VS Code settings, `rust-analyzer` linked projects/exclusions, tasks, and debug launches (checked by `scripts/check-rules.py`).
 - `tests/frontend/helpers/{mock_dom,shell_harness,app_base_harness,shell_styles}.mjs` + `tests/frontend/*.test.mjs`: Frontend unit and integration suites (`node --test tests/frontend/*.test.mjs`).
-- `scripts/verify.sh` (`--fast` or full), `scripts/check-rules.py` (hygiene, `P-SPEC-DRAFT`, `vendor/` SHA-256/SPDX, Rust & ES-module DAG cycles, forbidden sinks/macros/`#[allow]`, `AGENTS.md` cap, Tauri command & `.code-workspace` parity), `scripts/{install-linux,build-android-apk,build-plugin-wasm,pack-plugin}.sh`.
+- `scripts/verify.sh` (default, `--fast`, `--full`, `--cross`, `--require-tsc`), `scripts/check-rules.py` (hygiene, `P-SPEC-DRAFT`, `vendor/` SHA-256/SPDX, Rust & ES-module DAG cycles, forbidden sinks/macros/`#[allow]`, `AGENTS.md` cap, Tauri command & `.code-workspace` parity), `scripts/{install-linux,build-android-apk,build-plugin-wasm,pack-plugin}.sh`.
 
 ## 6. Vertical-Slice Change Checklists
 

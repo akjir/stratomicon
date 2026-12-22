@@ -145,6 +145,48 @@
                 ]
             },
             {
+                "label": "Verify: Strict CI suite",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--full"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc",
+                    "$tsc"
+                ]
+            },
+            {
+                "label": "Verify: Cross-OS Clippy",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/verify.sh",
+                    "--cross"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "test",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc",
+                    "$tsc"
+                ]
+            },
+            {
                 "label": "Check: Rules and hygiene",
                 "type": "shell",
                 "command": "python3",

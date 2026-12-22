@@ -23,13 +23,22 @@ env:
 
 jobs:
   verify:
-    name: Verify workspace (Linux)
-    runs-on: ubuntu-latest
+    name: Verify workspace (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux
+            os: ubuntu-latest
+          - label: Windows
+            os: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Tauri v2 Linux system libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -48,6 +57,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -59,5 +69,12 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install TypeScript CLI
+        shell: bash
+        run: |
+          npm install -g typescript
+          tsc --version
+
       - name: Run verification gates
-        run: ./scripts/verify.sh
+        shell: bash
+        run: ./scripts/verify.sh --full

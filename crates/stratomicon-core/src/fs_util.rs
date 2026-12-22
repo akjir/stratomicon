@@ -11,7 +11,9 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(any(test, windows))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::CoreError;
 

@@ -60,7 +60,7 @@ const DEFAULT_PORT: u16 = 3847;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CliParseOutcome {
     /// Server should start using the parsed configuration.
-    Config(ServerConfig),
+    Config(Box<ServerConfig>),
     /// User passed `-h` or `--help` at a flag position and expects usage text.
     Help,
 }
@@ -100,7 +100,7 @@ impl ServerConfig {
     /// Returns [`ServerError`] when flags, socket address, token bounds are invalid, or help is requested.
     pub fn from_process() -> Result<Self, ServerError> {
         match Self::parse_process()? {
-            CliParseOutcome::Config(config) => Ok(config),
+            CliParseOutcome::Config(config) => Ok(*config),
             CliParseOutcome::Help => Err(ServerError::BadRequest {
                 code: "help_requested",
                 message: "Usage help was requested via command-line flag.",
@@ -125,7 +125,7 @@ impl ServerConfig {
         match Self::parse_os_args_and_env(os_arguments, |name| {
             env_lookup(name).map(OsString::from)
         })? {
-            CliParseOutcome::Config(config) => Ok(config),
+            CliParseOutcome::Config(config) => Ok(*config),
             CliParseOutcome::Help => Err(ServerError::BadRequest {
                 code: "help_requested",
                 message: "Usage help was requested via command-line flag.",
@@ -156,7 +156,7 @@ impl ServerConfig {
         if apply_cli_arguments(&mut config, &raw_arguments)? {
             return Ok(CliParseOutcome::Help);
         }
-        Ok(CliParseOutcome::Config(config))
+        Ok(CliParseOutcome::Config(Box::new(config)))
     }
 
     /// Parses current process `OsString` arguments and environment variables, distinguishing `--help`.

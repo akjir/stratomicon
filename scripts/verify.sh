@@ -5,36 +5,93 @@
 set -euo pipefail
 
 # Unified verification gate runner for Stratomicon.
-# Usage:
-#   scripts/verify.sh          Run all workspace verification gates.
-#   scripts/verify.sh --fast   Run fast inner-loop checks (rules, fmt, node tests, tsc).
+# Run `scripts/verify.sh --help` for supported flags and modes.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 FAST_MODE=false
+FULL_MODE=false
+REQUIRE_TSC=false
+REQUIRE_WASM_TARGET=false
+CHECK_APP_NO_DEFAULT_FEATURES=false
+CROSS_MODE=false
+
+print_usage() {
+    cat <<'EOF'
+Usage: scripts/verify.sh [options]
+
+Options:
+  --fast         Run fast inner-loop checks (rules, shell syntax, rustfmt, frontend tests, tsc).
+  --full         Run all gates plus strict tsc/wasm32 enforcement and stratomicon-app no-default-features Clippy.
+  --require-tsc  Fail instead of skipping when an active tsc binary is unavailable.
+  --cross        Run additional cross-OS Clippy checks when the opposite desktop target is installed.
+  -h, --help     Show this help text and exit.
+
+Environment:
+  CI=true|1      Enables strict tsc/wasm32 enforcement and stratomicon-app no-default-features Clippy.
+EOF
+}
+
+if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+    REQUIRE_TSC=true
+    REQUIRE_WASM_TARGET=true
+    CHECK_APP_NO_DEFAULT_FEATURES=true
+fi
+
 for arg in "$@"; do
     case "$arg" in
         --fast)
             FAST_MODE=true
             ;;
+        --full)
+            FULL_MODE=true
+            REQUIRE_TSC=true
+            REQUIRE_WASM_TARGET=true
+            CHECK_APP_NO_DEFAULT_FEATURES=true
+            ;;
+        --require-tsc)
+            REQUIRE_TSC=true
+            ;;
+        --cross)
+            CROSS_MODE=true
+            ;;
+        -h|--help)
+            print_usage
+            exit 0
+            ;;
         *)
             echo "Unknown argument: $arg" >&2
-            echo "Usage: scripts/verify.sh [--fast]" >&2
+            print_usage >&2
             exit 2
             ;;
     esac
 done
 
-run_js_typecheck() {
-    if [[ ! -f jsconfig.json ]]; then
-        return 0
+if [[ "$FAST_MODE" == "true" && ( "$FULL_MODE" == "true" || "$CROSS_MODE" == "true" ) ]]; then
+    echo "Cannot combine --fast with --full or --cross." >&2
+    exit 2
+fi
+
+PLUGIN_WASM_MANIFESTS=()
+discover_plugin_wasm_manifests() {
+    shopt -s nullglob
+    PLUGIN_WASM_MANIFESTS=(plugins/core/*/wasm/Cargo.toml)
+    shopt -u nullglob
+}
+
+has_rust_target() {
+    local target="$1"
+    if ! command -v rustup >/dev/null 2>&1; then
+        return 1
     fi
-    if command -v tsc >/dev/null 2>&1 && tsc --version >/dev/null 2>&1; then
-        echo "[extra] Running static JS type check..."
-        tsc --noEmit -p jsconfig.json
-    else
-        echo "[extra] Skipping static JS type check (active tsc binary not available)."
+    rustup target list --installed 2>/dev/null | tr -d '\r' | grep -Fxq "$target"
+}
+
+require_node() {
+    if ! command -v node >/dev/null 2>&1 || ! node --version >/dev/null 2>&1; then
+        echo "Node.js is required to run frontend tests." >&2
+        return 1
     fi
 }
 
@@ -47,36 +104,206 @@ run_python_rules_check() {
         py -3 scripts/check-rules.py
     else
         echo "Python 3.11+ is required to run scripts/check-rules.py." >&2
-        exit 1
+        return 1
     fi
 }
 
-echo "[1/5] Checking repository rules and hygiene..."
-run_python_rules_check
+run_shell_syntax_check() {
+    shopt -s nullglob
+    local shell_scripts=(scripts/*.sh)
+    shopt -u nullglob
+    if ((${#shell_scripts[@]} == 0)); then
+        echo "No shell scripts found under scripts/." >&2
+        return 1
+    fi
+    local script_path
+    for script_path in "${shell_scripts[@]}"; do
+        bash -n "$script_path"
+    done
+}
 
-echo "[2/5] Checking Rust formatting..."
-cargo fmt --all -- --check
-cargo fmt --manifest-path plugins/core/pdf/wasm/Cargo.toml -- --check
+run_rules_and_shell_checks() {
+    run_python_rules_check
+    run_shell_syntax_check
+}
+
+run_rust_fmt_checks() {
+    cargo fmt --all -- --check
+    local manifest
+    for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
+        cargo fmt --manifest-path "$manifest" -- --check
+    done
+}
+
+run_clippy_checks() {
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p stratomicon-plugin --no-default-features --all-targets -- -D warnings
+    if [[ "$CHECK_APP_NO_DEFAULT_FEATURES" == "true" ]]; then
+        cargo clippy -p stratomicon-app --no-default-features --all-targets -- -D warnings
+    fi
+
+    if ((${#PLUGIN_WASM_MANIFESTS[@]} == 0)); then
+        return 0
+    fi
+
+    local has_wasm32=false
+    if has_rust_target "wasm32-unknown-unknown"; then
+        has_wasm32=true
+    elif [[ "$REQUIRE_WASM_TARGET" == "true" ]]; then
+        echo "Target wasm32-unknown-unknown is required (--full / CI). Install with: rustup target add wasm32-unknown-unknown" >&2
+        return 1
+    else
+        echo "WARNING: Skipping wasm32-unknown-unknown Clippy checks (target not installed)." >&2
+    fi
+
+    local manifest
+    for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
+        cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
+        if [[ "$has_wasm32" == "true" ]]; then
+            cargo clippy --manifest-path "$manifest" --target wasm32-unknown-unknown -- -D warnings
+        fi
+    done
+}
+
+run_cross_clippy_checks() {
+    local host_os
+    host_os="$(uname -s)"
+    case "$host_os" in
+        Linux)
+            local target="x86_64-pc-windows-gnu"
+            if ! has_rust_target "$target"; then
+                echo "Cross target ${target} is not installed. Install with: rustup target add ${target}" >&2
+                return 1
+            fi
+            cargo clippy \
+                -p stratomicon-library \
+                -p stratomicon-ruleset \
+                -p stratomicon-plugin \
+                --target "$target" \
+                -- -D warnings
+            if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+                cargo clippy \
+                    -p stratomicon-core \
+                    -p stratomicon-protocol \
+                    -p stratomicon-server \
+                    --target "$target" \
+                    -- -D warnings
+            else
+                echo "NOTE: Skipping stratomicon-core/protocol/server ${target} check (x86_64-w64-mingw32-gcc not installed)." >&2
+            fi
+            ;;
+        MINGW*|MSYS*|CYGWIN*)
+            local target="x86_64-unknown-linux-gnu"
+            if ! has_rust_target "$target"; then
+                echo "Cross target ${target} is not installed. Install with: rustup target add ${target}" >&2
+                return 1
+            fi
+            cargo clippy \
+                -p stratomicon-library \
+                -p stratomicon-ruleset \
+                -p stratomicon-plugin \
+                --target "$target" \
+                -- -D warnings
+            ;;
+        *)
+            echo "Cross-target Clippy is not configured for host OS: ${host_os}" >&2
+            return 1
+            ;;
+    esac
+}
+
+run_rustdoc_checks() {
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+    local manifest
+    for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
+        RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "$manifest" --no-deps
+    done
+}
+
+run_rust_tests() {
+    cargo test --workspace
+    local manifest
+    for manifest in "${PLUGIN_WASM_MANIFESTS[@]}"; do
+        cargo test --manifest-path "$manifest"
+    done
+}
+
+run_frontend_tests() {
+    require_node
+    local test_files=()
+    if ((BASH_VERSINFO[0] >= 4)); then
+        shopt -s globstar nullglob
+        test_files=(tests/frontend/**/*.test.mjs)
+        shopt -u globstar nullglob
+    else
+        shopt -s nullglob
+        test_files=(tests/frontend/*.test.mjs)
+        shopt -u nullglob
+    fi
+    if ((${#test_files[@]} == 0)); then
+        echo "No frontend test files found under tests/frontend." >&2
+        return 1
+    fi
+    node --test "${test_files[@]}"
+}
+
+run_js_typecheck() {
+    if [[ ! -f jsconfig.json ]]; then
+        echo "Skipping static JS type check (jsconfig.json not found)."
+        return 0
+    fi
+    if command -v tsc >/dev/null 2>&1 && tsc --version >/dev/null 2>&1; then
+        tsc --noEmit -p jsconfig.json
+        return 0
+    fi
+    if [[ "$REQUIRE_TSC" == "true" ]]; then
+        echo "Static JS type check requires an active tsc binary (--require-tsc / --full / CI)." >&2
+        return 1
+    fi
+    echo "WARNING: Skipping static JS type check (active tsc binary not available). Install TypeScript or pass --require-tsc to enforce." >&2
+}
+
+CURRENT_STEP=0
+TOTAL_STEPS=0
+TOTAL_START=$SECONDS
+
+run_step() {
+    local label="$1"
+    shift
+    CURRENT_STEP=$((CURRENT_STEP + 1))
+    echo "[${CURRENT_STEP}/${TOTAL_STEPS}] ${label}..."
+    local step_start=$SECONDS
+    "$@"
+    local elapsed=$((SECONDS - step_start))
+    echo "  -> OK (${elapsed}s)"
+}
+
+discover_plugin_wasm_manifests
 
 if [[ "$FAST_MODE" == "true" ]]; then
-    echo "[3/5] Running frontend tests..."
-    node --test tests/frontend/*.test.mjs
-    run_js_typecheck
-    echo "Fast verification passed."
+    TOTAL_STEPS=4
+    run_step "Checking repository rules, hygiene, and shell syntax" run_rules_and_shell_checks
+    run_step "Checking Rust formatting" run_rust_fmt_checks
+    run_step "Running frontend tests" run_frontend_tests
+    run_step "Running static JS type check" run_js_typecheck
+    echo "Fast verification passed in $((SECONDS - TOTAL_START))s."
     exit 0
 fi
 
-echo "[3/5] Running Clippy across workspace and plugin WASM crates..."
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --manifest-path plugins/core/pdf/wasm/Cargo.toml --all-targets -- -D warnings
+TOTAL_STEPS=7
+if [[ "$CROSS_MODE" == "true" ]]; then
+    TOTAL_STEPS=8
+fi
 
-echo "[4/5] Running Rust workspace and plugin WASM tests..."
-cargo test --workspace
-cargo test --manifest-path plugins/core/pdf/wasm/Cargo.toml
+run_step "Checking repository rules, hygiene, and shell syntax" run_rules_and_shell_checks
+run_step "Checking Rust formatting" run_rust_fmt_checks
+run_step "Running Clippy across workspace, feature sets, and plugin WASM crates" run_clippy_checks
+if [[ "$CROSS_MODE" == "true" ]]; then
+    run_step "Running cross-target Clippy checks" run_cross_clippy_checks
+fi
+run_step "Checking Rust documentation" run_rustdoc_checks
+run_step "Running Rust workspace and plugin WASM tests" run_rust_tests
+run_step "Running frontend tests" run_frontend_tests
+run_step "Running static JS type check" run_js_typecheck
 
-echo "[5/5] Running frontend tests..."
-node --test tests/frontend/*.test.mjs
-
-run_js_typecheck
-
-echo "All verification gates passed."
+echo "All verification gates passed in $((SECONDS - TOTAL_START))s."
