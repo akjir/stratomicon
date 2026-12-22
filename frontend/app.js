@@ -16,6 +16,7 @@ import { createTransport } from "./transport.js";
 export function mountApp(options = {}) {
     const documentObject = options.documentObject ?? globalThis.document;
     const globalObject = options.globalObject ?? globalThis;
+    let splash = documentObject.getElementById("startup-splash");
     const shellHost = createShellHost({
         autoSaveDebounceMs: options.autoSaveDebounceMs,
         documentObject,
@@ -24,6 +25,12 @@ export function mountApp(options = {}) {
         importPluginModule: options.importPluginModule,
         sessionStateDebounceMs: options.sessionStateDebounceMs,
     });
+
+    /** Release the initial overlay once, even if disposal precedes bootstrap completion. */
+    const dismissSplash = () => {
+        splash?.remove();
+        splash = null;
+    };
 
     const initialize = async () => {
         try {
@@ -34,6 +41,8 @@ export function mountApp(options = {}) {
             await shellHost.bootstrap(transport);
         } catch (error) {
             shellHost.setBackendUnavailable(error);
+        } finally {
+            dismissSplash();
         }
     };
 
@@ -41,6 +50,7 @@ export function mountApp(options = {}) {
 
     return {
         dispose() {
+            dismissSplash();
             shellHost.dispose();
         },
         ready,

@@ -19,6 +19,44 @@ import {
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 import { readShellStylesheet } from "./helpers/shell_styles.mjs";
 
+test("the native window starts with the dark shell background", () => {
+    const configPath = path.resolve(path.dirname(INDEX_HTML_PATH), "../crates/stratomicon-app/tauri.conf.json");
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    const background = readShellStylesheet().match(/--bg:\s*(#[\da-f]+)/i)[1];
+    assert.equal(config.app.windows.find(window => window.label === "main").backgroundColor, background);
+});
+
+for (const outcome of ["success", "failure", "disposal"]) {
+    test(`startup logo covers pending bootstrap until ${outcome}`, async () => {
+        const documentObject = createMockDocumentFromIndexHtml();
+        const splash = documentObject.getElementById("startup-splash");
+        assert.ok(splash);
+        assert.equal(splash.querySelector("img").getAttribute("src"), "favicon.svg");
+        const transport = createSkeletonTransport();
+        const pending = Promise.withResolvers();
+        const runtime = transport.getRuntimeStatus();
+        transport.getRuntimeStatus = () => pending.promise;
+        const app = mountApp({ documentObject, transport });
+        try {
+            await flushMicrotasks();
+            assert.equal(documentObject.getElementById("startup-splash"), splash);
+            if (outcome === "disposal") {
+                app.dispose();
+                assert.equal(documentObject.getElementById("startup-splash"), null);
+            }
+            if (outcome === "failure") {
+                pending.reject(new Error("Backend unavailable"));
+            } else {
+                pending.resolve(runtime);
+            }
+            await app.ready;
+            assert.equal(documentObject.getElementById("startup-splash"), null);
+        } finally {
+            if (outcome !== "disposal") app.dispose();
+        }
+    });
+}
+
 test("index.html defines a pure 6-region App Shell skeleton without hardcoded editor or inspector DOM", () => {
     const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
     for (const regionId of [

@@ -1,3 +1,23 @@
+#startup-splash {
+    position: fixed;
+    inset: 0;
+    z-index: 1400;
+    display: grid;
+    place-items: center;
+    background: var(--bg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    #startup-splash img {
+        animation: startup-pulse 1.4s ease-in-out infinite alternate;
+    }
+
+    @keyframes startup-pulse {
+        from { opacity: 1; }
+        to { opacity: 0.65; }
+    }
+}
+
 .app-shell {
     display: flex;
     flex-direction: column;

@@ -80,7 +80,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 
 ## 3. Frontend App Shell (`frontend/`)
 
-- `index.html`, `app.js`, `styles/{tokens,chrome,primitives,overlays,modals,views}.css`: Seven-region shell markup (Regions 1-6 wired; Region 7 specified in `strat-ui-framework-spec-0.2.0-draft.md`), bootstrap entry, and ordered modular Theme Host stylesheets.
+- `index.html`, `app.js`, `styles/{tokens,chrome,primitives,overlays,modals,views}.css`: Seven-region shell markup (Regions 1-6 wired; Region 7 specified in `strat-ui-framework-spec-0.2.0-draft.md`), bootstrap entry, and ordered modular Theme Host stylesheets. The initial HTML displays `favicon.svg` until bootstrap completes, fails, or the shell is disposed.
 - `types/{runtime_transport,nom_schema,files_system_fs,plugins_shell,stratomicon_ui}.d.ts` + root `jsconfig.json`: Ambient static JSDoc/TS contracts (`tsc --noEmit -p jsconfig.json`, zero build step).
 - `stratomicon-ui/{index,components,components_controls,components_layout,dom_helpers,overlay_builders,overlay_service,pointer_drag,pointer_drag_helpers,selection_engine,shortcut_manager,split_workspace,split_workspace_codec,theme_helpers}.js` + `stratomicon-ui/stratomicon-ui.css`: Built-in frozen `context.ui` (`STRATOMICON_UI` v`1.0.0`).
 - `transport.js`, `transport_shared.js`, `transport_errors.js`, `transport_normalizers.js`, `transport_norm_{nom,vault_files,platform}.js`, `transport_system_fs.js`, `transport_http.js`, `transport_http_sse.js`, `transport_tauri.js`, `transport_tauri_events.js`, `transport_tauri_system_fs.js`: Unified transport factory, shared RPC layer, domain normalizers, bounded HTTP/SSE, and Tauri IPC clients.
