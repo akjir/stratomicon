@@ -1,0 +1,14 @@
+# Enforce LF line endings across all platforms (P-LANG-RULES, vendor SHA-256 parity).
+* text=auto eol=lf
+plugins/*/vendor/** binary
+plugins/*/*/vendor/** binary
+*.png binary
+*.ico binary
+*.wasm binary
+*.nomp binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.apk binary
+*.jks binary
+*.keystore binary

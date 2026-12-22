@@ -142,21 +142,18 @@ export function bindShellChromeListeners(context) {
         ) {
             return;
         }
-        if (typeof state.transport?.startWindowDragging === "function") {
+        const clickCount =
+            typeof event.detail === "number" && Number.isFinite(event.detail) ? event.detail : 1;
+        if (clickCount === 2) {
+            event.preventDefault?.();
+            toggleWindowMaximize();
+            return;
+        }
+        if (clickCount === 1 && typeof state.transport?.startWindowDragging === "function") {
             void state.transport.startWindowDragging().catch((error) => {
                 logWindowIpcError(state, "startWindowDragging", error);
             });
         }
-    });
-    addListener(elements.titlebar, "dblclick", (event) => {
-        if (
-            !state.windowState.available ||
-            state.windowState.frameMode !== "custom" ||
-            isInteractiveTitlebarTarget(event.target)
-        ) {
-            return;
-        }
-        toggleWindowMaximize();
     });
 }
 

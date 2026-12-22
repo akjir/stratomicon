@@ -38,8 +38,21 @@ run_js_typecheck() {
     fi
 }
 
+run_python_rules_check() {
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        python3 scripts/check-rules.py
+    elif command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        python scripts/check-rules.py
+    elif command -v py >/dev/null 2>&1 && py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        py -3 scripts/check-rules.py
+    else
+        echo "Python 3.11+ is required to run scripts/check-rules.py." >&2
+        exit 1
+    fi
+}
+
 echo "[1/5] Checking repository rules and hygiene..."
-python3 scripts/check-rules.py
+run_python_rules_check
 
 echo "[2/5] Checking Rust formatting..."
 cargo fmt --all -- --check

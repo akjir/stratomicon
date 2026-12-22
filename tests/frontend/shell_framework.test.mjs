@@ -812,3 +812,88 @@ test("Android mobile shell starts with collapsed drawers, enforces mutually excl
         app.dispose();
     }
 });
+
+test("custom desktop titlebar drags on single click and toggles maximize once on double-click without data-tauri-drag-region conflict", async () => {
+    const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
+    assert.equal(
+        html.includes("data-tauri-drag-region"),
+        false,
+        "index.html must not declare data-tauri-drag-region alongside shell titlebar handlers (prevents double-toggle maximize on Windows)"
+    );
+
+    const doc = createMockDocumentFromIndexHtml();
+    const transport = createSkeletonTransport();
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const appShell = doc.getElementById("app-shell");
+        const titlebar = doc.getElementById("titlebar");
+        const titlebarCenter = doc.getElementById("titlebar-center");
+        const maximizeButton = doc.getElementById("window-maximize-button");
+
+        // Primary single-click starts OS window dragging once.
+        titlebar.dispatchEvent({ button: 0, detail: 1, target: titlebarCenter, type: "mousedown" });
+        await flushMicrotasks();
+        assert.deepEqual(transport.windowCalls, ["drag"]);
+
+        // Full double-click sequence (click 1 -> click 2 mousedown -> dblclick) toggles maximize once.
+        transport.windowCalls.length = 0;
+        let defaultPrevented = false;
+        titlebar.dispatchEvent({ button: 0, detail: 1, target: titlebarCenter, type: "mousedown" });
+        titlebar.dispatchEvent({
+            button: 0,
+            detail: 2,
+            preventDefault() {
+                defaultPrevented = true;
+            },
+            target: titlebarCenter,
+            type: "mousedown",
+        });
+        titlebar.dispatchEvent({ button: 0, detail: 2, target: titlebarCenter, type: "dblclick" });
+        await flushMicrotasks();
+        assert.equal(defaultPrevented, true, "second mousedown must prevent accidental text selection");
+        assert.deepEqual(
+            transport.windowCalls,
+            ["drag", "toggle_maximize"],
+            "double-click must drag only on first press and toggle maximize exactly once"
+        );
+        assert.equal(appShell.classList.contains("window-maximized"), true);
+        assert.equal(maximizeButton.getAttribute("aria-label"), "Restore window");
+
+        // Second double-click restores window cleanly.
+        transport.windowCalls.length = 0;
+        titlebar.dispatchEvent({ button: 0, detail: 1, target: titlebarCenter, type: "mousedown" });
+        titlebar.dispatchEvent({ button: 0, detail: 2, target: titlebarCenter, type: "mousedown" });
+        titlebar.dispatchEvent({ button: 0, detail: 2, target: titlebarCenter, type: "dblclick" });
+        await flushMicrotasks();
+        assert.deepEqual(transport.windowCalls, ["drag", "toggle_maximize"]);
+        assert.equal(appShell.classList.contains("window-maximized"), false);
+        assert.equal(maximizeButton.getAttribute("aria-label"), "Maximize window");
+
+        // Triple-click, secondary buttons, and interactive buttons must not drag or maximize via titlebar.
+        transport.windowCalls.length = 0;
+        titlebar.dispatchEvent({ button: 0, detail: 3, target: titlebarCenter, type: "mousedown" });
+        titlebar.dispatchEvent({ button: 2, detail: 2, target: titlebarCenter, type: "mousedown" });
+        titlebar.dispatchEvent({ button: 0, detail: 2, target: maximizeButton, type: "mousedown" });
+        await flushMicrotasks();
+        assert.deepEqual(transport.windowCalls, []);
+
+        // Native OS frame mode disables custom titlebar drag and double-click maximize.
+        const frameSelect = doc.getElementById("settings-window-frame-select");
+        frameSelect.value = "native";
+        frameSelect.dispatchEvent({ type: "change" });
+        await flushMicrotasks();
+        transport.windowCalls.length = 0;
+        titlebar.dispatchEvent({ button: 0, detail: 1, target: titlebarCenter, type: "mousedown" });
+        titlebar.dispatchEvent({ button: 0, detail: 2, target: titlebarCenter, type: "mousedown" });
+        await flushMicrotasks();
+        assert.deepEqual(transport.windowCalls, []);
+    } finally {
+        app.dispose();
+    }
+});
