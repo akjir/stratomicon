@@ -109,7 +109,7 @@ impl CoreApi {
         let vault = registry
             .vaults
             .iter()
-            .find(|entry| entry.path == snapshot.vault_path)
+            .find(|entry| registry::is_same_vault_path(&entry.path, &snapshot.vault_path))
             .cloned()
             .ok_or(CoreError::VaultNotFound)?;
 
@@ -353,10 +353,9 @@ impl CoreApi {
     /// Returns [`CoreError`] when `raw_path` fails validation, leaving current state unchanged.
     pub fn set_vault_path(&mut self, raw_path: &str) -> Result<RuntimeStatus, CoreError> {
         let validated = VaultPath::parse(raw_path)?;
-        let matches_open_vault = self
-            .vault
-            .as_ref()
-            .is_some_and(|service| service.vault_path() == &validated);
+        let matches_open_vault = self.vault.as_ref().is_some_and(|service| {
+            registry::is_same_vault_path(service.vault_path().as_str(), validated.as_str())
+        });
         if matches_open_vault {
             return Ok(self.get_runtime_status());
         }
@@ -435,7 +434,7 @@ impl CoreApi {
         log_event_name: &str,
     ) -> Result<VaultMutationResult, CoreError> {
         let target_str = target_vault_path.as_str();
-        if entry.path == target_str {
+        if registry::is_same_vault_path(&entry.path, target_str) {
             return Ok(VaultMutationResult {
                 active_vault_changed: false,
                 registry: initial_registry,
@@ -453,10 +452,9 @@ impl CoreApi {
             return Err(CoreError::TargetPathExists);
         }
 
-        let is_active = self
-            .vault
-            .as_ref()
-            .is_some_and(|service| service.vault_path().as_str() == entry.path);
+        let is_active = self.vault.as_ref().is_some_and(|service| {
+            registry::is_same_vault_path(service.vault_path().as_str(), &entry.path)
+        });
         if is_active {
             let _ = self.close_vault();
         }

@@ -3221,6 +3221,36 @@ test("Transport adapters enforce parity for workspace state endpoints and block 
     unsubscribeClose();
     assert.equal(registeredChannels.has("stratomicon://window-close-requested"), false);
 
+    const observedWindowStates = [];
+    const unsubscribeWindowState = closeTauri.subscribeWindowStateChanged((windowState) => {
+        observedWindowStates.push(windowState);
+    });
+    await Promise.resolve();
+    assert.ok(
+        registeredChannels.has("stratomicon://window-state-changed"),
+        "Tauri adapter must subscribe to stratomicon://window-state-changed"
+    );
+    registeredChannels.get("stratomicon://window-state-changed")({
+        payload: {
+            available: true,
+            decorated: false,
+            frameMode: "custom",
+            maximized: true,
+            platform: "windows",
+        },
+    });
+    assert.deepEqual(observedWindowStates, [
+        {
+            available: true,
+            decorated: false,
+            frameMode: "custom",
+            maximized: true,
+            platform: "windows",
+        },
+    ]);
+    unsubscribeWindowState();
+    assert.equal(registeredChannels.has("stratomicon://window-state-changed"), false);
+
     const observedKeepalive = [];
     const keepaliveHttp = createHttpTransport({
         baseUrl: "http://127.0.0.1:3847",
@@ -3232,6 +3262,9 @@ test("Transport adapters enforce parity for workspace state endpoints and block 
     const httpCloseUnsub = keepaliveHttp.subscribeWindowCloseRequested(() => {});
     assert.equal(typeof httpCloseUnsub, "function");
     httpCloseUnsub();
+    const httpWindowStateUnsub = keepaliveHttp.subscribeWindowStateChanged(() => {});
+    assert.equal(typeof httpWindowStateUnsub, "function");
+    httpWindowStateUnsub();
     await keepaliveHttp.saveWorkspaceStateBatch(
         { expectedVaultEpoch: 1, shell: { data: { small: true }, version: 1 } },
         { keepalive: true }

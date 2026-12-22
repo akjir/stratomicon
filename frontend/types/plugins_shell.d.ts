@@ -935,6 +935,7 @@ interface ShellHostState {
     viewports: ShellViewportEntry[];
     windowCloseRequestedUnsubscribe: (() => void) | null;
     windowState: WindowState;
+    windowStateChangedUnsubscribe: (() => void) | null;
 }
 
 /** Shell Settings controller interface returned by `createShellSettingsController`. */

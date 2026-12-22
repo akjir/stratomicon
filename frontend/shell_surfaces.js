@@ -8,6 +8,7 @@
 
 import { isCompactMobileViewport } from "./shell_chrome_bindings.js";
 import {
+    formatShellError,
     isValidSidePanel,
     renderRibbonActionGroup,
     renderSidePanelElements,
@@ -116,6 +117,45 @@ export function createShellSurfaceController(context) {
         getViewportController()?.clampSplitToContainer();
     };
 
+    const panelConfigWriteTails = {
+        left: Promise.resolve(),
+        right: Promise.resolve(),
+    };
+    const pendingPanelConfigCounts = {
+        left: 0,
+        right: 0,
+    };
+
+    const hasPendingPanelConfigWrite = (side) =>
+        isValidSidePanel(side) && pendingPanelConfigCounts[side] > 0;
+
+    const flushPendingPanelConfigWrites = async () => {
+        await Promise.all([panelConfigWriteTails.left, panelConfigWriteTails.right]);
+    };
+
+    const queuePanelConfigWrite = (side, configurationKey, normalized) => {
+        const transport = state.transport;
+        if (typeof transport?.setConfigOption !== "function") {
+            return;
+        }
+        pendingPanelConfigCounts[side] += 1;
+        const nextWrite = panelConfigWriteTails[side]
+            .then(async () => {
+                await transport.setConfigOption(
+                    { kind: "module", name: "app" },
+                    configurationKey,
+                    normalized
+                );
+            })
+            .catch((error) => {
+                logPanelConfigWriteError(transport, side, configurationKey, normalized, error);
+            })
+            .finally(() => {
+                pendingPanelConfigCounts[side] = Math.max(0, pendingPanelConfigCounts[side] - 1);
+            });
+        panelConfigWriteTails[side] = nextWrite;
+    };
+
     const setPanelOpen = (side, isOpen, panelOptions = {}) => {
         if (!isValidSidePanel(side)) {
             return;
@@ -140,10 +180,8 @@ export function createShellSurfaceController(context) {
         syncPanelLayout();
         if (previous !== normalized) {
             emit("panel:toggled", { open: normalized, side });
-            if (shouldPersist && typeof state.transport?.setConfigOption === "function") {
-                void state.transport
-                    .setConfigOption({ kind: "module", name: "app" }, configurationKey, normalized)
-                    .catch(() => {});
+            if (shouldPersist) {
+                queuePanelConfigWrite(side, configurationKey, normalized);
             }
         }
     };
@@ -277,7 +315,9 @@ export function createShellSurfaceController(context) {
     return {
         activatePanelView,
         findViewport,
+        flushPendingPanelConfigWrites,
         getActivePluginId,
+        hasPendingPanelConfigWrite,
         isModalOpen,
         isPanelAvailable,
         isPanelVisible,
@@ -362,4 +402,32 @@ function renderSidePanelIntoDom(renderContext) {
         activeId,
         activatePanelView
     );
+}
+
+/**
+ * Logs a failed side-panel `config.nom` persistence write via structured diagnostics.
+ * @param {StratomiconTransport | null | undefined} transport Active backend transport adapter.
+ * @param {"left" | "right"} side Panel side whose toggle write failed.
+ * @param {string} configurationKey Persisted `app` configuration key.
+ * @param {boolean} isOpen Attempted open/collapsed boolean value.
+ * @param {unknown} error Caught persistence error.
+ */
+function logPanelConfigWriteError(transport, side, configurationKey, isOpen, error) {
+    if (typeof transport?.logEvent !== "function") {
+        return;
+    }
+    void transport
+        .logEvent(
+            "warn",
+            "ui",
+            "shell.panel_config_write_failed",
+            {
+                error: formatShellError(error),
+                key: configurationKey,
+                open: String(isOpen),
+                side,
+            },
+            null
+        )
+        .catch(() => {});
 }

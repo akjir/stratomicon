@@ -318,18 +318,16 @@ export function isCompactMobileViewport(globalObject, windowState) {
     if (windowState?.platform === "android") {
         return true;
     }
-    if (
+    const innerWidth = globalObject?.innerWidth;
+    if (typeof innerWidth === "number" && Number.isFinite(innerWidth)) {
+        if (innerWidth <= 0) {
+            return false;
+        }
+        return innerWidth <= COMPACT_MOBILE_BREAKPOINT_PX;
+    }
+    return (
         typeof globalObject?.matchMedia === "function" &&
         globalObject.matchMedia(`(max-width: ${COMPACT_MOBILE_BREAKPOINT_PX}px)`)?.matches === true
-    ) {
-        return true;
-    }
-    const innerWidth = globalObject?.innerWidth;
-    return (
-        typeof innerWidth === "number" &&
-        Number.isFinite(innerWidth) &&
-        innerWidth > 0 &&
-        innerWidth <= COMPACT_MOBILE_BREAKPOINT_PX
     );
 }
 

@@ -14,7 +14,7 @@ import {
     isStaleVaultTransition,
 } from "./shell_dom.js";
 
-export const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 250;
+export const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 500;
 
 /**
  * @typedef {ShellHostState & {
@@ -26,12 +26,13 @@ export const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 250;
 
 /**
  * Creates vault activation, open, rebuild, workspace-state setting, and window-close helpers.
- * @param {{ emitAsync: (eventName: string, payload?: unknown) => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void }, getPluginManager: () => ShellPluginManager, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, setStatus: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
+ * @param {{ emitAsync: (eventName: string, payload?: unknown) => Promise<void>, flushPendingPanelConfigWrites?: () => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined) => void }, getPluginManager: () => ShellPluginManager, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController, getVaultController: () => ShellVaultController, setStatus: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
  * @returns {{ activateVaultSnapshot: (snapshot: VaultSnapshot, statusMessage?: string | null) => Promise<VaultSnapshot | null>, flushAndCloseWindow: () => Promise<void>, flushSessionStateBeforeVaultChange: () => Promise<void>, handleResetWorkspaceState: () => Promise<void>, handleRestoreWorkspaceStateChange: (nextEnabled: boolean) => Promise<void>, openVaultPath: (rawPath: string, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, triggerRebuildIndex: () => Promise<IndexStats | null> }}
  */
 export function createShellVaultLifecycle(context) {
     const {
         emitAsync,
+        flushPendingPanelConfigWrites,
         getEventController,
         getPluginManager,
         getSessionStateController,
@@ -253,9 +254,11 @@ export function createShellVaultLifecycle(context) {
         closingWindow = true;
         try {
             const sessionStateController = getSessionStateController();
-            if (sessionStateController) {
-                await flushWithTimeout(sessionStateController, WINDOW_CLOSE_FLUSH_TIMEOUT_MS);
-            }
+            await flushWithTimeout(
+                sessionStateController,
+                WINDOW_CLOSE_FLUSH_TIMEOUT_MS,
+                flushPendingPanelConfigWrites
+            );
             await state.transport?.closeWindow();
         } catch (error) {
             logWindowIpcError(state, "closeWindow", error);
@@ -276,16 +279,28 @@ export function createShellVaultLifecycle(context) {
 }
 
 /**
- * Flushes pending session state before closing the desktop window, bounded by `timeoutMs`.
- * @param {{ flush: (options?: { immediate?: boolean }) => Promise<boolean> }} controller Session state controller.
+ * Flushes pending session state and in-flight panel config writes before closing the desktop
+ * window, bounded by `timeoutMs`.
+ * @param {{ flush: (options?: { immediate?: boolean }) => Promise<boolean> } | null} controller Session state controller.
  * @param {number} timeoutMs Upper bound wait time in milliseconds.
+ * @param {(() => Promise<void>) | undefined} [flushPendingPanelConfigWrites] Optional panel config write barrier.
  * @returns {Promise<void>}
  */
-export async function flushWithTimeout(controller, timeoutMs) {
+export async function flushWithTimeout(controller, timeoutMs, flushPendingPanelConfigWrites) {
+    const pendingFlushes = [];
+    if (controller && typeof controller.flush === "function") {
+        pendingFlushes.push(controller.flush({ immediate: true }).catch(() => false));
+    }
+    if (typeof flushPendingPanelConfigWrites === "function") {
+        pendingFlushes.push(flushPendingPanelConfigWrites().catch(() => {}));
+    }
+    if (pendingFlushes.length === 0) {
+        return;
+    }
     let timerId = null;
     try {
         await Promise.race([
-            controller.flush({ immediate: true }).catch(() => false),
+            Promise.all(pendingFlushes),
             new Promise((resolve) => {
                 timerId = setTimeout(resolve, timeoutMs);
             }),

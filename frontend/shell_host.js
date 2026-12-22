@@ -147,6 +147,7 @@ export function createShellHost(options) {
 
     const vaultLifecycle = createShellVaultLifecycle({
         emitAsync,
+        flushPendingPanelConfigWrites: surfaces.flushPendingPanelConfigWrites,
         getEventController: () => eventController,
         getPluginManager: () => pluginManager,
         getSessionStateController: () => sessionStateController,
@@ -257,6 +258,7 @@ export function createShellHost(options) {
     eventController = createShellEventController({
         emit,
         emitAsync,
+        hasPendingPanelConfigWrite: surfaces.hasPendingPanelConfigWrite,
         isCompactViewport: () => isCompactMobileViewport(globalObject, state.windowState),
         pluginManager,
         refreshWindowState: windowChrome.refreshWindowState,
@@ -436,6 +438,12 @@ async function bootstrapShellHost(hostDeps, transport) {
                 : `HTTP · v${runtime.coreVersion}`;
     }
 
+    await windowChrome.refreshWindowState();
+    await windowChrome.refreshPlatformCapabilities();
+    if (state.disposed) {
+        return;
+    }
+
     if (typeof transport.getConfig === "function") {
         try {
             const config = await transport.getConfig();
@@ -448,11 +456,6 @@ async function bootstrapShellHost(hostDeps, transport) {
         }
     }
 
-    await windowChrome.refreshWindowState();
-    await windowChrome.refreshPlatformCapabilities();
-    if (state.disposed) {
-        return;
-    }
     if (isCompactMobileViewport(globalObject, state.windowState)) {
         setPanelOpen("left", false, { persist: false });
         setPanelOpen("right", false, { persist: false });
@@ -637,6 +640,10 @@ function disposeShellHost(hostDeps) {
         state.windowCloseRequestedUnsubscribe();
         state.windowCloseRequestedUnsubscribe = null;
     }
+    if (typeof state.windowStateChangedUnsubscribe === "function") {
+        state.windowStateChangedUnsubscribe();
+        state.windowStateChangedUnsubscribe = null;
+    }
     externalFileDrop.clearHighlight();
     sessionStateController.dispose();
     tabsController.dispose();
@@ -662,7 +669,7 @@ function disposeShellHost(hostDeps) {
  * @param {StratomiconTransport} transport Active backend transport adapter.
  */
 function subscribeTransportStreams(hostDeps, transport) {
-    const { eventController, externalFileDrop, state, vaultLifecycle } = hostDeps;
+    const { eventController, externalFileDrop, state, vaultLifecycle, windowChrome } = hostDeps;
     if (typeof transport.subscribeEvents === "function") {
         if (typeof state.coreEventUnsubscribe === "function") {
             state.coreEventUnsubscribe();
@@ -687,6 +694,20 @@ function subscribeTransportStreams(hostDeps, transport) {
         state.windowCloseRequestedUnsubscribe = transport.subscribeWindowCloseRequested(() => {
             void vaultLifecycle.flushAndCloseWindow();
         });
+    }
+    if (typeof transport.subscribeWindowStateChanged === "function") {
+        if (typeof state.windowStateChangedUnsubscribe === "function") {
+            state.windowStateChangedUnsubscribe();
+        }
+        state.windowStateChangedUnsubscribe = transport.subscribeWindowStateChanged(
+            (nextWindowState) => {
+                if (state.disposed || !nextWindowState) {
+                    return;
+                }
+                state.windowState = nextWindowState;
+                windowChrome.syncWindowChrome();
+            }
+        );
     }
     if (typeof transport.logEvent === "function") {
         void transport

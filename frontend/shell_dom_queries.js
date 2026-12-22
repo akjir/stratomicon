@@ -125,6 +125,7 @@ export function createInitialShellState(documentObject) {
         viewports: [],
         windowCloseRequestedUnsubscribe: null,
         windowState: createDefaultWindowState(),
+        windowStateChangedUnsubscribe: null,
     };
 }
 

@@ -15,16 +15,25 @@ use std::thread;
 use stratomicon_core::{
     CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, CONFIG_FILE_NAME,
 };
+#[cfg(not(target_os = "android"))]
+use stratomicon_core::{LogLevel, LogSubsystem};
 use stratomicon_library::{is_forbidden_control_or_bidi, is_truthy_env_flag};
 use stratomicon_protocol::CoreEventDto;
 use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
 use tauri::{AppHandle, Emitter, Manager};
+#[cfg(not(target_os = "android"))]
+use tauri::{PhysicalPosition, PhysicalSize, Position, Size};
 
 use crate::commands;
 use crate::core_plugins::{build_core_plugin_whitelist, materialize_embedded_core_plugins};
 use crate::dto::CoreEventEnvelopeDto;
 use crate::error::IpcError;
 use crate::ipc::AppState;
+#[cfg(not(target_os = "android"))]
+use crate::window_state::{
+    resolve_restored_placement, scale_factor_to_percent, MonitorRect, WindowStartupState,
+    WINDOW_STATE_FILE_NAME,
+};
 use crate::CORE_EVENT_IPC_CHANNEL;
 
 /// Prefix pattern excluding all bundled `app-*` Core UI plugins in bare App Shell skeleton mode.
@@ -159,6 +168,90 @@ pub(crate) fn initialize_config(app_handle: &AppHandle) {
     }
 
     commands::platform_window::apply_configured_window_frame(app_handle, state.inner());
+}
+
+/// Restores saved desktop window position, size, and startup mode (`normal`, `maximized`,
+/// or `minimized`) from `<app_local_data_dir>/window_state.json` (no-op on Android).
+pub(crate) fn initialize_window_state(app_handle: &AppHandle) {
+    #[cfg(not(target_os = "android"))]
+    {
+        let Some(window) = app_handle.get_webview_window("main") else {
+            return;
+        };
+        let state = app_handle.state::<AppState>();
+        let tracker = state.window_state();
+        let file_path = resolve_app_storage_root(app_handle).join(WINDOW_STATE_FILE_NAME);
+        let current_position = window
+            .outer_position()
+            .ok()
+            .map(|position| (position.x, position.y));
+        let current_size = window
+            .inner_size()
+            .ok()
+            .map(|size| (size.width, size.height));
+        let initial_maximized = window.is_maximized().unwrap_or(false);
+
+        let Some(saved) = tracker.attach_and_load(file_path) else {
+            tracker.seed_initial_normal_bounds(current_position, current_size, initial_maximized);
+            return;
+        };
+
+        let monitors = collect_available_monitors(&window);
+        let placement = resolve_restored_placement(&saved, &monitors);
+        let target_maximized = placement.state == WindowStartupState::Maximized;
+        tracker.begin_startup_restore(target_maximized);
+        if let Some((x, y, width, height)) = placement.bounds {
+            let _ = window.set_size(Size::Physical(PhysicalSize::new(width, height)));
+            let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        }
+        match placement.state {
+            WindowStartupState::Normal => {}
+            WindowStartupState::Maximized => {
+                let _ = window.maximize();
+            }
+            WindowStartupState::Minimized => {
+                let _ = window.minimize();
+            }
+        }
+        let _ = state.core().log_event_lazy(
+            LogLevel::Info,
+            LogSubsystem::Transport,
+            "transport.window_state.restored",
+            None,
+            |fields| {
+                fields.insert("state".to_owned(), placement.state.as_str().to_owned());
+                fields.insert(
+                    "restored_bounds".to_owned(),
+                    placement.bounds.is_some().to_string(),
+                );
+            },
+        );
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app_handle;
+    }
+}
+
+/// Converts Tauri's connected desktop monitors into physical-pixel [`MonitorRect`] descriptors.
+#[cfg(not(target_os = "android"))]
+fn collect_available_monitors(window: &tauri::WebviewWindow) -> Vec<MonitorRect> {
+    let Ok(monitors) = window.available_monitors() else {
+        return Vec::new();
+    };
+    let mut rects = Vec::with_capacity(monitors.len());
+    for monitor in monitors {
+        let position = monitor.position();
+        let size = monitor.size();
+        rects.push(MonitorRect {
+            height: size.height,
+            scale_percent: scale_factor_to_percent(monitor.scale_factor()),
+            width: size.width,
+            x: position.x,
+            y: position.y,
+        });
+    }
+    rects
 }
 
 /// Subscribes to `CoreApi`'s event bus and forwards committed domain events asynchronously to the

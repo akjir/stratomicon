@@ -424,6 +424,7 @@ interface StratomiconTransport {
         handler: (event: ExternalFileDropTransportEvent) => void
     ) => () => void;
     subscribeWindowCloseRequested?: (handler: () => void) => () => void;
+    subscribeWindowStateChanged?: (handler: (windowState: WindowState) => void) => () => void;
     toggleMaximizeWindow: () => Promise<WindowState>;
     trimMemory?: () => Promise<MemoryTrimReport>;
     validateRawNom: (

@@ -85,6 +85,13 @@ pub(crate) fn is_same_or_descendant_path(candidate: &str, ancestor: &str) -> boo
     is_same_or_descendant_path_with_case(candidate, ancestor, cfg!(windows))
 }
 
+/// Returns true when `left` and `right` refer to the same normalized vault path
+/// (comparing ASCII case-insensitively on Windows).
+#[must_use]
+pub(crate) fn is_same_vault_path(left: &str, right: &str) -> bool {
+    is_same_vault_path_with_case(left, right, cfg!(windows))
+}
+
 /// Joins a validated parent directory path and single vault folder name into a normalized [`VaultPath`].
 ///
 /// # Errors
@@ -168,7 +175,7 @@ pub(crate) fn register_active_vault(
     if let Some(existing) = snapshot
         .vaults
         .iter()
-        .find(|entry| entry.path == normalized_path)
+        .find(|entry| is_same_vault_path(&entry.path, normalized_path))
         .cloned()
     {
         write_registry_to_config(store, &snapshot.vaults, Some(&existing.id))?;
@@ -210,7 +217,7 @@ pub(crate) fn remove_vault_entry(
             snapshot
                 .vaults
                 .iter()
-                .find(|entry| entry.path == open_path)
+                .find(|entry| is_same_vault_path(&entry.path, open_path))
                 .map(|entry| entry.id.as_str())
         })
         .or_else(|| {
@@ -266,7 +273,7 @@ pub(crate) fn update_vault_entry_path(
             snapshot
                 .vaults
                 .iter()
-                .find(|entry| entry.path == open_path)
+                .find(|entry| is_same_vault_path(&entry.path, open_path))
                 .map(|entry| entry.id.as_str())
         })
         .or(snapshot.active_vault_id.as_deref())
@@ -410,6 +417,17 @@ fn is_same_or_descendant_path_with_case(
     prefix.eq_ignore_ascii_case(trimmed_ancestor) && remainder.starts_with('/')
 }
 
+/// Compares two normalized vault paths with configurable ASCII case folding.
+fn is_same_vault_path_with_case(left: &str, right: &str, ignore_ascii_case: bool) -> bool {
+    let trimmed_left = left.trim_end_matches('/');
+    let trimmed_right = right.trim_end_matches('/');
+    if ignore_ascii_case {
+        trimmed_left.eq_ignore_ascii_case(trimmed_right)
+    } else {
+        trimmed_left == trimmed_right
+    }
+}
+
 /// Resolves the active vault ID from open vault path first, falling back to saved `active_id`.
 fn resolve_active_vault_id(
     saved_active_id: Option<&str>,
@@ -419,7 +437,7 @@ fn resolve_active_vault_id(
     if let Some(open_path) = open_vault_path {
         return vaults
             .iter()
-            .find(|entry| entry.path == open_path)
+            .find(|entry| is_same_vault_path(&entry.path, open_path))
             .map(|entry| entry.id.clone());
     }
     saved_active_id.and_then(|saved| {
@@ -560,6 +578,30 @@ mod tests {
             "C:/Users/vault",
             true
         ));
+        assert!(is_same_vault_path_with_case(
+            "c:/Users/Vault/",
+            "C:/users/vault",
+            true
+        ));
+        assert!(!is_same_vault_path_with_case(
+            "/Users/Vault",
+            "/users/vault",
+            false
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn register_active_vault_reuses_stable_vault_id_across_windows_path_casing() {
+        let mut store = ConfigStore::new();
+        let first = register_active_vault(&mut store, "C:/Users/Stefan/Notes")
+            .expect("first Windows vault registration must succeed");
+        let second = register_active_vault(&mut store, "c:/users/stefan/notes")
+            .expect("re-opening with different drive/folder case must reuse existing ID");
+        assert_eq!(first.id, second.id);
+        let snapshot = read_registry_from_config(&store, Some("c:/users/stefan/notes"));
+        assert_eq!(snapshot.vaults.len(), 1);
+        assert_eq!(snapshot.active_vault_id.as_deref(), Some(first.id.as_str()));
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod platform_os;
 mod protocol;
 mod server_manager;
 mod system_fs;
+mod window_state;
 
 use std::process;
 #[cfg(not(target_os = "android"))]
@@ -33,6 +34,8 @@ use crate::protocol::{
     build_plugin_protocol_http_response, build_plugin_protocol_preflight_response,
     PLUGIN_PROTOCOL_SCHEME,
 };
+#[cfg(not(target_os = "android"))]
+use crate::window_state::{LiveWindowSample, WINDOW_STATE_DEBOUNCE_MS};
 
 pub use crate::error::IpcError;
 
@@ -43,8 +46,11 @@ pub const CORE_EVENT_IPC_CHANNEL: &str = "stratomicon://core-event";
 /// pending workspace state can flush cleanly before the window destroys.
 pub const WINDOW_CLOSE_REQUESTED_IPC_CHANNEL: &str = "stratomicon://window-close-requested";
 
+/// Canonical Tauri IPC event channel notifying the frontend when OS maximize/restore state changes.
+pub const WINDOW_STATE_CHANGED_IPC_CHANNEL: &str = "stratomicon://window-state-changed";
+
 #[cfg(not(target_os = "android"))]
-const WINDOW_CLOSE_FLUSH_FALLBACK_MS: u64 = 350;
+const WINDOW_CLOSE_FLUSH_FALLBACK_MS: u64 = 700;
 
 /// Launches the Tauri v2 application shell and exits with status 1 on startup failure.
 #[cfg_attr(target_os = "android", tauri::mobile_entry_point)]
@@ -74,6 +80,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
         .setup(|app| {
             bootstrap::initialize_core_event_bridge(app.handle());
             bootstrap::initialize_config(app.handle());
+            bootstrap::initialize_window_state(app.handle());
             bootstrap::initialize_core_plugins(app.handle());
             bootstrap::initialize_embedded_server(app.handle());
             Ok(())
@@ -121,36 +128,90 @@ pub fn try_run() -> Result<(), tauri::Error> {
     commands::register_ipc_handlers(builder).run(context)
 }
 
-/// Intercepts native desktop close requests on the main window so the frontend can flush pending
-/// workspace state within a bounded fallback timeout before the window destroys.
+/// Tracks desktop window geometry/state transitions and intercepts native close requests so
+/// pending workspace state and window geometry flush cleanly before the window destroys.
 fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     #[cfg(not(target_os = "android"))]
     {
         if window.label() != "main" {
             return;
         }
-        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            let state = window.state::<AppState>().inner().clone();
-            if state.is_window_close_allowed() {
-                return;
+        match event {
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                handle_desktop_window_geometry_event(window);
             }
-            api.prevent_close();
-            if !state.try_begin_window_close_flush() {
-                return;
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                handle_desktop_window_close_requested(window, api);
             }
-            let _ = window.emit(WINDOW_CLOSE_REQUESTED_IPC_CHANNEL, ());
-            let window_handle = window.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                thread::sleep(Duration::from_millis(WINDOW_CLOSE_FLUSH_FALLBACK_MS));
-                if !state.is_window_close_allowed() {
-                    state.mark_window_close_allowed();
-                    let _ = window_handle.close();
-                }
-            });
+            _ => {}
         }
     }
     #[cfg(target_os = "android")]
     {
         let _ = (window, event);
+    }
+}
+
+/// Captures final desktop window state on close and orchestrates the bounded frontend flush handshake.
+#[cfg(not(target_os = "android"))]
+fn handle_desktop_window_close_requested(window: &tauri::Window, api: &tauri::CloseRequestApi) {
+    let state = window.state::<AppState>().inner().clone();
+    let sample = sample_window_state(window);
+    let tracker = state.window_state();
+    let _ = tracker.record_explicit_sample(sample);
+    let _ = tracker.flush_now();
+
+    if state.is_window_close_allowed() {
+        return;
+    }
+    api.prevent_close();
+    if !state.try_begin_window_close_flush() {
+        return;
+    }
+    let _ = window.emit(WINDOW_CLOSE_REQUESTED_IPC_CHANNEL, ());
+    let window_handle = window.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        thread::sleep(Duration::from_millis(WINDOW_CLOSE_FLUSH_FALLBACK_MS));
+        if !state.is_window_close_allowed() {
+            state.mark_window_close_allowed();
+            let _ = state.window_state().flush_now();
+            let _ = window_handle.close();
+        }
+    });
+}
+
+/// Records live desktop move/resize changes, schedules debounced persistence, and emits maximize updates.
+#[cfg(not(target_os = "android"))]
+fn handle_desktop_window_geometry_event(window: &tauri::Window) {
+    let state = window.state::<AppState>().inner().clone();
+    let sample = sample_window_state(window);
+    let tracker = state.window_state();
+    if let Some(generation) = tracker.record_passive_sample(sample) {
+        let flush_tracker = tracker.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            thread::sleep(Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS));
+            let _ = flush_tracker.flush_if_generation(generation);
+        });
+    }
+    if tracker.take_maximized_change(sample.is_maximized) {
+        let dto = commands::platform_window::build_window_state_for_window(window, &state);
+        let _ = window.emit(WINDOW_STATE_CHANGED_IPC_CHANNEL, dto);
+    }
+}
+
+/// Samples current OS outer position, inner size, minimized, and maximized flags from `window`.
+#[cfg(not(target_os = "android"))]
+fn sample_window_state(window: &tauri::Window) -> LiveWindowSample {
+    LiveWindowSample {
+        inner_size: window
+            .inner_size()
+            .ok()
+            .map(|size| (size.width, size.height)),
+        is_maximized: window.is_maximized().unwrap_or(false),
+        is_minimized: window.is_minimized().unwrap_or(false),
+        outer_position: window
+            .outer_position()
+            .ok()
+            .map(|position| (position.x, position.y)),
     }
 }

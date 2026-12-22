@@ -6,7 +6,7 @@
  * and per-callback error isolation.
  */
 
-import { normalizeCoreEventEnvelope } from "./transport_norm_platform.js";
+import { normalizeCoreEventEnvelope, normalizeWindowState } from "./transport_norm_platform.js";
 
 const CORE_EVENT_CHANNEL = "stratomicon://core-event";
 const TAURI_DRAG_CHANNELS = Object.freeze([
@@ -16,6 +16,7 @@ const TAURI_DRAG_CHANNELS = Object.freeze([
     ["tauri://drag-leave", "leave"],
 ]);
 const WINDOW_CLOSE_REQUESTED_CHANNEL = "stratomicon://window-close-requested";
+const WINDOW_STATE_CHANGED_CHANNEL = "stratomicon://window-state-changed";
 
 /**
  * Extracts a callable Tauri IPC `event.listen` function when available.
@@ -130,6 +131,28 @@ export function subscribeTauriWindowCloseRequested(tauriGlobal, handler) {
             channel: WINDOW_CLOSE_REQUESTED_CHANNEL,
             onEvent: () => {
                 handler();
+            },
+        },
+    ]);
+}
+
+/**
+ * Subscribes to live desktop window state updates (`stratomicon://window-state-changed`) so
+ * OS-driven maximize and restore transitions keep custom window chrome synchronized.
+ * @param {unknown} tauriGlobal Global Tauri bridge object.
+ * @param {(windowState: WindowState) => void} handler Window state update callback.
+ * @returns {() => void}
+ */
+export function subscribeTauriWindowStateChanged(tauriGlobal, handler) {
+    if (typeof handler !== "function") {
+        return () => {};
+    }
+    return subscribeTauriChannel(tauriGlobal, [
+        {
+            channel: WINDOW_STATE_CHANGED_CHANNEL,
+            onEvent: (tauriEvent) => {
+                const rawPayload = extractTauriEventPayload(tauriEvent);
+                handler(normalizeWindowState(rawPayload, "tauri"));
             },
         },
     ]);

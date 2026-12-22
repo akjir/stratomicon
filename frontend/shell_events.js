@@ -44,7 +44,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
 
 /**
  * Creates the core event, config reconciliation, and vault hydration controller.
- * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, isCompactViewport?: () => boolean, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, setStatus: (message: string, tone?: string) => void, setTheme: (theme: string) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
+ * @param {{ emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, hasPendingPanelConfigWrite?: (side: "left" | "right") => boolean, isCompactViewport?: () => boolean, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setPanelOpen: (side: "left" | "right", isOpen: boolean, panelOptions?: { persist?: boolean }) => void, setStatus: (message: string, tone?: string) => void, setTheme: (theme: string) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
  * @returns {{ applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean }) => void, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null, existingGeneration?: number | null) => Promise<VaultSnapshot | null> }}
  */
 export function createShellEventController(options) {
@@ -197,6 +197,7 @@ export function createShellEventController(options) {
  */
 function applyConfigSnapshot(context, config, applyOptions) {
     const {
+        hasPendingPanelConfigWrite,
         isCompactViewport,
         sessionStateController,
         setPanelOpen,
@@ -218,10 +219,14 @@ function applyConfigSnapshot(context, config, applyOptions) {
     }
     const appConfiguration = config?.modules?.app;
     const compactViewport = typeof isCompactViewport === "function" && isCompactViewport();
-    if (!compactViewport && typeof appConfiguration?.left_panel_open === "boolean") {
+    const leftPending =
+        typeof hasPendingPanelConfigWrite === "function" && hasPendingPanelConfigWrite("left");
+    const rightPending =
+        typeof hasPendingPanelConfigWrite === "function" && hasPendingPanelConfigWrite("right");
+    if (!compactViewport && !leftPending && typeof appConfiguration?.left_panel_open === "boolean") {
         setPanelOpen("left", appConfiguration.left_panel_open, { persist: false });
     }
-    if (!compactViewport && typeof appConfiguration?.right_panel_open === "boolean") {
+    if (!compactViewport && !rightPending && typeof appConfiguration?.right_panel_open === "boolean") {
         setPanelOpen("right", appConfiguration.right_panel_open, { persist: false });
     }
     if (typeof appConfiguration?.restore_workspace_state === "boolean") {

@@ -935,3 +935,332 @@ test("custom desktop titlebar drags on single click and toggles maximize once on
         app.dispose();
     }
 });
+
+test("desktop startup with zero innerWidth (WebView2 early load or minimized) preserves saved left and right sidebar states despite matchMedia max-width", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const transport = createSkeletonTransport({
+        async getWindowState() {
+            return {
+                available: true,
+                decorated: false,
+                frameMode: "custom",
+                maximized: false,
+                platform: "windows",
+            };
+        },
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    description: "Dual-panel desktop workspace test plugin",
+                    enabled: true,
+                    id: "win-panel-host",
+                    name: "Windows panel host",
+                    origin: "core",
+                    required: true,
+                    ui: { entry: "ui/win-panel-host.js" },
+                    uiSlots: [],
+                    version: "0.1.0",
+                },
+            ];
+        },
+    });
+    transport.appConfig.left_panel_open = false;
+    transport.appConfig.right_panel_open = true;
+    transport.workspaceStateByVault.set("/tmp/demo-vault", {
+        plugins: {},
+        shell: {
+            data: {
+                activeSideViews: {},
+                activeViewportId: "win-viewport",
+                panelWidths: { left: 340, right: 290 },
+            },
+            updatedUtc: "2026-12-22T00:00:00Z",
+            version: 1,
+        },
+    });
+
+    const panelHostModule = {
+        activate(context) {
+            const disposeLeft = context.shell.registerPanelView("left", {
+                icon: "folder",
+                id: "left-view",
+                mount(container) {
+                    container.textContent = "Left";
+                },
+                order: 10,
+                title: "Left",
+            });
+            const disposeRight = context.shell.registerPanelView("right", {
+                icon: "outline",
+                id: "right-view",
+                mount(container) {
+                    container.textContent = "Right";
+                },
+                order: 10,
+                title: "Right",
+            });
+            const disposeViewport = context.shell.registerViewport({
+                default: true,
+                id: "win-viewport",
+                mount({ container }) {
+                    container.textContent = "Workspace";
+                },
+                order: 10,
+                splittable: false,
+                tabs: false,
+                title: "Workspace",
+            });
+            return {
+                dispose() {
+                    disposeLeft();
+                    disposeRight();
+                    disposeViewport();
+                },
+            };
+        },
+    };
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 0,
+            innerWidth: 0,
+            matchMedia(query) {
+                return { matches: query.includes("max-width") };
+            },
+            removeEventListener() {},
+        },
+        importPluginModule: async () => panelHostModule,
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const appShell = doc.getElementById("app-shell");
+        assert.equal(
+            appShell.classList.contains("left-panel-collapsed"),
+            true,
+            "saved left_panel_open=false must be restored even when WebView2 starts at innerWidth=0"
+        );
+        assert.equal(
+            appShell.classList.contains("right-panel-collapsed"),
+            false,
+            "saved right_panel_open=true must not be force-collapsed as mobile when innerWidth=0 on Windows"
+        );
+        assert.equal(
+            appShell.style.getPropertyValue("--left-panel-width"),
+            "340px",
+            "saved desktop left panel width must apply when starting minimized at innerWidth=0"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("left sidebar toggle awaits pending config write before window close, resists stale config_changed, and logs write errors", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const callOrder = [];
+    const loggedEvents = [];
+    let coreEventListener = null;
+    let firstWriteResolver = null;
+    let shouldFailNextWrite = false;
+    const baseTransport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    description: "Panel host",
+                    enabled: true,
+                    id: "panel-host",
+                    name: "Panel host",
+                    origin: "core",
+                    required: true,
+                    ui: { entry: "ui/panel-host.js" },
+                    uiSlots: [],
+                    version: "0.1.0",
+                },
+            ];
+        },
+    });
+    const transport = {
+        ...baseTransport,
+        async closeWindow() {
+            callOrder.push("closeWindow");
+            return baseTransport.closeWindow();
+        },
+        async logEvent(level, subsystem, event, fields, message) {
+            loggedEvents.push({ event, fields, level, message, subsystem });
+            return { recorded: true };
+        },
+        setConfigOption(scope, key, value) {
+            callOrder.push(`setConfigOption:start:${key}=${value}`);
+            if (shouldFailNextWrite) {
+                shouldFailNextWrite = false;
+                return Promise.reject(new Error("Access is denied (os error 5)"));
+            }
+            if (firstWriteResolver === null && key === "left_panel_open") {
+                return new Promise((resolve) => {
+                    firstWriteResolver = async () => {
+                        const result = await baseTransport.setConfigOption(scope, key, value);
+                        callOrder.push(`setConfigOption:done:${key}=${value}`);
+                        resolve(result);
+                    };
+                });
+            }
+            return baseTransport.setConfigOption(scope, key, value).then((result) => {
+                callOrder.push(`setConfigOption:done:${key}=${value}`);
+                return result;
+            });
+        },
+        subscribeEvents(handler) {
+            coreEventListener = handler;
+            return () => {
+                coreEventListener = null;
+            };
+        },
+    };
+
+    const panelHostModule = {
+        activate(context) {
+            const disposeLeft = context.shell.registerPanelView("left", {
+                icon: "folder",
+                id: "left-view",
+                mount(container) {
+                    container.textContent = "Left";
+                },
+                order: 10,
+                title: "Left",
+            });
+            const disposeViewport = context.shell.registerViewport({
+                default: true,
+                id: "main-viewport",
+                mount({ container }) {
+                    container.textContent = "Main";
+                },
+                order: 10,
+                splittable: false,
+                tabs: false,
+                title: "Main",
+            });
+            return {
+                dispose() {
+                    disposeLeft();
+                    disposeViewport();
+                },
+            };
+        },
+    };
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        importPluginModule: async () => panelHostModule,
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const appShell = doc.getElementById("app-shell");
+        const leftToggle = doc.getElementById("left-panel-toggle-button");
+
+        // Collapse left sidebar -> starts pending config write.
+        leftToggle.dispatchEvent({ type: "click" });
+        assert.equal(appShell.classList.contains("left-panel-collapsed"), true);
+
+        // Stale config_changed arriving before write commits must not revert local toggle.
+        assert.equal(typeof coreEventListener, "function");
+        coreEventListener({
+            event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+            seq: 2,
+            source: "core",
+            vaultEpoch: 1,
+        });
+        await flushMicrotasks();
+        assert.equal(
+            appShell.classList.contains("left-panel-collapsed"),
+            true,
+            "stale config_changed must not revert an in-flight left_panel_open toggle"
+        );
+
+        // Trigger window close while left_panel_open write is still pending.
+        doc.getElementById("window-close-button").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.equal(
+            callOrder.includes("closeWindow"),
+            false,
+            "closeWindow must wait for pending left_panel_open persistence"
+        );
+
+        await firstWriteResolver();
+        await flushMicrotasks();
+        assert.deepEqual(callOrder, [
+            "setConfigOption:start:left_panel_open=false",
+            "setConfigOption:done:left_panel_open=false",
+            "closeWindow",
+        ]);
+
+        // Write failure must be logged instead of silently swallowed.
+        shouldFailNextWrite = true;
+        leftToggle.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.ok(
+            loggedEvents.some((entry) => entry.event === "shell.panel_config_write_failed"),
+            "failed panel config writes must be logged via transport.logEvent"
+        );
+    } finally {
+        app.dispose();
+    }
+});
+
+test("live desktop window-state-changed events synchronize custom maximize chrome and unsubscribe on dispose", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    let windowStateHandler = null;
+    let unsubscribed = false;
+    const transport = createSkeletonTransport({
+        subscribeWindowStateChanged(handler) {
+            windowStateHandler = handler;
+            return () => {
+                unsubscribed = true;
+                windowStateHandler = null;
+            };
+        },
+    });
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+
+    try {
+        await app.ready;
+        const appShell = doc.getElementById("app-shell");
+        const maximizeButton = doc.getElementById("window-maximize-button");
+        assert.equal(typeof windowStateHandler, "function");
+        assert.equal(appShell.classList.contains("window-maximized"), false);
+
+        windowStateHandler({
+            available: true,
+            decorated: false,
+            frameMode: "custom",
+            maximized: true,
+            platform: "windows",
+        });
+        assert.equal(appShell.classList.contains("window-maximized"), true);
+        assert.equal(maximizeButton.getAttribute("aria-label"), "Restore window");
+
+        windowStateHandler({
+            available: true,
+            decorated: false,
+            frameMode: "custom",
+            maximized: false,
+            platform: "windows",
+        });
+        assert.equal(appShell.classList.contains("window-maximized"), false);
+        assert.equal(maximizeButton.getAttribute("aria-label"), "Maximize window");
+    } finally {
+        app.dispose();
+    }
+    assert.equal(unsubscribed, true, "dispose must unsubscribe window-state-changed listener");
+});

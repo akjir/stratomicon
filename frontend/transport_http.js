@@ -147,6 +147,9 @@ export function createHttpTransport(configuration) {
         subscribeWindowCloseRequested() {
             return () => {};
         },
+        subscribeWindowStateChanged() {
+            return () => {};
+        },
         async toggleMaximizeWindow() {
             return { ...BROWSER_WINDOW_STATE };
         },

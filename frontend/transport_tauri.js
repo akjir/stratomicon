@@ -26,6 +26,7 @@ import {
     subscribeTauriCoreEvents,
     subscribeTauriExternalFileDrop,
     subscribeTauriWindowCloseRequested,
+    subscribeTauriWindowStateChanged,
 } from "./transport_tauri_events.js";
 import { createTauriSystemFsMethods } from "./transport_tauri_system_fs.js";
 
@@ -130,6 +131,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         },
         subscribeWindowCloseRequested(handler) {
             return subscribeTauriWindowCloseRequested(tauriGlobal, handler);
+        },
+        subscribeWindowStateChanged(handler) {
+            return subscribeTauriWindowStateChanged(tauriGlobal, handler);
         },
         async toggleMaximizeWindow() {
             const payload = await invoke("window_toggle_maximize");

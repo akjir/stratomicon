@@ -20,6 +20,8 @@ use crate::commands;
 use crate::dto::WindowStateDto;
 use crate::ipc::{AppState, IpcError};
 use crate::platform_os::{self, FilePickerOptionsDto, PlatformCapabilitiesDto};
+#[cfg(not(target_os = "android"))]
+use crate::window_state::{LiveWindowSample, WindowStartupState};
 
 /// Applies the configured `app.window_frame` decoration state to the main desktop window.
 pub(crate) fn apply_configured_window_frame(app_handle: &AppHandle, state: &AppState) {
@@ -215,12 +217,15 @@ pub(crate) async fn save_file(
     Ok(selected)
 }
 
-/// Closes the main desktop window cleanly after allowing close without re-intercepting (no-op on Android).
+/// Closes the main desktop window cleanly after flushing window state and allowing close (no-op on Android).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn window_close(window: WebviewWindow, state: State<'_, AppState>) {
     #[cfg(not(target_os = "android"))]
     {
+        let tracker = state.window_state();
+        let _ = tracker.record_explicit_sample(sample_webview_window(&window));
+        let _ = tracker.flush_now();
         state.mark_window_close_allowed();
         let _ = window.close();
     }
@@ -240,17 +245,30 @@ pub(crate) fn window_get_state(
     build_window_state(&window, state.inner())
 }
 
-/// Minimizes the main desktop window (no-op on Android).
+/// Minimizes the main desktop window and persists the minimized startup state (no-op on Android).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn window_minimize(window: WebviewWindow) {
+pub(crate) fn window_minimize(window: WebviewWindow, state: State<'_, AppState>) {
     #[cfg(not(target_os = "android"))]
     {
+        let tracker = state.window_state();
+        let pre_sample = sample_webview_window(&window);
+        if !pre_sample.is_maximized && !pre_sample.is_minimized {
+            let _ = tracker.record_explicit_sample(pre_sample);
+        }
         let _ = window.minimize();
+        if tracker
+            .record_explicit_mode(WindowStartupState::Minimized)
+            .is_some()
+        {
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = tracker.flush_now();
+            });
+        }
     }
     #[cfg(target_os = "android")]
     {
-        let _ = window;
+        let _ = (window, state);
     }
 }
 
@@ -268,7 +286,7 @@ pub(crate) fn window_start_dragging(window: WebviewWindow) {
     }
 }
 
-/// Toggles maximized state on the main desktop window and returns the updated state.
+/// Toggles maximized state on the main desktop window, persists updated state, and returns it.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn window_toggle_maximize(
@@ -277,10 +295,28 @@ pub(crate) fn window_toggle_maximize(
 ) -> WindowStateDto {
     #[cfg(not(target_os = "android"))]
     {
-        if window.is_maximized().unwrap_or(false) {
+        let tracker = state.window_state();
+        let was_maximized = window.is_maximized().unwrap_or(false);
+        if was_maximized {
             let _ = window.unmaximize();
         } else {
+            let pre_sample = sample_webview_window(&window);
+            if !pre_sample.is_minimized {
+                let _ = tracker.record_explicit_sample(pre_sample);
+            }
             let _ = window.maximize();
+        }
+        let next_maximized = !was_maximized;
+        let next_mode = if next_maximized {
+            WindowStartupState::Maximized
+        } else {
+            WindowStartupState::Normal
+        };
+        let _ = tracker.take_maximized_change(next_maximized);
+        if tracker.record_explicit_mode(next_mode).is_some() {
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = tracker.flush_now();
+            });
         }
     }
     build_window_state(&window, state.inner())
@@ -309,6 +345,31 @@ pub(crate) async fn write_clipboard_text(
     .map_err(|_| IpcError::ClipboardWriteFailed)??;
     commands::log_debug("transport", "Handled write_clipboard_text IPC request.");
     Ok(())
+}
+
+/// Builds a [`WindowStateDto`] from a raw desktop [`tauri::Window`] handle.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn build_window_state_for_window(
+    window: &tauri::Window,
+    state: &AppState,
+) -> WindowStateDto {
+    let frame_mode = configured_window_frame_mode(state).to_owned();
+    let decorated = window
+        .is_decorated()
+        .unwrap_or_else(|_| frame_mode == "native");
+    let maximized = window.is_maximized().unwrap_or(false);
+    let platform = if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    };
+    WindowStateDto {
+        available: true,
+        decorated,
+        frame_mode,
+        maximized,
+        platform,
+    }
 }
 
 /// Builds a [`WindowStateDto`] reflecting live desktop window decorations and maximize state.
@@ -344,6 +405,23 @@ fn build_window_state(window: &WebviewWindow, state: &AppState) -> WindowStateDt
             maximized: false,
             platform: "android",
         }
+    }
+}
+
+/// Samples live outer position, inner size, minimized, and maximized state from a desktop `WebviewWindow`.
+#[cfg(not(target_os = "android"))]
+fn sample_webview_window(window: &WebviewWindow) -> LiveWindowSample {
+    LiveWindowSample {
+        inner_size: window
+            .inner_size()
+            .ok()
+            .map(|size| (size.width, size.height)),
+        is_maximized: window.is_maximized().unwrap_or(false),
+        is_minimized: window.is_minimized().unwrap_or(false),
+        outer_position: window
+            .outer_position()
+            .ok()
+            .map(|position| (position.x, position.y)),
     }
 }
 

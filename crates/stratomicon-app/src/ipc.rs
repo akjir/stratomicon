@@ -16,6 +16,7 @@ use stratomicon_protocol::CoreBridge;
 use crate::dto::{PluginDescriptorDto, RuntimeStatusDto, ServerStatusDto, SystemFsCapabilitiesDto};
 use crate::server_manager::EmbeddedServerManager;
 use crate::system_fs::{self, SystemFsRuntime};
+use crate::window_state::WindowStateTracker;
 
 pub use crate::error::IpcError;
 
@@ -27,6 +28,7 @@ pub struct AppState {
     server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
     window_close_flush_started: Arc<AtomicBool>,
+    window_state: Arc<WindowStateTracker>,
 }
 
 impl AppState {
@@ -42,6 +44,7 @@ impl AppState {
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs,
             window_close_flush_started: Arc::new(AtomicBool::new(false)),
+            window_state: Arc::new(WindowStateTracker::new()),
         }
     }
 
@@ -293,6 +296,13 @@ impl AppState {
     #[must_use]
     pub fn try_begin_window_close_flush(&self) -> bool {
         !self.window_close_flush_started.swap(true, Ordering::SeqCst)
+    }
+
+    /// Returns a cloned handle to the desktop window geometry and startup state tracker.
+    #[cfg(any(test, not(target_os = "android")))]
+    #[must_use]
+    pub(crate) fn window_state(&self) -> Arc<WindowStateTracker> {
+        Arc::clone(&self.window_state)
     }
 
     /// Locks the embedded desktop server controller, mapping mutex poisoning to [`IpcError::StateUnavailable`].

@@ -9,12 +9,22 @@ use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::CoreError;
 
 /// Monotonic sequence counter preventing temporary filename collisions across rapid writes.
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum atomic rename attempts on Windows to survive brief Defender or indexer sharing locks.
+#[cfg(any(test, windows))]
+const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 5;
+
+/// Base exponential backoff delay in milliseconds between Windows atomic rename retries.
+#[cfg(any(test, windows))]
+const WINDOWS_RENAME_BASE_BACKOFF_MS: u64 = 10;
 
 /// Reads at most `max_bytes` from a non-symlink regular file with pre-open, post-open, and
 /// streaming `Read::take(max_bytes + 1)` enforcement against TOCTOU size growth and special files.
@@ -198,11 +208,62 @@ pub(crate) fn write_bytes_atomically(
     }
     drop(temp_file);
 
-    if let Err(rename_error) = fs::rename(&temp_path, target_path) {
+    if let Err(rename_error) = rename_temp_file(&temp_path, target_path) {
         let _ = fs::remove_file(&temp_path);
         return Err(CoreError::Io(rename_error));
     }
     Ok(())
+}
+
+/// Returns true when an atomic rename I/O error reflects a transient Windows sharing or access lock.
+#[cfg(any(test, windows))]
+fn is_retryable_windows_rename_error(error: &IoError) -> bool {
+    error.kind() == ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Atomically replaces `target_path` with `temp_path`, retrying brief Windows sharing locks.
+fn rename_temp_file(temp_path: &Path, target_path: &Path) -> Result<(), IoError> {
+    #[cfg(windows)]
+    {
+        rename_with_retry_impl(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            || fs::rename(temp_path, target_path),
+            thread::sleep,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(temp_path, target_path)
+    }
+}
+
+/// Executes `rename_fn` with bounded exponential backoff on retryable Windows sharing errors.
+#[cfg(any(test, windows))]
+fn rename_with_retry_impl<F, S>(
+    max_attempts: usize,
+    mut rename_fn: F,
+    mut sleep_fn: S,
+) -> Result<(), IoError>
+where
+    F: FnMut() -> Result<(), IoError>,
+    S: FnMut(Duration),
+{
+    let total_attempts = max_attempts.max(1);
+    let mut attempt = 0_usize;
+    loop {
+        match rename_fn() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= total_attempts || !is_retryable_windows_rename_error(&error) {
+                    return Err(error);
+                }
+                let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(4).min(4);
+                let delay_ms = WINDOWS_RENAME_BASE_BACKOFF_MS.saturating_mul(1_u64 << shift);
+                sleep_fn(Duration::from_millis(delay_ms));
+            }
+        }
+    }
 }
 
 /// Writes UTF-8 `content` atomically to `target_path` via [`write_bytes_atomically`].
@@ -297,5 +358,54 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rename_with_retry_survives_transient_windows_sharing_locks_and_aborts_on_permanent_errors() {
+        let mut attempts = 0_usize;
+        let mut sleeps = Vec::new();
+        let outcome = rename_with_retry_impl(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(IoError::new(ErrorKind::PermissionDenied, "transient lock"))
+                } else {
+                    Ok(())
+                }
+            },
+            |delay| sleeps.push(delay.as_millis()),
+        );
+        assert!(outcome.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, vec![10, 20]);
+
+        let mut permanent_attempts = 0_usize;
+        let mut permanent_sleeps = 0_usize;
+        let permanent = rename_with_retry_impl(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            || {
+                permanent_attempts += 1;
+                Err(IoError::new(ErrorKind::NotFound, "missing temp file"))
+            },
+            |_| permanent_sleeps += 1,
+        );
+        assert!(matches!(permanent, Err(error) if error.kind() == ErrorKind::NotFound));
+        assert_eq!(permanent_attempts, 1);
+        assert_eq!(permanent_sleeps, 0);
+
+        let mut exhausted_attempts = 0_usize;
+        let mut exhausted_sleeps = 0_usize;
+        let exhausted = rename_with_retry_impl(
+            3,
+            || {
+                exhausted_attempts += 1;
+                Err(IoError::from_raw_os_error(32))
+            },
+            |_| exhausted_sleeps += 1,
+        );
+        assert!(exhausted.is_err());
+        assert_eq!(exhausted_attempts, 3);
+        assert_eq!(exhausted_sleeps, 2);
     }
 }
