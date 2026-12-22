@@ -1,28 +1,34 @@
 # Stratomicon Codebase Map
 
+**Category:** Internal Architecture (Flexible) ([Specification Governance](spec-governance.md))
+
 Quick-orientation index for specifications, crates, frontend modules, core plugins, tests, and vertical-slice checklists. Keep this file synchronized when adding or moving workspace modules.
 
 ## 1. Documentation (`docs/`)
 
-All descriptive documentation lives under `docs/` (only `AGENTS.md`, `.agents/skills/`, and root `README.md`/`CHANGELOG.md` stay outside `docs/`):
+All descriptive documentation lives under `docs/` (only `AGENTS.md`, `.agents/skills/`, and root `README.md`/`CHANGELOG.md` stay outside `docs/`). Stability tiers follow [`docs/spec-governance.md`](spec-governance.md):
 
-- `docs/architecture.md`: Vision, core principles, platforms, crate boundaries, storage/transport model, baselines, open boundaries.
-- `docs/codebase-map.md`: This file.
-- `docs/specs/nom-base-spec-1.0.0.md`: Locked Layer 1 `NOM Base 1.0.0` grammar, AST, Base62 IDs, UTC timestamps, addressing, bounds, serialization.
-- `docs/specs/nom-sync-spec-1.0.0.md`: Locked `NOM Sync 1.0.0` revision advancement, active tombstone protection, retention/expiry, reconciliation.
-- `docs/specs/strat-ruleset-spec-0.5.0.md`: `STRAT-RULESET 0.5.0` Layer 2 meta-schema, 13 primitives, compilation, `check_ruleset`, validation, introspection.
-- `docs/specs/strat-config-spec-0.8.0.md` + `0.9.0-draft`: Three-tier `config.nom` schema (`app.restore_workspace_state` `local_only`), mediation, quotas, validation.
-- `docs/specs/strat-plugin-spec-0.3.0.md` + `0.4.0-draft`: `plugin.nom`, dir/`.nomp`, SemVer precedence, SHA-256 whitelist, risk/trust, desktop host perms, file routing, `STRAT-PLUGIN-019`, `wasmi` ABI v2 + LRU cache, `vendor/` governance.
-- `docs/specs/strat-document-spec-0.1.0.md` + `0.2.0-draft`: `document`/`template` entities, six core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`), `STRAT-DOC-008`, `NOM-ADDR-001` links.
-- `docs/specs/strat-core-state-events-spec-0.1.0.md` + `0.2.0-draft`: Single-vault state, `vault_epoch`/`stale_vault_epoch`, `SQLite` v5 `FTS5`, `trim_memory`, `EventBus`, embedded switch lock, IPC/SSE delivery.
-- `docs/specs/strat-logging-spec-0.1.0.md` + `0.2.0-draft`: Structured log format, tags, secret redaction, per-plugin rate limiting, `7`-day/`5`-file retention, `app-log`.
-- `docs/specs/strat-ui-framework-spec-0.1.0.md` + `0.2.0-draft`: Seven-region vanilla App Shell, panel scoping, `ribbon_bottom`, `context.ui`, `context.state`, `context.signal`, `stratomicon-plugin://`, `app-base`, `app-log`.
-- `docs/specs/strat-ui-design-spec-0.1.0-draft.md`: Visual design language (`STRAT-UI-*`): three-tier tokens, Dark/Light planes, contrast, typography, radii, depth/z-index tiers, Framed Block Card standard.
-- `docs/specs/strat-ui-kit-spec-0.1.0-draft.md`: Built-in `stratomicon-ui` (`STRAT-UIKIT-*`, `context.ui` v`1.0.0`): eight frozen sub-namespaces, safe-DOM hardening, `.skit-*` rules.
-- `docs/specs/strat-server-mcp-spec-0.2.0.md` + `0.3.0-draft`: `axum` REST `/api/*`, `Range`/`304`, `/api/workspace-state*`, SSE `/api/events`, stateless MCP `2026-07-28` (`POST /mcp` and `--stdio`), security controls.
-- `docs/guides/plugins.md`, `docs/guides/ui-kit.md`: Plugin authoring/packaging walkthroughs and `context.ui` recipes.
-- `docs/decisions/0001-plugin-tiers-and-vendored-assets.md`: ADR-0001 (three-tier plugins, `<plugin_id>_<noun>`, `vendor/` governance, isolated runtimes).
-- `docs/assets/app-shell-layout.svg`: Seven-region App Shell diagram.
+- **Category 1 (Public Standards):**
+  - `docs/specs/nom-base-spec-1.0.0.md`: Locked Layer 1 `NOM Base 1.0.0` grammar, AST, Base62 IDs, UTC timestamps, addressing, bounds, serialization.
+  - `docs/specs/nom-sync-spec-1.0.0.md`: Locked `NOM Sync 1.0.0` revision advancement, active tombstone protection, retention/expiry, reconciliation.
+- **Category 2 (Extension Contracts):**
+  - `docs/specs/strat-ruleset-spec-0.5.0.md`: `STRAT-RULESET 0.5.0` Layer 2 meta-schema, 13 primitives, compilation, `check_ruleset`, validation, introspection.
+  - `docs/specs/strat-config-spec-0.8.0.md` + `0.9.0-draft`: Three-tier `config.nom` schema (`app.restore_workspace_state` `local_only`), mediation, quotas, validation.
+  - `docs/specs/strat-plugin-spec-0.3.0.md` + `0.4.0-draft`: `plugin.nom`, dir/`.nomp`, SemVer precedence, SHA-256 whitelist, risk/trust, desktop host perms, file routing, `STRAT-PLUGIN-019`, `wasmi` ABI v2 + LRU cache, `vendor/` governance.
+  - `docs/specs/strat-document-spec-0.1.0.md` + `0.2.0-draft`: `document`/`template` entities, six core blocks (`text`, `heading`, `properties`, `checklist`, `callout`, `code`), `STRAT-DOC-008`, `NOM-ADDR-001` links.
+  - `docs/specs/strat-ui-kit-spec-0.1.0-draft.md`: Built-in `stratomicon-ui` (`STRAT-UIKIT-*`, `context.ui` v`1.0.0`): eight frozen sub-namespaces, safe-DOM hardening, `.skit-*` rules.
+  - `docs/specs/strat-server-mcp-spec-0.2.0.md` + `0.3.0-draft`: `axum` REST `/api/*`, `Range`/`304`, `/api/workspace-state*`, SSE `/api/events`, stateless MCP `2026-07-28` (`POST /mcp` and `--stdio`), security controls.
+- **Category 3 (Internal Architecture, Flexible):**
+  - `docs/spec-governance.md`: Central three-tier documentation stability policy and complete classification matrix.
+  - `docs/architecture.md`: Vision, core principles, platforms, crate boundaries, storage/transport model, baselines, open boundaries.
+  - `docs/codebase-map.md`: This file.
+  - `docs/specs/strat-core-state-events-spec-0.1.0.md` + `0.2.0-draft`: Single-vault state, `vault_epoch`/`stale_vault_epoch`, `SQLite` v5 `FTS5`, `trim_memory`, `EventBus`, embedded switch lock, IPC/SSE delivery.
+  - `docs/specs/strat-logging-spec-0.1.0.md` + `0.2.0-draft`: Structured log format, tags, secret redaction, per-plugin rate limiting, `7`-day/`5`-file retention, `app-log`.
+  - `docs/specs/strat-ui-framework-spec-0.1.0.md` + `0.2.0-draft`: Seven-region vanilla App Shell, panel scoping, `ribbon_bottom`, `context.ui`, `context.state`, `context.signal`, `stratomicon-plugin://`, `app-base`, `app-log`.
+  - `docs/specs/strat-ui-design-spec-0.1.0-draft.md`: Visual design language (`STRAT-UI-*`): three-tier tokens, Dark/Light planes, contrast, typography, radii, depth/z-index tiers, Framed Block Card standard.
+  - `docs/guides/plugins.md`, `docs/guides/ui-kit.md`: Plugin authoring/packaging walkthroughs and `context.ui` recipes.
+  - `docs/decisions/0001-plugin-tiers-and-vendored-assets.md`: ADR-0001 (three-tier plugins, `<plugin_id>_<noun>`, `vendor/` governance, isolated runtimes).
+  - `docs/assets/app-shell-layout.svg`: Seven-region App Shell diagram.
 
 ## 2. Rust Workspace (`crates/`)
 

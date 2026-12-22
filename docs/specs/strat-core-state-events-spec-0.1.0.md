@@ -2,6 +2,7 @@
 
 **Version:** 0.1.0
 **Status:** Pre-1.0 Baseline
+**Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
 This document defines Stratomicon's single-vault `CoreApi` state machine, deterministic vault teardown, bounded domain event bus, host-mode remote vault-switching policy, and reactive transport and UI delivery pipeline.
 

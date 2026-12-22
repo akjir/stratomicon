@@ -2,6 +2,7 @@
 
 **Version:** 0.1.0
 **Status:** Pre-1.0 Baseline
+**Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
 This document defines Stratomicon's seven-region vanilla App Shell window layout, Obsidian-aligned desktop Titlebar and Right panel chrome, active-plugin side and bottom panels, plugin GUI framework slots, and the mandatory pure-UI Core Base plugin (`app-base`). The frontend uses pure vanilla HTML, CSS, and ES-module JavaScript with a custom minimal UI library and vanilla Web Components for plugin UIs.
 

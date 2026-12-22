@@ -2,6 +2,7 @@
 
 **Version:** 0.1.0-draft
 **Status:** Working Draft (companion visual design specification to [UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md))
+**Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 **Normative Rule Prefix:** `STRAT-UI-*`
 **Baseline Scope:** App Shell theme host, Core workspace surfaces, and Core or External UI plugins across Windows, Linux, and Android
 

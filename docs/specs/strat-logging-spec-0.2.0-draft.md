@@ -2,6 +2,7 @@
 
 **Version:** 0.2.0-draft
 **Status:** Working Draft (extends [Diagnostic Logging 0.1.0](strat-logging-spec-0.1.0.md))
+**Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
 This document defines Stratomicon's unified core and plugin diagnostic logging architecture, secret sanitization, bounded memory buffering and per-plugin rate limiting, daily local file persistence, plugin attribution rules, and the mandatory Core `app-log` viewer plugin.
 

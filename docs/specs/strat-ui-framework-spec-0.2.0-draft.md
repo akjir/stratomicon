@@ -2,6 +2,7 @@
 
 **Version:** 0.2.0-draft
 **Status:** Working Draft (extends [UI Framework 0.1.0](strat-ui-framework-spec-0.1.0.md))
+**Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
 This document defines Stratomicon's seven-region vanilla App Shell window layout, Obsidian-aligned desktop Titlebar and Right panel chrome, active-plugin side and bottom panels, plugin GUI framework slots, lifecycle `AbortSignal`, hash-scoped plugin asset URLs, idle memory trimming, and the mandatory pure-UI Core Base plugin (`app-base`). For visual design tokens, surface planes, semantic signals, typography, geometry, interactive states, and canonical component/block card anatomy, see the companion [UI Design Language Specification (0.1.0-draft)](strat-ui-design-spec-0.1.0-draft.md).
 

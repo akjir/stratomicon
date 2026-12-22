@@ -5,7 +5,7 @@ description: Bounded (max 5 iterations), single-agent, non-oscillating verificat
 
 # Bounded Specification Verification Loop
 
-Run on any Stratomicon spec (`docs/specs/*-draft.md`, read-only audit on finalized `docs/specs/*.md`), `docs/architecture.md`, or design proposal under `AGENTS.md`.
+Run on Category 1 (Public Standards) and Category 2 (Extension Contracts) specs (`docs/specs/*-draft.md`, read-only audit on finalized Category 1/2 `docs/specs/*.md`), or on explicit request for Category 3 living architecture docs (`docs/spec-governance.md`). Category 3 (Internal Architecture) docs do not require `/verify-spec` for normal code refactors.
 
 ## 1. Hard Invariants
 1. **Cap (`MAX_ITERATIONS = 5`):** Max 4 resolution passes + Audit Pass 5 (`defect_count > 0` on Pass 5 -> `ERR_CONVERGENCE_FAILED`). No background polling.
@@ -16,7 +16,7 @@ Run on any Stratomicon spec (`docs/specs/*-draft.md`, read-only audit on finaliz
    Later iterations MUST NOT question, reopen, or reverse any `LOCKED` entry.
 5. **Circuit Breaker (`ERR_OSCILLATION_DETECTED`):** Abort immediately at any `iteration >= 2` if a `LOCKED` decision is modified/reopened, a prior defect reappears, or `defect_count >= previous_defect_count`.
 6. **Open Boundaries (`AGENTS.md` Sec 7):** Never silently freeze open areas without explicit user confirmation.
-7. **Draft-Only Spec Edits (`P-SPEC-DRAFT`):** Under `docs/specs/`, edit ONLY `*-draft.md` files (`<namespace>-<topic>-spec-<X.Y.Z>-draft.md`). If `/verify-spec` targets a finalized `docs/specs/*.md` file, NEVER edit it in place: run Pass 1 read-only and report findings (Format A if `0` defects, or Format B with `READ_ONLY_FINAL_SPEC` instructing the user to branch `<family>-<next-X.Y.Z>-draft.md` before applying fixes).
+7. **Draft-Only Spec Edits (`P-SPEC-DRAFT`):** Per `docs/spec-governance.md`, finalized Category 1 and Category 2 specs under `docs/specs/` are strictly immutable; edit ONLY `*-draft.md` files (`<namespace>-<topic>-spec-<X.Y.Z>-draft.md`). If `/verify-spec` targets a finalized Category 1 or Category 2 `docs/specs/*.md` file, NEVER edit it in place: run Pass 1 read-only and report findings (Format A if `0` defects, or Format B with `READ_ONLY_FINAL_SPEC` instructing the user to branch `<family>-<next-X.Y.Z>-draft.md` before applying fixes). Category 3 (Internal Architecture) documents are flexible living documentation and may be updated directly alongside code refactors without running `/verify-spec`.
 
 ## 2. Pre-Loop Alignment & Pillars
 1. **Inspect:** Range-read target (`read_file`) to establish scope, draft vs. final status (`P-SPEC-DRAFT`), and baselines (`docs/architecture.md`, sibling `docs/specs/*.md`, `AGENTS.md`).

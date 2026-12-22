@@ -39,4 +39,5 @@ pedantic = { level = "warn", priority = -1 }
 expect_used = "deny"
 panic = "deny"
 struct_excessive_bools = "allow"
+too_many_lines = "allow"
 unwrap_used = "deny"

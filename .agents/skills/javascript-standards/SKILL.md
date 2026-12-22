@@ -1,6 +1,6 @@
 ---
 name: javascript-standards
-description: Project-independent vanilla ES-module JS standards: DOM XSS/prototype/ReDoS/URL security, batched DOM, GC/disposal, flat loops, layout, testing. Activate for .js/.mjs work.
+description: Project-independent vanilla ES-module JS standards: DOM XSS/prototype/ReDoS/URL security, batched DOM, GC/disposal, clear control flow, layout, testing. Activate for .js/.mjs work.
 ---
 
 # JavaScript Engineering Standards
@@ -12,8 +12,8 @@ Load on demand:
 ## 1. Core & Hygiene
 - `P-TDD-FIRST`: Red-Green-Refactor (failing test -> minimal code -> refactor, tests green).
 - `P-LANG-RULES`: Factual English (ASD-STE100 80%), no emojis/filler/greetings; LF, EOF newline, no trailing space; `/** ... */` JSDoc and `//` (quirks only), forbid non-JSDoc `/* */`.
-- `P-VERTICAL-CLARITY`, `P-FILE-SIZE`, `P-CLASS-COHESION`: Flat flow (`<= 3` indent), small helpers, cohesive modules; split `.js`/`.mjs` strictly by responsibility (never for line count; no test caps); no `export * from` barrels; range-read large files.
-- `P-NO-ABBREV-VARS`, `P-FN-DOCS`: Never abbreviate vars (`i`, `j`, `x`, `y` ok); `/** ... */` JSDoc on all prod classes, constructors, methods, exports, helpers (omit routine test docs).
+- `P-VERTICAL-CLARITY`, `P-FILE-SIZE`, `P-CLASS-COHESION`: Prioritize domain cohesion and readability; prefer flat flow and early returns (`<= 3` indent guideline; a 4th level is acceptable when micro-extraction fragments flow); split `.js`/`.mjs` strictly by responsibility (never for line count; no test caps); no `export * from` barrels; range-read large files.
+- `P-NO-ABBREV-VARS`, `P-FN-DOCS`: Never abbreviate vars (`i`, `j`, `x`, `y` ok); target `/** ... */` JSDoc by criticality: document public API contracts, module boundaries, format/sync invariants, and complex non-trivial logic thoroughly (omit redundant docs on trivial internal boilerplate and routine tests).
 - `P-NO-DEAD-CODE`, `P-NO-IGNORE`, `P-ACYCLIC-DAG`: Delete orphans in same edit, no unused params/imports, commented code, or prod `eslint-disable`/`@ts-ignore`; `0` circular ES-module SCCs (bottom-up).
 
 ## 2. ES-Module Layout & Idioms (`P-DIRECTIVES-ORDER`)
@@ -34,7 +34,7 @@ Load [references/security-checklist.md](references/security-checklist.md) for fu
 ## 4. Performance, Disposal, Loops & Errors
 Load [references/performance-and-testing.md](references/performance-and-testing.md) for detailed rules and Pragmatic Boundary.
 - `P-BATCH-DOM`, `P-ZERO-ALLOC`, `P-MONOMORPHIC-SHAPES`, `P-NO-QUADRATIC`, `P-EVENT-PERF`, `P-LAZY-LISTS`, `P-DISPOSE-RESOURCES`: Batch layout reads before writes; `DocumentFragment`/`replaceChildren`; monomorphic hot objects (never `delete`); hoist static collections/regexes; `Map`/`Set` lookups; delegate list events; `{ passive: true }` on scroll/wheel/touch; throttle/chunk `> 50ms` work; incremental list updates; component `AbortController`, clear timers/observers/streams/unlisteners, `URL.revokeObjectURL`, `WeakMap`/`WeakSet` DOM metadata, post-`await` disposal/abort/epoch guards.
-- `P-NO-NESTED-LOOPS`, `P-LOOP-MODULARITY`, `P-FLAT-CONTROL-FLOW`, `P-FLATTEN-BUILD`, `P-FUNCTIONAL-COMBINATORS`, `P-STRICT-TYPES`, `P-GLOBAL-ERROR-BOUNDARY`, `P-ERR-PRESERVE`: No nested loops (helpers + `Map`/`Set`); indent `<= 3`, loops `< 25`L, builders/dispatchers `< 40`L; no mutable globals; `Number.isFinite`/`isSafeInteger`/radix `10`; never swallow errors or leave unhandled rejections; preserve `{ cause: error }`.
+- `P-LOOP-COMPLEXITY`, `P-LOOP-MODULARITY`, `P-FLAT-CONTROL-FLOW`, `P-FLATTEN-BUILD`, `P-FUNCTIONAL-COMBINATORS`, `P-STRICT-TYPES`, `P-GLOBAL-ERROR-BOUNDARY`, `P-ERR-PRESERVE`: Nested loops are permitted when datasets are bounded or clearer than artificial extraction, provided `O(n * m)` runtime is evaluated deliberately on large vaults (prefer `Map`/`Set` when unbounded or hot); treat `<= 3` indent as a guideline (4th level acceptable for cohesion) and `> 25`L loops as a review cue (split only for self-contained sub-tasks); central command/event/message dispatchers and cohesive builders may exceed `40`L when clearer than fragmented helpers; no mutable globals; `Number.isFinite`/`isSafeInteger`/radix `10`; never swallow errors or leave unhandled rejections; preserve `{ cause: error }`.
 
 ## 5. Testing
 Load [references/performance-and-testing.md](references/performance-and-testing.md) for the `M-*` catalog.

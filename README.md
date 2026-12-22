@@ -90,19 +90,11 @@ Run fast inner-loop checks (rules, shell syntax, formatting, frontend tests, and
 
 ## Documentation
 
-- [Architecture Overview](docs/architecture.md)
-- [Codebase Map](docs/codebase-map.md)
-- [`NOM Base 1.0.0` Specification](docs/specs/nom-base-spec-1.0.0.md)
-- [`NOM Sync 1.0.0` Specification](docs/specs/nom-sync-spec-1.0.0.md)
-- [`STRAT-RULESET 0.5.0` Specification](docs/specs/strat-ruleset-spec-0.5.0.md)
-- [`STRAT-CONFIG 0.8.0`](docs/specs/strat-config-spec-0.8.0.md) ([`0.9.0-draft`](docs/specs/strat-config-spec-0.9.0-draft.md))
-- [`STRAT-PLUGIN 0.3.0`](docs/specs/strat-plugin-spec-0.3.0.md) ([`0.4.0-draft`](docs/specs/strat-plugin-spec-0.4.0-draft.md))
-- [`STRAT-DOCUMENT 0.1.0`](docs/specs/strat-document-spec-0.1.0.md) ([`0.2.0-draft`](docs/specs/strat-document-spec-0.2.0-draft.md))
-- [`STRAT-CORE-STATE-EVENTS 0.1.0`](docs/specs/strat-core-state-events-spec-0.1.0.md) ([`0.2.0-draft`](docs/specs/strat-core-state-events-spec-0.2.0-draft.md))
-- [`STRAT-LOGGING 0.1.0`](docs/specs/strat-logging-spec-0.1.0.md) ([`0.2.0-draft`](docs/specs/strat-logging-spec-0.2.0-draft.md))
-- [`STRAT-UI-FRAMEWORK 0.1.0`](docs/specs/strat-ui-framework-spec-0.1.0.md) ([`0.2.0-draft`](docs/specs/strat-ui-framework-spec-0.2.0-draft.md)), [`STRAT-UI-DESIGN 0.1.0-draft`](docs/specs/strat-ui-design-spec-0.1.0-draft.md), [`STRAT-UI-KIT 0.1.0-draft`](docs/specs/strat-ui-kit-spec-0.1.0-draft.md)
-- [`STRAT-SERVER-MCP 0.2.0`](docs/specs/strat-server-mcp-spec-0.2.0.md) ([`0.3.0-draft`](docs/specs/strat-server-mcp-spec-0.3.0-draft.md))
-- [Plugin Development Guide](docs/guides/plugins.md), [UI Kit Guide](docs/guides/ui-kit.md), and [ADR-0001](docs/decisions/0001-plugin-tiers-and-vendored-assets.md)
+See [Specification Governance](docs/spec-governance.md) for the full three-tier stability classification of all `docs/` files:
+
+- **Category 1 (Public Standards):** [`NOM Base 1.0.0`](docs/specs/nom-base-spec-1.0.0.md), [`NOM Sync 1.0.0`](docs/specs/nom-sync-spec-1.0.0.md)
+- **Category 2 (Extension Contracts):** [`STRAT-RULESET 0.5.0`](docs/specs/strat-ruleset-spec-0.5.0.md), [`STRAT-DOCUMENT 0.1.0`](docs/specs/strat-document-spec-0.1.0.md) ([`0.2.0-draft`](docs/specs/strat-document-spec-0.2.0-draft.md)), [`STRAT-CONFIG 0.8.0`](docs/specs/strat-config-spec-0.8.0.md) ([`0.9.0-draft`](docs/specs/strat-config-spec-0.9.0-draft.md)), [`STRAT-PLUGIN 0.3.0`](docs/specs/strat-plugin-spec-0.3.0.md) ([`0.4.0-draft`](docs/specs/strat-plugin-spec-0.4.0-draft.md)), [`STRAT-SERVER-MCP 0.2.0`](docs/specs/strat-server-mcp-spec-0.2.0.md) ([`0.3.0-draft`](docs/specs/strat-server-mcp-spec-0.3.0-draft.md)), [`STRAT-UI-KIT 0.1.0-draft`](docs/specs/strat-ui-kit-spec-0.1.0-draft.md)
+- **Category 3 (Internal Architecture, Flexible):** [Architecture Overview](docs/architecture.md), [Codebase Map](docs/codebase-map.md), [Specification Governance](docs/spec-governance.md), [`STRAT-CORE-STATE-EVENTS 0.1.0`](docs/specs/strat-core-state-events-spec-0.1.0.md) ([`0.2.0-draft`](docs/specs/strat-core-state-events-spec-0.2.0-draft.md)), [`STRAT-LOGGING 0.1.0`](docs/specs/strat-logging-spec-0.1.0.md) ([`0.2.0-draft`](docs/specs/strat-logging-spec-0.2.0-draft.md)), [`STRAT-UI-FRAMEWORK 0.1.0`](docs/specs/strat-ui-framework-spec-0.1.0.md) ([`0.2.0-draft`](docs/specs/strat-ui-framework-spec-0.2.0-draft.md)), [`STRAT-UI-DESIGN 0.1.0-draft`](docs/specs/strat-ui-design-spec-0.1.0-draft.md), [Plugin Development Guide](docs/guides/plugins.md), [UI Kit Guide](docs/guides/ui-kit.md), [ADR-0001](docs/decisions/0001-plugin-tiers-and-vendored-assets.md)
 
 ## License
 
