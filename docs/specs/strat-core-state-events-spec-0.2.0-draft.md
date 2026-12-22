@@ -4,9 +4,34 @@
 **Status:** Working Draft (extends [Core State Machine and Reactive Events 0.1.0](strat-core-state-events-spec-0.1.0.md))
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
-This document defines Stratomicon's single-vault `CoreApi` state machine, deterministic vault teardown, off-lock `CoreBridge` execution with `vault_epoch` guards, `SQLite` v5 `FTS5` trigram indexing and `trim_memory`, bounded domain event bus, host-mode remote vault-switching policy, and reactive transport and UI delivery pipeline.
+This document defines Stratomicon's internal `stratomicon-core` service modularization and `MutationCoordinator` write pipeline, single-vault `CoreApi` state machine, deterministic vault teardown, off-lock `CoreBridge` execution with `vault_epoch` guards, `SQLite` v5 `FTS5` trigram indexing and `trim_memory`, bounded domain event bus, host-mode remote vault-switching policy, and reactive transport and UI delivery pipeline.
 
-## 1. Single-Vault State Machine (`stratomicon-core`)
+## 1. Internal Service Architecture and `MutationCoordinator` (`stratomicon-core`)
+
+`CoreApi` (`crates/stratomicon-core/src/api/`) acts as a thin, stable public facade with zero direct storage logic. All domain logic lives in strictly acyclic internal modules:
+
+- **Internal services (`services/`):**
+  - `VaultSession` (`services/vault_session.rs`): Owns `CoreSession` and `Option<OpenVault>`, coordinating vault open/close teardown, epoch transitions, known-vault registry operations, off-lock staging index rebuilds, and `trim_memory`.
+  - `DocumentService` (`services/document.rs`): Coordinates entity/file reads (`FileStore` / `IndexService`) and delegates every vault content write exclusively through `MutationCoordinator`.
+  - `QueryService` (`services/query.rs`): Serves read-only catalog, search, backlink/outgoing-link, folder, and vault-file queries against `IndexService` and `FileStore`.
+  - `PluginService` (`services/plugin.rs`, `services/plugin_wasm.rs`): Owns `PluginRegistry`, active `Arc<CompiledRegistry>`, trust/enablement policy synchronization, and off-lock WASM command preparation/commit.
+  - `ConfigService` (`services/config.rs`): Manages three-tier `config.nom` persistence, validation, and plugin config mediation.
+  - `WorkspaceService` (`services/workspace.rs`): Manages disposable per-vault `workspace_state.json` persistence and `vault_epoch` checks.
+  - `LogService` (`services/logging.rs`): Manages `LogStore`, redaction, daily retention, and Core plugin log mediation.
+- **Encapsulated storage & event infrastructure:**
+  - `FileStore` (`storage/files/file_store.rs`): Single physical filesystem boundary for contained vault reads, read-only Stage 1 path/conflict preconditions, and prefix-guarded atomic disk writes/renames/deletes (`fs_util.rs`).
+  - `IndexService` (`storage/index/service.rs`): Cleanly separates `&self` read queries from `&mut self` index mutations, staging rebuild swaps, and memory trimming over `VaultIndex` (`SQLite` v5).
+  - `OpenVault` (`storage/vault/open_vault.rs`): Pairs `FileStore` and `IndexService` for the active vault and provides disjoint `(&FileStore, &mut IndexService)` borrows.
+  - `EventBus` (`events.rs`): Tracks `event_seq` and `content_revision` alongside bounded ring-buffer storage and synchronous subscriber notification.
+- **Authoritative write pipeline (`mutation/`):**
+  - Every vault content mutation (structured `.nom` create/save, deliberate raw `.nom` edits, verbatim non-`.nom` raw-text edits, file/folder copy/move/rename/delete, plugin-mediated file/folder writes, and external reconciliation) runs through `MutationCoordinator::run_five_stage_pipeline` tagged with `MutationKind` (`StructuredNom`, `RawNomEdit`, `RawTextEdit`, `StructuralPathOperation`, `ExternalReconciliation`) and `MutationOrigin` (`InternalApi`, `Mcp`, `Plugin`, `Sync`, `ExternalReconciliation`):
+    1. **Stage 1 (Prepare & Validate):** Read-only validation over `FileStore`, `IndexService`, and `CompiledRegistry` (zero disk writes, zero parent directory creation, zero index or event side effects on error). Captures `ObservedRevision`.
+    2. **Stage 2 (Revision Check):** Invokes `RevisionGuard::verify(kind, origin, &revision_check, &observed_revision)` (`RevisionCheck::None` / `NoopRevisionGuard` baseline; prepared insertion point for `expected_revision` optimistic concurrency control).
+    3. **Stage 3 (Persist via `FileStore`):** Atomic filesystem commit point (`PersistedStage::committed` invokes `IndexHealthObserver::on_disk_committed`; external reconciliation and no-op moves emit `PersistedStage::no_disk_commit` without rewriting disk).
+    4. **Stage 4 (Index Update via `IndexService`):** Synchronizes `SQLite` and invokes `IndexHealthObserver::on_index_updated` or `on_index_update_failed` (prepared insertion point for `IndexHealthStatus` tracking and crash recovery).
+    5. **Stage 5 (Event & Log Publication):** Publishes structured diagnostic logs (`LogStore`) and committed domain events (`EventBus`) only after Stages 1 through 4 succeed.
+
+## 2. Single-Vault State Machine (`stratomicon-core`)
 
 Each Stratomicon process owns one `CoreApi` instance and permits **at most one active vault** at any time. Two vaults must never remain open simultaneously inside the same process, including during vault transitions.
 
@@ -15,8 +40,8 @@ Each Stratomicon process owns one `CoreApi` instance and permits **at most one a
 | State | Identifier | Meaning |
 | :--- | :--- | :--- |
 | `Closed` | `"closed"` | No vault is open and no target vault path is configured. Core plugins and global `config.nom` remain active. |
-| `PathConfigured` | `"path_configured"` | A normalized vault path is configured via `set_vault_path`, but no `VaultService`, `SQLite` index, or vault external plugins are loaded. |
-| `Open` | `"open"` | One active `VaultService` (`SQLite` index + vault root), vault-scoped external plugins, and vault logger context are loaded. |
+| `PathConfigured` | `"path_configured"` | A normalized vault path is configured via `set_vault_path`, but no `OpenVault` (`FileStore` / `IndexService`) or vault external plugins are loaded. |
+| `Open` | `"open"` | One active `OpenVault` (`FileStore` + `IndexService` `SQLite` cache), vault-scoped external plugins, and vault logger context are loaded. |
 
 ### Monotonic State Tracking
 
@@ -34,7 +59,7 @@ Each Stratomicon process owns one `CoreApi` instance and permits **at most one a
    - When closing or switching away from an `Open` vault (`returns true`):
      1. Emit `VaultClosing { vault_path }` under the outgoing `vault_epoch`.
      2. Unload all `PluginOrigin::External` plugins from `PluginRegistry`, and if any external plugins were present, recompile the active ruleset registry (`CompiledRegistry`) immediately so external schemas disappear.
-     3. Drop `VaultService`, closing the `SQLite` connection immediately so OS file handles and locks release cleanly on Windows and Linux.
+     3. Drop `OpenVault` (`FileStore` + `IndexService`), closing the `SQLite` connection immediately so OS file handles and locks release cleanly on Windows and Linux.
      4. Transition state to `Closed`, clear the session vault path, and increment `vault_epoch`.
      5. Clear logger vault context.
      6. Emit `VaultClosed { previous_vault_path }` under the new `vault_epoch` and, if external plugins were unloaded, emit `PluginsChanged`.
@@ -44,9 +69,9 @@ Each Stratomicon process owns one `CoreApi` instance and permits **at most one a
      1. Ensure `.stratomicon/` and `.stratomicon/plugins/` exist.
      2. Attach default `<vault>/.stratomicon/config.nom` when no explicit config path is set, register the active vault entry in the `vaults` scope block (`STRAT-CONFIG 0.8.0` / `0.9.0-draft`), attach the per-vault `vault_local` `config.nom` (`<app_local_data_dir>/vaults/<vault_id>/config.nom`) and disposable workspace state store (`<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`), configure the vault logger context, and sync logger filters from `config.nom`. Renaming or moving a vault preserves both `vault_local` config and `workspace_state.json` via the stable Base62 `<vault_id>`; `remove_vault_from_list` cleans up `<app_local_data_dir>/vaults/<vault_id>/{config.nom,workspace_state.json}`. Disabling `app.restore_workspace_state` immediately deletes the active vault's `workspace_state.json` on disk.
      3. Clear any residual `PluginOrigin::External` entries, load `<vault>/.stratomicon/plugins/`, sync plugin trust/enablement policy from `config.nom`, and recompile active `STRAT-RULESET 0.5.0` rulesets.
-     4. Collect active Core `vault_seed` templates when `seed_if_empty` is `true` (`open_existing_vault` always passes `false`), then open `VaultService` (seeding only an empty vault and running incremental or full `SQLite` v5 synchronization).
+     4. Collect active Core `vault_seed` templates when `seed_if_empty` is `true` (`open_existing_vault` always passes `false`), then open `OpenVault` via `FileStore::open` and `IndexService::open_and_sync` (seeding only an empty vault and running incremental or full `SQLite` v5 synchronization).
      5. On failure in step 3 or 4, roll back loaded external plugins, recompile active rulesets, clear logger vault context, and leave the session in `Closed`.
-     6. Store the opened `VaultService`, transition to `Open`, and increment `vault_epoch`.
+     6. Store the opened `OpenVault` inside `VaultSession`, transition to `Open`, and increment `vault_epoch`.
      7. Emit `VaultOpened { vault_id, vault_path, stats }`, `VaultRegistryChanged`, and `PluginsChanged` under the new `vault_epoch`.
 4. **`set_vault_path(raw_path)`:** Validates `raw_path` first (leaving active state untouched on validation failure). If the normalized path matches the currently `Open` vault, state remains unchanged. Otherwise, any active vault runs the full `close_vault()` teardown before transitioning to `PathConfigured`.
 
@@ -80,7 +105,7 @@ Every committed mutation tags its event envelope with a `MutationSource`:
 - A `.nom` file that becomes syntactically unparseable on disk emits `vault_file_changed` with `changeKind: "modified"` and returns `FileChanged` instead of throwing away disk content.
 - Non-`.nom` vault paths emit `vault_file_changed` with `changeKind: "modified"` when present as a contained regular file, or `"deleted"` when absent.
 
-## 2. Bounded Core Event Bus (`stratomicon-core`)
+## 3. Bounded Core Event Bus (`stratomicon-core`)
 
 `stratomicon-core` implements a zero-dependency, `std`-only event bus:
 
@@ -116,7 +141,7 @@ Every committed mutation tags its event envelope with a `MutationSource`:
   - `events_since(last_seq)` returns `EventReplay::Events(Vec<CoreEventEnvelope>)` when all events strictly after `last_seq` are retained (empty vector when `last_seq == current_seq`), `EventReplay::ResyncRequired { current_seq, reason: "sequence_ahead_of_core" }` when `last_seq > current_seq`, or `EventReplay::ResyncRequired { current_seq, reason: "event_buffer_lagged" }` when `last_seq + 1` precedes the oldest retained sequence.
 - **Deadlock safety:** Registered subscribers execute synchronously on commit and must only perform non-blocking forwarding (for example `try_send` into a bounded channel or broadcasting to an async task). Subscribers must never re-lock `CoreApi` synchronously inside the callback.
 
-## 3. UI Boundary and Host-Mode Vault-Switching Policy
+## 4. UI Boundary and Host-Mode Vault-Switching Policy
 
 UI-only state (active viewport, open tabs, split layout, desktop side-panel widths, scroll position, selection, panel filters, modal dialogs) lives exclusively in `frontend/` and UI plugins. When per-vault `app.restore_workspace_state` is `true` (default on, `STRAT-CONFIG 0.9.0-draft`), the App Shell and active UI plugins MAY persist disposable JSON session state slices per vault in `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json` (schema v1, atomic writes, symlink/NUL-rejected, fault-tolerant per-entry loading, capped at `1 MiB` file / `64 KiB` Shell / `256 KiB` Core plugin / `64 KiB` External plugin / `128` plugins / JSON depth `16`, guarded by `expectedVaultEpoch` / `stale_vault_epoch`). `CoreApi` exposes these opaque state slots over Tauri IPC and HTTP REST (`/api/workspace-state`, `/api/workspace-state/{shell,batch,clear}`, `/api/plugins/workspace-state/{get,save,clear}`) strictly for `frontend/transport.js` parity; MCP tools and resources MUST remain excluded from querying or mutating workspace session state.
 
@@ -126,14 +151,14 @@ UI-only state (active viewport, open tabs, split layout, desktop side-panel widt
 - **`Embedded`:** In-process HTTP/MCP server managed by desktop `stratomicon-app` sharing the live `Arc<Mutex<CoreApi>>`. All seven remote active-vault lifecycle mutations above (`POST /api/vault/open`, `POST /api/vault/close`, `POST /api/runtime/vault-path`, `POST /api/vaults/create`, `POST /api/vaults/move`, `POST /api/vaults/rename`, and MCP `open_vault`) are **blocked by default** (`409 Conflict`, error code `"vault_switch_locked_by_app"`) so external scripts or AI agents cannot disrupt an active editing session. In `Embedded` mode, remote HTTP config write endpoints (`POST /api/config/{set,remove,save-raw}`, `POST /api/plugins/config/{set,remove}`) are also blocked from modifying `server.allow_remote_vault_switch` (`409 Conflict`, `"vault_switch_locked_by_app"`). `POST /api/vaults/remove` removes only a saved registry entry without closing or switching the active vault.
 - **Explicit opt-in:** Setting `allow_remote_vault_switch true` inside the `server` scope block in `config.nom` (`STRAT-CONFIG 0.9.0-draft`) via local desktop Settings permits remote active-vault switching in embedded desktop mode. When enabled, `CoreApi` performs full teardown and emits `vault_closing`, `vault_closed`, and `vault_opened` so the desktop GUI transitions cleanly.
 
-## 4. Transport Push Delivery
+## 5. Transport Push Delivery
 
 Both transports deliver identical normalized `CoreEventEnvelope` payloads through `transport.subscribeEvents(handler, options)` in `frontend/transport.js`:
 
 - **Tauri IPC (`stratomicon-app`):** During startup, `stratomicon-app` registers one `CoreApi` observer forwarding envelopes via a bounded non-blocking `sync_channel` (`CORE_EVENT_BRIDGE_CAPACITY = 256`, `try_send`) to a dedicated bridge thread that emits `"stratomicon://core-event"` via `AppHandle::emit` (and re-synchronizes desktop `app.window_frame` native decorations whenever `config_changed` updates `app` or replaces raw `config.nom`). When `try_send` overflows under burst mutations, an atomic lag flag triggers a synthetic `resync_required` (`reason: "stream_lagged"`) envelope once channel capacity frees up so the desktop UI never silently drifts out of sync. `createTauriTransport` listens through `window.__TAURI__.event.listen`. Because the embedded HTTP/MCP server shares the same `CoreApi`, HTTP and MCP writes automatically notify the desktop GUI with zero polling.
 - **HTTP SSE (`stratomicon-server`):** `GET /api/events` serves a `text/event-stream` response protected by the existing loopback `Host`, `Origin`, and optional Bearer token middleware. Server-side limits cap concurrent streams at `MAX_SSE_CONNECTIONS = 64` (rejecting overflow with HTTP `503 Service Unavailable`, error code `"sse_connection_limit_exceeded"`), fan out via a bounded broadcast channel (`EVENT_BROADCAST_CAPACITY = 512`), and buffer at most `SSE_CLIENT_CHANNEL_CAPACITY = 128` frames per client. Each SSE frame sets `id` to `seq`, `event` to `event.type`, and `data` to the canonical JSON `CoreEventEnvelopeDto`. Clients may supply `Last-Event-ID` or `?since=<seq>` to replay missed events from the bounded ring buffer (receiving a synthetic `resync_required` frame on lag or ahead-of-core sequence). `createHttpTransport` consumes the SSE stream via `fetch()` streaming with bounded exponential backoff reconnect (`500` ms base to `10_000` ms max) and automatic sequence tracking.
 
-## 5. Reactive App Shell and UI Plugins
+## 6. Reactive App Shell and UI Plugins
 
 - **App Shell (`frontend/shell_events.js` composed by `frontend/shell_host.js`):**
   - Holds one `transport.subscribeEvents(...)` subscription for the lifetime of the shell, deduplicating committed events with `seq <= lastCoreEventSeq` (while always processing `resync_required`) and tracking `activeVaultEpoch`.

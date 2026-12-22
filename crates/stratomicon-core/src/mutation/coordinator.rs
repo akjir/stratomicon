@@ -1,0 +1,900 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Central authoritative write pipeline ([`MutationCoordinator`]) governing every vault content
+//! mutation inside `stratomicon-core`.
+//!
+//! Every structured `.nom` write, deliberate raw `.nom` or raw-text edit, structural file/folder
+//! operation, and external file reconciliation executes through the fixed five-stage sequence in
+//! [`MutationCoordinator::run_five_stage_pipeline`]:
+//!
+//! 1. **Prepare & Validate** (read-only over `FileStore`, `IndexService`, and `CompiledRegistry`).
+//! 2. **Revision Check** (`RevisionGuard` hook for Step 03 `expected_revision` enforcement).
+//! 3. **Persist (`FileStore`)** (atomic disk write/rename/delete commit point for Step 04; no-op for
+//!    external reconciliation).
+//! 4. **Index Update (`IndexService`)** (`SQLite` synchronization with structured failure hook for
+//!    Step 04 `IndexHealthStatus`).
+//! 5. **Event & Log Publication (`EventBus` / `LogStore`)** (only after Stages 1 through 4 succeed).
+
+use stratomicon_ruleset::CompiledRegistry;
+
+use crate::error::CoreError;
+use crate::events::EventBus;
+use crate::logging::LogStore;
+use crate::services::telemetry::EventLogSink;
+use crate::storage::files::FileStore;
+use crate::storage::index::IndexService;
+use crate::storage::vault::OpenVault;
+
+use super::types::{
+    IndexHealthObserver, MutationKind, MutationOrigin, NoopIndexHealthObserver, NoopRevisionGuard,
+    PersistedStage, PreparedStage, RevisionCheck, RevisionGuard,
+};
+
+/// Single authoritative write coordinator for all vault file, entity, folder, and reconciliation
+/// mutations inside `stratomicon-core`.
+pub(crate) struct MutationCoordinator<
+    'a,
+    R: RevisionGuard = NoopRevisionGuard,
+    H: IndexHealthObserver = NoopIndexHealthObserver,
+> {
+    events: &'a mut EventBus,
+    files: &'a FileStore,
+    index: &'a mut IndexService,
+    index_observer: H,
+    logger: &'a mut LogStore,
+    origin: MutationOrigin,
+    revision_check: RevisionCheck,
+    revision_guard: R,
+    rulesets: &'a CompiledRegistry,
+    vault_epoch: u64,
+}
+
+impl<'a> MutationCoordinator<'a, NoopRevisionGuard, NoopIndexHealthObserver> {
+    /// Creates a coordinator with the default Step 02 no-op revision guard and index-health observer.
+    #[must_use]
+    pub(crate) fn new(
+        open_vault: &'a mut OpenVault,
+        rulesets: &'a CompiledRegistry,
+        events: &'a mut EventBus,
+        logger: &'a mut LogStore,
+        vault_epoch: u64,
+        origin: MutationOrigin,
+    ) -> Self {
+        let (files, index) = open_vault.parts_mut();
+        Self {
+            events,
+            files,
+            index,
+            index_observer: NoopIndexHealthObserver,
+            logger,
+            origin,
+            revision_check: RevisionCheck::None,
+            revision_guard: NoopRevisionGuard,
+            rulesets,
+            vault_epoch,
+        }
+    }
+
+    /// Installs explicit Stage 2 [`RevisionGuard`] and Stage 3/4 [`IndexHealthObserver`] hooks.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_hooks<R: RevisionGuard, H: IndexHealthObserver>(
+        self,
+        revision_check: RevisionCheck,
+        revision_guard: R,
+        index_observer: H,
+    ) -> MutationCoordinator<'a, R, H> {
+        MutationCoordinator {
+            events: self.events,
+            files: self.files,
+            index: self.index,
+            index_observer,
+            logger: self.logger,
+            origin: self.origin,
+            revision_check,
+            revision_guard,
+            rulesets: self.rulesets,
+            vault_epoch: self.vault_epoch,
+        }
+    }
+}
+
+impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
+    /// Borrows the read-only [`IndexService`] for routing lookups prior to pipeline dispatch.
+    #[must_use]
+    pub(super) const fn index(&self) -> &IndexService {
+        self.index
+    }
+
+    /// Executes one mutation through the fixed five-stage pipeline:
+    /// Prepare/Validate -> Revision Check -> `FileStore` Persist -> `IndexService` Update -> `EventBus` Publish.
+    ///
+    /// Borrow constraints enforce stage isolation at compile time: Stage 1 receives only shared
+    /// `&IndexService` (cannot mutate index or emit events), Stage 3 receives only `&FileStore`
+    /// (cannot touch index or events), Stage 4 receives no `EventBus`, and Stage 5 executes only
+    /// when Stages 1 through 4 all succeed.
+    pub(super) fn run_five_stage_pipeline<
+        Prepared,
+        Persisted,
+        Output,
+        PrepareFn,
+        PersistFn,
+        IndexFn,
+        PublishFn,
+    >(
+        &mut self,
+        kind: MutationKind,
+        prepare: PrepareFn,
+        persist: PersistFn,
+        update_index: IndexFn,
+        publish: PublishFn,
+    ) -> Result<Output, CoreError>
+    where
+        PrepareFn: FnOnce(
+            &FileStore,
+            &IndexService,
+            &CompiledRegistry,
+        ) -> Result<PreparedStage<Prepared>, CoreError>,
+        PersistFn: FnOnce(&FileStore, Prepared) -> Result<PersistedStage<Persisted>, CoreError>,
+        IndexFn: FnOnce(
+            &FileStore,
+            &mut IndexService,
+            &CompiledRegistry,
+            Persisted,
+        ) -> Result<Output, CoreError>,
+        PublishFn: FnOnce(&mut EventLogSink<'_>, &Output),
+    {
+        // Stage 1: Prepare & Validate (read-only; zero disk, index, or event side effects).
+        let prepared = prepare(self.files, self.index, self.rulesets)?;
+
+        // Stage 2: Revision Check (Step 03 optimistic-concurrency hook).
+        self.revision_guard.verify(
+            kind,
+            self.origin,
+            &self.revision_check,
+            &prepared.observed_revision,
+        )?;
+
+        // Stage 3: Persist via FileStore (Step 04 commit point).
+        let persisted = persist(self.files, prepared.payload)?;
+        if persisted.committed_to_disk {
+            self.index_observer
+                .on_disk_committed(kind, &prepared.target_path);
+        }
+
+        // Stage 4: Update SQLite via IndexService (Step 04 index-health boundary).
+        let output = match update_index(self.files, self.index, self.rulesets, persisted.payload) {
+            Ok(output) => {
+                self.index_observer
+                    .on_index_updated(kind, &prepared.target_path);
+                output
+            }
+            Err(index_error) => {
+                self.index_observer.on_index_update_failed(
+                    kind,
+                    &prepared.target_path,
+                    &index_error,
+                );
+                return Err(index_error);
+            }
+        };
+
+        // Stage 5: Publish structured logs and domain events via EventBus.
+        let mut sink = EventLogSink::new(
+            self.events,
+            self.logger,
+            self.vault_epoch,
+            self.origin.event_source(),
+        );
+        publish(&mut sink, &output);
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use stratomicon_library::nom_base::{
+        parse_nom_base_str, ArgumentToken, BlockMember, BlockNode, FieldNode,
+    };
+    use stratomicon_plugin::{PluginRegistry, PluginTrustPolicy};
+    use stratomicon_ruleset::{compile, CompiledRegistry, RulesetInput, RulesetOrigin};
+
+    use crate::config::NomFormatOptions;
+    use crate::error::CoreError;
+    use crate::events::{
+        CoreEvent, CoreEventEnvelope, EventBus, EventReplay, ExternalFileReconcileOutcome,
+        MutationSource, VaultFileChangeKind,
+    };
+    use crate::logging::LogStore;
+    use crate::nom::{CreateEntityRequest, RawNomSaveResult};
+    use crate::storage::vault::OpenVault;
+
+    use super::super::types::{
+        IndexHealthObserver, MutationKind, MutationOrigin, ObservedRevision, RevisionCheck,
+        RevisionGuard,
+    };
+    use super::MutationCoordinator;
+
+    const STRICT_RULESET_NOM: &str = r"NOM 1.0.0
+
+ruleset 9mUtRs0001 2026-12-06T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace core
+
+    entity_rule ent-doc 2026-12-06T00:00:00Z {
+        directive document
+        blocks open
+        field status {
+            name status
+            cardinality 1 1
+            arg 1 {
+                type enum
+                values draft active
+                default draft
+            }
+        }
+    }
+}
+";
+
+    fn unique_temp_vault(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!("stratomicon-mutation-unit-{label}-{nanos}"));
+        fs::create_dir_all(&dir).expect("temp vault dir");
+        dir
+    }
+
+    fn strict_registry() -> CompiledRegistry {
+        let file_node = parse_nom_base_str(STRICT_RULESET_NOM).expect("parse strict ruleset");
+        compile(&[RulesetInput {
+            file_node: &file_node,
+            origin: RulesetOrigin::Core,
+            verified_namespace: "core",
+        }])
+        .expect("compile strict ruleset")
+    }
+
+    fn events_since(bus: &EventBus, last_seq: u64) -> Result<Vec<CoreEventEnvelope>, &'static str> {
+        match bus.events_since(last_seq) {
+            EventReplay::Events(items) => Ok(items),
+            EventReplay::ResyncRequired { reason, .. } => Err(reason),
+        }
+    }
+
+    struct RecordingRevisionGuard {
+        reject_with: Option<fn() -> CoreError>,
+        trace: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl RevisionGuard for RecordingRevisionGuard {
+        fn verify(
+            &self,
+            kind: MutationKind,
+            origin: MutationOrigin,
+            _check: &RevisionCheck,
+            observed: &ObservedRevision,
+        ) -> Result<(), CoreError> {
+            let revision_state = if observed.token.is_some() {
+                "present"
+            } else {
+                "absent"
+            };
+            self.trace
+                .borrow_mut()
+                .push(format!("stage2:{kind:?}:{origin:?}:{revision_state}"));
+            if let Some(make_error) = self.reject_with {
+                return Err(make_error());
+            }
+            Ok(())
+        }
+    }
+
+    struct RecordingIndexObserver {
+        trace: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl IndexHealthObserver for RecordingIndexObserver {
+        fn on_disk_committed(&mut self, kind: MutationKind, target_path: &str) {
+            self.trace
+                .borrow_mut()
+                .push(format!("stage3:disk_committed:{kind:?}:{target_path}"));
+        }
+
+        fn on_index_update_failed(
+            &mut self,
+            kind: MutationKind,
+            target_path: &str,
+            error: &CoreError,
+        ) {
+            self.trace.borrow_mut().push(format!(
+                "stage4:index_failed:{kind:?}:{target_path}:{}",
+                error.code()
+            ));
+        }
+
+        fn on_index_updated(&mut self, kind: MutationKind, target_path: &str) {
+            self.trace
+                .borrow_mut()
+                .push(format!("stage4:index_updated:{kind:?}:{target_path}"));
+        }
+    }
+
+    #[test]
+    fn five_stage_pipeline_executes_in_strict_order_for_structured_create_and_save() {
+        let vault_dir = unique_temp_vault("strict-order");
+        let rulesets = CompiledRegistry::empty();
+        let mut open_vault =
+            OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
+        let mut events = EventBus::new();
+        let mut logger = LogStore::new();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+
+        let created = {
+            let mut coordinator = MutationCoordinator::new(
+                &mut open_vault,
+                &rulesets,
+                &mut events,
+                &mut logger,
+                1,
+                MutationOrigin::Mcp,
+            )
+            .with_hooks(
+                RevisionCheck::None,
+                RecordingRevisionGuard {
+                    reject_with: None,
+                    trace: Rc::clone(&trace),
+                },
+                RecordingIndexObserver {
+                    trace: Rc::clone(&trace),
+                },
+            );
+            coordinator
+                .create_entity(
+                    &CreateEntityRequest {
+                        blocks: Vec::new(),
+                        directive: "document".into(),
+                        fields: Vec::new(),
+                        relative_path: Some("notes/alpha.nom".into()),
+                        title: "alpha".into(),
+                    },
+                    4,
+                    30,
+                )
+                .expect("create entity")
+        };
+
+        assert_eq!(
+            trace.borrow().as_slice(),
+            &[
+                "stage2:StructuredNom:Mcp:absent",
+                "stage3:disk_committed:StructuredNom:notes/alpha.nom",
+                "stage4:index_updated:StructuredNom:notes/alpha.nom",
+            ]
+        );
+        assert_eq!(events.content_revision(), 1);
+        let emitted = events_since(&events, 0).expect("replay events");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].source, MutationSource::Mcp);
+        assert!(matches!(
+            &emitted[0].event,
+            CoreEvent::EntityCreated { relative_path, .. } if relative_path == "notes/alpha.nom"
+        ));
+
+        trace.borrow_mut().clear();
+        let mut updated_file = created.file;
+        updated_file.entity.blocks.push(BlockNode {
+            children: vec![BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::QuotedString("Updated body".into())],
+                name: "content".into(),
+                span: None,
+            })],
+            directive: "text".into(),
+            id: "b1txt0".into(),
+            modified: Some(updated_file.entity.modified),
+            span: None,
+        });
+
+        let saved = {
+            let mut coordinator = MutationCoordinator::new(
+                &mut open_vault,
+                &rulesets,
+                &mut events,
+                &mut logger,
+                1,
+                MutationOrigin::InternalApi(MutationSource::Ui),
+            )
+            .with_hooks(
+                RevisionCheck::None,
+                RecordingRevisionGuard {
+                    reject_with: None,
+                    trace: Rc::clone(&trace),
+                },
+                RecordingIndexObserver {
+                    trace: Rc::clone(&trace),
+                },
+            );
+            coordinator
+                .save_entity(&updated_file, 4, 30)
+                .expect("save entity")
+        };
+
+        assert_eq!(saved.file.entity.blocks.len(), 1);
+        assert_eq!(
+            trace.borrow().as_slice(),
+            &[
+                "stage2:StructuredNom:InternalApi(Ui):present",
+                "stage3:disk_committed:StructuredNom:notes/alpha.nom",
+                "stage4:index_updated:StructuredNom:notes/alpha.nom",
+            ]
+        );
+        assert_eq!(events.content_revision(), 2);
+        let after_save = events_since(&events, 1).expect("replay save events");
+        assert_eq!(after_save.len(), 1);
+        assert_eq!(after_save[0].source, MutationSource::Ui);
+        assert!(matches!(
+            &after_save[0].event,
+            CoreEvent::EntityUpdated { relative_path, .. } if relative_path == "notes/alpha.nom"
+        ));
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn stage_two_revision_rejection_aborts_before_disk_index_and_events() {
+        let vault_dir = unique_temp_vault("stage2-reject");
+        let rulesets = CompiledRegistry::empty();
+        let mut open_vault =
+            OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
+        let mut events = EventBus::new();
+        let mut logger = LogStore::new();
+
+        let created = MutationCoordinator::new(
+            &mut open_vault,
+            &rulesets,
+            &mut events,
+            &mut logger,
+            1,
+            MutationOrigin::InternalApi(MutationSource::Core),
+        )
+        .create_entity(
+            &CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".into(),
+                fields: Vec::new(),
+                relative_path: Some("existing.nom".into()),
+                title: "existing".into(),
+            },
+            4,
+            30,
+        )
+        .expect("seed existing entity");
+
+        let disk_before =
+            fs::read_to_string(vault_dir.join("existing.nom")).expect("read initial file");
+        let seq_before = events.current_seq();
+        let rev_before = events.content_revision();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+
+        let mut modified = created.file;
+        modified.entity.blocks.push(BlockNode {
+            children: vec![BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::QuotedString("Must not persist".into())],
+                name: "content".into(),
+                span: None,
+            })],
+            directive: "text".into(),
+            id: "b1blk0".into(),
+            modified: Some(modified.entity.modified),
+            span: None,
+        });
+
+        let save_result = {
+            let mut coordinator = MutationCoordinator::new(
+                &mut open_vault,
+                &rulesets,
+                &mut events,
+                &mut logger,
+                1,
+                MutationOrigin::Mcp,
+            )
+            .with_hooks(
+                RevisionCheck::None,
+                RecordingRevisionGuard {
+                    reject_with: Some(|| CoreError::StaleVaultEpoch),
+                    trace: Rc::clone(&trace),
+                },
+                RecordingIndexObserver {
+                    trace: Rc::clone(&trace),
+                },
+            );
+            coordinator.save_entity(&modified, 4, 30)
+        };
+        assert!(matches!(save_result, Err(CoreError::StaleVaultEpoch)));
+        assert_eq!(
+            trace.borrow().as_slice(),
+            &["stage2:StructuredNom:Mcp:present"]
+        );
+        assert_eq!(
+            fs::read_to_string(vault_dir.join("existing.nom")).expect("read file after reject"),
+            disk_before
+        );
+        assert_eq!(
+            open_vault.index().get_stats().expect("stats").block_count,
+            0
+        );
+        assert_eq!(events.current_seq(), seq_before);
+        assert_eq!(events.content_revision(), rev_before);
+
+        // Rejecting Stage 2 on create into nested non-existent directory must not create parent dirs.
+        trace.borrow_mut().clear();
+        let nested_create = {
+            let mut coordinator = MutationCoordinator::new(
+                &mut open_vault,
+                &rulesets,
+                &mut events,
+                &mut logger,
+                1,
+                MutationOrigin::InternalApi(MutationSource::Ui),
+            )
+            .with_hooks(
+                RevisionCheck::None,
+                RecordingRevisionGuard {
+                    reject_with: Some(|| CoreError::StaleVaultEpoch),
+                    trace: Rc::clone(&trace),
+                },
+                RecordingIndexObserver {
+                    trace: Rc::clone(&trace),
+                },
+            );
+            coordinator.create_entity(
+                &CreateEntityRequest {
+                    blocks: Vec::new(),
+                    directive: "document".into(),
+                    fields: Vec::new(),
+                    relative_path: Some("uncreated/nested/blocked.nom".into()),
+                    title: "blocked".into(),
+                },
+                4,
+                30,
+            )
+        };
+        assert!(matches!(nested_create, Err(CoreError::StaleVaultEpoch)));
+        assert!(
+            !vault_dir.join("uncreated").exists(),
+            "Stage 1 must not create parent folders prior to Stage 3 persistence"
+        );
+        assert_eq!(events.current_seq(), seq_before);
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn stage_one_validation_failure_leaves_disk_index_hooks_and_events_untouched() {
+        let vault_dir = unique_temp_vault("stage1-fail");
+        let rulesets = strict_registry();
+        let mut open_vault =
+            OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
+        let mut events = EventBus::new();
+        let mut logger = LogStore::new();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+
+        let invalid_create = {
+            let mut coordinator = MutationCoordinator::new(
+                &mut open_vault,
+                &rulesets,
+                &mut events,
+                &mut logger,
+                1,
+                MutationOrigin::InternalApi(MutationSource::Api),
+            )
+            .with_hooks(
+                RevisionCheck::None,
+                RecordingRevisionGuard {
+                    reject_with: None,
+                    trace: Rc::clone(&trace),
+                },
+                RecordingIndexObserver {
+                    trace: Rc::clone(&trace),
+                },
+            );
+            coordinator.create_entity(
+                &CreateEntityRequest {
+                    blocks: Vec::new(),
+                    directive: "document".into(),
+                    fields: Vec::new(),
+                    relative_path: Some("missing-dir/rejected.nom".into()),
+                    title: "rejected".into(),
+                },
+                4,
+                30,
+            )
+        };
+
+        assert!(matches!(
+            invalid_create,
+            Err(CoreError::SchemaValidationFailed { .. })
+        ));
+        assert!(
+            trace.borrow().is_empty(),
+            "Stage 1 failure must abort before Stages 2, 3, 4, and 5"
+        );
+        assert!(!vault_dir.join("missing-dir").exists());
+        assert_eq!(
+            open_vault.index().get_stats().expect("stats").entity_count,
+            0
+        );
+        assert_eq!(events.current_seq(), 0);
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn external_reconciliation_skips_disk_commit_and_updates_index_and_events() {
+        let vault_dir = unique_temp_vault("external-reconcile");
+        let rulesets = CompiledRegistry::empty();
+        let mut open_vault =
+            OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
+        let mut events = EventBus::new();
+        let mut logger = LogStore::new();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+
+        let raw_external = "NOM 1.0.0\n\ndocument 8eXtRnAl01 2026-12-06T00:00:00Z {\n}\n";
+        let file_path = vault_dir.join("external.nom");
+        fs::write(&file_path, raw_external).expect("write external file");
+
+        let outcome = {
+            let mut coordinator = MutationCoordinator::new(
+                &mut open_vault,
+                &rulesets,
+                &mut events,
+                &mut logger,
+                1,
+                MutationOrigin::external_reconciliation(MutationSource::FileWatcher),
+            )
+            .with_hooks(
+                RevisionCheck::None,
+                RecordingRevisionGuard {
+                    reject_with: None,
+                    trace: Rc::clone(&trace),
+                },
+                RecordingIndexObserver {
+                    trace: Rc::clone(&trace),
+                },
+            );
+            coordinator
+                .reconcile_external_file_change("external.nom")
+                .expect("reconcile external file")
+        };
+
+        assert_eq!(
+            outcome,
+            ExternalFileReconcileOutcome::EntityCreated {
+                entity_directive: "document".to_owned(),
+                entity_id: "8eXtRnAl01".to_owned(),
+                relative_path: "external.nom".to_owned(),
+            }
+        );
+        assert_eq!(
+            trace.borrow().as_slice(),
+            &[
+                "stage2:ExternalReconciliation:ExternalReconciliation(FileWatcher):present",
+                "stage4:index_updated:ExternalReconciliation:external.nom",
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("read external file"),
+            raw_external
+        );
+        assert_eq!(
+            open_vault.index().get_stats().expect("stats").entity_count,
+            1
+        );
+        let emitted = events_since(&events, 0).expect("replay events");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].source, MutationSource::FileWatcher);
+        assert!(matches!(
+            &emitted[0].event,
+            CoreEvent::EntityCreated { entity_id, .. } if entity_id == "8eXtRnAl01"
+        ));
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn raw_nom_and_raw_text_modes_enforce_distinct_rules_through_coordinator() {
+        let vault_dir = unique_temp_vault("raw-modes");
+        let rulesets = strict_registry();
+        let mut open_vault =
+            OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
+        let mut events = EventBus::new();
+        let mut logger = LogStore::new();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+
+        let created = MutationCoordinator::new(
+            &mut open_vault,
+            &rulesets,
+            &mut events,
+            &mut logger,
+            1,
+            MutationOrigin::InternalApi(MutationSource::Core),
+        )
+        .create_entity(
+            &CreateEntityRequest {
+                blocks: Vec::new(),
+                directive: "document".into(),
+                fields: vec![FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::BareWord("active".into())],
+                    name: "status".into(),
+                    span: None,
+                }],
+                relative_path: Some("note.nom".into()),
+                title: "note".into(),
+            },
+            4,
+            30,
+        )
+        .expect("create valid strict document");
+
+        // Deliberate raw `.nom` edit omitting required Layer 2 `status` succeeds non-blockingly.
+        let raw_missing_status = format!(
+            "NOM 1.0.0\n\ndocument {} 2026-12-06T00:00:00Z {{\n}}\n",
+            created.file.entity.id
+        );
+        let raw_valid = {
+            let mut coordinator = MutationCoordinator::new(
+                &mut open_vault,
+                &rulesets,
+                &mut events,
+                &mut logger,
+                1,
+                MutationOrigin::InternalApi(MutationSource::Ui),
+            )
+            .with_hooks(
+                RevisionCheck::None,
+                RecordingRevisionGuard {
+                    reject_with: None,
+                    trace: Rc::clone(&trace),
+                },
+                RecordingIndexObserver {
+                    trace: Rc::clone(&trace),
+                },
+            );
+            coordinator
+                .save_raw_nom_file("note.nom", &raw_missing_status, NomFormatOptions::default())
+                .expect("raw nom save must tolerate Layer 2 errors")
+        };
+        assert!(matches!(raw_valid, RawNomSaveResult::Valid { .. }));
+        assert_eq!(
+            trace.borrow().as_slice(),
+            &[
+                "stage2:RawNomEdit:InternalApi(Ui):present",
+                "stage3:disk_committed:RawNomEdit:note.nom",
+                "stage4:index_updated:RawNomEdit:note.nom",
+            ]
+        );
+
+        // Deliberate raw `.nom` edit with Layer 1 syntax error saves verbatim and clears stale index row.
+        let broken_raw = "NOM 1.0.0\n\ndocument broken {\n";
+        let raw_invalid = MutationCoordinator::new(
+            &mut open_vault,
+            &rulesets,
+            &mut events,
+            &mut logger,
+            1,
+            MutationOrigin::InternalApi(MutationSource::Ui),
+        )
+        .save_raw_nom_file("note.nom", broken_raw, NomFormatOptions::default())
+        .expect("raw nom save tolerates syntax errors");
+        assert!(matches!(raw_invalid, RawNomSaveResult::Invalid { .. }));
+        assert_eq!(
+            fs::read_to_string(vault_dir.join("note.nom")).expect("read broken nom"),
+            broken_raw
+        );
+        assert_eq!(
+            open_vault.index().get_stats().expect("stats").entity_count,
+            0
+        );
+        let latest_invalid_event =
+            events_since(&events, events.current_seq() - 1).expect("replay invalid raw event");
+        assert!(matches!(
+            &latest_invalid_event[0].event,
+            CoreEvent::VaultFileChanged {
+                change_kind: VaultFileChangeKind::Modified,
+                relative_path,
+            } if relative_path == "note.nom"
+        ));
+
+        // Raw text edit persists non-.nom verbatim without reformatting and rejects `.nom`.
+        trace.borrow_mut().clear();
+        let raw_text_path = vault_dir.join("plain.txt");
+        fs::write(&raw_text_path, "initial\n").expect("seed raw text");
+        let verbatim = "  keep   spacing\tverbatim  ";
+        let saved_txt = {
+            let mut coordinator = MutationCoordinator::new(
+                &mut open_vault,
+                &rulesets,
+                &mut events,
+                &mut logger,
+                1,
+                MutationOrigin::InternalApi(MutationSource::Ui),
+            )
+            .with_hooks(
+                RevisionCheck::None,
+                RecordingRevisionGuard {
+                    reject_with: None,
+                    trace: Rc::clone(&trace),
+                },
+                RecordingIndexObserver {
+                    trace: Rc::clone(&trace),
+                },
+            );
+            coordinator
+                .save_raw_text_file(
+                    "plain.txt",
+                    verbatim,
+                    PluginRegistry::new(PluginTrustPolicy::default()).sync_rules_for("plain.txt"),
+                )
+                .expect("save raw text")
+        };
+        assert_eq!(saved_txt.content, verbatim);
+        assert_eq!(
+            fs::read_to_string(&raw_text_path).expect("read plain.txt"),
+            verbatim
+        );
+        assert_eq!(
+            trace.borrow().as_slice(),
+            &[
+                "stage2:RawTextEdit:InternalApi(Ui):present",
+                "stage3:disk_committed:RawTextEdit:plain.txt",
+                "stage4:index_updated:RawTextEdit:plain.txt",
+            ]
+        );
+
+        trace.borrow_mut().clear();
+        let reject_nom_as_raw_text = {
+            let mut coordinator = MutationCoordinator::new(
+                &mut open_vault,
+                &rulesets,
+                &mut events,
+                &mut logger,
+                1,
+                MutationOrigin::InternalApi(MutationSource::Ui),
+            )
+            .with_hooks(
+                RevisionCheck::None,
+                RecordingRevisionGuard {
+                    reject_with: None,
+                    trace: Rc::clone(&trace),
+                },
+                RecordingIndexObserver {
+                    trace: Rc::clone(&trace),
+                },
+            );
+            coordinator.save_raw_text_file(
+                "note.nom",
+                "overwrite",
+                PluginRegistry::new(PluginTrustPolicy::default()).sync_rules_for("note.nom"),
+            )
+        };
+        assert!(matches!(
+            reject_nom_as_raw_text,
+            Err(CoreError::InvalidRawTextPath)
+        ));
+        assert!(trace.borrow().is_empty());
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+}

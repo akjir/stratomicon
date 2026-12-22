@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Configuration persistence, option queries, and plugin config mediation on [`CoreApi`].
+//! Thin [`CoreApi`] facade delegating configuration operations to [`crate::services::ConfigService`]
+//! and coordinating post-config synchronization across logging, plugins, and workspace state.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use stratomicon_library::is_valid_identifier;
-use stratomicon_plugin::{PluginPermission, PluginRegistry};
-
-use crate::api::{CoreApi, LOGS_SUBDIRECTORY};
+use crate::api::CoreApi;
 use crate::config::{ConfigDocument, ConfigScope, ConfigSnapshot, ConfigValue};
 use crate::error::CoreError;
 use crate::events::CoreEvent;
+use crate::services::EventLogSink;
 
 impl CoreApi {
     /// Returns a read-only reference to the active resolved [`ConfigDocument`] without
@@ -29,16 +28,21 @@ impl CoreApi {
     /// Returns [`CoreError`] when the path is invalid or loading/persisting `config.nom` fails.
     pub fn configure_config_path(&mut self, path: &Path) -> Result<ConfigSnapshot, CoreError> {
         let snapshot = self.config.configure_path(path)?;
-        if !self.has_explicit_log_directory {
-            if let Some(parent) = path.parent() {
-                self.logger
-                    .configure_directory(&parent.join(LOGS_SUBDIRECTORY));
-            }
+        if let Some(parent) = path.parent() {
+            self.logging.configure_default_directory_under(parent);
         }
-        self.sync_logger_from_config();
-        if self.sync_plugins_policy_from_config() {
-            self.sync_active_rulesets_from_plugins();
-            self.emit_event(CoreEvent::PluginsChanged);
+        self.logging.sync_from_config(self.config.document());
+        if self.plugins.sync_policy_from_config(&self.config) {
+            let vault_epoch = self.vault_session.vault_epoch();
+            let open_vault = self.vault_session.optional_open_vault_mut();
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            self.plugins.sync_active_rulesets(open_vault, &mut sink);
+            sink.emit(CoreEvent::PluginsChanged);
         }
         Ok(snapshot)
     }
@@ -59,11 +63,7 @@ impl CoreApi {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<Option<ConfigValue>, CoreError> {
-        scope.validate()?;
-        if !is_valid_identifier(key) {
-            return Err(CoreError::ConfigInvalidKey);
-        }
-        Ok(self.config.document().get(scope, key).cloned())
+        self.config.get_option(scope, key)
     }
 
     /// Reads one configuration option on behalf of `plugin_id` after enforcing `config:read`
@@ -79,10 +79,8 @@ impl CoreApi {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<Option<ConfigValue>, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::ConfigRead)?;
-        ensure_readable_plugin_config_scope(&self.plugins, plugin_id, scope)?;
-        self.get_config_option(scope, key)
+        self.config
+            .plugin_get_option(self.plugins.registry(), plugin_id, scope, key)
     }
 
     /// Reads all options in `scope` on behalf of `plugin_id` after enforcing `config:read`
@@ -97,10 +95,8 @@ impl CoreApi {
         plugin_id: &str,
         scope: &ConfigScope,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::ConfigRead)?;
-        ensure_readable_plugin_config_scope(&self.plugins, plugin_id, scope)?;
-        Ok(self.config.document().get_section(scope))
+        self.config
+            .plugin_get_section(self.plugins.registry(), plugin_id, scope)
     }
 
     /// Removes one option inside `plugin_id`'s writable config scope after enforcing `config:write`.
@@ -118,18 +114,26 @@ impl CoreApi {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
-        ensure_writable_plugin_config_scope(&self.plugins, plugin_id, scope)?;
-        let _ = self.config.remove_option(scope, key)?;
+        let vault_epoch = self.vault_session.vault_epoch();
+        let section = {
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            self.config.plugin_remove_option(
+                self.plugins.registry(),
+                plugin_id,
+                scope,
+                key,
+                &mut sink,
+            )?
+        };
         if matches!(scope, ConfigScope::Module(name) if name == "logging") {
-            self.sync_logger_from_config();
+            self.logging.sync_from_config(self.config.document());
         }
-        self.emit_event(CoreEvent::ConfigChanged {
-            keys: vec![key.to_owned()],
-            scope: scope.clone(),
-        });
-        Ok(self.config.document().get_section(scope))
+        Ok(section)
     }
 
     /// Sets one option inside `plugin_id`'s writable config scope after enforcing `config:write`.
@@ -148,21 +152,27 @@ impl CoreApi {
         key: &str,
         value: ConfigValue,
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
-        self.plugins
-            .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
-        ensure_writable_plugin_config_scope(&self.plugins, plugin_id, scope)?;
-        let enforce_external_quota = !self.plugins.is_core_plugin(plugin_id);
-        let _ = self
-            .config
-            .set_option_with_quota(scope, key, value, enforce_external_quota)?;
+        let vault_epoch = self.vault_session.vault_epoch();
+        let section = {
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            self.config.plugin_set_option(
+                self.plugins.registry(),
+                plugin_id,
+                scope,
+                key,
+                value,
+                &mut sink,
+            )?
+        };
         if matches!(scope, ConfigScope::Module(name) if name == "logging") {
-            self.sync_logger_from_config();
+            self.logging.sync_from_config(self.config.document());
         }
-        self.emit_event(CoreEvent::ConfigChanged {
-            keys: vec![key.to_owned()],
-            scope: scope.clone(),
-        });
-        Ok(self.config.document().get_section(scope))
+        Ok(section)
     }
 
     /// Removes one configuration option from `scope` and atomically persists `config.nom`.
@@ -175,24 +185,8 @@ impl CoreApi {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<ConfigSnapshot, CoreError> {
-        let is_vault_local_restore = matches!(scope, ConfigScope::Module(name) if name == "app")
-            && key == "restore_workspace_state";
-        let snapshot = if is_vault_local_restore {
-            self.config.remove_vault_local_option(scope, key)?
-        } else {
-            self.config.remove_option(scope, key)?
-        };
-        self.clear_workspace_state_when_disabled();
-        self.sync_logger_from_config();
-        let plugins_changed = self.sync_plugins_policy_from_config();
-        self.emit_event(CoreEvent::ConfigChanged {
-            keys: vec![key.to_owned()],
-            scope: scope.clone(),
-        });
-        if plugins_changed {
-            self.sync_active_rulesets_from_plugins();
-            self.emit_event(CoreEvent::PluginsChanged);
-        }
+        let snapshot = self.config.remove_option(scope, key)?;
+        self.apply_post_config_mutation_effects(scope.clone(), vec![key.to_owned()]);
         Ok(snapshot)
     }
 
@@ -203,17 +197,10 @@ impl CoreApi {
     /// Returns [`CoreError`] on syntax, validation, bound, or persistence failures.
     pub fn save_raw_config_nom(&mut self, raw_source: &str) -> Result<ConfigSnapshot, CoreError> {
         let snapshot = self.config.save_raw_nom(raw_source)?;
-        self.clear_workspace_state_when_disabled();
-        self.sync_logger_from_config();
-        let plugins_changed = self.sync_plugins_policy_from_config();
-        self.emit_event(CoreEvent::ConfigChanged {
-            keys: Vec::new(),
-            scope: ConfigScope::Module("global".to_owned()),
-        });
-        if plugins_changed {
-            self.sync_active_rulesets_from_plugins();
-            self.emit_event(CoreEvent::PluginsChanged);
-        }
+        self.apply_post_config_mutation_effects(
+            ConfigScope::Module("global".to_owned()),
+            Vec::new(),
+        );
         Ok(snapshot)
     }
 
@@ -228,68 +215,38 @@ impl CoreApi {
         key: &str,
         value: ConfigValue,
     ) -> Result<ConfigSnapshot, CoreError> {
-        let is_vault_local_restore = matches!(&scope, ConfigScope::Module(name) if name == "app")
-            && key == "restore_workspace_state";
-        let snapshot = if is_vault_local_restore {
-            self.config.set_vault_local_option(&scope, key, value)?
-        } else {
-            self.config.set_option(&scope, key, value)?
-        };
-        self.clear_workspace_state_when_disabled();
-        self.sync_logger_from_config();
-        let plugins_changed = self.sync_plugins_policy_from_config();
-        self.emit_event(CoreEvent::ConfigChanged {
-            keys: vec![key.to_owned()],
-            scope,
-        });
-        if plugins_changed {
-            self.sync_active_rulesets_from_plugins();
-            self.emit_event(CoreEvent::PluginsChanged);
-        }
+        let snapshot = self.config.set_option(&scope, key, value)?;
+        self.apply_post_config_mutation_effects(scope, vec![key.to_owned()]);
         Ok(snapshot)
     }
-}
 
-/// Verifies that a plugin config read complies with least-privilege rules (`STRAT-CONFIG-010`).
-///
-/// External plugins may read only their own `ConfigScope::Plugin(plugin_id)` and the safe public
-/// host sections (`global`, `editor`). Verified Core plugins may read Core module sections and
-/// their own plugin scope.
-fn ensure_readable_plugin_config_scope(
-    plugins: &PluginRegistry,
-    plugin_id: &str,
-    scope: &ConfigScope,
-) -> Result<(), CoreError> {
-    scope.validate()?;
-    match scope {
-        ConfigScope::Plugin(target_id) if target_id == plugin_id => Ok(()),
-        ConfigScope::Module(_) if plugins.is_core_plugin(plugin_id) => Ok(()),
-        ConfigScope::Module(module_name) if matches!(module_name.as_str(), "global" | "editor") => {
-            Ok(())
-        }
-        ConfigScope::Module(_) | ConfigScope::Plugin(_) => Err(CoreError::ConfigScopeForbidden),
-    }
-}
-
-/// Verifies that a plugin config write targets either its own `ConfigScope::Plugin(plugin_id)`
-/// or an explicitly authorized first-party Core UI settings module owned by that Core plugin.
-fn ensure_writable_plugin_config_scope(
-    plugins: &PluginRegistry,
-    plugin_id: &str,
-    scope: &ConfigScope,
-) -> Result<(), CoreError> {
-    scope.validate()?;
-    match scope {
-        ConfigScope::Plugin(target_id) if target_id == plugin_id => Ok(()),
-        ConfigScope::Module(module_name)
-            if plugins.is_core_plugin(plugin_id)
-                && matches!(
-                    (plugin_id, module_name.as_str()),
-                    ("app-base", "editor") | ("app-log", "logging")
-                ) =>
+    /// Synchronizes workspace state, logging, plugin policy/rulesets, and domain events after config writes.
+    fn apply_post_config_mutation_effects(&mut self, scope: ConfigScope, keys: Vec<String>) {
+        let restore_enabled = self.config.is_workspace_state_enabled();
+        let vault_epoch = self.vault_session.vault_epoch();
         {
-            Ok(())
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            self.workspace
+                .clear_when_disabled(restore_enabled, &mut sink);
         }
-        ConfigScope::Module(_) | ConfigScope::Plugin(_) => Err(CoreError::ConfigScopeForbidden),
+        self.logging.sync_from_config(self.config.document());
+        let plugins_changed = self.plugins.sync_policy_from_config(&self.config);
+        let open_vault = self.vault_session.optional_open_vault_mut();
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            self.active_source,
+        );
+        sink.emit(CoreEvent::ConfigChanged { keys, scope });
+        if plugins_changed {
+            self.plugins.sync_active_rulesets(open_vault, &mut sink);
+            sink.emit(CoreEvent::PluginsChanged);
+        }
     }
 }

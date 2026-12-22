@@ -13,7 +13,7 @@ use crate::config::{ConfigStore, StoredVaultRecord};
 use crate::error::CoreError;
 use crate::runtime::VaultPath;
 
-use super::helpers::VaultSnapshot;
+use super::open_vault::VaultSnapshot;
 
 /// Maximum number of registered vaults stored inside `config.nom`.
 pub const MAX_KNOWN_VAULTS: usize = 64;

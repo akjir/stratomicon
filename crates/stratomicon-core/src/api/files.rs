@@ -1,108 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Vault file CRUD, copy/move/delete, raw-text persistence, sync rules lookup, and off-lock
-//! vault file handles on [`CoreApi`].
+//! Thin [`CoreApi`] facade delegating vault file reads, dispatch, off-lock handles, and
+//! `MutationCoordinator`-backed file mutations to [`DocumentService`] and [`QueryService`].
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use stratomicon_library::{encode_base64, mime_type_for_path};
-use stratomicon_plugin::{FileDispatchResult, PluginPermission, ResolvedSyncRules};
-use stratomicon_ruleset::CompiledRegistry;
+use stratomicon_plugin::{PluginPermission, ResolvedSyncRules};
 
-use crate::api::file_handlers::FILE_HANDLER_EXTERNAL;
 use crate::api::CoreApi;
 use crate::error::CoreError;
-use crate::events::{CoreEvent, VaultFileChangeKind};
-use crate::fs_util::{read_regular_file_range, stat_regular_file_etag};
-use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::mutation::MutationOrigin;
 use crate::nom::IndexStats;
-use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::runtime::RelativeVaultPath;
+use crate::services::{DocumentService, QueryService, ResolvedVaultFileHandle};
 use crate::storage::files::{
-    self, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, VaultBinaryFile, VaultFileEntry,
-    MAX_VAULT_BINARY_BYTES,
+    MovedVaultFile, OpenedVaultFile, RawTextFileDetail, VaultBinaryFile, VaultFileEntry,
 };
-use crate::storage::vault::VaultService;
-
-/// Self-contained validated handle to an existing regular vault file for off-lock reads.
-#[derive(Clone, Debug)]
-pub struct ResolvedVaultFileHandle {
-    canonical_path: PathBuf,
-    content_type: &'static str,
-    file_name: String,
-    relative_path: String,
-}
-
-impl ResolvedVaultFileHandle {
-    /// Returns the validated canonical on-disk path of the vault file.
-    #[must_use]
-    pub fn canonical_path(&self) -> &Path {
-        self.canonical_path.as_path()
-    }
-
-    /// Returns the inferred static MIME content type for this vault file.
-    #[must_use]
-    pub const fn content_type(&self) -> &'static str {
-        self.content_type
-    }
-
-    /// Returns the base file name segment for this vault file.
-    #[must_use]
-    pub fn file_name(&self) -> &str {
-        self.file_name.as_str()
-    }
-
-    /// Reads the bounded file bytes and encodes them as Base64 off-lock.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when the file is missing, symlinked, exceeds bounds, or fails I/O.
-    pub fn read_base64(&self) -> Result<VaultBinaryFile, CoreError> {
-        let bytes = self.read_bounded_bytes()?;
-        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        Ok(VaultBinaryFile {
-            bytes_base64: encode_base64(&bytes),
-            file_name: self.file_name.clone(),
-            mime_type: self.content_type.to_owned(),
-            relative_path: self.relative_path.clone(),
-            size_bytes,
-        })
-    }
-
-    /// Reads the bounded raw file bytes off-lock enforcing [`MAX_VAULT_BINARY_BYTES`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when the file is missing, symlinked, exceeds bounds, or fails I/O.
-    pub fn read_bounded_bytes(&self) -> Result<Vec<u8>, CoreError> {
-        files::read_bounded_bytes(&self.canonical_path, MAX_VAULT_BINARY_BYTES)
-    }
-
-    /// Reads at most `length` bytes starting at `start` from this regular vault file off-lock.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when the file is missing, symlinked, or seeking/reading fails.
-    pub fn read_range(&self, start: u64, length: usize) -> Result<Vec<u8>, CoreError> {
-        read_regular_file_range(&self.canonical_path, start, length)
-    }
-
-    /// Returns the normalized vault-relative path of this file.
-    #[must_use]
-    pub fn relative_path(&self) -> &str {
-        self.relative_path.as_str()
-    }
-
-    /// Computes a lightweight weak HTTP `ETag` validator and total byte size from a single `lstat`
-    /// without reading or hashing the file body.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when the file is missing, symlinked, or unreadable.
-    pub fn stat_etag(&self) -> Result<(String, u64), CoreError> {
-        stat_regular_file_etag(&self.canonical_path)
-    }
-}
 
 impl CoreApi {
     /// Copies a `.nom` or non-`.nom` vault file to a new path inside the open vault without
@@ -117,62 +31,15 @@ impl CoreApi {
         source_relative_path: &str,
         target_relative_path: &str,
     ) -> Result<VaultFileEntry, CoreError> {
-        let source = RelativeVaultPath::parse(source_relative_path)?;
-        let target = RelativeVaultPath::parse(target_relative_path)?;
-        let source_is_nom = stratomicon_plugin::has_nom_extension(source.as_str());
-        let target_is_nom = stratomicon_plugin::has_nom_extension(target.as_str());
-        if source_is_nom != target_is_nom {
-            return Err(if source_is_nom {
-                CoreError::InvalidRelativeNomPath
-            } else {
-                CoreError::InvalidRelativeVaultPath
-            });
-        }
-
-        if source_is_nom {
-            let tab_width = self.config.document().editor_format_options().tab_width;
-            let (entry, created_entity) = {
-                let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
-                vault.copy_nom_file(&source, &target, &self.rulesets, tab_width)?
-            };
-            if let Some((entity_id, entity_directive)) = created_entity {
-                self.emit_event(CoreEvent::EntityCreated {
-                    entity_directive,
-                    entity_id,
-                    relative_path: entry.relative_path.clone(),
-                });
-            } else {
-                self.emit_event(CoreEvent::VaultFileChanged {
-                    change_kind: VaultFileChangeKind::Created,
-                    relative_path: entry.relative_path.clone(),
-                });
-            }
-            return Ok(entry);
-        }
-
-        let (canonical_root, vault_root) = {
-            let vault = self.vault()?;
-            (
-                vault.canonical_root().to_path_buf(),
-                vault.root_directory().to_path_buf(),
-            )
-        };
-        let entry = files::copy_non_nom_vault_file(&canonical_root, &vault_root, &source, &target)?;
-        self.record_log_lazy(
-            LogLevel::Info,
-            &LogSource::CoreSubsystem(LogSubsystem::Core),
-            "vault_file.copy",
-            None,
-            |fields| {
-                fields.insert("source_path".to_owned(), source.as_str().to_owned());
-                fields.insert("target_path".to_owned(), entry.relative_path.clone());
-            },
-        );
-        self.emit_event(CoreEvent::VaultFileChanged {
-            change_kind: VaultFileChangeKind::Created,
-            relative_path: entry.relative_path.clone(),
-        });
-        Ok(entry)
+        let tab_width = self.config.editor_format_options().tab_width;
+        let origin = MutationOrigin::from_active_source(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::copy_vault_file(
+            &mut coordinator,
+            source_relative_path,
+            target_relative_path,
+            tab_width,
+        )
     }
 
     /// Permanently deletes a `.nom` or non-`.nom` vault file inside the open vault.
@@ -183,35 +50,9 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when no vault is open, the path is invalid, missing, symlinked, or I/O fails.
     pub fn delete_vault_file(&mut self, relative_path: &str) -> Result<IndexStats, CoreError> {
-        let validated = RelativeVaultPath::parse(relative_path)?;
-        if stratomicon_plugin::has_nom_extension(validated.as_str()) {
-            if let Some(entity_id) = self.vault()?.find_entity_id_by_path(validated.as_str())? {
-                return self.delete_entity(&entity_id);
-            }
-        }
-        let (canonical_root, vault_root) = {
-            let vault = self.vault()?;
-            (
-                vault.canonical_root().to_path_buf(),
-                vault.root_directory().to_path_buf(),
-            )
-        };
-        files::delete_contained_vault_file(&canonical_root, &vault_root, &validated)?;
-        let stats = self.vault()?.get_index_stats()?;
-        self.record_log_lazy(
-            LogLevel::Info,
-            &LogSource::CoreSubsystem(LogSubsystem::Core),
-            "vault_file.delete",
-            None,
-            |fields| {
-                fields.insert("path".to_owned(), validated.as_str().to_owned());
-            },
-        );
-        self.emit_event(CoreEvent::VaultFileChanged {
-            change_kind: VaultFileChangeKind::Deleted,
-            relative_path: validated.as_str().to_owned(),
-        });
-        Ok(stats)
+        let origin = MutationOrigin::from_active_source(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::delete_vault_file(&mut coordinator, relative_path)
     }
 
     /// Resolves effective declarative sync rules for a validated relative vault file path.
@@ -230,7 +71,8 @@ impl CoreApi {
     ///
     /// Returns [`CoreError`] when no vault is open or file discovery fails.
     pub fn list_vault_files(&self) -> Result<Vec<VaultFileEntry>, CoreError> {
-        self.vault()?.list_vault_files()
+        let open_vault = self.vault_session.open_vault_ref()?;
+        QueryService::new(open_vault).list_vault_files()
     }
 
     /// Moves or renames any `.nom` or non-`.nom` vault file inside the open vault.
@@ -247,79 +89,13 @@ impl CoreApi {
         source_relative_path: &str,
         target_relative_path: &str,
     ) -> Result<MovedVaultFile, CoreError> {
-        let source = RelativeVaultPath::parse(source_relative_path)?;
-        let target = RelativeVaultPath::parse(target_relative_path)?;
-        let source_is_nom = stratomicon_plugin::has_nom_extension(source.as_str());
-        let target_is_nom = stratomicon_plugin::has_nom_extension(target.as_str());
-
-        if source_is_nom {
-            if !target_is_nom {
-                return Err(CoreError::InvalidRelativeNomPath);
-            }
-            if let Some(entity_id) = self.vault()?.find_entity_id_by_path(source.as_str())? {
-                let detail = self.move_entity(&entity_id, target.as_str())?;
-                let size_bytes = u64::try_from(detail.raw_nom.len()).unwrap_or(u64::MAX);
-                return Ok(MovedVaultFile {
-                    entity_id: Some(detail.file.entity.id.clone()),
-                    file_name: files::extract_file_name(&detail.relative_path),
-                    is_nom: true,
-                    new_relative_path: detail.relative_path.clone(),
-                    old_relative_path: source.as_str().to_owned(),
-                    size_bytes,
-                    entity: Some(Box::new(detail)),
-                });
-            }
-
-            let (canonical_root, vault_root) = {
-                let vault = self.vault()?;
-                (
-                    vault.canonical_root().to_path_buf(),
-                    vault.root_directory().to_path_buf(),
-                )
-            };
-            let moved = files::move_unindexed_nom_vault_file(
-                &canonical_root,
-                &vault_root,
-                &source,
-                &target,
-            )?;
-            if moved.old_relative_path != moved.new_relative_path {
-                self.emit_event(CoreEvent::VaultFileMoved {
-                    new_relative_path: moved.new_relative_path.clone(),
-                    old_relative_path: moved.old_relative_path.clone(),
-                });
-            }
-            return Ok(moved);
-        }
-        if target_is_nom {
-            return Err(CoreError::InvalidRelativeVaultPath);
-        }
-
-        let (canonical_root, vault_root) = {
-            let vault = self.vault()?;
-            (
-                vault.canonical_root().to_path_buf(),
-                vault.root_directory().to_path_buf(),
-            )
-        };
-        let moved = files::move_non_nom_vault_file(&canonical_root, &vault_root, &source, &target)?;
-        if moved.old_relative_path != moved.new_relative_path {
-            self.record_log_lazy(
-                LogLevel::Info,
-                &LogSource::CoreSubsystem(LogSubsystem::Core),
-                "vault_file.move",
-                None,
-                |fields| {
-                    fields.insert("old_path".to_owned(), moved.old_relative_path.clone());
-                    fields.insert("new_path".to_owned(), moved.new_relative_path.clone());
-                },
-            );
-            self.emit_event(CoreEvent::VaultFileMoved {
-                new_relative_path: moved.new_relative_path.clone(),
-                old_relative_path: moved.old_relative_path.clone(),
-            });
-        }
-        Ok(moved)
+        let origin = MutationOrigin::from_active_source(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::move_vault_file(
+            &mut coordinator,
+            source_relative_path,
+            target_relative_path,
+        )
     }
 
     /// Classifies and opens any vault file applying native `.nom` routing, local `file-handling`
@@ -333,87 +109,15 @@ impl CoreApi {
         relative_path: &str,
         mime_type: Option<&str>,
     ) -> Result<OpenedVaultFile, CoreError> {
-        let vault = self.vault()?;
-        let validated = RelativeVaultPath::parse(relative_path)?;
-        let absolute_path = files::resolve_contained_vault_file_with_root(
-            vault.canonical_root(),
-            vault.root_directory(),
-            &validated,
-        )?;
-        let normalized = validated.as_str();
-        if stratomicon_plugin::has_nom_extension(normalized) {
-            return open_native_nom_file(vault, normalized, &self.rulesets);
-        }
-
-        let (sample, size_bytes) = files::read_classification_sample(&absolute_path)?;
-        let extension = stratomicon_plugin::extract_lowercase_extension(normalized);
-        let folder_path = files::extract_folder_path(normalized);
-        let is_known_extension = extension.as_deref().is_some_and(|extension_token| {
-            stratomicon_plugin::is_known_handled_extension(&self.plugins, extension_token)
-        });
-        let configured_override = if is_known_extension {
-            self.configured_file_handler_override(extension.as_deref())
-        } else {
-            None
-        };
-
-        if configured_override == Some(FILE_HANDLER_EXTERNAL) {
-            return Ok(OpenedVaultFile::ExternalOpen {
-                detected_type: stratomicon_plugin::detect_binary_label(
-                    normalized, mime_type, &sample,
-                ),
-                extension,
-                file_name: files::extract_file_name(normalized),
-                folder_path,
-                relative_path: normalized.to_owned(),
-                size_bytes,
-                sync_rules: self.plugins.sync_rules_for(normalized),
-            });
-        }
-
-        let dispatch = self.classify_with_file_handler_override(
-            configured_override,
-            normalized,
+        let open_vault = self.vault_session.open_vault_ref()?;
+        DocumentService::open_vault_file(
+            open_vault,
+            relative_path,
             mime_type,
-            &sample,
-            size_bytes,
-        );
-
-        match dispatch {
-            FileDispatchResult::NativeNom => {
-                open_native_nom_file(vault, normalized, &self.rulesets)
-            }
-            FileDispatchResult::PluginHandled { .. } => Ok(OpenedVaultFile::PluginHandled {
-                dispatch,
-                file_name: files::extract_file_name(normalized),
-                relative_path: normalized.to_owned(),
-                size_bytes,
-                sync_rules: self.plugins.sync_rules_for(normalized),
-            }),
-            FileDispatchResult::RawText { size_bytes } => {
-                let content = files::read_bounded_raw_text(&absolute_path)?;
-                Ok(OpenedVaultFile::RawText {
-                    content,
-                    file_name: files::extract_file_name(normalized),
-                    relative_path: normalized.to_owned(),
-                    size_bytes,
-                    sync_rules: self.plugins.sync_rules_for(normalized),
-                })
-            }
-            FileDispatchResult::BinaryUnsupported {
-                detected_type,
-                size_bytes,
-            } => Ok(OpenedVaultFile::BinaryUnsupported {
-                detected_type,
-                extension,
-                file_name: files::extract_file_name(normalized),
-                folder_path,
-                is_known_extension,
-                relative_path: normalized.to_owned(),
-                size_bytes,
-                sync_rules: self.plugins.sync_rules_for(normalized),
-            }),
-        }
+            self.plugins.registry(),
+            self.plugins.ruleset_registry(),
+            &self.config,
+        )
     }
 
     /// Copies any vault file on behalf of `plugin_id` after enforcing `file:write`.
@@ -429,7 +133,15 @@ impl CoreApi {
     ) -> Result<VaultFileEntry, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
-        self.copy_vault_file(source_relative_path, target_relative_path)
+        let tab_width = self.config.editor_format_options().tab_width;
+        let origin = MutationOrigin::plugin(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::copy_vault_file(
+            &mut coordinator,
+            source_relative_path,
+            target_relative_path,
+            tab_width,
+        )
     }
 
     /// Permanently deletes any vault file on behalf of `plugin_id` after enforcing `file:write`.
@@ -444,7 +156,9 @@ impl CoreApi {
     ) -> Result<IndexStats, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
-        self.delete_vault_file(relative_path)
+        let origin = MutationOrigin::plugin(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::delete_vault_file(&mut coordinator, relative_path)
     }
 
     /// Resolves declarative sync rules on behalf of `plugin_id` after enforcing `sync:rules`.
@@ -475,7 +189,13 @@ impl CoreApi {
     ) -> Result<MovedVaultFile, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
-        self.move_vault_file(source_relative_path, target_relative_path)
+        let origin = MutationOrigin::plugin(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::move_vault_file(
+            &mut coordinator,
+            source_relative_path,
+            target_relative_path,
+        )
     }
 
     /// Reads a bounded vault file as base64 on behalf of `plugin_id` after enforcing `file:read`.
@@ -520,7 +240,16 @@ impl CoreApi {
     ) -> Result<RawTextFileDetail, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
-        self.save_raw_text_file(relative_path, content)
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        let sync_rules = self.plugins.sync_rules_for(validated.as_str());
+        let origin = MutationOrigin::plugin(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::save_raw_text_file(
+            &mut coordinator,
+            validated.as_str(),
+            content,
+            sync_rules,
+        )
     }
 
     /// Reads a bounded vault file as base64 for transport-agnostic plugin previews.
@@ -559,19 +288,8 @@ impl CoreApi {
         &self,
         relative_path: &str,
     ) -> Result<ResolvedVaultFileHandle, CoreError> {
-        let vault = self.vault()?;
-        let validated = RelativeVaultPath::parse(relative_path)?;
-        let canonical_path = files::resolve_contained_vault_file_with_root(
-            vault.canonical_root(),
-            vault.root_directory(),
-            &validated,
-        )?;
-        Ok(ResolvedVaultFileHandle {
-            canonical_path,
-            content_type: mime_type_for_path(validated.as_str()),
-            file_name: files::extract_file_name(validated.as_str()),
-            relative_path: validated.as_str().to_owned(),
-        })
+        let open_vault = self.vault_session.open_vault_ref()?;
+        DocumentService::resolve_vault_file_handle(open_vault, relative_path)
     }
 
     /// Resolves and verifies the canonical on-disk path of an existing vault file for OS external open.
@@ -581,7 +299,7 @@ impl CoreApi {
     /// Returns [`CoreError`] when no vault is open, the path is unsafe, or the file does not exist.
     pub fn resolve_vault_file_path(&self, relative_path: &str) -> Result<PathBuf, CoreError> {
         self.resolve_vault_file_handle(relative_path)
-            .map(|handle| handle.canonical_path)
+            .map(|handle| handle.canonical_path().to_path_buf())
     }
 
     /// Writes an unmodified non-`.nom` UTF-8 plain-text file atomically inside the open vault.
@@ -596,34 +314,13 @@ impl CoreApi {
     ) -> Result<RawTextFileDetail, CoreError> {
         let validated = RelativeVaultPath::parse(relative_path)?;
         let sync_rules = self.plugins.sync_rules_for(validated.as_str());
-        let (canonical_root, vault_root) = {
-            let vault = self.vault()?;
-            (
-                vault.canonical_root().to_path_buf(),
-                vault.root_directory().to_path_buf(),
-            )
-        };
-        let saved = files::save_raw_text_in_vault(
-            &canonical_root,
-            &vault_root,
+        let origin = MutationOrigin::from_active_source(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        DocumentService::save_raw_text_file(
+            &mut coordinator,
             validated.as_str(),
             content,
             sync_rules,
-        )?;
-        self.emit_event(CoreEvent::VaultFileChanged {
-            change_kind: VaultFileChangeKind::Modified,
-            relative_path: validated.as_str().to_owned(),
-        });
-        Ok(saved)
+        )
     }
-}
-
-/// Loads any `.nom` file (valid or Layer-1-invalid) from the active vault service for `open_vault_file`.
-fn open_native_nom_file(
-    vault: &VaultService,
-    normalized_path: &str,
-    registry: &CompiledRegistry,
-) -> Result<OpenedVaultFile, CoreError> {
-    let nom_path = RelativeNomPath::parse(normalized_path)?;
-    vault.open_nom_file(&nom_path, registry)
 }

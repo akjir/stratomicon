@@ -12,13 +12,14 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
+use crate::fs_util::FileStatSignature;
 
 use super::extract::parse_and_prepare_nom_file_for_index;
 use super::fingerprint::compute_ruleset_fingerprint;
 use super::query::collect_rows;
 use super::schema::{
-    discover_nom_files, wrap_sqlite_error, DiscoveredNomFile, FileStatSignature, InsertStatements,
-    PreparedEntityRows, INDEX_BATCH_SIZE, RULESET_FINGERPRINT_META_KEY,
+    discover_nom_files, wrap_sqlite_error, DiscoveredNomFile, InsertStatements, PreparedEntityRows,
+    INDEX_BATCH_SIZE, RULESET_FINGERPRINT_META_KEY,
 };
 
 /// Existing `SQLite` stat state loaded for one relative `.nom` path during incremental sync.

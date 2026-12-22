@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Reactive domain event subscriptions, replay, and external file reconciliation on [`CoreApi`].
+//! Thin [`CoreApi`] facade delegating event subscriptions, replay, and external file
+//! reconciliation through [`crate::events::EventBus`] and [`DocumentService`] (`MutationCoordinator`).
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{
     CoreEvent, EventCallback, EventReplay, EventSubscriptionId, ExternalFileReconcileOutcome,
-    MutationSource, VaultFileChangeKind,
+    MutationSource,
 };
-use crate::runtime::{RelativeNomPath, RelativeVaultPath};
-use crate::storage::vault::ExternalNomReconcile;
+use crate::mutation::MutationOrigin;
+use crate::services::DocumentService;
 
 impl CoreApi {
     /// Returns the sequence number of the latest committed domain event (`0` if none emitted yet).
@@ -47,9 +48,17 @@ impl CoreApi {
         relative_path: &str,
         source: MutationSource,
     ) -> Result<ExternalFileReconcileOutcome, CoreError> {
-        self.with_mutation_source(source, |api| {
-            api.reconcile_external_file_change_inner(relative_path)
-        })
+        let vault_epoch = self.vault_session.vault_epoch();
+        let open_vault = self.vault_session.open_vault_mut()?;
+        DocumentService::reconcile_external_file_change(
+            open_vault,
+            self.plugins.ruleset_registry(),
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            MutationOrigin::external_reconciliation(source),
+            relative_path,
+        )
     }
 
     /// Registers a non-blocking observer callback invoked on every committed domain event.
@@ -81,115 +90,5 @@ impl CoreApi {
         let outcome = operation(self);
         self.active_source = previous;
         outcome
-    }
-
-    /// Emits the matching core event for a reconciled external `.nom` file change.
-    fn emit_reconciled_nom_outcome(
-        &mut self,
-        reconciled: ExternalNomReconcile,
-    ) -> ExternalFileReconcileOutcome {
-        match reconciled {
-            ExternalNomReconcile::Created {
-                entity_directive,
-                entity_id,
-                relative_path,
-            } => {
-                self.emit_event(CoreEvent::EntityCreated {
-                    entity_directive: entity_directive.clone(),
-                    entity_id: entity_id.clone(),
-                    relative_path: relative_path.clone(),
-                });
-                ExternalFileReconcileOutcome::EntityCreated {
-                    entity_directive,
-                    entity_id,
-                    relative_path,
-                }
-            }
-            ExternalNomReconcile::Deleted {
-                entity_id,
-                relative_path,
-            } => {
-                self.emit_event(CoreEvent::EntityDeleted {
-                    entity_id: entity_id.clone(),
-                    relative_path: relative_path.clone(),
-                });
-                ExternalFileReconcileOutcome::EntityDeleted {
-                    entity_id,
-                    relative_path,
-                }
-            }
-            ExternalNomReconcile::Invalidated { relative_path } => {
-                self.emit_event(CoreEvent::VaultFileChanged {
-                    change_kind: VaultFileChangeKind::Modified,
-                    relative_path: relative_path.clone(),
-                });
-                ExternalFileReconcileOutcome::FileChanged {
-                    change_kind: VaultFileChangeKind::Modified,
-                    relative_path,
-                }
-            }
-            ExternalNomReconcile::Moved {
-                entity_id,
-                new_relative_path,
-                old_relative_path,
-            } => {
-                self.emit_event(CoreEvent::EntityMoved {
-                    entity_id: entity_id.clone(),
-                    new_relative_path: new_relative_path.clone(),
-                    old_relative_path: old_relative_path.clone(),
-                });
-                ExternalFileReconcileOutcome::EntityMoved {
-                    entity_id,
-                    new_relative_path,
-                    old_relative_path,
-                }
-            }
-            ExternalNomReconcile::Unchanged => ExternalFileReconcileOutcome::Unchanged,
-            ExternalNomReconcile::Updated {
-                entity_id,
-                relative_path,
-            } => {
-                self.emit_event(CoreEvent::EntityUpdated {
-                    entity_id: entity_id.clone(),
-                    relative_path: relative_path.clone(),
-                });
-                ExternalFileReconcileOutcome::EntityUpdated {
-                    entity_id,
-                    relative_path,
-                }
-            }
-        }
-    }
-
-    /// Reconciles one externally changed relative path against the active vault and emits events.
-    fn reconcile_external_file_change_inner(
-        &mut self,
-        relative_path: &str,
-    ) -> Result<ExternalFileReconcileOutcome, CoreError> {
-        let validated = RelativeVaultPath::parse(relative_path)?;
-        if stratomicon_plugin::has_nom_extension(validated.as_str()) {
-            let nom_path = RelativeNomPath::parse(validated.as_str())?;
-            let reconciled = {
-                let vault = self.vault.as_mut().ok_or(CoreError::VaultNotOpen)?;
-                vault.reconcile_external_nom_file(&nom_path, &self.rulesets)?
-            };
-            return Ok(self.emit_reconciled_nom_outcome(reconciled));
-        }
-
-        let exists_on_disk = self.vault()?.is_regular_contained_file(&validated);
-        let change_kind = if exists_on_disk {
-            VaultFileChangeKind::Modified
-        } else {
-            VaultFileChangeKind::Deleted
-        };
-        let normalized = validated.as_str().to_owned();
-        self.emit_event(CoreEvent::VaultFileChanged {
-            change_kind,
-            relative_path: normalized.clone(),
-        });
-        Ok(ExternalFileReconcileOutcome::FileChanged {
-            change_kind,
-            relative_path: normalized,
-        })
     }
 }

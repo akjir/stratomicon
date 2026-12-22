@@ -4,7 +4,7 @@
 //! Internal filesystem helpers for TOCTOU-safe bounded regular-file reads and atomic sibling
 //! temporary-file writes inside `stratomicon-core`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process;
@@ -27,6 +27,46 @@ const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 5;
 /// Base exponential backoff delay in milliseconds between Windows atomic rename retries.
 #[cfg(any(test, windows))]
 const WINDOWS_RENAME_BASE_BACKOFF_MS: u64 = 10;
+
+/// Compact filesystem change-detection signature `(mtime_ns, size_bytes)` shared across storage layers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FileStatSignature {
+    /// Last modification time in nanoseconds since the Unix epoch (`0` when unavailable).
+    pub(crate) mtime_ns: i64,
+    /// File length in bytes on disk (`0` when unavailable).
+    pub(crate) size_bytes: i64,
+}
+
+impl FileStatSignature {
+    /// Extracts a [`FileStatSignature`] from already-read filesystem [`Metadata`].
+    #[must_use]
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
+            .unwrap_or(0);
+        let size_bytes = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+        Self {
+            mtime_ns,
+            size_bytes,
+        }
+    }
+
+    /// Reads a [`FileStatSignature`] from `path` via `symlink_metadata`, defaulting to zero on failure.
+    #[must_use]
+    pub(crate) fn from_path(path: &Path) -> Self {
+        fs::symlink_metadata(path)
+            .map_or_else(|_| Self::default(), |meta| Self::from_metadata(&meta))
+    }
+
+    /// Formats this stat signature as a compact canonical revision token string.
+    #[must_use]
+    pub(crate) fn to_revision_token(self) -> String {
+        format!("{}:{}", self.mtime_ns, self.size_bytes)
+    }
+}
 
 /// Reads at most `max_bytes` from a non-symlink regular file with pre-open, post-open, and
 /// streaming `Read::take(max_bytes + 1)` enforcement against TOCTOU size growth and special files.
@@ -132,6 +172,19 @@ pub(crate) fn read_regular_file_range(
     let mut bytes = Vec::with_capacity(max_length.min(64 * 1024));
     file.take(max_length_u64).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Removes a regular file from disk if present, ignoring [`ErrorKind::NotFound`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] when removing an existing path fails for any error other than `NotFound`.
+pub(crate) fn remove_file_if_exists(path: &Path) -> Result<(), CoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CoreError::Io(error)),
+    }
 }
 
 /// Reads a single `lstat` on a non-symlink regular file and returns `(weak_etag, size_bytes)`

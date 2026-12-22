@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Pure `STRAT-RULESET 0.5.0` authoring checks, compilation, read-only validation, and Schema
-//! Introspection methods on [`CoreApi`].
+//! Thin [`CoreApi`] facade delegating pure `STRAT-RULESET 0.5.0` authoring checks, compilation,
+//! read-only validation, and Schema Introspection to [`PluginService`].
 
-use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseError};
-use stratomicon_ruleset::{
-    check_ruleset, compile, validate, CompileError, CompileErrorCode, CompiledRegistry,
-    RulesetInput, RulesetOrigin, ValidationReport, MAX_ACTIVE_RULESETS,
-};
+use stratomicon_library::nom_base::NomBaseError;
+use stratomicon_ruleset::{CompileError, CompiledRegistry, RulesetOrigin, ValidationReport};
 
 use crate::api::CoreApi;
+use crate::services::PluginService;
 
 impl CoreApi {
     /// Performs an isolated authoring check on a raw `NOM 1.0.0` `ruleset` string without activating it
@@ -23,8 +21,7 @@ impl CoreApi {
         raw_nom: &str,
         expected: Option<(RulesetOrigin, &str)>,
     ) -> Result<Result<(), Vec<CompileError>>, NomBaseError> {
-        let parsed = parse_nom_base_str(raw_nom)?;
-        Ok(check_ruleset(&parsed, expected))
+        PluginService::check_ruleset_nom(raw_nom, expected)
     }
 
     /// Compiles explicit `(origin, verified_namespace, raw_nom)` ruleset inputs into an immutable
@@ -36,34 +33,14 @@ impl CoreApi {
     pub fn compile_ruleset_registry(
         inputs: &[(RulesetOrigin, &str, &str)],
     ) -> Result<Result<CompiledRegistry, CompileError>, NomBaseError> {
-        if inputs.len() > MAX_ACTIVE_RULESETS {
-            return Ok(Err(CompileError::at_origin(
-                CompileErrorCode::LimitExceeded,
-                None,
-                None,
-                "Active ruleset count exceeds MAX_ACTIVE_RULESETS (256).",
-            )));
-        }
-        let mut parsed_nodes: Vec<FileNode> = Vec::with_capacity(inputs.len());
-        for (_, _, raw_nom) in inputs {
-            parsed_nodes.push(parse_nom_base_str(raw_nom)?);
-        }
-        let mut compiler_inputs: Vec<RulesetInput<'_>> = Vec::with_capacity(inputs.len());
-        for ((origin, verified_namespace, _), file_node) in inputs.iter().zip(parsed_nodes.iter()) {
-            compiler_inputs.push(RulesetInput {
-                file_node,
-                origin: *origin,
-                verified_namespace,
-            });
-        }
-        Ok(compile(&compiler_inputs))
+        PluginService::compile_ruleset_registry(inputs)
     }
 
     /// Returns read-only Schema Introspector access to the currently active [`CompiledRegistry`]
     /// (`STRAT-RULESET-002`, `STRAT-RULESET-016`).
     #[must_use]
     pub fn ruleset_registry(&self) -> &CompiledRegistry {
-        self.rulesets.as_ref()
+        self.plugins.ruleset_registry()
     }
 
     /// Validates a raw `NOM 1.0.0` string read-only against this [`CoreApi`]'s active rulesets
@@ -76,7 +53,7 @@ impl CoreApi {
         &self,
         raw_nom: &str,
     ) -> Result<ValidationReport, NomBaseError> {
-        Self::validate_nom_with_registry(raw_nom, &self.rulesets)
+        self.plugins.validate_nom_against_active_rulesets(raw_nom)
     }
 
     /// Validates a raw `NOM 1.0.0` string read-only against an explicit [`CompiledRegistry`]
@@ -89,7 +66,6 @@ impl CoreApi {
         raw_nom: &str,
         registry: &CompiledRegistry,
     ) -> Result<ValidationReport, NomBaseError> {
-        let parsed = parse_nom_base_str(raw_nom)?;
-        Ok(validate(&parsed, registry))
+        PluginService::validate_nom_with_registry(raw_nom, registry)
     }
 }

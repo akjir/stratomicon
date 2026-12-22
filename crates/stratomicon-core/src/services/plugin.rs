@@ -1,0 +1,710 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Internal plugin and ruleset service ([`PluginService`]) managing [`PluginRegistry`],
+//! active `STRAT-RULESET 0.5.0` compilation, trust-policy persistence, and pure ruleset operations.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseError};
+use stratomicon_plugin::{
+    ActiveCoreVaultSeed, ActivePluginRuleset, ConfigTierPolicy, CorePluginLoadReport,
+    CorePluginWhitelist, PluginDescriptor, PluginOrigin, PluginPermission, PluginRegistry,
+    PluginTrustPolicy, ResolvedSyncRules, RulesetDeclSpec,
+};
+use stratomicon_ruleset::{
+    check_ruleset, compile, validate, CompileError, CompileErrorCode, CompiledRegistry,
+    RulesetInput, RulesetOrigin, ValidationReport, MAX_ACTIVE_RULESETS,
+};
+
+use crate::error::CoreError;
+use crate::events::CoreEvent;
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::runtime::{EXTERNAL_PLUGINS_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY};
+use crate::storage::vault::OpenVault;
+
+use super::config::ConfigService;
+use super::plugin_helpers::{
+    build_stored_plugin_policies, compile_active_ruleset_entries,
+    is_stored_host_permissions_approval_valid, is_stored_wasm_approval_valid, PolicyPinUpdate,
+};
+use super::telemetry::EventLogSink;
+
+/// Compact active-plugin ruleset signature used to skip redundant recompilation on policy toggles.
+#[derive(Eq, PartialEq)]
+struct ActiveRulesetSignature {
+    package_sha256: Option<String>,
+    plugin_id: String,
+    rulesets: Vec<RulesetDeclSpec>,
+}
+
+/// Encapsulates plugin lifecycle, trust policy, active ruleset compilation, and WASM execution.
+pub(crate) struct PluginService {
+    registry: PluginRegistry,
+    rulesets: Arc<CompiledRegistry>,
+}
+
+impl PluginService {
+    /// Creates an empty plugin service initialized with default restrictive trust policy.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            registry: PluginRegistry::new(PluginTrustPolicy::new()),
+            rulesets: Arc::new(CompiledRegistry::empty()),
+        }
+    }
+
+    /// Performs an isolated authoring check on a raw `NOM 1.0.0` `ruleset` string without activating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NomBaseError`] when Layer 1 decoding fails.
+    pub(crate) fn check_ruleset_nom(
+        raw_nom: &str,
+        expected: Option<(RulesetOrigin, &str)>,
+    ) -> Result<Result<(), Vec<CompileError>>, NomBaseError> {
+        let parsed = parse_nom_base_str(raw_nom)?;
+        Ok(check_ruleset(&parsed, expected))
+    }
+
+    /// Compiles explicit `(origin, verified_namespace, raw_nom)` inputs into an immutable [`CompiledRegistry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NomBaseError`] when any input fails Layer 1 decoding.
+    pub(crate) fn compile_ruleset_registry(
+        inputs: &[(RulesetOrigin, &str, &str)],
+    ) -> Result<Result<CompiledRegistry, CompileError>, NomBaseError> {
+        if inputs.len() > MAX_ACTIVE_RULESETS {
+            return Ok(Err(CompileError::at_origin(
+                CompileErrorCode::LimitExceeded,
+                None,
+                None,
+                "Active ruleset count exceeds MAX_ACTIVE_RULESETS (256).",
+            )));
+        }
+        let mut parsed_nodes: Vec<FileNode> = Vec::with_capacity(inputs.len());
+        for (_, _, raw_nom) in inputs {
+            parsed_nodes.push(parse_nom_base_str(raw_nom)?);
+        }
+        let mut compiler_inputs: Vec<RulesetInput<'_>> = Vec::with_capacity(inputs.len());
+        for ((origin, verified_namespace, _), file_node) in inputs.iter().zip(parsed_nodes.iter()) {
+            compiler_inputs.push(RulesetInput {
+                file_node,
+                origin: *origin,
+                verified_namespace,
+            });
+        }
+        Ok(compile(&compiler_inputs))
+    }
+
+    /// Validates a raw `NOM 1.0.0` string read-only against an explicit [`CompiledRegistry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NomBaseError`] when Layer 1 decoding fails.
+    pub(crate) fn validate_nom_with_registry(
+        raw_nom: &str,
+        registry: &CompiledRegistry,
+    ) -> Result<ValidationReport, NomBaseError> {
+        let parsed = parse_nom_base_str(raw_nom)?;
+        Ok(validate(&parsed, registry))
+    }
+
+    /// Returns the number of compiled WASM modules currently held in the LRU cache.
+    #[must_use]
+    pub(crate) fn cached_wasm_module_count(&self) -> usize {
+        self.registry.cached_wasm_module_count()
+    }
+
+    /// Clears all external plugins from the active registry, returning true when any existed.
+    pub(crate) fn clear_external_plugins(&mut self) -> bool {
+        let had_external = self.registry.has_origin(PluginOrigin::External);
+        self.registry.clear_origin(PluginOrigin::External);
+        had_external
+    }
+
+    /// Evicts all compiled WASM modules from the runtime LRU cache.
+    pub(crate) fn clear_wasm_cache(&mut self) {
+        self.registry.clear_wasm_cache();
+    }
+
+    /// Loads bundled Core plugins from `directory`, skipping any plugin ID in `excluded_ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when manifest parsing, validation, or registration fails.
+    pub(crate) fn configure_core_plugins_dir_excluding(
+        &mut self,
+        directory: &Path,
+        excluded_ids: &[&str],
+        config: &ConfigService,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<usize, CoreError> {
+        self.registry.clear_origin(PluginOrigin::Core);
+        let count = self
+            .registry
+            .load_core_plugins_dir_excluding(directory, excluded_ids)?;
+        let _ = self.sync_policy_from_config(config);
+        self.sync_active_rulesets(open_vault, sink);
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugins.core.loaded",
+            None,
+            |fields| {
+                fields.insert("count".to_owned(), count.to_string());
+            },
+        );
+        sink.emit(CoreEvent::PluginsChanged);
+        Ok(count)
+    }
+
+    /// Loads bundled Core plugins from `directory` enforcing `whitelist` ID and SHA-256 checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when scanning, manifest validation, or registry bounds fail.
+    pub(crate) fn configure_core_plugins_dir_verified(
+        &mut self,
+        directory: &Path,
+        whitelist: &CorePluginWhitelist,
+        excluded_ids: &[&str],
+        config: &ConfigService,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<CorePluginLoadReport, CoreError> {
+        self.registry.clear_origin(PluginOrigin::Core);
+        let report =
+            self.registry
+                .load_core_plugins_dir_verified(directory, whitelist, excluded_ids)?;
+        let _ = self.sync_policy_from_config(config);
+        self.sync_active_rulesets(open_vault, sink);
+        record_core_verification_logs(sink, &report);
+        sink.emit(CoreEvent::PluginsChanged);
+        Ok(report)
+    }
+
+    /// Lists all loaded plugins with origin, risk classification, and active WASM status.
+    #[must_use]
+    pub(crate) fn list_plugins(&self) -> Vec<PluginDescriptor> {
+        self.registry.list_plugins()
+    }
+
+    /// Loads external vault plugins from `external_plugins_dir`, replacing prior external plugins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Plugin`] when loading external plugins fails.
+    pub(crate) fn load_external_plugins_dir(
+        &mut self,
+        external_plugins_dir: &Path,
+    ) -> Result<usize, CoreError> {
+        self.registry.clear_origin(PluginOrigin::External);
+        Ok(self
+            .registry
+            .load_external_plugins_dir(external_plugins_dir)?)
+    }
+
+    /// Returns the declared [`ConfigTierPolicy`] for `(plugin_id, section)`.
+    #[must_use]
+    pub(crate) fn plugin_config_tier_policy(
+        &self,
+        plugin_id: &str,
+        section: &str,
+    ) -> ConfigTierPolicy {
+        self.registry.plugin_config_tier_policy(plugin_id, section)
+    }
+
+    /// Collects all active verified Core plugin `vault_seed` templates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Plugin`] when reading active seed files fails.
+    pub(crate) fn read_active_core_vault_seeds(
+        &self,
+    ) -> Result<Vec<ActiveCoreVaultSeed>, CoreError> {
+        Ok(self.registry.read_active_core_vault_seeds()?)
+    }
+
+    /// Borrows the underlying [`PluginRegistry`] read-only.
+    #[must_use]
+    pub(crate) const fn registry(&self) -> &PluginRegistry {
+        &self.registry
+    }
+
+    /// Enforces that `plugin_id` is active and declares `permission`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Plugin`] when missing, disabled, or lacking `permission`.
+    pub(crate) fn require_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<(), CoreError> {
+        Ok(self.registry.require_permission(plugin_id, permission)?)
+    }
+
+    /// Returns read-only access to the active [`CompiledRegistry`].
+    #[must_use]
+    pub(crate) fn ruleset_registry(&self) -> &CompiledRegistry {
+        self.rulesets.as_ref()
+    }
+
+    /// Returns a cloned shared handle to the active [`CompiledRegistry`].
+    #[must_use]
+    pub(crate) fn rulesets_arc(&self) -> Arc<CompiledRegistry> {
+        Arc::clone(&self.rulesets)
+    }
+
+    /// Enables or disables external plugin activation globally, rescanning open-vault external plugins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when staging plugins or persisting `config.nom` fails.
+    pub(crate) fn set_allow_external_plugins(
+        &mut self,
+        allowed: bool,
+        config: &mut ConfigService,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<Vec<PluginDescriptor>, CoreError> {
+        let staged_external = open_vault
+            .as_deref()
+            .map(|vault| {
+                let external_plugins_dir = vault
+                    .files()
+                    .root_directory()
+                    .join(INTERNAL_METADATA_DIRECTORY)
+                    .join(EXTERNAL_PLUGINS_SUBDIRECTORY);
+                self.registry
+                    .prepare_external_plugins_reload(&external_plugins_dir)
+            })
+            .transpose()?;
+
+        let previous_policy = self.registry.policy().clone();
+        self.registry.set_allow_external_plugins(allowed);
+        if let Err(error) =
+            self.persist_policy_to_config(config, PolicyPinUpdate::PreserveExistingPins, sink)
+        {
+            *self.registry.policy_mut() = previous_policy;
+            return Err(error);
+        }
+        if let Some(staged) = staged_external {
+            self.registry.apply_staged_external_plugins(staged);
+            let _ = self.sync_policy_from_config(config);
+        }
+        self.sync_active_rulesets(open_vault, sink);
+        record_plugin_policy_log(sink, "plugins.external.policy", None, allowed);
+        sink.emit(CoreEvent::PluginsChanged);
+        Ok(self.registry.list_plugins())
+    }
+
+    /// Enables or disables global WASM execution across all plugins and persists to `config.nom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when persisting `config.nom` fails.
+    pub(crate) fn set_global_wasm_enabled(
+        &mut self,
+        enabled: bool,
+        config: &mut ConfigService,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<Vec<PluginDescriptor>, CoreError> {
+        let previous_rulesets = self.active_ruleset_signatures();
+        let previous_policy = self.registry.policy().clone();
+        self.registry.set_global_wasm_enabled(enabled);
+        if let Err(error) =
+            self.persist_policy_to_config(config, PolicyPinUpdate::PreserveExistingPins, sink)
+        {
+            *self.registry.policy_mut() = previous_policy;
+            return Err(error);
+        }
+        if self.active_ruleset_signatures() != previous_rulesets {
+            self.sync_active_rulesets(open_vault, sink);
+        }
+        record_plugin_policy_log(sink, "plugins.wasm.policy", None, enabled);
+        sink.emit(CoreEvent::PluginsChanged);
+        Ok(self.registry.list_plugins())
+    }
+
+    /// Enables or disables a registered plugin and persists to `config.nom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when missing, required, or persistence fails.
+    pub(crate) fn set_plugin_enabled(
+        &mut self,
+        plugin_id: &str,
+        enabled: bool,
+        config: &mut ConfigService,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<PluginDescriptor, CoreError> {
+        let previous_rulesets = self.active_ruleset_signatures();
+        let previous_policy = self.registry.policy().clone();
+        let descriptor = self.registry.set_plugin_enabled(plugin_id, enabled)?;
+        if let Err(error) =
+            self.persist_policy_to_config(config, PolicyPinUpdate::PreserveExistingPins, sink)
+        {
+            *self.registry.policy_mut() = previous_policy;
+            return Err(error);
+        }
+        if self.active_ruleset_signatures() != previous_rulesets {
+            self.sync_active_rulesets(open_vault, sink);
+        }
+        record_plugin_policy_log(sink, "plugin.enabled", Some(plugin_id), enabled);
+        sink.emit(CoreEvent::PluginsChanged);
+        Ok(descriptor)
+    }
+
+    /// Grants or revokes hash-pinned desktop host permissions and persists to `config.nom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin/permissions are invalid or persistence fails.
+    pub(crate) fn set_plugin_host_permissions(
+        &mut self,
+        plugin_id: &str,
+        approved_permissions: &[PluginPermission],
+        config: &mut ConfigService,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<PluginDescriptor, CoreError> {
+        let previous_policy = self.registry.policy().clone();
+        let descriptor = self
+            .registry
+            .set_host_permissions_approval(plugin_id, approved_permissions)?;
+        if let Err(error) = self.persist_policy_to_config(
+            config,
+            PolicyPinUpdate::HostPermissionsApproval(plugin_id),
+            sink,
+        ) {
+            *self.registry.policy_mut() = previous_policy;
+            return Err(error);
+        }
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugin.host_permissions.approval",
+            None,
+            |fields| {
+                fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                let permission_names: Vec<&str> = descriptor
+                    .approved_host_permissions
+                    .iter()
+                    .copied()
+                    .map(PluginPermission::as_str)
+                    .collect();
+                fields.insert("permissions".to_owned(), permission_names.join(","));
+            },
+        );
+        sink.emit(CoreEvent::PluginsChanged);
+        Ok(descriptor)
+    }
+
+    /// Grants or revokes explicit WASM approval for an external plugin and persists to `config.nom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin is missing or persistence fails.
+    pub(crate) fn set_plugin_wasm_approval(
+        &mut self,
+        plugin_id: &str,
+        approved: bool,
+        config: &mut ConfigService,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<PluginDescriptor, CoreError> {
+        let previous_rulesets = self.active_ruleset_signatures();
+        let previous_policy = self.registry.policy().clone();
+        let descriptor = self
+            .registry
+            .set_external_wasm_approval(plugin_id, approved)?;
+        if let Err(error) =
+            self.persist_policy_to_config(config, PolicyPinUpdate::WasmApproval(plugin_id), sink)
+        {
+            *self.registry.policy_mut() = previous_policy;
+            return Err(error);
+        }
+        if self.active_ruleset_signatures() != previous_rulesets {
+            self.sync_active_rulesets(open_vault, sink);
+        }
+        record_plugin_policy_log(sink, "plugin.wasm.approval", Some(plugin_id), approved);
+        sink.emit(CoreEvent::PluginsChanged);
+        Ok(descriptor)
+    }
+
+    /// Recompiles the active [`CompiledRegistry`] strictly from active plugins and refreshes an open index.
+    pub(crate) fn sync_active_rulesets(
+        &mut self,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) {
+        let previous = Arc::clone(&self.rulesets);
+        let active_entries = match self.registry.read_active_plugin_rulesets() {
+            Ok(entries) => entries,
+            Err(error) => {
+                record_ruleset_compile_failure(sink, error.code(), error.public_message());
+                self.rulesets = Arc::new(CompiledRegistry::empty());
+                self.refresh_open_vault_index_if_rulesets_changed(
+                    previous.as_ref(),
+                    open_vault,
+                    sink,
+                );
+                return;
+            }
+        };
+
+        match compile_active_ruleset_entries(&active_entries) {
+            Ok(compiled) => {
+                let count = active_entries.len();
+                self.rulesets = Arc::new(compiled);
+                if count > 0 {
+                    sink.record_log_lazy(
+                        LogLevel::Debug,
+                        &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+                        "plugins.rulesets.compiled",
+                        None,
+                        |fields| {
+                            fields.insert("count".to_owned(), count.to_string());
+                        },
+                    );
+                }
+            }
+            Err((error_code, detail)) => {
+                record_ruleset_compile_failure(sink, error_code, &detail);
+                let core_only: Vec<ActivePluginRuleset> = active_entries
+                    .into_iter()
+                    .filter(|entry| entry.origin == PluginOrigin::Core)
+                    .collect();
+                self.rulesets = Arc::new(
+                    compile_active_ruleset_entries(&core_only)
+                        .unwrap_or_else(|_| CompiledRegistry::empty()),
+                );
+            }
+        }
+        self.refresh_open_vault_index_if_rulesets_changed(previous.as_ref(), open_vault, sink);
+    }
+
+    /// Synchronizes [`PluginTrustPolicy`] from effective `device` + `vault_local` `config.nom` policies.
+    pub(crate) fn sync_policy_from_config(&mut self, config: &ConfigService) -> bool {
+        let document = config.document();
+        let allow_external = document
+            .get_module_bool("plugins", "allow_external")
+            .unwrap_or(false);
+        let wasm_enabled = document
+            .get_module_bool("plugins", "wasm_enabled")
+            .unwrap_or(true);
+        let stored_policies = config.read_effective_plugin_policies();
+        let loaded_digests = self.loaded_package_digests();
+
+        let mut disabled = Vec::new();
+        let mut approved_external_wasm = Vec::new();
+        let mut approved_host_permissions: BTreeMap<String, BTreeSet<PluginPermission>> =
+            BTreeMap::new();
+        for (plugin_id, policy) in &stored_policies {
+            if policy.enabled == Some(false) {
+                disabled.push(plugin_id.clone());
+            }
+            if is_stored_wasm_approval_valid(policy, loaded_digests.get(plugin_id)) {
+                approved_external_wasm.push(plugin_id.clone());
+            }
+            if is_stored_host_permissions_approval_valid(policy, loaded_digests.get(plugin_id)) {
+                let parsed: BTreeSet<PluginPermission> = policy
+                    .approved_permissions
+                    .iter()
+                    .filter_map(|token| PluginPermission::from_str_name(token))
+                    .filter(|permission| permission.is_host_privileged())
+                    .collect();
+                if !parsed.is_empty() {
+                    approved_host_permissions.insert(plugin_id.clone(), parsed);
+                }
+            }
+        }
+
+        let previous = self.registry.policy().clone();
+        let policy = self.registry.policy_mut();
+        policy.set_allow_external_plugins(allow_external);
+        policy.set_global_wasm_enabled(wasm_enabled);
+        policy.replace_disabled_plugins(disabled);
+        policy.replace_approved_external_wasm(approved_external_wasm);
+        policy.replace_approved_host_permissions(approved_host_permissions);
+        *self.registry.policy() != previous
+    }
+
+    /// Resolves effective declarative sync rules for a validated relative vault file path.
+    #[must_use]
+    pub(crate) fn sync_rules_for(&self, normalized_path: &str) -> ResolvedSyncRules {
+        self.registry.sync_rules_for(normalized_path)
+    }
+
+    /// Validates a raw `NOM 1.0.0` string read-only against the currently active rulesets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NomBaseError`] when Layer 1 decoding fails.
+    pub(crate) fn validate_nom_against_active_rulesets(
+        &self,
+        raw_nom: &str,
+    ) -> Result<ValidationReport, NomBaseError> {
+        Self::validate_nom_with_registry(raw_nom, &self.rulesets)
+    }
+
+    /// Captures active plugin ruleset descriptors to detect whether a policy toggle affects active rulesets.
+    fn active_ruleset_signatures(&self) -> Vec<ActiveRulesetSignature> {
+        self.registry
+            .list_plugins()
+            .into_iter()
+            .filter(|descriptor| descriptor.active && !descriptor.rulesets.is_empty())
+            .map(|descriptor| ActiveRulesetSignature {
+                package_sha256: descriptor.package_sha256,
+                plugin_id: descriptor.id,
+                rulesets: descriptor.rulesets,
+            })
+            .collect()
+    }
+
+    /// Collects SHA-256 package digests of all currently loaded plugins keyed by plugin ID.
+    fn loaded_package_digests(&self) -> BTreeMap<String, String> {
+        self.registry
+            .list_plugins()
+            .into_iter()
+            .filter_map(|descriptor| {
+                descriptor
+                    .package_sha256
+                    .map(|digest| (descriptor.id, digest))
+            })
+            .collect()
+    }
+
+    /// Persists the active [`PluginTrustPolicy`] into `config.nom`.
+    fn persist_policy_to_config(
+        &self,
+        config: &mut ConfigService,
+        pin_update: PolicyPinUpdate<'_>,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<(), CoreError> {
+        let policy = self.registry.policy();
+        let allow_external = policy.allow_external_plugins();
+        let wasm_enabled = policy.global_wasm_enabled();
+        let disabled_ids = policy.disabled_plugin_ids();
+        let approved_ids = policy.approved_external_wasm_ids();
+        let approved_host_map = policy.approved_host_permissions_map().clone();
+
+        let existing_policies = config.read_stored_plugin_policies();
+        let loaded_digests = self.loaded_package_digests();
+        let next_policies = build_stored_plugin_policies(
+            &disabled_ids,
+            &approved_ids,
+            &approved_host_map,
+            &existing_policies,
+            &loaded_digests,
+            pin_update,
+        );
+        config.persist_plugin_policies(allow_external, wasm_enabled, &next_policies, sink)
+    }
+
+    /// Re-indexes an open vault in place when active rulesets changed, logging index failures.
+    fn refresh_open_vault_index_if_rulesets_changed(
+        &self,
+        previous: &CompiledRegistry,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) {
+        if *previous == *self.rulesets {
+            return;
+        }
+        let Some(vault) = open_vault else {
+            return;
+        };
+        let (files, index) = vault.parts_mut();
+        if let Err(error) =
+            index.rebuild_from_vault_directory(files.root_directory(), self.rulesets.as_ref())
+        {
+            sink.record_log_lazy(
+                LogLevel::Error,
+                &LogSource::CoreSubsystem(LogSubsystem::Index),
+                "index.ruleset_refresh_failed",
+                Some(error.public_message()),
+                |fields| {
+                    fields.insert("error_code".to_owned(), error.code().to_owned());
+                },
+            );
+        }
+    }
+}
+
+/// Records Core plugin verification summary and rejection diagnostics with zero allocs when disabled.
+fn record_core_verification_logs(sink: &mut EventLogSink<'_>, report: &CorePluginLoadReport) {
+    let source = LogSource::CoreSubsystem(LogSubsystem::Plugin);
+    let mut recorded_any = false;
+    {
+        let logger = sink.logger_mut();
+        if logger.should_record(LogLevel::Info, &source) {
+            let mut loaded_fields = BTreeMap::new();
+            loaded_fields.insert("count".to_owned(), report.loaded_ids.len().to_string());
+            loaded_fields.insert("plugins".to_owned(), report.loaded_ids.join(","));
+            recorded_any |= logger.record(
+                LogLevel::Info,
+                &source,
+                "plugins.core.verified",
+                &loaded_fields,
+                None,
+            );
+        }
+        if logger.should_record(LogLevel::Error, &source) {
+            for rejected in &report.rejected {
+                let mut rejected_fields = BTreeMap::new();
+                rejected_fields.insert("plugin_id".to_owned(), rejected.plugin_id.clone());
+                rejected_fields.insert("reason".to_owned(), rejected.reason_code.to_owned());
+                recorded_any |= logger.record(
+                    LogLevel::Error,
+                    &source,
+                    "plugins.core.rejected",
+                    &rejected_fields,
+                    Some(&rejected.detail),
+                );
+            }
+        }
+    }
+    sink.emit_log_update_if_recorded(recorded_any);
+}
+
+/// Records a structured diagnostic entry for a plugin policy or enablement change.
+fn record_plugin_policy_log(
+    sink: &mut EventLogSink<'_>,
+    event: &str,
+    plugin_id: Option<&str>,
+    enabled: bool,
+) {
+    sink.record_log_lazy(
+        LogLevel::Info,
+        &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+        event,
+        None,
+        |fields| {
+            if let Some(id) = plugin_id {
+                fields.insert("plugin_id".to_owned(), id.to_owned());
+            }
+            fields.insert("enabled".to_owned(), enabled.to_string());
+        },
+    );
+}
+
+/// Records a structured diagnostic error when active plugin ruleset compilation fails.
+fn record_ruleset_compile_failure(sink: &mut EventLogSink<'_>, error_code: &str, detail: &str) {
+    sink.record_log_lazy(
+        LogLevel::Error,
+        &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+        "plugins.rulesets.compile_failed",
+        Some(detail),
+        |fields| {
+            fields.insert("error_code".to_owned(), error_code.to_owned());
+        },
+    );
+}

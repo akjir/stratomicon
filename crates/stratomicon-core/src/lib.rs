@@ -34,8 +34,10 @@ mod error;
 mod events;
 mod fs_util;
 mod logging;
+mod mutation;
 mod nom;
 mod runtime;
+mod services;
 mod storage;
 mod workspace_state;
 
@@ -69,9 +71,6 @@ pub use stratomicon_ruleset::{
     RULESET_SPEC_VERSION,
 };
 
-pub use crate::api::files::ResolvedVaultFileHandle;
-pub use crate::api::plugin_wasm::PreparedCorePluginCommand;
-pub use crate::api::vault::MemoryTrimReport;
 pub use crate::api::{CoreApi, RuntimeStatus};
 pub use crate::config::{
     config_value_to_json, json_to_config_value, ConfigDocument, ConfigScope, ConfigSnapshot,
@@ -96,6 +95,7 @@ pub use crate::nom::{
     DEFAULT_TOMBSTONE_RETENTION_DAYS, MAX_TOMBSTONE_RETENTION_DAYS,
 };
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};
+pub use crate::services::{MemoryTrimReport, PreparedCorePluginCommand, ResolvedVaultFileHandle};
 pub use crate::storage::files::{
     DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
     OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,

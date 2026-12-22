@@ -57,16 +57,18 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `validator/{mod,context,fields,tree}.rs`: Read-only Layer 2 validator, inline counters, field/slot validation, block-tree traversal.
 
 ### `crates/stratomicon-core/src/` (Rank 2, passive entity-blind core behind `CoreApi`)
-- `lib.rs`, `fs_util.rs`, `events.rs`, `runtime.rs`, `error.rs`: Public `CoreApi` facade, leaf atomic/bounded file I/O, reactive `EventBus`, single-vault session state, `CoreError`.
-- `api/{mod,vault,entities,files,file_handlers,config,plugins,plugin_helpers,plugin_wasm,ruleset,logging,events,workspace_state}.rs`: `CoreApi` domain facades.
+- `lib.rs`, `fs_util.rs`, `events.rs`, `runtime.rs`, `error.rs`: Public `CoreApi` facade exports, leaf atomic/bounded file I/O (`FileStatSignature`), reactive `EventBus` (with monotonic `content_revision`), single-vault session state (`CoreSession`), `CoreError`.
+- `api/{mod,vault,entities,files,file_handlers,config,plugins,plugin_wasm,ruleset,logging,events,workspace_state}.rs`: Thin public `CoreApi` domain facades delegating exclusively to internal services and `MutationCoordinator`.
+- `mutation/{mod,types,helpers,coordinator,entity_ops,file_ops,reconcile}.rs`: Single authoritative vault write pipeline (`MutationCoordinator`: Stage 1 Prepare/Validate -> Stage 2 `RevisionGuard` hook -> Stage 3 `FileStore` persist -> Stage 4 `IndexService` update + `IndexHealthObserver` hook -> Stage 5 `EventBus`/`LogStore` publish) for structured `.nom`, raw `.nom`, raw text, file/folder path ops, and external reconciliation.
+- `services/{mod,telemetry,logging,config,workspace,plugin_helpers,plugin,plugin_wasm,query,document,vault_session}.rs`: Acyclic internal domain services (`VaultSession`, `DocumentService`, `QueryService`, `PluginService`, `ConfigService`, `WorkspaceService`, `LogService`, `EventLogSink`).
 - `config/{mod,types,validation,raw_validation,codec,mutate,builders,legacy_migration,legacy_codec,store}.rs`: `STRAT-CONFIG` model, validators, lossless codec, AST mutators/builders, pre-1.0 migration, `ConfigStore`.
 - `logging/{mod,types,sanitize,store,files}.rs`: Log types/rate-limiter, `O(N)` redactor/formatter, `LogStore` + `LogFilterGate`, daily file retention I/O.
 - `nom/{mod,model,inline,diagnostic,sync}.rs`: Entity-blind Layer 1 contracts, `NOM-ADDR-001` link parser, diagnostics, `NOM Sync 1.0.0` writer.
-- `storage/files/{mod,types,ops,folders}.rs`: Contained vault file/folder operations and ETag/Range handles.
-- `storage/index/{mod,schema,fingerprint,extract,sync,query}.rs`: Chunked `rayon` `SQLite` v5 `FTS5` trigram cache, ruleset fingerprinting, incremental sync, queries.
-- `storage/vault/{mod,helpers,service,entities,folders,registry}.rs`: `VaultService`, entity/folder storage, Base62 vault registry.
+- `storage/files/{mod,types,ops,folders,file_store}.rs`: Encapsulated `FileStore` physical vault I/O boundary (prefix-guarded atomic writes, read-only Stage 1 preconditions, folder ops, ETag/Range handles).
+- `storage/index/{mod,store,schema,fingerprint,extract,sync,query,rebuild,service}.rs`: Encapsulated `IndexService` separating read queries from write/rebuild/trim mutations over chunked `rayon` `SQLite` v5 `FTS5` trigram cache (`VaultIndex`).
+- `storage/vault/{mod,open_vault,registry}.rs`: Active `OpenVault` pairing (`FileStore` + `IndexService`), `VaultSnapshot`, and Base62 vault registry.
 - `workspace_state/{mod,types,store}.rs`: Schema-v1 validation and atomic per-vault `workspace_state.json` store.
-- `tests/{common/mod,api_vault,api_entities,api_files,api_plugins,api_config_logs,api_workspace_state,entity_conformance,ruleset_conformance,state_events}.rs`: Core integration and conformance suites.
+- `tests/{common/mod,api_vault,api_entities,api_files,api_plugins,api_config_logs,api_workspace_state,entity_conformance,mutation_pipeline,ruleset_conformance,state_events}.rs`: Core integration, mutation-pipeline, and conformance suites.
 
 ### `crates/stratomicon-protocol/src/` (Rank 3, entity-blind wire DTOs & `CoreBridge`)
 - `lib.rs`, `config.rs`, `nom_ast.rs`, `entities.rs`, `events.rs`, `files.rs`, `logging.rs`, `plugins.rs`, `ruleset_schema.rs`, `ruleset_validation.rs`, `vault.rs`, `workspace_state.rs`: Shared wire DTOs and `ErrorEnvelopeDto`.

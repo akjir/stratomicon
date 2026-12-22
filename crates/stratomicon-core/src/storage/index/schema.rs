@@ -4,13 +4,13 @@
 //! Universal `SQLite` v5 index schema (`FTS5` trigram search), DDL, filter/record types,
 //! and `.nom` directory discovery helpers.
 
-use std::fs::{self, DirEntry, Metadata};
+use std::fs::{self, DirEntry};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, Statement, Transaction};
 
 use crate::error::CoreError;
+use crate::fs_util::FileStatSignature;
 use crate::nom::EntityLink;
 use crate::runtime::{strip_nom_extension, RelativeNomPath};
 
@@ -215,40 +215,6 @@ pub(crate) struct EntityPathMetadata {
     pub(crate) id: String,
     /// Normalized relative `.nom` file path inside the vault.
     pub(crate) relative_path: String,
-}
-
-/// Compact filesystem change-detection signature `(mtime_ns, size_bytes)` stored per indexed entity.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct FileStatSignature {
-    /// Last modification time in nanoseconds since the Unix epoch (`0` when unavailable).
-    pub(crate) mtime_ns: i64,
-    /// File length in bytes on disk (`0` when unavailable).
-    pub(crate) size_bytes: i64,
-}
-
-impl FileStatSignature {
-    /// Extracts a [`FileStatSignature`] from already-read filesystem [`Metadata`].
-    #[must_use]
-    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
-        let mtime_ns = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
-            .unwrap_or(0);
-        let size_bytes = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
-        Self {
-            mtime_ns,
-            size_bytes,
-        }
-    }
-
-    /// Reads a [`FileStatSignature`] from `path` via `symlink_metadata`, defaulting to zero on failure.
-    #[must_use]
-    pub(crate) fn from_path(path: &Path) -> Self {
-        fs::symlink_metadata(path)
-            .map_or_else(|_| Self::default(), |meta| Self::from_metadata(&meta))
-    }
 }
 
 /// Discovered non-hidden `.nom` file candidate paired with its filesystem stat signature.

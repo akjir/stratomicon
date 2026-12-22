@@ -17,15 +17,14 @@ use stratomicon_ruleset::{
 };
 
 use crate::error::CoreError;
-use crate::fs_util::read_regular_file_bounded_utf8;
+use crate::fs_util::{read_regular_file_bounded_utf8, FileStatSignature};
 use crate::nom::{extract_plain_text_and_links, EntityLink, LinkKind};
 use crate::runtime::RelativeNomPath;
 
 use super::schema::{
-    DiscoveredNomFile, FileStatSignature, PreparedBlockFieldRow, PreparedBlockRow,
-    PreparedEntityFieldRow, PreparedEntityRows, MAX_FTS_BODY_BYTES,
-    MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE,
-    MAX_INDEXED_VALUE_BYTES,
+    DiscoveredNomFile, PreparedBlockFieldRow, PreparedBlockRow, PreparedEntityFieldRow,
+    PreparedEntityRows, MAX_FTS_BODY_BYTES, MAX_INDEXED_BLOCK_FIELDS_PER_FILE,
+    MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES,
 };
 
 /// Borrowed schema context active on an entity, block, or sub-block during single-pass extraction.

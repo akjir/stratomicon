@@ -12,21 +12,15 @@ use stratomicon_library::{
     extract_relative_file_name, extract_relative_parent_folder, mime_type_for_path,
     system_time_to_unix_ms,
 };
-use stratomicon_plugin::{
-    has_nom_extension, ResolvedSyncRules, MAX_RAW_TEXT_FILE_BYTES, TEXT_SNIFF_BYTES,
-};
+use stratomicon_plugin::{has_nom_extension, MAX_RAW_TEXT_FILE_BYTES, TEXT_SNIFF_BYTES};
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    read_regular_file_bounded_bytes, read_regular_file_bounded_utf8, write_bytes_atomically,
-    write_utf8_atomically,
+    read_regular_file_bounded_bytes, read_regular_file_bounded_utf8, write_utf8_atomically,
 };
 use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
 
-use super::types::{
-    MovedVaultFile, RawTextFileDetail, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
-    MAX_VAULT_LISTED_FILES,
-};
+use super::types::{VaultFileEntry, MAX_VAULT_LISTED_FILES};
 
 /// Builds a populated [`VaultFileEntry`] from on-disk metadata and optional indexed `.nom` details.
 ///
@@ -46,40 +40,6 @@ pub(crate) fn build_vault_file_entry(
         entity_id,
         entity_directive,
     ))
-}
-
-/// Copies a non-`.nom` regular file strictly inside `vault_root` without overwriting existing targets.
-///
-/// # Errors
-///
-/// Returns [`CoreError`] when either path targets `.nom`, source is missing or symlinked, target
-/// exists or escapes containment, size exceeds [`MAX_VAULT_BINARY_BYTES`], or disk I/O fails.
-pub(crate) fn copy_non_nom_vault_file(
-    canonical_root: &Path,
-    vault_root: &Path,
-    source: &RelativeVaultPath,
-    target: &RelativeVaultPath,
-) -> Result<VaultFileEntry, CoreError> {
-    if has_nom_extension(source.as_str()) || has_nom_extension(target.as_str()) {
-        return Err(CoreError::InvalidRelativeVaultPath);
-    }
-    if source == target {
-        return Err(CoreError::TargetPathExists);
-    }
-    let source_absolute =
-        resolve_contained_vault_file_with_root(canonical_root, vault_root, source)?;
-    let target_absolute =
-        ensure_safe_create_target_with_root(canonical_root, vault_root, target.as_str())?;
-    let bytes = read_bounded_bytes(&source_absolute, MAX_VAULT_BINARY_BYTES)?;
-    write_bytes_atomically(
-        &target_absolute,
-        "stratomicon-copy",
-        ".tmp",
-        &bytes,
-        false,
-        CoreError::InvalidRelativeVaultPath,
-    )?;
-    build_vault_file_entry(&target_absolute, target.as_str(), None, None)
 }
 
 /// Deletes a non-`.nom` or unindexed regular file strictly contained inside `vault_root`.
@@ -260,42 +220,6 @@ pub(crate) fn extract_folder_path(relative_path: &str) -> String {
     extract_relative_parent_folder(relative_path).to_owned()
 }
 
-/// Moves or renames a non-`.nom` regular file strictly inside `vault_root`.
-///
-/// # Errors
-///
-/// Returns [`CoreError`] when either path targets `.nom`, the source is missing or symlinked,
-/// the target already exists or escapes containment, or the rename fails.
-pub(crate) fn move_non_nom_vault_file(
-    canonical_root: &Path,
-    vault_root: &Path,
-    source: &RelativeVaultPath,
-    target: &RelativeVaultPath,
-) -> Result<MovedVaultFile, CoreError> {
-    if has_nom_extension(source.as_str()) || has_nom_extension(target.as_str()) {
-        return Err(CoreError::InvalidRelativeVaultPath);
-    }
-    move_vault_file_unchecked_kind(canonical_root, vault_root, source, target, false)
-}
-
-/// Moves or renames an unindexed invalid `.nom` file strictly inside `vault_root`.
-///
-/// # Errors
-///
-/// Returns [`CoreError`] when either path is non-`.nom`, the source is missing or symlinked,
-/// the target already exists or escapes containment, or the rename fails.
-pub(crate) fn move_unindexed_nom_vault_file(
-    canonical_root: &Path,
-    vault_root: &Path,
-    source: &RelativeVaultPath,
-    target: &RelativeVaultPath,
-) -> Result<MovedVaultFile, CoreError> {
-    if !has_nom_extension(source.as_str()) || !has_nom_extension(target.as_str()) {
-        return Err(CoreError::InvalidRelativeNomPath);
-    }
-    move_vault_file_unchecked_kind(canonical_root, vault_root, source, target, true)
-}
-
 /// Reads at most `max_bytes` from an already-validated regular non-symlink file path on disk.
 ///
 /// # Errors
@@ -379,47 +303,6 @@ pub(crate) fn resolve_contained_vault_file_with_root(
     Ok(canonical_target)
 }
 
-/// Validates and atomically writes an unmodified raw UTF-8 text file inside `vault_root`.
-///
-/// # Errors
-///
-/// Returns [`CoreError`] when the path targets `.nom`, violates bounds or containment, or I/O fails.
-pub(crate) fn save_raw_text_in_vault(
-    canonical_root: &Path,
-    vault_root: &Path,
-    raw_relative_path: &str,
-    content: &str,
-    sync_rules: ResolvedSyncRules,
-) -> Result<RawTextFileDetail, CoreError> {
-    let relative_path = RelativeVaultPath::parse(raw_relative_path)?;
-    if has_nom_extension(relative_path.as_str()) {
-        return Err(CoreError::InvalidRawTextPath);
-    }
-
-    let max_bytes = usize::try_from(MAX_RAW_TEXT_FILE_BYTES).unwrap_or(2 * 1024 * 1024);
-    if content.len() > max_bytes {
-        return Err(CoreError::RawTextFileTooLarge {
-            length: content.len(),
-            max_length: max_bytes,
-        });
-    }
-    if content.as_bytes().contains(&0) {
-        return Err(CoreError::RawTextInvalidContent);
-    }
-
-    let target_path =
-        resolve_contained_vault_file_with_root(canonical_root, vault_root, &relative_path)?;
-    write_raw_text_atomically(&target_path, content)?;
-
-    Ok(RawTextFileDetail {
-        content: content.to_owned(),
-        file_name: extract_file_name(relative_path.as_str()),
-        relative_path: relative_path.as_str().to_owned(),
-        size_bytes: u64::try_from(content.len()).unwrap_or(u64::MAX),
-        sync_rules,
-    })
-}
-
 /// Builds a [`VaultFileEntry`] directly from an already-read [`Metadata`] without an extra syscall.
 fn build_vault_file_entry_from_metadata(
     metadata: &Metadata,
@@ -487,50 +370,6 @@ fn handle_discovered_entry(
         )?;
     }
     Ok(())
-}
-
-/// Moves a validated vault file whose `.nom` kind was already verified by the caller.
-fn move_vault_file_unchecked_kind(
-    canonical_root: &Path,
-    vault_root: &Path,
-    source: &RelativeVaultPath,
-    target: &RelativeVaultPath,
-    is_nom: bool,
-) -> Result<MovedVaultFile, CoreError> {
-    let source_absolute =
-        resolve_contained_vault_file_with_root(canonical_root, vault_root, source)?;
-    if source == target {
-        let size_bytes = fs::symlink_metadata(&source_absolute)?.len();
-        return Ok(MovedVaultFile {
-            entity: None,
-            entity_id: None,
-            file_name: extract_file_name(target.as_str()),
-            is_nom,
-            new_relative_path: target.as_str().to_owned(),
-            old_relative_path: source.as_str().to_owned(),
-            size_bytes,
-        });
-    }
-
-    let target_absolute = ensure_safe_move_target_with_root(
-        canonical_root,
-        vault_root,
-        &source_absolute,
-        source.as_str(),
-        target.as_str(),
-    )?;
-    fs::rename(&source_absolute, &target_absolute)?;
-    let size_bytes = fs::symlink_metadata(&target_absolute)?.len();
-
-    Ok(MovedVaultFile {
-        entity: None,
-        entity_id: None,
-        file_name: extract_file_name(target.as_str()),
-        is_nom,
-        new_relative_path: target.as_str().to_owned(),
-        old_relative_path: source.as_str().to_owned(),
-        size_bytes,
-    })
 }
 
 /// Records one discovered regular vault file while enforcing [`MAX_VAULT_LISTED_FILES`] and reusing `DirEntry::metadata`.
@@ -623,8 +462,107 @@ fn scan_dir_for_entries(
     Ok(())
 }
 
+/// Verifies every existing ancestor directory of `target_relative` inside `vault_root` is a
+/// non-symlinked directory canonically contained inside `canonical_root` without creating any
+/// missing subdirectories on disk.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidRelativeVaultPath`] on symlink/non-directory ancestor or containment
+/// escape, or [`CoreError::Io`] on filesystem metadata failure.
+pub(crate) fn verify_contained_target_parent_readonly(
+    canonical_root: &Path,
+    vault_root: &Path,
+    target_relative: &str,
+) -> Result<(), CoreError> {
+    let parent_relative = extract_relative_parent_folder(target_relative);
+    if parent_relative.is_empty() {
+        return Ok(());
+    }
+
+    let mut current = vault_root.to_path_buf();
+    let mut deepest_existing: Option<PathBuf> = None;
+    for segment in parent_relative.split('/') {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                deepest_existing = Some(current.clone());
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+    }
+
+    if let Some(existing_parent) = deepest_existing {
+        let canonical_parent = fs::canonicalize(&existing_parent)?;
+        if !canonical_parent.starts_with(canonical_root) || !canonical_parent.is_dir() {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+    }
+    Ok(())
+}
+
+/// Validates a non-existent contained file creation destination inside `vault_root` without
+/// creating missing parent directories on disk.
+///
+/// # Errors
+///
+/// Returns [`CoreError::TargetPathExists`] when the target already exists or
+/// [`CoreError::InvalidRelativeVaultPath`] on symlink/non-directory ancestor or containment escape.
+pub(crate) fn verify_create_target_without_mkdir(
+    canonical_root: &Path,
+    vault_root: &Path,
+    target_relative: &str,
+) -> Result<(), CoreError> {
+    verify_contained_target_parent_readonly(canonical_root, vault_root, target_relative)?;
+    let target_absolute = vault_root.join(target_relative);
+    if fs::symlink_metadata(&target_absolute).is_ok() {
+        return Err(CoreError::TargetPathExists);
+    }
+    Ok(())
+}
+
+/// Validates a contained move destination path inside `vault_root` without creating missing parent
+/// directories on disk.
+///
+/// # Errors
+///
+/// Returns [`CoreError::TargetPathExists`] if the destination already exists (other than a
+/// case-only rename of the same canonical file), [`CoreError::InvalidRelativeVaultPath`] on
+/// symlink escape, or [`CoreError::Io`] on OS errors.
+pub(crate) fn verify_move_target_without_mkdir(
+    canonical_root: &Path,
+    vault_root: &Path,
+    source_absolute: &Path,
+    source_relative: &str,
+    target_relative: &str,
+) -> Result<(), CoreError> {
+    verify_contained_target_parent_readonly(canonical_root, vault_root, target_relative)?;
+    let target_absolute = vault_root.join(target_relative);
+
+    if let Ok(target_metadata) = fs::symlink_metadata(&target_absolute) {
+        if target_metadata.file_type().is_symlink() {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        let is_case_only_same_file = source_relative != target_relative
+            && source_relative.eq_ignore_ascii_case(target_relative)
+            && fs::canonicalize(&target_absolute).ok() == Some(source_absolute.to_path_buf());
+        if !is_case_only_same_file {
+            return Err(CoreError::TargetPathExists);
+        }
+    }
+
+    Ok(())
+}
+
 /// Writes UTF-8 content to `target_path` via a sibling temporary file and atomic rename.
-fn write_raw_text_atomically(target_path: &Path, content: &str) -> Result<(), CoreError> {
+pub(crate) fn write_raw_text_atomically(
+    target_path: &Path,
+    content: &str,
+) -> Result<(), CoreError> {
     write_utf8_atomically(
         target_path,
         "stratomicon-raw-tmp",

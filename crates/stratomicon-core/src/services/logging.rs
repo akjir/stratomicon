@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Internal diagnostic logging service ([`LogService`]) managing [`LogStore`], daily log
+//! directory configuration, plugin log mediation, and [`CoreEvent::LogsUpdated`] emission.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use stratomicon_plugin::{PluginError, PluginPermission, PluginRegistry};
+
+use crate::config::ConfigDocument;
+use crate::error::CoreError;
+use crate::events::{CoreEvent, EventBus, MutationSource};
+use crate::logging::{LogFilterGate, LogLevel, LogSnapshot, LogSource, LogStore, LogSubsystem};
+
+use super::telemetry::EventLogSink;
+
+/// Subdirectory name storing daily diagnostic log files alongside `config.nom`.
+const LOGS_SUBDIRECTORY: &str = "logs";
+
+/// Scoped event-bus context stamped on diagnostic log notifications.
+pub(crate) struct LogEventContext<'a> {
+    pub(crate) events: &'a mut EventBus,
+    pub(crate) source: MutationSource,
+    pub(crate) vault_epoch: u64,
+}
+
+/// Encapsulates diagnostic logging state, filter synchronization, and plugin log authorization.
+pub(crate) struct LogService {
+    has_explicit_log_directory: bool,
+    store: LogStore,
+}
+
+impl LogService {
+    /// Creates an isolated logging service with default disabled filters and no explicit directory.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            has_explicit_log_directory: false,
+            store: LogStore::new(),
+        }
+    }
+
+    /// Clears buffered diagnostic logs and deletes daily log files, emitting [`CoreEvent::LogsCleared`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when reinitializing the active log file fails.
+    pub(crate) fn clear_logs(
+        &mut self,
+        context: &mut LogEventContext<'_>,
+    ) -> Result<LogSnapshot, CoreError> {
+        let snapshot = self.store.clear()?;
+        context
+            .events
+            .emit_and_notify(context.vault_epoch, context.source, CoreEvent::LogsCleared);
+        Ok(snapshot)
+    }
+
+    /// Configures a default `<parent>/logs` directory when no explicit directory was configured.
+    pub(crate) fn configure_default_directory_under(&mut self, parent: &Path) {
+        if !self.has_explicit_log_directory {
+            self.store
+                .configure_directory(&parent.join(LOGS_SUBDIRECTORY));
+        }
+    }
+
+    /// Configures an explicit local directory for daily diagnostic log files.
+    pub(crate) fn configure_log_directory(&mut self, directory: &Path) {
+        self.has_explicit_log_directory = true;
+        self.store.configure_directory(directory);
+    }
+
+    /// Returns a cloned lock-free [`LogFilterGate`] tracking active diagnostic filter thresholds.
+    #[must_use]
+    pub(crate) fn filter_gate(&self) -> LogFilterGate {
+        self.store.filter_gate()
+    }
+
+    /// Records a structured host or core subsystem diagnostic event.
+    pub(crate) fn log_event(
+        &mut self,
+        context: &mut LogEventContext<'_>,
+        level: LogLevel,
+        subsystem: LogSubsystem,
+        event: &str,
+        fields: &BTreeMap<String, String>,
+        message: Option<&str>,
+    ) -> bool {
+        let recorded = self.store.record(
+            level,
+            &LogSource::CoreSubsystem(subsystem),
+            event,
+            fields,
+            message,
+        );
+        let mut sink = EventLogSink::new(
+            context.events,
+            &mut self.store,
+            context.vault_epoch,
+            context.source,
+        );
+        sink.emit_log_update_if_recorded(recorded);
+        recorded
+    }
+
+    /// Records a structured host or core subsystem diagnostic event lazily with zero allocations
+    /// when disabled or filtered out.
+    pub(crate) fn log_event_lazy<F>(
+        &mut self,
+        context: &mut LogEventContext<'_>,
+        level: LogLevel,
+        subsystem: LogSubsystem,
+        event: &str,
+        message: Option<&str>,
+        build_fields: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut BTreeMap<String, String>),
+    {
+        let mut sink = EventLogSink::new(
+            context.events,
+            &mut self.store,
+            context.vault_epoch,
+            context.source,
+        );
+        sink.record_log_lazy(
+            level,
+            &LogSource::CoreSubsystem(subsystem),
+            event,
+            message,
+            build_fields,
+        )
+    }
+
+    /// Clears diagnostic logs on behalf of a verified Core plugin holding `log:manage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when authorization fails or log reinitialization fails.
+    pub(crate) fn plugin_clear_logs(
+        &mut self,
+        plugins: &PluginRegistry,
+        context: &mut LogEventContext<'_>,
+        plugin_id: &str,
+    ) -> Result<LogSnapshot, CoreError> {
+        require_core_log_permission(plugins, plugin_id, PluginPermission::LogManage)?;
+        self.clear_logs(context)
+    }
+
+    /// Reads the diagnostic log snapshot on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when authorization fails.
+    pub(crate) fn plugin_get_logs(
+        &self,
+        plugins: &PluginRegistry,
+        plugin_id: &str,
+    ) -> Result<LogSnapshot, CoreError> {
+        require_core_log_permission(plugins, plugin_id, PluginPermission::LogRead)?;
+        Ok(self.store.snapshot())
+    }
+
+    /// Records a structured diagnostic event emitted by an active plugin under `PLUGIN:<plugin_id>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Plugin`] when `plugin_id` is missing or disabled.
+    pub(crate) fn plugin_log_event(
+        &mut self,
+        plugins: &PluginRegistry,
+        context: &mut LogEventContext<'_>,
+        plugin_id: &str,
+        entry: (LogLevel, &str, &BTreeMap<String, String>, Option<&str>),
+    ) -> Result<bool, CoreError> {
+        let (level, event, fields, message) = entry;
+        if !plugins.contains_plugin(plugin_id) {
+            return Err(CoreError::Plugin(PluginError::PluginNotFound));
+        }
+        if !plugins.is_plugin_active(plugin_id) {
+            return Err(CoreError::Plugin(PluginError::PluginDisabled));
+        }
+        let effective_level = if level == LogLevel::Crash && !plugins.is_core_plugin(plugin_id) {
+            LogLevel::Error
+        } else {
+            level
+        };
+        if !self.store.should_record_plugin(effective_level) {
+            return Ok(false);
+        }
+        let recorded = self.store.record(
+            effective_level,
+            &LogSource::Plugin(plugin_id.to_owned()),
+            event,
+            fields,
+            message,
+        );
+        let mut sink = EventLogSink::new(
+            context.events,
+            &mut self.store,
+            context.vault_epoch,
+            context.source,
+        );
+        sink.emit_log_update_if_recorded(recorded);
+        Ok(recorded)
+    }
+
+    /// Registers a sensitive secret value to redact from all future diagnostic log lines.
+    pub(crate) fn register_secret(&mut self, secret: &str) {
+        self.store.register_secret(secret);
+    }
+
+    /// Updates the active vault context label attached to daily log filenames.
+    pub(crate) fn set_vault_context(&mut self, vault_path: Option<&str>) {
+        self.store.set_vault_context(vault_path);
+    }
+
+    /// Returns the current diagnostic log snapshot, metadata, and buffered entries.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> LogSnapshot {
+        self.store.snapshot()
+    }
+
+    /// Borrows the underlying [`LogStore`] mutably for [`EventLogSink`] construction.
+    #[must_use]
+    pub(crate) fn store_mut(&mut self) -> &mut LogStore {
+        &mut self.store
+    }
+
+    /// Synchronizes [`LogStore`] settings from `section "logging"` in `document`.
+    pub(crate) fn sync_from_config(&mut self, document: &ConfigDocument) {
+        let enabled = document
+            .get_module_bool("logging", "enabled")
+            .unwrap_or(false);
+        let include_plugins = document
+            .get_module_bool("logging", "include_plugins")
+            .unwrap_or(true);
+        let level = document
+            .get_module_str("logging", "level")
+            .and_then(LogLevel::from_str_name)
+            .unwrap_or(LogLevel::Info);
+        self.store
+            .configure_from_settings(enabled, level, include_plugins);
+    }
+}
+
+/// Enforces that `plugin_id` is a verified Core plugin holding `permission`.
+fn require_core_log_permission(
+    plugins: &PluginRegistry,
+    plugin_id: &str,
+    permission: PluginPermission,
+) -> Result<(), CoreError> {
+    plugins.require_permission(plugin_id, permission)?;
+    if !plugins.is_core_plugin(plugin_id) {
+        return Err(CoreError::Plugin(PluginError::OriginMismatch));
+    }
+    Ok(())
+}

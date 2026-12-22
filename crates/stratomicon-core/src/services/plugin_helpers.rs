@@ -63,9 +63,6 @@ pub(super) fn build_plugin_config_payload(
 
 /// Merges disabled plugin flags with existing stored pins, updating hash-pinned WASM or host
 /// permission approvals strictly for the target plugin specified by `pin_update`.
-///
-/// Unrelated toggles preserve stale or unloaded plugin SHA-256 pins verbatim so a tampered plugin
-/// is never silently re-approved without explicit user confirmation.
 #[must_use]
 pub(super) fn build_stored_plugin_policies(
     disabled_ids: &[String],
@@ -175,8 +172,8 @@ pub(super) fn compile_active_ruleset_entries(
     compile_rulesets(&compiler_inputs).map_err(|error| ("ruleset_compile_error", error.to_string()))
 }
 
-/// Returns true strictly when stored desktop host permissions carry a SHA-256 pin that matches
-/// the currently loaded plugin package SHA-256 digest in constant time.
+/// Returns true strictly when stored desktop host permissions carry a SHA-256 pin matching
+/// the currently loaded plugin package digest in constant time.
 #[must_use]
 pub(super) fn is_stored_host_permissions_approval_valid(
     policy: &StoredPluginPolicy,
@@ -193,8 +190,8 @@ pub(super) fn is_stored_host_permissions_approval_valid(
     }
 }
 
-/// Returns true strictly when a stored `wasm_approved` policy carries a SHA-256 pin that matches
-/// the currently loaded plugin package SHA-256 digest in constant time.
+/// Returns true strictly when a stored `wasm_approved` policy carries a SHA-256 pin matching
+/// the currently loaded plugin package digest in constant time.
 #[must_use]
 pub(super) fn is_stored_wasm_approval_valid(
     policy: &StoredPluginPolicy,
@@ -240,8 +237,6 @@ pub(super) fn parse_wasm_config_mutation(
 }
 
 /// Parses and records one guest-emitted JSON log object under `source` when accepted by filters.
-///
-/// Downgrades `LogLevel::Crash` emitted by external plugins to `LogLevel::Error`.
 pub(super) fn record_single_wasm_log_entry(
     logger: &mut LogStore,
     source: &LogSource,

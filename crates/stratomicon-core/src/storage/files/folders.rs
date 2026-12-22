@@ -13,7 +13,7 @@ use stratomicon_library::extract_relative_file_name;
 use crate::error::CoreError;
 use crate::runtime::RelativeFolderPath;
 
-use super::ops::ensure_contained_target_parent;
+use super::ops::{ensure_contained_target_parent, verify_contained_target_parent_readonly};
 use super::types::ResolvedFolderRename;
 
 /// Deletes a contained non-symlink vault folder (`recursive = false` rejects non-empty folders).
@@ -178,6 +178,87 @@ pub(crate) fn rename_directory_on_disk(
         return Err(map_folder_rename_io_error(error, target_absolute));
     }
     Ok(())
+}
+
+/// Validates folder deletion preconditions without modifying disk (`recursive = false` rejects non-empty folders).
+///
+/// # Errors
+///
+/// Returns [`CoreError::FolderNotFound`], [`CoreError::FolderNotEmpty`],
+/// [`CoreError::InvalidRelativeFolderPath`], or [`CoreError::Io`].
+pub(crate) fn verify_delete_folder_preconditions(
+    canonical_root: &Path,
+    vault_root: &Path,
+    folder_path: &RelativeFolderPath,
+    recursive: bool,
+) -> Result<(), CoreError> {
+    let (source_absolute, _) =
+        resolve_contained_vault_folder(canonical_root, vault_root, folder_path)?;
+    if !recursive && fs::read_dir(&source_absolute)?.next().is_some() {
+        return Err(CoreError::FolderNotEmpty);
+    }
+    Ok(())
+}
+
+/// Validates folder move preconditions without creating missing target parent directories on disk.
+///
+/// # Errors
+///
+/// Returns [`CoreError::FolderMoveIntoSelf`], [`CoreError::FolderNotFound`],
+/// [`CoreError::FolderAlreadyExists`], [`CoreError::TargetPathIsFile`],
+/// [`CoreError::InvalidRelativeFolderPath`], or [`CoreError::Io`].
+pub(crate) fn verify_folder_move_preconditions_without_mkdir(
+    canonical_root: &Path,
+    vault_root: &Path,
+    source_folder: &RelativeFolderPath,
+    target_folder: &RelativeFolderPath,
+) -> Result<(), CoreError> {
+    if target_folder
+        .as_str()
+        .strip_prefix(source_folder.as_str())
+        .is_some_and(|remainder| remainder.starts_with('/'))
+    {
+        return Err(CoreError::FolderMoveIntoSelf);
+    }
+    let (source_absolute, canonical_source) =
+        resolve_contained_vault_folder(canonical_root, vault_root, source_folder)?;
+    if source_folder == target_folder {
+        return Ok(());
+    }
+
+    verify_contained_target_parent_readonly(canonical_root, vault_root, target_folder.as_str())
+        .map_err(|error| match error {
+            CoreError::InvalidRelativeVaultPath => CoreError::InvalidRelativeFolderPath,
+            other => other,
+        })?;
+    let target_absolute = vault_root.join(target_folder.as_str());
+    let Some(target_parent) = target_absolute.parent() else {
+        return Err(CoreError::InvalidRelativeFolderPath);
+    };
+    if fs::symlink_metadata(target_parent).is_err() {
+        return Ok(());
+    }
+    let source_name = extract_relative_file_name(source_folder.as_str());
+    let target_name = extract_relative_file_name(target_folder.as_str());
+    let same_parent = source_absolute
+        .parent()
+        .and_then(|parent| fs::canonicalize(parent).ok())
+        == fs::canonicalize(target_parent).ok();
+    if same_parent {
+        let _ = inspect_direct_folder_rename_target(
+            &canonical_source,
+            source_name,
+            target_name,
+            &target_absolute,
+        )?;
+    } else {
+        match fs::symlink_metadata(&target_absolute) {
+            Ok(metadata) => return Err(classify_file_type_conflict(metadata.file_type())),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+    }
+    ensure_no_case_insensitive_sibling_conflict(target_parent, &canonical_source, target_name)
 }
 
 /// Allocates a non-existent hidden temporary sibling path for two-step case-only folder renames.

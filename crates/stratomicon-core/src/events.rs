@@ -329,6 +329,7 @@ impl VaultFileChangeKind {
 
 /// Bounded in-memory event ring buffer and non-blocking synchronous subscriber registry.
 pub(crate) struct EventBus {
+    content_revision: u64,
     history: VecDeque<CoreEventEnvelope>,
     next_seq: u64,
     next_subscriber_id: u64,
@@ -340,11 +341,18 @@ impl EventBus {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
+            content_revision: 0,
             history: VecDeque::with_capacity(MAX_RETAINED_EVENTS),
             next_seq: 1,
             next_subscriber_id: 1,
             subscribers: Vec::new(),
         }
+    }
+
+    /// Returns the monotonic content-mutation revision counter incremented on vault content and plugin changes.
+    #[must_use]
+    pub(crate) const fn content_revision(&self) -> u64 {
+        self.content_revision
     }
 
     /// Returns the sequence number of the most recently committed event (`0` if none emitted yet).
@@ -361,6 +369,9 @@ impl EventBus {
         source: MutationSource,
         event: CoreEvent,
     ) {
+        if advances_content_revision(&event) {
+            self.content_revision = self.content_revision.wrapping_add(1);
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let envelope = CoreEventEnvelope {
@@ -457,6 +468,23 @@ impl Default for EventBus {
 struct EventSubscriber {
     callback: EventCallback,
     id: EventSubscriptionId,
+}
+
+/// Returns true when committing `event` indicates vault content or plugin schema state changed.
+const fn advances_content_revision(event: &CoreEvent) -> bool {
+    matches!(
+        event,
+        CoreEvent::EntityCreated { .. }
+            | CoreEvent::EntityUpdated { .. }
+            | CoreEvent::EntityMoved { .. }
+            | CoreEvent::EntityDeleted { .. }
+            | CoreEvent::FolderCreated { .. }
+            | CoreEvent::FolderRenamed { .. }
+            | CoreEvent::FolderDeleted { .. }
+            | CoreEvent::VaultFileChanged { .. }
+            | CoreEvent::VaultFileMoved { .. }
+            | CoreEvent::PluginsChanged
+    )
 }
 
 #[cfg(test)]

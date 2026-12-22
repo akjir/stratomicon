@@ -1,0 +1,947 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Low-level `SQLite` v5 index connection and transaction layer ([`VaultIndex`]).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use stratomicon_library::nom_base::FileNode;
+use stratomicon_library::rewrite_relative_path_prefix;
+use stratomicon_ruleset::CompiledRegistry;
+
+use crate::error::CoreError;
+use crate::fs_util::FileStatSignature;
+use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
+use crate::runtime::RelativeNomPath;
+
+use super::extract::prepare_entity_rows;
+use super::query::{
+    attach_fields_to_summaries, build_list_entities_query, collect_rows, folder_prefix_bounds,
+    map_backlink_row, map_entity_summary_row, map_outgoing_link_row, query_count,
+    query_directive_counts,
+};
+use super::schema::{
+    wrap_sqlite_error, EntityFilter, EntityPathMetadata, InsertStatements,
+    INDEX_CONNECTION_PRAGMAS_SQL, INDEX_RESET_SQL, INDEX_SCHEMA_SQL, INDEX_SCHEMA_VERSION,
+    MAX_VAULT_FILES,
+};
+use super::sync::{rebuild_connection_from_vault_directory, sync_connection_from_vault_directory};
+
+/// Manages the local disposable `SQLite` cache for a single Stratomicon vault.
+pub struct VaultIndex {
+    connection: Connection,
+    database_path: PathBuf,
+}
+
+impl VaultIndex {
+    /// Opens or initializes the disposable `SQLite` index at `database_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the parent directory or `SQLite` schema cannot be initialized.
+    pub fn open(database_path: PathBuf) -> Result<Self, CoreError> {
+        if let Some(parent_directory) = database_path.parent() {
+            fs::create_dir_all(parent_directory)?;
+        }
+        let connection = Connection::open(&database_path).map_err(wrap_sqlite_error)?;
+        connection
+            .execute_batch(INDEX_CONNECTION_PRAGMAS_SQL)
+            .map_err(wrap_sqlite_error)?;
+        initialize_index_schema(&connection)?;
+        Ok(Self {
+            connection,
+            database_path,
+        })
+    }
+
+    /// Opens an ephemeral in-memory `SQLite` connection used briefly as a swap placeholder when
+    /// atomically replacing an on-disk database file during rebuilds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if `SQLite` cannot initialize an in-memory handle.
+    pub(crate) fn open_in_memory() -> Result<Self, CoreError> {
+        let connection = Connection::open_in_memory().map_err(wrap_sqlite_error)?;
+        initialize_index_schema(&connection)?;
+        Ok(Self {
+            connection,
+            database_path: PathBuf::new(),
+        })
+    }
+
+    /// Applies pre-validated `(entity_id, new_relative_path)` rewrites inside one atomic transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when the `SQLite` transaction fails.
+    pub fn apply_folder_prefix_rename(
+        &mut self,
+        updates: &[(String, RelativeNomPath)],
+    ) -> Result<(), CoreError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
+        {
+            let mut entity_stmt = transaction
+                .prepare("UPDATE entities SET relative_path = ?1, title_plain = ?2 WHERE id = ?3")
+                .map_err(wrap_sqlite_error)?;
+            let mut fts_stmt = transaction
+                .prepare(
+                    "UPDATE entity_search_fts
+                     SET relative_path = ?1, title_plain = ?2
+                     WHERE rowid = (SELECT rowid FROM entities WHERE id = ?3)",
+                )
+                .map_err(wrap_sqlite_error)?;
+            for (entity_id, new_relative_path) in updates {
+                entity_stmt
+                    .execute(params![
+                        new_relative_path.as_str(),
+                        new_relative_path.title(),
+                        entity_id
+                    ])
+                    .map_err(wrap_sqlite_error)?;
+                fts_stmt
+                    .execute(params![
+                        new_relative_path.as_str().to_lowercase(),
+                        new_relative_path.title().to_lowercase(),
+                        entity_id
+                    ])
+                    .map_err(wrap_sqlite_error)?;
+            }
+        }
+        transaction.commit().map_err(wrap_sqlite_error)?;
+        Ok(())
+    }
+
+    /// Returns the filesystem path of the active `SQLite` database file.
+    #[must_use]
+    pub fn database_path(&self) -> &Path {
+        self.database_path.as_path()
+    }
+
+    /// Removes all indexed entities located directly or recursively inside `folder_prefix` using
+    /// an exact B-tree prefix range on `UNIQUE(relative_path)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if `SQLite` fails to delete matching rows.
+    pub fn delete_entities_in_folder(&mut self, folder_prefix: &str) -> Result<usize, CoreError> {
+        let (lower, upper) = folder_prefix_bounds(folder_prefix);
+        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
+        let deleted = {
+            let mut statement = transaction
+                .prepare("DELETE FROM entities WHERE relative_path >= ?1 AND relative_path < ?2")
+                .map_err(wrap_sqlite_error)?;
+            statement
+                .execute(params![lower, upper])
+                .map_err(wrap_sqlite_error)?
+        };
+        transaction.commit().map_err(wrap_sqlite_error)?;
+        Ok(deleted)
+    }
+
+    /// Removes a single entity and its cascaded field, block, and link rows from the index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if `SQLite` fails to delete the rows.
+    pub fn delete_entity(&mut self, entity_id: &str) -> Result<(), CoreError> {
+        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
+        {
+            let mut statement = transaction
+                .prepare("DELETE FROM entities WHERE id = ?1")
+                .map_err(wrap_sqlite_error)?;
+            statement
+                .execute(params![entity_id])
+                .map_err(wrap_sqlite_error)?;
+        }
+        transaction.commit().map_err(wrap_sqlite_error)?;
+        Ok(())
+    }
+
+    /// Looks up the stable entity ID associated with a normalized relative `.nom` path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` lookup fails.
+    pub fn find_entity_id_by_path(&self, relative_path: &str) -> Result<Option<String>, CoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id FROM entities WHERE relative_path = ?1")
+            .map_err(wrap_sqlite_error)?;
+        statement
+            .query_row(params![relative_path], |row| row.get(0))
+            .optional()
+            .map_err(wrap_sqlite_error)
+    }
+
+    /// Looks up the current relative `.nom` path for a stable entity ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` lookup fails.
+    pub fn find_relative_path(
+        &self,
+        entity_id: &str,
+    ) -> Result<Option<RelativeNomPath>, CoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT relative_path FROM entities WHERE id = ?1")
+            .map_err(wrap_sqlite_error)?;
+        let raw_path: Option<String> = statement
+            .query_row(params![entity_id], |row| row.get(0))
+            .optional()
+            .map_err(wrap_sqlite_error)?;
+
+        match raw_path {
+            Some(path_string) => RelativeNomPath::parse(&path_string).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all incoming backlinks targeting `target_entity_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` lookup fails.
+    pub fn get_backlinks(&self, target_entity_id: &str) -> Result<Vec<BacklinkEntry>, CoreError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT
+                    l.source_entity_id,
+                    e.title_plain,
+                    e.relative_path,
+                    l.source_block_path,
+                    l.source_field,
+                    l.link_kind,
+                    l.label
+                 FROM links l
+                 INNER JOIN entities e ON e.id = l.source_entity_id
+                 WHERE l.target_entity_id = ?1
+                 ORDER BY e.title_plain COLLATE NOCASE ASC, l.source_entity_id ASC, l.source_field ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+
+        let rows = statement
+            .query_map(params![target_entity_id], map_backlink_row)
+            .map_err(wrap_sqlite_error)?;
+        collect_rows(rows)
+    }
+
+    /// Lists all outgoing links emitted by `source_entity_id` with live target resolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` lookup fails.
+    pub fn get_outgoing_links(
+        &self,
+        source_entity_id: &str,
+    ) -> Result<Vec<OutgoingLinkEntry>, CoreError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT
+                    l.source_block_path,
+                    l.source_field,
+                    l.link_kind,
+                    l.target_entity_id,
+                    l.target_block_path,
+                    l.label,
+                    e.title_plain,
+                    e.relative_path
+                 FROM links l
+                 LEFT JOIN entities e ON e.id = l.target_entity_id
+                 WHERE l.source_entity_id = ?1
+                 ORDER BY l.rowid ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+
+        let rows = statement
+            .query_map(params![source_entity_id], map_outgoing_link_row)
+            .map_err(wrap_sqlite_error)?;
+        collect_rows(rows)
+    }
+
+    /// Computes aggregate entity, per-directive, block, and link counts from the index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` aggregation fails.
+    pub fn get_stats(&self) -> Result<IndexStats, CoreError> {
+        let entity_count = query_count(&self.connection, "SELECT COUNT(*) FROM entities")?;
+        let block_count = query_count(&self.connection, "SELECT COUNT(*) FROM blocks")?;
+        let link_count = query_count(&self.connection, "SELECT COUNT(*) FROM links")?;
+        let broken_link_count = query_count(
+            &self.connection,
+            "SELECT COUNT(*) FROM links l
+             LEFT JOIN entities e ON e.id = l.target_entity_id
+             WHERE e.id IS NULL",
+        )?;
+        let entity_counts_by_directive = query_directive_counts(&self.connection)?;
+
+        Ok(IndexStats {
+            block_count,
+            broken_link_count,
+            entity_count,
+            entity_counts_by_directive,
+            link_count,
+        })
+    }
+
+    /// Lists all indexed entities up to [`MAX_VAULT_FILES`] for full vault snapshots without
+    /// applying the [`MAX_SEARCH_RESULTS`] search cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    pub fn list_all_entities(&self) -> Result<Vec<EntitySummary>, CoreError> {
+        let limit_i64 = i64::try_from(MAX_VAULT_FILES).unwrap_or(10_000);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, relative_path, directive, title_plain, modified, block_count
+                 FROM entities
+                 ORDER BY title_plain COLLATE NOCASE ASC, relative_path ASC
+                 LIMIT ?1",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query_map(params![limit_i64], map_entity_summary_row)
+            .map_err(wrap_sqlite_error)?;
+        let mut summaries = collect_rows(rows)?;
+        attach_fields_to_summaries(&self.connection, &mut summaries)?;
+        Ok(summaries)
+    }
+
+    /// Lists or searches indexed entities matching `filter` (clamped to [`MAX_SEARCH_RESULTS`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    pub fn list_entities(&self, filter: &EntityFilter) -> Result<Vec<EntitySummary>, CoreError> {
+        let (sql_query, parameters) = build_list_entities_query(filter);
+        let mut statement = self
+            .connection
+            .prepare(&sql_query)
+            .map_err(wrap_sqlite_error)?;
+
+        let rows = statement
+            .query_map(params_from_iter(parameters), map_entity_summary_row)
+            .map_err(wrap_sqlite_error)?;
+        let mut summaries = collect_rows(rows)?;
+        attach_fields_to_summaries(&self.connection, &mut summaries)?;
+        Ok(summaries)
+    }
+
+    /// Lists lightweight `(relative_path, id, directive)` metadata for every indexed `.nom` entity
+    /// with no search limit and zero `entity_fields` lookups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    pub(crate) fn list_entity_path_metadata(&self) -> Result<Vec<EntityPathMetadata>, CoreError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT relative_path, id, directive
+                 FROM entities
+                 ORDER BY relative_path ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(EntityPathMetadata {
+                    directive: row.get(2)?,
+                    id: row.get(1)?,
+                    relative_path: row.get(0)?,
+                })
+            })
+            .map_err(wrap_sqlite_error)?;
+        collect_rows(rows)
+    }
+
+    /// Plans and validates relative-path updates for all indexed `.nom` files nested under `old_folder`
+    /// using an exact B-tree prefix range on `UNIQUE(relative_path)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeNomPath`] if any rewritten path exceeds bounds,
+    /// or [`CoreError::IndexFailure`] when reading indexed paths fails.
+    pub fn plan_folder_prefix_rename(
+        &self,
+        old_folder: &str,
+        new_folder: &str,
+    ) -> Result<Vec<(String, RelativeNomPath)>, CoreError> {
+        let (lower, upper) = folder_prefix_bounds(old_folder);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, relative_path
+                 FROM entities
+                 WHERE relative_path >= ?1 AND relative_path < ?2
+                 ORDER BY relative_path ASC",
+            )
+            .map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query_map(params![lower, upper], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(wrap_sqlite_error)?;
+
+        let existing = collect_rows(rows)?;
+        let mut planned = Vec::with_capacity(existing.len());
+        for (entity_id, relative_path) in existing {
+            let Some(rewritten) =
+                rewrite_relative_path_prefix(&relative_path, old_folder, new_folder)
+            else {
+                continue;
+            };
+            let validated = RelativeNomPath::parse(&rewritten)?;
+            planned.push((entity_id, validated));
+        }
+        Ok(planned)
+    }
+
+    /// Rebuilds the disposable `SQLite` cache completely from all `.nom` files under `vault_root`
+    /// using chunked `rayon` parallel parsing so peak heap usage stays bounded at `O(INDEX_BATCH_SIZE)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when directory scanning or `SQLite` indexing fails.
+    pub fn rebuild_from_vault_directory(
+        &mut self,
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+    ) -> Result<IndexStats, CoreError> {
+        rebuild_connection_from_vault_directory(&mut self.connection, vault_root, registry)?;
+        self.get_stats()
+    }
+
+    /// Incrementally synchronizes the disposable `SQLite` cache against `vault_root` on vault open.
+    ///
+    /// Performs a full chunked parallel rebuild when the database is freshly created/migrated or
+    /// active rulesets changed since the last sync; otherwise parses and upserts only added or
+    /// modified `.nom` files in bounded parallel batches and deletes removed paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when directory scanning or `SQLite` synchronization fails.
+    pub fn sync_from_vault_directory(
+        &mut self,
+        vault_root: &Path,
+        registry: &CompiledRegistry,
+    ) -> Result<IndexStats, CoreError> {
+        sync_connection_from_vault_directory(&mut self.connection, vault_root, registry)?;
+        self.get_stats()
+    }
+
+    /// Releases unused `SQLite` page cache memory and passively checkpoints WAL frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when `SQLite` fails to run memory trim pragmas.
+    pub(crate) fn trim_memory(&mut self) -> Result<(), CoreError> {
+        self.connection
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;")
+            .map_err(wrap_sqlite_error)
+    }
+
+    /// Updates an indexed entity's `relative_path`, `title_plain`, and file stat signature in place
+    /// without deleting and re-inserting its fields, blocks, or links.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if `SQLite` fails to update the row.
+    pub(crate) fn update_entity_path(
+        &mut self,
+        entity_id: &str,
+        new_relative_path: &RelativeNomPath,
+        stat: FileStatSignature,
+    ) -> Result<(), CoreError> {
+        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
+        {
+            let mut statement = transaction
+                .prepare(
+                    "UPDATE entities
+                     SET relative_path = ?1, title_plain = ?2, file_mtime_ns = ?3, file_size_bytes = ?4
+                     WHERE id = ?5",
+                )
+                .map_err(wrap_sqlite_error)?;
+            statement
+                .execute(params![
+                    new_relative_path.as_str(),
+                    new_relative_path.title(),
+                    stat.mtime_ns,
+                    stat.size_bytes,
+                    entity_id
+                ])
+                .map_err(wrap_sqlite_error)?;
+            let mut fts_stmt = transaction
+                .prepare(
+                    "UPDATE entity_search_fts
+                     SET relative_path = ?1, title_plain = ?2
+                     WHERE rowid = (SELECT rowid FROM entities WHERE id = ?3)",
+                )
+                .map_err(wrap_sqlite_error)?;
+            fts_stmt
+                .execute(params![
+                    new_relative_path.as_str().to_lowercase(),
+                    new_relative_path.title().to_lowercase(),
+                    entity_id
+                ])
+                .map_err(wrap_sqlite_error)?;
+        }
+        transaction.commit().map_err(wrap_sqlite_error)?;
+        Ok(())
+    }
+
+    /// Inserts or replaces a single entity, its fields, block tree, and extracted links atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if `SQLite` fails to update the rows.
+    pub(crate) fn upsert_entity(
+        &mut self,
+        relative_path: &RelativeNomPath,
+        file: &FileNode,
+        registry: &CompiledRegistry,
+        stat: FileStatSignature,
+    ) -> Result<(), CoreError> {
+        let prepared = prepare_entity_rows(relative_path, file, registry, stat);
+        let transaction = self.connection.transaction().map_err(wrap_sqlite_error)?;
+        {
+            let mut delete_statement = transaction
+                .prepare("DELETE FROM entities WHERE id = ?1")
+                .map_err(wrap_sqlite_error)?;
+            delete_statement
+                .execute(params![prepared.id])
+                .map_err(wrap_sqlite_error)?;
+        }
+        {
+            let mut statements = InsertStatements::prepare(&transaction)?;
+            statements.insert_prepared(&prepared)?;
+        }
+        transaction.commit().map_err(wrap_sqlite_error)?;
+        Ok(())
+    }
+
+    /// Checkpoints WAL frames into the main database file and switches back to `DELETE` journal mode
+    /// before closing so the `.sqlite3` file can be atomically renamed onto the live index path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] when checkpointing or closing WAL mode fails.
+    pub(crate) fn finalize_for_rename(self) -> Result<(), CoreError> {
+        self.connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+            .map_err(wrap_sqlite_error)?;
+        drop(self.connection);
+        Ok(())
+    }
+}
+
+/// Upgrades or initializes the disposable `SQLite` schema to [`INDEX_SCHEMA_VERSION`].
+fn initialize_index_schema(connection: &Connection) -> Result<(), CoreError> {
+    let user_version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(wrap_sqlite_error)?;
+    if user_version != INDEX_SCHEMA_VERSION {
+        connection
+            .execute_batch(INDEX_RESET_SQL)
+            .map_err(wrap_sqlite_error)?;
+    }
+    connection
+        .execute_batch(INDEX_SCHEMA_SQL)
+        .map_err(wrap_sqlite_error)?;
+    if user_version != INDEX_SCHEMA_VERSION {
+        connection
+            .pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)
+            .map_err(wrap_sqlite_error)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use stratomicon_library::nom_base::parse_nom_base_str;
+    use stratomicon_ruleset::{compile, RulesetInput, RulesetOrigin};
+
+    use crate::nom::LinkKind;
+
+    use super::super::schema::INDEX_FILE_NAME;
+    use super::*;
+
+    fn temp_index_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        std::env::temp_dir()
+            .join(format!("stratomicon-index-{tag}-{nanos}"))
+            .join(INDEX_FILE_NAME)
+    }
+
+    #[test]
+    fn universal_sqlite_index_queries_custom_plugin_entities_fields_blocks_and_field_ref_backlinks()
+    {
+        let db_path = temp_index_path("universal");
+        let mut index = VaultIndex::open(db_path.clone()).expect("open sqlite v4");
+
+        let ruleset_ast = parse_nom_base_str(
+            r"NOM 1.0.0
+
+ruleset 9aCmErS001 2026-12-06T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace acme
+
+    entity_rule ent-board 2026-12-06T00:00:00Z {
+        directive acme_board
+        blocks open
+        field parent_board {
+            name parent_board
+            cardinality 0 1
+            arg 1 {
+                type entity_id
+            }
+        }
+    }
+}
+",
+        )
+        .expect("ruleset parse");
+        let registry = compile(&[RulesetInput {
+            file_node: &ruleset_ast,
+            origin: RulesetOrigin::External,
+            verified_namespace: "acme",
+        }])
+        .expect("ruleset compile");
+
+        let root_board = parse_nom_base_str(
+            r#"NOM 1.0.0
+
+acme_board 4bOaRd0001 2026-12-06T12:00:00Z {
+    tags "roadmap" "q4"
+
+    acme_card c1 2026-12-06T12:00:00Z {
+        state open
+        summary "Ship universal index"
+    }
+}
+"#,
+        )
+        .expect("root board parse");
+        let child_board = parse_nom_base_str(
+            r#"NOM 1.0.0
+
+acme_board 5bOaRd0002 2026-12-06T12:00:00Z {
+    parent_board 4bOaRd0001
+
+    acme_card c2 2026-12-06T12:00:00Z {
+        state done
+        summary "References [[4bOaRd0001:c1|Root card]]"
+    }
+}
+"#,
+        )
+        .expect("child board parse");
+
+        let root_path = RelativeNomPath::parse("boards/Roadmap.nom").expect("root path");
+        let child_path = RelativeNomPath::parse("boards/Sprint.nom").expect("child path");
+        index
+            .upsert_entity(
+                &root_path,
+                &root_board,
+                &registry,
+                FileStatSignature::default(),
+            )
+            .expect("upsert root");
+        index
+            .upsert_entity(
+                &child_path,
+                &child_board,
+                &registry,
+                FileStatSignature::default(),
+            )
+            .expect("upsert child");
+
+        let stats = index.get_stats().expect("stats");
+        assert_eq!(stats.entity_count, 2);
+        assert_eq!(stats.entity_counts_by_directive.get("acme_board"), Some(&2));
+        assert_eq!(stats.block_count, 2);
+        assert_eq!(stats.link_count, 2);
+        assert_eq!(stats.broken_link_count, 0);
+
+        let backlinks = index.get_backlinks("4bOaRd0001").expect("backlinks");
+        assert_eq!(backlinks.len(), 2);
+        assert!(backlinks.iter().any(
+            |link| link.link_kind == LinkKind::FieldRef && link.source_field == "parent_board"
+        ));
+        assert!(backlinks
+            .iter()
+            .any(|link| link.link_kind == LinkKind::Inline
+                && link.label.as_deref() == Some("Root card")));
+
+        let open_cards = index
+            .list_entities(&EntityFilter {
+                block_directive: Some("acme_card".to_owned()),
+                block_field_name: Some("state".to_owned()),
+                block_field_value: Some("OPEN".to_owned()),
+                directive: Some("acme_board".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("filter by custom block field case-insensitively");
+        assert_eq!(open_cards.len(), 1);
+        assert_eq!(open_cards[0].id, "4bOaRd0001");
+        assert_eq!(open_cards[0].fields.len(), 1);
+        assert_eq!(open_cards[0].fields[0].name, "tags");
+
+        let _ = fs::remove_dir_all(db_path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn folder_prefix_range_matches_strict_descendants_without_sibling_leaks() {
+        let db_path = temp_index_path("prefix-range");
+        let mut index = VaultIndex::open(db_path.clone()).expect("open sqlite v4");
+        let registry = CompiledRegistry::empty();
+
+        let paths = [
+            ("4pRfX00001", "notes/alpha.nom"),
+            ("4pRfX00002", "notes/sub/beta.nom"),
+            ("4pRfX00003", "notes-other/gamma.nom"),
+            ("4pRfX00004", "notes0/delta.nom"),
+            ("4pRfX00005", "notes_extra/epsilon.nom"),
+            ("4pRfX00006", "notes.nom"),
+        ];
+        for (entity_id, raw_path) in paths {
+            let source = format!("NOM 1.0.0\n\nrecord {entity_id} 2026-12-06T12:00:00Z {{\n}}\n");
+            let file = parse_nom_base_str(&source).expect("parse fixture");
+            let relative = RelativeNomPath::parse(raw_path).expect("parse path");
+            index
+                .upsert_entity(&relative, &file, &registry, FileStatSignature::default())
+                .expect("upsert fixture");
+        }
+
+        let planned = index
+            .plan_folder_prefix_rename("notes", "archive")
+            .expect("plan folder rename");
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].1.as_str(), "archive/alpha.nom");
+        assert_eq!(planned[1].1.as_str(), "archive/sub/beta.nom");
+
+        let deleted = index
+            .delete_entities_in_folder("notes")
+            .expect("delete folder entities");
+        assert_eq!(deleted, 2);
+        assert_eq!(index.get_stats().expect("stats").entity_count, 4);
+
+        let _ = fs::remove_dir_all(db_path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn fts5_trigram_search_handles_substrings_unicode_operators_renames_deletes_and_short_fallback()
+    {
+        let db_path = temp_index_path("fts5-trigram");
+        let mut index = VaultIndex::open(db_path.clone()).expect("open sqlite v5");
+        let registry = CompiledRegistry::empty();
+
+        let alpha = parse_nom_base_str(
+            r#"NOM 1.0.0
+
+record 4fTsAlPh01 2026-12-06T12:00:00Z {
+    tags "roadmap" "q4" "Äpfel"
+
+    note n1 2026-12-06T12:00:00Z {
+        body "Operator AND NOT title_plain:fake quote \"hello\" inside body"
+    }
+}
+"#,
+        )
+        .expect("parse alpha");
+        let beta = parse_nom_base_str(
+            r#"NOM 1.0.0
+
+record 5fTsBeTa02 2026-12-06T12:00:00Z {
+    tags "archive"
+}
+"#,
+        )
+        .expect("parse beta");
+
+        let alpha_path = RelativeNomPath::parse("notes/ProjectAtlas.nom").expect("alpha path");
+        let beta_path = RelativeNomPath::parse("other/Backlog.nom").expect("beta path");
+        index
+            .upsert_entity(&alpha_path, &alpha, &registry, FileStatSignature::default())
+            .expect("upsert alpha");
+        index
+            .upsert_entity(&beta_path, &beta, &registry, FileStatSignature::default())
+            .expect("upsert beta");
+
+        let search = |idx: &VaultIndex, term: &str| -> Vec<String> {
+            idx.list_entities(&EntityFilter {
+                search_query: Some(term.to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("search must succeed")
+            .into_iter()
+            .map(|item| item.id)
+            .collect()
+        };
+
+        // Mid-word trigram substring, Unicode case-folding, FTS5 literal operators & quotes.
+        assert_eq!(search(&index, "ctatl"), vec!["4fTsAlPh01"]);
+        assert_eq!(search(&index, "oadma"), vec!["4fTsAlPh01"]);
+        assert_eq!(search(&index, "ÄPFEL"), vec!["4fTsAlPh01"]);
+        assert_eq!(search(&index, "AND NOT"), vec!["4fTsAlPh01"]);
+        assert_eq!(search(&index, "title_plain:fake"), vec!["4fTsAlPh01"]);
+        assert_eq!(search(&index, "quote \"hello\""), vec!["4fTsAlPh01"]);
+
+        // Short 2-char query uses LIKE fallback cleanly.
+        assert_eq!(search(&index, "q4"), vec!["4fTsAlPh01"]);
+
+        // Cross-field boundary must not falsely match across separate tags/blocks.
+        assert!(search(&index, "q4 operator").is_empty());
+
+        // Path rename updates FTS5 in place.
+        let renamed_path = RelativeNomPath::parse("archive/LaunchPlan.nom").expect("renamed path");
+        index
+            .update_entity_path("4fTsAlPh01", &renamed_path, FileStatSignature::default())
+            .expect("update path");
+        assert!(search(&index, "ctatl").is_empty());
+        assert_eq!(search(&index, "launchplan"), vec!["4fTsAlPh01"]);
+
+        // Folder prefix rename updates FTS5 in place.
+        let planned = index
+            .plan_folder_prefix_rename("archive", "shipped")
+            .expect("plan rename");
+        index
+            .apply_folder_prefix_rename(&planned)
+            .expect("apply rename");
+        assert_eq!(search(&index, "shipped/launch"), vec!["4fTsAlPh01"]);
+
+        // Deleting entity triggers AFTER DELETE cleanup on FTS5.
+        index.delete_entity("4fTsAlPh01").expect("delete alpha");
+        assert!(search(&index, "launchplan").is_empty());
+        assert_eq!(search(&index, "backlog"), vec!["5fTsBeTa02"]);
+
+        // trim_memory succeeds cleanly on active database.
+        index.trim_memory().expect("trim_memory must succeed");
+
+        let _ = fs::remove_dir_all(db_path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn incremental_sync_preserves_entities_across_swaps_and_renames_and_searches_unicode_and_long_blocks(
+    ) {
+        let vault_root = temp_index_path("sync-swap")
+            .parent()
+            .expect("parent")
+            .to_path_buf();
+        fs::create_dir_all(&vault_root).expect("vault dir");
+        let db_path = vault_root.join(".stratomicon").join(INDEX_FILE_NAME);
+        let mut index = VaultIndex::open(db_path).expect("open sqlite v5");
+        let registry = CompiledRegistry::empty();
+
+        let long_padding = "x".repeat(2_048);
+        let doc_a = format!(
+            concat!(
+                "NOM 1.0.0\n\n",
+                "record 4sWaPa0001 2026-12-06T12:00:00Z {{\n",
+                "    note n1 2026-12-06T12:00:00Z {{\n",
+                "        body \"{long_padding} DeepNeedleToken\"\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            long_padding = long_padding
+        );
+        let doc_b = concat!(
+            "NOM 1.0.0\n\n",
+            "record 5sWaPb0002 2026-12-06T12:00:00Z {\n",
+            "    note n2 2026-12-06T12:00:00Z {\n",
+            "        body \"Ölquelle\"\n",
+            "    }\n",
+            "}\n",
+        );
+
+        let path_a = vault_root.join("a.nom");
+        let path_b = vault_root.join("b.nom");
+        let path_unicode = vault_root.join("Über.nom");
+        let path_upper = vault_root.join("Upper.NOM");
+        fs::write(&path_a, &doc_a).expect("write a.nom");
+        fs::write(&path_b, doc_b).expect("write b.nom");
+        fs::write(
+            &path_unicode,
+            "NOM 1.0.0\n\nrecord 6uNiCoD003 2026-12-06T12:00:00Z {\n}\n",
+        )
+        .expect("write Über.nom");
+        fs::write(
+            &path_upper,
+            "NOM 1.0.0\n\nrecord 7uPpErN004 2026-12-06T12:00:00Z {\n}\n",
+        )
+        .expect("write Upper.NOM");
+
+        let initial_stats = index
+            .sync_from_vault_directory(&vault_root, &registry)
+            .expect("initial sync");
+        assert_eq!(initial_stats.entity_count, 4);
+
+        // Search past 1,024-byte block truncation must find DeepNeedleToken in FTS5.
+        let deep_hits = index
+            .list_entities(&EntityFilter {
+                search_query: Some("DeepNeedleToken".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("deep block search");
+        assert_eq!(deep_hits.len(), 1);
+        assert_eq!(deep_hits[0].id, "4sWaPa0001");
+
+        // Short 1-2 char non-ASCII Unicode case-insensitive search must match Über.nom and Ölquelle.
+        let ueber_hits = index
+            .list_entities(&EntityFilter {
+                search_query: Some("Üb".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("unicode short search");
+        assert_eq!(ueber_hits.len(), 1);
+        assert_eq!(ueber_hits[0].id, "6uNiCoD003");
+        let oel_hits = index
+            .list_entities(&EntityFilter {
+                search_query: Some("öl".to_owned()),
+                ..EntityFilter::default()
+            })
+            .expect("unicode lowercase short search");
+        assert_eq!(oel_hits.len(), 1);
+        assert_eq!(oel_hits[0].id, "5sWaPb0002");
+
+        // Swap a.nom <-> b.nom contents so a.nom now carries ID_2 and b.nom carries ID_1.
+        let swapped_a = format!("{doc_b}\n");
+        let swapped_b = format!("{doc_a}\n");
+        fs::write(&path_a, swapped_a).expect("swap a.nom");
+        fs::write(&path_b, swapped_b).expect("swap b.nom");
+        let swapped_stats = index
+            .sync_from_vault_directory(&vault_root, &registry)
+            .expect("incremental swap sync");
+        assert_eq!(swapped_stats.entity_count, 4);
+        assert_eq!(
+            index
+                .find_relative_path("5sWaPb0002")
+                .expect("lookup swapped b")
+                .map(|p| p.as_str().to_owned()),
+            Some("a.nom".to_owned())
+        );
+        assert_eq!(
+            index
+                .find_relative_path("4sWaPa0001")
+                .expect("lookup swapped a")
+                .map(|p| p.as_str().to_owned()),
+            Some("b.nom".to_owned())
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+}

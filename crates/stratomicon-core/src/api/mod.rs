@@ -1,42 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Unified public API facade isolating all `stratomicon-core` internals from transport crates.
+//! Thin public [`CoreApi`] facade delegating all domain operations to internal services
+//! (`VaultSession`, `DocumentService`, `QueryService`, `PluginService`, `ConfigService`,
+//! `WorkspaceService`, `LogService`) and routing all vault content writes through
+//! [`crate::mutation::MutationCoordinator`].
 
 mod config;
 mod entities;
 mod events;
 mod file_handlers;
-pub(crate) mod files;
+mod files;
 mod logging;
-mod plugin_helpers;
-pub(crate) mod plugin_wasm;
-pub(crate) mod plugins;
+mod plugin_wasm;
+mod plugins;
 mod ruleset;
-pub(crate) mod vault;
+mod vault;
 mod workspace_state;
 
-use std::sync::Arc;
-
-use stratomicon_plugin::{PluginRegistry, PluginTrustPolicy};
-use stratomicon_ruleset::CompiledRegistry;
-
-use crate::config::ConfigStore;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
-use crate::logging::LogStore;
+use crate::mutation::{MutationCoordinator, MutationOrigin};
 use crate::runtime::{
     CoreSession, CoreVaultPhase, RuntimeHealth, RuntimeMode, EXTERNAL_PLUGINS_SUBDIRECTORY,
     INTERNAL_METADATA_DIRECTORY,
 };
-use crate::storage::vault::VaultService;
-use crate::workspace_state::WorkspaceStateStore;
-
-/// Subdirectory name storing daily diagnostic log files alongside `config.nom`.
-const LOGS_SUBDIRECTORY: &str = "logs";
-
-/// Subdirectory name storing per-vault device-local state and `vault_local` overrides.
-const VAULTS_LOCAL_SUBDIRECTORY: &str = "vaults";
+use crate::services::{
+    ConfigService, LogService, PluginService, VaultLifecycleDeps, VaultSession,
+    WorkspaceAccessContext, WorkspaceService,
+};
 
 /// Single public entry point for all external consumers of `stratomicon-core`.
 ///
@@ -45,16 +37,12 @@ const VAULTS_LOCAL_SUBDIRECTORY: &str = "vaults";
 /// registries, or disk services directly.
 pub struct CoreApi {
     active_source: MutationSource,
-    config: ConfigStore,
-    content_revision: u64,
+    config: ConfigService,
     events: EventBus,
-    has_explicit_log_directory: bool,
-    logger: LogStore,
-    plugins: PluginRegistry,
-    rulesets: Arc<CompiledRegistry>,
-    session: CoreSession,
-    vault: Option<VaultService>,
-    workspace_state: WorkspaceStateStore,
+    logging: LogService,
+    plugins: PluginService,
+    vault_session: VaultSession,
+    workspace: WorkspaceService,
 }
 
 impl CoreApi {
@@ -63,48 +51,61 @@ impl CoreApi {
     pub fn new(mode: RuntimeMode) -> Self {
         Self {
             active_source: MutationSource::Core,
-            config: ConfigStore::new(),
-            content_revision: 0,
+            config: ConfigService::new(),
             events: EventBus::new(),
-            has_explicit_log_directory: false,
-            logger: LogStore::new(),
-            plugins: PluginRegistry::new(PluginTrustPolicy::new()),
-            rulesets: Arc::new(CompiledRegistry::empty()),
-            session: CoreSession::new(mode),
-            vault: None,
-            workspace_state: WorkspaceStateStore::new(),
+            logging: LogService::new(),
+            plugins: PluginService::new(),
+            vault_session: VaultSession::new(mode),
+            workspace: WorkspaceService::new(),
         }
     }
 
-    /// Emits a domain event tagged with the active vault epoch and mutation source without cloning.
+    /// Emits a domain event tagged with the active vault epoch and mutation source.
     fn emit_event(&mut self, event: CoreEvent) {
-        if matches!(
-            event,
-            CoreEvent::EntityCreated { .. }
-                | CoreEvent::EntityUpdated { .. }
-                | CoreEvent::EntityMoved { .. }
-                | CoreEvent::EntityDeleted { .. }
-                | CoreEvent::FolderCreated { .. }
-                | CoreEvent::FolderRenamed { .. }
-                | CoreEvent::FolderDeleted { .. }
-                | CoreEvent::VaultFileChanged { .. }
-                | CoreEvent::VaultFileMoved { .. }
-                | CoreEvent::PluginsChanged
-        ) {
-            self.content_revision = self.content_revision.wrapping_add(1);
-        }
         self.events
-            .emit_and_notify(self.session.vault_epoch(), self.active_source, event);
+            .emit_and_notify(self.vault_session.vault_epoch(), self.active_source, event);
     }
 
-    /// Borrows the open vault service or returns [`CoreError::VaultNotOpen`].
-    fn vault(&self) -> Result<&VaultService, CoreError> {
-        self.vault.as_ref().ok_or(CoreError::VaultNotOpen)
+    /// Constructs a [`MutationCoordinator`] over the active open vault tagged with `origin`.
+    fn mutation_coordinator(
+        &mut self,
+        origin: MutationOrigin,
+    ) -> Result<MutationCoordinator<'_>, CoreError> {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let open_vault = self.vault_session.open_vault_mut()?;
+        Ok(MutationCoordinator::new(
+            open_vault,
+            self.plugins.ruleset_registry(),
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            origin,
+        ))
     }
 
-    /// Mutably borrows the open vault service or returns [`CoreError::VaultNotOpen`].
-    fn vault_mut(&mut self) -> Result<&mut VaultService, CoreError> {
-        self.vault.as_mut().ok_or(CoreError::VaultNotOpen)
+    /// Runs a [`VaultSession`] lifecycle transition with disjoint mutable subsystem references.
+    fn with_vault_lifecycle<T>(
+        &mut self,
+        operation: impl FnOnce(&mut VaultSession, &mut VaultLifecycleDeps<'_>) -> T,
+    ) -> T {
+        let mut deps = VaultLifecycleDeps {
+            active_source: self.active_source,
+            config: &mut self.config,
+            events: &mut self.events,
+            logging: &mut self.logging,
+            plugins: &mut self.plugins,
+            workspace: &mut self.workspace,
+        };
+        operation(&mut self.vault_session, &mut deps)
+    }
+
+    /// Builds a read-only [`WorkspaceAccessContext`] snapshot for [`WorkspaceService`].
+    fn workspace_access_context(&self) -> WorkspaceAccessContext {
+        WorkspaceAccessContext {
+            is_vault_open: self.vault_session.is_open(),
+            restore_enabled: self.config.is_workspace_state_enabled(),
+            vault_epoch: self.vault_session.vault_epoch(),
+        }
     }
 }
 
