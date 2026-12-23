@@ -8,9 +8,11 @@
 #![forbid(unsafe_code)]
 
 mod bridge;
+mod change_groups;
 mod config;
 mod contract;
 mod entities;
+mod entity_patches;
 mod events;
 mod files;
 mod logging;
@@ -26,6 +28,9 @@ use serde::{Deserialize, Serialize};
 use stratomicon_core::CoreError;
 
 pub use crate::bridge::{CoreBridge, CoreBridgeError};
+pub use crate::change_groups::{
+    BeginChangeGroupRequestDto, ChangeGroupEntryDto, ChangeGroupSummaryDto,
+};
 pub use crate::config::{
     config_section_to_json, config_value_to_json, json_to_config_value, ConfigScopeDto,
     ConfigSnapshotDto,
@@ -40,6 +45,11 @@ pub use crate::entities::{
     BacklinkEntryDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntityPageDto,
     EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto,
     NomDiagnosticDto, OutgoingLinkEntryDto, RawNomSaveResultDto, RawNomValidationDto,
+};
+pub use crate::entity_patches::{
+    AppendBlockRequestDto, BlockUpdatePatchDto, DeleteBlockRequestDto, EntityMutationResultDto,
+    InsertBlockAfterRequestDto, MoveBlockRequestDto, NewBlockInputDto, RemoveEntityFieldRequestDto,
+    SetEntityFieldRequestDto, UpdateBlockRequestDto,
 };
 pub use crate::events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use crate::files::{

@@ -15,6 +15,12 @@ import {
 
 const BACKSLASH_PATTERN = /\\/g;
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_CHANGE_GROUP_STATUSES = new Set([
+    "active",
+    "cancelled",
+    "completed",
+    "partially_failed",
+]);
 const VALID_INDEX_HEALTH_STATUSES = new Set(["current", "degraded", "dirty", "rebuilding"]);
 const VALID_INDEX_REPAIR_ACTIONS = new Set(["full_rebuild", "none", "single_file_repair"]);
 
@@ -58,6 +64,100 @@ export function normalizeActiveSchema(payload, transportKind) {
         entityRules: /** @type {Array<EntityRule>} */ (record.entityRules),
         rulesets: /** @type {Array<RulesetMeta>} */ (record.rulesets),
         subBlockRules: /** @type {Array<SubBlockRule>} */ (record.subBlockRules),
+    };
+}
+
+/**
+ * Validates a bounded change group summary DTO returned by change-group lifecycle commands.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {ChangeGroupSummary}
+ */
+export function normalizeChangeGroupSummary(payload, transportKind) {
+    const message = "Backend returned an invalid change group summary payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.changeGroupId === "string" &&
+        record.changeGroupId.length > 0 &&
+        typeof record.title === "string" &&
+        typeof record.status === "string" &&
+        VALID_CHANGE_GROUP_STATUSES.has(record.status) &&
+        typeof record.dryRun === "boolean" &&
+        Number.isFinite(record.succeededCount) &&
+        Number.isFinite(record.previewedCount) &&
+        Number.isFinite(record.failedCount) &&
+        Array.isArray(record.affectedEntityIds) &&
+        Array.isArray(record.entries);
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        affectedEntityIds: /** @type {Array<string>} */ (record.affectedEntityIds),
+        atomicMultiFile: Boolean(record.atomicMultiFile),
+        cancelReason: typeof record.cancelReason === "string" ? record.cancelReason : null,
+        changeGroupId: /** @type {string} */ (record.changeGroupId),
+        createdAt: typeof record.createdAt === "string" ? record.createdAt : "",
+        description: typeof record.description === "string" ? record.description : null,
+        dryRun: /** @type {boolean} */ (record.dryRun),
+        entries: /** @type {Array<ChangeGroupEntry>} */ (record.entries),
+        failedCount: /** @type {number} */ (record.failedCount),
+        finishedAt: typeof record.finishedAt === "string" ? record.finishedAt : null,
+        mutationSource: typeof record.mutationSource === "string" ? record.mutationSource : "",
+        origin: typeof record.origin === "string" ? record.origin : "",
+        plannedCount: Number.isFinite(record.plannedCount)
+            ? /** @type {number} */ (record.plannedCount)
+            : null,
+        previewedCount: /** @type {number} */ (record.previewedCount),
+        status: /** @type {ChangeGroupStatus} */ (record.status),
+        succeededCount: /** @type {number} */ (record.succeededCount),
+        title: /** @type {string} */ (record.title),
+        vaultEpoch: Number.isFinite(record.vaultEpoch) ? /** @type {number} */ (record.vaultEpoch) : 0,
+    };
+}
+
+/**
+ * Validates a compact block- or field-level entity mutation result returned by patch commands.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {EntityMutationResult}
+ */
+export function normalizeEntityMutationResult(payload, transportKind) {
+    const message = "Backend returned an invalid entity mutation result payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.entityId === "string" &&
+        typeof record.relativePath === "string" &&
+        typeof record.operation === "string" &&
+        typeof record.previousRevision === "string" &&
+        typeof record.revision === "string" &&
+        typeof record.dryRun === "boolean" &&
+        Number.isFinite(record.blockCount);
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        affectedBlock:
+            record.affectedBlock !== null && record.affectedBlock !== undefined
+                ? /** @type {NomBlock} */ (record.affectedBlock)
+                : null,
+        affectedBlockId: typeof record.affectedBlockId === "string" ? record.affectedBlockId : null,
+        affectedField:
+            record.affectedField !== null && record.affectedField !== undefined
+                ? /** @type {NomField} */ (record.affectedField)
+                : null,
+        affectedFieldName:
+            typeof record.affectedFieldName === "string" ? record.affectedFieldName : null,
+        blockCount: /** @type {number} */ (record.blockCount),
+        changeGroupId: typeof record.changeGroupId === "string" ? record.changeGroupId : null,
+        dryRun: /** @type {boolean} */ (record.dryRun),
+        entityId: /** @type {string} */ (record.entityId),
+        indexStatus: normalizeIndexStatus(record.indexStatus, transportKind),
+        modified: typeof record.modified === "string" ? record.modified : "",
+        operation: /** @type {string} */ (record.operation),
+        previousRevision: /** @type {string} */ (record.previousRevision),
+        relativePath: /** @type {string} */ (record.relativePath),
+        revision: /** @type {string} */ (record.revision),
+        validation: normalizeValidationReport(record.validation, transportKind),
     };
 }
 

@@ -223,7 +223,7 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(tool_names.len(), 24);
+        assert_eq!(tool_names.len(), 35);
         let mut sorted_names = tool_names.clone();
         sorted_names.sort_unstable();
         assert_eq!(

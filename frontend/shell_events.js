@@ -13,6 +13,7 @@ import {
 } from "./shell_dom.js";
 
 const CORE_EVENT_TOPIC_MAP = new Map([
+    ["change_group_updated", "core:change_group:updated"],
     ["config_changed", "core:config:changed"],
     ["entity_created", "core:entity:created"],
     ["entity_deleted", "core:entity:deleted"],

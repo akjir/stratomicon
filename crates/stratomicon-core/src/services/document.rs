@@ -19,10 +19,11 @@ use crate::fs_util::{read_regular_file_range, stat_regular_file_etag};
 use crate::logging::LogStore;
 use crate::mutation::{
     assemble_entity_detail, assemble_entity_detail_degraded, collect_ruleset_authoring_errors,
-    validate_layer1_for_path, MutationCoordinator, MutationOrigin,
+    validate_layer1_for_path, MutationCoordinator, MutationOrigin, PatchExecutionOptions,
 };
 use crate::nom::{
-    CreateEntityRequest, EntityDetail, IndexStats, RawNomSaveResult, RawNomValidation,
+    CreateEntityRequest, EntityDetail, EntityMutationResult, EntityPatchKind, IndexStats,
+    RawNomSaveResult, RawNomValidation,
 };
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
@@ -305,6 +306,21 @@ impl DocumentService {
 
     // --- Write operations (all routed strictly through MutationCoordinator) ---
 
+    /// Applies a fine-grained block or entity-field patch through [`MutationCoordinator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on validation, revision conflict, persistence, or index failure.
+    pub(crate) fn apply_entity_patch(
+        coordinator: &mut MutationCoordinator<'_>,
+        entity_id: &str,
+        patch: &EntityPatchKind,
+        expected_revision: &Revision,
+        options: PatchExecutionOptions<'_>,
+    ) -> Result<EntityMutationResult, CoreError> {
+        coordinator.apply_entity_patch(entity_id, patch, expected_revision, options)
+    }
+
     /// Creates a new `.nom` entity through [`MutationCoordinator`].
     ///
     /// # Errors
@@ -324,14 +340,13 @@ impl DocumentService {
     /// # Errors
     ///
     /// Returns [`CoreError`] on validation, persistence, or index failure.
-    pub(crate) fn save_entity(
+    pub(crate) fn save_entity_with_options(
         coordinator: &mut MutationCoordinator<'_>,
         file: &FileNode,
         expected_revision: &Revision,
-        indent_width: usize,
-        retention_days: i64,
+        options: PatchExecutionOptions<'_>,
     ) -> Result<EntityDetail, CoreError> {
-        coordinator.save_entity(file, expected_revision, indent_width, retention_days)
+        coordinator.save_entity_with_options(file, expected_revision, options)
     }
 
     /// Saves raw `.nom` text by entity ID through [`MutationCoordinator`].

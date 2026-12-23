@@ -7,13 +7,16 @@ use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 
 pub use stratomicon_protocol::{
-    ActiveSchemaDto, ConfigScopeDto, ConfigSnapshotDto, CoreEventEnvelopeDto,
-    CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto, EntityPageDto,
-    EntitySummaryDto, FileHandlerPreferenceDto, IndexHealthSnapshotDto, IndexRepairReportDto,
-    IndexStatsDto, LockTelemetrySnapshotDto, LogRecordResponseDto, LogSnapshotDto,
-    MemoryTrimReportDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
-    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
-    RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto,
+    ActiveSchemaDto, AppendBlockRequestDto, BeginChangeGroupRequestDto, ChangeGroupSummaryDto,
+    ConfigScopeDto, ConfigSnapshotDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
+    DeleteBlockRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto,
+    EntityMutationResultDto, EntityPageDto, EntitySummaryDto, FileHandlerPreferenceDto,
+    IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, InsertBlockAfterRequestDto,
+    LockTelemetrySnapshotDto, LogRecordResponseDto, LogSnapshotDto, MemoryTrimReportDto,
+    MoveBlockRequestDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
+    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RemoveEntityFieldRequestDto,
+    RenamedFolderDto, RuntimeStatusDto, ServerStatusDto, SetEntityFieldRequestDto,
+    UpdateBlockRequestDto, VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto,
     VaultFilePageDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
     WorkspaceStateBatchUpdateDto, WorkspaceStateEntryDto, WorkspaceStateMutationDto,
     WorkspaceStateSnapshotDto,

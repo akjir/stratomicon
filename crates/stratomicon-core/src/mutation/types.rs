@@ -9,7 +9,7 @@
 use crate::error::CoreError;
 use crate::events::MutationSource;
 use crate::index_health::{DirtyLedgerScope, IndexHealthSnapshot, IndexHealthStatus};
-use crate::nom::{EntityDetail, IndexStats, RawNomSaveResult};
+use crate::nom::{EntityDetail, EntityMutationResult, IndexStats, RawNomSaveResult};
 use crate::revision::Revision;
 use crate::storage::files::{
     DeletedFolder, MovedVaultFile, RawTextFileDetail, RenamedFolder, VaultFileEntry,
@@ -430,6 +430,12 @@ impl WithIndexStatus for EntityDetail {
     fn set_index_status(&mut self, status: IndexHealthStatus) {
         self.index_status = status;
         self.stats.index_status = status;
+    }
+}
+
+impl WithIndexStatus for EntityMutationResult {
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.index_status = status;
     }
 }
 

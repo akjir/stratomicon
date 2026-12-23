@@ -4,6 +4,7 @@
 //! Shared thread-safe [`CoreBridge`] wrapping `Arc<Mutex<CoreApi>>` and projecting domain results
 //! into `stratomicon-protocol` wire DTOs for both `stratomicon-app` and `stratomicon-server`.
 
+mod change_groups;
 mod config_logs;
 mod entities;
 mod files;

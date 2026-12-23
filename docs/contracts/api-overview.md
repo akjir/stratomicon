@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0-draft` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `119` |
-| Tauri IPC commands (`tauri.enabled`) | `119` |
-| HTTP RPC commands (`http.enabled`) | `84` |
-| MCP tools (`mcp.enabled`, strict opt-in) | `24` |
+| Total public RPC commands | `130` |
+| Tauri IPC commands (`tauri.enabled`) | `130` |
+| HTTP RPC commands (`http.enabled`) | `95` |
+| MCP tools (`mcp.enabled`, strict opt-in) | `35` |
 | Auxiliary HTTP/streaming endpoints | `5` |
-| OCC preconditions (`required` / `optional`) | `5` / `6` |
-| Registered wire error codes | `149` |
+| OCC preconditions (`required` / `optional`) | `12` / `6` |
+| Registered wire error codes | `158` |
 
 ## 2. Auxiliary Endpoints
 
@@ -34,6 +34,9 @@
 
 | Command | Category | Mode | OCC | Tauri | HTTP | MCP | Frontend | Response DTO | Boundary |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `append_block` | `entities` | `write` | `required` | `append_block` | `POST /api/entities/blocks/append` | `append_block` | `appendBlock` | `EntityMutationResultDto` | `core_write` |
+| `begin_change_group` | `change_groups` | `write` | `none` | `begin_change_group` | `POST /api/change-groups/begin` | `begin_change_group` | `beginChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
+| `cancel_change_group` | `change_groups` | `write` | `none` | `cancel_change_group` | `POST /api/change-groups/cancel` | `cancel_change_group` | `cancelChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `clear_logs` | `logging` | `write` | `none` | `clear_logs` | `POST /api/logs/clear` | off | `clearLogs` | `LogSnapshotDto` | `diagnostics_only` |
 | `clear_workspace_state` | `workspace` | `write` | `none` | `clear_workspace_state` | `POST /api/workspace-state/clear` | off | `clearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `close_vault` | `vault` | `write` | `none` | `close_vault` | `POST /api/vault/close` | off | `closeVault` | `RuntimeStatusDto` | `vault_lifecycle` |
@@ -41,10 +44,13 @@
 | `create_entity` | `entities` | `write` | `none` | `create_entity` | `POST /api/entities/create` | `create_entity` | `createEntity` | `EntityDetailDto` | `core_write` |
 | `create_folder` | `folders` | `write` | `none` | `create_folder` | `POST /api/folders/create` | `create_folder` | `createFolder` | `Vec<String>` | `core_write` |
 | `create_vault` | `vault` | `write` | `none` | `create_vault` | `POST /api/vaults/create` | off | `createVault` | `VaultMutationResultDto` | `vault_lifecycle` |
+| `delete_block` | `entities` | `write` | `required` | `delete_block` | `POST /api/entities/blocks/delete` | `delete_block` | `deleteBlock` | `EntityMutationResultDto` | `core_write` |
 | `delete_entity` | `entities` | `write` | `optional` | `delete_entity` | `POST /api/entities/delete` | `delete_entity` | `deleteEntity` | `IndexStatsDto` | `core_write` |
 | `delete_folder` | `folders` | `write` | `none` | `delete_folder` | `POST /api/folders/delete` | off | `deleteFolder` | `DeletedFolderDto` | `core_write` |
 | `delete_vault_file` | `files` | `write` | `optional` | `delete_vault_file` | `POST /api/files/delete` | off | `deleteVaultFile` | `IndexStatsDto` | `core_write` |
+| `finish_change_group` | `change_groups` | `write` | `none` | `finish_change_group` | `POST /api/change-groups/finish` | `finish_change_group` | `finishChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `get_active_schema` | `entities` | `read` | `none` | `get_active_schema` | `GET /api/schema` | `get_active_schema` | `getActiveSchema` | `ActiveSchemaDto` | `core_read` |
+| `get_change_group` | `change_groups` | `read` | `none` | `get_change_group` | `POST /api/change-groups/get` | `get_change_group` | `getChangeGroup` | `ChangeGroupSummaryDto` | `core_read` |
 | `get_config` | `config` | `read` | `none` | `get_config` | `GET /api/config` | `get_config` | `getConfig` | `ConfigSnapshotDto` | `core_read` |
 | `get_entity` | `entities` | `read` | `none` | `get_entity` | `GET /api/entities/{entity_id}` | `get_entity` | `getEntity` | `EntityDetailDto` | `core_read` |
 | `get_index_health` | `index` | `read` | `none` | `get_index_health` | `GET /api/index/health` | `get_index_health` | `getIndexHealth` | `IndexHealthSnapshotDto` | `core_read` |
@@ -55,6 +61,7 @@
 | `get_server_status` | `vault` | `read` | `none` | `get_server_status` | `GET /api/server/status` | off | `getServerStatus` | `ServerStatusDto` | `core_read` |
 | `get_sync_rules_for` | `files` | `read` | `none` | `get_sync_rules_for` | `POST /api/plugins/sync-rules` | `get_sync_rules_for` | `getSyncRulesFor` | `ResolvedSyncRules` | `core_read` |
 | `get_workspace_state` | `workspace` | `read` | `none` | `get_workspace_state` | `GET /api/workspace-state` | off | `getWorkspaceState` | `WorkspaceStateSnapshotDto` | `workspace_session_only` |
+| `insert_block_after` | `entities` | `write` | `required` | `insert_block_after` | `POST /api/entities/blocks/insert-after` | `insert_block_after` | `insertBlockAfter` | `EntityMutationResultDto` | `core_write` |
 | `invoke_plugin_command` | `plugins` | `write` | `none` | `invoke_plugin_command` | `POST /api/plugins/invoke` | `invoke_plugin_command` | `invokePluginCommand` | `JsonValue` | `sandboxed_plugin_exec` |
 | `list_entities` | `entities` | `read` | `none` | `list_entities` | `POST /api/entities/list` | `list_entities` | `listEntities` | `Vec<EntitySummaryDto>` | `core_read` |
 | `list_entities_page` | `entities` | `read` | `none` | `list_entities_page` | `POST /api/entities/page` | off | `listEntitiesPage` | `EntityPageDto` | `core_read` |
@@ -65,6 +72,7 @@
 | `list_vault_files_page` | `files` | `read` | `none` | `list_vault_files_page` | `POST /api/files/page` | off | `listVaultFilesPage` | `VaultFilePageDto` | `core_read` |
 | `list_vaults` | `vault` | `read` | `none` | `list_vaults` | `GET /api/vaults` | off | `listVaults` | `VaultRegistrySnapshotDto` | `vault_lifecycle` |
 | `log_event` | `logging` | `write` | `none` | `log_event` | `POST /api/logs/event` | off | `logEvent` | `LogRecordResponseDto` | `diagnostics_only` |
+| `move_block` | `entities` | `write` | `required` | `move_block` | `POST /api/entities/blocks/move` | `move_block` | `moveBlock` | `EntityMutationResultDto` | `core_write` |
 | `move_entity` | `entities` | `write` | `optional` | `move_entity` | `POST /api/entities/move` | `move_entity` | `moveEntity` | `EntityDetailDto` | `core_write` |
 | `move_folder` | `folders` | `write` | `none` | `move_folder` | `POST /api/folders/move` | off | `moveFolder` | `RenamedFolderDto` | `core_write` |
 | `move_vault` | `vault` | `write` | `none` | `move_vault` | `POST /api/vaults/move` | off | `moveVault` | `VaultMutationResultDto` | `vault_lifecycle` |
@@ -120,6 +128,7 @@
 | `read_vault_file_base64` | `files` | `read` | `none` | `read_vault_file_base64` | `POST /api/files/read-base64` | off | `readVaultFileBase64` | `VaultBinaryFileDto` | `core_read` |
 | `rebuild_index` | `index` | `write` | `none` | `rebuild_index` | `POST /api/index/rebuild` | `rebuild_index` | `rebuildIndex` | `IndexStatsDto` | `core_write` |
 | `remove_config_option` | `config` | `write` | `none` | `remove_config_option` | `POST /api/config/remove` | off | `removeConfigOption` | `ConfigSnapshotDto` | `privileged_config_mutation` |
+| `remove_entity_field` | `entities` | `write` | `required` | `remove_entity_field` | `POST /api/entities/fields/remove` | `remove_entity_field` | `removeEntityField` | `EntityMutationResultDto` | `core_write` |
 | `remove_vault_from_list` | `vault` | `write` | `none` | `remove_vault_from_list` | `POST /api/vaults/remove` | off | `removeVaultFromList` | `VaultRegistrySnapshotDto` | `vault_lifecycle` |
 | `rename_folder` | `folders` | `write` | `none` | `rename_folder` | `POST /api/folders/rename` | `rename_folder` | `renameFolder` | `RenamedFolderDto` | `core_write` |
 | `rename_vault` | `vault` | `write` | `none` | `rename_vault` | `POST /api/vaults/rename` | off | `renameVault` | `VaultMutationResultDto` | `vault_lifecycle` |
@@ -137,6 +146,7 @@
 | `save_workspace_state_batch` | `workspace` | `write` | `none` | `save_workspace_state_batch` | `POST /api/workspace-state/batch` | off | `saveWorkspaceStateBatch` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `set_allow_external_plugins` | `plugins` | `write` | `none` | `set_allow_external_plugins` | `POST /api/plugins/external-allowed` | off | `setAllowExternalPlugins` | `Vec<PluginDescriptorDto>` | `privileged_trust_mutation` |
 | `set_config_option` | `config` | `write` | `none` | `set_config_option` | `POST /api/config/set` | off | `setConfigOption` | `ConfigSnapshotDto` | `privileged_config_mutation` |
+| `set_entity_field` | `entities` | `write` | `required` | `set_entity_field` | `POST /api/entities/fields/set` | `set_entity_field` | `setEntityField` | `EntityMutationResultDto` | `core_write` |
 | `set_file_handler` | `files` | `write` | `none` | `set_file_handler` | `POST /api/file-handlers/set` | off | `setFileHandler` | `Vec<FileHandlerPreferenceDto>` | `privileged_config_mutation` |
 | `set_global_wasm_enabled` | `plugins` | `write` | `none` | `set_global_wasm_enabled` | `POST /api/plugins/wasm-enabled` | off | `setGlobalWasmEnabled` | `Vec<PluginDescriptorDto>` | `privileged_trust_mutation` |
 | `set_plugin_enabled` | `plugins` | `write` | `none` | `set_plugin_enabled` | `POST /api/plugins/enabled` | off | `setPluginEnabled` | `PluginDescriptorDto` | `privileged_trust_mutation` |
@@ -146,6 +156,7 @@
 | `start_server` | `vault` | `write` | `none` | `start_server` | `POST /api/server/start` | off | `startServer` | `ServerStatusDto` | `desktop_server_control` |
 | `stop_server` | `vault` | `write` | `none` | `stop_server` | `POST /api/server/stop` | off | `stopServer` | `ServerStatusDto` | `desktop_server_control` |
 | `trim_memory` | `vault` | `write` | `none` | `trim_memory` | `POST /api/runtime/trim-memory` | off | `trimMemory` | `MemoryTrimReportDto` | `runtime_maintenance` |
+| `update_block` | `entities` | `write` | `required` | `update_block` | `POST /api/entities/blocks/update` | `update_block` | `updateBlock` | `EntityMutationResultDto` | `core_write` |
 | `validate_raw_nom` | `entities` | `read` | `none` | `validate_raw_nom` | `POST /api/entities/validate-raw` | off | `validateRawNom` | `RawNomValidationDto` | `core_read` |
 | `window_close` | `window` | `write` | `none` | `window_close` | off | off | `closeWindow` | `null` | `native_platform_ui` |
 | `window_get_state` | `window` | `read` | `none` | `window_get_state` | off | off | `getWindowState` | `WindowStateDto` | `native_platform_ui` |

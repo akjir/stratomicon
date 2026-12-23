@@ -317,11 +317,16 @@ const fn is_internal_mcp_server_error(error: &ServerError) -> bool {
 const fn core_error_access_or_resource_status(error: &CoreError) -> Option<StatusCode> {
     match error {
         CoreError::ConfigScopeForbidden => Some(StatusCode::FORBIDDEN),
-        CoreError::EntityNotFound
+        CoreError::BlockNotFound
+        | CoreError::ChangeGroupNotFound
+        | CoreError::EntityNotFound
+        | CoreError::FieldNotFound
         | CoreError::FileNotFound
         | CoreError::FolderNotFound
         | CoreError::VaultNotFound => Some(StatusCode::NOT_FOUND),
-        CoreError::DuplicateEntityId
+        CoreError::ChangeGroupAlreadyFinished
+        | CoreError::ChangeGroupCancelled
+        | CoreError::DuplicateEntityId
         | CoreError::FolderAlreadyExists
         | CoreError::FolderNotEmpty
         | CoreError::RevisionConflict { .. }
@@ -343,9 +348,9 @@ const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusC
         | CoreError::VaultLimitExceeded { .. }
         | CoreError::VaultPathTooLong { .. }
         | CoreError::WorkspaceStateTooLarge { .. } => Some(StatusCode::PAYLOAD_TOO_LARGE),
-        CoreError::EventSubscriberLimitExceeded { .. } | CoreError::IndexDegraded => {
-            Some(StatusCode::SERVICE_UNAVAILABLE)
-        }
+        CoreError::ChangeGroupLimitExceeded { .. }
+        | CoreError::EventSubscriberLimitExceeded { .. }
+        | CoreError::IndexDegraded => Some(StatusCode::SERVICE_UNAVAILABLE),
         CoreError::IndexFailure(_) | CoreError::Io(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
         CoreError::Plugin(plugin_error) => Some(status_code_for_plugin_error(plugin_error)),
         _ => None,
@@ -422,11 +427,16 @@ mod tests {
     fn assert_core_error_variants_classified(error: &CoreError) -> StatusCode {
         match error {
             CoreError::ConfigScopeForbidden => StatusCode::FORBIDDEN,
-            CoreError::EntityNotFound
+            CoreError::BlockNotFound
+            | CoreError::ChangeGroupNotFound
+            | CoreError::EntityNotFound
+            | CoreError::FieldNotFound
             | CoreError::FileNotFound
             | CoreError::FolderNotFound
             | CoreError::VaultNotFound => StatusCode::NOT_FOUND,
-            CoreError::DuplicateEntityId
+            CoreError::ChangeGroupAlreadyFinished
+            | CoreError::ChangeGroupCancelled
+            | CoreError::DuplicateEntityId
             | CoreError::FolderAlreadyExists
             | CoreError::FolderNotEmpty
             | CoreError::RevisionConflict { .. }
@@ -441,14 +451,15 @@ mod tests {
             | CoreError::VaultLimitExceeded { .. }
             | CoreError::VaultPathTooLong { .. }
             | CoreError::WorkspaceStateTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            CoreError::EventSubscriberLimitExceeded { .. } | CoreError::IndexDegraded => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            CoreError::ChangeGroupLimitExceeded { .. }
+            | CoreError::EventSubscriberLimitExceeded { .. }
+            | CoreError::IndexDegraded => StatusCode::SERVICE_UNAVAILABLE,
             CoreError::IndexFailure(_) | CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             CoreError::Plugin(plugin_error) => {
                 assert_plugin_error_variants_classified(plugin_error)
             }
-            CoreError::ConfigControlCharacter { .. }
+            CoreError::ChangeGroupInvalidInput
+            | CoreError::ConfigControlCharacter { .. }
             | CoreError::ConfigInvalidEscape { .. }
             | CoreError::ConfigInvalidKey
             | CoreError::ConfigInvalidScope
@@ -461,6 +472,8 @@ mod tests {
             | CoreError::EntityDirectiveMismatch
             | CoreError::EntityIdMismatch
             | CoreError::FolderMoveIntoSelf
+            | CoreError::InvalidBlockPatch
+            | CoreError::InvalidBlockPosition
             | CoreError::InvalidFileHandlerSelection
             | CoreError::InvalidFolderName
             | CoreError::InvalidIdentifier

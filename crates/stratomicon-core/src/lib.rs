@@ -29,6 +29,7 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod change_group;
 mod config;
 mod error;
 mod events;
@@ -75,6 +76,12 @@ pub use stratomicon_ruleset::{
 };
 
 pub use crate::api::{CoreApi, RuntimeStatus};
+pub use crate::change_group::{
+    BeginChangeGroupRequest, ChangeGroupEntry, ChangeGroupStatus, ChangeGroupStepOutcome,
+    ChangeGroupSummary, MAX_CHANGE_GROUP_CANCEL_REASON_BYTES, MAX_CHANGE_GROUP_DESCRIPTION_BYTES,
+    MAX_CHANGE_GROUP_ORIGIN_BYTES, MAX_CHANGE_GROUP_TITLE_BYTES, MAX_ENTRIES_PER_CHANGE_GROUP,
+    MAX_RETAINED_CHANGE_GROUPS,
+};
 pub use crate::config::{
     config_value_to_json, json_to_config_value, ConfigDocument, ConfigScope, ConfigSnapshot,
     ConfigValue, CONFIG_FILE_NAME, DEFAULT_EDITOR_TAB_WIDTH, DEFAULT_SERVER_BIND_ADDRESS,
@@ -96,10 +103,13 @@ pub use crate::logging::{
     MAX_LOG_FILE_BYTES, MAX_LOG_LINES, MAX_RETAINED_LOG_DAYS, MAX_RETAINED_LOG_FILES,
 };
 pub use crate::nom::{
-    ArgumentToken, BacklinkEntry, BlockMember, BlockNode, CreateEntityRequest, DeletedBlockRecord,
-    EntityDetail, EntityLink, EntityNode, EntitySummary, FieldNode, FileNode, IndexStats, LinkKind,
-    NomDiagnostic, OutgoingLinkEntry, RawNomSaveResult, RawNomValidation,
-    DEFAULT_TOMBSTONE_RETENTION_DAYS, MAX_TOMBSTONE_RETENTION_DAYS,
+    AppendBlockRequest, ArgumentToken, BacklinkEntry, BlockMember, BlockMoveTarget, BlockNode,
+    BlockUpdatePatch, CreateEntityRequest, DeleteBlockRequest, DeletedBlockRecord, EntityDetail,
+    EntityLink, EntityMutationResult, EntityNode, EntitySummary, FieldNode, FileNode, IndexStats,
+    InsertBlockAfterRequest, LinkKind, MoveBlockRequest, NewBlockInput, NomDiagnostic,
+    OutgoingLinkEntry, RawNomSaveResult, RawNomValidation, RemoveEntityFieldRequest,
+    SetEntityFieldRequest, UpdateBlockRequest, DEFAULT_TOMBSTONE_RETENTION_DAYS,
+    MAX_TOMBSTONE_RETENTION_DAYS,
 };
 pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFIX};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};

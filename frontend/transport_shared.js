@@ -14,8 +14,10 @@ import {
 } from "./transport_errors.js";
 import {
     normalizeActiveSchema,
+    normalizeChangeGroupSummary,
     normalizeEntityDetail,
     normalizeEntityList,
+    normalizeEntityMutationResult,
     normalizeEntityPage,
     normalizeIndexHealthSnapshot,
     normalizeIndexRepairReport,
@@ -64,6 +66,18 @@ const NORMALIZE_NULL = () => null;
  * @type {Readonly<Record<string, { buildArgs?: (...args: Array<any>) => any, getRequestOptions?: (...args: Array<any>) => { keepalive?: boolean } | null, normalize?: (payload: unknown, transportKind: string) => unknown }>>}
  */
 const SHARED_RPC_SPECS = Object.freeze({
+    appendBlock: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeEntityMutationResult,
+    },
+    beginChangeGroup: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeChangeGroupSummary,
+    },
+    cancelChangeGroup: {
+        buildArgs: (changeGroupId, reason = null) => ({ changeGroupId, reason }),
+        normalize: normalizeChangeGroupSummary,
+    },
     clearLogs: { normalize: normalizeLogSnapshot },
     clearWorkspaceState: { normalize: normalizeWorkspaceStateMutation },
     closeVault: { normalize: normalizeRuntimeStatus },
@@ -90,6 +104,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         }),
         normalize: normalizeVaultMutationResult,
     },
+    deleteBlock: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeEntityMutationResult,
+    },
     deleteEntity: {
         buildArgs: (entityId, expectedRevision = null) => ({ entityId, expectedRevision }),
         normalize: normalizeIndexStats,
@@ -108,7 +126,15 @@ const SHARED_RPC_SPECS = Object.freeze({
         }),
         normalize: normalizeIndexStats,
     },
+    finishChangeGroup: {
+        buildArgs: (changeGroupId) => ({ changeGroupId }),
+        normalize: normalizeChangeGroupSummary,
+    },
     getActiveSchema: { normalize: normalizeActiveSchema },
+    getChangeGroup: {
+        buildArgs: (changeGroupId) => ({ changeGroupId }),
+        normalize: normalizeChangeGroupSummary,
+    },
     getConfig: { normalize: normalizeConfigSnapshot },
     getEntity: {
         buildArgs: (entityId) => ({ entityId }),
@@ -124,6 +150,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeSyncRules,
     },
     getWorkspaceState: { normalize: normalizeWorkspaceStateSnapshot },
+    insertBlockAfter: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeEntityMutationResult,
+    },
     invokePluginCommand: {
         buildArgs: (pluginId, command, payload = {}) => ({ command, payload, pluginId }),
     },
@@ -153,6 +183,10 @@ const SHARED_RPC_SPECS = Object.freeze({
             subsystem,
         }),
         normalize: normalizeLogRecordResponse,
+    },
+    moveBlock: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeEntityMutationResult,
     },
     moveEntity: {
         buildArgs: (entityId, newRelativePath, expectedRevision = null) => ({
@@ -320,6 +354,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (scope, key) => ({ key, scope }),
         normalize: normalizeConfigSnapshot,
     },
+    removeEntityField: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeEntityMutationResult,
+    },
     removeVaultFromList: {
         buildArgs: (vaultId) => ({ vaultId }),
         normalize: normalizeVaultRegistrySnapshot,
@@ -346,7 +384,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: NORMALIZE_NULL,
     },
     saveEntity: {
-        buildArgs: (file, expectedRevision) => ({ expectedRevision, file }),
+        buildArgs: (file, expectedRevision, changeGroupId = null) =>
+            changeGroupId === null || changeGroupId === undefined
+                ? { expectedRevision, file }
+                : { changeGroupId, expectedRevision, file },
         normalize: normalizeEntityDetail,
     },
     saveRawConfigNom: {
@@ -400,6 +441,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (scope, key, value) => ({ key, scope, value }),
         normalize: normalizeConfigSnapshot,
     },
+    setEntityField: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeEntityMutationResult,
+    },
     setFileHandler: {
         buildArgs: (extension, handler) => ({ extension, handler }),
         normalize: normalizeFileHandlerList,
@@ -430,6 +475,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     startServer: { normalize: normalizeServerStatus },
     stopServer: { normalize: normalizeServerStatus },
     trimMemory: { normalize: normalizeMemoryTrimReport },
+    updateBlock: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeEntityMutationResult,
+    },
     validateRawNom: {
         buildArgs: (rawSource, relativePath = null) => ({ rawSource, relativePath }),
         normalize: normalizeRawNomValidation,

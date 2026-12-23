@@ -8,12 +8,31 @@ use serde::Deserialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use stratomicon_core::{CoreError, MAX_SEARCH_RESULTS};
 use stratomicon_protocol::{
-    CreateEntityRequestDto, EntityFilterDto, ErrorEnvelopeDto, NomFileDto, VaultFileFilterDto,
+    AppendBlockRequestDto, BeginChangeGroupRequestDto, CreateEntityRequestDto,
+    DeleteBlockRequestDto, EntityFilterDto, ErrorEnvelopeDto, InsertBlockAfterRequestDto,
+    MoveBlockRequestDto, NomFileDto, RemoveEntityFieldRequestDto, SetEntityFieldRequestDto,
+    UpdateBlockRequestDto, VaultFileFilterDto,
 };
 
 use crate::error::ServerError;
 use crate::mcp::protocol::build_complete_result;
 use crate::state::ServerState;
+
+/// Arguments for `cancel_change_group`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelChangeGroupArguments {
+    change_group_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Arguments for `get_change_group` and `finish_change_group`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangeGroupIdArguments {
+    change_group_id: String,
+}
 
 /// Arguments for `delete_entity`.
 #[derive(Deserialize)]
@@ -103,6 +122,8 @@ struct RepairIndexArguments {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveEntityArguments {
+    #[serde(default)]
+    change_group_id: Option<String>,
     expected_revision: String,
     file: NomFileDto,
 }
@@ -125,6 +146,37 @@ struct SaveRawTextArguments {
     relative_path: String,
 }
 
+/// Executes `append_block`.
+pub(super) fn execute_append_block(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: AppendBlockRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().append_block(request)?)
+}
+
+/// Executes `begin_change_group`.
+pub(super) fn execute_begin_change_group(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: BeginChangeGroupRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().begin_change_group(request)?)
+}
+
+/// Executes `cancel_change_group`.
+pub(super) fn execute_cancel_change_group(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: CancelChangeGroupArguments = decode_tool_arguments(arguments)?;
+    to_json_value(
+        state
+            .core()
+            .cancel_change_group(&parsed.change_group_id, parsed.reason.as_deref())?,
+    )
+}
+
 /// Executes `create_entity`.
 pub(super) fn execute_create_entity(
     state: &ServerState,
@@ -145,6 +197,15 @@ pub(super) fn execute_create_folder(
     Ok(json!({ "folders": folders }))
 }
 
+/// Executes `delete_block`.
+pub(super) fn execute_delete_block(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: DeleteBlockRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().delete_block(request)?)
+}
+
 /// Executes `delete_entity`.
 pub(super) fn execute_delete_entity(
     state: &ServerState,
@@ -157,6 +218,15 @@ pub(super) fn execute_delete_entity(
     to_json_value(index_stats)
 }
 
+/// Executes `finish_change_group`.
+pub(super) fn execute_finish_change_group(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: ChangeGroupIdArguments = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().finish_change_group(&parsed.change_group_id)?)
+}
+
 /// Executes `get_active_schema`.
 pub(super) fn execute_get_active_schema(
     state: &ServerState,
@@ -164,6 +234,15 @@ pub(super) fn execute_get_active_schema(
 ) -> Result<JsonValue, ServerError> {
     ensure_empty_arguments(arguments)?;
     to_json_value(state.core().get_active_schema()?)
+}
+
+/// Executes `get_change_group`.
+pub(super) fn execute_get_change_group(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: ChangeGroupIdArguments = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().get_change_group(&parsed.change_group_id)?)
 }
 
 /// Executes `get_config`.
@@ -210,6 +289,15 @@ pub(super) fn execute_get_sync_rules_for(
 ) -> Result<JsonValue, ServerError> {
     let parsed: RelativePathArguments = decode_tool_arguments(arguments)?;
     to_json_value(state.core().get_sync_rules_for(&parsed.relative_path)?)
+}
+
+/// Executes `insert_block_after`.
+pub(super) fn execute_insert_block_after(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: InsertBlockAfterRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().insert_block_after(request)?)
 }
 
 /// Executes `invoke_plugin_command`, enforcing JSON-object `payload` and object `structuredContent`.
@@ -328,6 +416,15 @@ pub(super) fn execute_list_vault_files(
     Ok(JsonValue::Object(payload))
 }
 
+/// Executes `move_block`.
+pub(super) fn execute_move_block(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: MoveBlockRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().move_block(request)?)
+}
+
 /// Executes `move_entity`.
 pub(super) fn execute_move_entity(
     state: &ServerState,
@@ -390,6 +487,15 @@ pub(super) fn execute_rebuild_index(
     to_json_value(state.core().rebuild_index()?)
 }
 
+/// Executes `remove_entity_field`.
+pub(super) fn execute_remove_entity_field(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: RemoveEntityFieldRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().remove_entity_field(request)?)
+}
+
 /// Executes `rename_folder`.
 pub(super) fn execute_rename_folder(
     state: &ServerState,
@@ -417,9 +523,11 @@ pub(super) fn execute_save_entity(
     arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
     let parsed: SaveEntityArguments = decode_tool_arguments(arguments)?;
-    let detail = state
-        .core()
-        .save_entity(parsed.file, &parsed.expected_revision)?;
+    let detail = state.core().save_entity_in_group(
+        parsed.file,
+        &parsed.expected_revision,
+        parsed.change_group_id.as_deref(),
+    )?;
     to_json_value(detail)
 }
 
@@ -449,6 +557,24 @@ pub(super) fn execute_save_raw_text_file(
         &parsed.expected_revision,
     )?;
     to_json_value(saved)
+}
+
+/// Executes `set_entity_field`.
+pub(super) fn execute_set_entity_field(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: SetEntityFieldRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().set_entity_field(request)?)
+}
+
+/// Executes `update_block`.
+pub(super) fn execute_update_block(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: UpdateBlockRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().update_block(request)?)
 }
 
 /// Wraps a sanitized [`ServerError`] into an MCP `2026-07-28` `CallToolResult` with `isError: true`.

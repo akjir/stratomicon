@@ -173,6 +173,9 @@ export function resolveTauriInvoker(tauriGlobal) {
  */
 function createTauriCoreExecutors(invoke) {
     return {
+        appendBlock: (args) => invoke("append_block", args),
+        beginChangeGroup: (args) => invoke("begin_change_group", args),
+        cancelChangeGroup: (args) => invoke("cancel_change_group", args),
         clearLogs: () => invoke("clear_logs"),
         clearWorkspaceState: () => invoke("clear_workspace_state"),
         closeVault: () => invoke("close_vault"),
@@ -180,10 +183,13 @@ function createTauriCoreExecutors(invoke) {
         createEntity: (args) => invoke("create_entity", args),
         createFolder: (args) => invoke("create_folder", args),
         createVault: (args) => invoke("create_vault", args),
+        deleteBlock: (args) => invoke("delete_block", args),
         deleteEntity: (args) => invoke("delete_entity", args),
         deleteFolder: (args) => invoke("delete_folder", args),
         deleteVaultFile: (args) => invoke("delete_vault_file", args),
+        finishChangeGroup: (args) => invoke("finish_change_group", args),
         getActiveSchema: () => invoke("get_active_schema"),
+        getChangeGroup: (args) => invoke("get_change_group", args),
         getConfig: () => invoke("get_config"),
         getEntity: (args) => invoke("get_entity", args),
         getIndexHealth: () => invoke("get_index_health"),
@@ -193,6 +199,7 @@ function createTauriCoreExecutors(invoke) {
         getServerStatus: () => invoke("get_server_status"),
         getSyncRulesFor: (args) => invoke("get_sync_rules_for", args),
         getWorkspaceState: () => invoke("get_workspace_state"),
+        insertBlockAfter: (args) => invoke("insert_block_after", args),
         invokePluginCommand: (args) => invoke("invoke_plugin_command", args),
         listEntities: (args) => invoke("list_entities", args),
         listEntitiesPage: (args) => invoke("list_entities_page", args),
@@ -203,6 +210,7 @@ function createTauriCoreExecutors(invoke) {
         listVaultFilesPage: (args) => invoke("list_vault_files_page", args),
         listVaults: () => invoke("list_vaults"),
         logEvent: (args) => invoke("log_event", args),
+        moveBlock: (args) => invoke("move_block", args),
         moveEntity: (args) => invoke("move_entity", args),
         moveFolder: (args) => invoke("move_folder", args),
         moveVault: (args) => invoke("move_vault", args),
@@ -231,6 +239,7 @@ function createTauriCoreExecutors(invoke) {
         readVaultFileBase64: (args) => invoke("read_vault_file_base64", args),
         rebuildIndex: () => invoke("rebuild_index"),
         removeConfigOption: (args) => invoke("remove_config_option", args),
+        removeEntityField: (args) => invoke("remove_entity_field", args),
         removeVaultFromList: (args) => invoke("remove_vault_from_list", args),
         renameFolder: (args) => invoke("rename_folder", args),
         renameVault: (args) => invoke("rename_vault", args),
@@ -247,6 +256,7 @@ function createTauriCoreExecutors(invoke) {
         saveWorkspaceStateBatch: (args) => invoke("save_workspace_state_batch", { update: args }),
         setAllowExternalPlugins: (args) => invoke("set_allow_external_plugins", args),
         setConfigOption: (args) => invoke("set_config_option", args),
+        setEntityField: (args) => invoke("set_entity_field", args),
         setFileHandler: (args) => invoke("set_file_handler", args),
         setGlobalWasmEnabled: (args) => invoke("set_global_wasm_enabled", args),
         setPluginEnabled: (args) => invoke("set_plugin_enabled", args),
@@ -256,6 +266,7 @@ function createTauriCoreExecutors(invoke) {
         startServer: () => invoke("start_server"),
         stopServer: () => invoke("stop_server"),
         trimMemory: () => invoke("trim_memory"),
+        updateBlock: (args) => invoke("update_block", args),
         validateRawNom: (args) => invoke("validate_raw_nom", args),
     };
 }

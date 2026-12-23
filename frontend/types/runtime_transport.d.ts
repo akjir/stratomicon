@@ -232,6 +232,12 @@ interface FilePickerOptions {
 /** Unified frontend-to-core transport contract implemented by Tauri IPC and HTTP adapters. */
 interface StratomiconTransport {
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
+    appendBlock?: (request: AppendBlockRequest) => Promise<EntityMutationResult>;
+    beginChangeGroup?: (request: BeginChangeGroupRequest) => Promise<ChangeGroupSummary>;
+    cancelChangeGroup?: (
+        changeGroupId: string,
+        reason?: string | null
+    ) => Promise<ChangeGroupSummary>;
     clearLogs: () => Promise<LogSnapshot>;
     clearWorkspaceState?: () => Promise<WorkspaceStateMutation>;
     closeVault: () => Promise<RuntimeStatus>;
@@ -247,13 +253,16 @@ interface StratomiconTransport {
         vaultName: string,
         seedIfEmpty?: boolean
     ) => Promise<VaultMutationResult>;
+    deleteBlock?: (request: DeleteBlockRequest) => Promise<EntityMutationResult>;
     deleteEntity: (entityId: string, expectedRevision?: string | null) => Promise<IndexStats>;
     deleteFolder?: (relativePath: string, recursive?: boolean) => Promise<DeletedFolder>;
     deleteVaultFile?: (
         relativePath: string,
         expectedRevision?: string | null
     ) => Promise<IndexStats>;
+    finishChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getActiveSchema: () => Promise<ActiveSchema>;
+    getChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getConfig: () => Promise<ConfigSnapshot>;
     getEntity: (entityId: string) => Promise<EntityDetail>;
     getIndexHealth?: () => Promise<IndexHealthSnapshot>;
@@ -265,6 +274,7 @@ interface StratomiconTransport {
     getSyncRulesFor: (relativePath: string) => Promise<ResolvedSyncRules>;
     getWindowState: () => Promise<WindowState>;
     getWorkspaceState?: () => Promise<WorkspaceStateSnapshot>;
+    insertBlockAfter?: (request: InsertBlockAfterRequest) => Promise<EntityMutationResult>;
     invokePluginCommand: (
         pluginId: string,
         command: string,
@@ -287,6 +297,7 @@ interface StratomiconTransport {
         message?: string | null
     ) => Promise<LogRecordResponse>;
     minimizeWindow: () => Promise<null>;
+    moveBlock?: (request: MoveBlockRequest) => Promise<EntityMutationResult>;
     moveEntity: (
         entityId: string,
         newRelativePath: string,
@@ -462,6 +473,7 @@ interface StratomiconTransport {
     readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
     rebuildIndex: () => Promise<IndexStats>;
     removeConfigOption: (scope: ConfigScope, key: string) => Promise<ConfigSnapshot>;
+    removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;
     removeVaultFromList: (vaultId: string) => Promise<VaultRegistrySnapshot>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
     renameVault: (vaultId: string, newName: string) => Promise<VaultMutationResult>;
@@ -471,7 +483,11 @@ interface StratomiconTransport {
     resolveVaultFileUrl: (relativePath: string) => string | null;
     revealFileInExplorer: (relativePath: string) => Promise<null>;
     revealVaultInExplorer: (vaultId: string) => Promise<null>;
-    saveEntity: (file: NomFile, expectedRevision: string) => Promise<EntityDetail>;
+    saveEntity: (
+        file: NomFile,
+        expectedRevision: string,
+        changeGroupId?: string | null
+    ) => Promise<EntityDetail>;
     saveFile: (options?: FilePickerOptions) => Promise<string | null>;
     saveRawConfigNom: (rawSource: string) => Promise<ConfigSnapshot>;
     saveRawNom: (
@@ -505,6 +521,7 @@ interface StratomiconTransport {
         key: string,
         value: ConfigValue
     ) => Promise<ConfigSnapshot>;
+    setEntityField?: (request: SetEntityFieldRequest) => Promise<EntityMutationResult>;
     setFileHandler: (extension: string, handler: string) => Promise<FileHandlerPreference[]>;
     setGlobalWasmEnabled: (enabled: boolean) => Promise<PluginDescriptor[]>;
     setPluginEnabled: (pluginId: string, enabled: boolean) => Promise<PluginDescriptor>;
@@ -528,6 +545,7 @@ interface StratomiconTransport {
     subscribeWindowStateChanged?: (handler: (windowState: WindowState) => void) => () => void;
     toggleMaximizeWindow: () => Promise<WindowState>;
     trimMemory?: () => Promise<MemoryTrimReport>;
+    updateBlock?: (request: UpdateBlockRequest) => Promise<EntityMutationResult>;
     validateRawNom: (
         rawSource: string,
         relativePath?: string | null

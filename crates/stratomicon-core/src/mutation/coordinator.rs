@@ -110,6 +110,45 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         self.index
     }
 
+    /// Returns the classified [`MutationOrigin`] tagging this coordinator instance.
+    #[must_use]
+    pub(super) const fn origin(&self) -> MutationOrigin {
+        self.origin
+    }
+
+    /// Executes Stages 1 and 2 only (Prepare/Validate -> Revision Check) without invoking Stage 3
+    /// (`FileStore` writes), Stage 4 (`IndexService` updates), recovery ledger markers, or Stage 5
+    /// (`EventBus` / `LogStore`). Used for `dry_run` preview operations.
+    pub(super) fn run_dry_run_stages_one_and_two<Prepared, Output, PrepareFn, FinalizeFn>(
+        &self,
+        kind: MutationKind,
+        revision_check: &RevisionCheck,
+        prepare: PrepareFn,
+        finalize: FinalizeFn,
+    ) -> Result<Output, CoreError>
+    where
+        PrepareFn: FnOnce(
+            &FileStore,
+            &IndexService,
+            &CompiledRegistry,
+        ) -> Result<PreparedStage<Prepared>, CoreError>,
+        FinalizeFn: FnOnce(&IndexService, &CompiledRegistry, Prepared) -> Result<Output, CoreError>,
+    {
+        // Stage 1: Prepare & Validate (read-only; zero disk, index, or event side effects).
+        let prepared = prepare(self.files, self.index, self.rulesets)?;
+
+        // Stage 2: Revision Check (strict optimistic-concurrency verification).
+        self.revision_guard.verify(
+            kind,
+            self.origin,
+            &prepared.target_path,
+            revision_check,
+            &prepared.observed_revision,
+        )?;
+
+        finalize(self.index, self.rulesets, prepared.payload)
+    }
+
     /// Executes one mutation through the fixed five-stage pipeline:
     /// Prepare/Validate -> Revision Check -> `FileStore` Persist (Commit Point) -> `IndexService` Update -> `EventBus` Publish.
     ///

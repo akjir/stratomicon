@@ -9,6 +9,7 @@ mod coordinator;
 mod entity_ops;
 mod file_ops;
 mod helpers;
+mod patch_ops;
 mod reconcile;
 mod types;
 
@@ -17,4 +18,5 @@ pub(crate) use self::helpers::{
     assemble_entity_detail, assemble_entity_detail_degraded, collect_ruleset_authoring_errors,
     validate_layer1_for_path,
 };
+pub(crate) use self::patch_ops::PatchExecutionOptions;
 pub(crate) use self::types::MutationOrigin;

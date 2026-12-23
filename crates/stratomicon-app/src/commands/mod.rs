@@ -3,8 +3,10 @@
 
 //! Tauri v2 IPC command handlers and audited invoke-handler registration grouped by domain.
 
+pub(crate) mod change_groups;
 pub(crate) mod config_logs;
 pub(crate) mod entities;
+pub(crate) mod entity_patches;
 pub(crate) mod files;
 pub(crate) mod platform_window;
 pub(crate) mod plugins;
@@ -28,6 +30,10 @@ static DEBUG_LOGGING_ENABLED: OnceLock<bool> = OnceLock::new();
 macro_rules! build_tauri_invoke_handler {
     () => {
         tauri::generate_handler![
+            change_groups::begin_change_group,
+            change_groups::cancel_change_group,
+            change_groups::finish_change_group,
+            change_groups::get_change_group,
             config_logs::clear_logs,
             config_logs::get_config,
             config_logs::get_lock_telemetry,
@@ -65,6 +71,13 @@ macro_rules! build_tauri_invoke_handler {
             entities::save_raw_nom,
             entities::save_raw_nom_file,
             entities::validate_raw_nom,
+            entity_patches::append_block,
+            entity_patches::delete_block,
+            entity_patches::insert_block_after,
+            entity_patches::move_block,
+            entity_patches::remove_entity_field,
+            entity_patches::set_entity_field,
+            entity_patches::update_block,
             files::copy_vault_file,
             files::delete_vault_file,
             files::get_sync_rules_for,

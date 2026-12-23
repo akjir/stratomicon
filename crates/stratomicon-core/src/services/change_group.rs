@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Bounded in-memory change group lifecycle service ([`ChangeGroupService`]) supporting batch
+//! mutation tracking, dry-run preview aggregation, cooperative cancellation, and consolidated
+//! `LogStore` audit records.
+//!
+//! # Guarantee Boundary
+//!
+//! Change groups do **not** implement atomic multi-file ACID transactions. Individual file writes
+//! already committed to disk before cancellation or partial failure remain on disk; recorded
+//! before/after content revisions provide the hook for future local version history recovery.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use stratomicon_library::nom_base::model::is_forbidden_nom_scalar;
+use stratomicon_library::{generate_base62_id, NomUtcTimestamp, NOM_ENTITY_ID_LEN};
+
+use crate::change_group::{
+    BeginChangeGroupRequest, ChangeGroupEntry, ChangeGroupStatus, ChangeGroupStepOutcome,
+    ChangeGroupSummary, MAX_CHANGE_GROUP_CANCEL_REASON_BYTES, MAX_CHANGE_GROUP_DESCRIPTION_BYTES,
+    MAX_CHANGE_GROUP_ORIGIN_BYTES, MAX_CHANGE_GROUP_TITLE_BYTES, MAX_ENTRIES_PER_CHANGE_GROUP,
+    MAX_RETAINED_CHANGE_GROUPS,
+};
+use crate::error::CoreError;
+use crate::events::{CoreEvent, MutationSource};
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
+
+use super::telemetry::EventLogSink;
+
+/// Maximum retry attempts when generating a unique change group ID.
+const MAX_ID_ATTEMPTS: usize = 64;
+
+/// Prefix distinguishing change group IDs from 10-character Base62 entity IDs.
+const CHANGE_GROUP_ID_PREFIX: &str = "cg-";
+
+/// Input payload describing one completed, previewed, or failed step recorded into a change group.
+pub(crate) struct RecordedChangeGroupStep {
+    pub(crate) after_revision: Option<String>,
+    pub(crate) before_revision: Option<String>,
+    pub(crate) block_id: Option<String>,
+    pub(crate) conflict_current_revision: Option<String>,
+    pub(crate) entity_id: String,
+    pub(crate) error_code: Option<String>,
+    pub(crate) error_message: Option<String>,
+    pub(crate) field_name: Option<String>,
+    pub(crate) operation: String,
+    pub(crate) outcome: ChangeGroupStepOutcome,
+    pub(crate) relative_path: Option<String>,
+}
+
+/// Bounded in-memory registry of active and recently finished change groups for the open vault.
+pub(crate) struct ChangeGroupService {
+    groups: BTreeMap<String, ChangeGroupRecord>,
+    insertion_order: VecDeque<String>,
+}
+
+impl ChangeGroupService {
+    /// Creates an empty change group registry.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            groups: BTreeMap::new(),
+            insertion_order: VecDeque::with_capacity(MAX_RETAINED_CHANGE_GROUPS),
+        }
+    }
+
+    /// Starts a new [`ChangeGroupSummary`] bound to `vault_epoch` and logs its creation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ChangeGroupInvalidInput`] on invalid or oversized metadata, or
+    /// [`CoreError::ChangeGroupLimitExceeded`] when `MAX_RETAINED_CHANGE_GROUPS` active groups
+    /// are already open.
+    pub(crate) fn begin(
+        &mut self,
+        request: &BeginChangeGroupRequest,
+        vault_epoch: u64,
+        source: MutationSource,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<ChangeGroupSummary, CoreError> {
+        let title = validate_single_line_text(&request.title, MAX_CHANGE_GROUP_TITLE_BYTES, false)?;
+        let description = match request.description.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_multiline_text(
+                raw,
+                MAX_CHANGE_GROUP_DESCRIPTION_BYTES,
+            )?),
+            _ => None,
+        };
+        let origin = match request.origin.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                validate_origin_label(raw, MAX_CHANGE_GROUP_ORIGIN_BYTES)?
+            }
+            _ => source.as_str().to_owned(),
+        };
+        if let Some(planned) = request.planned_count {
+            if planned > MAX_ENTRIES_PER_CHANGE_GROUP {
+                return Err(CoreError::ChangeGroupInvalidInput);
+            }
+        }
+
+        self.ensure_capacity()?;
+        let change_group_id = self.allocate_unique_id()?;
+        let record = ChangeGroupRecord {
+            affected_entity_ids: BTreeSet::new(),
+            cancel_reason: None,
+            change_group_id: change_group_id.clone(),
+            created_at: NomUtcTimestamp::now(),
+            description,
+            dry_run: request.dry_run,
+            entries: Vec::new(),
+            failed_count: 0,
+            finished_at: None,
+            mutation_source: source.as_str().to_owned(),
+            origin,
+            planned_count: request.planned_count,
+            previewed_count: 0,
+            status: ChangeGroupStatus::Active,
+            succeeded_count: 0,
+            title,
+            vault_epoch,
+        };
+        let summary = record.to_summary();
+        self.groups.insert(change_group_id.clone(), record);
+        self.insertion_order.push_back(change_group_id);
+
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "change_group.begin",
+            None,
+            |fields| {
+                fields.insert("id".to_owned(), summary.change_group_id.clone());
+                fields.insert("origin".to_owned(), summary.origin.clone());
+                fields.insert("source".to_owned(), summary.mutation_source.clone());
+                fields.insert("dry_run".to_owned(), summary.dry_run.to_string());
+                if let Some(planned) = summary.planned_count {
+                    fields.insert("planned".to_owned(), planned.to_string());
+                }
+            },
+        );
+        emit_change_group_updated(sink, &summary);
+        Ok(summary)
+    }
+
+    /// Cancels an active change group cooperatively so subsequent mutations are rejected before Stage 3.
+    ///
+    /// Already-committed steps remain persisted on disk (no global multi-file ACID rollback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ChangeGroupNotFound`], [`CoreError::ChangeGroupAlreadyFinished`], or
+    /// [`CoreError::ChangeGroupInvalidInput`].
+    pub(crate) fn cancel(
+        &mut self,
+        change_group_id: &str,
+        reason: Option<&str>,
+        source: MutationSource,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<ChangeGroupSummary, CoreError> {
+        let sanitized_reason = match reason {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_single_line_text(
+                raw,
+                MAX_CHANGE_GROUP_CANCEL_REASON_BYTES,
+                true,
+            )?),
+            _ => None,
+        };
+        let record = self
+            .groups
+            .get_mut(change_group_id)
+            .ok_or(CoreError::ChangeGroupNotFound)?;
+        match record.status {
+            ChangeGroupStatus::Completed | ChangeGroupStatus::PartiallyFailed => {
+                return Err(CoreError::ChangeGroupAlreadyFinished);
+            }
+            ChangeGroupStatus::Cancelled => {
+                return Ok(record.to_summary());
+            }
+            ChangeGroupStatus::Active => {
+                record.status = ChangeGroupStatus::Cancelled;
+                record.finished_at = Some(NomUtcTimestamp::now());
+                record.cancel_reason = sanitized_reason;
+            }
+        }
+        let summary = record.to_summary();
+        log_terminal_change_group(
+            sink,
+            "change_group.cancel",
+            LogLevel::Warn,
+            source,
+            &summary,
+        );
+        emit_change_group_updated(sink, &summary);
+        Ok(summary)
+    }
+
+    /// Clears all in-memory change groups during vault teardown so groups never cross vault epochs.
+    pub(crate) fn clear_for_vault_close(&mut self) {
+        self.groups.clear();
+        self.insertion_order.clear();
+    }
+
+    /// Finishes an active change group (`Completed` when `failed_count == 0`, else `PartiallyFailed`)
+    /// and writes a consolidated audit log entry to `LogStore`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ChangeGroupNotFound`] or [`CoreError::ChangeGroupCancelled`].
+    pub(crate) fn finish(
+        &mut self,
+        change_group_id: &str,
+        source: MutationSource,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<ChangeGroupSummary, CoreError> {
+        let record = self
+            .groups
+            .get_mut(change_group_id)
+            .ok_or(CoreError::ChangeGroupNotFound)?;
+        match record.status {
+            ChangeGroupStatus::Cancelled => return Err(CoreError::ChangeGroupCancelled),
+            ChangeGroupStatus::Completed | ChangeGroupStatus::PartiallyFailed => {
+                return Ok(record.to_summary());
+            }
+            ChangeGroupStatus::Active => {
+                record.status = if record.failed_count > 0 {
+                    ChangeGroupStatus::PartiallyFailed
+                } else {
+                    ChangeGroupStatus::Completed
+                };
+                record.finished_at = Some(NomUtcTimestamp::now());
+            }
+        }
+        let summary = record.to_summary();
+        let level = if summary.status == ChangeGroupStatus::PartiallyFailed {
+            LogLevel::Warn
+        } else {
+            LogLevel::Info
+        };
+        log_terminal_change_group(sink, "change_group.finish", level, source, &summary);
+        emit_change_group_updated(sink, &summary);
+        Ok(summary)
+    }
+
+    /// Returns a point-in-time progress and audit summary for `change_group_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ChangeGroupNotFound`] when the group does not exist or was evicted.
+    pub(crate) fn get(&self, change_group_id: &str) -> Result<ChangeGroupSummary, CoreError> {
+        self.groups
+            .get(change_group_id)
+            .map(ChangeGroupRecord::to_summary)
+            .ok_or(CoreError::ChangeGroupNotFound)
+    }
+
+    /// Pre-validates that `change_group_id` exists, matches `vault_epoch`, is still `Active`,
+    /// and has remaining entry capacity, returning the group's `dry_run` mode flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ChangeGroupNotFound`], [`CoreError::StaleVaultEpoch`],
+    /// [`CoreError::ChangeGroupCancelled`], [`CoreError::ChangeGroupAlreadyFinished`], or
+    /// [`CoreError::ChangeGroupLimitExceeded`].
+    pub(crate) fn prepare_step(
+        &self,
+        change_group_id: &str,
+        vault_epoch: u64,
+    ) -> Result<bool, CoreError> {
+        let record = self
+            .groups
+            .get(change_group_id)
+            .ok_or(CoreError::ChangeGroupNotFound)?;
+        if record.vault_epoch != vault_epoch {
+            return Err(CoreError::StaleVaultEpoch);
+        }
+        match record.status {
+            ChangeGroupStatus::Active => {}
+            ChangeGroupStatus::Cancelled => return Err(CoreError::ChangeGroupCancelled),
+            ChangeGroupStatus::Completed | ChangeGroupStatus::PartiallyFailed => {
+                return Err(CoreError::ChangeGroupAlreadyFinished);
+            }
+        }
+        if record.entries.len() >= MAX_ENTRIES_PER_CHANGE_GROUP {
+            return Err(CoreError::ChangeGroupLimitExceeded {
+                max_limit: MAX_ENTRIES_PER_CHANGE_GROUP,
+            });
+        }
+        Ok(record.dry_run)
+    }
+
+    /// Appends one completed, previewed, or failed step to `change_group_id` and emits
+    /// [`CoreEvent::ChangeGroupUpdated`].
+    pub(crate) fn record_step(
+        &mut self,
+        change_group_id: &str,
+        step: RecordedChangeGroupStep,
+        sink: &mut EventLogSink<'_>,
+    ) {
+        let Some(record) = self.groups.get_mut(change_group_id) else {
+            return;
+        };
+        if record.entries.len() >= MAX_ENTRIES_PER_CHANGE_GROUP {
+            return;
+        }
+        let step_index = record.entries.len() + 1;
+        record.affected_entity_ids.insert(step.entity_id.clone());
+        match step.outcome {
+            ChangeGroupStepOutcome::Committed => {
+                record.succeeded_count = record.succeeded_count.saturating_add(1);
+            }
+            ChangeGroupStepOutcome::Failed => {
+                record.failed_count = record.failed_count.saturating_add(1);
+            }
+            ChangeGroupStepOutcome::Previewed => {
+                record.previewed_count = record.previewed_count.saturating_add(1);
+            }
+        }
+        record.entries.push(ChangeGroupEntry {
+            after_revision: step.after_revision,
+            before_revision: step.before_revision,
+            block_id: step.block_id,
+            conflict_current_revision: step.conflict_current_revision,
+            entity_id: step.entity_id,
+            error_code: step.error_code,
+            error_message: step.error_message,
+            field_name: step.field_name,
+            operation: step.operation,
+            outcome: step.outcome,
+            relative_path: step.relative_path,
+            step_index,
+            timestamp: NomUtcTimestamp::now(),
+        });
+        let summary = record.to_summary();
+        emit_change_group_updated(sink, &summary);
+    }
+
+    /// Allocates a unique `cg-<10-base62>` identifier not currently stored in `self.groups`.
+    fn allocate_unique_id(&self) -> Result<String, CoreError> {
+        for _ in 0..MAX_ID_ATTEMPTS {
+            let candidate = format!(
+                "{CHANGE_GROUP_ID_PREFIX}{}",
+                generate_base62_id(NOM_ENTITY_ID_LEN)
+            );
+            if !self.groups.contains_key(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(CoreError::ChangeGroupLimitExceeded {
+            max_limit: MAX_RETAINED_CHANGE_GROUPS,
+        })
+    }
+
+    /// Evicts the oldest non-`Active` group when at capacity, or fails if all retained groups are `Active`.
+    fn ensure_capacity(&mut self) -> Result<(), CoreError> {
+        if self.groups.len() < MAX_RETAINED_CHANGE_GROUPS {
+            return Ok(());
+        }
+        let evict_index = self.insertion_order.iter().position(|id| {
+            self.groups
+                .get(id)
+                .is_none_or(|record| record.status != ChangeGroupStatus::Active)
+        });
+        let Some(index) = evict_index else {
+            return Err(CoreError::ChangeGroupLimitExceeded {
+                max_limit: MAX_RETAINED_CHANGE_GROUPS,
+            });
+        };
+        if let Some(evicted_id) = self.insertion_order.remove(index) {
+            self.groups.remove(&evicted_id);
+        }
+        Ok(())
+    }
+}
+
+/// Internal mutable storage record for one tracked change group.
+struct ChangeGroupRecord {
+    affected_entity_ids: BTreeSet<String>,
+    cancel_reason: Option<String>,
+    change_group_id: String,
+    created_at: NomUtcTimestamp,
+    description: Option<String>,
+    dry_run: bool,
+    entries: Vec<ChangeGroupEntry>,
+    failed_count: usize,
+    finished_at: Option<NomUtcTimestamp>,
+    mutation_source: String,
+    origin: String,
+    planned_count: Option<usize>,
+    previewed_count: usize,
+    status: ChangeGroupStatus,
+    succeeded_count: usize,
+    title: String,
+    vault_epoch: u64,
+}
+
+impl ChangeGroupRecord {
+    /// Projects this internal record into a public [`ChangeGroupSummary`].
+    fn to_summary(&self) -> ChangeGroupSummary {
+        ChangeGroupSummary {
+            affected_entity_ids: self.affected_entity_ids.iter().cloned().collect(),
+            cancel_reason: self.cancel_reason.clone(),
+            change_group_id: self.change_group_id.clone(),
+            created_at: self.created_at,
+            description: self.description.clone(),
+            dry_run: self.dry_run,
+            entries: self.entries.clone(),
+            failed_count: self.failed_count,
+            finished_at: self.finished_at,
+            mutation_source: self.mutation_source.clone(),
+            origin: self.origin.clone(),
+            planned_count: self.planned_count,
+            previewed_count: self.previewed_count,
+            status: self.status,
+            succeeded_count: self.succeeded_count,
+            title: self.title.clone(),
+            vault_epoch: self.vault_epoch,
+        }
+    }
+}
+
+/// Emits a [`CoreEvent::ChangeGroupUpdated`] notification summarizing `summary`.
+fn emit_change_group_updated(sink: &mut EventLogSink<'_>, summary: &ChangeGroupSummary) {
+    sink.emit(CoreEvent::ChangeGroupUpdated {
+        change_group_id: summary.change_group_id.clone(),
+        dry_run: summary.dry_run,
+        failed_count: summary.failed_count,
+        planned_count: summary.planned_count,
+        previewed_count: summary.previewed_count,
+        status: summary.status,
+        succeeded_count: summary.succeeded_count,
+        title: summary.title.clone(),
+    });
+}
+
+/// Records a consolidated audit entry into `LogStore` when a change group finishes or cancels.
+fn log_terminal_change_group(
+    sink: &mut EventLogSink<'_>,
+    event_name: &str,
+    level: LogLevel,
+    source: MutationSource,
+    summary: &ChangeGroupSummary,
+) {
+    sink.record_log_lazy(
+        level,
+        &LogSource::CoreSubsystem(LogSubsystem::Core),
+        event_name,
+        Some(summary.title.as_str()),
+        |fields| {
+            fields.insert("id".to_owned(), summary.change_group_id.clone());
+            fields.insert("status".to_owned(), summary.status.as_str().to_owned());
+            fields.insert("origin".to_owned(), summary.origin.clone());
+            fields.insert("source".to_owned(), source.as_str().to_owned());
+            fields.insert("dry_run".to_owned(), summary.dry_run.to_string());
+            fields.insert("succeeded".to_owned(), summary.succeeded_count.to_string());
+            fields.insert("previewed".to_owned(), summary.previewed_count.to_string());
+            fields.insert("failed".to_owned(), summary.failed_count.to_string());
+            fields.insert(
+                "entities".to_owned(),
+                summary.affected_entity_ids.len().to_string(),
+            );
+            if let Some(reason) = &summary.cancel_reason {
+                fields.insert("reason".to_owned(), reason.clone());
+            }
+        },
+    );
+}
+
+/// Validates a bounded optional multi-line description string rejecting NUL and forbidden control/BiDi scalars.
+fn validate_multiline_text(raw: &str, max_bytes: usize) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.len() > max_bytes {
+        return Err(CoreError::ChangeGroupInvalidInput);
+    }
+    if trimmed.chars().any(is_forbidden_nom_scalar) {
+        return Err(CoreError::ChangeGroupInvalidInput);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates a bounded safe-ASCII origin label (`[A-Za-z0-9_.:/-]`).
+fn validate_origin_label(raw: &str, max_bytes: usize) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_bytes {
+        return Err(CoreError::ChangeGroupInvalidInput);
+    }
+    let valid = trimmed.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':' | b'/')
+    });
+    if !valid {
+        return Err(CoreError::ChangeGroupInvalidInput);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates a bounded single-line text value rejecting newlines, NUL, and forbidden control/BiDi scalars.
+fn validate_single_line_text(
+    raw: &str,
+    max_bytes: usize,
+    allow_empty: bool,
+) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if (!allow_empty && trimmed.is_empty()) || trimmed.len() > max_bytes {
+        return Err(CoreError::ChangeGroupInvalidInput);
+    }
+    if trimmed
+        .chars()
+        .any(|scalar| scalar == '\n' || scalar == '\r' || is_forbidden_nom_scalar(scalar))
+    {
+        return Err(CoreError::ChangeGroupInvalidInput);
+    }
+    Ok(trimmed.to_owned())
+}

@@ -327,13 +327,20 @@ pub(crate) async fn repair_index(
 pub(crate) async fn save_entity(
     file: NomFileDto,
     expected_revision: String,
+    change_group_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<EntityDetailDto, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "vault",
         "Handled save_entity IPC request.",
-        move |app_state| app_state.core().save_entity(file, &expected_revision),
+        move |app_state| {
+            app_state.core().save_entity_in_group(
+                file,
+                &expected_revision,
+                change_group_id.as_deref(),
+            )
+        },
     )
     .await
 }

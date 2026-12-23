@@ -27,6 +27,26 @@ macro_rules! forward_core_event {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum CoreEventDto {
+    /// A tracked batch change group started, recorded a step, finished, or was cancelled.
+    #[serde(rename_all = "camelCase")]
+    ChangeGroupUpdated {
+        /// Stable unique change group identifier (`cg-<10-base62>`).
+        change_group_id: String,
+        /// True when the change group runs exclusively in dry-run preview mode.
+        dry_run: bool,
+        /// Count of failed steps recorded so far.
+        failed_count: usize,
+        /// Optional caller-declared planned step count.
+        planned_count: Option<usize>,
+        /// Count of dry-run previewed steps recorded so far.
+        previewed_count: usize,
+        /// Current lifecycle state (`"active"`, `"completed"`, `"cancelled"`, `"partially_failed"`).
+        status: &'static str,
+        /// Count of committed steps recorded so far.
+        succeeded_count: usize,
+        /// Short title identifying the change group.
+        title: String,
+    },
     /// One or more configuration options changed in `config.nom`.
     #[serde(rename_all = "camelCase")]
     ConfigChanged {
@@ -240,6 +260,25 @@ impl From<CoreEvent> for CoreEventDto {
                 VaultFileMoved { new_relative_path, old_relative_path },
             },
             {
+                CoreEvent::ChangeGroupUpdated {
+                    change_group_id,
+                    dry_run,
+                    failed_count,
+                    planned_count,
+                    previewed_count,
+                    status,
+                    succeeded_count,
+                    title,
+                } => Self::ChangeGroupUpdated {
+                    change_group_id,
+                    dry_run,
+                    failed_count,
+                    planned_count,
+                    previewed_count,
+                    status: status.as_str(),
+                    succeeded_count,
+                    title,
+                },
                 CoreEvent::ConfigChanged { keys, scope } => config_changed(keys, scope),
                 CoreEvent::IndexHealthChanged { health } => Self::IndexHealthChanged {
                     health: IndexHealthSnapshotDto::from(health),

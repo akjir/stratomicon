@@ -30,6 +30,7 @@ use crate::storage::vault::registry::{
 use crate::storage::vault::{OpenVault, VaultSnapshot};
 use crate::workspace_state::{delete_workspace_state_file, WORKSPACE_STATE_FILE_NAME};
 
+use super::change_group::ChangeGroupService;
 use super::config::ConfigService;
 use super::logging::LogService;
 use super::plugin::PluginService;
@@ -53,6 +54,7 @@ pub struct MemoryTrimReport {
 /// Borrowed subsystem dependencies passed into [`VaultSession`] lifecycle transitions.
 pub(crate) struct VaultLifecycleDeps<'a> {
     pub(crate) active_source: MutationSource,
+    pub(crate) change_groups: &'a mut ChangeGroupService,
     pub(crate) config: &'a mut ConfigService,
     pub(crate) events: &'a mut EventBus,
     pub(crate) logging: &'a mut LogService,
@@ -150,6 +152,7 @@ impl VaultSession {
             deps.plugins.sync_active_rulesets(None, &mut sink);
         }
         deps.workspace.detach_vault();
+        deps.change_groups.clear_for_vault_close();
         self.session.mark_vault_closed();
         deps.logging.set_vault_context(None);
 

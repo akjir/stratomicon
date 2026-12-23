@@ -7,21 +7,47 @@
 use stratomicon_plugin::PluginPermission;
 
 use crate::api::CoreApi;
+use crate::change_group::ChangeGroupStepOutcome;
 use crate::error::CoreError;
 use crate::index_health::IndexHealthSnapshot;
-use crate::mutation::MutationOrigin;
+use crate::mutation::{MutationOrigin, PatchExecutionOptions};
 use crate::nom::{
-    CreateEntityRequest, EntityDetail, EntitySummary, FileNode, IndexStats, RawNomSaveResult,
-    RawNomValidation,
+    AppendBlockRequest, CreateEntityRequest, DeleteBlockRequest, EntityDetail,
+    EntityMutationResult, EntityPatchKind, EntitySummary, FileNode, IndexStats,
+    InsertBlockAfterRequest, MoveBlockRequest, RawNomSaveResult, RawNomValidation,
+    RemoveEntityFieldRequest, SetEntityFieldRequest, UpdateBlockRequest,
 };
 use crate::revision::Revision;
-use crate::services::{DocumentService, QueryService};
+use crate::services::{DocumentService, EventLogSink, QueryService, RecordedChangeGroupStep};
 use crate::storage::files::{DeletedFolder, RenamedFolder};
 use crate::storage::index::{
     BuiltIndexRebuild, EntityFilter, EntityPage, IndexRepairReport, PreparedIndexRebuild,
 };
 
 impl CoreApi {
+    /// Appends a new Top-Level Block to an existing `.nom` entity through `MutationCoordinator`
+    /// with mandatory `expected_revision` OCC, `NOM Sync 1.0.0`, and Layer 2 ruleset validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the change group rejects the step,
+    /// `expected_revision` is invalid or stale, or validation/persistence fails.
+    pub fn append_block(
+        &mut self,
+        request: &AppendBlockRequest,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let patch = EntityPatchKind::AppendBlock {
+            block: request.block.clone(),
+        };
+        self.execute_entity_patch(
+            &request.entity_id,
+            &patch,
+            &request.expected_revision,
+            request.dry_run,
+            request.change_group_id.as_deref(),
+        )
+    }
+
     /// Transitions the active vault index into [`crate::IndexHealthStatus::Rebuilding`], records
     /// the durable rebuild marker, emits [`crate::CoreEvent::IndexHealthChanged`], and captures an
     /// immutable off-lock staging rebuild plan.
@@ -85,6 +111,29 @@ impl CoreApi {
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::create_folder(&mut coordinator, relative_path)
+    }
+
+    /// Removes one Top-Level Block from an existing `.nom` entity and writes its `NOM Sync 1.0.0`
+    /// `deleted` tombstone through `MutationCoordinator` with mandatory `expected_revision` OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the change group rejects the step,
+    /// `expected_revision` is invalid or stale, the block is missing, or validation/persistence fails.
+    pub fn delete_block(
+        &mut self,
+        request: &DeleteBlockRequest,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let patch = EntityPatchKind::DeleteBlock {
+            block_id: request.block_id.clone(),
+        };
+        self.execute_entity_patch(
+            &request.entity_id,
+            &patch,
+            &request.expected_revision,
+            request.dry_run,
+            request.change_group_id.as_deref(),
+        )
     }
 
     /// Deletes a `.nom` entity from disk and removes it from the disposable `SQLite` index.
@@ -154,6 +203,30 @@ impl CoreApi {
         self.vault_session.get_index_health()
     }
 
+    /// Inserts a new Top-Level Block immediately after `after_block_id` through
+    /// `MutationCoordinator` with mandatory `expected_revision` OCC, `NOM Sync 1.0.0`, and ruleset validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the change group rejects the step,
+    /// `expected_revision` is invalid or stale, `after_block_id` is missing, or validation fails.
+    pub fn insert_block_after(
+        &mut self,
+        request: &InsertBlockAfterRequest,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let patch = EntityPatchKind::InsertBlockAfter {
+            after_block_id: request.after_block_id.clone(),
+            block: request.block.clone(),
+        };
+        self.execute_entity_patch(
+            &request.entity_id,
+            &patch,
+            &request.expected_revision,
+            request.dry_run,
+            request.change_group_id.as_deref(),
+        )
+    }
+
     /// Lists or searches indexed entities matching `filter`.
     ///
     /// # Errors
@@ -182,6 +255,30 @@ impl CoreApi {
     pub fn list_folders(&self) -> Result<Vec<String>, CoreError> {
         let open_vault = self.vault_session.open_vault_ref()?;
         QueryService::new(open_vault).list_folders()
+    }
+
+    /// Moves one Top-Level Block deterministically to a new position or after another block through
+    /// `MutationCoordinator` with mandatory `expected_revision` OCC and `NOM Sync 1.0.0` reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the change group rejects the step,
+    /// `expected_revision` is invalid or stale, the block/position is invalid, or persistence fails.
+    pub fn move_block(
+        &mut self,
+        request: &MoveBlockRequest,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let patch = EntityPatchKind::MoveBlock {
+            block_id: request.block_id.clone(),
+            target: request.target.clone(),
+        };
+        self.execute_entity_patch(
+            &request.entity_id,
+            &patch,
+            &request.expected_revision,
+            request.dry_run,
+            request.change_group_id.as_deref(),
+        )
     }
 
     /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID.
@@ -325,6 +422,29 @@ impl CoreApi {
         )
     }
 
+    /// Removes one direct entity field through `MutationCoordinator` with mandatory
+    /// `expected_revision` OCC, rejecting in Stage 1 if an active ruleset requires the field.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the change group rejects the step,
+    /// `expected_revision` is invalid or stale, the field is missing, or ruleset validation fails.
+    pub fn remove_entity_field(
+        &mut self,
+        request: &RemoveEntityFieldRequest,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let patch = EntityPatchKind::RemoveEntityField {
+            field: request.field.clone(),
+        };
+        self.execute_entity_patch(
+            &request.entity_id,
+            &patch,
+            &request.expected_revision,
+            request.dry_run,
+            request.change_group_id.as_deref(),
+        )
+    }
+
     /// Renames a folder in place inside the open vault, updating nested `.nom` index entries
     /// while preserving stable entity identifiers and emitting [`crate::CoreEvent::FolderRenamed`].
     ///
@@ -355,18 +475,106 @@ impl CoreApi {
         file: &FileNode,
         expected_revision: &str,
     ) -> Result<EntityDetail, CoreError> {
-        let parsed_revision = Revision::parse(expected_revision)?;
+        self.save_entity_in_group(file, expected_revision, None)
+    }
+
+    /// Reconciles, validates, verifies `expected_revision`, and persists (or previews when attached
+    /// to a `dry_run` change group) a structured [`FileNode`], recording the step when
+    /// `change_group_id` is supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the change group rejects the step,
+    /// `expected_revision` is invalid or stale, validation fails, or persistence fails.
+    pub fn save_entity_in_group(
+        &mut self,
+        file: &FileNode,
+        expected_revision: &str,
+        change_group_id: Option<&str>,
+    ) -> Result<EntityDetail, CoreError> {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let group_dry_run = match change_group_id {
+            Some(group_id) => self.change_groups.prepare_step(group_id, vault_epoch)?,
+            None => false,
+        };
+        let parsed_revision = match Revision::parse(expected_revision) {
+            Ok(revision) => revision,
+            Err(error) => {
+                if let Some(group_id) = change_group_id {
+                    self.record_failed_group_step(
+                        group_id,
+                        FailedGroupStepContext {
+                            before_revision: None,
+                            block_id: None,
+                            entity_id: &file.entity.id,
+                            field_name: None,
+                            operation: "save_entity",
+                        },
+                        &error,
+                    );
+                }
+                return Err(error);
+            }
+        };
         let tab_width = self.config.editor_format_options().tab_width;
         let retention_days = self.config.tombstone_retention_days();
         let origin = MutationOrigin::from_active_source(self.active_source);
-        let mut coordinator = self.mutation_coordinator(origin)?;
-        DocumentService::save_entity(
-            &mut coordinator,
-            file,
-            &parsed_revision,
-            tab_width,
+        let options = PatchExecutionOptions {
+            change_group_id,
+            dry_run: group_dry_run,
+            indent_width: tab_width,
             retention_days,
-        )
+        };
+        let result = {
+            let mut coordinator = self.mutation_coordinator(origin)?;
+            DocumentService::save_entity_with_options(
+                &mut coordinator,
+                file,
+                &parsed_revision,
+                options,
+            )
+        };
+        if let Some(group_id) = change_group_id {
+            match &result {
+                Ok(detail) => {
+                    let outcome = if group_dry_run {
+                        ChangeGroupStepOutcome::Previewed
+                    } else {
+                        ChangeGroupStepOutcome::Committed
+                    };
+                    self.record_group_step(
+                        group_id,
+                        RecordedChangeGroupStep {
+                            after_revision: Some(detail.revision.clone()),
+                            before_revision: Some(parsed_revision.as_str().to_owned()),
+                            block_id: None,
+                            conflict_current_revision: None,
+                            entity_id: detail.file.entity.id.clone(),
+                            error_code: None,
+                            error_message: None,
+                            field_name: None,
+                            operation: "save_entity".to_owned(),
+                            outcome,
+                            relative_path: Some(detail.relative_path.clone()),
+                        },
+                    );
+                }
+                Err(error) => {
+                    self.record_failed_group_step(
+                        group_id,
+                        FailedGroupStepContext {
+                            before_revision: Some(parsed_revision.as_str()),
+                            block_id: None,
+                            entity_id: &file.entity.id,
+                            field_name: None,
+                            operation: "save_entity",
+                        },
+                        error,
+                    );
+                }
+            }
+        }
+        result
     }
 
     /// Parses and saves raw `.nom` text directly while preserving entity identity (Layer-1-gated,
@@ -423,6 +631,54 @@ impl CoreApi {
         )
     }
 
+    /// Sets or updates a single direct entity field through `MutationCoordinator` with mandatory
+    /// `expected_revision` OCC, `NOM Sync 1.0.0`, and Layer 2 ruleset validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the change group rejects the step,
+    /// `expected_revision` is invalid or stale, or validation/persistence fails.
+    pub fn set_entity_field(
+        &mut self,
+        request: &SetEntityFieldRequest,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let patch = EntityPatchKind::SetEntityField {
+            field: request.field.clone(),
+            value: request.value.clone(),
+        };
+        self.execute_entity_patch(
+            &request.entity_id,
+            &patch,
+            &request.expected_revision,
+            request.dry_run,
+            request.change_group_id.as_deref(),
+        )
+    }
+
+    /// Updates targeted fields, children, or directive of one existing Top-Level Block through
+    /// `MutationCoordinator` with mandatory `expected_revision` OCC and `NOM Sync 1.0.0` reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the change group rejects the step,
+    /// `expected_revision` is invalid or stale, the block is missing, or validation fails.
+    pub fn update_block(
+        &mut self,
+        request: &UpdateBlockRequest,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let patch = EntityPatchKind::UpdateBlock {
+            block_id: request.block_id.clone(),
+            changes: request.changes.clone(),
+        };
+        self.execute_entity_patch(
+            &request.entity_id,
+            &patch,
+            &request.expected_revision,
+            request.dry_run,
+            request.change_group_id.as_deref(),
+        )
+    }
+
     /// Validates raw `.nom` text against Layer 1 grammar, vault entity-ID uniqueness, active
     /// Layer 2 rulesets, and isolated `ruleset` authoring checks without disk writes.
     ///
@@ -442,4 +698,159 @@ impl CoreApi {
             self.plugins.ruleset_registry(),
         )
     }
+
+    /// Shared orchestrator executing any fine-grained entity patch through `MutationCoordinator`
+    /// with change-group pre-validation, dry-run enforcement, and audit recording.
+    fn execute_entity_patch(
+        &mut self,
+        entity_id: &str,
+        patch: &EntityPatchKind,
+        expected_revision: &str,
+        request_dry_run: bool,
+        change_group_id: Option<&str>,
+    ) -> Result<EntityMutationResult, CoreError> {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let group_dry_run = match change_group_id {
+            Some(group_id) => self.change_groups.prepare_step(group_id, vault_epoch)?,
+            None => false,
+        };
+        let effective_dry_run = request_dry_run || group_dry_run;
+        let operation_name = patch.operation_name();
+        let parsed_revision = match Revision::parse(expected_revision) {
+            Ok(revision) => revision,
+            Err(error) => {
+                if let Some(group_id) = change_group_id {
+                    self.record_failed_group_step(
+                        group_id,
+                        FailedGroupStepContext {
+                            before_revision: None,
+                            block_id: patch.requested_block_id(),
+                            entity_id,
+                            field_name: patch.requested_field_name(),
+                            operation: operation_name,
+                        },
+                        &error,
+                    );
+                }
+                return Err(error);
+            }
+        };
+        let tab_width = self.config.editor_format_options().tab_width;
+        let retention_days = self.config.tombstone_retention_days();
+        let origin = MutationOrigin::from_active_source(self.active_source);
+        let options = PatchExecutionOptions {
+            change_group_id,
+            dry_run: effective_dry_run,
+            indent_width: tab_width,
+            retention_days,
+        };
+        let result = {
+            let mut coordinator = self.mutation_coordinator(origin)?;
+            DocumentService::apply_entity_patch(
+                &mut coordinator,
+                entity_id,
+                patch,
+                &parsed_revision,
+                options,
+            )
+        };
+        if let Some(group_id) = change_group_id {
+            match &result {
+                Ok(mutation) => {
+                    let outcome = if mutation.dry_run {
+                        ChangeGroupStepOutcome::Previewed
+                    } else {
+                        ChangeGroupStepOutcome::Committed
+                    };
+                    self.record_group_step(
+                        group_id,
+                        RecordedChangeGroupStep {
+                            after_revision: Some(mutation.revision.clone()),
+                            before_revision: Some(mutation.previous_revision.clone()),
+                            block_id: mutation.affected_block_id.clone(),
+                            conflict_current_revision: None,
+                            entity_id: mutation.entity_id.clone(),
+                            error_code: None,
+                            error_message: None,
+                            field_name: mutation.affected_field_name.clone(),
+                            operation: mutation.operation.clone(),
+                            outcome,
+                            relative_path: Some(mutation.relative_path.clone()),
+                        },
+                    );
+                }
+                Err(error) => {
+                    self.record_failed_group_step(
+                        group_id,
+                        FailedGroupStepContext {
+                            before_revision: Some(parsed_revision.as_str()),
+                            block_id: patch.requested_block_id(),
+                            entity_id,
+                            field_name: patch.requested_field_name(),
+                            operation: operation_name,
+                        },
+                        error,
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    /// Records a failed mutation or dry-run validation/conflict error into an active change group.
+    fn record_failed_group_step(
+        &mut self,
+        change_group_id: &str,
+        context: FailedGroupStepContext<'_>,
+        error: &CoreError,
+    ) {
+        let (conflict_current_revision, relative_path) = match error {
+            CoreError::RevisionConflict {
+                current_revision,
+                target,
+                ..
+            } => (current_revision.clone(), Some(target.clone())),
+            _ => (None, None),
+        };
+        self.record_group_step(
+            change_group_id,
+            RecordedChangeGroupStep {
+                after_revision: None,
+                before_revision: context.before_revision.map(str::to_owned),
+                block_id: context.block_id.map(str::to_owned),
+                conflict_current_revision,
+                entity_id: context.entity_id.to_owned(),
+                error_code: Some(error.code().to_owned()),
+                error_message: Some(error.to_string()),
+                field_name: context.field_name.map(str::to_owned),
+                operation: context.operation.to_owned(),
+                outcome: ChangeGroupStepOutcome::Failed,
+                relative_path,
+            },
+        );
+    }
+
+    /// Appends a single step entry to `change_group_id` and emits `CoreEvent::ChangeGroupUpdated`.
+    fn record_group_step(&mut self, change_group_id: &str, step: RecordedChangeGroupStep) {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let source = self.active_source;
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            source,
+        );
+        self.change_groups
+            .record_step(change_group_id, step, &mut sink);
+    }
+}
+
+/// Borrowed metadata recorded when a mutation step inside a change group fails.
+#[derive(Clone, Copy)]
+struct FailedGroupStepContext<'a> {
+    before_revision: Option<&'a str>,
+    block_id: Option<&'a str>,
+    entity_id: &'a str,
+    field_name: Option<&'a str>,
+    operation: &'a str,
 }

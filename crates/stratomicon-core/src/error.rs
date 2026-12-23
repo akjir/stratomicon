@@ -69,6 +69,21 @@ const MSG_VAULT_LIMIT: &str = "Registered vault list exceeds the maximum support
 /// Represents a domain validation, parsing, or storage failure inside `stratomicon-core`.
 #[derive(Debug)]
 pub enum CoreError {
+    /// Target Top-Level `<block_id>` was not found in the entity.
+    BlockNotFound,
+    /// Change group already finished and cannot accept further mutations.
+    ChangeGroupAlreadyFinished,
+    /// Change group was cancelled and rejects subsequent mutations.
+    ChangeGroupCancelled,
+    /// Change group request parameters were invalid or exceeded allowed bounds.
+    ChangeGroupInvalidInput,
+    /// In-memory change group or per-group step capacity limit was reached.
+    ChangeGroupLimitExceeded {
+        /// Maximum permitted active groups or steps per change group.
+        max_limit: usize,
+    },
+    /// Requested change group identifier was not found.
+    ChangeGroupNotFound,
     /// Quoted string in `config.nom` contained an unescaped ASCII control character.
     ConfigControlCharacter {
         /// One-based line number where the control character appeared.
@@ -139,6 +154,8 @@ pub enum CoreError {
         /// Maximum permitted concurrent event subscribers.
         max_subscribers: usize,
     },
+    /// Target direct entity `<field_name>` was not found on the entity.
+    FieldNotFound,
     /// Requested non-`.nom` vault file does not exist on disk.
     FileNotFound,
     /// Target folder name already exists as a folder in the same parent directory.
@@ -153,6 +170,10 @@ pub enum CoreError {
     IndexDegraded,
     /// `SQLite` index operation failed with a wrapped cause.
     IndexFailure(Box<dyn Error + Send + Sync>),
+    /// Block update patch specified no valid changes.
+    InvalidBlockPatch,
+    /// Target block move position was invalid or out of range.
+    InvalidBlockPosition,
     /// Selected file handler value was invalid or targeted an inactive or non-matching plugin.
     InvalidFileHandlerSelection,
     /// Single vault folder name was empty, oversized, hidden, reserved, or contained forbidden characters.
@@ -336,7 +357,8 @@ impl Display for CoreError {
                     self.public_message()
                 )
             }
-            Self::ConfigMaxOptionsExceeded { max_options: limit }
+            Self::ChangeGroupLimitExceeded { max_limit: limit }
+            | Self::ConfigMaxOptionsExceeded { max_options: limit }
             | Self::ConfigMaxScopesExceeded { max_scopes: limit }
             | Self::EventSubscriberLimitExceeded {
                 max_subscribers: limit,
@@ -443,6 +465,30 @@ const fn config_error_presentation(error: &CoreError) -> Option<ErrorPresentatio
 /// Resolves wire metadata for entity, ruleset, logging, plugin, and runtime errors.
 const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresentation {
     match error {
+        CoreError::BlockNotFound => ErrorPresentation::new(
+            "block_not_found",
+            "Target block was not found in the entity.",
+        ),
+        CoreError::ChangeGroupAlreadyFinished => ErrorPresentation::new(
+            "change_group_already_finished",
+            "Change group has already finished and cannot accept mutations.",
+        ),
+        CoreError::ChangeGroupCancelled => ErrorPresentation::new(
+            "change_group_cancelled",
+            "Change group was cancelled and rejects further mutations.",
+        ),
+        CoreError::ChangeGroupInvalidInput => ErrorPresentation::new(
+            "change_group_invalid_input",
+            "Change group parameters are invalid or exceed allowed bounds.",
+        ),
+        CoreError::ChangeGroupLimitExceeded { .. } => ErrorPresentation::new(
+            "change_group_limit_exceeded",
+            "Change group capacity limit has been reached.",
+        ),
+        CoreError::ChangeGroupNotFound => ErrorPresentation::new(
+            "change_group_not_found",
+            "Requested change group was not found.",
+        ),
         CoreError::DuplicateEntityId => ErrorPresentation::new(
             "duplicate_entity_id",
             "Vault contains duplicate entity IDs.",
@@ -462,6 +508,9 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
             "event_subscriber_limit_exceeded",
             MSG_EVENT_SUBSCRIBER_LIMIT,
         ),
+        CoreError::FieldNotFound => {
+            ErrorPresentation::new("field_not_found", "Target entity field was not found.")
+        }
         CoreError::IndexDegraded => ErrorPresentation::new(
             "index_degraded",
             "SQLite index is degraded and requires repair or rebuild.",
@@ -469,6 +518,14 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::IndexFailure(_) => {
             ErrorPresentation::new("index_failure", "SQLite index operation failed.")
         }
+        CoreError::InvalidBlockPatch => ErrorPresentation::new(
+            "invalid_block_patch",
+            "Block update patch must specify at least one valid change.",
+        ),
+        CoreError::InvalidBlockPosition => ErrorPresentation::new(
+            "invalid_block_position",
+            "Target block position is invalid or out of range.",
+        ),
         CoreError::InvalidFileHandlerSelection => {
             ErrorPresentation::new("invalid_file_handler_selection", MSG_INVALID_FILE_HANDLER)
         }
@@ -694,6 +751,12 @@ mod tests {
 
     fn expected_code_exhaustive(error: &CoreError) -> &'static str {
         match error {
+            CoreError::BlockNotFound => "block_not_found",
+            CoreError::ChangeGroupAlreadyFinished => "change_group_already_finished",
+            CoreError::ChangeGroupCancelled => "change_group_cancelled",
+            CoreError::ChangeGroupInvalidInput => "change_group_invalid_input",
+            CoreError::ChangeGroupLimitExceeded { .. } => "change_group_limit_exceeded",
+            CoreError::ChangeGroupNotFound => "change_group_not_found",
             CoreError::ConfigControlCharacter { .. } => "config_control_character",
             CoreError::ConfigFileTooLarge { .. } => "config_file_too_large",
             CoreError::ConfigInvalidEscape { .. } => "config_invalid_escape",
@@ -712,6 +775,7 @@ mod tests {
             CoreError::EntityIdMismatch => "entity_id_mismatch",
             CoreError::EntityNotFound => "entity_not_found",
             CoreError::EventSubscriberLimitExceeded { .. } => "event_subscriber_limit_exceeded",
+            CoreError::FieldNotFound => "field_not_found",
             CoreError::FileNotFound => "file_not_found",
             CoreError::FolderAlreadyExists => "folder_already_exists",
             CoreError::FolderMoveIntoSelf => "folder_move_into_self",
@@ -719,6 +783,8 @@ mod tests {
             CoreError::FolderNotFound => "folder_not_found",
             CoreError::IndexDegraded => "index_degraded",
             CoreError::IndexFailure(_) => "index_failure",
+            CoreError::InvalidBlockPatch => "invalid_block_patch",
+            CoreError::InvalidBlockPosition => "invalid_block_position",
             CoreError::InvalidFileHandlerSelection => "invalid_file_handler_selection",
             CoreError::InvalidFolderName => "invalid_folder_name",
             CoreError::InvalidIdentifier => "invalid_identifier",
@@ -757,6 +823,20 @@ mod tests {
 
     fn expected_message_exhaustive(error: &CoreError) -> &'static str {
         match error {
+            CoreError::BlockNotFound => "Target block was not found in the entity.",
+            CoreError::ChangeGroupAlreadyFinished => {
+                "Change group has already finished and cannot accept mutations."
+            }
+            CoreError::ChangeGroupCancelled => {
+                "Change group was cancelled and rejects further mutations."
+            }
+            CoreError::ChangeGroupInvalidInput => {
+                "Change group parameters are invalid or exceed allowed bounds."
+            }
+            CoreError::ChangeGroupLimitExceeded { .. } => {
+                "Change group capacity limit has been reached."
+            }
+            CoreError::ChangeGroupNotFound => "Requested change group was not found.",
             CoreError::ConfigControlCharacter { .. } => MSG_CONFIG_CONTROL_CHARACTER,
             CoreError::ConfigFileTooLarge { .. } => MSG_CONFIG_FILE_TOO_LARGE,
             CoreError::ConfigInvalidEscape { .. } => MSG_CONFIG_INVALID_ESCAPE,
@@ -777,6 +857,7 @@ mod tests {
             CoreError::EntityIdMismatch => "Entity ID must match the active entity ID.",
             CoreError::EntityNotFound => "Entity was not found.",
             CoreError::EventSubscriberLimitExceeded { .. } => MSG_EVENT_SUBSCRIBER_LIMIT,
+            CoreError::FieldNotFound => "Target entity field was not found.",
             CoreError::FileNotFound => "Requested vault file was not found.",
             CoreError::FolderAlreadyExists => {
                 "A folder with that name already exists in this location."
@@ -786,6 +867,10 @@ mod tests {
             CoreError::FolderNotFound => "Requested vault folder was not found.",
             CoreError::IndexDegraded => "SQLite index is degraded and requires repair or rebuild.",
             CoreError::IndexFailure(_) => "SQLite index operation failed.",
+            CoreError::InvalidBlockPatch => {
+                "Block update patch must specify at least one valid change."
+            }
+            CoreError::InvalidBlockPosition => "Target block position is invalid or out of range.",
             CoreError::InvalidFileHandlerSelection => MSG_INVALID_FILE_HANDLER,
             CoreError::InvalidFolderName => "Folder name must be a single valid folder name.",
             CoreError::InvalidIdentifier => MSG_INVALID_IDENTIFIER,
@@ -839,6 +924,12 @@ mod tests {
     #[test]
     fn all_core_error_variants_map_to_expected_codes_and_messages_without_fallback() {
         let all_variants = vec![
+            CoreError::BlockNotFound,
+            CoreError::ChangeGroupAlreadyFinished,
+            CoreError::ChangeGroupCancelled,
+            CoreError::ChangeGroupInvalidInput,
+            CoreError::ChangeGroupLimitExceeded { max_limit: 64 },
+            CoreError::ChangeGroupNotFound,
             CoreError::ConfigControlCharacter { line: 2 },
             CoreError::ConfigFileTooLarge {
                 length: 300_000,
@@ -865,6 +956,7 @@ mod tests {
             CoreError::EventSubscriberLimitExceeded {
                 max_subscribers: 64,
             },
+            CoreError::FieldNotFound,
             CoreError::FileNotFound,
             CoreError::FolderAlreadyExists,
             CoreError::FolderMoveIntoSelf,
@@ -872,6 +964,8 @@ mod tests {
             CoreError::FolderNotFound,
             CoreError::IndexDegraded,
             CoreError::IndexFailure(Box::new(IoError::other("raw sql text"))),
+            CoreError::InvalidBlockPatch,
+            CoreError::InvalidBlockPosition,
             CoreError::InvalidFileHandlerSelection,
             CoreError::InvalidFolderName,
             CoreError::InvalidIdentifier,

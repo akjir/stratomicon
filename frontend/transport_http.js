@@ -169,6 +169,9 @@ export function createHttpTransport(configuration) {
  */
 function createHttpCoreExecutors(sendJson) {
     return {
+        appendBlock: (args) => sendJson("POST", "/api/entities/blocks/append", args),
+        beginChangeGroup: (args) => sendJson("POST", "/api/change-groups/begin", args),
+        cancelChangeGroup: (args) => sendJson("POST", "/api/change-groups/cancel", args),
         clearLogs: () => sendJson("POST", "/api/logs/clear", {}),
         clearWorkspaceState: () => sendJson("POST", "/api/workspace-state/clear", {}),
         closeVault: () => sendJson("POST", "/api/vault/close", {}),
@@ -176,10 +179,13 @@ function createHttpCoreExecutors(sendJson) {
         createEntity: (args) => sendJson("POST", "/api/entities/create", args),
         createFolder: (args) => sendJson("POST", "/api/folders/create", args),
         createVault: (args) => sendJson("POST", "/api/vaults/create", args),
+        deleteBlock: (args) => sendJson("POST", "/api/entities/blocks/delete", args),
         deleteEntity: (args) => sendJson("POST", "/api/entities/delete", args),
         deleteFolder: (args) => sendJson("POST", "/api/folders/delete", args),
         deleteVaultFile: (args) => sendJson("POST", "/api/files/delete", args),
+        finishChangeGroup: (args) => sendJson("POST", "/api/change-groups/finish", args),
         getActiveSchema: () => sendJson("GET", "/api/schema"),
+        getChangeGroup: (args) => sendJson("POST", "/api/change-groups/get", args),
         getConfig: () => sendJson("GET", "/api/config"),
         getEntity: (args) =>
             sendJson("GET", `/api/entities/${encodeURIComponent(String(args.entityId ?? ""))}`),
@@ -190,6 +196,7 @@ function createHttpCoreExecutors(sendJson) {
         getServerStatus: () => sendJson("GET", "/api/server/status"),
         getSyncRulesFor: (args) => sendJson("POST", "/api/plugins/sync-rules", args),
         getWorkspaceState: () => sendJson("GET", "/api/workspace-state"),
+        insertBlockAfter: (args) => sendJson("POST", "/api/entities/blocks/insert-after", args),
         invokePluginCommand: (args) => sendJson("POST", "/api/plugins/invoke", args),
         listEntities: (args) => sendJson("POST", "/api/entities/list", args),
         listEntitiesPage: (args) => sendJson("POST", "/api/entities/page", args),
@@ -200,6 +207,7 @@ function createHttpCoreExecutors(sendJson) {
         listVaultFilesPage: (args) => sendJson("POST", "/api/files/page", args),
         listVaults: () => sendJson("GET", "/api/vaults"),
         logEvent: (args) => sendJson("POST", "/api/logs/event", args),
+        moveBlock: (args) => sendJson("POST", "/api/entities/blocks/move", args),
         moveEntity: (args) => sendJson("POST", "/api/entities/move", args),
         moveFolder: (args) => sendJson("POST", "/api/folders/move", args),
         moveVault: (args) => sendJson("POST", "/api/vaults/move", args),
@@ -233,6 +241,7 @@ function createHttpCoreExecutors(sendJson) {
         readVaultFileBase64: (args) => sendJson("POST", "/api/files/read-base64", args),
         rebuildIndex: () => sendJson("POST", "/api/index/rebuild", {}),
         removeConfigOption: (args) => sendJson("POST", "/api/config/remove", args),
+        removeEntityField: (args) => sendJson("POST", "/api/entities/fields/remove", args),
         removeVaultFromList: (args) => sendJson("POST", "/api/vaults/remove", args),
         renameFolder: (args) => sendJson("POST", "/api/folders/rename", args),
         renameVault: (args) => sendJson("POST", "/api/vaults/rename", args),
@@ -251,6 +260,7 @@ function createHttpCoreExecutors(sendJson) {
             sendJson("POST", "/api/workspace-state/batch", args, requestOptions),
         setAllowExternalPlugins: (args) => sendJson("POST", "/api/plugins/external-allowed", args),
         setConfigOption: (args) => sendJson("POST", "/api/config/set", args),
+        setEntityField: (args) => sendJson("POST", "/api/entities/fields/set", args),
         setFileHandler: (args) => sendJson("POST", "/api/file-handlers/set", args),
         setGlobalWasmEnabled: (args) => sendJson("POST", "/api/plugins/wasm-enabled", args),
         setPluginEnabled: (args) => sendJson("POST", "/api/plugins/enabled", args),
@@ -260,6 +270,7 @@ function createHttpCoreExecutors(sendJson) {
         startServer: () => sendJson("POST", "/api/server/start", {}),
         stopServer: () => sendJson("POST", "/api/server/stop", {}),
         trimMemory: () => sendJson("POST", "/api/runtime/trim-memory", {}),
+        updateBlock: (args) => sendJson("POST", "/api/entities/blocks/update", args),
         validateRawNom: (args) => sendJson("POST", "/api/entities/validate-raw", args),
     };
 }

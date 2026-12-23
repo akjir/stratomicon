@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::change_group::ChangeGroupStatus;
 use crate::config::ConfigScope;
 use crate::error::CoreError;
 use crate::index_health::IndexHealthSnapshot;
@@ -20,6 +21,25 @@ pub const MAX_RETAINED_EVENTS: usize = 512;
 /// Typed domain event emitted whenever `stratomicon-core` commits a state transition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CoreEvent {
+    /// A tracked batch change group started, recorded a step, finished, or was cancelled.
+    ChangeGroupUpdated {
+        /// Stable unique identifier of the change group (`cg-<10-base62>`).
+        change_group_id: String,
+        /// True when the change group runs exclusively in dry-run preview mode.
+        dry_run: bool,
+        /// Number of failed steps recorded so far.
+        failed_count: usize,
+        /// Optional caller-declared total planned step count.
+        planned_count: Option<usize>,
+        /// Number of dry-run previewed steps recorded so far.
+        previewed_count: usize,
+        /// Current lifecycle state of the change group.
+        status: ChangeGroupStatus,
+        /// Number of committed steps recorded so far.
+        succeeded_count: usize,
+        /// Short title identifying the change group.
+        title: String,
+    },
     /// One or more configuration options changed in `config.nom`.
     ConfigChanged {
         /// Option keys changed inside `scope` (empty when raw `config.nom` was replaced).
@@ -179,6 +199,7 @@ impl CoreEvent {
     #[must_use]
     pub const fn event_type(&self) -> &'static str {
         match self {
+            Self::ChangeGroupUpdated { .. } => "change_group_updated",
             Self::ConfigChanged { .. } => "config_changed",
             Self::EntityCreated { .. } => "entity_created",
             Self::EntityDeleted { .. } => "entity_deleted",
@@ -522,6 +543,19 @@ mod tests {
 
     fn sample_entity_and_log_events(stats: IndexStats) -> Vec<(CoreEvent, &'static str)> {
         vec![
+            (
+                CoreEvent::ChangeGroupUpdated {
+                    change_group_id: "cg-4wElC0mE1a".to_owned(),
+                    dry_run: false,
+                    failed_count: 0,
+                    planned_count: Some(2),
+                    previewed_count: 0,
+                    status: ChangeGroupStatus::Active,
+                    succeeded_count: 1,
+                    title: "Batch update".to_owned(),
+                },
+                "change_group_updated",
+            ),
             (
                 CoreEvent::ConfigChanged {
                     keys: vec!["theme".to_owned()],

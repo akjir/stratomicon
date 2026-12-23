@@ -365,3 +365,159 @@ interface RawNomValidation {
     valid: boolean;
     validation: ValidationReport | null;
 }
+
+/** Input specification for a new Top-Level Block appended or inserted into an entity. */
+interface NewBlockInput {
+    children?: NomBlockMember[];
+    directive: string;
+    id?: string | null;
+}
+
+/** Partial directive, child, or field patch applied to one existing Top-Level Block. */
+interface BlockUpdatePatch {
+    children?: NomBlockMember[] | null;
+    directive?: string | null;
+    removeFields?: string[];
+    setFields?: NomField[];
+}
+
+/** Request payload for `appendBlock`. */
+interface AppendBlockRequest {
+    block: NewBlockInput;
+    changeGroupId?: string | null;
+    dryRun?: boolean;
+    entityId: string;
+    expectedRevision: string;
+}
+
+/** Request payload for `insertBlockAfter`. */
+interface InsertBlockAfterRequest {
+    afterBlockId: string;
+    block: NewBlockInput;
+    changeGroupId?: string | null;
+    dryRun?: boolean;
+    entityId: string;
+    expectedRevision: string;
+}
+
+/** Request payload for `updateBlock`. */
+interface UpdateBlockRequest {
+    blockId: string;
+    changeGroupId?: string | null;
+    changes: BlockUpdatePatch;
+    dryRun?: boolean;
+    entityId: string;
+    expectedRevision: string;
+}
+
+/** Request payload for `moveBlock`. */
+interface MoveBlockRequest {
+    afterBlockId?: string | null;
+    blockId: string;
+    changeGroupId?: string | null;
+    dryRun?: boolean;
+    entityId: string;
+    expectedRevision: string;
+    targetPosition?: number | null;
+}
+
+/** Request payload for `deleteBlock`. */
+interface DeleteBlockRequest {
+    blockId: string;
+    changeGroupId?: string | null;
+    dryRun?: boolean;
+    entityId: string;
+    expectedRevision: string;
+}
+
+/** Request payload for `setEntityField`. */
+interface SetEntityFieldRequest {
+    changeGroupId?: string | null;
+    dryRun?: boolean;
+    entityId: string;
+    expectedRevision: string;
+    field: string;
+    value: NomArgToken[];
+}
+
+/** Request payload for `removeEntityField`. */
+interface RemoveEntityFieldRequest {
+    changeGroupId?: string | null;
+    dryRun?: boolean;
+    entityId: string;
+    expectedRevision: string;
+    field: string;
+}
+
+/** Compact mutation outcome returned by all seven block- and field-oriented entity patch commands. */
+interface EntityMutationResult {
+    affectedBlock: NomBlock | null;
+    affectedBlockId: string | null;
+    affectedField: NomField | null;
+    affectedFieldName: string | null;
+    blockCount: number;
+    changeGroupId: string | null;
+    dryRun: boolean;
+    entityId: string;
+    indexStatus: IndexHealthStatus;
+    modified: string;
+    operation: string;
+    previousRevision: string;
+    relativePath: string;
+    revision: string;
+    validation: ValidationReport;
+}
+
+/** Lifecycle status token of a bounded change group. */
+type ChangeGroupStatus = "active" | "cancelled" | "completed" | "partially_failed";
+
+/** Outcome token of one recorded step inside a change group. */
+type ChangeGroupStepOutcome = "committed" | "failed" | "previewed";
+
+/** Request payload for `beginChangeGroup`. */
+interface BeginChangeGroupRequest {
+    description?: string | null;
+    dryRun?: boolean;
+    origin?: string | null;
+    plannedCount?: number | null;
+    title: string;
+}
+
+/** Single step audit record inside a `ChangeGroupSummary`. */
+interface ChangeGroupEntry {
+    afterRevision: string | null;
+    beforeRevision: string | null;
+    blockId: string | null;
+    conflictCurrentRevision: string | null;
+    entityId: string;
+    errorCode: string | null;
+    errorMessage: string | null;
+    fieldName: string | null;
+    operation: string;
+    outcome: ChangeGroupStepOutcome;
+    relativePath: string | null;
+    stepIndex: number;
+    timestamp: string;
+}
+
+/** Progress and audit summary of a bounded change group (non-ACID across multiple files). */
+interface ChangeGroupSummary {
+    affectedEntityIds: string[];
+    atomicMultiFile: boolean;
+    cancelReason: string | null;
+    changeGroupId: string;
+    createdAt: string;
+    description: string | null;
+    dryRun: boolean;
+    entries: ChangeGroupEntry[];
+    failedCount: number;
+    finishedAt: string | null;
+    mutationSource: string;
+    origin: string;
+    plannedCount: number | null;
+    previewedCount: number;
+    status: ChangeGroupStatus;
+    succeededCount: number;
+    title: string;
+    vaultEpoch: number;
+}

@@ -117,6 +117,8 @@ struct RepairIndexBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveEntityBody {
+    #[serde(default)]
+    change_group_id: Option<String>,
     expected_revision: String,
     file: NomFileDto,
 }
@@ -419,9 +421,11 @@ async fn handle_save_entity(
     BoundedJson(payload): BoundedJson<SaveEntityBody>,
 ) -> Result<Response, ServerError> {
     let detail = run_blocking(move || {
-        Ok(state
-            .core()
-            .save_entity(payload.file, &payload.expected_revision)?)
+        Ok(state.core().save_entity_in_group(
+            payload.file,
+            &payload.expected_revision,
+            payload.change_group_id.as_deref(),
+        )?)
     })
     .await?;
     middleware::log_debug("transport", "Handled POST /api/entities/save.");

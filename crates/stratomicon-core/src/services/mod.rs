@@ -5,6 +5,7 @@
 //! [`ConfigService`], [`DocumentService`], [`LogService`], [`PluginService`], [`QueryService`],
 //! [`VaultSession`], and [`WorkspaceService`].
 
+pub(crate) mod change_group;
 pub(crate) mod config;
 pub(crate) mod document;
 pub(crate) mod logging;
@@ -22,6 +23,7 @@ pub use self::plugin_wasm::PreparedCorePluginCommand;
 pub use self::read_service::{CoreReadHandle, CoreReadSession};
 pub use self::vault_session::MemoryTrimReport;
 
+pub(crate) use self::change_group::{ChangeGroupService, RecordedChangeGroupStep};
 pub(crate) use self::config::ConfigService;
 pub(crate) use self::document::DocumentService;
 pub(crate) use self::logging::{LogEventContext, LogService};

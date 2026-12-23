@@ -251,6 +251,57 @@ impl From<FileNode> for NomFileDto {
     }
 }
 
+/// Converts a bounded list of field [`NomArgTokenDto`] arguments into Layer 1 [`ArgumentToken`]s.
+pub(crate) fn convert_wire_arguments(
+    dtos: Vec<NomArgTokenDto>,
+) -> Result<Vec<ArgumentToken>, CoreError> {
+    if dtos.is_empty() {
+        return Err(CoreError::NomBase(NomBaseError::new(
+            NomBaseErrorCode::MissingDirectiveArgument,
+            1,
+            1,
+        )));
+    }
+    if dtos.len() > MAX_WIRE_ARGS_PER_FIELD {
+        return Err(CoreError::NomBase(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            1,
+            1,
+        )));
+    }
+    Ok(dtos.into_iter().map(ArgumentToken::from).collect())
+}
+
+/// Converts a bounded list of Top-Level Block child [`NomBlockMemberDto`]s (depth 2 fields, depth 3+ sub-blocks).
+pub(crate) fn convert_wire_block_children(
+    dtos: Vec<NomBlockMemberDto>,
+) -> Result<Vec<BlockMember>, CoreError> {
+    if dtos.len() > MAX_WIRE_STMTS_PER_BLOCK {
+        return Err(CoreError::NomBase(NomBaseError::new(
+            NomBaseErrorCode::LimitExceeded,
+            1,
+            1,
+        )));
+    }
+    let mut total_blocks = 1usize;
+    let mut children = Vec::with_capacity(dtos.len());
+    for member in dtos {
+        match member {
+            NomBlockMemberDto::Field(field_dto) => {
+                children.push(BlockMember::Field(convert_wire_field(field_dto)?));
+            }
+            NomBlockMemberDto::SubBlock(sub_block_dto) => {
+                children.push(BlockMember::SubBlock(convert_wire_block(
+                    sub_block_dto,
+                    TOP_LEVEL_BLOCK_DEPTH + 1,
+                    &mut total_blocks,
+                )?));
+            }
+        }
+    }
+    Ok(children)
+}
+
 /// Converts a bounded list of Top-Level [`NomBlockDto`]s starting at `NOM-MODEL-001` depth 2.
 pub(crate) fn convert_wire_blocks(dtos: Vec<NomBlockDto>) -> Result<Vec<BlockNode>, CoreError> {
     let mut total_blocks = 0usize;

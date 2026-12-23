@@ -49,6 +49,12 @@ mod tests {
     fn sample_core_error_codes() -> Vec<&'static str> {
         let nom_error = NomBaseError::new(NomBaseErrorCode::MissingVersionHeader, 1, 1);
         let variants = vec![
+            CoreError::BlockNotFound,
+            CoreError::ChangeGroupAlreadyFinished,
+            CoreError::ChangeGroupCancelled,
+            CoreError::ChangeGroupInvalidInput,
+            CoreError::ChangeGroupLimitExceeded { max_limit: 64 },
+            CoreError::ChangeGroupNotFound,
             CoreError::ConfigControlCharacter { line: 1 },
             CoreError::ConfigFileTooLarge {
                 length: 2,
@@ -73,6 +79,7 @@ mod tests {
             CoreError::EntityIdMismatch,
             CoreError::EntityNotFound,
             CoreError::EventSubscriberLimitExceeded { max_subscribers: 1 },
+            CoreError::FieldNotFound,
             CoreError::FileNotFound,
             CoreError::FolderAlreadyExists,
             CoreError::FolderMoveIntoSelf,
@@ -80,6 +87,8 @@ mod tests {
             CoreError::FolderNotFound,
             CoreError::IndexDegraded,
             CoreError::IndexFailure(Box::new(IoError::other("index"))),
+            CoreError::InvalidBlockPatch,
+            CoreError::InvalidBlockPosition,
             CoreError::InvalidFileHandlerSelection,
             CoreError::InvalidFolderName,
             CoreError::InvalidIdentifier,

@@ -6,6 +6,7 @@
 //! `WorkspaceService`, `LogService`) and routing all vault content writes through
 //! [`crate::mutation::MutationCoordinator`].
 
+mod change_groups;
 mod config;
 mod entities;
 mod events;
@@ -27,8 +28,8 @@ use crate::runtime::{
     INTERNAL_METADATA_DIRECTORY,
 };
 use crate::services::{
-    ConfigService, CoreReadHandle, LogService, PluginService, VaultLifecycleDeps, VaultSession,
-    WorkspaceAccessContext, WorkspaceService,
+    ChangeGroupService, ConfigService, CoreReadHandle, LogService, PluginService,
+    VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
 };
 
 /// Single public entry point for all external consumers of `stratomicon-core`.
@@ -38,6 +39,7 @@ use crate::services::{
 /// registries, or disk services directly.
 pub struct CoreApi {
     active_source: MutationSource,
+    change_groups: ChangeGroupService,
     config: ConfigService,
     events: EventBus,
     logging: LogService,
@@ -54,6 +56,7 @@ impl CoreApi {
         let read_handle = CoreReadHandle::new();
         Self {
             active_source: MutationSource::Core,
+            change_groups: ChangeGroupService::new(),
             config: ConfigService::new(),
             events: EventBus::new(),
             logging: LogService::new(),
@@ -100,6 +103,7 @@ impl CoreApi {
     ) -> T {
         let mut deps = VaultLifecycleDeps {
             active_source: self.active_source,
+            change_groups: &mut self.change_groups,
             config: &mut self.config,
             events: &mut self.events,
             logging: &mut self.logging,

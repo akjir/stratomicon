@@ -3,7 +3,9 @@
 
 //! Entity-blind `.nom` CRUD, schema introspection, folder lifecycle, and indexing on [`CoreBridge`].
 
-use stratomicon_core::{CoreApi, CoreReadSession, EntityFilter};
+use stratomicon_core::{
+    CoreApi, CoreReadSession, DeleteBlockRequest, EntityFilter, RemoveEntityFieldRequest,
+};
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::entities::{
@@ -11,11 +13,31 @@ use crate::entities::{
     IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, RawNomSaveResultDto,
     RawNomValidationDto,
 };
+use crate::entity_patches::{
+    AppendBlockRequestDto, DeleteBlockRequestDto, EntityMutationResultDto,
+    InsertBlockAfterRequestDto, MoveBlockRequestDto, RemoveEntityFieldRequestDto,
+    SetEntityFieldRequestDto, UpdateBlockRequestDto,
+};
 use crate::files::{DeletedFolderDto, RenamedFolderDto};
 use crate::nom_ast::NomFileDto;
 use crate::ruleset_schema::ActiveSchemaDto;
 
 impl CoreBridge {
+    /// Appends a new Top-Level Block to an existing `.nom` entity enforcing `expected_revision` OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the change group rejects the step,
+    /// `expected_revision` is invalid or stale, or validation/persistence fails.
+    pub fn append_block(
+        &self,
+        request_dto: AppendBlockRequestDto,
+    ) -> Result<EntityMutationResultDto, CoreBridgeError> {
+        let request = request_dto.try_into_core()?;
+        self.mutate_core("append_block", |api| api.append_block(&request))
+            .map(EntityMutationResultDto::from)
+    }
+
     /// Creates a new `.nom` entity in the open vault and returns its resolved detail view.
     ///
     /// # Errors
@@ -37,6 +59,21 @@ impl CoreBridge {
     /// Returns [`CoreBridgeError`] when no vault is open, the folder path is unsafe, or creation fails.
     pub fn create_folder(&self, relative_path: &str) -> Result<Vec<String>, CoreBridgeError> {
         self.mutate_core("create_folder", |api| api.create_folder(relative_path))
+    }
+
+    /// Removes one Top-Level Block and writes its `NOM Sync 1.0.0` tombstone enforcing `expected_revision` OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// the block is missing, or validation/persistence fails.
+    pub fn delete_block(
+        &self,
+        request_dto: DeleteBlockRequestDto,
+    ) -> Result<EntityMutationResultDto, CoreBridgeError> {
+        let request = DeleteBlockRequest::from(request_dto);
+        self.mutate_core("delete_block", |api| api.delete_block(&request))
+            .map(EntityMutationResultDto::from)
     }
 
     /// Deletes a `.nom` entity from disk and returns refreshed index statistics.
@@ -113,6 +150,21 @@ impl CoreBridge {
         .map(IndexHealthSnapshotDto::from)
     }
 
+    /// Inserts a new Top-Level Block immediately after `after_block_id` enforcing `expected_revision` OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// `after_block_id` is missing, or validation/persistence fails.
+    pub fn insert_block_after(
+        &self,
+        request_dto: InsertBlockAfterRequestDto,
+    ) -> Result<EntityMutationResultDto, CoreBridgeError> {
+        let request = request_dto.try_into_core()?;
+        self.mutate_core("insert_block_after", |api| api.insert_block_after(&request))
+            .map(EntityMutationResultDto::from)
+    }
+
     /// Lists or searches indexed `.nom` entities matching `filter_dto`.
     ///
     /// # Errors
@@ -160,6 +212,21 @@ impl CoreBridge {
             CoreReadSession::list_folders,
             CoreApi::list_folders,
         )
+    }
+
+    /// Moves one Top-Level Block deterministically enforcing `expected_revision` OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// the block or target position is invalid, or persistence fails.
+    pub fn move_block(
+        &self,
+        request_dto: MoveBlockRequestDto,
+    ) -> Result<EntityMutationResultDto, CoreBridgeError> {
+        let request = request_dto.try_into_core()?;
+        self.mutate_core("move_block", |api| api.move_block(&request))
+            .map(EntityMutationResultDto::from)
     }
 
     /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID.
@@ -285,6 +352,23 @@ impl CoreBridge {
             .map(IndexRepairReportDto::from)
     }
 
+    /// Removes one direct entity field enforcing `expected_revision` OCC and Layer 2 rulesets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// the field is missing, or ruleset validation fails.
+    pub fn remove_entity_field(
+        &self,
+        request_dto: RemoveEntityFieldRequestDto,
+    ) -> Result<EntityMutationResultDto, CoreBridgeError> {
+        let request = RemoveEntityFieldRequest::from(request_dto);
+        self.mutate_core("remove_entity_field", |api| {
+            api.remove_entity_field(&request)
+        })
+        .map(EntityMutationResultDto::from)
+    }
+
     /// Renames a folder in place inside the active vault while updating nested `.nom` index paths.
     ///
     /// # Errors
@@ -313,9 +397,25 @@ impl CoreBridge {
         file_dto: NomFileDto,
         expected_revision: &str,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
+        self.save_entity_in_group(file_dto, expected_revision, None)
+    }
+
+    /// Saves a structured `.nom` entity AST (or previews inside a `dry_run` change group)
+    /// enforcing `expected_revision` OCC and recording the step under optional `change_group_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the change group rejects the step, `expected_revision` is
+    /// invalid or stale, validation fails, or persistence fails.
+    pub fn save_entity_in_group(
+        &self,
+        file_dto: NomFileDto,
+        expected_revision: &str,
+        change_group_id: Option<&str>,
+    ) -> Result<EntityDetailDto, CoreBridgeError> {
         let file = file_dto.try_into_core()?;
         self.mutate_core("save_entity", |api| {
-            api.save_entity(&file, expected_revision)
+            api.save_entity_in_group(&file, expected_revision, change_group_id)
         })
         .map(EntityDetailDto::from)
     }
@@ -356,6 +456,36 @@ impl CoreBridge {
             api.save_raw_nom_file(relative_path, raw_source, expected_revision)
         })
         .map(RawNomSaveResultDto::from)
+    }
+
+    /// Sets or updates a single direct entity field enforcing `expected_revision` OCC and Layer 2 rulesets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// or validation/persistence fails.
+    pub fn set_entity_field(
+        &self,
+        request_dto: SetEntityFieldRequestDto,
+    ) -> Result<EntityMutationResultDto, CoreBridgeError> {
+        let request = request_dto.try_into_core()?;
+        self.mutate_core("set_entity_field", |api| api.set_entity_field(&request))
+            .map(EntityMutationResultDto::from)
+    }
+
+    /// Updates targeted fields, children, or directive of one Top-Level Block enforcing `expected_revision` OCC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, `expected_revision` is invalid or stale,
+    /// the block is missing, or validation/persistence fails.
+    pub fn update_block(
+        &self,
+        request_dto: UpdateBlockRequestDto,
+    ) -> Result<EntityMutationResultDto, CoreBridgeError> {
+        let request = request_dto.try_into_core()?;
+        self.mutate_core("update_block", |api| api.update_block(&request))
+            .map(EntityMutationResultDto::from)
     }
 
     /// Validates raw `.nom` text against grammar, bounds, and vault ID uniqueness without disk writes.

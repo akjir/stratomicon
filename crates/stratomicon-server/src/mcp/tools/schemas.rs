@@ -16,9 +16,11 @@ pub(crate) fn list_tool_definitions() -> &'static [JsonValue] {
     TOOL_DEFINITIONS.get_or_init(build_tool_definitions)
 }
 
-/// Builds the complete static list of 24 MCP tool schema definitions sorted ascending by `name`.
+/// Builds the complete static list of 35 MCP tool schema definitions sorted ascending by `name`.
 fn build_tool_definitions() -> Vec<JsonValue> {
-    let mut definitions = Vec::with_capacity(24);
+    let mut definitions = Vec::with_capacity(35);
+    definitions.extend(change_group_tool_definitions());
+    definitions.extend(entity_patch_tool_definitions());
     definitions.extend(entity_read_tool_definitions());
     definitions.extend(entity_write_tool_definitions());
     definitions.extend(entity_mutation_tool_definitions());
@@ -31,6 +33,272 @@ fn build_tool_definitions() -> Vec<JsonValue> {
         left_name.cmp(right_name)
     });
     definitions
+}
+
+/// Tool schema definitions covering bounded change group lifecycle, dry-run preview, progress,
+/// and cooperative cancellation.
+fn change_group_tool_definitions() -> Vec<JsonValue> {
+    vec![
+        json!({
+            "name": "begin_change_group",
+            "title": "Begin change group",
+            "description": "Start a logical change group to bracket multi-step edits with optional dry-run preview, progress tracking, before/after revision audit logging, and cooperative cancellation. Note: change groups do NOT provide cross-file ACID transactions; steps already committed before cancellation or partial failure remain on disk.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "description": {
+                        "type": ["string", "null"],
+                        "description": "Optional multi-line description of the planned batch scope."
+                    },
+                    "dryRun": {
+                        "type": "boolean",
+                        "description": "When true, every mutation associated with this group executes Stage 1 validation and Stage 2 OCC checks only with zero disk, index, or event side effects."
+                    },
+                    "origin": {
+                        "type": ["string", "null"],
+                        "description": "Optional audit origin label (for example 'mcp' or 'agent:bulk-tag'). Defaults to 'mcp'."
+                    },
+                    "plannedCount": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "maximum": 1024,
+                        "description": "Optional estimated number of steps for progress reporting."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Short single-line title identifying the batch operation (for example 'Normalize architecture note headings')."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "cancel_change_group",
+            "title": "Cancel change group",
+            "description": "Cooperatively cancel an active change group so any subsequent mutation tagged with its changeGroupId is rejected before Stage 3 with code 'change_group_cancelled'. Steps already committed to disk before cancellation are NOT automatically rolled back.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["changeGroupId"],
+                "properties": {
+                    "changeGroupId": {
+                        "type": "string",
+                        "description": "Identifier returned by begin_change_group (for example 'cg-4wElC0mE1a')."
+                    },
+                    "reason": {
+                        "type": ["string", "null"],
+                        "description": "Optional single-line cancellation reason recorded in the group audit log."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "finish_change_group",
+            "title": "Finish change group",
+            "description": "Finalize an active change group (status becomes 'completed' when failedCount is 0, otherwise 'partially_failed') and write a consolidated audit entry into the diagnostic LogStore.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["changeGroupId"],
+                "properties": {
+                    "changeGroupId": {
+                        "type": "string",
+                        "description": "Identifier returned by begin_change_group."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "get_change_group",
+            "title": "Get change group",
+            "description": "Inspect the current lifecycle status ('active', 'completed', 'cancelled', or 'partially_failed'), progress counts (succeededCount, previewedCount, failedCount, plannedCount), affected entity IDs, before/after content revisions, and error details of a change group.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["changeGroupId"],
+                "properties": {
+                    "changeGroupId": {
+                        "type": "string",
+                        "description": "Identifier returned by begin_change_group."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+    ]
+}
+
+/// Tool schema definitions covering fine-grained, OCC-protected block and entity-field patch operations.
+fn entity_patch_tool_definitions() -> Vec<JsonValue> {
+    let arg_token_schema = json!({
+        "type": "object",
+        "required": ["kind", "value"],
+        "properties": {
+            "kind": { "type": "string", "enum": ["bare", "quoted"] },
+            "value": { "type": "string" }
+        }
+    });
+    let field_schema = json!({
+        "type": "object",
+        "required": ["name", "arguments"],
+        "properties": {
+            "arguments": { "type": "array", "minItems": 1, "items": arg_token_schema },
+            "name": { "type": "string" }
+        }
+    });
+    let new_block_schema = json!({
+        "type": "object",
+        "required": ["directive"],
+        "description": "New Top-Level Block specification. Omit 'id' to auto-generate a unique 6-character Base62 block ID. Example: { \"directive\": \"text\", \"children\": [{ \"kind\": \"field\", \"name\": \"content\", \"arguments\": [{ \"kind\": \"quoted\", \"value\": \"Hello\" }] }] }.",
+        "properties": {
+            "children": {
+                "type": "array",
+                "description": "Ordered NomBlockMemberDto entries ({ \"kind\": \"field\", \"name\", \"arguments\" } or { \"kind\": \"sub_block\", \"directive\", \"id\", \"children\" })."
+            },
+            "directive": { "type": "string", "description": "Block directive name (for example from get_active_schema)." },
+            "id": { "type": ["string", "null"], "description": "Optional explicit safe-ASCII block ID; auto-generated when omitted or empty." }
+        }
+    });
+    vec![
+        json!({
+            "name": "append_block",
+            "title": "Append block",
+            "description": "Append a single new Top-Level Block to the end of an existing .nom entity without resending the full document. Enforces mandatory expectedRevision OCC, NOM Sync 1.0.0 timestamps, and active ruleset validation. Returns the new revision, indexStatus, and affectedBlock (including generated ID).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["block", "entityId", "expectedRevision"],
+                "properties": {
+                    "block": new_block_schema,
+                    "changeGroupId": { "type": ["string", "null"], "description": "Optional active changeGroupId from begin_change_group." },
+                    "dryRun": { "type": "boolean", "description": "When true, validates and checks OCC without modifying disk, index, or events." },
+                    "entityId": { "type": "string", "description": "Stable 10-character Base62 entity ID." },
+                    "expectedRevision": { "type": "string", "description": "Canonical sha256:<64-lowercase-hex> content revision required for OCC." }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "delete_block",
+            "title": "Delete block",
+            "description": "Remove one Top-Level Block by blockId from an existing .nom entity and record its NOM Sync 1.0.0 deleted tombstone without modifying sibling blocks. Enforces mandatory expectedRevision OCC and active ruleset validation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["blockId", "entityId", "expectedRevision"],
+                "properties": {
+                    "blockId": { "type": "string", "description": "Existing Top-Level block ID to delete." },
+                    "changeGroupId": { "type": ["string", "null"], "description": "Optional active changeGroupId from begin_change_group." },
+                    "dryRun": { "type": "boolean", "description": "When true, validates and checks OCC without modifying disk, index, or events." },
+                    "entityId": { "type": "string", "description": "Stable 10-character Base62 entity ID." },
+                    "expectedRevision": { "type": "string", "description": "Canonical sha256:<64-lowercase-hex> content revision required for OCC." }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "insert_block_after",
+            "title": "Insert block after",
+            "description": "Insert a single new Top-Level Block immediately after afterBlockId in an existing .nom entity without resending untouched blocks. Rejects unknown afterBlockId with 'block_not_found'. Enforces mandatory expectedRevision OCC and active ruleset validation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["afterBlockId", "block", "entityId", "expectedRevision"],
+                "properties": {
+                    "afterBlockId": { "type": "string", "description": "Existing Top-Level block ID after which to insert." },
+                    "block": new_block_schema,
+                    "changeGroupId": { "type": ["string", "null"], "description": "Optional active changeGroupId from begin_change_group." },
+                    "dryRun": { "type": "boolean", "description": "When true, validates and checks OCC without modifying disk, index, or events." },
+                    "entityId": { "type": "string", "description": "Stable 10-character Base62 entity ID." },
+                    "expectedRevision": { "type": "string", "description": "Canonical sha256:<64-lowercase-hex> content revision required for OCC." }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "move_block",
+            "title": "Move block",
+            "description": "Deterministically reorder one Top-Level Block within an entity by specifying either targetPosition (0-based index) or afterBlockId (mutually exclusive). Preserves all block bodies and block modified timestamps while advancing entity.modified per NOM Sync 1.0.0.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["blockId", "entityId", "expectedRevision"],
+                "properties": {
+                    "afterBlockId": { "type": ["string", "null"], "description": "Sibling block ID after which to place blockId (mutually exclusive with targetPosition)." },
+                    "blockId": { "type": "string", "description": "Existing Top-Level block ID to move." },
+                    "changeGroupId": { "type": ["string", "null"], "description": "Optional active changeGroupId from begin_change_group." },
+                    "dryRun": { "type": "boolean", "description": "When true, validates and checks OCC without modifying disk, index, or events." },
+                    "entityId": { "type": "string", "description": "Stable 10-character Base62 entity ID." },
+                    "expectedRevision": { "type": "string", "description": "Canonical sha256:<64-lowercase-hex> content revision required for OCC." },
+                    "targetPosition": { "type": ["integer", "null"], "minimum": 0, "description": "Zero-based target index in entity.blocks (mutually exclusive with afterBlockId)." }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "remove_entity_field",
+            "title": "Remove entity field",
+            "description": "Remove one direct Entity Field by name without modifying any blocks. Fails in Stage 1 with 'schema_validation_failed' if an active ruleset marks the field as required, or 'field_not_found' if absent. Enforces mandatory expectedRevision OCC.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["entityId", "expectedRevision", "field"],
+                "properties": {
+                    "changeGroupId": { "type": ["string", "null"], "description": "Optional active changeGroupId from begin_change_group." },
+                    "dryRun": { "type": "boolean", "description": "When true, validates and checks OCC without modifying disk, index, or events." },
+                    "entityId": { "type": "string", "description": "Stable 10-character Base62 entity ID." },
+                    "expectedRevision": { "type": "string", "description": "Canonical sha256:<64-lowercase-hex> content revision required for OCC." },
+                    "field": { "type": "string", "description": "Direct entity field name to remove." }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "set_entity_field",
+            "title": "Set entity field",
+            "description": "Set or replace a single direct Entity Field without modifying any blocks. Example: field='status', value=[{ \"kind\": \"bare\", \"value\": \"active\" }]. Enforces mandatory expectedRevision OCC and active ruleset type/cardinality validation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["entityId", "expectedRevision", "field", "value"],
+                "properties": {
+                    "changeGroupId": { "type": ["string", "null"], "description": "Optional active changeGroupId from begin_change_group." },
+                    "dryRun": { "type": "boolean", "description": "When true, validates and checks OCC without modifying disk, index, or events." },
+                    "entityId": { "type": "string", "description": "Stable 10-character Base62 entity ID." },
+                    "expectedRevision": { "type": "string", "description": "Canonical sha256:<64-lowercase-hex> content revision required for OCC." },
+                    "field": { "type": "string", "description": "Direct entity field name to set or update." },
+                    "value": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": arg_token_schema,
+                        "description": "Non-empty ordered NOM Base 1.0.0 field argument tokens ({ \"kind\": \"bare\" | \"quoted\", \"value\": \"...\" })."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "update_block",
+            "title": "Update block",
+            "description": "Patch fields, children, or directive of one existing Top-Level Block without modifying sibling blocks. Advances only the target block's modified timestamp per NOM Sync 1.0.0. Example changes: { \"setFields\": [{ \"name\": \"content\", \"arguments\": [{ \"kind\": \"quoted\", \"value\": \"Updated text\" }] }] }.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["blockId", "changes", "entityId", "expectedRevision"],
+                "properties": {
+                    "blockId": { "type": "string", "description": "Existing Top-Level block ID to update." },
+                    "changeGroupId": { "type": ["string", "null"], "description": "Optional active changeGroupId from begin_change_group." },
+                    "changes": {
+                        "type": "object",
+                        "description": "At least one of setFields, removeFields, children, or directive must be supplied.",
+                        "properties": {
+                            "children": { "type": ["array", "null"], "description": "Optional full replacement ordered NomBlockMemberDto child list." },
+                            "directive": { "type": ["string", "null"], "description": "Optional replacement block directive name." },
+                            "removeFields": { "type": "array", "items": { "type": "string" }, "description": "Direct child field names to remove from the block." },
+                            "setFields": { "type": "array", "items": field_schema, "description": "Direct child fields to insert or update in place." }
+                        }
+                    },
+                    "dryRun": { "type": "boolean", "description": "When true, validates and checks OCC without modifying disk, index, or events." },
+                    "entityId": { "type": "string", "description": "Stable 10-character Base62 entity ID." },
+                    "expectedRevision": { "type": "string", "description": "Canonical sha256:<64-lowercase-hex> content revision required for OCC." }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+    ]
 }
 
 /// Tool schema definitions covering `.nom` entity raw save, move, and deletion.
@@ -211,6 +479,10 @@ fn entity_write_tool_definitions() -> Vec<JsonValue> {
                 "type": "object",
                 "required": ["file", "expectedRevision"],
                 "properties": {
+                    "changeGroupId": {
+                        "type": ["string", "null"],
+                        "description": "Optional active changeGroupId from begin_change_group. If the group was started with dryRun=true, save_entity runs Stage 1 + Stage 2 preview only without modifying disk."
+                    },
                     "expectedRevision": {
                         "type": "string",
                         "description": "Canonical sha256:<64-lowercase-hex> content revision from get_entity or previous save_entity required for optimistic concurrency control."
@@ -426,9 +698,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_is_sorted_has_24_entries_and_declares_strict_zero_param_schemas() {
+    fn tool_catalog_is_sorted_has_35_entries_and_declares_strict_zero_param_schemas() {
         let definitions = list_tool_definitions();
-        assert_eq!(definitions.len(), 24);
+        assert_eq!(definitions.len(), 35);
         let names: Vec<&str> = definitions
             .iter()
             .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))

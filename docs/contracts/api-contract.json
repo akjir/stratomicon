@@ -43,6 +43,149 @@
   ],
   "commands": [
     {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "append_block"
+      },
+      "errorCodes": [
+        "change_group_already_finished",
+        "change_group_cancelled",
+        "change_group_limit_exceeded",
+        "change_group_not_found",
+        "entity_not_found",
+        "file_not_found",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_duplicate_identifier",
+        "nom_file_too_large",
+        "revision_conflict",
+        "schema_validation_failed",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "appendBlock",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "append_block",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "AppendBlockRequestDto",
+      "responseType": "EntityMutationResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/blocks/append"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "block",
+            "entityId",
+            "expectedRevision"
+          ],
+          "toolName": "append_block"
+        },
+        "tauri": {
+          "command": "append_block",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "change_groups",
+      "coreBridge": {
+        "exposed": true,
+        "method": "begin_change_group"
+      },
+      "errorCodes": [
+        "change_group_invalid_input",
+        "change_group_limit_exceeded",
+        "invalid_tool_arguments",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "beginChangeGroup",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "begin_change_group",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "BeginChangeGroupRequestDto",
+      "responseType": "ChangeGroupSummaryDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/change-groups/begin"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "title"
+          ],
+          "toolName": "begin_change_group"
+        },
+        "tauri": {
+          "command": "begin_change_group",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "change_groups",
+      "coreBridge": {
+        "exposed": true,
+        "method": "cancel_change_group"
+      },
+      "errorCodes": [
+        "change_group_already_finished",
+        "change_group_invalid_input",
+        "change_group_not_found",
+        "invalid_tool_arguments",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "cancelChangeGroup",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "cancel_change_group",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ changeGroupId: string, reason?: string | null }",
+      "responseType": "ChangeGroupSummaryDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/change-groups/cancel"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "changeGroupId"
+          ],
+          "toolName": "cancel_change_group"
+        },
+        "tauri": {
+          "command": "cancel_change_group",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "logging",
       "coreBridge": {
         "exposed": true,
@@ -340,6 +483,64 @@
       "category": "entities",
       "coreBridge": {
         "exposed": true,
+        "method": "delete_block"
+      },
+      "errorCodes": [
+        "block_not_found",
+        "change_group_already_finished",
+        "change_group_cancelled",
+        "change_group_limit_exceeded",
+        "change_group_not_found",
+        "entity_not_found",
+        "file_not_found",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_duplicate_identifier",
+        "nom_file_too_large",
+        "revision_conflict",
+        "schema_validation_failed",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "deleteBlock",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "delete_block",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "DeleteBlockRequestDto",
+      "responseType": "EntityMutationResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/blocks/delete"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "blockId",
+            "entityId",
+            "expectedRevision"
+          ],
+          "toolName": "delete_block"
+        },
+        "tauri": {
+          "command": "delete_block",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
         "method": "delete_entity"
       },
       "errorCodes": [
@@ -466,6 +667,48 @@
       }
     },
     {
+      "category": "change_groups",
+      "coreBridge": {
+        "exposed": true,
+        "method": "finish_change_group"
+      },
+      "errorCodes": [
+        "change_group_cancelled",
+        "change_group_not_found",
+        "invalid_tool_arguments",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "finishChangeGroup",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "finish_change_group",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ changeGroupId: string }",
+      "responseType": "ChangeGroupSummaryDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/change-groups/finish"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "changeGroupId"
+          ],
+          "toolName": "finish_change_group"
+        },
+        "tauri": {
+          "command": "finish_change_group",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "entities",
       "coreBridge": {
         "exposed": true,
@@ -498,6 +741,47 @@
         },
         "tauri": {
           "command": "get_active_schema",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "change_groups",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_change_group"
+      },
+      "errorCodes": [
+        "change_group_not_found",
+        "invalid_tool_arguments",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getChangeGroup",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_change_group",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ changeGroupId: string }",
+      "responseType": "ChangeGroupSummaryDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/change-groups/get"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "changeGroupId"
+          ],
+          "toolName": "get_change_group"
+        },
+        "tauri": {
+          "command": "get_change_group",
           "enabled": true
         }
       }
@@ -877,6 +1161,65 @@
         },
         "tauri": {
           "command": "get_workspace_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "insert_block_after"
+      },
+      "errorCodes": [
+        "block_not_found",
+        "change_group_already_finished",
+        "change_group_cancelled",
+        "change_group_limit_exceeded",
+        "change_group_not_found",
+        "entity_not_found",
+        "file_not_found",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_duplicate_identifier",
+        "nom_file_too_large",
+        "revision_conflict",
+        "schema_validation_failed",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "insertBlockAfter",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "insert_block_after",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "InsertBlockAfterRequestDto",
+      "responseType": "EntityMutationResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/blocks/insert-after"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "afterBlockId",
+            "block",
+            "entityId",
+            "expectedRevision"
+          ],
+          "toolName": "insert_block_after"
+        },
+        "tauri": {
+          "command": "insert_block_after",
           "enabled": true
         }
       }
@@ -1279,6 +1622,65 @@
         },
         "tauri": {
           "command": "log_event",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "move_block"
+      },
+      "errorCodes": [
+        "block_not_found",
+        "change_group_already_finished",
+        "change_group_cancelled",
+        "change_group_limit_exceeded",
+        "change_group_not_found",
+        "entity_not_found",
+        "file_not_found",
+        "invalid_block_position",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_duplicate_identifier",
+        "nom_file_too_large",
+        "revision_conflict",
+        "schema_validation_failed",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "moveBlock",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "move_block",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "MoveBlockRequestDto",
+      "responseType": "EntityMutationResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/blocks/move"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "blockId",
+            "entityId",
+            "expectedRevision"
+          ],
+          "toolName": "move_block"
+        },
+        "tauri": {
+          "command": "move_block",
           "enabled": true
         }
       }
@@ -3660,6 +4062,64 @@
       }
     },
     {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "remove_entity_field"
+      },
+      "errorCodes": [
+        "change_group_already_finished",
+        "change_group_cancelled",
+        "change_group_limit_exceeded",
+        "change_group_not_found",
+        "entity_not_found",
+        "field_not_found",
+        "file_not_found",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_duplicate_identifier",
+        "nom_file_too_large",
+        "revision_conflict",
+        "schema_validation_failed",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "removeEntityField",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "remove_entity_field",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "RemoveEntityFieldRequestDto",
+      "responseType": "EntityMutationResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/fields/remove"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "entityId",
+            "expectedRevision",
+            "field"
+          ],
+          "toolName": "remove_entity_field"
+        },
+        "tauri": {
+          "command": "remove_entity_field",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "vault",
       "coreBridge": {
         "exposed": true,
@@ -3950,6 +4410,10 @@
         "method": "save_entity"
       },
       "errorCodes": [
+        "change_group_already_finished",
+        "change_group_cancelled",
+        "change_group_limit_exceeded",
+        "change_group_not_found",
         "entity_directive_mismatch",
         "entity_id_mismatch",
         "entity_not_found",
@@ -3960,6 +4424,7 @@
         "nom_file_too_large",
         "revision_conflict",
         "schema_validation_failed",
+        "stale_vault_epoch",
         "state_unavailable",
         "vault_not_open"
       ],
@@ -3971,7 +4436,7 @@
       "id": "save_entity",
       "mutating": true,
       "occPolicy": "required",
-      "requestType": "{ file: NomFileDto, expectedRevision: string }",
+      "requestType": "{ file: NomFileDto, expectedRevision: string, changeGroupId?: string | null }",
       "responseType": "EntityDetailDto",
       "securityBoundary": "core_write",
       "transports": {
@@ -4405,6 +4870,64 @@
       }
     },
     {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_entity_field"
+      },
+      "errorCodes": [
+        "change_group_already_finished",
+        "change_group_cancelled",
+        "change_group_limit_exceeded",
+        "change_group_not_found",
+        "entity_not_found",
+        "file_not_found",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_duplicate_identifier",
+        "nom_file_too_large",
+        "revision_conflict",
+        "schema_validation_failed",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "setEntityField",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_entity_field",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "SetEntityFieldRequestDto",
+      "responseType": "EntityMutationResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/fields/set"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "entityId",
+            "expectedRevision",
+            "field",
+            "value"
+          ],
+          "toolName": "set_entity_field"
+        },
+        "tauri": {
+          "command": "set_entity_field",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,
@@ -4759,6 +5282,66 @@
       "category": "entities",
       "coreBridge": {
         "exposed": true,
+        "method": "update_block"
+      },
+      "errorCodes": [
+        "block_not_found",
+        "change_group_already_finished",
+        "change_group_cancelled",
+        "change_group_limit_exceeded",
+        "change_group_not_found",
+        "entity_not_found",
+        "file_not_found",
+        "invalid_block_patch",
+        "invalid_identifier",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_duplicate_identifier",
+        "nom_file_too_large",
+        "revision_conflict",
+        "schema_validation_failed",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "updateBlock",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "update_block",
+      "mutating": true,
+      "occPolicy": "required",
+      "requestType": "UpdateBlockRequestDto",
+      "responseType": "EntityMutationResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/entities/blocks/update"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "blockId",
+            "changes",
+            "entityId",
+            "expectedRevision"
+          ],
+          "toolName": "update_block"
+        },
+        "tauri": {
+          "command": "update_block",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "entities",
+      "coreBridge": {
+        "exposed": true,
         "method": "validate_raw_nom"
       },
       "errorCodes": [
@@ -5006,6 +5589,42 @@
   "contractVersion": "0.3.0-draft",
   "errorCodes": [
     {
+      "code": "block_not_found",
+      "description": "Target block ID was not found in the entity.",
+      "httpStatus": 404,
+      "source": "core"
+    },
+    {
+      "code": "change_group_already_finished",
+      "description": "Change group has already completed and cannot accept further mutations.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "change_group_cancelled",
+      "description": "Change group was cancelled and rejects further mutations.",
+      "httpStatus": 409,
+      "source": "core"
+    },
+    {
+      "code": "change_group_invalid_input",
+      "description": "Change group parameters are invalid or exceed allowed bounds.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "change_group_limit_exceeded",
+      "description": "In-memory change group or per-group step capacity limit has been reached.",
+      "httpStatus": 503,
+      "source": "core"
+    },
+    {
+      "code": "change_group_not_found",
+      "description": "Requested change group identifier was not found.",
+      "httpStatus": 404,
+      "source": "core"
+    },
+    {
       "code": "clipboard_text_too_large",
       "description": "Clipboard text payload exceeded the maximum UTF-8 byte length.",
       "httpStatus": null,
@@ -5156,6 +5775,12 @@
       "source": "server"
     },
     {
+      "code": "field_not_found",
+      "description": "Target entity field was not found.",
+      "httpStatus": 404,
+      "source": "core"
+    },
+    {
       "code": "file_not_found",
       "description": "Requested vault file was not found on disk.",
       "httpStatus": 404,
@@ -5230,6 +5855,18 @@
     {
       "code": "internal_core_error",
       "description": "Fallback sanitized core error code.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_block_patch",
+      "description": "Block update patch must specify at least one valid change.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "invalid_block_position",
+      "description": "Target block position is invalid or out of range.",
       "httpStatus": 400,
       "source": "core"
     },
