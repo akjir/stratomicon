@@ -10,7 +10,7 @@ import { createTransport } from "./transport.js";
 
 /**
  * Mounts the Stratomicon App Shell skeleton, connects transport, and activates discovered UI plugins.
- * @param {{ autoSaveDebounceMs?: number, documentObject?: Document, globalObject?: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, sessionStateDebounceMs?: number, transport?: StratomiconTransport }} [options] Mount options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject?: Document, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject?: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number, transport?: StratomiconTransport }} [options] Mount options.
  * @returns {{ dispose: () => void, ready: Promise<void> }}
  */
 export function mountApp(options = {}) {
@@ -20,9 +20,11 @@ export function mountApp(options = {}) {
     const shellHost = createShellHost({
         autoSaveDebounceMs: options.autoSaveDebounceMs,
         documentObject,
+        fetchPluginAssetText: options.fetchPluginAssetText,
         globalObject,
         idleMemoryTrimDelayMs: options.idleMemoryTrimDelayMs,
         importPluginModule: options.importPluginModule,
+        onSandboxIframeMounted: options.onSandboxIframeMounted,
         sessionStateDebounceMs: options.sessionStateDebounceMs,
     });
 

@@ -26,6 +26,7 @@ import {
 } from "../../frontend/nom_plugin_views.js";
 import { TransportError } from "../../frontend/transport_normalizers.js";
 import { MockElement, createMockDocument } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
 function makePlugin(id, overrides = {}) {
     return {
@@ -145,6 +146,7 @@ test("mountNomPluginElement mounts custom Web Components, updates context, ref-c
     };
     const plugin = makePlugin("acme-kanban", {
         entityHandlers: [{ directive: "board", priority: 100, tagName: "acme-board-view" }],
+        origin: "core",
     });
     const match = resolveEntityHandler([plugin], "board");
     assert.ok(match);
@@ -574,6 +576,7 @@ test("shared generation-safe stylesheet registry prevents cross-generation corru
     const dualPlugin = makePlugin("dual-plugin", {
         blockHandlers: [{ appliesTo: ["*"], directive: "dual_block", priority: 100, tagName: "dual-nom-block" }],
         fileHandlers: [{ extensions: [".dual"], mimeTypes: [], mode: "view", priority: 100 }],
+        origin: "core",
         ui: { entry: "ui/dual.js", styles: "ui/shared.css", tagName: "dual-file-viewer" },
     });
     const match = resolveBlockHandler([dualPlugin], "document", "dual_block");
@@ -700,7 +703,7 @@ test("mountPluginHostView passes AbortSignal, cleans up throwing setPluginContex
         },
         {
             importModule: async () => ({}),
-            plugin: { id: "throwing-plugin", origin: "external", permissions: ["file:read"] },
+            plugin: { id: "throwing-plugin", origin: "core", permissions: ["file:read"] },
             transport,
         }
     );
@@ -725,16 +728,27 @@ test("mountPluginHostView passes AbortSignal, cleans up throwing setPluginContex
         "calling dispose() after failed setPluginContext must not re-disconnect cleared element"
     );
 
-    // Missing or mismatched options.plugin must fail closed with permissions: [].
+    // Missing or mismatched options.plugin must fail closed into sandboxed iframe with permissions: [].
     let capturedUnverifiedContext = null;
-    documentObject.registerCustomElement(
-        "unverified-file-viewer",
-        class extends MockElement {
-            setPluginContext(ctx) {
-                capturedUnverifiedContext = ctx;
+    let unverifiedImportCalled = false;
+    const harness = createSandboxTestHarness({
+        resolveModule() {
+            return {};
+        },
+    });
+    const origOnMounted = harness.onSandboxIframeMounted;
+    const onIframeMounted = (info) => {
+        origOnMounted(info);
+        const frameDoc = harness.frames.at(-1).frameDocument;
+        frameDoc.registerCustomElement(
+            "unverified-file-viewer",
+            class extends MockElement {
+                setPluginContext(ctx) {
+                    capturedUnverifiedContext = ctx;
+                }
             }
-        }
-    );
+        );
+    };
     const unverifiedContainer = documentObject.createElement("div");
     const unverifiedHandle = await mountPluginHostView(
         unverifiedContainer,
@@ -753,30 +767,37 @@ test("mountPluginHostView passes AbortSignal, cleans up throwing setPluginContex
             wasmEnabled: true,
         },
         {
-            importModule: async () => ({}),
+            fetchAssetText: harness.fetchPluginAssetText,
+            globalObject: harness.globalObject,
+            importModule: async () => {
+                unverifiedImportCalled = true;
+                return {};
+            },
+            onIframeMounted,
             plugin: { id: "other-plugin", origin: "core", permissions: ["file:read", "config:write", "wasm:execute"] },
             transport,
         }
     );
-    assert.ok(capturedUnverifiedContext?.signal instanceof AbortSignal);
-    assert.equal(
-        capturedUnverifiedContext.transport.resolveVaultFileUrl("secret.pdf"),
-        null,
-        "mismatched options.plugin must fail closed without file:read"
-    );
-    await assert.rejects(
-        () => capturedUnverifiedContext.config.get({ kind: "module", name: "global" }, "theme"),
-        (err) => err instanceof TransportError && err.code === "permission_denied"
-    );
-    await assert.rejects(
-        () => capturedUnverifiedContext.config.setOption("k", "v"),
-        (err) => err instanceof TransportError && err.code === "permission_denied"
-    );
-    await assert.rejects(
-        () => capturedUnverifiedContext.transport.invokePluginCommand("unverified-plugin", "cmd"),
-        (err) => err instanceof TransportError && err.code === "permission_denied"
-    );
-    unverifiedHandle.dispose();
-    assert.equal(capturedUnverifiedContext.signal.aborted, true);
-    disposeAllLazyPluginRuntimes();
+    try {
+        await unverifiedHandle.ready;
+        await settleSandboxMessages();
+        assert.equal(unverifiedImportCalled, false, "mismatched options.plugin must isolate in sandboxed iframe");
+        assert.ok(capturedUnverifiedContext?.signal instanceof AbortSignal);
+        await assert.rejects(
+            () => capturedUnverifiedContext.config.get({ kind: "module", name: "global" }, "theme"),
+            (err) => err?.code === "permission_denied"
+        );
+        await assert.rejects(
+            () => capturedUnverifiedContext.config.setOption("k", "v"),
+            (err) => err?.code === "permission_denied"
+        );
+        await assert.rejects(
+            () => capturedUnverifiedContext.transport.invokePluginCommand("unverified-plugin", "cmd"),
+            (err) => err?.code === "permission_denied"
+        );
+    } finally {
+        unverifiedHandle.dispose();
+        await settleSandboxMessages(20);
+        disposeAllLazyPluginRuntimes();
+    }
 });

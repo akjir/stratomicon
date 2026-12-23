@@ -34,10 +34,10 @@ Ownership tiers (`Core` vs `External`) are complemented by an orthogonal trust p
 | **Verified Core** | `core_integrated` | `none` (part of application, SHA-256 whitelisted) | Plain-text JS/CSS and/or compiled WASM | `built_in_trusted` |
 | **Declarative external** | `declarative_only` | `data_model_only` (no executable code) | `declarative_data` | `minimal_data_only` |
 | **External WASM-only** | `wasm_sandbox` | `wasm_sandbox` (high: memory + fuel sandbox) | `opaque_binary` | `explicit_wasm_opt_in` |
-| **External JS-UI (with or without WASM)** | `shared_frontend_context` | `api_scoped_shared_context` (low / not isolated; `ScopedPluginTransport` is an API boundary, not a hard JS sandbox) | `inspectable_script` or `mixed_script_and_opaque_wasm` | `explicit_user_trust` |
+| **External JS-UI (with or without WASM)** | `isolated_iframe_context` | `iframe_sandbox` (medium: `<iframe sandbox="allow-scripts">` + strict CSP + host-enforced `plugin-bridge/1` `ScopedPluginTransport` RPC; no host DOM, session tokens, or direct Tauri IPC) | `inspectable_script` or `mixed_script_and_opaque_wasm` | `explicit_user_trust` |
 | **Native extensions *(Future, unsupported)*** | Native process code | None (no process isolation) | Opaque native binary | Separate explicit trust decision (not supported) |
 
-Until external JS UI plugins execute inside a dedicated isolated runtime context with a message-passing bridge, UI labels, warnings, and documentation MUST state honestly that external JS UI scripts run in the shared frontend execution context rather than claiming full technical sandboxing.
+All external JavaScript UI plugins execute inside isolated `<iframe sandbox="allow-scripts">` contexts communicating solely over permission-checked `plugin-bridge/1` `MessageChannel` RPC (never via main-realm ES-module `import()`). Verified Core plugins remain directly integrated in the App Shell, and declarative-only plugins (including `.nom` views) execute zero JavaScript. UI labels, warnings, and documentation MUST continue disclosing remaining risks honestly: isolated external UI plugins can still exercise explicitly granted permissions and control content (including potential UI spoofing) inside their own panel.
 
 ### 2. Directive Naming Blueprint (`<plugin_id>_<noun>`)
 

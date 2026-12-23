@@ -579,7 +579,7 @@
                 </p>
                 <ul class="confirm-modal-list">
                     <li><strong>Declarative-only plugins:</strong> Contain only schemas, rulesets, or metadata with no executable code.</li>
-                    <li><strong>External JavaScript UI plugins:</strong> Currently run in the shared application UI context (API-scoped via ScopedPluginTransport, not technically isolated from the application interface). Untrusted UI scripts can access the shared DOM and frontend runtime, expose private data, corrupt notes, or affect stability.</li>
+                    <li><strong>External JavaScript UI plugins:</strong> Run inside a sandboxed iframe (without host DOM, session token, or direct Tauri IPC access) communicating only over permission-checked plugin-bridge/1 RPC. Remaining risks include misuse of explicitly granted permissions and UI phishing inside the plugin's own panel.</li>
                     <li><strong>External WebAssembly (WASM) plugins:</strong> Run inside an isolated WASM sandbox with controlled host functions, but compiled binaries are not plain-text inspectable and still require individual hash-pinned approval.</li>
                 </ul>
                 <div class="external-warning-path-box">

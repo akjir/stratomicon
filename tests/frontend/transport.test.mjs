@@ -3921,15 +3921,15 @@ test("plugin trust profile fields preserve Tauri IPC and HTTP parity and derive 
             active: true,
             codeAuditability: "inspectable_script",
             enabled: true,
-            executionModel: "shared_frontend_context",
+            executionModel: "isolated_iframe_context",
             id: "ext-ui",
-            isolationLevel: "api_scoped_shared_context",
+            isolationLevel: "iframe_sandbox",
             name: "External UI",
             origin: "external",
             required: false,
-            riskCategory: "shared_ui_context",
-            riskLabel: "High (Shared UI)",
-            riskLevel: "high",
+            riskCategory: "isolated_ui_context",
+            riskLabel: "Medium (Sandboxed UI)",
+            riskLevel: "medium",
             status: "active",
             trustRequirement: "explicit_user_trust",
             ui: { entry: "ui/app.js", styles: null, tagName: null },
@@ -3979,13 +3979,13 @@ test("plugin trust profile fields preserve Tauri IPC and HTTP parity and derive 
     assert.equal(tauriPlugins[0].codeAuditability, "declarative_data");
     assert.equal(tauriPlugins[0].trustRequirement, "minimal_data_only");
 
-    assert.equal(tauriPlugins[1].executionModel, "shared_frontend_context");
-    assert.equal(tauriPlugins[1].isolationLevel, "api_scoped_shared_context");
+    assert.equal(tauriPlugins[1].executionModel, "isolated_iframe_context");
+    assert.equal(tauriPlugins[1].isolationLevel, "iframe_sandbox");
     assert.equal(tauriPlugins[1].codeAuditability, "inspectable_script");
     assert.equal(tauriPlugins[1].trustRequirement, "explicit_user_trust");
 
-    assert.equal(tauriPlugins[2].executionModel, "shared_frontend_context");
-    assert.equal(tauriPlugins[2].isolationLevel, "api_scoped_shared_context");
+    assert.equal(tauriPlugins[2].executionModel, "isolated_iframe_context");
+    assert.equal(tauriPlugins[2].isolationLevel, "iframe_sandbox");
     assert.equal(tauriPlugins[2].codeAuditability, "mixed_script_and_opaque_wasm");
     assert.equal(tauriPlugins[2].trustRequirement, "explicit_user_trust");
 });

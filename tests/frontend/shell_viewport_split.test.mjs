@@ -24,6 +24,7 @@ import {
     createMockGlobalObject,
     flushMicrotasks,
 } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("clampSplitRatio enforces ratio and minimum pane width bounds across extreme inputs", () => {
@@ -368,6 +369,22 @@ test("App Shell manages plugin-controlled vertical viewport split, pane focus, d
         ],
     ]);
 
+    let nonSplitContext = null;
+    const harness = createSandboxTestHarness({
+        baseGlobal: globalObject,
+        modulesByPluginId: {
+            "single-stage": {
+                activate(context) {
+                    if (nonSplitContext === null) {
+                        nonSplitContext = context;
+                    }
+                    nonSplitShellApi = context.shell;
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+
     const transport = createSkeletonTransport({
         async listPlugins() {
             return [
@@ -389,7 +406,10 @@ test("App Shell manages plugin-controlled vertical viewport split, pane focus, d
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/single.js", styles: null, tagName: null },
-                    uiSlots: [{ default: false, id: "single-only", region: "viewport", tabs: false, title: "Single only" }],
+                    uiSlots: [
+                        { default: false, id: "single-only", region: "viewport", tabs: false, title: "Single only" },
+                        { id: "single-status", order: 20, region: "status_bar", title: "Single" },
+                    ],
                 },
             ];
         },
@@ -397,14 +417,16 @@ test("App Shell manages plugin-controlled vertical viewport split, pane focus, d
 
     const app = mountApp({
         documentObject,
-        globalObject,
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
         importPluginModule: async (url) => pluginModules.get(url),
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport,
     });
 
     try {
         await app.ready;
-        await flushMicrotasks();
+        await settleSandboxMessages(25);
 
         const appShell = documentObject.getElementById("app-shell");
         const leftPane = documentObject.getElementById("viewport-pane-left");
@@ -440,9 +462,15 @@ test("App Shell manages plugin-controlled vertical viewport split, pane focus, d
         assert.throws(() => splitShellApi.emit("viewport:split-changed", {}), /reserved/i);
         assert.throws(() => splitShellApi.emit("viewport:focus-changed", {}), /reserved/i);
 
-        // Inactive external plugin cannot toggle split or change focus on active viewport.
-        assert.equal(nonSplitShellApi.setViewportSplit(true), false);
-        assert.equal(nonSplitShellApi.setFocusedViewportPane("right"), false);
+        // Inactive external plugin cannot toggle split or change focus on active viewport over plugin-bridge/1.
+        await assert.rejects(
+            () => nonSplitContext.bridge.request("shell.setViewportSplit", { split: true }),
+            (err) => err?.code === "unknown_method"
+        );
+        await assert.rejects(
+            () => nonSplitContext.bridge.request("shell.setFocusedViewportPane", { paneId: "right" }),
+            (err) => err?.code === "unknown_method"
+        );
         assert.equal(splitShellApi.isViewportSplit(), false);
 
         // Active plugin opens vertical split focusing right pane -> mounts right WITHOUT unmounting left.
@@ -584,18 +612,20 @@ test("App Shell manages plugin-controlled vertical viewport split, pane focus, d
         assert.equal(rightPane.hidden, true);
         assert.equal(rightTitlebar.hidden, true);
 
-        // Re-open split, then switch to non-splittable viewport: both panes unmount cleanly and split is denied.
+        // Re-open split, then switch to non-splittable external viewport: both panes unmount cleanly and split is denied.
         assert.equal(splitShellApi.setViewportSplit(true), true);
-        assert.equal(nonSplitShellApi.activateViewport("single-only"), true);
+        assert.equal(await nonSplitShellApi.activateViewport("single-only"), true);
+        await settleSandboxMessages(20);
         assert.deepEqual(unmountLog, ["right", "right", "left"]);
-        assert.equal(nonSplitShellApi.isViewportSplit(), false);
+        assert.equal(splitShellApi.isViewportSplit(), false);
         assert.equal(
-            nonSplitShellApi.setViewportSplit(true),
+            splitShellApi.setViewportSplit(true),
             false,
             "non-splittable viewport must not be permitted to split"
         );
     } finally {
         app.dispose();
+        await settleSandboxMessages(20);
     }
 });
 

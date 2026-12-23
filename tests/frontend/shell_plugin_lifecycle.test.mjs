@@ -17,6 +17,7 @@ import {
 } from "../../frontend/lazy_plugin_runtime.js";
 import { mountNomPluginElement, resolveBlockHandler } from "../../frontend/nom_plugin_views.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks, MockElement } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and shell slots cleanly while syncing config policy", async () => {
@@ -280,10 +281,35 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
         },
     });
 
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-widget": {
+                activate(context) {
+                    lifecycleLog.push("activate:ext-widget");
+                    const disposeSlot = context.shell.registerStatusItem({
+                        align: "right",
+                        id: "widget-status",
+                        mount(container) {
+                            container.textContent = "Widget ON";
+                        },
+                    });
+                    return {
+                        dispose() {
+                            lifecycleLog.push("dispose:ext-widget");
+                            disposeSlot();
+                        },
+                    };
+                },
+            },
+        },
+    });
+
     const app = mountApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
         importPluginModule: async (url) => pluginModules.get(url),
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport,
     });
 
@@ -362,20 +388,33 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
         assert.equal(doc.head.querySelector('[data-plugin-style="core-gadget"]'), null);
         assert.equal(doc.getElementById("status-bar-right-slot").textContent.includes("Gadget ON"), false);
 
-        // Toggle Allow external plugins ON -> warning modal gates activation; confirm -> ext-widget activates; toggle OFF -> ext-widget disposes cleanly.
+        // Toggle Allow external plugins ON -> warning modal gates activation; confirm -> ext-widget activates in sandboxed iframe; toggle OFF -> ext-widget disposes cleanly.
         pluginsContainer.querySelector('[data-action="toggle-allow-external"]').dispatchEvent({ type: "click" });
         assert.equal(doc.getElementById("external-plugins-warning-modal").hidden, false);
         doc.getElementById("external-plugins-warning-confirm").dispatchEvent({ type: "click" });
-        await flushMicrotasks();
+        await settleSandboxMessages(25);
         assert.ok(lifecycleLog.includes("activate:ext-widget"));
-        assert.ok(doc.head.querySelector('[data-plugin-style="ext-widget"]'));
+        assert.ok(
+            doc.getElementById("status-bar-right-slot").querySelector('iframe[sandbox="allow-scripts"]'),
+            "external widget must mount inside sandboxed iframe"
+        );
+        assert.equal(
+            doc.head.querySelector('[data-plugin-style="ext-widget"]'),
+            null,
+            "external widget stylesheet must never attach to host document.head"
+        );
 
         pluginsContainer.querySelector('[data-action="toggle-allow-external"]').dispatchEvent({ type: "click" });
-        await flushMicrotasks();
-        assert.ok(lifecycleLog.includes("dispose:ext-widget"));
+        await settleSandboxMessages(25);
+        assert.equal(
+            doc.getElementById("status-bar-right-slot").querySelector('[data-plugin-id="ext-widget"]'),
+            null,
+            "disabling external plugins must tear down sandboxed iframe slot"
+        );
         assert.equal(doc.head.querySelector('[data-plugin-style="ext-widget"]'), null);
     } finally {
         app.dispose();
+        await settleSandboxMessages(20);
     }
 });
 
@@ -508,15 +547,20 @@ test("Allow external plugins shows path, gates enablement behind security warnin
         },
     };
 
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "mock-external": mockExternalModule,
+        },
+    });
+
     const app = mountApp({
         documentObject: doc,
-        globalObject,
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
         async importPluginModule(url) {
-            if (url === "mock-plugin://mock-external/ui/mock-external.js") {
-                return mockExternalModule;
-            }
-            throw new Error(`Unexpected module import: ${url}`);
+            throw new Error(`External plugin must never load via main-realm import(): ${url}`);
         },
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport,
     });
 
@@ -591,13 +635,19 @@ test("Allow external plugins shows path, gates enablement behind security warnin
             .querySelector('[data-plugin-id="mock-external"]');
         assert.ok(mockTab, "Mock external tab must exist under Plugin options");
         mockTab.dispatchEvent({ type: "click" });
-        await flushMicrotasks();
-        const pingButton = doc
-            .getElementById("settings-plugin-panes")
-            .querySelector('[data-action="mock-external-ping"]');
-        assert.ok(pingButton, "Mock external settings panel must render ping button");
+        await settleSandboxMessages(25);
+        assert.ok(
+            doc
+                .getElementById("settings-plugin-panes")
+                .querySelector('iframe[sandbox="allow-scripts"]'),
+            "Mock external settings panel must mount inside sandboxed iframe"
+        );
+        const pingButton = harness.frames[0].frameDocument.querySelector(
+            '[data-action="mock-external-ping"]'
+        );
+        assert.ok(pingButton, "Mock external settings panel must render ping button inside sandbox");
         pingButton.dispatchEvent({ type: "click" });
-        await flushMicrotasks();
+        await settleSandboxMessages(25);
         assert.equal(pluginConfigStore.get("ping_count"), 1);
         assert.ok(
             pluginLogCalls.some((entry) => entry.event === "mock_external.ping"),
@@ -607,7 +657,7 @@ test("Allow external plugins shows path, gates enablement behind security warnin
         doc.getElementById("settings-tab-plugins").dispatchEvent({ type: "click" });
         await flushMicrotasks();
         pluginsPane.querySelector('[data-action="toggle-allow-external"]').dispatchEvent({ type: "click" });
-        await flushMicrotasks();
+        await settleSandboxMessages(25);
         assert.equal(warningModal.hidden, true, "disabling external plugins must not show warning dialog");
         assert.deepEqual(allowExternalCalls, [true, false]);
         assert.equal(
@@ -1094,7 +1144,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         hostPermissionsDeclared: true,
         id: "ext-perm-race",
         name: "Perm race",
-        origin: "external",
+        origin: "core",
         permissions: ["system_fs:read"],
         required: false,
         riskLevel: "high",
@@ -1108,7 +1158,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         enabled: true,
         id: "ext-close-race",
         name: "Close race",
-        origin: "external",
+        origin: "core",
         permissions: [],
         required: false,
         riskLevel: "medium",
@@ -1122,7 +1172,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         enabled: true,
         id: "ext-dispose-race",
         name: "Dispose race",
-        origin: "external",
+        origin: "core",
         permissions: [],
         required: false,
         riskLevel: "medium",
@@ -1278,7 +1328,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         );
         assert.ok(capturedPermShell, "must capture plugin shell API");
 
-        // 2. Mid-load vault_closed aborts pending external plugin import cleanly.
+        // 2. Mid-load plugin disable aborts pending plugin import cleanly.
         currentPlugins = [{ ...extPermRace, approvedHostPermissions: [] }, extCloseRace];
         coreEventListener({
             event: { type: "plugins_changed" },
@@ -1291,7 +1341,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
 
         currentPlugins = [];
         coreEventListener({
-            event: { previousVaultPath: "/tmp/demo-vault", type: "vault_closed" },
+            event: { type: "plugins_changed" },
             seq: 7,
             source: "api",
             vaultEpoch: 2,
@@ -1302,7 +1352,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         assert.equal(
             activationSnapshots.some((entry) => entry.closeRaceActivated),
             false,
-            "vault_closed must abort mid-load external plugin import"
+            "mid-load disable must abort pending plugin import"
         );
 
         // 3. Mid-load host dispose() aborts and tears down pending activation & its overlay.
@@ -1455,6 +1505,7 @@ test("disposeExternalLazyPluginRuntimes disposes external Web Components without
             wasmEnabled: false,
         },
         {
+            fetchAssetText: async () => "export function activate() {}",
             async importModule() {
                 return {};
             },
@@ -1483,6 +1534,7 @@ test("disposeExternalLazyPluginRuntimes disposes external Web Components without
     const extMatch = resolveBlockHandler([extBlockPlugin], "document", "plain_ext");
     const coreMatch = resolveBlockHandler([coreBlockPlugin], "document", "plain_core");
     await mountNomPluginElement(extBlockContainer, extMatch, {}, {
+        fetchAssetText: async () => "export function activate() {}",
         globalObject,
         importModule: async () => ({}),
         transport,
@@ -1493,16 +1545,18 @@ test("disposeExternalLazyPluginRuntimes disposes external Web Components without
         transport,
     });
 
-    assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-file"]').length, 1);
-    assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-block"]').length, 1);
+    assert.ok(extFileContainer.querySelector('iframe[sandbox="allow-scripts"]'));
+    assert.ok(extBlockContainer.querySelector('iframe[sandbox="allow-scripts"]'));
+    assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-file"]').length, 0);
+    assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-block"]').length, 0);
     assert.equal(doc.head.querySelectorAll('[data-plugin-style="core-no-hooks-block"]').length, 1);
 
     const disposedIds = disposeExternalLazyPluginRuntimes();
-    assert.ok(disposedIds.includes("ext-no-hooks-file"), "external file_handler mount without exports must dispose");
-    assert.ok(disposedIds.includes("ext-no-hooks-block"), "external block_handler mount without exports must dispose");
+    assert.ok(disposedIds.includes("ext-no-hooks-file"), "external file_handler sandbox mount must dispose");
+    assert.ok(disposedIds.includes("ext-no-hooks-block"), "external block_handler sandbox mount must dispose");
     assert.equal(disposedIds.includes("core-no-hooks-block"), false, "core mount must survive external disposal");
-    assert.ok(events.includes("ext-file:abort") && events.includes("ext-file:disconnect"));
-    assert.ok(events.includes("ext-block:abort") && events.includes("ext-block:disconnect"));
+    assert.equal(extFileContainer.querySelector("iframe"), null);
+    assert.equal(extBlockContainer.querySelector("iframe"), null);
     assert.equal(events.includes("core-block:disconnect"), false);
     assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-file"]').length, 0);
     assert.equal(doc.head.querySelectorAll('[data-plugin-style="ext-no-hooks-block"]').length, 0);
@@ -1516,16 +1570,20 @@ test("external warning dialog and per-plugin external JS UI enablement require e
     const doc = createMockDocumentFromIndexHtml();
     const warningBody = doc.getElementById("external-plugins-warning-modal").textContent;
     assert.ok(
-        warningBody.includes("shared application UI context"),
-        "warning modal must honestly disclose shared frontend execution context"
+        warningBody.includes("sandboxed iframe"),
+        "warning modal must describe sandboxed iframe isolation for external JS UI plugins"
     );
     assert.ok(
-        warningBody.includes("not technically isolated"),
-        "warning modal must state external JS UI plugins are not technically isolated"
+        warningBody.includes("plugin-bridge/1"),
+        "warning modal must identify the permission-checked plugin-bridge/1 RPC boundary"
+    );
+    assert.ok(
+        warningBody.includes("UI phishing"),
+        "warning modal must disclose remaining risks including UI phishing inside plugin panels"
     );
     assert.ok(
         warningBody.includes("isolated WASM sandbox"),
-        "warning modal must distinguish isolated WASM sandbox from shared JS UI"
+        "warning modal must distinguish isolated WASM sandbox from sandboxed JS UI"
     );
 
     const globalObject = {
@@ -1541,19 +1599,19 @@ test("external warning dialog and per-plugin external JS UI enablement require e
         {
             active: extUiEnabled,
             codeAuditability: "inspectable_script",
-            description: "External shared-context UI plugin.",
+            description: "External sandboxed UI plugin.",
             enabled: extUiEnabled,
-            executionModel: "shared_frontend_context",
+            executionModel: "isolated_iframe_context",
             fileHandlers: [],
             id: "ext-shared-ui",
-            isolationLevel: "api_scoped_shared_context",
-            name: "External shared UI",
+            isolationLevel: "iframe_sandbox",
+            name: "External sandboxed UI",
             origin: "external",
             permissions: ["config:read"],
             required: false,
-            riskCategory: "shared_ui_context",
-            riskLabel: "High (Shared UI)",
-            riskLevel: "high",
+            riskCategory: "isolated_ui_context",
+            riskLabel: "Medium (Sandboxed UI)",
+            riskLevel: "medium",
             status: extUiEnabled ? "active" : "disabled",
             trustRequirement: "explicit_user_trust",
             ui: { entry: "ui/ext.js", styles: null, tagName: null },
@@ -1638,14 +1696,18 @@ test("external warning dialog and per-plugin external JS UI enablement require e
             .querySelector('[data-plugin-id="ext-shared-ui"]')
             .querySelector('[data-action="toggle-plugin-enabled"]');
 
-        // Clicking enable opens a confirmation dialog warning about shared UI context; canceling keeps it off.
+        // Clicking enable opens a confirmation dialog explaining sandboxed iframe isolation and remaining risks; canceling keeps it off.
         toggle.dispatchEvent({ type: "click" });
         await flushMicrotasks();
         const cancelOverlay = doc.body.querySelector(".shell-overlay-backdrop");
         assert.ok(cancelOverlay, "enabling external JS UI plugin must open a confirmation dialog");
         assert.ok(
-            cancelOverlay.textContent.includes("shared application UI context"),
-            "confirmation dialog must explain shared UI context"
+            cancelOverlay.textContent.includes("sandboxed iframe"),
+            "confirmation dialog must explain sandboxed iframe isolation"
+        );
+        assert.ok(
+            cancelOverlay.textContent.includes("declared permissions"),
+            "confirmation dialog must disclose remaining permission risks"
         );
         assert.deepEqual(toggleCalls, [], "setPluginEnabled must wait for explicit confirmation");
         cancelOverlay.querySelector('[data-shell-dialog-cancel="true"]').dispatchEvent({ type: "click" });

@@ -6,10 +6,10 @@
  * and file-handler Web Component according to manifest permissions and verified origin.
  *
  * Security boundary note:
- * `ScopedPluginTransport` is an API-scoping and permission boundary, NOT a hard technical
- * JavaScript security sandbox against malicious code running in the same realm. External JS UI
- * plugins currently load via dynamic ES module `import()` in the shared frontend execution
- * context (true runtime realm isolation over a message protocol is deferred to a future phase).
+ * For verified Core plugins, `ScopedPluginTransport` enforces API scoping inside the trusted
+ * Shell realm. For all external JavaScript UI plugins, `ScopedPluginTransport` serves as the
+ * host-side permission enforcement layer behind the isolated `<iframe sandbox="allow-scripts">`
+ * `plugin-bridge/1` RPC boundary (`plugin_iframe_host.js` / `plugin_iframe_rpc.js`).
  */
 
 import { dispatchScopedPluginCall } from "./plugin_sandbox_dispatch.js";
@@ -158,8 +158,9 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
  * - Excludes all Shell-admin operations (trust policy, plugin enablement, vault lifecycle,
  *   server lifecycle, unscoped config/log mutations, native pickers, and window controls).
  *
- * Note: This proxy structures API access and capability checks inside the shared frontend JS
- * realm; it does not provide hard VM/realm isolation against untrusted JS code.
+ * Note: For verified Core plugins this proxy scopes direct Shell API access; for external JS
+ * UI plugins it enforces manifest permissions on the host side of the isolated `<iframe>`
+ * `plugin-bridge/1` `MessageChannel` boundary.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
  * @param {PluginDescriptor | { id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
  * @returns {Readonly<ScopedPluginTransport>}

@@ -401,13 +401,13 @@ async function runTogglePluginEnabled(deps, pluginId, enabled) {
         const trustProfile = plugin ? resolvePluginTrustProfile(plugin) : null;
         if (
             plugin?.origin === "external" &&
-            trustProfile?.executionModel === "shared_frontend_context"
+            trustProfile?.executionModel === "isolated_iframe_context"
         ) {
             const displayName = plugin.name || pluginId;
             const confirmed = await onConfirmAction({
-                body: `${displayName} is an external JavaScript UI plugin. It runs in the shared application UI context with API scoping (ScopedPluginTransport), not full technical JS isolation. Only enable plugins from sources you trust.`,
+                body: `${displayName} is an external JavaScript UI plugin. It runs inside a sandboxed iframe over permission-checked plugin-bridge/1 RPC with no direct access to the host DOM, session tokens, or Tauri IPC. It can still exercise its declared permissions and control content inside its own panel. Only enable plugins from sources you trust.`,
                 cancelLabel: "Cancel",
-                confirmDanger: true,
+                confirmDanger: false,
                 confirmLabel: "Enable plugin",
                 title: `Enable ${displayName}?`,
             });

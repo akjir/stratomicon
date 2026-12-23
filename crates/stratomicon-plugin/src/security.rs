@@ -71,13 +71,14 @@ impl PluginCodeAuditability {
 pub enum PluginExecutionModel {
     /// Verified first-party Core plugin integrated directly into the application shell.
     CoreIntegrated,
-    /// Purely declarative rulesets, schemas, or configuration policies with no executable code.
+    /// Purely declarative rulesets, schemas, views, or configuration policies with no executable code.
     DeclarativeOnly,
-    /// External JavaScript/CSS UI code loaded in the shared frontend execution context alongside
-    /// API scoping (`ScopedPluginTransport`), with or without an additional WASM module.
-    SharedFrontendContext,
+    /// External JavaScript/CSS UI code executed inside a sandboxed `<iframe>` (opaque origin,
+    /// strict CSP, no `allow-same-origin`) over permission-checked `plugin-bridge/1` RPC, with or
+    /// without an additional WASM module.
+    IsolatedIframeContext,
     /// External compiled WebAssembly module executed inside the controlled `wasmi` sandbox
-    /// without shared-context JavaScript UI code.
+    /// without external JavaScript UI code.
     WasmSandbox,
 }
 
@@ -88,7 +89,7 @@ impl PluginExecutionModel {
         match self {
             Self::CoreIntegrated => "core_integrated",
             Self::DeclarativeOnly => "declarative_only",
-            Self::SharedFrontendContext => "shared_frontend_context",
+            Self::IsolatedIframeContext => "isolated_iframe_context",
             Self::WasmSandbox => "wasm_sandbox",
         }
     }
@@ -99,7 +100,7 @@ impl PluginExecutionModel {
         match self {
             Self::CoreIntegrated => "Core integrated",
             Self::DeclarativeOnly => "Declarative only",
-            Self::SharedFrontendContext => "Shared frontend context",
+            Self::IsolatedIframeContext => "Isolated iframe context",
             Self::WasmSandbox => "WASM sandbox",
         }
     }
@@ -109,11 +110,12 @@ impl PluginExecutionModel {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginIsolationLevel {
-    /// API and permission scoping (`ScopedPluginTransport`) in the shared frontend JS realm;
-    /// not a hard technical JS sandbox against malicious script code.
-    ApiScopedSharedContext,
     /// Isolated by the declarative data model (no executable script or binary code runs).
     DataModelOnly,
+    /// Browser/WebView realm isolation via `<iframe sandbox="allow-scripts">` (opaque origin,
+    /// strict CSP, no host DOM or Tauri IPC) with host-enforced `plugin-bridge/1` RPC through
+    /// `ScopedPluginTransport`.
+    IframeSandbox,
     /// No sandbox boundary: verified Core plugin integrated directly as part of the application.
     None,
     /// High technical isolation inside a memory- and fuel-bounded WASM sandbox with controlled host imports.
@@ -125,8 +127,8 @@ impl PluginIsolationLevel {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ApiScopedSharedContext => "api_scoped_shared_context",
             Self::DataModelOnly => "data_model_only",
+            Self::IframeSandbox => "iframe_sandbox",
             Self::None => "none",
             Self::WasmSandbox => "wasm_sandbox",
         }
@@ -136,8 +138,8 @@ impl PluginIsolationLevel {
     #[must_use]
     pub const fn display_label(self) -> &'static str {
         match self {
-            Self::ApiScopedSharedContext => "Low (Shared UI context, not isolated)",
             Self::DataModelOnly => "Data model (No executable code)",
+            Self::IframeSandbox => "Medium (Sandboxed iframe + RPC)",
             Self::None => "None (Built-in core)",
             Self::WasmSandbox => "High (WASM sandbox)",
         }
@@ -479,7 +481,7 @@ impl Default for PluginTrustPolicy {
 pub struct PluginTrustProfile {
     /// Source code auditability classification (separate from runtime isolation).
     pub code_auditability: PluginCodeAuditability,
-    /// Runtime execution model (`core_integrated`, `declarative_only`, `shared_frontend_context`, `wasm_sandbox`).
+    /// Runtime execution model (`core_integrated`, `declarative_only`, `isolated_iframe_context`, `wasm_sandbox`).
     pub execution_model: PluginExecutionModel,
     /// Technical isolation boundary enforced at runtime.
     pub isolation_level: PluginIsolationLevel,
@@ -499,8 +501,8 @@ pub struct PluginTrustProfile {
 pub enum PluginTrustRequirement {
     /// Verified first-party Core plugin bundled with Stratomicon (SHA-256 whitelisted).
     BuiltInTrusted,
-    /// Requires explicit user trust decision because code runs in the shared frontend UI context
-    /// and/or requests desktop host access.
+    /// Requires explicit user trust decision because external UI code can exercise granted
+    /// permissions or control its own panel UI, and/or because desktop host access is requested.
     ExplicitUserTrust,
     /// Requires explicit hash-pinned WASM opt-in approval before opaque binary execution.
     ExplicitWasmOptIn,
@@ -687,7 +689,7 @@ pub fn classify_trust_profile(
         PluginOrigin::Core => PluginExecutionModel::CoreIntegrated,
         PluginOrigin::External => {
             if has_ui_script {
-                PluginExecutionModel::SharedFrontendContext
+                PluginExecutionModel::IsolatedIframeContext
             } else if has_wasm {
                 PluginExecutionModel::WasmSandbox
             } else {
@@ -699,7 +701,7 @@ pub fn classify_trust_profile(
     let isolation_level = match execution_model {
         PluginExecutionModel::CoreIntegrated => PluginIsolationLevel::None,
         PluginExecutionModel::DeclarativeOnly => PluginIsolationLevel::DataModelOnly,
-        PluginExecutionModel::SharedFrontendContext => PluginIsolationLevel::ApiScopedSharedContext,
+        PluginExecutionModel::IsolatedIframeContext => PluginIsolationLevel::IframeSandbox,
         PluginExecutionModel::WasmSandbox => PluginIsolationLevel::WasmSandbox,
     };
 
@@ -727,11 +729,15 @@ pub fn classify_trust_profile(
     } else if origin == PluginOrigin::External && has_ui_script && has_wasm {
         (
             RiskLevel::High,
-            "shared_ui_and_opaque_wasm",
-            "High (Shared UI + WASM)",
+            "isolated_ui_and_opaque_wasm",
+            "High (Sandboxed UI + WASM)",
         )
     } else if origin == PluginOrigin::External && has_ui_script {
-        (RiskLevel::High, "shared_ui_context", "High (Shared UI)")
+        (
+            RiskLevel::Medium,
+            "isolated_ui_context",
+            "Medium (Sandboxed UI)",
+        )
     } else if has_wasm {
         (RiskLevel::High, "opaque_wasm", "High (WASM)")
     } else if has_ui_script {
@@ -867,17 +873,21 @@ plugin 2sCrIpT456 2026-12-06T00:00:00Z {
         .expect("external UI manifest must parse");
         assert_eq!(
             classify_risk_metadata(&external_ui_manifest),
-            (RiskLevel::High, "shared_ui_context", "High (Shared UI)")
+            (
+                RiskLevel::Medium,
+                "isolated_ui_context",
+                "Medium (Sandboxed UI)"
+            )
         );
         let external_ui_profile =
             classify_trust_profile(&external_ui_manifest, PluginOrigin::External);
         assert_eq!(
             external_ui_profile.execution_model,
-            PluginExecutionModel::SharedFrontendContext
+            PluginExecutionModel::IsolatedIframeContext
         );
         assert_eq!(
             external_ui_profile.isolation_level,
-            PluginIsolationLevel::ApiScopedSharedContext
+            PluginIsolationLevel::IframeSandbox
         );
         assert_eq!(
             external_ui_profile.code_auditability,
@@ -953,15 +963,18 @@ plugin 3uIwAsM999 2026-12-06T00:00:00Z {
         let combined_profile =
             classify_trust_profile(&combined_ui_wasm_manifest, PluginOrigin::External);
         assert_eq!(combined_profile.risk_level, RiskLevel::High);
-        assert_eq!(combined_profile.risk_category, "shared_ui_and_opaque_wasm");
-        assert_eq!(combined_profile.risk_label, "High (Shared UI + WASM)");
+        assert_eq!(
+            combined_profile.risk_category,
+            "isolated_ui_and_opaque_wasm"
+        );
+        assert_eq!(combined_profile.risk_label, "High (Sandboxed UI + WASM)");
         assert_eq!(
             combined_profile.execution_model,
-            PluginExecutionModel::SharedFrontendContext
+            PluginExecutionModel::IsolatedIframeContext
         );
         assert_eq!(
             combined_profile.isolation_level,
-            PluginIsolationLevel::ApiScopedSharedContext
+            PluginIsolationLevel::IframeSandbox
         );
         assert_eq!(
             combined_profile.code_auditability,

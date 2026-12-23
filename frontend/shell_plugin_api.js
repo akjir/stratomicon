@@ -351,14 +351,19 @@ function buildFileViewsApi(plugin, context, isOwnerOrCore) {
             );
             const capturedEpoch = state.activeVaultEpoch;
             return mountPluginHostView(container, verifiedOpenedFile, {
+                fetchAssetText: context.fetchPluginAssetText,
+                globalObject: context.globalObject,
                 importModule: isCore
                     ? (mountOptions?.importModule ?? importPluginModule)
                     : importPluginModule,
                 isCurrentEpoch: () => isOwnerOrCore() && state.activeVaultEpoch === capturedEpoch,
                 isPluginActive: (id) => isPluginActive(state.pluginDescriptors.get(id)),
+                onIframeMounted: context.onSandboxIframeMounted,
                 onOpenExternally: mountOptions?.onOpenExternally,
+                onShellEvent: context.on,
                 plugin: targetDescriptor,
                 transport: state.transport ?? (isCore ? mountOptions?.transport : null),
+                vaultEpoch: capturedEpoch,
             });
         },
         renderBinaryUnsupportedView,
@@ -423,6 +428,7 @@ function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
                 ? mountOptions.isCurrentEpoch
                 : null;
         return mountNomPluginElement(container, match, sanitizedNomContext, {
+            fetchAssetText: mountOptions?.fetchAssetText ?? context.fetchPluginAssetText,
             globalObject: callerIsCore ? (mountOptions?.globalObject ?? globalObject) : globalObject,
             importModule: callerIsCore
                 ? (mountOptions?.importModule ?? importPluginModule)
@@ -432,8 +438,11 @@ function buildNomViewsApi(context, callerPlugin, isOwnerOrCore) {
                 state.activeVaultEpoch === capturedEpoch &&
                 (callerIsCurrent === null || Boolean(callerIsCurrent())),
             isPluginActive: isPluginActiveNow,
+            onIframeMounted: mountOptions?.onIframeMounted ?? context.onSandboxIframeMounted,
+            onShellEvent: mountOptions?.onShellEvent ?? context.on,
             sanitizeNomContext,
             transport: state.transport ?? (callerIsCore ? mountOptions?.transport : null),
+            vaultEpoch: capturedEpoch,
         });
     };
 

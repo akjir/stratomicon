@@ -20,6 +20,7 @@ import {
     trimPluginMemory as trimPdfPluginMemory,
 } from "../../plugins/core/pdf/ui/pdf-viewer.js";
 import { createMockDocument } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
 test("raw text view auto-saves edits without a manual Save button, and binary fallback triggers open externally", () => {
     const doc = createMockDocument();
@@ -348,19 +349,30 @@ test("plugin host mounts core pdf Web Component with WASM metadata and degrades 
     degradedHost.dispose();
 });
 
-test("mountPluginHostView fails closed with empty permissions when options.plugin is omitted or mismatched", async () => {
+test("mountPluginHostView fails closed with sandboxed iframe and empty permissions when options.plugin is omitted or mismatched", async () => {
     const doc = createMockDocument();
     const container = doc.createElement("div");
     let capturedContext = null;
-    const originalCreate = doc.createElement.bind(doc);
-    doc.createElement = (tagName) => {
-        const element = originalCreate(tagName);
-        if (tagName === "stratomicon-failclosed-widget") {
-            element.setPluginContext = (context) => {
-                capturedContext = context;
-            };
-        }
-        return element;
+    let mainRealmImportCalled = false;
+    const harness = createSandboxTestHarness({
+        resolveModule() {
+            return {};
+        },
+    });
+    const origOnMounted = harness.onSandboxIframeMounted;
+    const onIframeMounted = (info) => {
+        origOnMounted(info);
+        const frameDoc = harness.frames.at(-1).frameDocument;
+        const origCreate = frameDoc.createElement.bind(frameDoc);
+        frameDoc.createElement = (tagName) => {
+            const element = origCreate(tagName);
+            if (tagName === "stratomicon-failclosed-widget") {
+                element.setPluginContext = (context) => {
+                    capturedContext = context;
+                };
+            }
+            return element;
+        };
     };
 
     const transport = {
@@ -388,24 +400,37 @@ test("mountPluginHostView fails closed with empty permissions when options.plugi
             wasmEnabled: false,
         },
         {
-            async importModule() {},
+            fetchAssetText: harness.fetchPluginAssetText,
+            globalObject: harness.globalObject,
+            async importModule() {
+                mainRealmImportCalled = true;
+            },
+            onIframeMounted,
             onOpenExternally() {},
             transport,
         }
     );
 
-    assert.ok(capturedContext, "widget must receive scoped context");
-    await assert.rejects(
-        () => capturedContext.config.get({ kind: "module", name: "global" }, "theme"),
-        (error) => error?.code === "permission_denied",
-        "omitting options.plugin must fail closed with permissions: []"
-    );
-    await assert.rejects(
-        () => capturedContext.transport.call("read_vault_file_base64", { relativePath: "secret.pdf" }),
-        (error) => error?.code === "permission_denied",
-        "omitting options.plugin must deny file:read"
-    );
-    host.dispose();
+    try {
+        await host.ready;
+        await settleSandboxMessages();
+        assert.equal(mainRealmImportCalled, false, "omitted options.plugin must fail closed into sandboxed iframe");
+        assert.ok(container.querySelector('iframe[sandbox="allow-scripts"]'));
+        assert.ok(capturedContext, "sandboxed widget must receive RPC-backed context");
+        await assert.rejects(
+            () => capturedContext.config.get({ kind: "module", name: "global" }, "theme"),
+            (error) => error?.code === "permission_denied",
+            "omitting options.plugin must fail closed with permissions: []"
+        );
+        await assert.rejects(
+            () => capturedContext.transport.call("read_vault_file_base64", { relativePath: "secret.pdf" }),
+            (error) => error?.code === "permission_denied",
+            "omitting options.plugin must deny file:read"
+        );
+    } finally {
+        host.dispose();
+        await settleSandboxMessages(20);
+    }
 });
 
 test("plugins overview renders top policy switches, unified alphabetical expandable cards, search, and required locks", () => {
@@ -1423,16 +1448,16 @@ test("plugins overview separates auditability from technical isolation and label
             codeAuditability: "inspectable_script",
             description: "External JavaScript UI view",
             enabled: true,
-            executionModel: "shared_frontend_context",
+            executionModel: "isolated_iframe_context",
             id: "ext-js-ui",
-            isolationLevel: "api_scoped_shared_context",
+            isolationLevel: "iframe_sandbox",
             name: "External JS UI",
             origin: "external",
             permissions: ["config:read"],
             required: false,
-            riskCategory: "shared_ui_context",
-            riskLabel: "High (Shared UI)",
-            riskLevel: "high",
+            riskCategory: "isolated_ui_context",
+            riskLabel: "Medium (Sandboxed UI)",
+            riskLevel: "medium",
             status: "active",
             trustRequirement: "explicit_user_trust",
             ui: { entry: "ui/view.js", styles: null, tagName: null },
@@ -1472,15 +1497,15 @@ test("plugins overview separates auditability from technical isolation and label
             codeAuditability: "mixed_script_and_opaque_wasm",
             description: "External UI plus WASM",
             enabled: true,
-            executionModel: "shared_frontend_context",
+            executionModel: "isolated_iframe_context",
             id: "ext-ui-wasm",
-            isolationLevel: "api_scoped_shared_context",
+            isolationLevel: "iframe_sandbox",
             name: "External UI + WASM",
             origin: "external",
             permissions: ["wasm:execute"],
             required: false,
-            riskCategory: "shared_ui_and_opaque_wasm",
-            riskLabel: "High (Shared UI + WASM)",
+            riskCategory: "isolated_ui_and_opaque_wasm",
+            riskLabel: "High (Sandboxed UI + WASM)",
             riskLevel: "high",
             status: "pending_wasm_approval",
             trustRequirement: "explicit_user_trust",
@@ -1503,23 +1528,20 @@ test("plugins overview separates auditability from technical isolation and label
     });
 
     const jsUiCard = container.querySelector('[data-plugin-id="ext-js-ui"]');
-    assert.ok(jsUiCard.querySelector('[data-role="isolation-hint"]'), "external JS UI summary must flag shared UI context");
-    assert.ok(jsUiCard.textContent.includes("Shared UI (not isolated)"));
-    assert.ok(jsUiCard.textContent.includes("High (Shared UI)"));
-    assert.ok(jsUiCard.textContent.includes("Shared frontend context"));
-    assert.ok(jsUiCard.textContent.includes("Low (Shared UI context, not isolated)"));
+    assert.ok(jsUiCard.querySelector('[data-role="isolation-hint"]'), "external JS UI summary must show sandboxed iframe badge");
+    assert.ok(jsUiCard.textContent.includes("Sandboxed iframe"));
+    assert.ok(jsUiCard.textContent.includes("Medium (Sandboxed UI)"));
+    assert.ok(jsUiCard.textContent.includes("Isolated iframe context"));
+    assert.ok(jsUiCard.textContent.includes("Medium (Sandboxed iframe + RPC)"));
     assert.ok(jsUiCard.textContent.includes("Plain-text script"));
     const jsUiNotice = jsUiCard.querySelector('[data-role="plugin-trust-notice"]');
-    assert.ok(jsUiNotice.textContent.includes("shared application UI context"));
-    assert.ok(jsUiNotice.textContent.includes("not technically isolated"));
-    assert.equal(
-        jsUiNotice.textContent.toLowerCase().includes("fully isolated"),
-        false,
-        "external JS UI notice must never promise full technical isolation"
-    );
+    assert.ok(jsUiNotice.textContent.includes("sandboxed iframe"));
+    assert.ok(jsUiNotice.textContent.includes("plugin-bridge/1"));
+    assert.ok(jsUiNotice.textContent.includes("misuse of granted"));
+    assert.ok(jsUiNotice.textContent.includes("UI spoofing"));
     assert.equal(
         jsUiCard.querySelector('[data-role="isolation-badge"]').textContent,
-        "Isolation: Shared UI (not isolated)"
+        "Isolation: Sandboxed iframe"
     );
 
     const wasmCard = container.querySelector('[data-plugin-id="ext-wasm"]');
@@ -1535,10 +1557,10 @@ test("plugins overview separates auditability from technical isolation and label
     assert.ok(declCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("No executable script or binary code runs"));
 
     const hybridCard = container.querySelector('[data-plugin-id="ext-ui-wasm"]');
-    assert.ok(hybridCard.querySelector('[data-role="isolation-hint"]'), "hybrid JS UI + WASM must still flag shared UI context");
-    assert.ok(hybridCard.textContent.includes("High (Shared UI + WASM)"));
+    assert.ok(hybridCard.querySelector('[data-role="isolation-hint"]'), "hybrid JS UI + WASM must show sandboxed iframe badge");
+    assert.ok(hybridCard.textContent.includes("High (Sandboxed UI + WASM)"));
     assert.ok(hybridCard.textContent.includes("Plain-text UI + opaque WASM"));
-    assert.ok(hybridCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("not technically isolated"));
+    assert.ok(hybridCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("sandboxed iframe"));
     assert.ok(hybridCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("isolated WASM sandbox"));
 
     const coreCard = container.querySelector('[data-plugin-id="app-base"]');

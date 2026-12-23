@@ -20,6 +20,7 @@ import {
     createMockDocumentFromIndexHtml,
     MockElement,
 } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("writeClipboardTextWithFallback follows native transport -> navigator.clipboard -> execCommand fallback chain", async () => {
@@ -133,10 +134,23 @@ test("writeClipboardTextWithFallback follows native transport -> navigator.clipb
 
 test("App Shell shell.copyText routes through transport.writeClipboardText and enforces active-owner guards", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
-    const globalObject = { navigator: {} };
     const nativeWrites = [];
     let coreShell = null;
     let externalShell = null;
+
+    const harness = createSandboxTestHarness({
+        baseGlobal: { navigator: {} },
+        modulesByPluginId: {
+            "acme-ext": {
+                activate(context) {
+                    if (externalShell === null) {
+                        externalShell = context.shell;
+                    }
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
 
     const transport = createSkeletonTransport({
         async listPlugins() {
@@ -166,7 +180,10 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/acme.js", styles: null, tagName: null },
-                    uiSlots: [{ default: false, id: "acme-vp", order: 20, region: "viewport", title: "Acme" }],
+                    uiSlots: [
+                        { default: false, id: "acme-vp", order: 20, region: "viewport", title: "Acme" },
+                        { id: "acme-status", order: 20, region: "status_bar", title: "Acme" },
+                    ],
                     wasmMode: "none",
                 },
             ];
@@ -179,7 +196,8 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
 
     const app = mountApp({
         documentObject,
-        globalObject,
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
         importPluginModule: async (url) => {
             if (url.includes("app-base")) {
                 return {
@@ -195,39 +213,34 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
                     },
                 };
             }
-            return {
-                activate(context) {
-                    externalShell = context.shell;
-                    context.shell.registerViewport({
-                        id: "acme-vp",
-                        mount() {},
-                        order: 20,
-                        title: "Acme",
-                    });
-                },
-            };
+            throw new Error(`External plugin must not load via main-realm import(): ${url}`);
         },
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport,
     });
-    await app.ready;
+    try {
+        await app.ready;
+        await settleSandboxMessages(25);
 
-    assert.equal(await coreShell.copyText("from-core"), true);
-    assert.deepEqual(nativeWrites, ["from-core"]);
+        assert.equal(await coreShell.copyText("from-core"), true);
+        assert.deepEqual(nativeWrites, ["from-core"]);
 
-    // Background external plugin cannot write clipboard while core viewport is active.
-    assert.equal(await externalShell.copyText("from-bg-ext"), false);
-    assert.deepEqual(nativeWrites, ["from-core"]);
+        // Background external plugin cannot write clipboard while core viewport is active.
+        assert.equal(await externalShell.copyText("from-bg-ext"), false);
+        assert.deepEqual(nativeWrites, ["from-core"]);
 
-    // Once external plugin owns the active viewport, shell.copyText succeeds.
-    assert.equal(externalShell.activateViewport("acme-vp"), true);
-    assert.equal(await externalShell.copyText("from-active-ext"), true);
-    assert.deepEqual(nativeWrites, ["from-core", "from-active-ext"]);
-
-    app.dispose();
+        // Once external plugin owns the active viewport, shell.copyText succeeds over plugin-bridge/1.
+        assert.equal(await externalShell.activateViewport("acme-vp"), true);
+        assert.equal(await externalShell.copyText("from-active-ext"), true);
+        assert.deepEqual(nativeWrites, ["from-core", "from-active-ext"]);
+    } finally {
+        app.dispose();
+        await settleSandboxMessages(20);
+    }
 
     // After shell disposal, retained shell handles must not write to the clipboard.
     assert.equal(await coreShell.copyText("after-dispose"), false);
-    assert.equal(await externalShell.copyText("after-dispose"), false);
+    await assert.rejects(() => externalShell.copyText("after-dispose"), (err) => err?.code === "plugin_unloaded");
     assert.deepEqual(nativeWrites, ["from-core", "from-active-ext"]);
 });
 
@@ -384,18 +397,46 @@ test("writeClipboardTextWithFallback enforces 1 MiB and NUL limits without DOM f
 test("App Shell enforces userActivation, revocation, nomViews container checks, and Core callback isolation", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const userActivation = { isActive: false };
-    const globalObject = {
-        HTMLElement: MockElement,
-        customElements: documentObject.customElements,
-        navigator: { userActivation },
-    };
     const nativeWrites = [];
     let coreShell = null;
     let externalShell = null;
     let receivedExtBlockNomContext = null;
     let updatedExtBlockNomContext = null;
-    let stolenCoreContext = null;
     const importedUrls = [];
+
+    const harness = createSandboxTestHarness({
+        baseGlobal: {
+            HTMLElement: MockElement,
+            customElements: documentObject.customElements,
+            navigator: { userActivation },
+        },
+        modulesByPluginId: {
+            "acme-ext": {
+                activate(context) {
+                    if (externalShell === null) {
+                        externalShell = context.shell;
+                    }
+                    return { dispose() {} };
+                },
+                registerNomComponents(targetGlobal) {
+                    if (!targetGlobal.customElements?.get("acme-widget-block")) {
+                        targetGlobal.customElements?.define(
+                            "acme-widget-block",
+                            class AcmeWidgetBlock extends targetGlobal.HTMLElement {
+                                setPluginContext(ctx) {
+                                    receivedExtBlockNomContext = ctx.nom;
+                                }
+
+                                updateNomContext(nextNom) {
+                                    updatedExtBlockNomContext = nextNom;
+                                }
+                            }
+                        );
+                    }
+                },
+            },
+        },
+    });
 
     const transport = createSkeletonTransport({
         async listPlugins() {
@@ -465,7 +506,10 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/acme.js", styles: null, tagName: "acme-file-viewer" },
-                    uiSlots: [{ default: false, id: "acme-vp", order: 20, region: "viewport", title: "Acme" }],
+                    uiSlots: [
+                        { default: false, id: "acme-vp", order: 20, region: "viewport", title: "Acme" },
+                        { id: "acme-status", order: 20, region: "status_bar", title: "Acme" },
+                    ],
                     wasmMode: "none",
                 },
             ];
@@ -478,7 +522,8 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
 
     const app = mountApp({
         documentObject,
-        globalObject,
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
         importPluginModule: async (url) => {
             importedUrls.push(url);
             if (url.includes("app-base")) {
@@ -495,198 +540,149 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
                     },
                 };
             }
-            return {
-                activate(context) {
-                    externalShell = context.shell;
-                    context.shell.registerViewport({
-                        id: "acme-vp",
-                        mount() {},
-                        order: 20,
-                        title: "Acme",
-                    });
-                },
-                registerNomComponents(targetGlobal) {
-                    if (!targetGlobal.customElements?.get("acme-widget-block")) {
-                        targetGlobal.customElements?.define(
-                            "acme-widget-block",
-                            class AcmeWidgetBlock extends targetGlobal.HTMLElement {
-                                setPluginContext(ctx) {
-                                    receivedExtBlockNomContext = ctx.nom;
-                                }
-
-                                updateNomContext(nextNom) {
-                                    updatedExtBlockNomContext = nextNom;
-                                }
-                            }
-                        );
-                    }
-                },
-            };
+            throw new Error(`External plugin must never load via main-realm import(): ${url}`);
         },
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport,
     });
-    await app.ready;
+    try {
+        await app.ready;
+        await settleSandboxMessages(25);
 
-    // Background external plugin cannot open global settings modal without owning viewport.
-    externalShell.openSettings();
-    assert.equal(documentObject.getElementById("settings-modal")?.hidden, true);
+        // Background external plugin cannot open global settings modal without owning viewport.
+        await externalShell.openSettings();
+        assert.equal(documentObject.getElementById("settings-modal")?.hidden, true);
 
-    // External plugin cannot hijack Core handlers via forged container, replaceChildren trap, or mountEntityView.
-    assert.equal(externalShell.activateViewport("acme-vp"), true);
-    const forgedContainer = {
-        ownerDocument: {
-            createElement() {
-                return {
-                    setAttribute() {},
-                    setPluginContext(ctx) {
-                        stolenCoreContext = ctx;
-                    },
-                };
+        // External plugin cannot access nomViews or fileViews directly; Core checks container integrity.
+        assert.equal(await externalShell.activateViewport("acme-vp"), true);
+        const trappedDiv = documentObject.createElement("div");
+        let trapTriggered = false;
+        trappedDiv.replaceChildren = () => {
+            trapTriggered = true;
+        };
+        assert.equal(
+            await coreShell.nomViews.mountBlockView(trappedDiv, "document", "acme_widget", {}),
+            null,
+            "Container with forged own-property replaceChildren must be rejected"
+        );
+        assert.equal(trapTriggered, false);
+
+        // fileViews.mountPluginHostView blocks TOCTOU pluginId getters and mounts external viewer in sandboxed iframe.
+        let toctouReads = 0;
+        const toctouOpenedFile = {
+            fileName: "secret.pdf",
+            get pluginId() {
+                toctouReads += 1;
+                return toctouReads === 1 ? "acme-ext" : "app-base";
             },
-        },
-        replaceChildren() {},
-    };
-    assert.equal(
-        await externalShell.nomViews.mountEntityView(forgedContainer, "document", {}),
-        null
-    );
-    const trappedDiv = documentObject.createElement("div");
-    let trapTriggered = false;
-    trappedDiv.replaceChildren = () => {
-        trapTriggered = true;
-    };
-    assert.equal(
-        await externalShell.nomViews.mountBlockView(trappedDiv, "document", "acme_widget", {}),
-        null,
-        "Container with forged own-property replaceChildren must be rejected"
-    );
-    assert.equal(trapTriggered, false);
-    const realContainer = documentObject.createElement("div");
-    assert.equal(
-        await externalShell.nomViews.mountEntityView(realContainer, "document", {}),
-        null,
-        "Non-Core caller must not mount Core entity handlers"
-    );
-    assert.equal(stolenCoreContext, null);
+            relativePath: "secret.pdf",
+            sizeBytes: 10,
+            uiEntry: "ui/app-base.js",
+            uiTagName: "stratomicon-core-viewer",
+        };
+        const fileHostDiv = documentObject.createElement("div");
+        const mountedToctou = await coreShell.fileViews.mountPluginHostView(
+            fileHostDiv,
+            /** @type {any} */ (toctouOpenedFile),
+            {}
+        );
+        assert.equal(toctouReads, 1, "openedFile.pluginId must be read only once");
+        const mountedIframe = fileHostDiv.querySelector('iframe[sandbox="allow-scripts"]');
+        assert.ok(mountedIframe, "External file viewer must isolate in sandboxed iframe");
+        assert.equal(mountedIframe.getAttribute("data-plugin-id"), "acme-ext");
+        mountedToctou.dispose();
 
-    // fileViews.mountPluginHostView blocks TOCTOU pluginId getters and pins verified descriptor metadata.
-    let toctouReads = 0;
-    const toctouOpenedFile = {
-        fileName: "secret.pdf",
-        get pluginId() {
-            toctouReads += 1;
-            return toctouReads === 1 ? "acme-ext" : "app-base";
-        },
-        relativePath: "secret.pdf",
-        sizeBytes: 10,
-        uiEntry: "ui/app-base.js",
-        uiTagName: "stratomicon-core-viewer",
-    };
-    const fileHostDiv = documentObject.createElement("div");
-    const mountedToctou = await externalShell.fileViews.mountPluginHostView(
-        fileHostDiv,
-        /** @type {any} */ (toctouOpenedFile),
-        {}
-    );
-    assert.equal(toctouReads, 1, "openedFile.pluginId must be read only once");
-    const mountedFileElement = fileHostDiv.childNodes[0];
-    assert.equal(
-        mountedFileElement?.tagName,
-        "ACME-FILE-VIEWER",
-        "Verified descriptor tagName must override spoofed openedFile.uiTagName"
-    );
-    assert.equal(
-        mountedFileElement?.pluginContext?.pluginId,
-        "acme-ext",
-        "Mounted element context must stay pinned to verified descriptor pluginId"
-    );
-    mountedToctou.dispose();
+        // Non-Core shell.copyText requires transient userActivation when exposed by WebView.
+        assert.equal(await externalShell.copyText("silent-bg-timer"), false);
+        userActivation.isActive = true;
+        assert.equal(await externalShell.copyText("user-click-copy"), true);
+        assert.deepEqual(nativeWrites, ["user-click-copy"]);
 
-    // Non-Core shell.copyText requires transient userActivation when exposed by WebView.
-    assert.equal(await externalShell.copyText("silent-bg-timer"), false);
-    userActivation.isActive = true;
-    assert.equal(await externalShell.copyText("user-click-copy"), true);
-    assert.deepEqual(nativeWrites, ["user-click-copy"]);
-
-    // Core app-base mounting an external block_handler must strip Core onCopyText on both mount and update.
-    assert.equal(coreShell.activateViewport("main-vp"), true);
-    const blockHost = documentObject.createElement("div");
-    const mountedExtBlock = await coreShell.nomViews.mountBlockView(
-        blockHost,
-        "document",
-        "acme_widget",
-        {
+        // Core app-base mounting an external block_handler isolates it in iframe and strips Core onCopyText on mount & update.
+        assert.equal(coreShell.activateViewport("main-vp"), true);
+        const blockHost = documentObject.createElement("div");
+        const mountedExtBlock = await coreShell.nomViews.mountBlockView(
+            blockHost,
+            "document",
+            "acme_widget",
+            {
+                onCopyText: () => Promise.resolve(true),
+                vaultEpoch: coreShell.getVaultEpoch(),
+            }
+        );
+        assert.ok(mountedExtBlock, "Core shell must mount external block_handler in sandboxed iframe");
+        assert.equal(mountedExtBlock.element.getAttribute("sandbox"), "allow-scripts");
+        await settleSandboxMessages(25);
+        assert.ok(
+            receivedExtBlockNomContext !== null,
+            "External block custom element must receive setPluginContext inside sandbox"
+        );
+        assert.equal(
+            receivedExtBlockNomContext?.onCopyText,
+            undefined,
+            "Core onCopyText must be stripped before initial setPluginContext on external block handlers"
+        );
+        mountedExtBlock.update({
             onCopyText: () => Promise.resolve(true),
             vaultEpoch: coreShell.getVaultEpoch(),
-        }
-    );
-    assert.ok(mountedExtBlock, "Core shell must still mount external block_handler");
-    assert.ok(
-        receivedExtBlockNomContext !== null,
-        "External block custom element must actually receive setPluginContext"
-    );
-    assert.equal(
-        receivedExtBlockNomContext?.onCopyText,
-        undefined,
-        "Core onCopyText must be stripped before initial setPluginContext on external block handlers"
-    );
-    mountedExtBlock.update({
-        onCopyText: () => Promise.resolve(true),
-        vaultEpoch: coreShell.getVaultEpoch(),
-    });
-    assert.ok(
-        updatedExtBlockNomContext !== null,
-        "External block custom element must receive updateNomContext"
-    );
-    assert.equal(
-        updatedExtBlockNomContext?.onCopyText,
-        undefined,
-        "Core onCopyText must also be stripped on incremental handle.update()"
-    );
-    mountedExtBlock.dispose();
+        });
+        await settleSandboxMessages(25);
+        assert.ok(
+            updatedExtBlockNomContext !== null,
+            "External block custom element must receive updateNomContext inside sandbox"
+        );
+        assert.equal(
+            updatedExtBlockNomContext?.onCopyText,
+            undefined,
+            "Core onCopyText must also be stripped on incremental handle.update()"
+        );
+        mountedExtBlock.dispose();
+        assert.deepEqual(importedUrls, ["mock-plugin://app-base/ui/app-base.js"]);
+    } finally {
+        app.dispose();
+        await settleSandboxMessages(20);
+    }
 
-    app.dispose();
-
-    // Post-revocation register* calls must become inert no-ops without mounting UI or throwing.
+    // Post-revocation Core shell register* calls must become inert no-ops without mounting UI or throwing.
     let lateMountCalled = false;
-    externalShell.registerViewport({
+    coreShell.registerViewport({
         id: "late-vp",
         mount() {
             lateMountCalled = true;
         },
         title: "Late",
     });
-    externalShell.registerStatusItem({
+    coreShell.registerStatusItem({
         id: "late-status",
         mount() {
             lateMountCalled = true;
         },
     });
-    externalShell.registerRibbonAction({
+    coreShell.registerRibbonAction({
         id: "late-ribbon",
         onClick() {},
         title: "Late",
     });
-    externalShell.registerPanelView("left", {
+    coreShell.registerPanelView("left", {
         id: "late-panel",
         mount() {
             lateMountCalled = true;
         },
         title: "Late",
     });
-    externalShell.registerPanelFooter("left", {
+    coreShell.registerPanelFooter("left", {
         id: "late-footer",
         mount() {
             lateMountCalled = true;
         },
     });
-    externalShell.registerTitlebarItem({
+    coreShell.registerTitlebarItem({
         id: "late-titlebar",
         mount() {
             lateMountCalled = true;
         },
     });
-    externalShell.registerSettingsSection({
+    coreShell.registerSettingsSection({
         id: "late-settings",
         mount() {
             lateMountCalled = true;

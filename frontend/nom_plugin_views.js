@@ -10,6 +10,7 @@ import {
     registerLazyPluginModule,
     registerLazyPluginMount,
 } from "./lazy_plugin_runtime.js";
+import { mountSandboxedPluginIframe } from "./plugin_iframe_host.js";
 import {
     createScopedPluginConfigApi,
     createScopedPluginTransport,
@@ -47,8 +48,23 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         entryPath,
         match.plugin.packageSha256
     );
-    if (entryUrl === null) {
+    const isCore = match.plugin.origin === "core";
+    if (entryUrl === null && (isCore || typeof hostOptions.entrySource !== "string")) {
         return null;
+    }
+
+    const applySanitizer = (candidateContext) =>
+        typeof hostOptions.sanitizeNomContext === "function"
+            ? hostOptions.sanitizeNomContext(candidateContext)
+            : candidateContext;
+
+    if (!isCore) {
+        return mountSandboxedNomPluginElement(container, match, nomContext, hostOptions, {
+            applySanitizer,
+            documentObject,
+            entryPath,
+            tagName,
+        });
     }
 
     const importModule = hostOptions.importModule ?? defaultDynamicImport;
@@ -87,11 +103,6 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
         }
         return false;
     };
-
-    const applySanitizer = (candidateContext) =>
-        typeof hostOptions.sanitizeNomContext === "function"
-            ? hostOptions.sanitizeNomContext(candidateContext)
-            : candidateContext;
 
     const dispose = () => {
         if (disposed) {
@@ -485,6 +496,112 @@ function hasMountableUiEntry(plugin) {
             typeof plugin.ui?.entry === "string" &&
             plugin.ui.entry.length > 0
     );
+}
+
+/**
+ * Mounts an external `.nom` entity or block handler strictly inside an isolated `<iframe sandbox="allow-scripts">`
+ * without dynamic main-realm `import()` or host-document stylesheet injection.
+ * @param {HTMLElement} container Host mount container element.
+ * @param {ResolvedNomHandlerMatch} match Resolved external handler match.
+ * @param {NomHandlerViewContext} nomContext Initial `.nom` AST and callback context.
+ * @param {MountNomPluginElementOptions} hostOptions Host transport and staleness guards.
+ * @param {{ applySanitizer: (ctx: NomHandlerViewContext) => NomHandlerViewContext, documentObject: Document, entryPath: string, tagName: string }} resolved Pre-validated parameters.
+ * @returns {MountedNomPluginViewHandle | null}
+ */
+function mountSandboxedNomPluginElement(container, match, nomContext, hostOptions, resolved) {
+    const { applySanitizer, documentObject, entryPath, tagName } = resolved;
+    let disposed = false;
+    const isStale = () => {
+        if (disposed) {
+            return true;
+        }
+        if (typeof hostOptions.isCurrentEpoch === "function" && !hostOptions.isCurrentEpoch()) {
+            return true;
+        }
+        if (
+            typeof hostOptions.isPluginActive === "function" &&
+            !hostOptions.isPluginActive(match.plugin.id)
+        ) {
+            return true;
+        }
+        return false;
+    };
+    if (isStale()) {
+        return null;
+    }
+
+    const sanitizedInitial = applySanitizer(nomContext);
+    const nomCallbacks = {
+        onCancelInline: sanitizedInitial?.onCancelInline,
+        onCommitInline: sanitizedInitial?.onCommitInline,
+        onDirtyChange: sanitizedInitial?.onDirtyChange,
+        onInputBlock: sanitizedInitial?.onInputBlock,
+        onInputFile: sanitizedInitial?.onInputFile,
+        onMutateBlock: sanitizedInitial?.onMutateBlock,
+        onMutateFile: sanitizedInitial?.onMutateFile,
+        onNavigateEntity: sanitizedInitial?.onNavigateEntity,
+        onRegisterCardChrome: sanitizedInitial?.onRegisterCardChrome,
+        onRegisterCommitMode: sanitizedInitial?.onRegisterCommitMode,
+        onStartEdit: sanitizedInitial?.onStartEdit,
+    };
+    const isBlockHandler = "appliesTo" in match.handler;
+    let unregisterMount = () => {};
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject,
+        entryPath,
+        entrySource: hostOptions.entrySource,
+        fetchAssetText: hostOptions.fetchAssetText,
+        globalObject: hostOptions.globalObject ?? globalThis,
+        handler: { ...match.handler },
+        handshakeTimeoutMs: hostOptions.handshakeTimeoutMs,
+        isAlive: () => !disposed,
+        isCurrentEpoch: hostOptions.isCurrentEpoch,
+        isPluginActive: () =>
+            typeof hostOptions.isPluginActive !== "function" ||
+            Boolean(hostOptions.isPluginActive(match.plugin.id)),
+        nomCallbacks,
+        nomContext: sanitizedInitial,
+        onIframeMounted: hostOptions.onIframeMounted,
+        onShellEvent: hostOptions.onShellEvent,
+        plugin: match.plugin,
+        stylesPath: match.plugin.ui?.styles ?? null,
+        stylesSource: hostOptions.stylesSource,
+        surface: isBlockHandler ? "nom_block" : "nom_entity",
+        tagName,
+        title: match.plugin.name || match.plugin.id,
+        transport: hostOptions.transport ?? null,
+        unmountTimeoutMs: hostOptions.unmountTimeoutMs,
+        vaultEpoch: hostOptions.vaultEpoch ?? sanitizedInitial?.vaultEpoch ?? 0,
+    });
+
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        unregisterMount();
+        unregisterMount = () => {};
+        handle.dispose();
+    };
+    unregisterMount = registerLazyPluginMount(
+        match.plugin.id,
+        dispose,
+        match.plugin.origin ?? "external"
+    );
+
+    return {
+        directive: match.handler.directive,
+        dispose,
+        element: /** @type {NomPluginHostElement} */ (/** @type {unknown} */ (handle.element)),
+        pluginId: match.plugin.id,
+        tagName,
+        update(nextNomContext) {
+            if (isStale()) {
+                return;
+            }
+            handle.sendNomUpdate(applySanitizer(nextNomContext));
+        },
+    };
 }
 
 /**

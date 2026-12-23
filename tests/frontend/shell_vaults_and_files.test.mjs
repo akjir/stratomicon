@@ -22,6 +22,7 @@ import {
     createMockDocumentFromIndexHtml,
     flushMicrotasks,
 } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("Obsidian-style vault switcher popover, Manage vaults popup, logo, language placeholder, and 3-dot vault options work end-to-end", async () => {
@@ -522,17 +523,20 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
         },
     };
 
-    const pluginModules = new Map([
-        ["mock-plugin://app-base/ui/app-base.js", appBaseModule],
-        [
-            "mock-plugin://ext-viewer/ui/ext.js",
-            {
+    const pluginModules = new Map([["mock-plugin://app-base/ui/app-base.js", appBaseModule]]);
+    const harness = createSandboxTestHarness({
+        baseGlobal: {
+            HTMLElement: MockElement,
+            customElements: doc.customElements,
+        },
+        modulesByPluginId: {
+            "ext-viewer": {
                 activate(context) {
-                    externalPluginFileViews = context.shell.fileViews;
+                    externalPluginFileViews = context.shell?.fileViews ?? {};
                 },
             },
-        ],
-    ]);
+        },
+    });
 
     const transport = createSkeletonTransport({
         async getActiveSchema() {
@@ -670,21 +674,16 @@ test("File handling Settings tab, binary fallback checkbox, and external_open ha
 
     const app = mountApp({
         documentObject: doc,
-        globalObject: {
-            HTMLElement: MockElement,
-            addEventListener() {},
-            customElements: doc.customElements,
-            innerHeight: 860,
-            innerWidth: 1344,
-            removeEventListener() {},
-        },
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
         importPluginModule: async (url) => pluginModules.get(url),
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport,
     });
 
     try {
         await app.ready;
-        await flushMicrotasks();
+        await settleSandboxMessages(25);
 
         // Untrusted external plugin must NOT receive setAlwaysOpenExternally helper.
         assert.ok(externalPluginFileViews !== null);

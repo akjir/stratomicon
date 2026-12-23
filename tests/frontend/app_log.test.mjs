@@ -8,6 +8,7 @@ import { mountApp } from "../../frontend/app.js";
 import * as appLogPlugin from "../../plugins/core/app-log/ui/app-log.js";
 import { createLogViewerController } from "../../plugins/core/app-log/ui/log_viewer.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
 function createLoggingHarnessTransport(plugins) {
     const configModules = {
@@ -532,26 +533,6 @@ test("shell host restricts ribbon_bottom strictly to verified Core plugins decla
     const transport = createLoggingHarnessTransport(plugins);
     const pluginModules = new Map([
         [
-            "mock-plugin://ext-rogue/ui/rogue.js",
-            {
-                async activate(context) {
-                    await context.log.warn("rogue.attempt", { target: "ribbon_bottom" }, "Testing attribution");
-                    try {
-                        context.shell.registerRibbonAction({
-                            icon: "plug",
-                            id: "rogue-bottom",
-                            onClick() {},
-                            placement: "bottom",
-                            title: "Illegal bottom icon",
-                        });
-                    } catch (error) {
-                        externalRejection = error;
-                    }
-                    return { dispose() {} };
-                },
-            },
-        ],
-        [
             "mock-plugin://core-no-bottom/ui/core.js",
             {
                 async activate(context) {
@@ -573,18 +554,50 @@ test("shell host restricts ribbon_bottom strictly to verified Core plugins decla
         ],
     ]);
 
+    let resolveExternalDone = null;
+    const externalDone = new Promise((resolve) => {
+        resolveExternalDone = resolve;
+    });
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-rogue": {
+                async activate(context) {
+                    try {
+                        await context.log.warn("rogue.attempt", { target: "ribbon_bottom" }, "Testing attribution");
+                        try {
+                            await context.bridge.request("shell.registerRibbonAction", {
+                                icon: "plug",
+                                id: "rogue-bottom",
+                                placement: "bottom",
+                                title: "Illegal bottom icon",
+                            });
+                        } catch (error) {
+                            externalRejection = error;
+                        }
+                    } finally {
+                        resolveExternalDone?.();
+                    }
+                    return { dispose() {} };
+                },
+            },
+        },
+    });
+
     const app = mountApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
         importPluginModule: async (url) => pluginModules.get(url),
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport,
     });
 
     try {
         await app.ready;
-        await flushMicrotasks();
+        await externalDone;
 
         assert.ok(externalRejection instanceof Error, "external plugin must be rejected from bottom ribbon");
+        assert.equal(externalRejection.code, "unknown_method");
         assert.ok(
             coreWithoutSlotRejection instanceof Error,
             "core plugin without declared ribbon_bottom slot must be rejected from bottom ribbon"
@@ -592,12 +605,16 @@ test("shell host restricts ribbon_bottom strictly to verified Core plugins decla
         assert.equal(doc.getElementById("ribbon-bottom-actions").childNodes.length, 0);
         assert.equal(doc.getElementById("ribbon-bottom-actions").hidden, true);
 
-        assert.deepEqual(
-            transport.recordedPluginEvents.map((entry) => `${entry.pluginId}:${entry.level}:${entry.event}`),
-            ["core-no-bottom:info:core.init", "ext-rogue:warn:rogue.attempt"]
-        );
+        const recordedKeys = transport.recordedPluginEvents
+            .map((entry) => `${entry.pluginId}:${entry.level}:${entry.event}`)
+            .sort();
+        assert.deepEqual(recordedKeys, [
+            "core-no-bottom:info:core.init",
+            "ext-rogue:warn:rogue.attempt",
+        ]);
     } finally {
         app.dispose();
+        await settleSandboxMessages(20);
     }
 });
 

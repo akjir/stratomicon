@@ -251,7 +251,7 @@ function renderPolicyRows(documentObject, policyList, policyState) {
             action: "toggle-allow-external",
             checked: policyState.allowExternalPlugins,
             description:
-                "Load plugins installed inside the active vault. External JS UI plugins run in the shared UI context without full technical isolation; WASM modules still require individual approval.",
+                "Load plugins installed inside the active vault. External JS UI plugins run inside a sandboxed iframe over permission-checked RPC (remaining risks: granted permissions and panel UI spoofing); WASM modules still require individual approval.",
             onToggle: () => {
                 if (typeof policyState.onToggleAllowExternal === "function") {
                     policyState.onToggleAllowExternal(!policyState.allowExternalPlugins);

@@ -34,7 +34,7 @@ pub struct PluginDescriptorDto {
     pub enabled: bool,
     /// Declared `.nom` root Entity Web Component handlers (`STRAT-PLUGIN 0.3.0`).
     pub entity_handlers: Vec<EntityHandlerSpec>,
-    /// Runtime execution model (`core_integrated`, `declarative_only`, `shared_frontend_context`, `wasm_sandbox`).
+    /// Runtime execution model (`core_integrated`, `declarative_only`, `isolated_iframe_context`, `wasm_sandbox`).
     pub execution_model: &'static str,
     /// Declared file handlers.
     pub file_handlers: Vec<FileHandlerSpec>,
@@ -42,7 +42,7 @@ pub struct PluginDescriptorDto {
     pub host_permissions_declared: Vec<&'static str>,
     /// Stable lowercase plugin identifier.
     pub id: String,
-    /// Technical runtime isolation (`api_scoped_shared_context`, `data_model_only`, `none`, `wasm_sandbox`).
+    /// Technical runtime isolation (`data_model_only`, `iframe_sandbox`, `none`, `wasm_sandbox`).
     pub isolation_level: &'static str,
     /// Human-readable display name.
     pub name: String,
@@ -56,9 +56,9 @@ pub struct PluginDescriptorDto {
     pub permissions: Vec<&'static str>,
     /// True when this bundled Core plugin is mandatory and always active.
     pub required: bool,
-    /// Risk category identifier (`declarative_only`, `inspectable_script`, `shared_ui_context`, `shared_ui_and_opaque_wasm`, `opaque_wasm`, `host_access`, or `opaque_wasm_and_host_access`).
+    /// Risk category identifier (`declarative_only`, `inspectable_script`, `isolated_ui_context`, `isolated_ui_and_opaque_wasm`, `opaque_wasm`, `host_access`, or `opaque_wasm_and_host_access`).
     pub risk_category: String,
-    /// Sentence-case UI badge label (`Low`, `Medium`, `High (Shared UI)`, `High (WASM)`, `High (Shared UI + WASM)`, `High (Host access)`, or `High (WASM + host)`).
+    /// Sentence-case UI badge label (`Low`, `Medium`, `Medium (Sandboxed UI)`, `High (WASM)`, `High (Sandboxed UI + WASM)`, `High (Host access)`, or `High (WASM + host)`).
     pub risk_label: String,
     /// Lowercase risk level identifier (`low`, `medium`, or `high`).
     pub risk_level: &'static str,

@@ -536,7 +536,7 @@ test("GUI framework supports symmetric side panel headers/footers, full viewport
                 {
                     id: "board-plugin",
                     name: "Board plugin",
-                    origin: "external",
+                    origin: "core",
                     required: false,
                     riskLevel: "medium",
                     status: "active",

@@ -312,12 +312,12 @@ fn plugin_descriptor_dto_serializes_execution_isolation_auditability_and_trust_f
     assert_eq!(decl_json["riskLevel"], "low");
 
     let ui_json = find_json("ext-ui");
-    assert_eq!(ui_json["executionModel"], "shared_frontend_context");
-    assert_eq!(ui_json["isolationLevel"], "api_scoped_shared_context");
+    assert_eq!(ui_json["executionModel"], "isolated_iframe_context");
+    assert_eq!(ui_json["isolationLevel"], "iframe_sandbox");
     assert_eq!(ui_json["codeAuditability"], "inspectable_script");
     assert_eq!(ui_json["trustRequirement"], "explicit_user_trust");
-    assert_eq!(ui_json["riskLevel"], "high");
-    assert_eq!(ui_json["riskLabel"], "High (Shared UI)");
+    assert_eq!(ui_json["riskLevel"], "medium");
+    assert_eq!(ui_json["riskLabel"], "Medium (Sandboxed UI)");
 
     let wasm_json = find_json("ext-wasm");
     assert_eq!(wasm_json["executionModel"], "wasm_sandbox");

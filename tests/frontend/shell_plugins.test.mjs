@@ -10,6 +10,7 @@ import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 test("side panels and titlebar items are scoped per active viewport plugin while open/closed preference stays cross-plugin", async () => {
@@ -247,7 +248,7 @@ test("side panels and titlebar items are scoped per active viewport plugin while
                 {
                     id: "plugin-b",
                     name: "Plugin B",
-                    origin: "external",
+                    origin: "core",
                     required: false,
                     riskLevel: "medium",
                     status: "active",
@@ -267,7 +268,7 @@ test("side panels and titlebar items are scoped per active viewport plugin while
                 {
                     id: "plugin-d",
                     name: "Plugin D",
-                    origin: "external",
+                    origin: "core",
                     required: false,
                     riskLevel: "medium",
                     status: "active",
@@ -406,7 +407,8 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
     const pluginConfigWrites = [];
     let activateCount = 0;
     let disposeCoreSettings = null;
-    let disposeCustomSettings = null;
+    let pushCoreEvent = null;
+    let customOptionsActive = true;
 
     const pluginModules = new Map([
         [
@@ -433,11 +435,13 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                 },
             },
         ],
-        [
-            "mock-plugin://custom-options/ui/options.js",
-            {
+    ]);
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "custom-options": {
                 activate(context) {
-                    disposeCustomSettings = context.shell.registerSettingsSection({
+                    const disposeCustomSettings = context.shell.registerSettingsSection({
                         id: "custom-options",
                         mount(container) {
                             const row = container.ownerDocument.createElement("div");
@@ -456,8 +460,6 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                             activateCount += 1;
                         },
                         order: 20,
-                        paneElementId: "settings-pane-custom-options",
-                        tabElementId: "settings-tab-custom-options",
                         title: "Custom options",
                     });
                     return {
@@ -467,13 +469,15 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                     };
                 },
             },
-        ],
-    ]);
+        },
+    });
 
     const transport = createSkeletonTransport({
         async listPlugins() {
             return [
                 {
+                    active: true,
+                    enabled: true,
                     id: "core-backups",
                     name: "Core backups",
                     origin: "core",
@@ -485,15 +489,17 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                     uiSlots: [{ id: "backups", order: 99, region: "settings", title: "Backups" }],
                 },
                 {
+                    active: customOptionsActive,
+                    enabled: customOptionsActive,
                     id: "custom-options",
                     name: "Custom options plugin",
                     origin: "external",
                     permissions: ["config:read", "config:write"],
                     required: false,
                     riskLevel: "medium",
-                    status: "active",
+                    status: customOptionsActive ? "active" : "disabled",
                     ui: { entry: "ui/options.js", styles: null, tagName: null },
-                    uiSlots: [{ id: "options", order: 20, region: "settings", title: "Custom options" }],
+                    uiSlots: [{ id: "custom-options", order: 20, region: "settings", title: "Custom options" }],
                 },
             ];
         },
@@ -501,18 +507,26 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
             pluginConfigWrites.push({ key, pluginId, value });
             return { [key]: value };
         },
+        subscribeEvents(handler) {
+            pushCoreEvent = handler;
+            return () => {
+                pushCoreEvent = null;
+            };
+        },
     });
 
     const app = mountApp({
         documentObject: doc,
-        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
         importPluginModule: async (url) => pluginModules.get(url),
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport,
     });
 
     try {
         await app.ready;
-        await flushMicrotasks();
+        await settleSandboxMessages(25);
 
         // Core plugin settings merge alphabetically into normal Settings, not Plugin options.
         const coreNavList = doc.getElementById("settings-core-nav-list");
@@ -543,6 +557,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
         const optionsButton = externalCard.querySelector('[data-action="open-plugin-options"]');
         assert.ok(optionsButton, "plugin card with registered settings section must render Options button");
         optionsButton.dispatchEvent({ type: "click" });
+        await settleSandboxMessages(20);
 
         assert.equal(doc.getElementById("settings-active-title").textContent, "Custom options");
         assert.equal(
@@ -555,16 +570,25 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
             .querySelector('[data-plugin-id="custom-options"]');
         assert.ok(externalPane);
         assert.equal(externalPane.hidden, false);
+        assert.ok(externalPane.querySelector('iframe[sandbox="allow-scripts"]'));
         assert.equal(activateCount, 1);
 
-        doc.getElementById("custom-option-save").dispatchEvent({ type: "click" });
-        await flushMicrotasks();
+        const iframeDoc = harness.frames[0].frameDocument;
+        iframeDoc.getElementById("custom-option-save").dispatchEvent({ type: "click" });
+        await settleSandboxMessages(25);
         assert.deepEqual(pluginConfigWrites, [
             { key: "density", pluginId: "custom-options", value: "compact" },
         ]);
 
-        // Disposing the only non-Core plugin hides Plugin options even though Core Backups stays active.
-        disposeCustomSettings();
+        // Unloading the only non-Core plugin hides Plugin options even though Core Backups stays active.
+        customOptionsActive = false;
+        pushCoreEvent?.({
+            event: { type: "plugins_changed" },
+            seq: 2,
+            source: "api",
+            vaultEpoch: 1,
+        });
+        await settleSandboxMessages(25);
         assert.equal(
             doc
                 .getElementById("settings-plugin-nav-list")
@@ -587,6 +611,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
         );
     } finally {
         app.dispose();
+        await settleSandboxMessages(20);
     }
 });
 
@@ -629,7 +654,7 @@ test("plugins use side panels, titlebar tabs, and settings implicitly without ex
                     fileHandlers: [],
                     id: "implicit-plugin",
                     name: "Implicit plugin",
-                    origin: "external",
+                    origin: "core",
                     required: false,
                     riskLevel: "medium",
                     status: "active",

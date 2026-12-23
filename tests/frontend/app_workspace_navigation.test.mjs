@@ -597,11 +597,11 @@ test("app-base places exactly one app icon in the ribbon while keeping system ri
             return [
                 ...basePlugins,
                 {
-                    description: "External tasks app plugin.",
+                    description: "Second app plugin.",
                     fileHandlers: [],
                     id: "tasks-app-plugin",
                     name: "Tasks",
-                    origin: "external",
+                    origin: "core",
                     packageFormat: "directory",
                     permissions: [],
                     required: false,

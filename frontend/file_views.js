@@ -10,6 +10,7 @@ import {
     registerLazyPluginModule,
     registerLazyPluginMount,
 } from "./lazy_plugin_runtime.js";
+import { mountSandboxedPluginIframe } from "./plugin_iframe_host.js";
 import {
     createScopedPluginConfigApi,
     createScopedPluginTransport,
@@ -57,13 +58,17 @@ export function formatVaultFileSize(rawBytes) {
 
 /**
  * Dynamically loads and mounts a plugin's registered vanilla Web Component inside `container`.
+ * Verified Core plugins mount directly; external file-handler plugins always execute inside an
+ * isolated `<iframe sandbox="allow-scripts">` over `plugin-bridge/1` without main-realm `import()`.
  * @param {HTMLElement} container Host mount container.
  * @param {OpenedPluginHandledFile} openedFile `OpenedVaultFileDto` with `kind === "plugin_handled"`.
- * @param {{ importModule?: (url: string) => Promise<unknown>, isCurrentEpoch?: () => boolean, isPluginActive?: (pluginId: string) => boolean, onOpenExternally?: (path: string) => void, plugin?: PluginDescriptor | null, transport: StratomiconTransport | Readonly<ScopedPluginTransport> }} options Host callbacks, staleness guards, optional verified plugin descriptor, and transport.
- * @returns {Promise<{ dispose: () => void }>}
+ * @param {{ entrySource?: string, fetchAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject?: StratomiconGlobalObject, handshakeTimeoutMs?: number, importModule?: (url: string) => Promise<unknown>, isCurrentEpoch?: () => boolean, isPluginActive?: (pluginId: string) => boolean, onIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], onOpenExternally?: (path: string) => void, onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void, plugin?: PluginDescriptor | null, stylesSource?: string | null, transport: StratomiconTransport | Readonly<ScopedPluginTransport>, unmountTimeoutMs?: number, vaultEpoch?: number }} options Host callbacks, staleness guards, optional verified plugin descriptor, and transport.
+ * @returns {Promise<{ dispose: () => void, element?: HTMLElement | null, ready?: Promise<boolean> }>}
  */
 export async function mountPluginHostView(container, openedFile, options) {
     const documentObject = container.ownerDocument;
+    const targetPlugin = resolveFileHostPluginDescriptor(openedFile, options.plugin);
+    const isCore = targetPlugin.origin === "core";
     const importModule = options.importModule ?? defaultDynamicImport;
     const mountAbortController = new AbortController();
     let disposed = false;
@@ -134,7 +139,7 @@ export async function mountPluginHostView(container, openedFile, options) {
             ? options.transport.resolvePluginAssetUrl(openedFile.pluginId, uiEntry)
             : null;
     const entryUrl = appendPackageVersionQuery(rawEntryUrl, packageSha256);
-    if (entryUrl === null) {
+    if (entryUrl === null && (isCore || typeof options.entrySource !== "string")) {
         renderPluginUnavailableCard(
             container,
             openedFile,
@@ -142,6 +147,72 @@ export async function mountPluginHostView(container, openedFile, options) {
             options.onOpenExternally
         );
         return { dispose };
+    }
+
+    if (!isCore) {
+        if (isStale()) {
+            return { dispose };
+        }
+        const sandboxHandle = mountSandboxedPluginIframe(container, {
+            documentObject,
+            entryPath: uiEntry,
+            entrySource: options.entrySource,
+            fetchAssetText: options.fetchAssetText,
+            fileCallbacks:
+                typeof options.onOpenExternally === "function"
+                    ? {
+                          onOpenExternally: () => options.onOpenExternally(openedFile.relativePath),
+                      }
+                    : null,
+            fileContext: {
+                file: {
+                    fileName: openedFile.fileName,
+                    relativePath: openedFile.relativePath,
+                    sizeBytes: openedFile.sizeBytes,
+                },
+                handler: openedFile.handler,
+                hasWasm: Boolean(openedFile.hasWasm),
+                syncRules: openedFile.syncRules ?? null,
+                wasmEnabled: Boolean(openedFile.wasmEnabled),
+            },
+            globalObject: options.globalObject ?? globalThis,
+            handshakeTimeoutMs: options.handshakeTimeoutMs,
+            isAlive: () => !disposed,
+            isCurrentEpoch: options.isCurrentEpoch,
+            isPluginActive: () =>
+                typeof options.isPluginActive !== "function" ||
+                Boolean(options.isPluginActive(openedFile.pluginId)),
+            onIframeMounted: options.onIframeMounted,
+            onShellEvent: options.onShellEvent,
+            plugin: targetPlugin,
+            stylesPath: openedFile.uiStyles ?? null,
+            stylesSource: options.stylesSource,
+            surface: "file_handler",
+            tagName,
+            title: openedFile.fileName || openedFile.relativePath,
+            transport: options.transport,
+            unmountTimeoutMs: options.unmountTimeoutMs,
+            vaultEpoch: options.vaultEpoch ?? 0,
+        });
+        const disposeSandbox = () => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            unregisterMount();
+            unregisterMount = () => {};
+            sandboxHandle.dispose();
+        };
+        unregisterMount = registerLazyPluginMount(
+            openedFile.pluginId,
+            disposeSandbox,
+            targetPlugin.origin
+        );
+        return {
+            dispose: disposeSandbox,
+            element: sandboxHandle.element,
+            ready: sandboxHandle.ready,
+        };
     }
 
     if (typeof openedFile.uiStyles === "string" && openedFile.uiStyles.length > 0) {
@@ -161,7 +232,6 @@ export async function mountPluginHostView(container, openedFile, options) {
             detachStylesheet();
             return { dispose };
         }
-        const targetPlugin = resolveFileHostPluginDescriptor(openedFile, options.plugin);
         registerLazyPluginModule(
             options.plugin ?? {
                 id: openedFile.pluginId,
@@ -474,21 +544,29 @@ function renderPluginUnavailableCard(container, openedFile, reason, onOpenExtern
  * Resolves the verified plugin descriptor used to scope a file-handler Web Component context.
  * @param {OpenedPluginHandledFile} openedFile Classified file payload.
  * @param {PluginDescriptor | null | undefined} explicitPlugin Verified descriptor supplied by the Shell.
- * @returns {{ id: string, origin: string, permissions: Array<string> }}
+ * @returns {{ approvedHostPermissions?: Array<string>, id: string, name?: string, origin: string, packageSha256?: string | null, permissions: Array<string> }}
  */
 function resolveFileHostPluginDescriptor(openedFile, explicitPlugin) {
     if (explicitPlugin && explicitPlugin.id === openedFile.pluginId) {
         return {
+            approvedHostPermissions: Array.isArray(explicitPlugin.approvedHostPermissions)
+                ? [...explicitPlugin.approvedHostPermissions]
+                : [],
             id: explicitPlugin.id,
+            name: explicitPlugin.name ?? explicitPlugin.id,
             origin: explicitPlugin.origin ?? "external",
+            packageSha256: explicitPlugin.packageSha256 ?? null,
             permissions: Array.isArray(explicitPlugin.permissions)
                 ? explicitPlugin.permissions
                 : [],
         };
     }
     return {
+        approvedHostPermissions: [],
         id: openedFile.pluginId,
+        name: openedFile.pluginId,
         origin: "external",
+        packageSha256: null,
         permissions: [],
     };
 }

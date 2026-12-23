@@ -30,12 +30,12 @@ const VALID_CODE_AUDITABILITIES = new Set([
 const VALID_EXECUTION_MODELS = new Set([
     "core_integrated",
     "declarative_only",
-    "shared_frontend_context",
+    "isolated_iframe_context",
     "wasm_sandbox",
 ]);
 const VALID_ISOLATION_LEVELS = new Set([
-    "api_scoped_shared_context",
     "data_model_only",
+    "iframe_sandbox",
     "none",
     "wasm_sandbox",
 ]);
@@ -657,7 +657,7 @@ function resolveNormalizedPluginTrustProfile(record, wasmMode) {
             : isCore
               ? "core_integrated"
               : hasUiScript
-                ? "shared_frontend_context"
+                ? "isolated_iframe_context"
                 : hasWasm
                   ? "wasm_sandbox"
                   : "declarative_only";
@@ -672,7 +672,7 @@ function resolveNormalizedPluginTrustProfile(record, wasmMode) {
                 ? "data_model_only"
                 : executionModel === "wasm_sandbox"
                   ? "wasm_sandbox"
-                  : "api_scoped_shared_context";
+                  : "iframe_sandbox";
 
     const codeAuditability =
         typeof record.codeAuditability === "string" &&

@@ -46,7 +46,7 @@ const DEFAULT_IDLE_MEMORY_TRIM_DELAY_MS = 30_000;
 
 /**
  * Creates the minimal App Shell skeleton and Plugin GUI Framework runtime.
- * @param {{ autoSaveDebounceMs?: number, documentObject: Document, globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, sessionStateDebounceMs?: number }} options Shell host options.
+ * @param {{ autoSaveDebounceMs?: number, documentObject: Document, fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject: StratomiconGlobalObject, idleMemoryTrimDelayMs?: number, importPluginModule?: (url: string) => Promise<unknown>, onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], sessionStateDebounceMs?: number }} options Shell host options.
  * @returns {ShellHost}
  */
 export function createShellHost(options) {
@@ -242,9 +242,11 @@ export function createShellHost(options) {
             documentObject,
             elements,
             emit,
+            fetchPluginAssetText: options.fetchPluginAssetText,
             globalObject,
             importPluginModule,
             on,
+            onSandboxIframeMounted: options.onSandboxIframeMounted,
             overlayController,
             sessionStateController,
             settingsController,
@@ -518,6 +520,7 @@ function buildPluginManagerContext(deps) {
         elements: deps.elements,
         emit: deps.emit,
         ensureActiveViewport: viewportController.ensureActiveViewport,
+        fetchPluginAssetText: deps.fetchPluginAssetText,
         getActivePluginId: surfaces.getActivePluginId,
         getViewportSplitRatio: viewportController.getSplitRatio,
         globalObject: deps.globalObject,
@@ -525,6 +528,7 @@ function buildPluginManagerContext(deps) {
         isModalOpen: surfaces.isModalOpen,
         isPanelAvailable: surfaces.isPanelAvailable,
         on: deps.on,
+        onSandboxIframeMounted: deps.onSandboxIframeMounted,
         openVaultPath: vaultLifecycle.openVaultPath,
         overlayController: deps.overlayController,
         renderRibbonActions: surfaces.renderRibbonActions,

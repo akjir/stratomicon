@@ -1317,12 +1317,9 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
     assert_eq!(ui_only.status, PluginStatus::DisabledByExternalPolicy);
     assert_eq!(
         ui_only.execution_model,
-        PluginExecutionModel::SharedFrontendContext
+        PluginExecutionModel::IsolatedIframeContext
     );
-    assert_eq!(
-        ui_only.isolation_level,
-        PluginIsolationLevel::ApiScopedSharedContext
-    );
+    assert_eq!(ui_only.isolation_level, PluginIsolationLevel::IframeSandbox);
     assert_eq!(
         ui_only.code_auditability,
         PluginCodeAuditability::InspectableScript
@@ -1331,20 +1328,17 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
         ui_only.trust_requirement,
         PluginTrustRequirement::ExplicitUserTrust
     );
-    assert_eq!(ui_only.risk_level, RiskLevel::High);
-    assert_eq!(ui_only.risk_label, "High (Shared UI)");
+    assert_eq!(ui_only.risk_level, RiskLevel::Medium);
+    assert_eq!(ui_only.risk_label, "Medium (Sandboxed UI)");
 
     let combo = find("ext-ui-wasm");
     assert!(!combo.active);
     assert_eq!(combo.status, PluginStatus::DisabledByExternalPolicy);
     assert_eq!(
         combo.execution_model,
-        PluginExecutionModel::SharedFrontendContext
+        PluginExecutionModel::IsolatedIframeContext
     );
-    assert_eq!(
-        combo.isolation_level,
-        PluginIsolationLevel::ApiScopedSharedContext
-    );
+    assert_eq!(combo.isolation_level, PluginIsolationLevel::IframeSandbox);
     assert_eq!(
         combo.code_auditability,
         PluginCodeAuditability::MixedScriptAndOpaqueWasm
@@ -1354,7 +1348,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
         PluginTrustRequirement::ExplicitUserTrust
     );
     assert_eq!(combo.risk_level, RiskLevel::High);
-    assert_eq!(combo.risk_label, "High (Shared UI + WASM)");
+    assert_eq!(combo.risk_label, "High (Sandboxed UI + WASM)");
 
     let _ = fs::remove_dir_all(&workspace);
 }

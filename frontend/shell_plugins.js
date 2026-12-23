@@ -12,6 +12,7 @@ import {
     disposeStaleLazyPluginRuntimes,
     trimLazyPluginRuntimes,
 } from "./lazy_plugin_runtime.js";
+import { activateSandboxedExternalPlugin } from "./plugin_iframe_host.js";
 import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
@@ -342,7 +343,9 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retr
     }
 
     state.loadingPlugins.add(plugin.id);
-    const styleLink = attachPluginStylesheet(documentObject, state.transport, plugin);
+    const isCore = plugin.origin === "core";
+    /** @type {HTMLLinkElement | null} */
+    let styleLink = null;
     /** @type {Set<(() => void) & { isRevocation?: boolean }>} */
     const registrationDisposers = new Set();
     const abortController = new AbortController();
@@ -355,81 +358,115 @@ async function loadSingleUiPlugin(context, plugin, createShellApiForPlugin, retr
     let staleTeardown = false;
 
     try {
-        const loadedModule = /** @type {{ activate?: (context: ShellPluginContext) => Promise<{ dispose?: (() => void) | { dispose: () => void } } | null | undefined> | { dispose?: (() => void) | { dispose: () => void } } | null | undefined } | null} */ (
-            await importPluginModule(entryUrl)
-        );
-        if (!isStillEligible()) {
-            staleTeardown = true;
-            teardownStalePluginActivation(
-                overlayController,
-                plugin.id,
-                abortController,
-                null,
-                registrationDisposers,
-                styleLink
-            );
-        } else if (!loadedModule || typeof loadedModule.activate !== "function") {
-            abortController.abort();
-            overlayController?.closeForOwner(plugin.id);
-            removeStylesheetLink(styleLink);
-        } else {
-            const scopedTransport = createScopedPluginTransport(state.transport, plugin);
-            let stateRevoked = false;
-            const revokeStateCapability = () => {
-                stateRevoked = true;
-            };
-            /** @type {(() => void) & { isRevocation?: boolean }} */ (
-                revokeStateCapability
-            ).isRevocation = true;
-            registrationDisposers.add(revokeStateCapability);
-            const isContextAlive = () => !stateRevoked && !abortController.signal.aborted;
-            const pluginContext = Object.freeze({
-                autoSaveDebounceMs,
-                config: createScopedPluginConfigApi(scopedTransport, plugin),
-                documentObject,
-                files: createScopedPluginFilesApi(scopedTransport, plugin),
-                globalObject,
-                importPluginModule,
-                log: createPluginLogApi(scopedTransport, plugin.id),
+        if (!isCore) {
+            const isContextAlive = () => !abortController.signal.aborted && isStillEligible();
+            const activated = activateSandboxedExternalPlugin(
+                context,
                 plugin,
-                shell: createShellApiForPlugin(
-                    plugin,
-                    registrationDisposers,
-                    abortController.signal
-                ),
-                signal: abortController.signal,
-                state: sessionStateController
-                    ? sessionStateController.createPluginStateApi(
-                          plugin,
-                          registrationDisposers,
-                          isContextAlive
-                      )
-                    : undefined,
-                systemFs: createScopedPluginSystemFsApi(state.transport, plugin),
-                transport: scopedTransport,
-                ui: STRATOMICON_UI,
-            });
-            const activated = await loadedModule.activate(pluginContext);
+                createShellApiForPlugin,
+                registrationDisposers,
+                abortController,
+                isContextAlive
+            );
             if (!isStillEligible()) {
                 staleTeardown = true;
                 teardownStalePluginActivation(
                     overlayController,
                     plugin.id,
                     abortController,
-                    activated?.dispose ?? null,
+                    activated.dispose,
                     registrationDisposers,
-                    styleLink
+                    null
                 );
             } else {
                 state.loadedPlugins.set(plugin.id, {
                     abortController,
-                    dispose: activated?.dispose ?? null,
+                    dispose: activated.dispose,
                     hostPermissionsKey: captured.initialHostPermissionsKey,
                     origin: plugin.origin ?? "external",
                     packageSha256: plugin.packageSha256 ?? null,
                     registrationDisposers,
-                    styleLink,
+                    styleLink: null,
                 });
+            }
+        } else {
+            styleLink = attachPluginStylesheet(documentObject, state.transport, plugin);
+            const loadedModule = /** @type {{ activate?: (context: ShellPluginContext) => Promise<{ dispose?: (() => void) | { dispose: () => void } } | null | undefined> | { dispose?: (() => void) | { dispose: () => void } } | null | undefined } | null} */ (
+                await importPluginModule(entryUrl)
+            );
+            if (!isStillEligible()) {
+                staleTeardown = true;
+                teardownStalePluginActivation(
+                    overlayController,
+                    plugin.id,
+                    abortController,
+                    null,
+                    registrationDisposers,
+                    styleLink
+                );
+            } else if (!loadedModule || typeof loadedModule.activate !== "function") {
+                abortController.abort();
+                overlayController?.closeForOwner(plugin.id);
+                removeStylesheetLink(styleLink);
+            } else {
+                const scopedTransport = createScopedPluginTransport(state.transport, plugin);
+                let stateRevoked = false;
+                const revokeStateCapability = () => {
+                    stateRevoked = true;
+                };
+                /** @type {(() => void) & { isRevocation?: boolean }} */ (
+                    revokeStateCapability
+                ).isRevocation = true;
+                registrationDisposers.add(revokeStateCapability);
+                const isContextAlive = () => !stateRevoked && !abortController.signal.aborted;
+                const pluginContext = Object.freeze({
+                    autoSaveDebounceMs,
+                    config: createScopedPluginConfigApi(scopedTransport, plugin),
+                    documentObject,
+                    files: createScopedPluginFilesApi(scopedTransport, plugin),
+                    globalObject,
+                    importPluginModule,
+                    log: createPluginLogApi(scopedTransport, plugin.id),
+                    plugin,
+                    shell: createShellApiForPlugin(
+                        plugin,
+                        registrationDisposers,
+                        abortController.signal
+                    ),
+                    signal: abortController.signal,
+                    state: sessionStateController
+                        ? sessionStateController.createPluginStateApi(
+                              plugin,
+                              registrationDisposers,
+                              isContextAlive
+                          )
+                        : undefined,
+                    systemFs: createScopedPluginSystemFsApi(state.transport, plugin),
+                    transport: scopedTransport,
+                    ui: STRATOMICON_UI,
+                });
+                const activated = await loadedModule.activate(pluginContext);
+                if (!isStillEligible()) {
+                    staleTeardown = true;
+                    teardownStalePluginActivation(
+                        overlayController,
+                        plugin.id,
+                        abortController,
+                        activated?.dispose ?? null,
+                        registrationDisposers,
+                        styleLink
+                    );
+                } else {
+                    state.loadedPlugins.set(plugin.id, {
+                        abortController,
+                        dispose: activated?.dispose ?? null,
+                        hostPermissionsKey: captured.initialHostPermissionsKey,
+                        origin: plugin.origin ?? "core",
+                        packageSha256: plugin.packageSha256 ?? null,
+                        registrationDisposers,
+                        styleLink,
+                    });
+                }
             }
         }
     } catch (error) {

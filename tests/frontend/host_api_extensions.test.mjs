@@ -25,6 +25,7 @@ import { createHttpTransport } from "../../frontend/transport_http.js";
 import { TransportError } from "../../frontend/transport_normalizers.js";
 import { createTauriTransport } from "../../frontend/transport_tauri.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 import { createEmptyVaultStats, createSkeletonTransport } from "./helpers/shell_harness.mjs";
 
 const NEW_ICON_TOKENS = [
@@ -380,7 +381,7 @@ test("desktop external file drag-and-drop bridge dispatches pane-aware drops to 
                     enabled: true,
                     id: "files-ext",
                     name: "Files",
-                    origin: "external",
+                    origin: "core",
                     permissions: ["file:read"],
                     required: false,
                     riskLevel: "low",
@@ -682,14 +683,17 @@ test("plugins view renders host-permission approvals with write->read coupling a
     const appDoc = createMockDocumentFromIndexHtml();
     const activationSnapshots = [];
     let currentPlugins = [{ ...externalFilesDescriptor }];
-    const pluginModules = new Map();
-    pluginModules.set("mock-plugin://stratomicon-files/ui/entry.js", {
-        activate(context) {
-            activationSnapshots.push({
-                hasListDirectory: typeof context.systemFs?.listDirectory === "function",
-                hasOpenTerminal: typeof context.systemFs?.openTerminal === "function",
-            });
-            return { dispose() {} };
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "stratomicon-files": {
+                activate(context) {
+                    activationSnapshots.push({
+                        hasListDirectory: typeof context.systemFs?.listDirectory === "function",
+                        hasOpenTerminal: typeof context.systemFs?.openTerminal === "function",
+                    });
+                    return { dispose() {} };
+                },
+            },
         },
     });
 
@@ -726,33 +730,41 @@ test("plugins view renders host-permission approvals with write->read coupling a
 
     const app = await mountApp({
         documentObject: appDoc,
-        globalObject: { innerHeight: 800, innerWidth: 1200 },
-        importPluginModule: async (url) => pluginModules.get(url),
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
+        importPluginModule: async () => {
+            throw new Error("External plugin must not load via main-realm import()");
+        },
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport: appTransport,
     });
-    await flushMicrotasks();
-    assert.deepEqual(activationSnapshots, [{ hasListDirectory: false, hasOpenTerminal: false }]);
+    try {
+        await app.ready;
+        await settleSandboxMessages(25);
+        assert.deepEqual(activationSnapshots, [{ hasListDirectory: false, hasOpenTerminal: false }]);
 
-    // Open Settings -> Plugins and trigger Approve host access via the Settings controller.
-    const settingsBtn = appDoc.getElementById("ribbon-settings-button");
-    settingsBtn.click();
-    await flushMicrotasks();
-    const pluginsNav = appDoc.getElementById("settings-tab-plugins");
-    pluginsNav.click();
-    await flushMicrotasks();
-    const card = appDoc.querySelector('[data-plugin-id="stratomicon-files"]');
-    assert.ok(card);
-    card.click();
-    const settingsApproveBtn = appDoc.querySelector('button[data-action="approve-host-permissions"]');
-    assert.ok(settingsApproveBtn);
-    settingsApproveBtn.click();
-    await flushMicrotasks();
+        // Open Settings -> Plugins and trigger Approve host access via the Settings controller.
+        const settingsBtn = appDoc.getElementById("ribbon-settings-button");
+        settingsBtn.click();
+        await flushMicrotasks();
+        const pluginsNav = appDoc.getElementById("settings-tab-plugins");
+        pluginsNav.click();
+        await flushMicrotasks();
+        const card = appDoc.querySelector('[data-plugin-id="stratomicon-files"]');
+        assert.ok(card);
+        card.click();
+        const settingsApproveBtn = appDoc.querySelector('button[data-action="approve-host-permissions"]');
+        assert.ok(settingsApproveBtn);
+        settingsApproveBtn.click();
+        await settleSandboxMessages(30);
 
-    // Plugin must have reloaded with both listDirectory and openTerminal live on context.systemFs.
-    assert.equal(activationSnapshots.length, 2);
-    assert.deepEqual(activationSnapshots[1], { hasListDirectory: true, hasOpenTerminal: true });
-
-    app.dispose();
+        // Plugin must have reloaded inside a fresh sandboxed iframe with both listDirectory and openTerminal live.
+        assert.equal(activationSnapshots.length, 2);
+        assert.deepEqual(activationSnapshots[1], { hasListDirectory: true, hasOpenTerminal: true });
+    } finally {
+        app.dispose();
+        await settleSandboxMessages(20);
+    }
 });
 
 test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host permissions, System-FS desktop boundary, and core:fs:changed events", async () => {
@@ -1121,7 +1133,7 @@ test("App Shell injects deeply frozen context.ui (stratomicon-ui) into UI plugin
         ],
         id: "demo-ui-plugin",
         name: "Demo UI plugin",
-        origin: "external",
+        origin: "core",
         packageSha256: "a".repeat(64),
         permissions: ["file:read"],
         required: false,

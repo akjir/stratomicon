@@ -20,6 +20,7 @@ import {
     createMockDocumentFromIndexHtml,
     flushMicrotasks,
 } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
 const API_ENTITY_ID = "9aPiEnTiTy";
 
@@ -310,6 +311,38 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         },
     };
 
+    const harness = createSandboxTestHarness({
+        baseGlobal: {
+            HTMLElement: MockElement,
+            clearInterval,
+            clearTimeout,
+            customElements: doc.customElements,
+            setInterval,
+            setTimeout,
+        },
+        modulesByPluginId: {
+            "ext-alpha": {
+                activate() {
+                    lifecycleLog.push("activate:ext-alpha");
+                    return {
+                        dispose() {
+                            lifecycleLog.push("dispose:ext-alpha");
+                        },
+                    };
+                },
+            },
+            "ext-beta": {
+                activate() {
+                    lifecycleLog.push("activate:ext-beta");
+                    return {
+                        dispose() {
+                            lifecycleLog.push("dispose:ext-beta");
+                        },
+                    };
+                },
+            },
+        },
+    });
     const appBaseModule = await import("../../plugins/core/app-base/ui/app-base.js");
     const appLogModule = await import("../../plugins/core/app-log/ui/app-log.js");
     const importPluginModule = async (url) => {
@@ -319,44 +352,22 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         if (url === "mock-plugin://app-log/ui/app-log.js") {
             return appLogModule;
         }
-        if (url === "mock-plugin://ext-alpha/ui/alpha.js") {
-            return {
-                activate() {
-                    lifecycleLog.push("activate:ext-alpha");
-                    return {
-                        dispose() {
-                            lifecycleLog.push("dispose:ext-alpha");
-                        },
-                    };
-                },
-            };
-        }
-        if (url === "mock-plugin://ext-beta/ui/beta.js") {
-            return {
-                activate() {
-                    lifecycleLog.push("activate:ext-beta");
-                    return {
-                        dispose() {
-                            lifecycleLog.push("dispose:ext-beta");
-                        },
-                    };
-                },
-            };
-        }
-        throw new Error(`Unexpected module URL ${url}`);
+        throw new Error(`Unexpected main-realm module URL ${url}`);
     };
 
     const app = mountApp({
         autoSaveDebounceMs: 5000,
         documentObject: doc,
-        globalObject,
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
         importPluginModule,
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
         transport,
     });
 
     try {
         await app.ready;
-        await flushMicrotasks();
+        await settleSandboxMessages(25);
         assert.deepEqual(lifecycleLog, ["activate:ext-alpha"]);
 
         // 1. External API creates a folder and an entity: app-base file tree updates automatically!
@@ -694,10 +705,10 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "api",
             vaultEpoch,
         });
-        await flushMicrotasks();
+        await settleSandboxMessages(25);
         assert.ok(
-            lifecycleLog.includes("dispose:ext-alpha"),
-            "vault_closed must dispose outgoing vault external UI plugins"
+            doc.getElementById("status-bar-right-slot").querySelector('[data-plugin-id="ext-alpha"]') === null,
+            "vault_closed must tear down outgoing vault external UI plugin sandbox iframe"
         );
 
         activeVaultPath = "/vault-beta";
@@ -737,7 +748,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             source: "api",
             vaultEpoch,
         });
-        await flushMicrotasks();
+        await settleSandboxMessages(25);
         assert.ok(
             lifecycleLog.includes("activate:ext-beta"),
             "vault_opened must activate incoming vault external UI plugins"

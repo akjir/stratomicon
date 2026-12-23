@@ -171,13 +171,13 @@ type PluginCodeAuditability =
 type PluginExecutionModel =
     | "core_integrated"
     | "declarative_only"
-    | "shared_frontend_context"
+    | "isolated_iframe_context"
     | "wasm_sandbox";
 
 /** Technical runtime isolation boundary actually enforced (`STRAT-PLUGIN 0.4.0-draft`). */
 type PluginIsolationLevel =
-    | "api_scoped_shared_context"
     | "data_model_only"
+    | "iframe_sandbox"
     | "none"
     | "wasm_sandbox";
 
@@ -609,12 +609,140 @@ type ResolvedNomHandlerMatch = ResolvedNomEntityHandlerMatch | ResolvedNomBlockH
 
 /** Host options passed to `mountNomPluginElement`. */
 interface MountNomPluginElementOptions {
+    entrySource?: string;
+    fetchAssetText?: (
+        rawAssetUrl: string,
+        options?: { baseHref?: string | null; signal?: AbortSignal | null }
+    ) => Promise<string>;
     globalObject?: StratomiconGlobalObject;
+    handshakeTimeoutMs?: number;
     importModule?: (url: string) => Promise<unknown>;
     isCurrentEpoch?: () => boolean;
     isPluginActive?: (pluginId: string) => boolean;
+    onIframeMounted?: (info: {
+        frameDocument: Readonly<{
+            csp: string;
+            html: string;
+            scriptSha256Base64: string;
+            scriptSource: string;
+        }>;
+        iframe: HTMLIFrameElement;
+        initPayload: Record<string, unknown>;
+        nonce: string;
+    }) => void;
+    onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
     sanitizeNomContext?: ((nomContext: NomHandlerViewContext) => NomHandlerViewContext) | null;
+    stylesSource?: string | null;
     transport: StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined;
+    unmountTimeoutMs?: number;
+    vaultEpoch?: number;
+}
+
+/** Structured error payload carried in a failed `plugin-bridge/1` `rpc:response` envelope. */
+interface PluginBridgeErrorPayload {
+    code: string;
+    currentRevision?: string | null;
+    expectedRevision?: string | null;
+    message: string;
+}
+
+/** Incoming `plugin-bridge/1` RPC request envelope sent from a sandboxed external plugin `<iframe>`. */
+interface PluginBridgeRequest {
+    id: number | string;
+    method: string;
+    params?: Record<string, unknown>;
+    protocol: "plugin-bridge/1";
+    type: "rpc:request";
+}
+
+/** Outgoing `plugin-bridge/1` RPC response envelope returned by the host dispatcher. */
+interface PluginBridgeResponse {
+    error?: PluginBridgeErrorPayload;
+    id: number | string | null;
+    ok: boolean;
+    protocol: "plugin-bridge/1";
+    result?: unknown;
+    type: "rpc:response";
+}
+
+/** Host options passed to `mountSandboxedPluginIframe`. */
+interface MountSandboxedPluginIframeOptions {
+    documentObject?: Document;
+    entryPath?: string | null;
+    entrySource?: string;
+    fetchAssetText?: (
+        rawAssetUrl: string,
+        options?: { baseHref?: string | null; signal?: AbortSignal | null }
+    ) => Promise<string>;
+    fileCallbacks?: { onOpenExternally?: () => void } | null;
+    fileContext?: Record<string, unknown> | null;
+    globalObject?: StratomiconGlobalObject;
+    handler?: Record<string, unknown> | null;
+    handshakeTimeoutMs?: number;
+    isAlive?: () => boolean;
+    isCurrentEpoch?: () => boolean;
+    isPluginActive?: () => boolean;
+    maxInflight?: number;
+    maxPayloadBytes?: number;
+    maxRequestsPerSecond?: number;
+    nomCallbacks?: Record<string, unknown> | null;
+    nomContext?: NomHandlerViewContext | null;
+    now?: () => number;
+    onIframeMounted?: (info: {
+        frameDocument: Readonly<{
+            csp: string;
+            html: string;
+            scriptSha256Base64: string;
+            scriptSource: string;
+        }>;
+        iframe: HTMLIFrameElement;
+        initPayload: Record<string, unknown>;
+        nonce: string;
+    }) => void;
+    onPluginError?: (message: string) => void;
+    onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
+    paneId?: ViewportPaneId;
+    plugin:
+        | PluginDescriptor
+        | {
+              approvedHostPermissions?: string[];
+              id: string;
+              name?: string;
+              origin?: string;
+              packageSha256?: string | null;
+              permissions?: string[];
+              ui?: UiSpec | null;
+              uiSlots?: UiSlotSpec[];
+              version?: string;
+          };
+    rpcTimeoutMs?: number;
+    scopedConfig?: Readonly<PluginConfigApi>;
+    scopedFiles?: Readonly<PluginFilesApi> | null;
+    scopedLog?: Readonly<PluginLogApi>;
+    scopedSystemFs?: Readonly<SystemFsHostApi> | null;
+    scopedTransport?: Readonly<ScopedPluginTransport>;
+    shellApi?: Readonly<ShellPluginApi> | null;
+    slotId?: string | null;
+    stylesPath?: string | null;
+    stylesSource?: string | null;
+    surface?: string;
+    tagName?: string | null;
+    title?: string;
+    transport?: StratomiconTransport | Readonly<ScopedPluginTransport> | null;
+    unmountTimeoutMs?: number;
+    vaultEpoch?: number;
+}
+
+/** Mounted isolated `<iframe>` sandbox handle returned by `mountSandboxedPluginIframe`. */
+interface SandboxedIframeMountHandle {
+    dispose: (disposeOptions?: { immediate?: boolean; reason?: string }) => void;
+    disposeAsync: (disposeOptions?: { immediate?: boolean; reason?: string }) => Promise<void>;
+    element: HTMLIFrameElement;
+    isDisposed: () => boolean;
+    readonly isInitialized: boolean;
+    ready: Promise<boolean>;
+    sendEvent: (eventName: string, payload?: unknown) => boolean;
+    sendNomUpdate: (nextNomContext: NomHandlerViewContext) => void;
 }
 
 /** Mounted `.nom` handler handle supporting incremental context updates and teardown. */
@@ -701,14 +829,26 @@ interface ShellFileViewsApi {
         container: HTMLElement,
         openedFile: OpenedPluginHandledFile,
         options: {
+            entrySource?: string;
+            fetchAssetText?: (
+                rawAssetUrl: string,
+                options?: { baseHref?: string | null; signal?: AbortSignal | null }
+            ) => Promise<string>;
+            globalObject?: StratomiconGlobalObject;
+            handshakeTimeoutMs?: number;
             importModule?: (url: string) => Promise<unknown>;
             isCurrentEpoch?: () => boolean;
             isPluginActive?: (pluginId: string) => boolean;
+            onIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"];
             onOpenExternally?: (path: string) => void;
+            onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void;
             plugin?: PluginDescriptor | null;
+            stylesSource?: string | null;
             transport: Readonly<ScopedPluginTransport> | StratomiconTransport;
+            unmountTimeoutMs?: number;
+            vaultEpoch?: number;
         }
-    ) => Promise<{ dispose: () => void }>;
+    ) => Promise<{ dispose: () => void; element?: HTMLElement | null; ready?: Promise<boolean> }>;
     renderBinaryUnsupportedView: (
         container: HTMLElement,
         openedFile: {
@@ -1150,6 +1290,7 @@ interface ShellPluginManagerContext {
     elements: Record<string, any>;
     emit: (eventName: string, payload?: unknown) => void;
     ensureActiveViewport: () => void;
+    fetchPluginAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"];
     getActivePluginId: () => string | null;
     getViewportSplitRatio?: () => number;
     globalObject: StratomiconGlobalObject;
@@ -1157,6 +1298,7 @@ interface ShellPluginManagerContext {
     isModalOpen?: () => boolean;
     isPanelAvailable: (side: "left" | "right") => boolean;
     on: (eventName: string, handler: (payload?: any) => void) => () => void;
+    onSandboxIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"];
     openVaultPath: (
         rawPath: string | null,
         openOptions?: { mustExist?: boolean; seedIfEmpty?: boolean; throwOnError?: boolean }

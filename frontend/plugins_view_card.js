@@ -17,7 +17,7 @@ export const CODE_AUDITABILITY_LABELS = new Map([
 export const EXECUTION_MODEL_LABELS = new Map([
     ["core_integrated", "Core integrated"],
     ["declarative_only", "Declarative only"],
-    ["shared_frontend_context", "Shared frontend context"],
+    ["isolated_iframe_context", "Isolated iframe context"],
     ["wasm_sandbox", "WASM sandbox"],
 ]);
 const HOST_PERMISSION_LABELS = new Map([
@@ -28,20 +28,20 @@ const HOST_PERMISSION_LABELS = new Map([
 ]);
 const INTERACTIVE_CARD_TAGS = new Set(["A", "BUTTON", "INPUT", "LABEL", "SELECT", "TEXTAREA"]);
 const ISOLATION_BADGE_CLASSES = new Map([
-    ["api_scoped_shared_context", "plugin-badge plugin-badge-shared-ui"],
     ["data_model_only", "plugin-badge plugin-badge-risk-low"],
+    ["iframe_sandbox", "plugin-badge plugin-badge-iframe-sandbox"],
     ["none", "plugin-badge plugin-badge-status"],
     ["wasm_sandbox", "plugin-badge plugin-badge-wasm"],
 ]);
 const ISOLATION_BADGE_LABELS = new Map([
-    ["api_scoped_shared_context", "Isolation: Shared UI (not isolated)"],
     ["data_model_only", "Isolation: Data only"],
+    ["iframe_sandbox", "Isolation: Sandboxed iframe"],
     ["none", "Isolation: Built-in core"],
     ["wasm_sandbox", "Isolation: WASM sandbox"],
 ]);
 export const ISOLATION_LEVEL_LABELS = new Map([
-    ["api_scoped_shared_context", "Low (Shared UI context, not isolated)"],
     ["data_model_only", "Data model (No executable code)"],
+    ["iframe_sandbox", "Medium (Sandboxed iframe + RPC)"],
     ["none", "None (Built-in core)"],
     ["wasm_sandbox", "High (WASM sandbox)"],
 ]);
@@ -268,7 +268,7 @@ export function resolvePluginTrustProfile(plugin) {
             : isCore
               ? "core_integrated"
               : hasUiScript
-                ? "shared_frontend_context"
+                ? "isolated_iframe_context"
                 : hasWasm
                   ? "wasm_sandbox"
                   : "declarative_only";
@@ -283,7 +283,7 @@ export function resolvePluginTrustProfile(plugin) {
                 ? "data_model_only"
                 : executionModel === "wasm_sandbox"
                   ? "wasm_sandbox"
-                  : "api_scoped_shared_context";
+                  : "iframe_sandbox";
 
     const codeAuditability =
         typeof plugin?.codeAuditability === "string" &&
@@ -491,12 +491,14 @@ function buildPluginTrustNotice(documentObject, plugin, trustProfile) {
     notice.setAttribute("data-execution-model", trustProfile.executionModel);
     notice.setAttribute("data-isolation-level", trustProfile.isolationLevel);
 
-    if (trustProfile.executionModel === "shared_frontend_context") {
-        notice.className = "plugin-trust-notice plugin-trust-notice-warn";
+    if (trustProfile.executionModel === "isolated_iframe_context") {
         const hasWasm = Boolean(plugin.wasmDeclared) || formatWasmMode(plugin) !== "none";
+        notice.className = hasWasm
+            ? "plugin-trust-notice plugin-trust-notice-warn"
+            : "plugin-trust-notice plugin-trust-notice-info";
         notice.textContent = hasWasm
-            ? "Runs JavaScript in the shared application UI context (API-scoped via ScopedPluginTransport, not technically isolated) and includes an opaque WASM module executed in an isolated WASM sandbox after approval. Only enable from trusted sources."
-            : "Runs JavaScript in the shared application UI context (API-scoped via ScopedPluginTransport, not technically isolated from the application interface). Only enable from trusted sources.";
+            ? "Runs JavaScript inside a sandboxed iframe over permission-checked plugin-bridge/1 RPC (no host DOM, session tokens, or direct Tauri IPC access) and includes an opaque WASM module executed in an isolated WASM sandbox after approval. Remaining risks: misuse of granted permissions and UI spoofing inside its own panel. Only enable from trusted sources."
+            : "Runs JavaScript inside a sandboxed iframe (no host DOM, session tokens, or direct Tauri IPC access) communicating exclusively over permission-checked plugin-bridge/1 RPC. Remaining risks: misuse of granted plugin permissions and UI spoofing inside its own panel. Only enable from trusted sources.";
         return notice;
     }
     if (trustProfile.executionModel === "wasm_sandbox") {
@@ -657,15 +659,15 @@ function buildPluginSummaryRow(documentObject, plugin, effectiveActive, cardOpti
     }
     if (
         plugin.origin === "external" &&
-        trustProfile.executionModel === "shared_frontend_context"
+        trustProfile.executionModel === "isolated_iframe_context"
     ) {
-        const sharedUiBadge = createStyledSpan(
+        const sandboxBadge = createStyledSpan(
             documentObject,
-            "plugin-badge plugin-badge-shared-ui",
-            "Shared UI (not isolated)"
+            "plugin-badge plugin-badge-iframe-sandbox",
+            "Sandboxed iframe"
         );
-        sharedUiBadge.setAttribute("data-role", "isolation-hint");
-        titleLine.appendChild(sharedUiBadge);
+        sandboxBadge.setAttribute("data-role", "isolation-hint");
+        titleLine.appendChild(sandboxBadge);
     }
     mainColumn.appendChild(titleLine);
 
@@ -797,7 +799,7 @@ function createStyledSpan(documentObject, className, text) {
 }
 
 /**
- * Formats the display risk badge text (`Low`, `Medium`, `High (Shared UI)`, `High (WASM)`, etc.).
+ * Formats the display risk badge text (`Low`, `Medium`, `Medium (Sandboxed UI)`, `High (WASM)`, `High (Sandboxed UI + WASM)`, etc.).
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @param {{ executionModel: string }} trustProfile Resolved trust profile.
  * @returns {string}
@@ -808,12 +810,17 @@ function formatRiskLabel(plugin, trustProfile) {
     }
     if (plugin.riskLevel === "high") {
         const hasWasm = Boolean(plugin.wasmDeclared) || formatWasmMode(plugin) !== "none";
-        if (trustProfile.executionModel === "shared_frontend_context") {
-            return hasWasm ? "High (Shared UI + WASM)" : "High (Shared UI)";
+        if (trustProfile.executionModel === "isolated_iframe_context" && hasWasm) {
+            return "High (Sandboxed UI + WASM)";
         }
         return hasWasm ? "High (WASM)" : "High";
     }
-    return plugin.riskLevel === "medium" ? "Medium" : "Low";
+    if (plugin.riskLevel === "medium") {
+        return trustProfile.executionModel === "isolated_iframe_context"
+            ? "Medium (Sandboxed UI)"
+            : "Medium";
+    }
+    return "Low";
 }
 
 /**

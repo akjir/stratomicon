@@ -1,0 +1,1023 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Self-contained bootstrap runtime and strict-CSP HTML document generator for isolated external
+ * JavaScript UI plugin `<iframe>` instances (`sandbox="allow-scripts"`, opaque origin `"null"`,
+ * communicating exclusively over `MessageChannel` using `plugin-bridge/1`).
+ */
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/** @type {"plugin-bridge/1"} */
+export const PLUGIN_BRIDGE_PROTOCOL = "plugin-bridge/1";
+const SANDBOX_BASE_STYLES = [
+    ":root {",
+    "    color-scheme: dark;",
+    "    --bg: #0f1318;",
+    "    --surface: #161b22;",
+    "    --surface-alt: #1c232d;",
+    "    --surface-hover: #232c39;",
+    "    --border: #2a3442;",
+    "    --border-subtle: rgba(152, 164, 181, 0.14);",
+    "    --text: #e8edf4;",
+    "    --text-muted: #93a1b5;",
+    "    --accent: #5e9ff8;",
+    "    --accent-soft: rgba(94, 159, 248, 0.15);",
+    "    --on-accent: #0f1318;",
+    "    --success: #46be8a;",
+    "    --success-soft: rgba(70, 190, 138, 0.14);",
+    "    --danger: #e46868;",
+    "    --danger-soft: rgba(228, 104, 104, 0.15);",
+    "    --on-danger: #0f1318;",
+    "    --warn: #e3aa4f;",
+    "    --warn-soft: rgba(227, 170, 79, 0.15);",
+    "    --template: #ae89fa;",
+    "    --template-soft: rgba(174, 137, 250, 0.15);",
+    "    --workspace-bg: var(--bg);",
+    "    --chrome-bg: var(--surface);",
+    "    --radius: 8px;",
+    "    --radius-sm: 6px;",
+    "    --font-sans: system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif;",
+    "    --font-mono: ui-monospace, \"JetBrains Mono\", \"Cascadia Code\", monospace;",
+    "}",
+    "*, *::before, *::after { box-sizing: border-box; }",
+    "html, body {",
+    "    margin: 0;",
+    "    padding: 0;",
+    "    width: 100%;",
+    "    min-height: 100%;",
+    "    background: transparent;",
+    "    color: var(--text);",
+    "    font-family: var(--font-sans);",
+    "    font-size: 13px;",
+    "    line-height: 1.5;",
+    "}",
+    "#plugin-root { width: 100%; min-height: 100%; }",
+    ".muted-note { color: var(--text-muted); margin: 0; font-size: 12px; }",
+    ".btn {",
+    "    display: inline-flex; align-items: center; justify-content: center; gap: 6px;",
+    "    border: 1px solid var(--border); border-radius: var(--radius-sm);",
+    "    background: var(--surface-alt); color: var(--text); font: inherit; font-size: 12px;",
+    "    padding: 5px 10px; cursor: pointer;",
+    "}",
+    ".btn:hover:not(:disabled) { background: var(--surface-hover); }",
+    ".btn-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }",
+    ".btn-subtle { background: transparent; border-color: var(--border); color: var(--text); }",
+    ".btn-xs { padding: 3px 8px; font-size: 11.5px; }",
+].join("\n");
+const SHA256_INITIAL_HASH = Object.freeze([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+const SHA256_ROUND_CONSTANTS = Object.freeze([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+const UTF8_ENCODER = new TextEncoder();
+
+/** @type {Readonly<{ csp: string, html: string, scriptSha256Base64: string, scriptSource: string }> | null} */
+let cachedSandboxFrameDocument = null;
+
+/**
+ * Returns the static, host-owned inline bootstrap script executed inside every external plugin
+ * sandbox `<iframe>`. Never interpolates untrusted or plugin-controlled content.
+ * @returns {string}
+ */
+export function buildSandboxBootstrapScriptSource() {
+    return `(${runSandboxBootstrap.toString()})(window, document);`;
+}
+
+/**
+ * Builds the strict Content-Security-Policy string for external plugin sandbox `<iframe>` documents.
+ * Forbids `'unsafe-inline'` scripts, `'unsafe-eval'`, outbound `connect-src`, nested frames,
+ * plugins, `<base>`, and forms while permitting only the exact SHA-256-pinned bootstrap script
+ * and local `blob:` module imports created inside the opaque sandbox realm.
+ * @param {string} scriptSha256Base64 Base64-encoded SHA-256 digest of the inline bootstrap script.
+ * @returns {string}
+ */
+export function buildSandboxFrameCsp(scriptSha256Base64) {
+    return [
+        "default-src 'none'",
+        `script-src 'self' 'sha256-${scriptSha256Base64}' blob:`,
+        "style-src 'unsafe-inline' blob:",
+        "img-src data: blob:",
+        "font-src data:",
+        "connect-src 'none'",
+        "object-src 'none'",
+        "frame-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+    ].join("; ");
+}
+
+/**
+ * Returns the cached immutable sandbox `<iframe>` HTML document paired with its exact CSP and
+ * bootstrap script SHA-256 digest.
+ * @returns {Readonly<{ csp: string, html: string, scriptSha256Base64: string, scriptSource: string }>}
+ */
+export function buildSandboxFrameDocument() {
+    if (cachedSandboxFrameDocument !== null) {
+        return cachedSandboxFrameDocument;
+    }
+    const scriptSource = buildSandboxBootstrapScriptSource();
+    const scriptSha256Base64 = computeSha256Base64(scriptSource);
+    const csp = buildSandboxFrameCsp(scriptSha256Base64);
+    const html = [
+        "<!doctype html>",
+        '<html lang="en" data-theme="dark">',
+        "<head>",
+        '<meta charset="utf-8">',
+        `<meta http-equiv="Content-Security-Policy" content="${csp}">`,
+        "<title>Stratomicon Plugin Sandbox</title>",
+        `<style>${SANDBOX_BASE_STYLES}</style>`,
+        "</head>",
+        `<body><div id="plugin-root"></div><script>${scriptSource}</script></body>`,
+        "</html>",
+    ].join("\n");
+    cachedSandboxFrameDocument = Object.freeze({
+        csp,
+        html,
+        scriptSha256Base64,
+        scriptSource,
+    });
+    return cachedSandboxFrameDocument;
+}
+
+/**
+ * Computes a deterministic FIPS 180-4 SHA-256 digest encoded in standard Base64 for CSP hashing.
+ * @param {string} inputText UTF-8 input text.
+ * @returns {string}
+ */
+export function computeSha256Base64(inputText) {
+    const inputBytes = UTF8_ENCODER.encode(String(inputText ?? ""));
+    const padded = padSha256Message(inputBytes);
+    const words = new Uint32Array(64);
+    const hash = new Uint32Array(SHA256_INITIAL_HASH);
+
+    for (let chunkOffset = 0; chunkOffset < padded.length; chunkOffset += 64) {
+        for (let index = 0; index < 16; index += 1) {
+            const offset = chunkOffset + index * 4;
+            words[index] =
+                ((padded[offset] << 24) |
+                    (padded[offset + 1] << 16) |
+                    (padded[offset + 2] << 8) |
+                    padded[offset + 3]) >>>
+                0;
+        }
+        for (let index = 16; index < 64; index += 1) {
+            const prev15 = words[index - 15];
+            const prev2 = words[index - 2];
+            const sigma0 = (rotateRight(prev15, 7) ^ rotateRight(prev15, 18) ^ (prev15 >>> 3)) >>> 0;
+            const sigma1 = (rotateRight(prev2, 17) ^ rotateRight(prev2, 19) ^ (prev2 >>> 10)) >>> 0;
+            words[index] = (words[index - 16] + sigma0 + words[index - 7] + sigma1) >>> 0;
+        }
+
+        let regA = hash[0];
+        let regB = hash[1];
+        let regC = hash[2];
+        let regD = hash[3];
+        let regE = hash[4];
+        let regF = hash[5];
+        let regG = hash[6];
+        let regH = hash[7];
+
+        for (let round = 0; round < 64; round += 1) {
+            const sum1 = (rotateRight(regE, 6) ^ rotateRight(regE, 11) ^ rotateRight(regE, 25)) >>> 0;
+            const choice = ((regE & regF) ^ (~regE & regG)) >>> 0;
+            const temp1 = (regH + sum1 + choice + SHA256_ROUND_CONSTANTS[round] + words[round]) >>> 0;
+            const sum0 = (rotateRight(regA, 2) ^ rotateRight(regA, 13) ^ rotateRight(regA, 22)) >>> 0;
+            const majority = ((regA & regB) ^ (regA & regC) ^ (regB & regC)) >>> 0;
+            const temp2 = (sum0 + majority) >>> 0;
+
+            regH = regG;
+            regG = regF;
+            regF = regE;
+            regE = (regD + temp1) >>> 0;
+            regD = regC;
+            regC = regB;
+            regB = regA;
+            regA = (temp1 + temp2) >>> 0;
+        }
+
+        hash[0] = (hash[0] + regA) >>> 0;
+        hash[1] = (hash[1] + regB) >>> 0;
+        hash[2] = (hash[2] + regC) >>> 0;
+        hash[3] = (hash[3] + regD) >>> 0;
+        hash[4] = (hash[4] + regE) >>> 0;
+        hash[5] = (hash[5] + regF) >>> 0;
+        hash[6] = (hash[6] + regG) >>> 0;
+        hash[7] = (hash[7] + regH) >>> 0;
+    }
+
+    const digestBytes = new Uint8Array(32);
+    for (let index = 0; index < 8; index += 1) {
+        digestBytes[index * 4] = (hash[index] >>> 24) & 0xff;
+        digestBytes[index * 4 + 1] = (hash[index] >>> 16) & 0xff;
+        digestBytes[index * 4 + 2] = (hash[index] >>> 8) & 0xff;
+        digestBytes[index * 4 + 3] = hash[index] & 0xff;
+    }
+    return encodeBytesToBase64(digestBytes);
+}
+
+/**
+ * Self-contained sandbox bootstrap executed inside an external plugin's `<iframe sandbox="allow-scripts">`.
+ * Must capture zero outer module references so `runSandboxBootstrap.toString()` runs standalone
+ * inside the iframe and directly inside Node.js tests.
+ * @param {any} windowObject Sandbox iframe window object.
+ * @param {any} documentObject Sandbox iframe document object.
+ * @param {{ loadModule?: (entrySource: string, initPayload: Record<string, any>) => Promise<any> }} [testOptions] Optional test module loader hook.
+ */
+export function runSandboxBootstrap(windowObject, documentObject, testOptions) {
+    const PROTOCOL = "plugin-bridge/1";
+    const NONCE_PREFIX = "#nonce=";
+    const NONCE_REGEX = /^[0-9a-f]{32,64}$/;
+    const RPC_CLIENT_TIMEOUT_MS = 16_000;
+    const MAX_ERROR_CHARS = 512;
+
+    const extractNonce = () => {
+        const rawHash = String(windowObject?.location?.hash ?? "");
+        if (!rawHash.startsWith(NONCE_PREFIX)) {
+            return null;
+        }
+        const candidate = rawHash.slice(NONCE_PREFIX.length);
+        if (!NONCE_REGEX.test(candidate)) {
+            return null;
+        }
+        try {
+            windowObject.history?.replaceState?.(
+                null,
+                "",
+                `${windowObject.location.pathname ?? ""}${windowObject.location.search ?? ""}`
+            );
+        } catch {
+            // Opaque origins disallow history.replaceState in strict browsers.
+        }
+        return candidate;
+    };
+
+    const sanitizeErrorMessage = (rawError) => {
+        const rawText =
+            rawError instanceof Error && typeof rawError.message === "string"
+                ? rawError.message
+                : typeof rawError === "string"
+                  ? rawError
+                  : "External plugin encountered an error.";
+        const trimmed = rawText.replace(/[\r\n\t]+/g, " ").trim();
+        return trimmed.length > MAX_ERROR_CHARS
+            ? trimmed.slice(0, MAX_ERROR_CHARS)
+            : trimmed.length > 0
+              ? trimmed
+              : "External plugin encountered an error.";
+    };
+
+    const expectedNonce = extractNonce();
+    if (expectedNonce === null || !windowObject?.parent || windowObject.parent === windowObject) {
+        return;
+    }
+
+    let disposed = false;
+    let activePort = null;
+    let nextRequestId = 1;
+    let activeTheme = "dark";
+    let activeVaultEpoch = 0;
+    let activeTokens = Object.freeze({});
+    let activeSurface = "background";
+    let activeSlotId = null;
+    let activePaneId = "left";
+    let mountedElement = null;
+    let activeNomBaseContext = null;
+    const lifecycleController = new AbortController();
+    const pendingRequests = new Map();
+    const eventListeners = new Map();
+    const slotActivateHandlers = [];
+    const slotActionHandlers = [];
+    const mountedCleanups = [];
+
+    const emitLocalEvent = (topic, payload) => {
+        const listeners = eventListeners.get(topic);
+        if (!listeners || listeners.size === 0) {
+            return;
+        }
+        for (const handler of [...listeners]) {
+            try {
+                handler(payload);
+            } catch (error) {
+                reportPluginError(error, false);
+            }
+        }
+    };
+
+    const reportPluginError = (rawError, fatal) => {
+        if (disposed || activePort === null) {
+            return;
+        }
+        try {
+            activePort.postMessage({
+                fatal: Boolean(fatal),
+                message: sanitizeErrorMessage(rawError),
+                protocol: PROTOCOL,
+                type: "plugin:error",
+            });
+        } catch {
+            // Ignore closed port errors while reporting failures.
+        }
+    };
+
+    const applyThemeSnapshot = (snapshot) => {
+        if (!snapshot || typeof snapshot !== "object") {
+            return;
+        }
+        activeTheme = snapshot.theme === "light" ? "light" : "dark";
+        const rootElement = documentObject?.documentElement;
+        if (rootElement?.dataset) {
+            rootElement.dataset.theme = activeTheme;
+        }
+        if (typeof rootElement?.setAttribute === "function") {
+            rootElement.setAttribute("data-theme", activeTheme);
+        }
+        const nextTokens = {};
+        const tokenMap = snapshot.tokens && typeof snapshot.tokens === "object" ? snapshot.tokens : {};
+        for (const [cssVar, cssValue] of Object.entries(tokenMap)) {
+            if (typeof cssVar === "string" && cssVar.startsWith("--") && typeof cssValue === "string") {
+                nextTokens[cssVar] = cssValue;
+                if (typeof rootElement?.style?.setProperty === "function") {
+                    rootElement.style.setProperty(cssVar, cssValue);
+                }
+            }
+        }
+        activeTokens = Object.freeze(nextTokens);
+    };
+
+    const sendRpcRequest = (method, params) => {
+        if (disposed || activePort === null) {
+            return Promise.reject(Object.assign(new Error("Plugin sandbox is disposed."), { code: "plugin_unloaded" }));
+        }
+        const requestId = nextRequestId;
+        nextRequestId += 1;
+        return new Promise((resolve, reject) => {
+            const timerId = setTimeout(() => {
+                pendingRequests.delete(requestId);
+                reject(Object.assign(new Error(`RPC request ${method} timed out.`), { code: "rpc_timeout" }));
+            }, RPC_CLIENT_TIMEOUT_MS);
+            const timerHandle = /** @type {any} */ (timerId);
+            if (typeof timerHandle?.unref === "function") {
+                timerHandle.unref();
+            }
+            pendingRequests.set(requestId, { reject, resolve, timerId });
+            try {
+                activePort.postMessage({
+                    id: requestId,
+                    method,
+                    params: params ?? {},
+                    protocol: PROTOCOL,
+                    type: "rpc:request",
+                });
+            } catch {
+                clearTimeout(timerId);
+                pendingRequests.delete(requestId);
+                reject(Object.assign(new Error("Plugin bridge channel is closed."), { code: "plugin_unloaded" }));
+            }
+        });
+    };
+
+    const createSandboxContext = (initPayload) => {
+        const pluginMeta = Object.freeze({ ...(initPayload.plugin ?? {}) });
+        const rootElement = documentObject?.getElementById?.("plugin-root") ?? documentObject?.body;
+        const onLocal = (topic, handler) => {
+            if (typeof topic !== "string" || typeof handler !== "function") {
+                return () => {};
+            }
+            if (!eventListeners.has(topic)) {
+                eventListeners.set(topic, new Set());
+            }
+            const bucket = eventListeners.get(topic);
+            bucket.add(handler);
+            return () => bucket.delete(handler);
+        };
+        const runSurfaceMount = (mountFunction, mountArg) => {
+            if (typeof mountFunction !== "function") {
+                return () => {};
+            }
+            const cleanup = mountFunction(mountArg);
+            const disposer = () => {
+                if (typeof cleanup === "function") {
+                    cleanup();
+                } else if (cleanup && typeof cleanup.dispose === "function") {
+                    cleanup.dispose();
+                }
+            };
+            mountedCleanups.push(disposer);
+            return disposer;
+        };
+        const matchesSlot = (surfaceKind, candidateId) => {
+            if (activeSurface !== surfaceKind) {
+                return false;
+            }
+            return activeSlotId === null || candidateId === undefined || candidateId === activeSlotId;
+        };
+
+        const bridge = Object.freeze({
+            on: onLocal,
+            protocol: PROTOCOL,
+            request: sendRpcRequest,
+        });
+        const config = Object.freeze({
+            get: (scope, key = null) => sendRpcRequest("config.get", { key, scope }),
+            removeOption: (key, scope = null) => sendRpcRequest("config.removeOption", { key, scope }),
+            setOption: (key, value, scope = null) => sendRpcRequest("config.setOption", { key, scope, value }),
+        });
+        const files = Object.freeze({
+            copyVaultFile: (sourceRelativePath, targetRelativePath) =>
+                sendRpcRequest("files.copyVaultFile", { sourceRelativePath, targetRelativePath }),
+            deleteFolder: (relativePath, deleteOptions = {}) =>
+                sendRpcRequest("files.deleteFolder", {
+                    recursive: typeof deleteOptions === "boolean" ? deleteOptions : Boolean(deleteOptions?.recursive),
+                    relativePath,
+                }),
+            deleteVaultFile: (relativePath, expectedRevision = null) =>
+                sendRpcRequest("files.deleteVaultFile", { expectedRevision, relativePath }),
+            moveFolder: (oldRelativePath, newRelativePath) =>
+                sendRpcRequest("files.moveFolder", { newRelativePath, oldRelativePath }),
+            moveVaultFile: (oldRelativePath, newRelativePath, expectedRevision = null) =>
+                sendRpcRequest("files.moveVaultFile", { expectedRevision, newRelativePath, oldRelativePath }),
+            renameFolder: (oldRelativePath, newName) =>
+                sendRpcRequest("files.renameFolder", { newName, oldRelativePath }),
+        });
+        const log = Object.freeze({
+            debug: (event, fields = {}, message = null) =>
+                sendRpcRequest("log.event", { event, fields, level: "debug", message }),
+            error: (event, fields = {}, message = null) =>
+                sendRpcRequest("log.event", { event, fields, level: "error", message }),
+            event: (level, event, fields = {}, message = null) =>
+                sendRpcRequest("log.event", { event, fields, level, message }),
+            info: (event, fields = {}, message = null) =>
+                sendRpcRequest("log.event", { event, fields, level: "info", message }),
+            warn: (event, fields = {}, message = null) =>
+                sendRpcRequest("log.event", { event, fields, level: "warn", message }),
+        });
+        const state = Object.freeze({
+            clear: (expectedVaultEpoch = null) => sendRpcRequest("state.clear", { expectedVaultEpoch }),
+            isEnabled: () => true,
+            load: () => sendRpcRequest("state.load", {}),
+            markDirty: () => {},
+            registerProvider: () => () => {},
+            runRestore: () => Promise.resolve(false),
+            save: (data, saveOptions = {}) =>
+                sendRpcRequest("state.save", {
+                    data,
+                    expectedVaultEpoch: saveOptions?.expectedVaultEpoch ?? null,
+                    version: Number.isInteger(saveOptions?.version) ? saveOptions.version : 1,
+                }),
+        });
+        const transport = Object.freeze({
+            call: (command, args = {}) => sendRpcRequest("transport.call", { args, command }),
+            createEntity: (request) => sendRpcRequest("transport.createEntity", { request }),
+            createFolder: (relativePath) => sendRpcRequest("transport.createFolder", { relativePath }),
+            deleteEntity: (entityId, expectedRevision = null) =>
+                sendRpcRequest("transport.deleteEntity", { entityId, expectedRevision }),
+            getActiveSchema: () => sendRpcRequest("transport.getActiveSchema", {}),
+            getEntity: (entityId) => sendRpcRequest("transport.getEntity", { entityId }),
+            getSyncRulesFor: (relativePath) => sendRpcRequest("transport.getSyncRulesFor", { relativePath }),
+            invokePluginCommand: (_ignored, command, payload = {}) =>
+                sendRpcRequest("transport.invokePluginCommand", { command, payload }),
+            kind: "plugin-bridge/1",
+            listEntities: (filter = {}) => sendRpcRequest("transport.listEntities", { filter }),
+            listEntitiesPage: (filter = {}) => sendRpcRequest("transport.listEntitiesPage", { filter }),
+            listFolders: () => sendRpcRequest("transport.listFolders", {}),
+            listVaultFiles: () => sendRpcRequest("transport.listVaultFiles", {}),
+            listVaultFilesPage: (filter = {}) => sendRpcRequest("transport.listVaultFilesPage", { filter }),
+            moveEntity: (entityId, newRelativePath, expectedRevision = null) =>
+                sendRpcRequest("transport.moveEntity", { entityId, expectedRevision, newRelativePath }),
+            openFileExternally: (relativePath) => sendRpcRequest("transport.openFileExternally", { relativePath }),
+            openVaultFile: (relativePath, mimeType = null) =>
+                sendRpcRequest("transport.openVaultFile", { mimeType, relativePath }),
+            pluginClearWorkspaceState: (_ignored, expectedVaultEpoch = null) =>
+                sendRpcRequest("state.clear", { expectedVaultEpoch }),
+            pluginGetConfig: (_ignored, scope, key = null) => sendRpcRequest("config.get", { key, scope }),
+            pluginGetWorkspaceState: () => sendRpcRequest("state.load", {}),
+            pluginLogEvent: (_ignored, level, event, fields = {}, message = null) =>
+                sendRpcRequest("log.event", { event, fields, level, message }),
+            pluginRemoveConfigOption: (_ignored, key, scope = null) =>
+                sendRpcRequest("config.removeOption", { key, scope }),
+            pluginSaveWorkspaceState: (_ignored, version, data, expectedVaultEpoch = null) =>
+                sendRpcRequest("state.save", { data, expectedVaultEpoch, version }),
+            pluginSetConfigOption: (_ignored, key, value, scope = null) =>
+                sendRpcRequest("config.setOption", { key, scope, value }),
+            queryVault: (query = {}) => sendRpcRequest("transport.queryVault", { query }),
+            readVaultFileBase64: (relativePath) => sendRpcRequest("transport.readVaultFileBase64", { relativePath }),
+            saveEntity: (file, expectedRevision) => sendRpcRequest("transport.saveEntity", { expectedRevision, file }),
+            saveRawNom: (entityId, rawSource, expectedRevision) =>
+                sendRpcRequest("transport.saveRawNom", { entityId, expectedRevision, rawSource }),
+            saveRawNomFile: (relativePath, rawSource, expectedRevision) =>
+                sendRpcRequest("transport.saveRawNomFile", { expectedRevision, rawSource, relativePath }),
+            saveRawTextFile: (relativePath, content, expectedRevision) =>
+                sendRpcRequest("transport.saveRawTextFile", { content, expectedRevision, relativePath }),
+            validateRawNom: (rawSource, relativePath = null) =>
+                sendRpcRequest("transport.validateRawNom", { rawSource, relativePath }),
+        });
+        const approvedHost = new Set(
+            Array.isArray(pluginMeta.approvedHostPermissions)
+                ? pluginMeta.approvedHostPermissions
+                : []
+        );
+        const systemFsMethods = {
+            getCapabilities: () => sendRpcRequest("systemFs.getCapabilities", {}),
+            invoke: (method, params = {}) => sendRpcRequest(`systemFs.${method}`, params),
+        };
+        if (approvedHost.has("system_fs:read")) {
+            systemFsMethods.listDirectory = (path, options = null) =>
+                sendRpcRequest("systemFs.listDirectory", { options, path });
+            systemFsMethods.listPlaces = () => sendRpcRequest("systemFs.listPlaces", {});
+            systemFsMethods.listRecents = (options = null) =>
+                sendRpcRequest("systemFs.listRecents", { options });
+            systemFsMethods.searchDirectory = (rootPath, options = null) =>
+                sendRpcRequest("systemFs.searchDirectory", { options, rootPath });
+            systemFsMethods.statPath = (path) => sendRpcRequest("systemFs.statPath", { path });
+            systemFsMethods.unwatchDirectory = (watchId) =>
+                sendRpcRequest("systemFs.unwatchDirectory", { watchId });
+            systemFsMethods.watchDirectory = (path) =>
+                sendRpcRequest("systemFs.watchDirectory", { path });
+            systemFsMethods.cancelJob = (jobId) => sendRpcRequest("systemFs.cancelJob", { jobId });
+        }
+        if (approvedHost.has("system_fs:write")) {
+            systemFsMethods.compressEntries = (paths, targetArchivePath, options = null) =>
+                sendRpcRequest("systemFs.compressEntries", { options, paths, targetArchivePath });
+            systemFsMethods.copyEntries = (sourcePaths, targetDir, options = null) =>
+                sendRpcRequest("systemFs.copyEntries", { options, sourcePaths, targetDir });
+            systemFsMethods.createDirectory = (parentPath, name) =>
+                sendRpcRequest("systemFs.createDirectory", { name, parentPath });
+            systemFsMethods.createFile = (parentPath, name) =>
+                sendRpcRequest("systemFs.createFile", { name, parentPath });
+            systemFsMethods.deletePermanently = (paths, options = null) =>
+                sendRpcRequest("systemFs.deletePermanently", { options, paths });
+            systemFsMethods.moveEntries = (sourcePaths, targetDir, options = null) =>
+                sendRpcRequest("systemFs.moveEntries", { options, sourcePaths, targetDir });
+            systemFsMethods.renameEntry = (path, newName) =>
+                sendRpcRequest("systemFs.renameEntry", { newName, path });
+            systemFsMethods.setExecutable = (path, executable) =>
+                sendRpcRequest("systemFs.setExecutable", { executable: Boolean(executable), path });
+        }
+        if (approvedHost.has("system_fs:trash")) {
+            systemFsMethods.emptyTrash = () => sendRpcRequest("systemFs.emptyTrash", {});
+            systemFsMethods.listTrash = () => sendRpcRequest("systemFs.listTrash", {});
+            systemFsMethods.restoreTrashEntries = (ids) =>
+                sendRpcRequest("systemFs.restoreTrashEntries", { ids });
+            systemFsMethods.trashEntries = (paths) =>
+                sendRpcRequest("systemFs.trashEntries", { paths });
+        }
+        if (approvedHost.has("os:launch")) {
+            systemFsMethods.listOpenWithApps = (path) =>
+                sendRpcRequest("systemFs.listOpenWithApps", { path });
+            systemFsMethods.openTerminal = (directoryPath) =>
+                sendRpcRequest("systemFs.openTerminal", { directoryPath });
+            systemFsMethods.openWithApp = (path, appId = null) =>
+                sendRpcRequest("systemFs.openWithApp", { appId, path });
+        }
+        const systemFs = Object.freeze(systemFsMethods);
+        const shell = Object.freeze({
+            activateDefaultViewport: (excludedViewportId = null) =>
+                sendRpcRequest("shell.activateDefaultViewport", { excludedViewportId }),
+            activatePanelView: (side, viewId) => sendRpcRequest("shell.activatePanelView", { side, viewId }),
+            activateViewport: (viewportId) => sendRpcRequest("shell.activateViewport", { viewportId }),
+            closeSettings: () => sendRpcRequest("shell.closeSettings", {}),
+            copyText: (text) => sendRpcRequest("shell.copyText", { text }),
+            emit: (eventName, payload) => sendRpcRequest("shell.emit", { eventName, payload }),
+            getPlatformCapabilities: () => sendRpcRequest("shell.getPlatformCapabilities", {}),
+            getTheme: () => activeTheme,
+            getVaultEpoch: () => activeVaultEpoch,
+            getViewportLayout: () => sendRpcRequest("shell.getViewportLayout", {}),
+            on: onLocal,
+            openSettings: (tabId) => sendRpcRequest("shell.openSettings", { tabId }),
+            registerPanelFooter: (side, spec) => {
+                const targetSurface = side === "right" ? "right_panel_footer" : "left_panel_footer";
+                return matchesSlot(targetSurface, spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {};
+            },
+            registerPanelView: (side, spec) => {
+                const targetSurface = side === "right" ? "right_panel" : "left_panel";
+                if (!matchesSlot(targetSurface, spec?.id)) {
+                    return () => {};
+                }
+                if (typeof spec?.onActivate === "function") {
+                    slotActivateHandlers.push(spec.onActivate);
+                }
+                return runSurfaceMount(spec?.mount, rootElement);
+            },
+            registerRibbonAction: (spec) => {
+                if (typeof spec?.onClick === "function") {
+                    slotActionHandlers.push({ id: spec.id, onClick: spec.onClick });
+                }
+                return () => {};
+            },
+            registerSettingsSection: (spec) => {
+                if (!matchesSlot("settings", spec?.id)) {
+                    return () => {};
+                }
+                if (typeof spec?.onActivate === "function") {
+                    slotActivateHandlers.push(spec.onActivate);
+                }
+                return runSurfaceMount(spec?.mount, rootElement);
+            },
+            registerStatusItem: (spec) =>
+                matchesSlot("status_bar", spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {},
+            registerTitlebarItem: (spec) =>
+                matchesSlot("titlebar", spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {},
+            registerViewport: (spec) =>
+                matchesSlot("viewport", spec?.id)
+                    ? runSurfaceMount(spec?.mount, Object.freeze({ container: rootElement, paneId: activePaneId }))
+                    : () => {},
+            setPanelOpen: (side, open) => sendRpcRequest("shell.setPanelOpen", { open, side }),
+            setStatus: (message, tone = "info") => sendRpcRequest("shell.setStatus", { message, tone }),
+            setTitlebarTitle: (title, paneId = null) => sendRpcRequest("shell.setTitlebarTitle", { paneId, title }),
+            showConfirm: (spec) => sendRpcRequest("shell.showConfirm", spec ?? {}),
+            showPrompt: (spec) => sendRpcRequest("shell.showPrompt", spec ?? {}),
+        });
+        const ui = Object.freeze({
+            theme: Object.freeze({
+                getActiveTheme: () => activeTheme,
+                readThemeSnapshot: () => Object.freeze({ theme: activeTheme, tokens: activeTokens }),
+                readToken: (tokenVarName) => activeTokens[tokenVarName] ?? "",
+            }),
+            version: "1.0.0-sandbox",
+        });
+
+        return Object.freeze({
+            bridge,
+            config,
+            documentObject,
+            files,
+            globalObject: windowObject,
+            log,
+            plugin: pluginMeta,
+            pluginId: String(pluginMeta.id ?? ""),
+            shell,
+            signal: lifecycleController.signal,
+            state,
+            systemFs,
+            transport,
+            ui,
+        });
+    };
+
+    const buildNomContextProxy = (nomSnapshot) =>
+        Object.freeze({
+            ...(nomSnapshot ?? {}),
+            onCancelInline: () => sendRpcRequest("nom.cancelInline", {}),
+            onCommitInline: () => sendRpcRequest("nom.commitInline", {}),
+            onDirtyChange: () => sendRpcRequest("nom.dirtyChange", {}),
+            onInputBlock: (block) => sendRpcRequest("nom.inputBlock", { block }),
+            onInputFile: (file) => sendRpcRequest("nom.inputFile", { file }),
+            onMutateBlock: (block) => sendRpcRequest("nom.mutateBlock", { block }),
+            onMutateFile: (file) => sendRpcRequest("nom.mutateFile", { file }),
+            onNavigateEntity: (entityId, blockPath = null) =>
+                sendRpcRequest("nom.navigateEntity", { blockPath, entityId }),
+            onRegisterCardChrome: (chrome) => sendRpcRequest("nom.registerCardChrome", { chrome }),
+            onRegisterCommitMode: (mode) => sendRpcRequest("nom.registerCommitMode", { mode }),
+            onStartEdit: (focusHint = null) => sendRpcRequest("nom.startEdit", { focusHint }),
+            reportHeight: (heightPx) => sendRpcRequest("nom.reportHeight", { heightPx }),
+        });
+
+    const onWindowError = (errorEvent) => {
+        reportPluginError(errorEvent?.error ?? errorEvent?.message, false);
+    };
+    const onUnhandledRejection = (rejectionEvent) => {
+        reportPluginError(rejectionEvent?.reason, false);
+    };
+
+    const performUnmount = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        windowObject.removeEventListener?.("message", handleInitMessage);
+        windowObject.removeEventListener?.("error", onWindowError);
+        windowObject.removeEventListener?.("unhandledrejection", onUnhandledRejection);
+        try {
+            lifecycleController.abort();
+        } catch {
+            // Continue cleanup even if abort handlers throw.
+        }
+        for (const pending of [...pendingRequests.values()]) {
+            clearTimeout(pending.timerId);
+            pending.reject(Object.assign(new Error("Plugin sandbox unmounted."), { code: "plugin_unloaded" }));
+        }
+        pendingRequests.clear();
+        for (const cleanup of [...mountedCleanups].reverse()) {
+            try {
+                cleanup();
+            } catch {
+                // Isolate plugin cleanup failures during teardown.
+            }
+        }
+        mountedCleanups.length = 0;
+        if (mountedElement && typeof mountedElement.disconnectedCallback === "function") {
+            try {
+                mountedElement.disconnectedCallback();
+            } catch {
+                // Isolate custom element teardown errors.
+            }
+        }
+        mountedElement = null;
+        documentObject?.getElementById?.("plugin-root")?.replaceChildren?.();
+        eventListeners.clear();
+        if (activePort !== null) {
+            try {
+                activePort.postMessage({ protocol: PROTOCOL, type: "sandbox:unmounted" });
+            } catch {
+                // Ignore closed port errors.
+            }
+            try {
+                activePort.onmessage = null;
+                activePort.close();
+            } catch {
+                // Ignore double-close errors.
+            }
+            activePort = null;
+        }
+    };
+
+    const handlePortMessage = (message) => {
+        if (disposed || !message || typeof message !== "object" || message.protocol !== PROTOCOL) {
+            return;
+        }
+        if (message.type === "rpc:response") {
+            const pending = pendingRequests.get(message.id);
+            if (!pending) {
+                return;
+            }
+            pendingRequests.delete(message.id);
+            clearTimeout(pending.timerId);
+            if (message.ok) {
+                pending.resolve(message.result);
+                return;
+            }
+            const errInfo = message.error && typeof message.error === "object" ? message.error : {};
+            const err = Object.assign(
+                new Error(typeof errInfo.message === "string" ? errInfo.message : "Plugin RPC failed."),
+                {
+                    code: typeof errInfo.code === "string" ? errInfo.code : "rpc_error",
+                    currentRevision: errInfo.currentRevision,
+                    expectedRevision: errInfo.expectedRevision ?? null,
+                }
+            );
+            pending.reject(err);
+            return;
+        }
+        if (message.type !== "host:event") {
+            return;
+        }
+        if (message.event === "unmount") {
+            performUnmount();
+            return;
+        }
+        if (message.event === "theme:changed") {
+            applyThemeSnapshot(message.payload);
+            emitLocalEvent("theme:changed", { theme: activeTheme, tokens: activeTokens });
+            return;
+        }
+        if (message.event === "resize") {
+            emitLocalEvent("resize", message.payload);
+            return;
+        }
+        if (message.event === "slot:activate") {
+            for (const callback of slotActivateHandlers) {
+                try {
+                    callback();
+                } catch (error) {
+                    reportPluginError(error, false);
+                }
+            }
+            emitLocalEvent("slot:activate", message.payload);
+            return;
+        }
+        if (message.event === "slot:action") {
+            for (const entry of slotActionHandlers) {
+                if (!message.payload?.slotId || entry.id === message.payload.slotId) {
+                    try {
+                        entry.onClick(message.payload);
+                    } catch (error) {
+                        reportPluginError(error, false);
+                    }
+                }
+            }
+            emitLocalEvent("slot:action", message.payload);
+            return;
+        }
+        if (message.event === "nom:update" && mountedElement !== null && activeNomBaseContext !== null) {
+            const nextNom = buildNomContextProxy(message.payload);
+            if (typeof mountedElement.updateNomContext === "function") {
+                mountedElement.updateNomContext(nextNom);
+            } else if (typeof mountedElement.setPluginContext === "function") {
+                mountedElement.setPluginContext(Object.freeze({ ...activeNomBaseContext, nom: nextNom }));
+            }
+            return;
+        }
+        if (message.event === "core:event") {
+            if (Number.isFinite(message.payload?.vaultEpoch)) {
+                activeVaultEpoch = message.payload.vaultEpoch;
+            }
+            emitLocalEvent("core:event", message.payload);
+            if (typeof message.payload?.topic === "string") {
+                emitLocalEvent(message.payload.topic, message.payload.envelope ?? message.payload);
+            }
+        }
+    };
+
+    const loadAndMountPlugin = async (initPayload) => {
+        activeSurface = typeof initPayload.surface === "string" ? initPayload.surface : "background";
+        activeSlotId = typeof initPayload.slotId === "string" ? initPayload.slotId : null;
+        activePaneId = initPayload.paneId === "right" ? "right" : "left";
+        activeVaultEpoch = Number.isFinite(initPayload.vaultEpoch) ? initPayload.vaultEpoch : 0;
+        applyThemeSnapshot(initPayload.themeSnapshot);
+
+        if (typeof initPayload.stylesSource === "string" && initPayload.stylesSource.length > 0 && documentObject?.head) {
+            const styleNode = documentObject.createElement("style");
+            styleNode.setAttribute("data-plugin-sandbox-style", String(initPayload.plugin?.id ?? ""));
+            styleNode.textContent = initPayload.stylesSource;
+            documentObject.head.appendChild(styleNode);
+        }
+
+        const entrySource = typeof initPayload.entrySource === "string" ? initPayload.entrySource : "";
+        let loadedModule;
+        if (typeof testOptions?.loadModule === "function") {
+            loadedModule = await testOptions.loadModule(entrySource, initPayload);
+        } else {
+            const moduleBlob = new Blob([entrySource], { type: "text/javascript" });
+            const moduleBlobUrl = URL.createObjectURL(moduleBlob);
+            try {
+                loadedModule = await import(moduleBlobUrl);
+            } finally {
+                URL.revokeObjectURL(moduleBlobUrl);
+            }
+        }
+        if (disposed) {
+            return;
+        }
+
+        const sandboxContext = createSandboxContext(initPayload);
+        const rootElement = documentObject?.getElementById?.("plugin-root") ?? documentObject?.body;
+        if (activeSurface === "nom_entity" || activeSurface === "nom_block") {
+            const tagName = String(initPayload.tagName ?? "");
+            if (typeof loadedModule?.registerNomComponents === "function") {
+                loadedModule.registerNomComponents(windowObject);
+            }
+            if (tagName.length > 0 && rootElement) {
+                const element = documentObject.createElement(tagName);
+                element.className = "nom-plugin-mounted-element";
+                rootElement.replaceChildren(element);
+                mountedElement = element;
+                activeNomBaseContext = Object.freeze({
+                    config: sandboxContext.config,
+                    handler: Object.freeze({ ...(initPayload.handler ?? {}) }),
+                    log: sandboxContext.log,
+                    pluginId: sandboxContext.pluginId,
+                    resolveAssetUrl: () => null,
+                    signal: sandboxContext.signal,
+                    transport: sandboxContext.transport,
+                    ui: sandboxContext.ui,
+                });
+                const fullNomContext = Object.freeze({
+                    ...activeNomBaseContext,
+                    nom: buildNomContextProxy(initPayload.nomContext),
+                });
+                if (typeof element.setPluginContext === "function") {
+                    element.setPluginContext(fullNomContext);
+                } else {
+                    element.pluginContext = fullNomContext;
+                }
+            }
+        } else if (activeSurface === "file_handler") {
+            const tagName = String(initPayload.tagName ?? "");
+            if (tagName.length > 0 && rootElement) {
+                const element = documentObject.createElement(tagName);
+                element.className = "plugin-mounted-element";
+                rootElement.replaceChildren(element);
+                mountedElement = element;
+                const fileContext = Object.freeze({
+                    config: sandboxContext.config,
+                    file: Object.freeze({ ...(initPayload.fileContext?.file ?? {}) }),
+                    handler: Object.freeze({ ...(initPayload.fileContext?.handler ?? {}) }),
+                    hasWasm: Boolean(initPayload.fileContext?.hasWasm),
+                    log: sandboxContext.log,
+                    openExternally: () => sendRpcRequest("file.openExternally", {}),
+                    pluginId: sandboxContext.pluginId,
+                    signal: sandboxContext.signal,
+                    syncRules: initPayload.fileContext?.syncRules ?? null,
+                    transport: sandboxContext.transport,
+                    ui: sandboxContext.ui,
+                    wasmEnabled: Boolean(initPayload.fileContext?.wasmEnabled),
+                });
+                if (typeof element.setPluginContext === "function") {
+                    element.setPluginContext(fileContext);
+                } else {
+                    element.pluginContext = fileContext;
+                }
+            }
+        } else if (typeof loadedModule?.activate === "function") {
+            const activated = await loadedModule.activate(sandboxContext);
+            if (activated && typeof activated.dispose === "function") {
+                mountedCleanups.push(() => activated.dispose());
+            }
+        } else if (typeof loadedModule?.mount === "function") {
+            const mounted = await loadedModule.mount(rootElement, sandboxContext);
+            if (typeof mounted === "function") {
+                mountedCleanups.push(mounted);
+            } else if (mounted && typeof mounted.dispose === "function") {
+                mountedCleanups.push(() => mounted.dispose());
+            }
+        }
+
+        if (!disposed && activePort !== null) {
+            activePort.postMessage({ protocol: PROTOCOL, type: "sandbox:mounted" });
+        }
+    };
+
+    const handleInitMessage = (event) => {
+        if (
+            disposed ||
+            activePort !== null ||
+            event?.source !== windowObject.parent ||
+            event?.data?.protocol !== PROTOCOL ||
+            event?.data?.type !== "host:init" ||
+            event?.data?.nonce !== expectedNonce
+        ) {
+            return;
+        }
+        const transferredPort = Array.isArray(event.ports) ? event.ports[0] ?? null : null;
+        if (transferredPort === null) {
+            return;
+        }
+        windowObject.removeEventListener?.("message", handleInitMessage);
+        activePort = transferredPort;
+        activePort.onmessage = (portEvent) => {
+            handlePortMessage(portEvent?.data);
+        };
+        if (typeof activePort.start === "function") {
+            activePort.start();
+        }
+        windowObject.addEventListener?.("error", onWindowError);
+        windowObject.addEventListener?.("unhandledrejection", onUnhandledRejection);
+        void loadAndMountPlugin(event.data).catch((error) => {
+            reportPluginError(error, true);
+        });
+    };
+
+    windowObject.addEventListener?.("message", handleInitMessage);
+    windowObject.parent.postMessage(
+        { nonce: expectedNonce, protocol: PROTOCOL, type: "sandbox:ready" },
+        "*"
+    );
+}
+
+/**
+ * Encodes a byte array into standard Base64 without relying on browser-only `btoa`.
+ * @param {Uint8Array} bytes Raw binary bytes.
+ * @returns {string}
+ */
+function encodeBytesToBase64(bytes) {
+    let output = "";
+    for (let index = 0; index < bytes.length; index += 3) {
+        const byte0 = bytes[index];
+        const byte1 = index + 1 < bytes.length ? bytes[index + 1] : 0;
+        const byte2 = index + 2 < bytes.length ? bytes[index + 2] : 0;
+        const triple = (byte0 << 16) | (byte1 << 8) | byte2;
+        output += BASE64_ALPHABET[(triple >>> 18) & 0x3f];
+        output += BASE64_ALPHABET[(triple >>> 12) & 0x3f];
+        output += index + 1 < bytes.length ? BASE64_ALPHABET[(triple >>> 6) & 0x3f] : "=";
+        output += index + 2 < bytes.length ? BASE64_ALPHABET[triple & 0x3f] : "=";
+    }
+    return output;
+}
+
+/**
+ * Pads a raw byte array according to FIPS 180-4 SHA-256 512-bit block framing.
+ * @param {Uint8Array} messageBytes Original message bytes.
+ * @returns {Uint8Array}
+ */
+function padSha256Message(messageBytes) {
+    const bitLengthHigh = Math.floor((messageBytes.length * 8) / 0x1_0000_0000);
+    const bitLengthLow = (messageBytes.length * 8) >>> 0;
+    const totalLength = Math.ceil((messageBytes.length + 9) / 64) * 64;
+    const padded = new Uint8Array(totalLength);
+    padded.set(messageBytes);
+    padded[messageBytes.length] = 0x80;
+    const view = new DataView(padded.buffer);
+    view.setUint32(totalLength - 8, bitLengthHigh, false);
+    view.setUint32(totalLength - 4, bitLengthLow, false);
+    return padded;
+}
+
+/**
+ * Performs an unsigned 32-bit bitwise right rotation.
+ * @param {number} value Unsigned 32-bit integer.
+ * @param {number} bits Rotation bit count.
+ * @returns {number}
+ */
+function rotateRight(value, bits) {
+    return ((value >>> bits) | (value << (32 - bits))) >>> 0;
+}
