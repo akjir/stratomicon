@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Risk classification, trust policy, and WASM sandbox resource limits.
+//! Risk classification, execution/isolation trust profile, trust policy, and WASM sandbox limits.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +26,123 @@ pub const DEFAULT_WASM_MAX_MODULE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default maximum output payload read back from a WASM invocation (1 MiB).
 pub const DEFAULT_WASM_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Source code auditability classification, intentionally separate from technical runtime isolation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCodeAuditability {
+    /// Declarative `.nom` rulesets, schemas, or metadata only (no executable code).
+    DeclarativeData,
+    /// Plain-text vanilla JS/CSS source code inspectable prior to activation.
+    InspectableScript,
+    /// Combines plain-text JS/CSS UI scripts with a compiled opaque `.wasm` binary.
+    MixedScriptAndOpaqueWasm,
+    /// Compiled opaque `.wasm` binary that cannot be directly audited as plain text.
+    OpaqueBinary,
+}
+
+impl PluginCodeAuditability {
+    /// Returns the canonical lowercase auditability identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeclarativeData => "declarative_data",
+            Self::InspectableScript => "inspectable_script",
+            Self::MixedScriptAndOpaqueWasm => "mixed_script_and_opaque_wasm",
+            Self::OpaqueBinary => "opaque_binary",
+        }
+    }
+
+    /// Returns a concise Sentence-case UI label.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::DeclarativeData => "Declarative data",
+            Self::InspectableScript => "Plain-text script",
+            Self::MixedScriptAndOpaqueWasm => "Plain-text UI + opaque WASM",
+            Self::OpaqueBinary => "Opaque WASM binary",
+        }
+    }
+}
+
+/// Execution model describing how a plugin's declarations or code execute in the host runtime.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginExecutionModel {
+    /// Verified first-party Core plugin integrated directly into the application shell.
+    CoreIntegrated,
+    /// Purely declarative rulesets, schemas, or configuration policies with no executable code.
+    DeclarativeOnly,
+    /// External JavaScript/CSS UI code loaded in the shared frontend execution context alongside
+    /// API scoping (`ScopedPluginTransport`), with or without an additional WASM module.
+    SharedFrontendContext,
+    /// External compiled WebAssembly module executed inside the controlled `wasmi` sandbox
+    /// without shared-context JavaScript UI code.
+    WasmSandbox,
+}
+
+impl PluginExecutionModel {
+    /// Returns the canonical lowercase execution model identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CoreIntegrated => "core_integrated",
+            Self::DeclarativeOnly => "declarative_only",
+            Self::SharedFrontendContext => "shared_frontend_context",
+            Self::WasmSandbox => "wasm_sandbox",
+        }
+    }
+
+    /// Returns a concise Sentence-case UI label.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::CoreIntegrated => "Core integrated",
+            Self::DeclarativeOnly => "Declarative only",
+            Self::SharedFrontendContext => "Shared frontend context",
+            Self::WasmSandbox => "WASM sandbox",
+        }
+    }
+}
+
+/// Technical runtime isolation boundary actually enforced for a plugin's execution model.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginIsolationLevel {
+    /// API and permission scoping (`ScopedPluginTransport`) in the shared frontend JS realm;
+    /// not a hard technical JS sandbox against malicious script code.
+    ApiScopedSharedContext,
+    /// Isolated by the declarative data model (no executable script or binary code runs).
+    DataModelOnly,
+    /// No sandbox boundary: verified Core plugin integrated directly as part of the application.
+    None,
+    /// High technical isolation inside a memory- and fuel-bounded WASM sandbox with controlled host imports.
+    WasmSandbox,
+}
+
+impl PluginIsolationLevel {
+    /// Returns the canonical lowercase isolation level identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiScopedSharedContext => "api_scoped_shared_context",
+            Self::DataModelOnly => "data_model_only",
+            Self::None => "none",
+            Self::WasmSandbox => "wasm_sandbox",
+        }
+    }
+
+    /// Returns a concise Sentence-case UI label.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::ApiScopedSharedContext => "Low (Shared UI context, not isolated)",
+            Self::DataModelOnly => "Data model (No executable code)",
+            Self::None => "None (Built-in core)",
+            Self::WasmSandbox => "High (WASM sandbox)",
+        }
+    }
+}
 
 /// Complete runtime activation and WASM access outcome for a plugin under [`PluginTrustPolicy`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -356,6 +473,65 @@ impl Default for PluginTrustPolicy {
     }
 }
 
+/// Unified trust, execution, isolation, auditability, and risk profile derived from a plugin's
+/// verified origin and manifest declarations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginTrustProfile {
+    /// Source code auditability classification (separate from runtime isolation).
+    pub code_auditability: PluginCodeAuditability,
+    /// Runtime execution model (`core_integrated`, `declarative_only`, `shared_frontend_context`, `wasm_sandbox`).
+    pub execution_model: PluginExecutionModel,
+    /// Technical isolation boundary enforced at runtime.
+    pub isolation_level: PluginIsolationLevel,
+    /// Detailed risk category identifier.
+    pub risk_category: &'static str,
+    /// Sentence-case risk badge label.
+    pub risk_label: &'static str,
+    /// Automatic risk severity level (`low`, `medium`, or `high`).
+    pub risk_level: RiskLevel,
+    /// User trust and opt-in requirement.
+    pub trust_requirement: PluginTrustRequirement,
+}
+
+/// User trust and explicit-consent requirement derived from verified origin and execution model.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginTrustRequirement {
+    /// Verified first-party Core plugin bundled with Stratomicon (SHA-256 whitelisted).
+    BuiltInTrusted,
+    /// Requires explicit user trust decision because code runs in the shared frontend UI context
+    /// and/or requests desktop host access.
+    ExplicitUserTrust,
+    /// Requires explicit hash-pinned WASM opt-in approval before opaque binary execution.
+    ExplicitWasmOptIn,
+    /// Lowest trust footprint: purely declarative data and schemas with no executable code.
+    MinimalDataOnly,
+}
+
+impl PluginTrustRequirement {
+    /// Returns the canonical lowercase trust requirement identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BuiltInTrusted => "built_in_trusted",
+            Self::ExplicitUserTrust => "explicit_user_trust",
+            Self::ExplicitWasmOptIn => "explicit_wasm_opt_in",
+            Self::MinimalDataOnly => "minimal_data_only",
+        }
+    }
+
+    /// Returns a concise Sentence-case UI label.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::BuiltInTrusted => "Built-in (Verified core)",
+            Self::ExplicitUserTrust => "Explicit user trust required",
+            Self::ExplicitWasmOptIn => "Explicit WASM approval required",
+            Self::MinimalDataOnly => "Minimal (Data only)",
+        }
+    }
+}
+
 /// Automatic risk classification derived from a plugin's declared execution surface.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -467,7 +643,7 @@ impl Default for WasmSandboxLimits {
     }
 }
 
-/// Automatically classifies a plugin manifest into [`RiskLevel`] based on its content.
+/// Automatically classifies a plugin manifest into [`RiskLevel`] based on its content and origin.
 #[must_use]
 pub fn classify_risk(manifest: &PluginManifest) -> RiskLevel {
     classify_risk_metadata(manifest).0
@@ -478,29 +654,100 @@ pub fn classify_risk(manifest: &PluginManifest) -> RiskLevel {
 pub fn classify_risk_metadata(
     manifest: &PluginManifest,
 ) -> (RiskLevel, &'static str, &'static str) {
+    let profile = classify_trust_profile(manifest, manifest.origin);
+    (
+        profile.risk_level,
+        profile.risk_category,
+        profile.risk_label,
+    )
+}
+
+/// Derives the complete [`PluginTrustProfile`] separating execution model, technical isolation,
+/// code auditability, trust requirement, and risk metadata from `manifest` and verified `origin`.
+#[must_use]
+pub fn classify_trust_profile(
+    manifest: &PluginManifest,
+    origin: PluginOrigin,
+) -> PluginTrustProfile {
+    let has_ui_script = manifest.has_ui_script();
     let has_wasm = manifest.wasm.is_some();
     let has_host_access = manifest
         .permissions
         .iter()
         .any(|permission| permission.is_host_privileged());
-    if has_wasm && has_host_access {
+
+    let code_auditability = match (has_ui_script, has_wasm) {
+        (true, true) => PluginCodeAuditability::MixedScriptAndOpaqueWasm,
+        (false, true) => PluginCodeAuditability::OpaqueBinary,
+        (true, false) => PluginCodeAuditability::InspectableScript,
+        (false, false) => PluginCodeAuditability::DeclarativeData,
+    };
+
+    let execution_model = match origin {
+        PluginOrigin::Core => PluginExecutionModel::CoreIntegrated,
+        PluginOrigin::External => {
+            if has_ui_script {
+                PluginExecutionModel::SharedFrontendContext
+            } else if has_wasm {
+                PluginExecutionModel::WasmSandbox
+            } else {
+                PluginExecutionModel::DeclarativeOnly
+            }
+        }
+    };
+
+    let isolation_level = match execution_model {
+        PluginExecutionModel::CoreIntegrated => PluginIsolationLevel::None,
+        PluginExecutionModel::DeclarativeOnly => PluginIsolationLevel::DataModelOnly,
+        PluginExecutionModel::SharedFrontendContext => PluginIsolationLevel::ApiScopedSharedContext,
+        PluginExecutionModel::WasmSandbox => PluginIsolationLevel::WasmSandbox,
+    };
+
+    let trust_requirement = match origin {
+        PluginOrigin::Core => PluginTrustRequirement::BuiltInTrusted,
+        PluginOrigin::External => {
+            if has_ui_script || has_host_access {
+                PluginTrustRequirement::ExplicitUserTrust
+            } else if has_wasm {
+                PluginTrustRequirement::ExplicitWasmOptIn
+            } else {
+                PluginTrustRequirement::MinimalDataOnly
+            }
+        }
+    };
+
+    let (risk_level, risk_category, risk_label) = if has_wasm && has_host_access {
         (
             RiskLevel::High,
             "opaque_wasm_and_host_access",
             "High (WASM + host)",
         )
-    } else if has_wasm {
-        (RiskLevel::High, "opaque_wasm", "High (WASM)")
     } else if has_host_access {
         (RiskLevel::High, "host_access", "High (Host access)")
-    } else if manifest.ui.is_some()
-        || !manifest.ui_slots.is_empty()
-        || !manifest.entity_handlers.is_empty()
-        || !manifest.block_handlers.is_empty()
-    {
+    } else if origin == PluginOrigin::External && has_ui_script && has_wasm {
+        (
+            RiskLevel::High,
+            "shared_ui_and_opaque_wasm",
+            "High (Shared UI + WASM)",
+        )
+    } else if origin == PluginOrigin::External && has_ui_script {
+        (RiskLevel::High, "shared_ui_context", "High (Shared UI)")
+    } else if has_wasm {
+        (RiskLevel::High, "opaque_wasm", "High (WASM)")
+    } else if has_ui_script {
         (RiskLevel::Medium, "inspectable_script", "Medium")
     } else {
         (RiskLevel::Low, "declarative_only", "Low")
+    };
+
+    PluginTrustProfile {
+        code_auditability,
+        execution_model,
+        isolation_level,
+        risk_category,
+        risk_label,
+        risk_level,
+        trust_requirement,
     }
 }
 
@@ -546,8 +793,61 @@ plugin 1dEcLaR123 2026-12-06T00:00:00Z {
         assert_eq!(classify_risk(&low_manifest), RiskLevel::Low);
         assert_eq!(RiskLevel::Low.category(), "declarative_only");
         assert_eq!(RiskLevel::Low.display_label(), "Low");
+        let low_profile = classify_trust_profile(&low_manifest, PluginOrigin::External);
+        assert_eq!(
+            low_profile.execution_model,
+            PluginExecutionModel::DeclarativeOnly
+        );
+        assert_eq!(
+            low_profile.isolation_level,
+            PluginIsolationLevel::DataModelOnly
+        );
+        assert_eq!(
+            low_profile.code_auditability,
+            PluginCodeAuditability::DeclarativeData
+        );
+        assert_eq!(
+            low_profile.trust_requirement,
+            PluginTrustRequirement::MinimalDataOnly
+        );
 
-        let medium_manifest = parse_plugin_manifest(
+        let core_ui_manifest = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 2cOrEuI456 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id core-ui
+    name "Core UI"
+    version 0.1.0
+    origin core
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/view.js"
+        tag_name stratomicon-core-ui
+    }
+}
+"#,
+        )
+        .expect("core UI manifest must parse");
+        assert_eq!(classify_risk(&core_ui_manifest), RiskLevel::Medium);
+        assert_eq!(RiskLevel::Medium.category(), "inspectable_script");
+        assert_eq!(RiskLevel::Medium.display_label(), "Medium");
+        let core_profile = classify_trust_profile(&core_ui_manifest, PluginOrigin::Core);
+        assert_eq!(
+            core_profile.execution_model,
+            PluginExecutionModel::CoreIntegrated
+        );
+        assert_eq!(core_profile.isolation_level, PluginIsolationLevel::None);
+        assert_eq!(
+            core_profile.code_auditability,
+            PluginCodeAuditability::InspectableScript
+        );
+        assert_eq!(
+            core_profile.trust_requirement,
+            PluginTrustRequirement::BuiltInTrusted
+        );
+
+        let external_ui_manifest = parse_plugin_manifest(
             r#"NOM 1.0.0
 
 plugin 2sCrIpT456 2026-12-06T00:00:00Z {
@@ -564,10 +864,29 @@ plugin 2sCrIpT456 2026-12-06T00:00:00Z {
 }
 "#,
         )
-        .expect("UI manifest must parse");
-        assert_eq!(classify_risk(&medium_manifest), RiskLevel::Medium);
-        assert_eq!(RiskLevel::Medium.category(), "inspectable_script");
-        assert_eq!(RiskLevel::Medium.display_label(), "Medium");
+        .expect("external UI manifest must parse");
+        assert_eq!(
+            classify_risk_metadata(&external_ui_manifest),
+            (RiskLevel::High, "shared_ui_context", "High (Shared UI)")
+        );
+        let external_ui_profile =
+            classify_trust_profile(&external_ui_manifest, PluginOrigin::External);
+        assert_eq!(
+            external_ui_profile.execution_model,
+            PluginExecutionModel::SharedFrontendContext
+        );
+        assert_eq!(
+            external_ui_profile.isolation_level,
+            PluginIsolationLevel::ApiScopedSharedContext
+        );
+        assert_eq!(
+            external_ui_profile.code_auditability,
+            PluginCodeAuditability::InspectableScript
+        );
+        assert_eq!(
+            external_ui_profile.trust_requirement,
+            PluginTrustRequirement::ExplicitUserTrust
+        );
 
         let high_manifest = parse_plugin_manifest(
             r#"NOM 1.0.0
@@ -590,6 +909,112 @@ plugin 3wAsMpL789 2026-12-06T00:00:00Z {
         assert_eq!(classify_risk(&high_manifest), RiskLevel::High);
         assert_eq!(RiskLevel::High.category(), "opaque_wasm");
         assert_eq!(RiskLevel::High.display_label(), "High (WASM)");
+        let wasm_profile = classify_trust_profile(&high_manifest, PluginOrigin::External);
+        assert_eq!(
+            wasm_profile.execution_model,
+            PluginExecutionModel::WasmSandbox
+        );
+        assert_eq!(
+            wasm_profile.isolation_level,
+            PluginIsolationLevel::WasmSandbox
+        );
+        assert_eq!(
+            wasm_profile.code_auditability,
+            PluginCodeAuditability::OpaqueBinary
+        );
+        assert_eq!(
+            wasm_profile.trust_requirement,
+            PluginTrustRequirement::ExplicitWasmOptIn
+        );
+
+        let combined_ui_wasm_manifest = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 3uIwAsM999 2026-12-06T00:00:00Z {
+    plugin_spec 0.3.0
+    id ui-and-wasm
+    name "UI and WASM"
+    version 0.1.0
+    origin external
+    permissions wasm:execute
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "ui/panel.js"
+    }
+
+    wasm wasm-main 2026-12-06T00:00:00Z {
+        path "module.wasm"
+        mode optional
+    }
+}
+"#,
+        )
+        .expect("combined UI + WASM manifest must parse");
+        let combined_profile =
+            classify_trust_profile(&combined_ui_wasm_manifest, PluginOrigin::External);
+        assert_eq!(combined_profile.risk_level, RiskLevel::High);
+        assert_eq!(combined_profile.risk_category, "shared_ui_and_opaque_wasm");
+        assert_eq!(combined_profile.risk_label, "High (Shared UI + WASM)");
+        assert_eq!(
+            combined_profile.execution_model,
+            PluginExecutionModel::SharedFrontendContext
+        );
+        assert_eq!(
+            combined_profile.isolation_level,
+            PluginIsolationLevel::ApiScopedSharedContext
+        );
+        assert_eq!(
+            combined_profile.code_auditability,
+            PluginCodeAuditability::MixedScriptAndOpaqueWasm
+        );
+        assert_eq!(
+            combined_profile.trust_requirement,
+            PluginTrustRequirement::ExplicitUserTrust
+        );
+    }
+
+    #[test]
+    fn default_policy_blocks_external_js_ui_and_wasm_without_explicit_opt_in() {
+        let mut policy = PluginTrustPolicy::new();
+        assert!(!policy.allow_external_plugins());
+
+        let js_ui_blocked = policy.evaluate_lifecycle(
+            "ext-ui",
+            PluginOrigin::External,
+            false,
+            WasmMode::None,
+            false,
+            false,
+        );
+        assert!(!js_ui_blocked.active);
+        assert_eq!(js_ui_blocked.status, PluginStatus::DisabledByExternalPolicy);
+
+        let wasm_blocked = policy.evaluate_lifecycle(
+            "ext-wasm",
+            PluginOrigin::External,
+            false,
+            WasmMode::Required,
+            true,
+            true,
+        );
+        assert!(!wasm_blocked.active);
+        assert_eq!(wasm_blocked.status, PluginStatus::DisabledByExternalPolicy);
+
+        policy.set_allow_external_plugins(true);
+        let wasm_still_pending = policy.evaluate_lifecycle(
+            "ext-wasm",
+            PluginOrigin::External,
+            false,
+            WasmMode::Required,
+            true,
+            true,
+        );
+        assert!(!wasm_still_pending.active);
+        assert_eq!(wasm_still_pending.status, PluginStatus::PendingWasmApproval);
+        assert_eq!(
+            wasm_still_pending.wasm_access,
+            WasmAccessState::PendingApproval
+        );
     }
 
     #[test]

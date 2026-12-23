@@ -303,6 +303,44 @@
     color: var(--accent);
 }
 
+.plugin-badge-shared-ui {
+    background: var(--warn-soft);
+    color: var(--warn);
+}
+
+.plugin-trust-notice {
+    margin: 0;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.plugin-trust-notice-warn {
+    background: var(--warn-soft);
+    border-color: var(--warn);
+    color: var(--text);
+}
+
+.plugin-trust-notice-info {
+    background: var(--accent-soft);
+    border-color: var(--border);
+    color: var(--text);
+}
+
+.plugin-trust-notice-safe {
+    background: var(--success-soft);
+    border-color: var(--border);
+    color: var(--text);
+}
+
+.plugin-trust-notice-core {
+    background: var(--surface-alt);
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+}
+
 .plugin-detail-grid {
     display: flex;
     flex-direction: column;

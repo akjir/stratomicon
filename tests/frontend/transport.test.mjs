@@ -3893,3 +3893,99 @@ test("transport adapters maintain exact parity for getIndexHealth, repairIndex, 
     assert.deepEqual(received, [healthEnvelope]);
     unlisten();
 });
+
+test("plugin trust profile fields preserve Tauri IPC and HTTP parity and derive honest fallbacks for partial fixtures", async () => {
+    const wirePlugins = [
+        {
+            active: true,
+            codeAuditability: "declarative_data",
+            enabled: true,
+            executionModel: "declarative_only",
+            id: "ext-decl",
+            isolationLevel: "data_model_only",
+            name: "Declarative",
+            origin: "external",
+            required: false,
+            riskCategory: "declarative_only",
+            riskLabel: "Low",
+            riskLevel: "low",
+            status: "active",
+            trustRequirement: "minimal_data_only",
+            ui: null,
+            uiSlots: [],
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+        {
+            active: true,
+            codeAuditability: "inspectable_script",
+            enabled: true,
+            executionModel: "shared_frontend_context",
+            id: "ext-ui",
+            isolationLevel: "api_scoped_shared_context",
+            name: "External UI",
+            origin: "external",
+            required: false,
+            riskCategory: "shared_ui_context",
+            riskLabel: "High (Shared UI)",
+            riskLevel: "high",
+            status: "active",
+            trustRequirement: "explicit_user_trust",
+            ui: { entry: "ui/app.js", styles: null, tagName: null },
+            uiSlots: [],
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+        {
+            id: "legacy-ext-ui-wasm",
+            name: "Legacy partial fixture",
+            origin: "external",
+            riskLevel: "high",
+            status: "pending_wasm_approval",
+            ui: { entry: "ui/entry.js", styles: null, tagName: null },
+            wasmDeclared: true,
+            wasmMode: "optional",
+        },
+    ];
+
+    const tauriAdapter = createTauriTransport({
+        core: {
+            async invoke(command) {
+                if (command === "list_plugins") {
+                    return wirePlugins;
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+    const httpAdapter = createHttpTransport({
+        baseUrl: "http://127.0.0.1:3847",
+        async fetchImpl(url) {
+            if (new URL(url).pathname === "/api/plugins") {
+                return { ok: true, async json() { return wirePlugins; } };
+            }
+            throw new Error(`Unexpected HTTP URL: ${url}`);
+        },
+    });
+
+    const tauriPlugins = await tauriAdapter.listPlugins();
+    const httpPlugins = await httpAdapter.listPlugins();
+    assert.deepEqual(tauriPlugins, httpPlugins);
+
+    assert.equal(tauriPlugins[0].executionModel, "declarative_only");
+    assert.equal(tauriPlugins[0].isolationLevel, "data_model_only");
+    assert.equal(tauriPlugins[0].codeAuditability, "declarative_data");
+    assert.equal(tauriPlugins[0].trustRequirement, "minimal_data_only");
+
+    assert.equal(tauriPlugins[1].executionModel, "shared_frontend_context");
+    assert.equal(tauriPlugins[1].isolationLevel, "api_scoped_shared_context");
+    assert.equal(tauriPlugins[1].codeAuditability, "inspectable_script");
+    assert.equal(tauriPlugins[1].trustRequirement, "explicit_user_trust");
+
+    assert.equal(tauriPlugins[2].executionModel, "shared_frontend_context");
+    assert.equal(tauriPlugins[2].isolationLevel, "api_scoped_shared_context");
+    assert.equal(tauriPlugins[2].codeAuditability, "mixed_script_and_opaque_wasm");
+    assert.equal(tauriPlugins[2].trustRequirement, "explicit_user_trust");
+});

@@ -19,6 +19,8 @@ pub struct PluginDescriptorDto {
     pub approved_host_permissions: Vec<&'static str>,
     /// Declared `.nom` Top-Level Block Web Component handlers (`STRAT-PLUGIN 0.3.0`).
     pub block_handlers: Vec<BlockHandlerSpec>,
+    /// Source code auditability (`declarative_data`, `inspectable_script`, `mixed_script_and_opaque_wasm`, `opaque_binary`).
+    pub code_auditability: &'static str,
     /// Declared `STRAT-CONFIG 0.8.0` configuration sections and tier policies.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Plugin description from `plugin.nom`.
@@ -27,12 +29,16 @@ pub struct PluginDescriptorDto {
     pub enabled: bool,
     /// Declared `.nom` root Entity Web Component handlers (`STRAT-PLUGIN 0.3.0`).
     pub entity_handlers: Vec<EntityHandlerSpec>,
+    /// Runtime execution model (`core_integrated`, `declarative_only`, `shared_frontend_context`, `wasm_sandbox`).
+    pub execution_model: &'static str,
     /// Declared file handlers.
     pub file_handlers: Vec<FileHandlerSpec>,
     /// Desktop host-privileged permissions declared by `plugin.nom` (`system_fs:*`, `os:launch`).
     pub host_permissions_declared: Vec<&'static str>,
     /// Stable lowercase plugin identifier.
     pub id: String,
+    /// Technical runtime isolation (`api_scoped_shared_context`, `data_model_only`, `none`, `wasm_sandbox`).
+    pub isolation_level: &'static str,
     /// Human-readable display name.
     pub name: String,
     /// Provenance string (`core` or `external`).
@@ -45,9 +51,9 @@ pub struct PluginDescriptorDto {
     pub permissions: Vec<&'static str>,
     /// True when this bundled Core plugin is mandatory and always active.
     pub required: bool,
-    /// Risk category identifier (`declarative_only`, `inspectable_script`, `opaque_wasm`, `host_access`, or `opaque_wasm_and_host_access`).
+    /// Risk category identifier (`declarative_only`, `inspectable_script`, `shared_ui_context`, `shared_ui_and_opaque_wasm`, `opaque_wasm`, `host_access`, or `opaque_wasm_and_host_access`).
     pub risk_category: String,
-    /// Sentence-case UI badge label (`Low`, `Medium`, `High (WASM)`, `High (Host access)`, or `High (WASM + Host)`).
+    /// Sentence-case UI badge label (`Low`, `Medium`, `High (Shared UI)`, `High (WASM)`, `High (Shared UI + WASM)`, `High (Host access)`, or `High (WASM + host)`).
     pub risk_label: String,
     /// Lowercase risk level identifier (`low`, `medium`, or `high`).
     pub risk_level: &'static str,
@@ -57,6 +63,8 @@ pub struct PluginDescriptorDto {
     pub status: &'static str,
     /// Optional declarative sync rules.
     pub sync: Option<SyncRuleSpec>,
+    /// User trust requirement (`built_in_trusted`, `explicit_user_trust`, `explicit_wasm_opt_in`, `minimal_data_only`).
+    pub trust_requirement: &'static str,
     /// Optional vanilla Web Component UI metadata.
     pub ui: Option<UiSpec>,
     /// Declared App Shell UI slot contributions.
@@ -89,10 +97,12 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
                 .map(PluginPermission::as_str)
                 .collect(),
             block_handlers: descriptor.block_handlers,
+            code_auditability: descriptor.code_auditability.as_str(),
             config_sections: descriptor.config_sections,
             description: descriptor.description,
             enabled: descriptor.enabled,
             entity_handlers: descriptor.entity_handlers,
+            execution_model: descriptor.execution_model.as_str(),
             file_handlers: descriptor.file_handlers,
             host_permissions_declared: descriptor
                 .host_permissions_declared
@@ -100,6 +110,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
                 .map(PluginPermission::as_str)
                 .collect(),
             id: descriptor.id,
+            isolation_level: descriptor.isolation_level.as_str(),
             name: descriptor.name,
             origin: descriptor.origin.as_str(),
             package_format: descriptor.package_format.as_str(),
@@ -116,6 +127,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
             rulesets: descriptor.rulesets,
             status: descriptor.status.as_str(),
             sync: descriptor.sync,
+            trust_requirement: descriptor.trust_requirement.as_str(),
             ui: descriptor.ui,
             ui_slots: descriptor.ui_slots,
             vault_seeds: descriptor.vault_seeds,

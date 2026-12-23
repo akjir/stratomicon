@@ -4,6 +4,12 @@
 /**
  * Capability-scoped transport, configuration, file, and event guards enforced per UI plugin
  * and file-handler Web Component according to manifest permissions and verified origin.
+ *
+ * Security boundary note:
+ * `ScopedPluginTransport` is an API-scoping and permission boundary, NOT a hard technical
+ * JavaScript security sandbox against malicious code running in the same realm. External JS UI
+ * plugins currently load via dynamic ES module `import()` in the shared frontend execution
+ * context (true runtime realm isolation over a message protocol is deferred to a future phase).
  */
 
 import { dispatchScopedPluginCall } from "./plugin_sandbox_dispatch.js";
@@ -147,6 +153,9 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
  *   `log:read`, `log:manage`, `sync:rules`, `wasm:execute`) and verified `core` origin checks.
  * - Excludes all Shell-admin operations (trust policy, plugin enablement, vault lifecycle,
  *   server lifecycle, unscoped config/log mutations, native pickers, and window controls).
+ *
+ * Note: This proxy structures API access and capability checks inside the shared frontend JS
+ * realm; it does not provide hard VM/realm isolation against untrusted JS code.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
  * @param {PluginDescriptor | { id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
  * @returns {Readonly<ScopedPluginTransport>}

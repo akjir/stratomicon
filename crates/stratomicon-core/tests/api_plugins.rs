@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 
 use stratomicon_core::{
     ConfigScope, ConfigTierPolicy, ConfigValue, CoreApi, CoreError, CorePluginWhitelist,
-    EntityValidationStatus, LogLevel, OpenedVaultFile, PluginError, PluginOrigin, PluginPermission,
-    PluginStatus, RiskLevel, RulesetOrigin, RuntimeMode, UiRegion, WasmMode,
+    EntityValidationStatus, LogLevel, OpenedVaultFile, PluginCodeAuditability, PluginError,
+    PluginExecutionModel, PluginIsolationLevel, PluginOrigin, PluginPermission, PluginStatus,
+    PluginTrustRequirement, RiskLevel, RulesetOrigin, RuntimeMode, UiRegion, WasmMode,
 };
 
 fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -1181,6 +1182,179 @@ fn vault_local_plugins_override_activates_on_open_vault_without_wiping_device_di
             .any(|meta| meta.namespace == "mock-external"),
         "vault_local activation order must compile external plugin rulesets during open_vault"
     );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plugin_categories() {
+    let workspace = common::unique_temp_vault("trust-model-categories");
+    let vault_dir = workspace.join("vault");
+    let plugins_dir = vault_dir.join(".stratomicon").join("plugins");
+
+    let decl_dir = plugins_dir.join("ext-declarative");
+    fs::create_dir_all(decl_dir.join("rulesets")).expect("create declarative plugin dir");
+    fs::write(
+        decl_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7dEcLaR001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-declarative\n    name \"Declarative schema\"\n    version 0.1.0\n    origin external\n    ruleset_file rs-main 2026-12-06T00:00:00Z {\n        path \"rulesets/schema.nom\"\n    }\n}\n",
+    )
+    .expect("write declarative manifest");
+    fs::write(
+        decl_dir.join("rulesets").join("schema.nom"),
+        "NOM 1.0.0\n\nruleset 7rUlEdEc01 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace ext-declarative\n    version 0.1.0\n}\n",
+    )
+    .expect("write declarative ruleset");
+
+    let wasm_dir = plugins_dir.join("ext-wasm-only");
+    fs::create_dir_all(&wasm_dir).expect("create wasm plugin dir");
+    fs::write(
+        wasm_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7wAsMoNl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-wasm-only\n    name \"External WASM only\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"tool.wasm\"\n        mode required\n        commands run\n    }\n}\n",
+    )
+    .expect("write wasm-only manifest");
+    fs::write(wasm_dir.join("tool.wasm"), b"\0asm\x01\0\0\0").expect("write dummy wasm");
+
+    let ui_dir = plugins_dir.join("ext-ui-only");
+    fs::create_dir_all(ui_dir.join("ui")).expect("create ui-only plugin dir");
+    fs::write(
+        ui_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7uIoNlY001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-ui-only\n    name \"External UI only\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n}\n",
+    )
+    .expect("write ui-only manifest");
+    fs::write(
+        ui_dir.join("ui").join("panel.js"),
+        "export function activate() {}\n",
+    )
+    .expect("write ui-only script");
+
+    let combo_dir = plugins_dir.join("ext-ui-wasm");
+    fs::create_dir_all(combo_dir.join("ui")).expect("create combined plugin dir");
+    fs::write(
+        combo_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7uIwAsM001 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-ui-wasm\n    name \"External UI and WASM\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"helper.wasm\"\n        mode optional\n        commands run\n    }\n}\n",
+    )
+    .expect("write combined manifest");
+    fs::write(
+        combo_dir.join("ui").join("panel.js"),
+        "export function activate() {}\n",
+    )
+    .expect("write combined script");
+    fs::write(combo_dir.join("helper.wasm"), b"\0asm\x01\0\0\0").expect("write helper wasm");
+
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let plugins = core.list_plugins();
+    let find = |id: &str| {
+        plugins
+            .iter()
+            .find(|entry| entry.id == id)
+            .expect("plugin must be listed")
+    };
+
+    let app_base = find("app-base");
+    assert_eq!(
+        app_base.execution_model,
+        PluginExecutionModel::CoreIntegrated
+    );
+    assert_eq!(app_base.isolation_level, PluginIsolationLevel::None);
+    assert_eq!(
+        app_base.code_auditability,
+        PluginCodeAuditability::InspectableScript
+    );
+    assert_eq!(
+        app_base.trust_requirement,
+        PluginTrustRequirement::BuiltInTrusted
+    );
+
+    let pdf = find("pdf");
+    assert_eq!(pdf.execution_model, PluginExecutionModel::CoreIntegrated);
+    assert_eq!(pdf.isolation_level, PluginIsolationLevel::None);
+    assert_eq!(
+        pdf.code_auditability,
+        PluginCodeAuditability::MixedScriptAndOpaqueWasm
+    );
+    assert_eq!(
+        pdf.trust_requirement,
+        PluginTrustRequirement::BuiltInTrusted
+    );
+
+    let decl = find("ext-declarative");
+    assert!(!decl.active);
+    assert_eq!(decl.status, PluginStatus::DisabledByExternalPolicy);
+    assert_eq!(decl.execution_model, PluginExecutionModel::DeclarativeOnly);
+    assert_eq!(decl.isolation_level, PluginIsolationLevel::DataModelOnly);
+    assert_eq!(
+        decl.code_auditability,
+        PluginCodeAuditability::DeclarativeData
+    );
+    assert_eq!(
+        decl.trust_requirement,
+        PluginTrustRequirement::MinimalDataOnly
+    );
+    assert_eq!(decl.risk_level, RiskLevel::Low);
+
+    let wasm_only = find("ext-wasm-only");
+    assert!(!wasm_only.active);
+    assert_eq!(wasm_only.status, PluginStatus::DisabledByExternalPolicy);
+    assert_eq!(wasm_only.execution_model, PluginExecutionModel::WasmSandbox);
+    assert_eq!(wasm_only.isolation_level, PluginIsolationLevel::WasmSandbox);
+    assert_eq!(
+        wasm_only.code_auditability,
+        PluginCodeAuditability::OpaqueBinary
+    );
+    assert_eq!(
+        wasm_only.trust_requirement,
+        PluginTrustRequirement::ExplicitWasmOptIn
+    );
+    assert_eq!(wasm_only.risk_level, RiskLevel::High);
+    assert_eq!(wasm_only.risk_label, "High (WASM)");
+
+    let ui_only = find("ext-ui-only");
+    assert!(!ui_only.active);
+    assert_eq!(ui_only.status, PluginStatus::DisabledByExternalPolicy);
+    assert_eq!(
+        ui_only.execution_model,
+        PluginExecutionModel::SharedFrontendContext
+    );
+    assert_eq!(
+        ui_only.isolation_level,
+        PluginIsolationLevel::ApiScopedSharedContext
+    );
+    assert_eq!(
+        ui_only.code_auditability,
+        PluginCodeAuditability::InspectableScript
+    );
+    assert_eq!(
+        ui_only.trust_requirement,
+        PluginTrustRequirement::ExplicitUserTrust
+    );
+    assert_eq!(ui_only.risk_level, RiskLevel::High);
+    assert_eq!(ui_only.risk_label, "High (Shared UI)");
+
+    let combo = find("ext-ui-wasm");
+    assert!(!combo.active);
+    assert_eq!(combo.status, PluginStatus::DisabledByExternalPolicy);
+    assert_eq!(
+        combo.execution_model,
+        PluginExecutionModel::SharedFrontendContext
+    );
+    assert_eq!(
+        combo.isolation_level,
+        PluginIsolationLevel::ApiScopedSharedContext
+    );
+    assert_eq!(
+        combo.code_auditability,
+        PluginCodeAuditability::MixedScriptAndOpaqueWasm
+    );
+    assert_eq!(
+        combo.trust_requirement,
+        PluginTrustRequirement::ExplicitUserTrust
+    );
+    assert_eq!(combo.risk_level, RiskLevel::High);
+    assert_eq!(combo.risk_label, "High (Shared UI + WASM)");
 
     let _ = fs::remove_dir_all(&workspace);
 }

@@ -161,6 +161,8 @@ export function createShellHost(options) {
         addListener,
         documentObject,
         elements,
+        isOverlayModalOpen: () => overlayController.isModalOpen(),
+        onConfirmAction: (spec) => overlayController.showConfirm(spec),
         onFileHandlersChanged: (handlers) => emit("file-handlers:changed", { handlers }),
         onNotify: (message, tone) => surfaces.setStatus(message, tone),
         onPluginsChanged: async (updatedPlugins) => {

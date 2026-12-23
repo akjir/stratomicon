@@ -15,6 +15,36 @@ import {
 import { normalizeIndexHealthSnapshot } from "./transport_norm_nom.js";
 
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const HOST_PRIVILEGED_PERMISSIONS = new Set([
+    "os:launch",
+    "system_fs:read",
+    "system_fs:trash",
+    "system_fs:write",
+]);
+const VALID_CODE_AUDITABILITIES = new Set([
+    "declarative_data",
+    "inspectable_script",
+    "mixed_script_and_opaque_wasm",
+    "opaque_binary",
+]);
+const VALID_EXECUTION_MODELS = new Set([
+    "core_integrated",
+    "declarative_only",
+    "shared_frontend_context",
+    "wasm_sandbox",
+]);
+const VALID_ISOLATION_LEVELS = new Set([
+    "api_scoped_shared_context",
+    "data_model_only",
+    "none",
+    "wasm_sandbox",
+]);
+const VALID_TRUST_REQUIREMENTS = new Set([
+    "built_in_trusted",
+    "explicit_user_trust",
+    "explicit_wasm_opt_in",
+    "minimal_data_only",
+]);
 
 /**
  * Validates a `config.nom` snapshot payload returned by any backend transport.
@@ -236,6 +266,7 @@ export function normalizePluginDescriptor(payload, transportKind) {
             ? record.wasmApproved
             : Boolean(record.wasmDeclared) &&
               (record.origin === "core" || Boolean(record.wasmEnabled));
+    const trustProfile = resolveNormalizedPluginTrustProfile(record, wasmMode);
     return /** @type {PluginDescriptor} */ ({
         ...record,
         active,
@@ -243,10 +274,14 @@ export function normalizePluginDescriptor(payload, transportKind) {
             ? record.approvedHostPermissions.filter((entry) => typeof entry === "string")
             : [],
         blockHandlers: Array.isArray(record.blockHandlers) ? record.blockHandlers : [],
+        codeAuditability: trustProfile.codeAuditability,
         enabled,
         entityHandlers: Array.isArray(record.entityHandlers) ? record.entityHandlers : [],
+        executionModel: trustProfile.executionModel,
         hostPermissionsDeclared: Boolean(record.hostPermissionsDeclared),
+        isolationLevel: trustProfile.isolationLevel,
         required: Boolean(record.required),
+        trustRequirement: trustProfile.trustRequirement,
         uiSlots: Array.isArray(record.uiSlots) ? record.uiSlots : [],
         vaultSeeds: Array.isArray(record.vaultSeeds) ? record.vaultSeeds : [],
         wasmApproved,
@@ -492,6 +527,80 @@ function resolveNormalizedPluginActive(record, enabled, wasmMode) {
         record.status !== "disabled_by_wasm" &&
         !(record.status === "pending_wasm_approval" && wasmMode === "required")
     );
+}
+
+/**
+ * Resolves normalized execution model, technical isolation, code auditability, and trust
+ * requirement fields for a plugin descriptor with deterministic fallbacks for partial fixtures.
+ * @param {Record<string, unknown>} record Raw descriptor record.
+ * @param {string} wasmMode Normalized WASM execution mode.
+ * @returns {{ codeAuditability: string, executionModel: string, isolationLevel: string, trustRequirement: string }}
+ */
+function resolveNormalizedPluginTrustProfile(record, wasmMode) {
+    const hasUiScript = Boolean(
+        record.ui ||
+            (Array.isArray(record.uiSlots) && record.uiSlots.length > 0) ||
+            (Array.isArray(record.entityHandlers) && record.entityHandlers.length > 0) ||
+            (Array.isArray(record.blockHandlers) && record.blockHandlers.length > 0)
+    );
+    const hasWasm = Boolean(record.wasmDeclared) || wasmMode !== "none";
+    const hasHostAccess =
+        Array.isArray(record.permissions) &&
+        record.permissions.some(
+            (permission) =>
+                typeof permission === "string" && HOST_PRIVILEGED_PERMISSIONS.has(permission)
+        );
+    const isCore = record.origin === "core";
+
+    const executionModel =
+        typeof record.executionModel === "string" &&
+        VALID_EXECUTION_MODELS.has(record.executionModel)
+            ? record.executionModel
+            : isCore
+              ? "core_integrated"
+              : hasUiScript
+                ? "shared_frontend_context"
+                : hasWasm
+                  ? "wasm_sandbox"
+                  : "declarative_only";
+
+    const isolationLevel =
+        typeof record.isolationLevel === "string" &&
+        VALID_ISOLATION_LEVELS.has(record.isolationLevel)
+            ? record.isolationLevel
+            : executionModel === "core_integrated"
+              ? "none"
+              : executionModel === "declarative_only"
+                ? "data_model_only"
+                : executionModel === "wasm_sandbox"
+                  ? "wasm_sandbox"
+                  : "api_scoped_shared_context";
+
+    const codeAuditability =
+        typeof record.codeAuditability === "string" &&
+        VALID_CODE_AUDITABILITIES.has(record.codeAuditability)
+            ? record.codeAuditability
+            : hasUiScript && hasWasm
+              ? "mixed_script_and_opaque_wasm"
+              : hasWasm
+                ? "opaque_binary"
+                : hasUiScript
+                  ? "inspectable_script"
+                  : "declarative_data";
+
+    const trustRequirement =
+        typeof record.trustRequirement === "string" &&
+        VALID_TRUST_REQUIREMENTS.has(record.trustRequirement)
+            ? record.trustRequirement
+            : isCore
+              ? "built_in_trusted"
+              : hasUiScript || hasHostAccess
+                ? "explicit_user_trust"
+                : hasWasm
+                  ? "explicit_wasm_opt_in"
+                  : "minimal_data_only";
+
+    return { codeAuditability, executionModel, isolationLevel, trustRequirement };
 }
 
 /**

@@ -7,10 +7,11 @@
  */
 
 import { renderPluginsOverview } from "./plugins_view.js";
+import { resolvePluginTrustProfile } from "./plugins_view_card.js";
 
 /**
  * Creates the Settings Plugins actions controller with disposal guards and serialized host-permission updates.
- * @param {{ buildPluginSettingsTabMap: () => Map<string, string>, elements: Record<string, any>, formatError: (error: unknown) => string, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, setActiveSettingsTab: (tabId: string) => void, state: Record<string, any> }} context Action dependencies.
+ * @param {{ buildPluginSettingsTabMap: () => Map<string, string>, elements: Record<string, any>, formatError: (error: unknown) => string, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, setActiveSettingsTab: (tabId: string) => void, state: Record<string, any> }} context Action dependencies.
  * @returns {{ closeExternalPluginsWarning: () => void, handleSetPluginHostPermissions: (pluginId: string, permissions: Array<string>) => Promise<void>, handleToggleAllowExternalPlugins: (allowed: boolean) => Promise<void>, handleToggleExternalWasmApproval: (pluginId: string, approved: boolean) => Promise<void>, handleToggleGlobalWasm: (enabled: boolean) => Promise<void>, handleTogglePluginEnabled: (pluginId: string, enabled: boolean) => Promise<void>, openExternalPluginsWarning: () => void, refreshPluginsList: () => Promise<Array<PluginDescriptor>>, renderPlugins: () => void, syncExternalPluginsWarningPath: () => void }}
  */
 export function createSettingsPluginsActionsController(context) {
@@ -18,6 +19,7 @@ export function createSettingsPluginsActionsController(context) {
         buildPluginSettingsTabMap,
         elements,
         formatError,
+        onConfirmAction = null,
         onNotify,
         onPluginsChanged,
         setActiveSettingsTab,
@@ -127,6 +129,7 @@ export function createSettingsPluginsActionsController(context) {
     const actionDeps = {
         formatError,
         hostPermissionSequence,
+        onConfirmAction,
         onNotify,
         onPluginsChanged,
         refreshPluginsList,
@@ -291,13 +294,28 @@ async function runToggleAllowExternalPlugins(deps, allowed) {
  * @param {boolean} approved Desired approval flag.
  */
 async function runToggleExternalWasmApproval(deps, pluginId, approved) {
-    const { formatError, onNotify, onPluginsChanged, refreshPluginsList, state } = deps;
+    const { formatError, onConfirmAction, onNotify, onPluginsChanged, refreshPluginsList, state } =
+        deps;
     if (
         state.disposed ||
         !state.transport ||
         typeof state.transport.setPluginWasmApproval !== "function"
     ) {
         return;
+    }
+    if (approved && typeof onConfirmAction === "function") {
+        const plugin = findPluginById(state.plugins, pluginId);
+        const displayName = plugin?.name || pluginId;
+        const confirmed = await onConfirmAction({
+            body: `Approve compiled WebAssembly execution for ${displayName}? Its WASM module runs in an isolated sandbox with controlled host functions, but binary code cannot be audited as plain text. Approval is pinned to the current package SHA-256 hash.`,
+            cancelLabel: "Cancel",
+            confirmDanger: false,
+            confirmLabel: "Approve WASM",
+            title: `Approve WASM for ${displayName}?`,
+        });
+        if (!confirmed || state.disposed) {
+            return;
+        }
     }
     try {
         const updated = await state.transport.setPluginWasmApproval(pluginId, approved);
@@ -369,13 +387,34 @@ async function runToggleGlobalWasm(deps, enabled) {
  * @param {boolean} enabled Desired enabled flag.
  */
 async function runTogglePluginEnabled(deps, pluginId, enabled) {
-    const { formatError, onNotify, onPluginsChanged, refreshPluginsList, state } = deps;
+    const { formatError, onConfirmAction, onNotify, onPluginsChanged, refreshPluginsList, state } =
+        deps;
     if (
         state.disposed ||
         !state.transport ||
         typeof state.transport.setPluginEnabled !== "function"
     ) {
         return;
+    }
+    if (enabled && typeof onConfirmAction === "function") {
+        const plugin = findPluginById(state.plugins, pluginId);
+        const trustProfile = plugin ? resolvePluginTrustProfile(plugin) : null;
+        if (
+            plugin?.origin === "external" &&
+            trustProfile?.executionModel === "shared_frontend_context"
+        ) {
+            const displayName = plugin.name || pluginId;
+            const confirmed = await onConfirmAction({
+                body: `${displayName} is an external JavaScript UI plugin. It runs in the shared application UI context with API scoping (ScopedPluginTransport), not full technical JS isolation. Only enable plugins from sources you trust.`,
+                cancelLabel: "Cancel",
+                confirmDanger: true,
+                confirmLabel: "Enable plugin",
+                title: `Enable ${displayName}?`,
+            });
+            if (!confirmed || state.disposed) {
+                return;
+            }
+        }
     }
     try {
         const updated = await state.transport.setPluginEnabled(pluginId, Boolean(enabled));
@@ -402,4 +441,17 @@ async function runTogglePluginEnabled(deps, pluginId, enabled) {
             onNotify(formatError(error), "error");
         }
     }
+}
+
+/**
+ * Looks up one loaded plugin descriptor by `pluginId` from Settings state.
+ * @param {Array<PluginDescriptor> | undefined} plugins Loaded plugin descriptors.
+ * @param {string} pluginId Target plugin identifier.
+ * @returns {PluginDescriptor | null}
+ */
+function findPluginById(plugins, pluginId) {
+    if (!Array.isArray(plugins)) {
+        return null;
+    }
+    return plugins.find((entry) => entry?.id === pluginId) ?? null;
 }

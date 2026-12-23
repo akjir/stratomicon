@@ -1511,3 +1511,159 @@ test("disposeExternalLazyPluginRuntimes disposes external Web Components without
     coreHandle?.dispose();
     disposeAllLazyPluginRuntimes();
 });
+
+test("external warning dialog and per-plugin external JS UI enablement require explicit informed consent", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const warningBody = doc.getElementById("external-plugins-warning-modal").textContent;
+    assert.ok(
+        warningBody.includes("shared application UI context"),
+        "warning modal must honestly disclose shared frontend execution context"
+    );
+    assert.ok(
+        warningBody.includes("not technically isolated"),
+        "warning modal must state external JS UI plugins are not technically isolated"
+    );
+    assert.ok(
+        warningBody.includes("isolated WASM sandbox"),
+        "warning modal must distinguish isolated WASM sandbox from shared JS UI"
+    );
+
+    const globalObject = {
+        addEventListener() {},
+        innerHeight: 860,
+        innerWidth: 1344,
+        removeEventListener() {},
+    };
+    let extUiEnabled = false;
+    const toggleCalls = [];
+
+    const buildPlugins = () => [
+        {
+            active: extUiEnabled,
+            codeAuditability: "inspectable_script",
+            description: "External shared-context UI plugin.",
+            enabled: extUiEnabled,
+            executionModel: "shared_frontend_context",
+            fileHandlers: [],
+            id: "ext-shared-ui",
+            isolationLevel: "api_scoped_shared_context",
+            name: "External shared UI",
+            origin: "external",
+            permissions: ["config:read"],
+            required: false,
+            riskCategory: "shared_ui_context",
+            riskLabel: "High (Shared UI)",
+            riskLevel: "high",
+            status: extUiEnabled ? "active" : "disabled",
+            trustRequirement: "explicit_user_trust",
+            ui: { entry: "ui/ext.js", styles: null, tagName: null },
+            uiSlots: [{ id: "ext-settings", order: 50, region: "settings", title: "External UI" }],
+            version: "0.1.0",
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+    ];
+
+    const app = mountApp({
+        documentObject: doc,
+        globalObject,
+        async importPluginModule() {
+            return { activate() { return { dispose() {} }; } };
+        },
+        transport: {
+            kind: "tauri",
+            async getConfig() {
+                return {
+                    modules: {
+                        app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+                        global: { language: "en", theme: "dark" },
+                        plugins: { allow_external: true, wasm_enabled: true },
+                    },
+                    plugins: {},
+                };
+            },
+            async getRuntimeStatus() {
+                return {
+                    applicationName: "Stratomicon",
+                    coreVersion: "0.1.0",
+                    eventSeq: 1,
+                    externalPluginsPath: "/vault/test/.stratomicon/plugins",
+                    health: "ready",
+                    mode: "local_vault",
+                    vaultEpoch: 1,
+                    vaultPath: "/vault/test",
+                    vaultState: "open",
+                };
+            },
+            async listFileHandlers() {
+                return [];
+            },
+            async listPlugins() {
+                return buildPlugins();
+            },
+            async listVaults() {
+                return { activeVaultId: "vlt-1", activeVaultPath: "/vault/test", vaults: [] };
+            },
+            async openVault() {
+                return {
+                    documents: [],
+                    files: [],
+                    folders: [],
+                    stats: { blockCount: 0, brokenLinkCount: 0, documentCount: 0, linkCount: 0, templateCount: 0 },
+                    vaultPath: "/vault/test",
+                };
+            },
+            resolvePluginAssetUrl(pluginId, assetPath) {
+                return `mock-plugin://${pluginId}/${assetPath}`;
+            },
+            async setPluginEnabled(pluginId, enabled) {
+                toggleCalls.push({ enabled, pluginId });
+                extUiEnabled = Boolean(enabled);
+                return buildPlugins()[0];
+            },
+        },
+    });
+
+    try {
+        await app.ready;
+        await flushMicrotasks();
+
+        doc.getElementById("ribbon-settings-button").dispatchEvent({ type: "click" });
+        doc.getElementById("settings-tab-plugins").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+
+        const pluginsPane = doc.getElementById("plugins-list-container");
+        const toggle = pluginsPane
+            .querySelector('[data-plugin-id="ext-shared-ui"]')
+            .querySelector('[data-action="toggle-plugin-enabled"]');
+
+        // Clicking enable opens a confirmation dialog warning about shared UI context; canceling keeps it off.
+        toggle.dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const cancelOverlay = doc.body.querySelector(".shell-overlay-backdrop");
+        assert.ok(cancelOverlay, "enabling external JS UI plugin must open a confirmation dialog");
+        assert.ok(
+            cancelOverlay.textContent.includes("shared application UI context"),
+            "confirmation dialog must explain shared UI context"
+        );
+        assert.deepEqual(toggleCalls, [], "setPluginEnabled must wait for explicit confirmation");
+        cancelOverlay.querySelector('[data-shell-dialog-cancel="true"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.deepEqual(toggleCalls, [], "canceling must not enable the external JS UI plugin");
+
+        // Confirming enables the plugin.
+        pluginsPane
+            .querySelector('[data-plugin-id="ext-shared-ui"]')
+            .querySelector('[data-action="toggle-plugin-enabled"]')
+            .dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        const confirmOverlay = doc.body.querySelector(".shell-overlay-backdrop");
+        assert.ok(confirmOverlay);
+        confirmOverlay.querySelector('[data-shell-dialog-confirm="true"]').dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+        assert.deepEqual(toggleCalls, [{ enabled: true, pluginId: "ext-shared-ui" }]);
+    } finally {
+        app.dispose();
+    }
+});

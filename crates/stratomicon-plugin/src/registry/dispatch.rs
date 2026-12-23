@@ -49,7 +49,7 @@ pub(crate) fn describe_plugin(
     policy: &PluginTrustPolicy,
     entry: &RegisteredPlugin,
 ) -> PluginDescriptor {
-    let (risk_level, risk_category, risk_label) = security::classify_risk_metadata(&entry.manifest);
+    let profile = security::classify_trust_profile(&entry.manifest, entry.origin);
     let lifecycle = evaluate_plugin_lifecycle(policy, entry);
     let wasm_commands = entry
         .manifest
@@ -67,25 +67,29 @@ pub(crate) fn describe_plugin(
         active: lifecycle.active,
         approved_host_permissions,
         block_handlers: entry.manifest.block_handlers.clone(),
+        code_auditability: profile.code_auditability,
         config_sections: entry.manifest.config_sections.clone(),
         description: entry.manifest.description.clone(),
         enabled: lifecycle.enabled,
         entity_handlers: entry.manifest.entity_handlers.clone(),
+        execution_model: profile.execution_model,
         file_handlers: entry.manifest.file_handlers.clone(),
         host_permissions_declared,
         id: entry.manifest.id.clone(),
+        isolation_level: profile.isolation_level,
         name: entry.manifest.name.clone(),
         origin: entry.origin,
         package_format: entry.package_source.format(),
         package_sha256: entry.package_sha256.clone(),
         permissions: entry.manifest.permissions.clone(),
         required: entry.manifest.required,
-        risk_category: risk_category.to_owned(),
-        risk_label: risk_label.to_owned(),
-        risk_level,
+        risk_category: profile.risk_category.to_owned(),
+        risk_label: profile.risk_label.to_owned(),
+        risk_level: profile.risk_level,
         rulesets: entry.manifest.rulesets.clone(),
         status: lifecycle.status,
         sync: entry.manifest.sync,
+        trust_requirement: profile.trust_requirement,
         ui: entry.manifest.ui.clone(),
         ui_slots: entry.manifest.ui_slots.clone(),
         vault_seeds: entry.manifest.vault_seeds.clone(),

@@ -5,7 +5,7 @@
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec-1.0.0.md))
 **Entity Directive:** `plugin`
 
-This specification defines **Stratomicon Plugin (`STRAT-PLUGIN 0.4.0-draft`)**, building on `0.3.0` (`plugin_spec 0.3.0`) with **Host-Guest WASM ABI v2** (`WASM_ABI_VERSION = 2`) providing read-only streaming file host imports (`stratomicon_host::file_size` and `stratomicon_host::read_file_slice`), bounded LRU compiled-module caching and explicit cache eviction, zero-read `304 Not Modified` / HTTP `Range` (`206`/`416`) plugin asset delivery, removal of Base64 `"fileBytesBase64"` WASM payload injection, hash-pinned per-plugin desktop host-permission approvals (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`), `High (Host access)` and `High (WASM + host)` risk classifications, `vendor/` offline third-party asset governance, and built-in `context.ui` injection. It retains the `NOM Base 1.0.0` `plugin` manifest entity (`plugin.nom`), equal unpacked directory and `.nomp` ZIP package formats, `SemVer 2.0.0` discovery and precedence, canonical `stratomicon-plugin-sha256-v1` integrity hashing and Core whitelist verification, trust policy and hash-pinned external WASM approval, `STRAT-RULESET 0.5.0` schema delivery and active-plugin-only recompilation, `STRAT-CONFIG 0.9.0-draft` section tier declarations, seven-region App Shell slot integration, `.nom` entity/block Web Component handler dispatch, four-stage non-`.nom` file routing, and declarative/programmatic sync contracts.
+This specification defines **Stratomicon Plugin (`STRAT-PLUGIN 0.4.0-draft`)**, building on `0.3.0` (`plugin_spec 0.3.0`) with **Host-Guest WASM ABI v2** (`WASM_ABI_VERSION = 2`) providing read-only streaming file host imports (`stratomicon_host::file_size` and `stratomicon_host::read_file_slice`), bounded LRU compiled-module caching and explicit cache eviction, zero-read `304 Not Modified` / HTTP `Range` (`206`/`416`) plugin asset delivery, removal of Base64 `"fileBytesBase64"` WASM payload injection, hash-pinned per-plugin desktop host-permission approvals (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`), an explicit trust profile separating execution model (`executionModel`), technical runtime isolation (`isolationLevel`), code auditability (`codeAuditability`), and trust requirements (`trustRequirement`), updated `High (Shared UI)`, `High (Shared UI + WASM)`, `High (Host access)`, and `High (WASM + host)` risk classifications, `vendor/` offline third-party asset governance, and built-in `context.ui` injection. It retains the `NOM Base 1.0.0` `plugin` manifest entity (`plugin.nom`), equal unpacked directory and `.nomp` ZIP package formats, `SemVer 2.0.0` discovery and precedence, canonical `stratomicon-plugin-sha256-v1` integrity hashing and Core whitelist verification, trust policy and hash-pinned external WASM approval, `STRAT-RULESET 0.5.0` schema delivery and active-plugin-only recompilation, `STRAT-CONFIG 0.9.0-draft` section tier declarations, seven-region App Shell slot integration, `.nom` entity/block Web Component handler dispatch, four-stage non-`.nom` file routing, and declarative/programmatic sync contracts.
 
 Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, and canonical serialization are defined in [NOM Base 1.0.0](nom-base-spec-1.0.0.md). Declarative meta-schema compilation and read-only validation are defined in [STRAT-RULESET 0.5.0](strat-ruleset-spec-0.5.0.md). Three-tier configuration persistence and least-privilege mediation are defined in [STRAT-CONFIG 0.9.0-draft](strat-config-spec-0.9.0-draft.md). App Shell chrome, layout, and frontend sandbox mechanics are defined in [UI Framework 0.2.0-draft](strat-ui-framework-spec-0.2.0-draft.md). Future `crates/stratomicon-sync` WebDAV transport internals and extended host capabilities beyond UI Framework and WASM ABI v2 remain outside this specification.
 
@@ -26,7 +26,7 @@ Base lexical syntax, four-level structural framing, Base62 IDs, UTC timestamps, 
   - [3.3 Discovery, `SemVer 2.0.0` Precedence, and Origin Isolation (`STRAT-PLUGIN-009`)](#33-discovery-semver-200-precedence-and-origin-isolation-strat-plugin-009)
   - [3.4 Canonical SHA-256 Digest and Core Plugin Whitelist (`STRAT-PLUGIN-010`)](#34-canonical-sha-256-digest-and-core-plugin-whitelist-strat-plugin-010)
 - [4. Risk Model, Trust Policy, Lifecycle, and Capabilities](#4-risk-model-trust-policy-lifecycle-and-capabilities)
-  - [4.1 Automatic Risk Levels and WASM Dependency Modes (`STRAT-PLUGIN-011`)](#41-automatic-risk-levels-and-wasm-dependency-modes-strat-plugin-011)
+  - [4.1 Execution Model, Technical Isolation, Code Auditability, and Risk Levels (`STRAT-PLUGIN-011`)](#41-execution-model-technical-isolation-code-auditability-and-risk-levels-strat-plugin-011)
   - [4.2 Trust Policy, Hash-Pinned External WASM Approval, and Lifecycle Status (`STRAT-PLUGIN-012`)](#42-trust-policy-hash-pinned-external-wasm-approval-and-lifecycle-status-strat-plugin-012)
   - [4.3 Capability Permissions and Defense-in-Depth Enforcement (`STRAT-PLUGIN-013`)](#43-capability-permissions-and-defense-in-depth-enforcement-strat-plugin-013)
 - [5. Ecosystem Integration: Rulesets, Configuration, UI, Routing, Sync, and WASM](#5-ecosystem-integration-rulesets-configuration-ui-routing-sync-and-wasm)
@@ -353,15 +353,29 @@ Stratomicon computes one deterministic, format-independent SHA-256 digest in zer
 
 ## 4. Risk Model, Trust Policy, Lifecycle, and Capabilities
 
-### 4.1 Automatic Risk Levels and WASM Dependency Modes (`STRAT-PLUGIN-011`)
+### 4.1 Execution Model, Technical Isolation, Code Auditability, and Risk Levels (`STRAT-PLUGIN-011`)
 
-Every loaded plugin MUST classify automatically into one of three risk levels derived strictly from its manifest:
+Every loaded plugin MUST be classified deterministically from its verified provenance (`PluginOrigin`) and manifest declarations along four orthogonal dimensions (`PluginTrustProfile`, exposed on `PluginDescriptor` and camelCase `PluginDescriptorDto` as `executionModel`, `isolationLevel`, `codeAuditability`, and `trustRequirement`) so **code auditability** is never conflated with **technical runtime isolation**:
+
+| Plugin Category | `executionModel` (`PluginExecutionModel`) | `isolationLevel` (`PluginIsolationLevel`) | `codeAuditability` (`PluginCodeAuditability`) | `trustRequirement` (`PluginTrustRequirement`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Verified Core plugins** (`origin core`) | `core_integrated` (direct integration into the App Shell) | `none` (part of the application, SHA-256 whitelisted) | `declarative_data`, `inspectable_script`, `opaque_binary`, or `mixed_script_and_opaque_wasm` | `built_in_trusted` |
+| **Declarative-only external plugins** (no `ui`/`ui_slot`/`entity_handler`/`block_handler`, no `wasm`) | `declarative_only` (data, rulesets, schemas, templates only) | `data_model_only` (isolated by data model; no executable code) | `declarative_data` | `minimal_data_only` (or `explicit_user_trust` if desktop host permissions are declared) |
+| **External WASM-only plugins** (`wasm` present, no JS UI surface) | `wasm_sandbox` (controlled `wasmi` sandbox with host imports) | `wasm_sandbox` (high: linear-memory and fuel sandbox) | `opaque_binary` (compiled binary, not directly plain-text inspectable) | `explicit_wasm_opt_in` (plus host approval if desktop host permissions are declared) |
+| **External JS-UI plugins** (declares `ui`, `ui_slot`, `entity_handler`, or `block_handler`, with or without `wasm`) | `shared_frontend_context` (shared frontend ES-module realm + `ScopedPluginTransport`) | `api_scoped_shared_context` (low / not technically isolated: API scoping only, no hard JS sandbox) | `inspectable_script` (JS/CSS only) or `mixed_script_and_opaque_wasm` (JS/CSS + WASM) | `explicit_user_trust` (plus individual hash-pinned WASM opt-in when `wasm` is also declared) |
+| **Native extensions *(Future, unsupported)*** | Not supported in `STRAT-PLUGIN 0.4.0-draft` (native process code) | No process isolation | Opaque native binary | Separate explicit trust decision (currently rejected/unsupported) |
+
+Any external plugin declaring JavaScript UI code MUST report `executionModel = "shared_frontend_context"` and `isolationLevel = "api_scoped_shared_context"` regardless of whether it also declares a `wasm` block, because the shared frontend JS realm defines its weakest isolation boundary.
+
+In addition, every loaded plugin MUST classify automatically into one of three `RiskLevel` values derived from verified origin and manifest content:
 
 | `RiskLevel` | Category (`risk_category`) | UI Label (`risk_label`) | Condition |
 | :--- | :--- | :--- | :--- |
-| `Low` | `declarative_only` | `Low` | No `wasm`, no `ui`, zero `ui_slot`, zero `entity_handler`, zero `block_handler`, and zero host permissions (`system_fs:*`, `os:launch`). |
-| `Medium` | `inspectable_script` | `Medium` | Declares `ui` or at least one `ui_slot`, `entity_handler`, or `block_handler` block, without `wasm` or host permissions. |
-| `High` | `opaque_wasm` | `High (WASM)` | Declares a `wasm` block without host permissions (`system_fs:*`, `os:launch`). |
+| `Low` | `declarative_only` | `Low` | No `wasm`, no JS UI surface (`ui`, `ui_slot`, `entity_handler`, `block_handler`), and zero desktop host permissions (`system_fs:*`, `os:launch`). |
+| `Medium` | `inspectable_script` | `Medium` | Verified `origin core` plugin declaring a JS UI surface without `wasm` or desktop host permissions. |
+| `High` | `shared_ui_context` | `High (Shared UI)` | `origin external` plugin declaring a JS UI surface without `wasm` or desktop host permissions (executes in the shared frontend context without technical JS isolation). |
+| `High` | `shared_ui_and_opaque_wasm` | `High (Shared UI + WASM)` | `origin external` plugin declaring both a JS UI surface and a `wasm` block without desktop host permissions. |
+| `High` | `opaque_wasm` | `High (WASM)` | Declares a `wasm` block without desktop host permissions (for `origin core` plugins or WASM-only `origin external` plugins). |
 | `High` | `host_access` | `High (Host access)` | Declares at least one desktop host permission (`system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`) without a `wasm` block. |
 | `High` | `opaque_wasm_and_host_access` | `High (WASM + host)` | Declares both a `wasm` block and at least one desktop host permission (`system_fs:*`, `os:launch`). |
 
@@ -377,7 +391,7 @@ Every plugin declaring `wasm` MUST declare `wasm.mode`:
 Runtime plugin trust state persists strictly in `local_only` / `device_only` tiers of `STRAT-CONFIG 0.9.0-draft` under the `plugins` scope (never in sync-eligible `vault_shared`, `STRAT-CONFIG-007` / `STRAT-CONFIG-008`):
 
 1. **Global WASM Kill-Switch (`plugins.wasm_enabled`, `device_only`, default `true`):** Controls sandboxed WASM execution across all plugins (Core and External).
-2. **External Plugin Opt-In (`plugins.allow_external`, `local_only`, default `false`):** External plugins discovered under `<vault>/.stratomicon/plugins/` at vault startup remain listed in `PluginStatus::DisabledByExternalPolicy` (locked in Settings, blocked from asset serving, file dispatch, ruleset activation, config access, and WASM execution) until explicitly enabled (`set_allow_external_plugins(true)`). Enabling external plugins in the App Shell displays a security warning confirmation dialog (`role="alertdialog"`) and atomically re-scans `<vault>/.stratomicon/plugins/`.
+2. **External Plugin Opt-In (`plugins.allow_external`, `local_only`, default `false`):** External plugins discovered under `<vault>/.stratomicon/plugins/` at vault startup remain listed in `PluginStatus::DisabledByExternalPolicy` (locked in Settings, blocked from asset serving, file dispatch, ruleset activation, config access, and WASM execution) until explicitly enabled (`set_allow_external_plugins(true)`). Enabling external plugins in the App Shell displays a security warning confirmation dialog (`role="alertdialog"`) clearly distinguishing declarative-only plugins (no executable code), external JS UI plugins (running in the shared application UI context without full technical JS isolation), and external WASM plugins (running in an isolated WASM sandbox with individual hash-pinned approval), and atomically re-scans `<vault>/.stratomicon/plugins/`. Re-enabling a disabled external JS UI plugin in Settings also requires explicit user confirmation explaining the shared frontend context.
 3. **Per-Plugin Enablement (`plugins` -> `plugin <plugin_id> { enabled <bool> }`, `local_only`, default `true`):** Non-required Core plugins (such as `pdf`) and External plugins can be toggled off (`PluginStatus::Disabled`), immediately unloading UI modules, stylesheets, slots, file handlers, sync rules, rulesets, and returning `HTTP 403` on asset URLs. Mandatory Core plugins (`required true`) MUST reject disablement with `RequiredPluginCannotBeDisabled`.
 4. **Hash-Pinned External WASM Approval (`wasm_approved`, `wasm_sha256`, `wasm_approved_at`, `local_only`):**
    - `set_external_wasm_approval` applies strictly to `PluginOrigin::External` plugins and MUST reject `PluginOrigin::Core` plugins with `OriginMismatch`.
@@ -400,7 +414,7 @@ Runtime plugin trust state persists strictly in `local_only` / `device_only` tie
 
 ### 4.3 Capability Permissions and Defense-in-Depth Enforcement (`STRAT-PLUGIN-013`)
 
-Every manifest permission MUST be enforced both in the Rust backend (`stratomicon-plugin` / `CoreApi`) and in the frontend plugin sandbox (`frontend/plugin_sandbox.js` / `frontend/shell_plugins.js`):
+Every manifest permission MUST be enforced authoritatively in the Rust backend (`stratomicon-plugin` / `CoreApi`) and mirrored by the frontend API-scoping layer (`frontend/plugin_sandbox.js` / `frontend/shell_plugins.js`). Note that `ScopedPluginTransport` provides capability scoping and identity pinning inside the shared frontend JavaScript realm; it is NOT a hard technical JS security sandbox against malicious script code executing in the same realm (runtime realm isolation for external JS UI plugins is planned for a subsequent architecture phase):
 
 | Permission Token | Origin Scope | Backend Gate (`CoreApi` / `PluginRegistry`) | Frontend Sandbox Gate | Capability Granted |
 | :--- | :--- | :--- | :--- | :--- |
@@ -585,7 +599,7 @@ Layer 1 `plugin.nom` decoding errors preserve underlying [NOM Base Appendix A.1 
 | `STRAT-PLUGIN-008` | `.nomp` ZIP Container Subset and Security Bounds | [Section 3.2](#32-nomp-zip-container-subset-and-security-bounds-strat-plugin-008) |
 | `STRAT-PLUGIN-009` | Discovery, `SemVer 2.0.0` Precedence, and Origin Isolation | [Section 3.3](#33-discovery-semver-200-precedence-and-origin-isolation-strat-plugin-009) |
 | `STRAT-PLUGIN-010` | Canonical SHA-256 Digest and Core Plugin Whitelist | [Section 3.4](#34-canonical-sha-256-digest-and-core-plugin-whitelist-strat-plugin-010) |
-| `STRAT-PLUGIN-011` | Automatic Risk Levels and WASM Dependency Modes | [Section 4.1](#41-automatic-risk-levels-and-wasm-dependency-modes-strat-plugin-011) |
+| `STRAT-PLUGIN-011` | Execution Model, Technical Isolation, Code Auditability, and Risk Levels | [Section 4.1](#41-execution-model-technical-isolation-code-auditability-and-risk-levels-strat-plugin-011) |
 | `STRAT-PLUGIN-012` | Trust Policy, Hash-Pinned External WASM Approval, and Lifecycle Status | [Section 4.2](#42-trust-policy-hash-pinned-external-wasm-approval-and-lifecycle-status-strat-plugin-012) |
 | `STRAT-PLUGIN-013` | Capability Permissions and Defense-in-Depth Enforcement | [Section 4.3](#43-capability-permissions-and-defense-in-depth-enforcement-strat-plugin-013) |
 | `STRAT-PLUGIN-014` | `STRAT-RULESET 0.5.0` Delivery and Active-Plugin-Only Recompilation | [Section 5.1](#51-strat-ruleset-050-delivery-and-active-plugin-only-recompilation-strat-plugin-014) |

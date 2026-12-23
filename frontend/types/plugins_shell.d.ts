@@ -76,18 +76,49 @@ interface VaultSeedSpec {
     target: string;
 }
 
+/** Source code auditability classification separate from technical isolation (`STRAT-PLUGIN 0.4.0-draft`). */
+type PluginCodeAuditability =
+    | "declarative_data"
+    | "inspectable_script"
+    | "mixed_script_and_opaque_wasm"
+    | "opaque_binary";
+
+/** Runtime execution model classification (`STRAT-PLUGIN 0.4.0-draft`). */
+type PluginExecutionModel =
+    | "core_integrated"
+    | "declarative_only"
+    | "shared_frontend_context"
+    | "wasm_sandbox";
+
+/** Technical runtime isolation boundary actually enforced (`STRAT-PLUGIN 0.4.0-draft`). */
+type PluginIsolationLevel =
+    | "api_scoped_shared_context"
+    | "data_model_only"
+    | "none"
+    | "wasm_sandbox";
+
+/** Trust and explicit-consent requirement derived from origin and execution model (`STRAT-PLUGIN 0.4.0-draft`). */
+type PluginTrustRequirement =
+    | "built_in_trusted"
+    | "explicit_user_trust"
+    | "explicit_wasm_opt_in"
+    | "minimal_data_only";
+
 /** Loaded plugin metadata and lifecycle status DTO. */
 interface PluginDescriptor {
     active: boolean;
     approvedHostPermissions?: string[];
     blockHandlers?: BlockHandlerSpec[];
+    codeAuditability?: PluginCodeAuditability | string;
     configSections?: ConfigSectionSpec[];
     description?: string;
     enabled: boolean;
     entityHandlers?: EntityHandlerSpec[];
+    executionModel?: PluginExecutionModel | string;
     fileHandlers?: FileHandlerSpec[];
     hostPermissionsDeclared?: boolean;
     id: string;
+    isolationLevel?: PluginIsolationLevel | string;
     name: string;
     origin: string;
     packageFormat?: string;
@@ -100,6 +131,7 @@ interface PluginDescriptor {
     rulesets?: RulesetDeclSpec[];
     status: string;
     sync?: SyncRuleSpec | null;
+    trustRequirement?: PluginTrustRequirement | string;
     ui?: UiSpec | null;
     uiSlots: UiSlotSpec[];
     vaultSeeds?: VaultSeedSpec[];

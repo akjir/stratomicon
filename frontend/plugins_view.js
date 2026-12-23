@@ -7,12 +7,16 @@
  */
 
 import {
+    CODE_AUDITABILITY_LABELS,
+    EXECUTION_MODEL_LABELS,
+    ISOLATION_LEVEL_LABELS,
     STATUS_LABELS,
     WASM_MODE_LABELS,
     buildPluginRowCard,
     buildToggleSwitch,
     collectHandlerExtensions,
     formatWasmMode,
+    resolvePluginTrustProfile,
 } from "./plugins_view_card.js";
 import { createShellIcon } from "./shell_icons.js";
 
@@ -214,6 +218,7 @@ function matchesPluginSearch(plugin, normalizedQuery) {
     if (normalizedQuery.length === 0) {
         return true;
     }
+    const trustProfile = resolvePluginTrustProfile(plugin);
     const haystack = [
         plugin.name,
         plugin.id,
@@ -221,6 +226,10 @@ function matchesPluginSearch(plugin, normalizedQuery) {
         plugin.origin,
         STATUS_LABELS.get(plugin.status) ?? plugin.status,
         WASM_MODE_LABELS.get(formatWasmMode(plugin)) ?? "",
+        EXECUTION_MODEL_LABELS.get(trustProfile.executionModel) ?? trustProfile.executionModel,
+        ISOLATION_LEVEL_LABELS.get(trustProfile.isolationLevel) ?? trustProfile.isolationLevel,
+        CODE_AUDITABILITY_LABELS.get(trustProfile.codeAuditability) ??
+            trustProfile.codeAuditability,
         ...collectHandlerExtensions(plugin.fileHandlers),
     ]
         .filter((part) => typeof part === "string" && part.length > 0)
@@ -241,7 +250,8 @@ function renderPolicyRows(documentObject, policyList, policyState) {
         buildPolicyToggleRow(documentObject, {
             action: "toggle-allow-external",
             checked: policyState.allowExternalPlugins,
-            description: "Load plugins installed inside the active vault.",
+            description:
+                "Load plugins installed inside the active vault. External JS UI plugins run in the shared UI context without full technical isolation; WASM modules still require individual approval.",
             onToggle: () => {
                 if (typeof policyState.onToggleAllowExternal === "function") {
                     policyState.onToggleAllowExternal(!policyState.allowExternalPlugins);

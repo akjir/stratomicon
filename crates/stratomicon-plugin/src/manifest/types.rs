@@ -238,6 +238,16 @@ impl PluginManifest {
         self.permissions.contains(&permission)
     }
 
+    /// Returns true when the manifest declares any frontend JavaScript UI surface
+    /// (`ui`, `ui_slot`, `entity_handler`, or `block_handler`).
+    #[must_use]
+    pub fn has_ui_script(&self) -> bool {
+        self.ui.is_some()
+            || !self.ui_slots.is_empty()
+            || !self.entity_handlers.is_empty()
+            || !self.block_handlers.is_empty()
+    }
+
     /// Returns all desktop host-privileged permissions declared by this manifest in sorted order.
     #[must_use]
     pub fn host_privileged_permissions(&self) -> Vec<PluginPermission> {

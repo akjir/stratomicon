@@ -51,8 +51,10 @@ pub use crate::routing::classifier::{
 pub use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 pub use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
 pub use crate::security::{
-    classify_risk, classify_risk_metadata, PluginLifecycleState, PluginStatus, PluginTrustPolicy,
-    RiskLevel, WasmAccessState, WasmSandboxLimits, DEFAULT_WASM_MAX_FILE_READ_BYTES,
+    classify_risk, classify_risk_metadata, classify_trust_profile, PluginCodeAuditability,
+    PluginExecutionModel, PluginIsolationLevel, PluginLifecycleState, PluginStatus,
+    PluginTrustPolicy, PluginTrustProfile, PluginTrustRequirement, RiskLevel, WasmAccessState,
+    WasmSandboxLimits, DEFAULT_WASM_MAX_FILE_READ_BYTES,
 };
 pub use crate::sync_contract::{
     ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, ResolvedSyncRules,

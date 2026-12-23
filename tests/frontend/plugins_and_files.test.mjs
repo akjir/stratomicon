@@ -1363,3 +1363,186 @@ test("plugins view and file handling view preserve search input node, focus, and
         [".pdf", ".pdfa"]
     );
 });
+
+test("plugins overview separates auditability from technical isolation and labels external JS UI plugins honestly", () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+
+    const plugins = [
+        {
+            active: true,
+            codeAuditability: "inspectable_script",
+            description: "Built-in core workspace",
+            enabled: true,
+            executionModel: "core_integrated",
+            id: "app-base",
+            isolationLevel: "none",
+            name: "Base workspace",
+            origin: "core",
+            permissions: ["config:read"],
+            required: true,
+            riskCategory: "inspectable_script",
+            riskLabel: "Medium",
+            riskLevel: "medium",
+            status: "active",
+            trustRequirement: "built_in_trusted",
+            ui: { entry: "ui/app-base.js", styles: null, tagName: null },
+            uiSlots: [{ id: "workspace", region: "viewport", title: "Workspace" }],
+            version: "0.1.0",
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+        {
+            active: true,
+            codeAuditability: "declarative_data",
+            description: "Declarative schema pack",
+            enabled: true,
+            executionModel: "declarative_only",
+            id: "ext-schema",
+            isolationLevel: "data_model_only",
+            name: "Declarative schema",
+            origin: "external",
+            permissions: [],
+            required: false,
+            riskCategory: "declarative_only",
+            riskLabel: "Low",
+            riskLevel: "low",
+            rulesets: [{ path: "rulesets/schema.nom" }],
+            status: "active",
+            trustRequirement: "minimal_data_only",
+            ui: null,
+            uiSlots: [],
+            version: "0.1.0",
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+        {
+            active: true,
+            codeAuditability: "inspectable_script",
+            description: "External JavaScript UI view",
+            enabled: true,
+            executionModel: "shared_frontend_context",
+            id: "ext-js-ui",
+            isolationLevel: "api_scoped_shared_context",
+            name: "External JS UI",
+            origin: "external",
+            permissions: ["config:read"],
+            required: false,
+            riskCategory: "shared_ui_context",
+            riskLabel: "High (Shared UI)",
+            riskLevel: "high",
+            status: "active",
+            trustRequirement: "explicit_user_trust",
+            ui: { entry: "ui/view.js", styles: null, tagName: null },
+            uiSlots: [{ id: "panel", region: "right_panel", title: "Panel" }],
+            version: "0.1.0",
+            wasmDeclared: false,
+            wasmEnabled: false,
+            wasmMode: "none",
+        },
+        {
+            active: false,
+            codeAuditability: "opaque_binary",
+            description: "External WASM processor",
+            enabled: true,
+            executionModel: "wasm_sandbox",
+            id: "ext-wasm",
+            isolationLevel: "wasm_sandbox",
+            name: "External WASM",
+            origin: "external",
+            permissions: ["wasm:execute"],
+            required: false,
+            riskCategory: "opaque_wasm",
+            riskLabel: "High (WASM)",
+            riskLevel: "high",
+            status: "pending_wasm_approval",
+            trustRequirement: "explicit_wasm_opt_in",
+            ui: null,
+            uiSlots: [],
+            version: "0.1.0",
+            wasmApproved: false,
+            wasmDeclared: true,
+            wasmEnabled: false,
+            wasmMode: "required",
+        },
+        {
+            active: true,
+            codeAuditability: "mixed_script_and_opaque_wasm",
+            description: "External UI plus WASM",
+            enabled: true,
+            executionModel: "shared_frontend_context",
+            id: "ext-ui-wasm",
+            isolationLevel: "api_scoped_shared_context",
+            name: "External UI + WASM",
+            origin: "external",
+            permissions: ["wasm:execute"],
+            required: false,
+            riskCategory: "shared_ui_and_opaque_wasm",
+            riskLabel: "High (Shared UI + WASM)",
+            riskLevel: "high",
+            status: "pending_wasm_approval",
+            trustRequirement: "explicit_user_trust",
+            ui: { entry: "ui/hybrid.js", styles: null, tagName: null },
+            uiSlots: [],
+            version: "0.1.0",
+            wasmApproved: false,
+            wasmDeclared: true,
+            wasmEnabled: false,
+            wasmMode: "optional",
+        },
+    ];
+
+    renderPluginsOverview(container, plugins, {
+        allowExternalPlugins: true,
+        expandedPluginIds: new Set(plugins.map((entry) => entry.id)),
+        globalWasmEnabled: true,
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+    });
+
+    const jsUiCard = container.querySelector('[data-plugin-id="ext-js-ui"]');
+    assert.ok(jsUiCard.querySelector('[data-role="isolation-hint"]'), "external JS UI summary must flag shared UI context");
+    assert.ok(jsUiCard.textContent.includes("Shared UI (not isolated)"));
+    assert.ok(jsUiCard.textContent.includes("High (Shared UI)"));
+    assert.ok(jsUiCard.textContent.includes("Shared frontend context"));
+    assert.ok(jsUiCard.textContent.includes("Low (Shared UI context, not isolated)"));
+    assert.ok(jsUiCard.textContent.includes("Plain-text script"));
+    const jsUiNotice = jsUiCard.querySelector('[data-role="plugin-trust-notice"]');
+    assert.ok(jsUiNotice.textContent.includes("shared application UI context"));
+    assert.ok(jsUiNotice.textContent.includes("not technically isolated"));
+    assert.equal(
+        jsUiNotice.textContent.toLowerCase().includes("fully isolated"),
+        false,
+        "external JS UI notice must never promise full technical isolation"
+    );
+    assert.equal(
+        jsUiCard.querySelector('[data-role="isolation-badge"]').textContent,
+        "Isolation: Shared UI (not isolated)"
+    );
+
+    const wasmCard = container.querySelector('[data-plugin-id="ext-wasm"]');
+    assert.equal(wasmCard.querySelector('[data-role="isolation-hint"]'), null);
+    assert.ok(wasmCard.textContent.includes("High (WASM sandbox)"));
+    assert.ok(wasmCard.textContent.includes("Opaque WASM binary"));
+    assert.ok(wasmCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("isolated WASM sandbox"));
+
+    const declCard = container.querySelector('[data-plugin-id="ext-schema"]');
+    assert.equal(declCard.querySelector('[data-role="isolation-hint"]'), null);
+    assert.ok(declCard.textContent.includes("Declarative only"));
+    assert.ok(declCard.textContent.includes("Data model (No executable code)"));
+    assert.ok(declCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("No executable script or binary code runs"));
+
+    const hybridCard = container.querySelector('[data-plugin-id="ext-ui-wasm"]');
+    assert.ok(hybridCard.querySelector('[data-role="isolation-hint"]'), "hybrid JS UI + WASM must still flag shared UI context");
+    assert.ok(hybridCard.textContent.includes("High (Shared UI + WASM)"));
+    assert.ok(hybridCard.textContent.includes("Plain-text UI + opaque WASM"));
+    assert.ok(hybridCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("not technically isolated"));
+    assert.ok(hybridCard.querySelector('[data-role="plugin-trust-notice"]').textContent.includes("isolated WASM sandbox"));
+
+    const coreCard = container.querySelector('[data-plugin-id="app-base"]');
+    assert.equal(coreCard.querySelector('[data-role="isolation-hint"]'), null);
+    assert.ok(coreCard.textContent.includes("Core integrated"));
+    assert.ok(coreCard.textContent.includes("None (Built-in core)"));
+});

@@ -25,6 +25,20 @@ Every Stratomicon plugin belongs to exactly one of three tiers:
 
 Optional Core plugins (`pdf`, `mermaid`, and future first-party integrations) MUST NOT add domain entities or blocks to `STRAT-DOC` or `plugins/core/app-base/`.
 
+### 1.1 Separation of Code Auditability and Technical Runtime Isolation
+
+Ownership tiers (`Core` vs `External`) are complemented by an orthogonal trust profile (`PluginTrustProfile`) separating **execution model**, **technical runtime isolation**, **code auditability**, and **trust requirements**:
+
+| Plugin Category | Execution Model | Technical Isolation | Code Auditability | Trust Requirement |
+| :--- | :--- | :--- | :--- | :--- |
+| **Verified Core** | `core_integrated` | `none` (part of application, SHA-256 whitelisted) | Plain-text JS/CSS and/or compiled WASM | `built_in_trusted` |
+| **Declarative external** | `declarative_only` | `data_model_only` (no executable code) | `declarative_data` | `minimal_data_only` |
+| **External WASM-only** | `wasm_sandbox` | `wasm_sandbox` (high: memory + fuel sandbox) | `opaque_binary` | `explicit_wasm_opt_in` |
+| **External JS-UI (with or without WASM)** | `shared_frontend_context` | `api_scoped_shared_context` (low / not isolated; `ScopedPluginTransport` is an API boundary, not a hard JS sandbox) | `inspectable_script` or `mixed_script_and_opaque_wasm` | `explicit_user_trust` |
+| **Native extensions *(Future, unsupported)*** | Native process code | None (no process isolation) | Opaque native binary | Separate explicit trust decision (not supported) |
+
+Until external JS UI plugins execute inside a dedicated isolated runtime context with a message-passing bridge, UI labels, warnings, and documentation MUST state honestly that external JS UI scripts run in the shared frontend execution context rather than claiming full technical sandboxing.
+
 ### 2. Directive Naming Blueprint (`<plugin_id>_<noun>`)
 
 All Optional Core plugins and External plugins defining `.nom` entities or Top-Level Blocks MUST name directives using `<plugin_id>_<noun>` (for example `mermaid_diagram`, `acme_card`):

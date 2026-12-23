@@ -578,9 +578,9 @@
                     External plugins come from third-party or unverified sources outside Stratomicon Core and are not checked against the built-in Core SHA-256 whitelist.
                 </p>
                 <ul class="confirm-modal-list">
-                    <li>External plugin UI scripts run inside the application interface and can access vault notes and exposed plugin APIs within their permissions.</li>
-                    <li>Untrusted or faulty external plugins can expose private data, corrupt notes, or affect application stability.</li>
-                    <li>WebAssembly (WASM) modules still require individual approval before running.</li>
+                    <li><strong>Declarative-only plugins:</strong> Contain only schemas, rulesets, or metadata with no executable code.</li>
+                    <li><strong>External JavaScript UI plugins:</strong> Currently run in the shared application UI context (API-scoped via ScopedPluginTransport, not technically isolated from the application interface). Untrusted UI scripts can access the shared DOM and frontend runtime, expose private data, corrupt notes, or affect stability.</li>
+                    <li><strong>External WebAssembly (WASM) plugins:</strong> Run inside an isolated WASM sandbox with controlled host functions, but compiled binaries are not plain-text inspectable and still require individual hash-pinned approval.</li>
                 </ul>
                 <div class="external-warning-path-box">
                     <span class="external-warning-path-label">External plugins folder</span>

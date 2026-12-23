@@ -17,7 +17,10 @@ use crate::manifest::types::{
     PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec, WasmMode,
 };
 use crate::package::directory::{PluginPackageFormat, PluginPackageSource};
-use crate::security::{PluginStatus, RiskLevel, WasmSandboxLimits};
+use crate::security::{
+    PluginCodeAuditability, PluginExecutionModel, PluginIsolationLevel, PluginStatus,
+    PluginTrustRequirement, RiskLevel, WasmSandboxLimits,
+};
 use crate::sync_contract::SyncRuleSpec;
 use crate::wasm_runtime::{WasmEngine, WasmFileInput, WasmModuleCacheKey};
 
@@ -63,6 +66,8 @@ pub struct PluginDescriptor {
     pub approved_host_permissions: Vec<PluginPermission>,
     /// Declared `.nom` Top-Level Block Web Component handlers.
     pub block_handlers: Vec<BlockHandlerSpec>,
+    /// Source code auditability classification (intentionally separate from runtime isolation).
+    pub code_auditability: PluginCodeAuditability,
     /// Declared `STRAT-CONFIG 0.8.0` configuration section and tier policy overrides.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Human-readable description from `plugin.nom`.
@@ -71,12 +76,16 @@ pub struct PluginDescriptor {
     pub enabled: bool,
     /// Declared `.nom` root Entity Web Component handlers.
     pub entity_handlers: Vec<EntityHandlerSpec>,
+    /// Execution model describing how this plugin runs inside the host runtime.
+    pub execution_model: PluginExecutionModel,
     /// Declared file handlers.
     pub file_handlers: Vec<FileHandlerSpec>,
     /// Desktop host-privileged permissions declared by `plugin.nom` (`system_fs:*`, `os:launch`).
     pub host_permissions_declared: Vec<PluginPermission>,
     /// Stable lowercase plugin identifier.
     pub id: String,
+    /// Technical runtime isolation boundary actually enforced for this plugin.
+    pub isolation_level: PluginIsolationLevel,
     /// Display name from `plugin.nom`.
     pub name: String,
     /// Effective provenance (`core` or `external`).
@@ -101,6 +110,8 @@ pub struct PluginDescriptor {
     pub status: PluginStatus,
     /// Optional declarative sync rules.
     pub sync: Option<SyncRuleSpec>,
+    /// User trust and explicit-consent requirement derived from origin and execution model.
+    pub trust_requirement: PluginTrustRequirement,
     /// Optional vanilla Web Component UI metadata.
     pub ui: Option<UiSpec>,
     /// Declared App Shell UI slot contributions.

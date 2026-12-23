@@ -248,6 +248,88 @@ fn set_plugin_host_permissions_enforces_exact_request_bound_before_locking() {
     ));
 }
 
+#[test]
+fn plugin_descriptor_dto_serializes_execution_isolation_auditability_and_trust_fields() {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "stratomicon-protocol-trust-dto-{}-{serial}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let vault_dir = root.join("vault");
+    let ext_plugins = vault_dir.join(".stratomicon").join("plugins");
+
+    let decl_dir = ext_plugins.join("decl-only");
+    fs::create_dir_all(&decl_dir).expect("create decl dir");
+    fs::write(
+        decl_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 8dEcLdTo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id decl-only\n    name \"Declarative\"\n    version 0.1.0\n    origin external\n}\n",
+    )
+    .expect("write decl manifest");
+
+    let ui_dir = ext_plugins.join("ext-ui");
+    fs::create_dir_all(ui_dir.join("ui")).expect("create ui dir");
+    fs::write(
+        ui_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 8eXtUiDt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-ui\n    name \"External UI\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/entry.js\"\n    }\n}\n",
+    )
+    .expect("write ui manifest");
+    fs::write(
+        ui_dir.join("ui").join("entry.js"),
+        "export function activate() {}\n",
+    )
+    .expect("write ui script");
+
+    let wasm_dir = ext_plugins.join("ext-wasm");
+    fs::create_dir_all(&wasm_dir).expect("create wasm dir");
+    fs::write(
+        wasm_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 8eXtWaSm01 2026-12-06T00:00:00Z {\n    plugin_spec 0.3.0\n    id ext-wasm\n    name \"External WASM\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"mod.wasm\"\n        mode optional\n    }\n}\n",
+    )
+    .expect("write wasm manifest");
+    fs::write(wasm_dir.join("mod.wasm"), b"\0asm\x01\0\0\0").expect("write wasm bytes");
+
+    let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Api);
+    let _ = bridge
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+
+    let dtos = bridge.list_plugins().expect("list plugins");
+    let find_json = |id: &str| {
+        let dto = dtos
+            .iter()
+            .find(|entry| entry.id == id)
+            .expect("missing plugin dto");
+        serde_json::to_value(dto).expect("serialize PluginDescriptorDto")
+    };
+
+    let decl_json = find_json("decl-only");
+    assert_eq!(decl_json["executionModel"], "declarative_only");
+    assert_eq!(decl_json["isolationLevel"], "data_model_only");
+    assert_eq!(decl_json["codeAuditability"], "declarative_data");
+    assert_eq!(decl_json["trustRequirement"], "minimal_data_only");
+    assert_eq!(decl_json["riskLevel"], "low");
+
+    let ui_json = find_json("ext-ui");
+    assert_eq!(ui_json["executionModel"], "shared_frontend_context");
+    assert_eq!(ui_json["isolationLevel"], "api_scoped_shared_context");
+    assert_eq!(ui_json["codeAuditability"], "inspectable_script");
+    assert_eq!(ui_json["trustRequirement"], "explicit_user_trust");
+    assert_eq!(ui_json["riskLevel"], "high");
+    assert_eq!(ui_json["riskLabel"], "High (Shared UI)");
+
+    let wasm_json = find_json("ext-wasm");
+    assert_eq!(wasm_json["executionModel"], "wasm_sandbox");
+    assert_eq!(wasm_json["isolationLevel"], "wasm_sandbox");
+    assert_eq!(wasm_json["codeAuditability"], "opaque_binary");
+    assert_eq!(wasm_json["trustRequirement"], "explicit_wasm_opt_in");
+    assert_eq!(wasm_json["riskLevel"], "high");
+    assert_eq!(wasm_json["riskLabel"], "High (WASM)");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn sample_entity_and_log_events(stats: IndexStats) -> Vec<CoreEvent> {
     vec![
         CoreEvent::ConfigChanged {

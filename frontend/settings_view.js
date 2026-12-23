@@ -21,7 +21,7 @@ const SETTINGS_TAB_TITLES = new Map([
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void> }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void> }} options Controller dependencies.
  * @returns {ShellSettingsController}
  */
 export function createShellSettingsController(options) {
@@ -29,6 +29,8 @@ export function createShellSettingsController(options) {
         addListener,
         documentObject,
         elements,
+        isOverlayModalOpen = null,
+        onConfirmAction = null,
         onFileHandlersChanged,
         onNotify,
         onPluginsChanged,
@@ -118,6 +120,7 @@ export function createShellSettingsController(options) {
         buildPluginSettingsTabMap: () => buildPluginSettingsTabMap(state.pluginSections),
         elements,
         formatError: formatSettingsError,
+        onConfirmAction,
         onNotify,
         onPluginsChanged,
         setActiveSettingsTab,
@@ -186,6 +189,7 @@ export function createShellSettingsController(options) {
         closeSettings,
         documentObject,
         elements,
+        isOverlayModalOpen,
         onResetWorkspaceState,
         onRestoreWorkspaceStateChange,
         onThemeChange,
@@ -330,6 +334,7 @@ function bindSettingsModalListeners(context) {
         closeSettings,
         documentObject,
         elements,
+        isOverlayModalOpen,
         onResetWorkspaceState,
         onRestoreWorkspaceStateChange,
         onThemeChange,
@@ -402,6 +407,9 @@ function bindSettingsModalListeners(context) {
     });
     bindListener(documentObject, "keydown", (event) => {
         if (event.key !== "Escape") {
+            return;
+        }
+        if (typeof isOverlayModalOpen === "function" && isOverlayModalOpen()) {
             return;
         }
         if (elements.externalPluginsWarningModal && !elements.externalPluginsWarningModal.hidden) {
