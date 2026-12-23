@@ -229,6 +229,17 @@ pub trait SyncRemote: Send + Sync {
     /// Returns [`RemoteError::PreconditionFailed`] when the remote `ETag` differs or the object is
     /// absent, or another [`RemoteError`] on path, offline, or I/O failure.
     fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError>;
+
+    /// Returns an optional monotonic remote sync generation counter when the remote backend exposes
+    /// one (used alongside per-file `ETag` history and timestamp monotonicity to detect server
+    /// backup rollbacks). Returns `Ok(None)` by default for stateless transports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError`] if the device is offline or the backend query fails.
+    fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+        Ok(None)
+    }
 }
 
 /// Validates and normalizes a vault-relative remote object path, rejecting traversal, NUL,

@@ -14,12 +14,15 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use stratomicon_core::{
-    ConfigScope, CoreApi, CoreError, CoreEvent, CoreEventEnvelope, CorePluginWhitelist, IndexStats,
-    LogLevel, LogSubsystem, MutationSource, PluginError, RuntimeMode, VaultFileChangeKind,
+    ConfigScope, ConflictKind, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
+    CorePluginWhitelist, DeletionResolution, IndexStats, LogLevel, LogSubsystem, MutationSource,
+    NomUtcTimestamp, PluginError, RuntimeMode, SyncConflictBuilder, SyncConflictReport,
+    SyncCycleSummary, SyncStatusSnapshot, VaultFileChangeKind,
 };
 use stratomicon_protocol::{
-    build_server_status, ActiveSchemaDto, ConfigScopeDto, CoreBridge, CoreBridgeError,
-    CoreEventDto, CoreEventEnvelopeDto, ErrorEnvelopeDto, LogSnapshotDto, RuntimeStatusDto,
+    build_server_status, ActiveSchemaDto, ConfigScopeDto, ConflictKindDto, CoreBridge,
+    CoreBridgeError, CoreEventDto, CoreEventEnvelopeDto, DeletionResolutionDto, ErrorEnvelopeDto,
+    LogSnapshotDto, RuntimeStatusDto, SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto,
     WorkspaceStateBatchUpdateDto, WorkspaceStatePayloadDto,
 };
 
@@ -722,4 +725,127 @@ fn core_bridge_stamps_mutation_source_for_workspace_state_mutations() {
     assert_eq!(take_recorded_sources(&sink), vec![MutationSource::Ui]);
 
     let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn sync_conflict_report_status_summary_and_event_dtos_serialize_camel_case_contracts() {
+    let detected_at = NomUtcTimestamp::parse_strict("2026-06-01T12:30:00Z").expect("valid utc");
+    let report = SyncConflictReport::build(SyncConflictBuilder {
+        base_bytes: Some(b"base content"),
+        block_ids: vec!["blk2".to_owned(), "blk1".to_owned()],
+        conflict_copy_path: None,
+        detected_at,
+        detail: "Block was edited locally and deleted remotely.",
+        entity_id: Some("1aBcDeFgHi".to_owned()),
+        handler_id: "nom-sync-1.0.0",
+        kind: ConflictKind::DeletionConflict,
+        local_bytes: Some(b"local content"),
+        local_path: Some("Notes/Plan.nom".to_owned()),
+        relative_path: "Notes/Plan.nom",
+        remote_bytes: Some(b"remote content"),
+        remote_etag: Some("etag-42".to_owned()),
+        remote_path: Some("Notes/Plan.nom".to_owned()),
+    });
+
+    let report_dto = SyncConflictReportDto::from(report.clone());
+    let report_json = serde_json::to_value(&report_dto).expect("serialize conflict report dto");
+    assert_eq!(report_json["conflictId"], report.conflict_id);
+    assert_eq!(report_json["kind"], "deletion_conflict");
+    assert_eq!(report_json["relativePath"], "Notes/Plan.nom");
+    assert_eq!(report_json["entityId"], "1aBcDeFgHi");
+    assert_eq!(report_json["blockIds"], json!(["blk1", "blk2"]));
+    assert_eq!(report_json["detectedAt"], "2026-06-01T12:30:00Z");
+    assert_eq!(report_json["handlerId"], "nom-sync-1.0.0");
+    assert_eq!(report_json["remoteEtag"], "etag-42");
+    assert_eq!(report_json["localExcerpt"], "local content");
+    assert_eq!(report_json["remoteExcerpt"], "remote content");
+    assert_eq!(report_json["baseExcerpt"], "base content");
+    assert!(report_json["localRevision"]
+        .as_str()
+        .is_some_and(|rev| rev.starts_with("sha256:")));
+
+    let roundtripped: SyncConflictReportDto =
+        serde_json::from_value(report_json).expect("deserialize conflict report dto");
+    assert_eq!(roundtripped, report_dto);
+
+    // Exhaustive ConflictKind roundtrip.
+    for kind in [
+        ConflictKind::BinaryConflict,
+        ConflictKind::BlockContentConflict,
+        ConflictKind::CorruptRemoteFile,
+        ConflictKind::DeletionConflict,
+        ConflictKind::DuplicateEntityId,
+        ConflictKind::EntityMismatch,
+        ConflictKind::ExpiredTombstone,
+        ConflictKind::FileEditDeleteConflict,
+        ConflictKind::PathConflict,
+        ConflictKind::PluginConflict,
+        ConflictKind::SyncGenerationRollback,
+    ] {
+        let dto = ConflictKindDto::from(kind);
+        assert_eq!(ConflictKind::from(dto), kind);
+        assert_eq!(serde_json::to_value(dto).expect("kind json"), kind.as_str());
+    }
+
+    assert_eq!(
+        serde_json::to_value(DeletionResolutionDto::from(DeletionResolution::Keep))
+            .expect("keep json"),
+        "keep"
+    );
+    assert_eq!(
+        DeletionResolution::from(DeletionResolutionDto::Delete),
+        DeletionResolution::Delete
+    );
+
+    let status_dto = SyncStatusDto::from(SyncStatusSnapshot {
+        baseline_entry_count: 12,
+        last_sync_generation: 7,
+        last_synced_at: Some(detected_at),
+        unresolved_conflict_count: 1,
+    });
+    let status_json = serde_json::to_value(&status_dto).expect("serialize sync status dto");
+    assert_eq!(
+        status_json,
+        json!({
+            "baselineEntryCount": 12,
+            "lastSyncGeneration": 7,
+            "lastSyncedAt": "2026-06-01T12:30:00Z",
+            "unresolvedConflictCount": 1
+        })
+    );
+
+    let summary_dto = SyncCycleSummaryDto::from(SyncCycleSummary {
+        conflicts: vec![report.clone()],
+        deferred_local_occ: vec!["Busy.nom".to_owned()],
+        deleted_local: Vec::new(),
+        deleted_remote: Vec::new(),
+        merged: vec!["Merged.nom".to_owned()],
+        moved_local: Vec::new(),
+        moved_remote: Vec::new(),
+        pulled: vec!["Pulled.nom".to_owned()],
+        pushed: vec!["Pushed.nom".to_owned()],
+        unchanged: vec!["Same.nom".to_owned()],
+    });
+    let summary_json = serde_json::to_value(&summary_dto).expect("serialize sync summary dto");
+    assert_eq!(summary_json["deferredLocalOcc"], json!(["Busy.nom"]));
+    assert_eq!(summary_json["merged"], json!(["Merged.nom"]));
+    assert_eq!(summary_json["conflicts"].as_array().map(Vec::len), Some(1));
+
+    let event_envelope = CoreEventEnvelopeDto::from(CoreEventEnvelope {
+        event: CoreEvent::SyncConflictsChanged {
+            conflict_ids: vec![report.conflict_id.clone()],
+            unresolved_count: 1,
+        },
+        seq: 19,
+        source: MutationSource::Sync,
+        vault_epoch: 3,
+    });
+    let event_json = serde_json::to_value(&event_envelope).expect("serialize sync conflict event");
+    assert_eq!(event_json["source"], "sync");
+    assert_eq!(event_json["event"]["type"], "sync_conflicts_changed");
+    assert_eq!(
+        event_json["event"]["conflictIds"],
+        json!([report.conflict_id])
+    );
+    assert_eq!(event_json["event"]["unresolvedCount"], 1);
 }

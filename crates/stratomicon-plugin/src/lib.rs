@@ -58,8 +58,9 @@ pub use crate::security::{
     WasmSandboxLimits, DEFAULT_WASM_MAX_FILE_READ_BYTES,
 };
 pub use crate::sync_contract::{
-    ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, ResolvedSyncRules,
-    SyncDecision, SyncFileState, SyncHookContext, SyncHookKind, SyncRuleSpec, SyncStrategy,
+    ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, PluginSyncReconcileRequest,
+    ResolvedSyncRules, SyncDecision, SyncFileState, SyncHookContext, SyncHookKind, SyncRuleSpec,
+    SyncStrategy,
 };
 pub use crate::views::{
     is_builtin_view_field, parse_declarative_view, DeclarativeActionKind, DeclarativeFieldRenderer,

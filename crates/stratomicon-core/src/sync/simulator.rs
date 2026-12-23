@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Multi-device local synchronization simulator ([`SyncSimulator`]) coordinating independent
-//! [`SimulatedDevice`] instances over a shared [`SimulatedRemote`] with deterministic clock control
-//! and cross-vault convergence verification.
+//! [`SimulatedDevice`] instances over a shared [`SimulatedRemote`] using the productive
+//! [`crate::SyncEngine`], deterministic clock control, and cross-vault convergence verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -12,21 +12,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use stratomicon_library::NomUtcTimestamp;
+use stratomicon_plugin::WasmEngine;
 
 use crate::api::CoreApi;
 use crate::clock::SimulatedClock;
 use crate::config::{ConfigScope, ConfigValue};
 use crate::runtime::RuntimeMode;
-use crate::sync::contract::{
-    ConvergenceViolation, IntegrityViolation, SyncCycleSummary, VaultConvergenceReport,
-    VaultIntegrityReport,
-};
-use crate::sync::cycle::{
-    execute_device_sync_cycle, inspect_device_integrity, scan_local_tracked_files,
-};
 use crate::sync::device::{DeviceConfig, SimulatedDevice, SimulatorError};
+use crate::sync::engine::SyncCycleSummary;
 use crate::sync::remote::RemoteError;
 use crate::sync::simulated_remote::{RemoteSnapshot, SimulatedRemote};
+use crate::sync::verify::{
+    inspect_device_integrity, scan_local_tracked_files, ConvergenceViolation, IntegrityViolation,
+    VaultConvergenceReport, VaultIntegrityReport,
+};
 
 /// Deterministic multi-device local synchronization simulator coordinating independent vaults
 /// over a shared [`SimulatedRemote`] with controllable clocks, offline toggles, fault injection,
@@ -60,7 +59,8 @@ impl SyncSimulator {
         })
     }
 
-    /// Registers and opens a new isolated simulated vault device backed by real [`CoreApi`].
+    /// Registers and opens a new isolated simulated vault device backed by real [`CoreApi`] and
+    /// productive [`crate::SyncEngine`].
     ///
     /// # Errors
     ///
@@ -69,47 +69,20 @@ impl SyncSimulator {
         &mut self,
         config: DeviceConfig,
     ) -> Result<&mut SimulatedDevice, SimulatorError> {
-        if self.devices.contains_key(&config.device_id) {
-            return Err(SimulatorError::DeviceAlreadyExists(config.device_id));
-        }
+        self.add_device_inner(config, None)
+    }
 
-        let device_root = self.root_dir.join("devices").join(&config.device_id);
-        let app_data_dir = device_root.join("app_data");
-        let vault_dir = device_root.join("vault");
-        fs::create_dir_all(&app_data_dir)?;
-        fs::create_dir_all(&vault_dir)?;
-
-        let device_clock =
-            SimulatedClock::with_skew(self.master_clock.base_utc(), config.clock_skew_seconds);
-        let mut core = CoreApi::with_clock(RuntimeMode::LocalVault, Arc::new(device_clock.clone()));
-        let config_path = app_data_dir.join("config.nom");
-        let _ = core.configure_config_path(&config_path)?;
-        if let Some(plugins_dir) = &config.core_plugins_dir {
-            let excluded_refs: Vec<&str> = config
-                .excluded_core_plugins
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let _ = core.configure_core_plugins_dir_excluding(plugins_dir, &excluded_refs)?;
-        }
-        let vault_path_str = vault_dir.to_string_lossy().into_owned();
-        let _ = core.open_vault(&vault_path_str, false)?;
-        if let Some(retention_days) = config.tombstone_retention_days {
-            let _ = core.set_config_option(
-                ConfigScope::Module("sync".to_owned()),
-                "tombstone_retention_days",
-                ConfigValue::Integer(retention_days),
-            )?;
-        }
-
-        let remote_client = self.remote.device_client(config.device_id.clone());
-        let key = config.device_id;
-        let device =
-            SimulatedDevice::new(key.clone(), device_clock, core, remote_client, vault_dir);
-        self.devices.insert(key.clone(), device);
-        self.devices
-            .get_mut(&key)
-            .ok_or(SimulatorError::DeviceNotFound(key))
+    /// Registers and opens a simulated vault device with an explicit injectable [`WasmEngine`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimulatorError`] if `config.device_id` already exists or vault/plugin setup fails.
+    pub fn add_device_with_wasm_engine(
+        &mut self,
+        config: DeviceConfig,
+        wasm_engine: Arc<dyn WasmEngine>,
+    ) -> Result<&mut SimulatedDevice, SimulatorError> {
+        self.add_device_inner(config, Some(wasm_engine))
     }
 
     /// Advances the simulator master clock and every device's base UTC clock by `duration`,
@@ -203,17 +176,16 @@ impl SyncSimulator {
         Ok(())
     }
 
-    /// Executes one deterministic CAS-protected synchronization pass for `device_id` against the
-    /// shared [`SimulatedRemote`].
+    /// Executes one full productive [`crate::SyncEngine::sync_once`] cycle for `device_id` against
+    /// the shared [`SimulatedRemote`].
     ///
     /// # Errors
     ///
-    /// Returns [`SimulatorError::Remote`] when the device is offline or a transport/CAS fault
-    /// aborts an in-flight remote call, or [`SimulatorError::Core`] on local vault failure.
+    /// Returns [`SimulatorError::Remote`] when offline or transport fails, [`SimulatorError::Sync`]
+    /// on CAS retry exhaustion or store errors, or [`SimulatorError::Core`] on local vault failure.
     pub fn sync_device(&mut self, device_id: &str) -> Result<SyncCycleSummary, SimulatorError> {
-        let remote_handle = self.remote.clone();
         let device = self.device_mut(device_id)?;
-        execute_device_sync_cycle(device, &remote_handle)
+        device.run_sync_once()
     }
 
     /// Verifies local integrity invariants for `device_id` (`SQLite` `IndexHealthStatus::Current`,
@@ -343,5 +315,67 @@ impl SyncSimulator {
         } else {
             Err(violations)
         }
+    }
+
+    /// Internal device setup supporting optional injected [`WasmEngine`].
+    fn add_device_inner(
+        &mut self,
+        config: DeviceConfig,
+        wasm_engine: Option<Arc<dyn WasmEngine>>,
+    ) -> Result<&mut SimulatedDevice, SimulatorError> {
+        if self.devices.contains_key(&config.device_id) {
+            return Err(SimulatorError::DeviceAlreadyExists(config.device_id));
+        }
+
+        let device_root = self.root_dir.join("devices").join(&config.device_id);
+        let app_data_dir = device_root.join("app_data");
+        let vault_dir = device_root.join("vault");
+        fs::create_dir_all(&app_data_dir)?;
+        fs::create_dir_all(&vault_dir)?;
+
+        let device_clock =
+            SimulatedClock::with_skew(self.master_clock.base_utc(), config.clock_skew_seconds);
+        let mut core = match wasm_engine {
+            Some(engine) => CoreApi::with_clock_and_wasm_engine(
+                RuntimeMode::LocalVault,
+                Arc::new(device_clock.clone()),
+                engine,
+            ),
+            None => CoreApi::with_clock(RuntimeMode::LocalVault, Arc::new(device_clock.clone())),
+        };
+        let config_path = app_data_dir.join("config.nom");
+        let _ = core.configure_config_path(&config_path)?;
+        if let Some(plugins_dir) = &config.core_plugins_dir {
+            let excluded_refs: Vec<&str> = config
+                .excluded_core_plugins
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let _ = core.configure_core_plugins_dir_excluding(plugins_dir, &excluded_refs)?;
+        }
+        let vault_path_str = vault_dir.to_string_lossy().into_owned();
+        let _ = core.open_vault(&vault_path_str, false)?;
+        if let Some(retention_days) = config.tombstone_retention_days {
+            let _ = core.set_config_option(
+                ConfigScope::Module("sync".to_owned()),
+                "tombstone_retention_days",
+                ConfigValue::Integer(retention_days),
+            )?;
+        }
+
+        let remote_client = self.remote.device_client(config.device_id.clone());
+        let key = config.device_id;
+        let device = SimulatedDevice::new(
+            key.clone(),
+            device_clock,
+            core,
+            remote_client,
+            config.sync_config,
+            vault_dir,
+        );
+        self.devices.insert(key.clone(), device);
+        self.devices
+            .get_mut(&key)
+            .ok_or(SimulatorError::DeviceNotFound(key))
     }
 }

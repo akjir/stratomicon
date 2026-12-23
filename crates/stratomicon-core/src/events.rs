@@ -146,6 +146,13 @@ pub enum CoreEvent {
         /// Machine-readable reason code explaining why full resynchronization is needed.
         reason: String,
     },
+    /// Unresolved synchronization conflicts in `.stratomicon/sync/conflicts.json` were added, updated, or cleared.
+    SyncConflictsChanged {
+        /// Sorted deterministic conflict identifiers (`sc-<16-hex>`) currently unresolved.
+        conflict_ids: Vec<String>,
+        /// Total number of unresolved synchronization conflicts currently persisted.
+        unresolved_count: usize,
+    },
     /// A watched desktop OS directory outside the active vault reported a filesystem change.
     SystemFsChanged {
         /// Lowercase filesystem change kind (`created`, `modified`, `deleted`, or `renamed`).
@@ -214,6 +221,7 @@ impl CoreEvent {
             Self::LogsUpdated { .. } => "logs_updated",
             Self::PluginsChanged => "plugins_changed",
             Self::ResyncRequired { .. } => "resync_required",
+            Self::SyncConflictsChanged { .. } => "sync_conflicts_changed",
             Self::SystemFsChanged { .. } => "system_fs_changed",
             Self::VaultClosed { .. } => "vault_closed",
             Self::VaultClosing { .. } => "vault_closing",
@@ -656,6 +664,13 @@ mod tests {
                     reason: "event_buffer_lagged".to_owned(),
                 },
                 "resync_required",
+            ),
+            (
+                CoreEvent::SyncConflictsChanged {
+                    conflict_ids: vec!["sc-0123456789abcdef".to_owned()],
+                    unresolved_count: 1,
+                },
+                "sync_conflicts_changed",
             ),
             (
                 CoreEvent::SystemFsChanged {

@@ -23,7 +23,9 @@ use crate::registry::types::{
 use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
 use crate::security::PluginTrustPolicy;
-use crate::sync_contract::{ResolvedSyncRules, SyncDecision, SyncHookContext};
+use crate::sync_contract::{
+    PluginSyncReconcileRequest, ResolvedSyncRules, SyncDecision, SyncHookContext,
+};
 use crate::views::DeclarativeViewSpec;
 use crate::wasm_runtime::{self, WasmEngine, WasmFileInput, WasmPluginInfo};
 
@@ -424,6 +426,22 @@ impl PluginRegistry {
             raw_asset_path,
             max_bytes,
         )
+    }
+
+    /// Executes a byte-based 3-way reconciliation against `plugin_id`'s declared
+    /// `on_sync_conflict` hook under active trust policy and sandbox limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when the plugin is missing, disabled, lacks `sync:rules`,
+    /// does not declare `on_sync_conflict`, policy denies WASM, or sandboxed execution fails.
+    pub fn reconcile_via_plugin(
+        &self,
+        plugin_id: &str,
+        request: PluginSyncReconcileRequest<'_>,
+    ) -> Result<SyncDecision, PluginError> {
+        let context = SyncHookContext::for_reconcile(request);
+        self.invoke_sync_hook(plugin_id, &context)
     }
 
     /// Attaches an in-memory `STRAT-RULESET 0.5.0` `.nom` source to an inline-registered plugin.

@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Isolated simulated vault device ([`SimulatedDevice`]), configuration ([`DeviceConfig`]), and
-//! typed [`SimulatorError`] executing all local mutations through real [`CoreApi`] / OCC pipelines.
+//! typed [`SimulatorError`] executing all local mutations through real [`CoreApi`] / OCC pipelines
+//! and productive [`SyncEngine`].
 
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
@@ -24,7 +25,9 @@ use crate::nom::{
     MoveBlockRequest, NewBlockInput, SetEntityFieldRequest, UpdateBlockRequest,
 };
 use crate::storage::index::EntityFilter;
-use crate::sync::contract::DeviceBaselineStore;
+use crate::sync::conflict::{SyncConflictReport, SyncStatusSnapshot};
+use crate::sync::engine::{SyncCycleSummary, SyncEngine, SyncEngineConfig};
+use crate::sync::error::SyncError;
 use crate::sync::remote::{validate_remote_path, RemoteError};
 use crate::sync::simulated_remote::SimulatedDeviceRemote;
 
@@ -39,6 +42,8 @@ pub struct DeviceConfig {
     pub device_id: String,
     /// Optional Core plugin IDs to exclude when loading `core_plugins_dir` (for plugin version tests).
     pub excluded_core_plugins: Vec<String>,
+    /// Configuration passed to this device's productive [`SyncEngine`].
+    pub sync_config: SyncEngineConfig,
     /// Optional initial `sync.tombstone_retention_days` (`1..=3650`) configured on this device.
     pub tombstone_retention_days: Option<i64>,
 }
@@ -52,6 +57,7 @@ impl DeviceConfig {
             core_plugins_dir: None,
             device_id: device_id.into(),
             excluded_core_plugins: Vec::new(),
+            sync_config: SyncEngineConfig::default(),
             tombstone_retention_days: None,
         }
     }
@@ -80,6 +86,13 @@ impl DeviceConfig {
         self
     }
 
+    /// Configures an explicit [`SyncEngineConfig`] for this device's [`SyncEngine`].
+    #[must_use]
+    pub const fn with_sync_config(mut self, sync_config: SyncEngineConfig) -> Self {
+        self.sync_config = sync_config;
+        self
+    }
+
     /// Configures an explicit `sync.tombstone_retention_days` value on this device.
     #[must_use]
     pub const fn with_tombstone_retention_days(mut self, retention_days: i64) -> Self {
@@ -101,6 +114,8 @@ pub enum SimulatorError {
     Io(IoError),
     /// Remote [`crate::SyncRemote`] transport operation failed (offline, CAS, injected fault, etc.).
     Remote(RemoteError),
+    /// Synchronization engine error (for example exhausted CAS publish retries or corrupt local store).
+    Sync(SyncError),
 }
 
 impl Display for SimulatorError {
@@ -115,6 +130,7 @@ impl Display for SimulatorError {
             }
             Self::Io(error) => write!(formatter, "simulator I/O error: {error}"),
             Self::Remote(error) => write!(formatter, "remote error: {error}"),
+            Self::Sync(error) => write!(formatter, "sync error: {error}"),
         }
     }
 }
@@ -125,6 +141,7 @@ impl Error for SimulatorError {
             Self::Core(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Remote(error) => Some(error),
+            Self::Sync(error) => Some(error),
             Self::DeviceAlreadyExists(_) | Self::DeviceNotFound(_) => None,
         }
     }
@@ -148,14 +165,25 @@ impl From<RemoteError> for SimulatorError {
     }
 }
 
+impl From<SyncError> for SimulatorError {
+    fn from(error: SyncError) -> Self {
+        match error {
+            SyncError::Core(core_error) => Self::Core(core_error),
+            SyncError::Io(io_error) => Self::Io(io_error),
+            SyncError::Remote(remote_error) => Self::Remote(remote_error),
+            other => Self::Sync(other),
+        }
+    }
+}
+
 /// One isolated simulated vault device backed by a real [`CoreApi`], an injectable
-/// [`SimulatedClock`], a local [`DeviceBaselineStore`], and a [`SimulatedDeviceRemote`].
+/// [`SimulatedClock`], a productive [`SyncEngine`], and a [`SimulatedDeviceRemote`].
 pub struct SimulatedDevice {
-    baseline: DeviceBaselineStore,
     clock: SimulatedClock,
     core: CoreApi,
     device_id: String,
     remote_client: SimulatedDeviceRemote,
+    sync_engine: SyncEngine,
     vault_dir: PathBuf,
 }
 
@@ -167,14 +195,15 @@ impl SimulatedDevice {
         clock: SimulatedClock,
         core: CoreApi,
         remote_client: SimulatedDeviceRemote,
+        sync_config: SyncEngineConfig,
         vault_dir: PathBuf,
     ) -> Self {
         Self {
-            baseline: DeviceBaselineStore::new(),
             clock,
             core,
             device_id,
             remote_client,
+            sync_engine: SyncEngine::with_config(sync_config),
             vault_dir,
         }
     }
@@ -199,16 +228,13 @@ impl SimulatedDevice {
         })
     }
 
-    /// Borrows this device's local synchronization baseline store.
-    #[must_use]
-    pub const fn baseline(&self) -> &DeviceBaselineStore {
-        &self.baseline
-    }
-
-    /// Mutably borrows this device's local synchronization baseline store for sync cycle updates.
-    #[must_use]
-    pub(crate) fn baseline_mut(&mut self) -> &mut DeviceBaselineStore {
-        &mut self.baseline
+    /// Removes one resolved sync conflict from `.stratomicon/sync/conflicts.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when updating the conflict store fails.
+    pub fn clear_sync_conflict(&mut self, conflict_id: &str) -> Result<bool, SyncError> {
+        self.core.clear_sync_conflict(conflict_id)
     }
 
     /// Borrows this device's controllable [`SimulatedClock`].
@@ -287,6 +313,15 @@ impl SimulatedDevice {
         self.core.get_entity(entity_id)
     }
 
+    /// Returns this device's durable local synchronization status from `.stratomicon/sync/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when reading `.stratomicon/sync/` fails.
+    pub fn get_sync_status(&self) -> Result<SyncStatusSnapshot, SyncError> {
+        self.core.get_sync_status()
+    }
+
     /// Lists all indexed `.nom` entities in this device's vault.
     ///
     /// # Errors
@@ -294,6 +329,15 @@ impl SimulatedDevice {
     /// Returns [`CoreError`] when the index query fails.
     pub fn list_entities(&self) -> Result<Vec<EntitySummary>, CoreError> {
         self.core.list_entities(&EntityFilter::default())
+    }
+
+    /// Lists all unresolved sync conflict reports persisted in `.stratomicon/sync/conflicts.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when reading `.stratomicon/sync/conflicts.json` fails.
+    pub fn list_sync_conflicts(&self) -> Result<Vec<SyncConflictReport>, SyncError> {
+        self.core.list_sync_conflicts()
     }
 
     /// Moves one Top-Level Block inside `entity_id` through [`CoreApi::move_block`] with live OCC.
@@ -344,10 +388,15 @@ impl SimulatedDevice {
             .read_bounded_bytes()
     }
 
-    /// Borrows this device's [`SimulatedDeviceRemote`] client handle.
-    #[must_use]
-    pub(crate) const fn remote_client(&self) -> &SimulatedDeviceRemote {
-        &self.remote_client
+    /// Executes one synchronization cycle using this device's productive [`SyncEngine`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimulatorError`] on transport, CAS retry exhaustion, or core failure.
+    pub(crate) fn run_sync_once(&mut self) -> Result<SyncCycleSummary, SimulatorError> {
+        Ok(self
+            .sync_engine
+            .sync_once(&mut self.core, &self.remote_client)?)
     }
 
     /// Saves a full structured [`FileNode`] through [`CoreApi::save_entity`] with live OCC.
@@ -407,6 +456,18 @@ impl SimulatedDevice {
             ConfigValue::Integer(retention_days),
         )?;
         Ok(())
+    }
+
+    /// Borrows this device's productive [`SyncEngine`].
+    #[must_use]
+    pub const fn sync_engine(&self) -> &SyncEngine {
+        &self.sync_engine
+    }
+
+    /// Mutably borrows this device's productive [`SyncEngine`] (to register handlers or resolutions).
+    #[must_use]
+    pub fn sync_engine_mut(&mut self) -> &mut SyncEngine {
+        &mut self.sync_engine
     }
 
     /// Returns this device's active `sync.tombstone_retention_days` setting.

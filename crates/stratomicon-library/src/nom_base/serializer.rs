@@ -33,6 +33,34 @@ const MIN_INDENT_WIDTH: usize = 1;
 /// Static `NOM Base 1.0.0` version header prefix.
 const NOM_FILE_HEADER: &str = "NOM 1.0.0\n\n";
 
+/// Emits the `NOM Base 1.0.0` (`NOM-SER-002`) canonical 4-space formatting of the Entity block
+/// alone (`depth == 0` header through `}\n` with `blocks = []`), preserving exact declared Field
+/// order and token forms without `MAX_FILE_BYTES`/`MAX_TOKEN_BYTES` truncation (`NOM-SYNC-012`).
+#[must_use]
+pub fn format_canonical_entity_fields_block(entity: &EntityNode) -> String {
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "{} {} {} {{",
+        entity.directive, entity.id, entity.modified
+    );
+    for field in &entity.fields {
+        write_field(field, 1, CANONICAL_INDENT_WIDTH, &mut output);
+    }
+    output.push_str("}\n");
+    output
+}
+
+/// Emits the `NOM Base 1.0.0` (`NOM-SER-002`) canonical 4-space formatting of one Top-Level Block
+/// alone at `depth == 1` (`4`-space header through `4`-space `}\n`), preserving exact declared
+/// child order and token forms without `MAX_FILE_BYTES`/`MAX_TOKEN_BYTES` truncation (`NOM-SYNC-013`).
+#[must_use]
+pub fn format_canonical_top_level_block(block: &BlockNode) -> String {
+    let mut output = String::new();
+    write_block(block, 1, CANONICAL_INDENT_WIDTH, &mut output);
+    output
+}
+
 /// Validates a complete [`FileNode`] against all Layer 1 rules and emits canonical `NOM 1.0.0` UTF-8
 /// using the standard 4-space indentation (`NOM-SER-002`).
 ///
@@ -89,6 +117,150 @@ pub fn serialize_nom_base_with_indent(
         return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
     }
     Ok(output)
+}
+
+/// Validates a pre-constructed in-memory [`FileNode`] against all `NOM Base 1.0.0` model and
+/// structural `NOM-VAL-002` rules required by `NOM-SYNC-010` Step 1.2 without enforcing final
+/// escape-expanded `MAX_TOKEN_BYTES` or serialized `MAX_FILE_BYTES` ceilings (which are enforced
+/// in `NOM-SYNC-015` Step 6 by [`serialize_nom_base`]).
+///
+/// # Errors
+///
+/// Returns [`NomBaseError`] at `(1, 1)` on any structural, lexical, identifier, timestamp, or bound violation.
+pub fn validate_nom_base_in_memory(file: &FileNode) -> Result<(), NomBaseError> {
+    if file.nom_version != NOM_BASE_VERSION {
+        return Err(NomBaseError::at_origin(
+            NomBaseErrorCode::UnsupportedVersion,
+        ));
+    }
+    validate_entity_in_memory(&file.entity, &file.deleted)
+}
+
+/// Validates an argument token against `NOM-SYNC-010` Step 1.2 unescaped bounds and lexical rules.
+fn validate_argument_in_memory(argument: &ArgumentToken) -> Result<(), NomBaseError> {
+    match argument {
+        ArgumentToken::BareWord(raw) => {
+            if raw.len() > MAX_TOKEN_BYTES {
+                return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+            }
+            if !model::is_valid_bare_word(raw) {
+                return Err(NomBaseError::at_origin(NomBaseErrorCode::UnexpectedToken));
+            }
+            Ok(())
+        }
+        ArgumentToken::QuotedString(text) => {
+            if text.len().saturating_add(2) > MAX_TOKEN_BYTES {
+                return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+            }
+            for scalar in text.chars() {
+                if !matches!(scalar, '\n' | '\r' | '\t') && model::is_forbidden_nom_scalar(scalar) {
+                    return Err(NomBaseError::at_origin(NomBaseErrorCode::UnexpectedToken));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validates a block tree in memory against `NOM-SYNC-010` Step 1.2 without escape-expanded sizing.
+fn validate_block_tree_in_memory(
+    block: &BlockNode,
+    body_depth: usize,
+    total_blocks: &mut usize,
+) -> Result<(), NomBaseError> {
+    if body_depth > MAX_NESTING_DEPTH || *total_blocks >= MAX_BLOCKS_PER_FILE {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+    *total_blocks += 1;
+
+    validate_directive_name(&block.directive)?;
+    let expected_modified = body_depth == 2;
+    if block.modified.is_some() != expected_modified {
+        return Err(NomBaseError::at_origin(
+            NomBaseErrorCode::InvalidBlockHeader,
+        ));
+    }
+    if let Some(modified) = block.modified {
+        validate_timestamp(modified)?;
+    }
+    if block.children.len() > MAX_STMTS_PER_BLOCK {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+
+    let mut child_ids = BTreeSet::new();
+    for member in &block.children {
+        match member {
+            BlockMember::Field(field) => validate_field_in_memory(field)?,
+            BlockMember::SubBlock(sub_block) => {
+                validate_block_id(&sub_block.id)?;
+                if !child_ids.insert(sub_block.id.as_str()) {
+                    return Err(NomBaseError::at_origin(
+                        NomBaseErrorCode::DuplicateIdentifier,
+                    ));
+                }
+                validate_block_tree_in_memory(sub_block, body_depth + 1, total_blocks)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates an Entity and its `deleted` block in memory per `NOM-SYNC-010` Step 1.2.
+fn validate_entity_in_memory(
+    entity: &EntityNode,
+    deleted: &[DeletedBlockRecord],
+) -> Result<(), NomBaseError> {
+    validate_directive_name(&entity.directive)?;
+    if entity.directive == "deleted" {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidStructure));
+    }
+    if !nom_id::is_valid_entity_id(&entity.id) {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::InvalidIdentifier));
+    }
+    validate_timestamp(entity.modified)?;
+    if entity.fields.len().saturating_add(entity.blocks.len()) > MAX_STMTS_PER_BLOCK {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+    for field in &entity.fields {
+        validate_field_in_memory(field)?;
+    }
+
+    let mut total_blocks: usize = 0;
+    let mut top_ids = BTreeSet::new();
+    for block in &entity.blocks {
+        validate_block_id(&block.id)?;
+        if !top_ids.insert(block.id.as_str()) {
+            return Err(NomBaseError::at_origin(
+                NomBaseErrorCode::DuplicateIdentifier,
+            ));
+        }
+        if block.modified.is_none() {
+            return Err(NomBaseError::at_origin(
+                NomBaseErrorCode::InvalidBlockHeader,
+            ));
+        }
+        validate_block_tree_in_memory(block, 2, &mut total_blocks)?;
+    }
+
+    let _ = validate_deleted_records(deleted, &top_ids, CANONICAL_INDENT_WIDTH)?;
+    Ok(())
+}
+
+/// Validates a Field statement in memory per `NOM-SYNC-010` Step 1.2.
+fn validate_field_in_memory(field: &FieldNode) -> Result<(), NomBaseError> {
+    validate_directive_name(&field.name)?;
+    if field.arguments.is_empty() {
+        return Err(NomBaseError::at_origin(
+            NomBaseErrorCode::MissingDirectiveArgument,
+        ));
+    }
+    if field.arguments.len() > MAX_ARGS_PER_STMT {
+        return Err(NomBaseError::at_origin(NomBaseErrorCode::LimitExceeded));
+    }
+    for argument in &field.arguments {
+        validate_argument_in_memory(argument)?;
+    }
+    Ok(())
 }
 
 /// Returns true when `records` are already sorted in ascending byte order by `block_id`.
@@ -667,6 +839,49 @@ mod tests {
                 .expect_err("file > MAX_FILE_BYTES must fail")
                 .code,
             NomBaseErrorCode::LimitExceeded
+        );
+        // NOM-SYNC-010 Step 1.2: in-memory validation defers MAX_FILE_BYTES to Step 6.
+        assert!(validate_nom_base_in_memory(&oversized).is_ok());
+
+        let formatted_entity = format_canonical_entity_fields_block(&EntityNode {
+            blocks: vec![BlockNode {
+                children: Vec::new(),
+                directive: "text".to_owned(),
+                id: "ignored".to_owned(),
+                modified: Some(timestamp),
+                span: None,
+            }],
+            directive: "document".to_owned(),
+            fields: vec![FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord("0.1.0".to_owned())],
+                name: "doc_spec".to_owned(),
+                span: None,
+            }],
+            id: "8jKaCdOkD2".to_owned(),
+            modified: timestamp,
+            span: None,
+        });
+        assert_eq!(
+            formatted_entity,
+            "document 8jKaCdOkD2 2026-12-05T12:00:00Z {\n    doc_spec 0.1.0\n}\n"
+        );
+
+        let formatted_block = format_canonical_top_level_block(&BlockNode {
+            children: vec![BlockMember::Field(FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::QuotedString("Hi".to_owned())],
+                name: "body".to_owned(),
+                span: None,
+            })],
+            directive: "text".to_owned(),
+            id: "blk1".to_owned(),
+            modified: Some(timestamp),
+            span: None,
+        });
+        assert_eq!(
+            formatted_block,
+            "    text blk1 2026-12-05T12:00:00Z {\n        body \"Hi\"\n    }\n"
         );
     }
 

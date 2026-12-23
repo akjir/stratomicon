@@ -15,6 +15,7 @@ use crate::index_health::IndexHealthSnapshot;
 use crate::nom::{EntitySummary, IndexStats};
 use crate::storage::files::{FileStore, VaultFileEntry};
 use crate::storage::index::{IndexService, StartupRecoveryOutcome};
+use crate::sync::store::SyncLocalStore;
 
 /// High-level vault snapshot returned after opening or switching a vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,6 +42,7 @@ pub(crate) struct OpenVault {
     files: Arc<FileStore>,
     history: HistoryStore,
     index: IndexService,
+    sync_store: SyncLocalStore,
 }
 
 impl OpenVault {
@@ -58,12 +60,14 @@ impl OpenVault {
     ) -> Result<(Self, StartupRecoveryOutcome), CoreError> {
         let files = Arc::new(FileStore::open(raw_vault_path, core_seeds)?);
         let history = HistoryStore::new(files.root_directory());
+        let sync_store = SyncLocalStore::new(files.root_directory());
         let (index, recovery) = IndexService::open_with_recovery(files.root_directory(), registry);
         Ok((
             Self {
                 files,
                 history,
                 index,
+                sync_store,
             },
             recovery,
         ))
@@ -109,5 +113,11 @@ impl OpenVault {
     #[must_use]
     pub(crate) fn parts_mut(&mut self) -> (&FileStore, &mut IndexService, &mut HistoryStore) {
         (self.files.as_ref(), &mut self.index, &mut self.history)
+    }
+
+    /// Borrows the encapsulated vault-local [`SyncLocalStore`] under `.stratomicon/sync/`.
+    #[must_use]
+    pub(crate) const fn sync_store(&self) -> &SyncLocalStore {
+        &self.sync_store
     }
 }

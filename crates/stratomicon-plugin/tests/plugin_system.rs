@@ -244,6 +244,7 @@ fn trust_policy_blocks_external_wasm_until_opt_in_and_gracefully_degrades_when_d
     ));
 
     let conflict_context = SyncHookContext {
+        baseline_state: None,
         disk_state: Some(SyncFileState {
             content_bytes: Some(b"local-line".to_vec()),
             content_hash: Some("hash-local".into()),
@@ -252,6 +253,7 @@ fn trust_policy_blocks_external_wasm_until_opt_in_and_gracefully_degrades_when_d
         }),
         hook: SyncHookKind::OnSyncConflict,
         local_memory_state: None,
+        now_utc_seconds: Some(1_700_000_000),
         relative_path: "boards/sprint.ttask".into(),
         remote_state: Some(SyncFileState {
             content_bytes: Some(b"remote-line".to_vec()),

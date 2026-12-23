@@ -12,6 +12,7 @@ mod helpers;
 mod history_ops;
 mod patch_ops;
 mod reconcile;
+mod sync_ops;
 mod types;
 
 pub(crate) use self::coordinator::MutationCoordinator;
@@ -20,4 +21,5 @@ pub(crate) use self::helpers::{
     validate_layer1_for_path,
 };
 pub(crate) use self::patch_ops::PatchExecutionOptions;
+pub(crate) use self::sync_ops::SyncWriteOutcome;
 pub(crate) use self::types::MutationOrigin;

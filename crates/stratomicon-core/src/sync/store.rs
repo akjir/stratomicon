@@ -1,0 +1,1130 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Durable vault-local synchronization store under `<vault_root>/.stratomicon/sync/`.
+//!
+//! Layout:
+//! - `<vault_root>/.stratomicon/sync/baseline.json`: Atomic JSON manifest of synchronized
+//!   baselines (`source_digest`, strong remote `ETag`, bounded prior-`ETag` ring, `<entity_id>`,
+//!   monotonic `.nom` revision watermarks, and remote sync generation).
+//! - `<vault_root>/.stratomicon/sync/blobs/<64-hex>.blob`: Immutable content-addressed baseline
+//!   bytes `B`, deduplicated by SHA-256 digest and garbage-collected when unreferenced.
+//! - `<vault_root>/.stratomicon/sync/conflicts.json`: Atomic JSON manifest of unresolved
+//!   [`SyncConflictReport`] records queried by UI/protocol layers.
+//!
+//! Strictly separated from vault user content and from the disposable `SQLite` index. All reads
+//! reject symlinks/special files and enforce bounded limits; all writes use atomic sibling
+//! temporary files via `fs_util`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Error as IoError, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use stratomicon_library::{is_valid_sha256_hex, NomUtcTimestamp};
+
+use crate::error::CoreError;
+use crate::fs_util::{
+    read_regular_file_bounded_bytes, remove_file_if_exists, write_bytes_atomically,
+    write_utf8_atomically,
+};
+use crate::revision::{Revision, CONTENT_REVISION_PREFIX};
+use crate::runtime::{INTERNAL_METADATA_DIRECTORY, SYNC_SUBDIRECTORY};
+use crate::sync::conflict::{ConflictKind, SyncConflictReport, SyncStatusSnapshot};
+use crate::sync::error::SyncError;
+use crate::sync::remote::RemoteEtag;
+
+/// Current JSON schema version written into `baseline.json` and `conflicts.json`.
+pub const SYNC_STORE_SCHEMA_VERSION: u64 = 1;
+
+/// Maximum number of prior remote `ETag`s retained per baseline entry for rollback detection.
+pub const MAX_PREVIOUS_REMOTE_ETAGS: usize = 16;
+
+/// Maximum persisted baseline manifest size (`8 MiB`).
+pub const MAX_SYNC_BASELINE_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum persisted baseline blob size (`50 MiB`).
+pub const MAX_SYNC_BASELINE_BLOB_BYTES: usize = 50 * 1024 * 1024;
+
+/// Maximum number of baseline entries stored per vault.
+pub const MAX_SYNC_BASELINE_ENTRIES: usize = 50_000;
+
+/// Maximum persisted conflicts manifest size (`4 MiB`).
+pub const MAX_SYNC_CONFLICT_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of unresolved conflicts retained per vault.
+pub const MAX_STORED_SYNC_CONFLICTS: usize = 4_096;
+
+/// Canonical filename for the baseline manifest under `.stratomicon/sync/`.
+const BASELINE_FILE_NAME: &str = "baseline.json";
+
+/// Subdirectory storing content-addressed baseline byte blobs `B`.
+const BLOBS_SUBDIRECTORY: &str = "blobs";
+
+/// File extension for content-addressed baseline byte blobs.
+const BLOB_EXTENSION: &str = ".blob";
+
+/// Canonical filename for the unresolved conflict manifest under `.stratomicon/sync/`.
+const CONFLICTS_FILE_NAME: &str = "conflicts.json";
+
+/// Last cleanly synchronized baseline record persisted for one tracked vault path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistentBaselineEntry {
+    /// Exact byte size of baseline content `B`.
+    pub byte_size: u64,
+    /// Stable 10-character Base62 `<entity_id>` for Layer-1-valid `.nom` files.
+    pub entity_id: Option<String>,
+    /// Last synced Entity `<modified_utc>` timestamp for `.nom` files.
+    pub entity_modified: Option<NomUtcTimestamp>,
+    /// Highest synced Top-Level Block or Entity `<modified_utc>` timestamp for `.nom` files.
+    pub max_block_modified: Option<NomUtcTimestamp>,
+    /// Bounded ring of previously observed remote strong `ETag`s for backup-rollback detection.
+    pub previous_remote_etags: Vec<String>,
+    /// Normalized vault-relative forward-slash path.
+    pub relative_path: String,
+    /// Most recently confirmed strong remote `ETag`.
+    pub remote_etag: RemoteEtag,
+    /// Canonical `sha256:<64-lowercase-hex>` digest of baseline bytes `B`.
+    pub source_digest: Revision,
+    /// Remote vault sync generation observed when this baseline entry was confirmed.
+    pub sync_generation: u64,
+    /// Device UTC timestamp when this baseline entry was confirmed.
+    pub synced_at: NomUtcTimestamp,
+}
+
+impl PersistentBaselineEntry {
+    /// Returns `true` when `etag` matches a previously superseded remote `ETag` (rollback signal).
+    #[must_use]
+    pub fn has_prior_etag(&self, etag: &RemoteEtag) -> bool {
+        self.previous_remote_etags
+            .iter()
+            .any(|previous| previous == etag.as_str())
+    }
+
+    /// Preserves prior `ETag` history from `previous_entry` when advancing to a newer `remote_etag`.
+    pub fn inherit_prior_etags(&mut self, previous_entry: &Self) {
+        let mut history = previous_entry.previous_remote_etags.clone();
+        if previous_entry.remote_etag != self.remote_etag
+            && !history
+                .iter()
+                .any(|item| item == previous_entry.remote_etag.as_str())
+        {
+            history.push(previous_entry.remote_etag.as_str().to_owned());
+        }
+        history.retain(|item| item != self.remote_etag.as_str());
+        if history.len() > MAX_PREVIOUS_REMOTE_ETAGS {
+            let drain_count = history.len().saturating_sub(MAX_PREVIOUS_REMOTE_ETAGS);
+            history.drain(0..drain_count);
+        }
+        self.previous_remote_etags = history;
+    }
+}
+
+/// Complete vault-local baseline manifest persisted in `<vault_root>/.stratomicon/sync/baseline.json`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PersistentBaselineState {
+    /// Tracked baseline entries keyed by normalized vault-relative path.
+    pub entries: BTreeMap<String, PersistentBaselineEntry>,
+    /// Highest observed monotonic remote sync generation watermark.
+    pub last_sync_generation: u64,
+    /// Device UTC timestamp of the most recently persisted synchronization cycle.
+    pub last_synced_at: Option<NomUtcTimestamp>,
+}
+
+impl PersistentBaselineState {
+    /// Finds a baseline entry whose `.nom` `<entity_id>` equals `entity_id`.
+    #[must_use]
+    pub fn find_by_entity_id(&self, entity_id: &str) -> Option<&PersistentBaselineEntry> {
+        self.entries
+            .values()
+            .find(|entry| entry.entity_id.as_deref() == Some(entity_id))
+    }
+
+    /// Advances `last_sync_generation` monotonically when `observed` exceeds the recorded value.
+    pub fn record_sync_generation(&mut self, observed: u64) {
+        if observed > self.last_sync_generation {
+            self.last_sync_generation = observed;
+        }
+    }
+}
+
+/// Encapsulated on-disk local synchronization store bound to `<vault_root>/.stratomicon/sync/`.
+pub(crate) struct SyncLocalStore {
+    baseline_path: PathBuf,
+    blobs_dir: PathBuf,
+    conflicts_path: PathBuf,
+    metadata_dir: PathBuf,
+    sync_dir: PathBuf,
+}
+
+impl SyncLocalStore {
+    /// Creates a lazy [`SyncLocalStore`] rooted at `<vault_root>/.stratomicon/sync/`.
+    ///
+    /// Does not create directories or files until the first sync persistence write executes.
+    #[must_use]
+    pub(crate) fn new(vault_root: &Path) -> Self {
+        let metadata_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
+        let sync_dir = metadata_dir.join(SYNC_SUBDIRECTORY);
+        let blobs_dir = sync_dir.join(BLOBS_SUBDIRECTORY);
+        let baseline_path = sync_dir.join(BASELINE_FILE_NAME);
+        let conflicts_path = sync_dir.join(CONFLICTS_FILE_NAME);
+        Self {
+            baseline_path,
+            blobs_dir,
+            conflicts_path,
+            metadata_dir,
+            sync_dir,
+        }
+    }
+
+    /// Removes one conflict by `conflict_id` from `conflicts.json`, returning `(removed, remaining_ids)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when loading or atomically saving `conflicts.json` fails.
+    pub(crate) fn clear_conflict(
+        &self,
+        conflict_id: &str,
+    ) -> Result<(bool, Vec<String>), SyncError> {
+        let mut conflicts = self.load_conflict_map()?;
+        let removed = conflicts.remove(conflict_id).is_some();
+        if removed {
+            self.save_conflict_map(&conflicts)?;
+        }
+        let remaining_ids = conflicts.keys().cloned().collect();
+        Ok((removed, remaining_ids))
+    }
+
+    /// Lists all persisted unresolved [`SyncConflictReport`] records sorted by `(relative_path, conflict_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when `conflicts.json` is symlinked, oversized, or malformed.
+    pub(crate) fn list_conflicts(&self) -> Result<Vec<SyncConflictReport>, SyncError> {
+        let map = self.load_conflict_map()?;
+        let mut reports: Vec<SyncConflictReport> = map.into_values().collect();
+        reports.sort_by(|left, right| {
+            left.relative_path
+                .cmp(&right.relative_path)
+                .then_with(|| left.conflict_id.cmp(&right.conflict_id))
+        });
+        Ok(reports)
+    }
+
+    /// Loads `baseline.json`, returning an empty [`PersistentBaselineState`] when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when any path component is symlinked or `baseline.json` is corrupt/oversized.
+    pub(crate) fn load_baseline_state(&self) -> Result<PersistentBaselineState, SyncError> {
+        ensure_dir_not_symlinked(&self.metadata_dir)?;
+        ensure_dir_not_symlinked(&self.sync_dir)?;
+        if !path_exists_via_lstat(&self.baseline_path)? {
+            return Ok(PersistentBaselineState::default());
+        }
+        let bytes = read_regular_file_bounded_bytes(
+            &self.baseline_path,
+            MAX_SYNC_BASELINE_FILE_BYTES,
+            |_, max| {
+                CoreError::Io(IoError::new(
+                    ErrorKind::InvalidData,
+                    format!("baseline.json exceeds limit of {max} bytes"),
+                ))
+            },
+        )?;
+        let parsed: JsonValue =
+            serde_json::from_slice(&bytes).map_err(|error| SyncError::InvalidStoreData {
+                detail: format!("baseline.json parse failed: {error}"),
+            })?;
+        baseline_state_from_json(&parsed)
+    }
+
+    /// Loads `conflicts.json` as a map keyed by `conflict_id`, returning empty when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when any path component is symlinked or `conflicts.json` is corrupt/oversized.
+    pub(crate) fn load_conflict_map(
+        &self,
+    ) -> Result<BTreeMap<String, SyncConflictReport>, SyncError> {
+        ensure_dir_not_symlinked(&self.metadata_dir)?;
+        ensure_dir_not_symlinked(&self.sync_dir)?;
+        if !path_exists_via_lstat(&self.conflicts_path)? {
+            return Ok(BTreeMap::new());
+        }
+        let bytes = read_regular_file_bounded_bytes(
+            &self.conflicts_path,
+            MAX_SYNC_CONFLICT_FILE_BYTES,
+            |_, max| {
+                CoreError::Io(IoError::new(
+                    ErrorKind::InvalidData,
+                    format!("conflicts.json exceeds limit of {max} bytes"),
+                ))
+            },
+        )?;
+        let parsed: JsonValue =
+            serde_json::from_slice(&bytes).map_err(|error| SyncError::InvalidStoreData {
+                detail: format!("conflicts.json parse failed: {error}"),
+            })?;
+        conflicts_map_from_json(&parsed)
+    }
+
+    /// Reads and SHA-256-verifies the baseline content blob `B` referenced by `entry`.
+    ///
+    /// Returns `Ok(None)` if the blob file is missing (for example after external cleanup);
+    /// returns [`SyncError::InvalidStoreData`] if on-disk bytes fail digest verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] on symlink rejection, I/O error, or corrupt blob digest.
+    pub(crate) fn read_baseline_bytes(
+        &self,
+        entry: &PersistentBaselineEntry,
+    ) -> Result<Option<Vec<u8>>, SyncError> {
+        let Some(hex) = extract_revision_hex(entry.source_digest.as_str()) else {
+            return Err(SyncError::InvalidStoreData {
+                detail: "Baseline source_digest is not a valid sha256 revision.".to_owned(),
+            });
+        };
+        ensure_dir_not_symlinked(&self.metadata_dir)?;
+        ensure_dir_not_symlinked(&self.sync_dir)?;
+        ensure_dir_not_symlinked(&self.blobs_dir)?;
+        let blob_path = self.blob_path(hex);
+        if !path_exists_via_lstat(&blob_path)? {
+            return Ok(None);
+        }
+        let bytes =
+            read_regular_file_bounded_bytes(&blob_path, MAX_SYNC_BASELINE_BLOB_BYTES, |_, max| {
+                CoreError::Io(IoError::new(
+                    ErrorKind::InvalidData,
+                    format!("baseline blob exceeds limit of {max} bytes"),
+                ))
+            })?;
+        let actual_revision = Revision::from_bytes(&bytes);
+        if actual_revision != entry.source_digest {
+            return Err(SyncError::InvalidStoreData {
+                detail: format!(
+                    "Baseline blob digest mismatch for '{}'.",
+                    entry.relative_path
+                ),
+            });
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Atomically persists `baseline.json` and garbage-collects unreferenced `.blob` files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when entry/size bounds are exceeded, symlinks are present, or writing fails.
+    pub(crate) fn save_baseline_state(
+        &self,
+        state: &PersistentBaselineState,
+    ) -> Result<(), SyncError> {
+        if state.entries.len() > MAX_SYNC_BASELINE_ENTRIES {
+            return Err(SyncError::StoreLimitExceeded {
+                limit: MAX_SYNC_BASELINE_ENTRIES,
+                target: BASELINE_FILE_NAME.to_owned(),
+            });
+        }
+        self.ensure_sync_directories()?;
+        let json_value = baseline_state_to_json(state);
+        let serialized = serde_json::to_string_pretty(&json_value).map_err(|error| {
+            SyncError::InvalidStoreData {
+                detail: format!("baseline.json serialization failed: {error}"),
+            }
+        })?;
+        if serialized.len() > MAX_SYNC_BASELINE_FILE_BYTES {
+            return Err(SyncError::StoreLimitExceeded {
+                limit: MAX_SYNC_BASELINE_FILE_BYTES,
+                target: BASELINE_FILE_NAME.to_owned(),
+            });
+        }
+        write_utf8_atomically(
+            &self.baseline_path,
+            ".stratomicon-sync-baseline-",
+            ".tmp",
+            &serialized,
+            false,
+            CoreError::InvalidRelativeVaultPath,
+        )?;
+        self.gc_unreferenced_blobs(state)?;
+        Ok(())
+    }
+
+    /// Atomically persists `conflicts.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when conflict count/size bounds are exceeded or writing fails.
+    pub(crate) fn save_conflict_map(
+        &self,
+        conflicts: &BTreeMap<String, SyncConflictReport>,
+    ) -> Result<(), SyncError> {
+        if conflicts.len() > MAX_STORED_SYNC_CONFLICTS {
+            return Err(SyncError::StoreLimitExceeded {
+                limit: MAX_STORED_SYNC_CONFLICTS,
+                target: CONFLICTS_FILE_NAME.to_owned(),
+            });
+        }
+        self.ensure_sync_directories()?;
+        let json_value = conflicts_map_to_json(conflicts);
+        let serialized = serde_json::to_string_pretty(&json_value).map_err(|error| {
+            SyncError::InvalidStoreData {
+                detail: format!("conflicts.json serialization failed: {error}"),
+            }
+        })?;
+        if serialized.len() > MAX_SYNC_CONFLICT_FILE_BYTES {
+            return Err(SyncError::StoreLimitExceeded {
+                limit: MAX_SYNC_CONFLICT_FILE_BYTES,
+                target: CONFLICTS_FILE_NAME.to_owned(),
+            });
+        }
+        write_utf8_atomically(
+            &self.conflicts_path,
+            ".stratomicon-sync-conflicts-",
+            ".tmp",
+            &serialized,
+            false,
+            CoreError::InvalidRelativeVaultPath,
+        )?;
+        Ok(())
+    }
+
+    /// Computes an aggregate [`SyncStatusSnapshot`] from persisted baseline and conflict state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when loading `baseline.json` or `conflicts.json` fails.
+    pub(crate) fn status_snapshot(&self) -> Result<SyncStatusSnapshot, SyncError> {
+        let baseline = self.load_baseline_state()?;
+        let conflicts = self.load_conflict_map()?;
+        Ok(SyncStatusSnapshot {
+            baseline_entry_count: baseline.entries.len(),
+            last_sync_generation: baseline.last_sync_generation,
+            last_synced_at: baseline.last_synced_at,
+            unresolved_conflict_count: conflicts.len(),
+        })
+    }
+
+    /// Atomically writes a content-addressed baseline blob `B` under `.stratomicon/sync/blobs/`
+    /// if not already present, returning its canonical [`Revision`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when `bytes` exceeds [`MAX_SYNC_BASELINE_BLOB_BYTES`] or writing fails.
+    pub(crate) fn write_baseline_blob(&self, bytes: &[u8]) -> Result<Revision, SyncError> {
+        if bytes.len() > MAX_SYNC_BASELINE_BLOB_BYTES {
+            return Err(SyncError::StoreLimitExceeded {
+                limit: MAX_SYNC_BASELINE_BLOB_BYTES,
+                target: BLOBS_SUBDIRECTORY.to_owned(),
+            });
+        }
+        self.ensure_sync_directories()?;
+        let revision = Revision::from_bytes(bytes);
+        let Some(hex) = extract_revision_hex(revision.as_str()) else {
+            return Err(SyncError::InvalidStoreData {
+                detail: "Computed revision missing sha256 prefix.".to_owned(),
+            });
+        };
+        let blob_path = self.blob_path(hex);
+        if path_exists_via_lstat(&blob_path)? {
+            let meta = fs::symlink_metadata(&blob_path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(SyncError::Io(IoError::new(
+                    ErrorKind::InvalidInput,
+                    "Sync baseline blob path must be a regular non-symlink file.",
+                )));
+            }
+            return Ok(revision);
+        }
+        write_bytes_atomically(
+            &blob_path,
+            ".stratomicon-sync-blob-",
+            ".tmp",
+            bytes,
+            false,
+            CoreError::InvalidRelativeVaultPath,
+        )?;
+        Ok(revision)
+    }
+
+    /// Resolves the path for a content-addressed baseline blob file.
+    fn blob_path(&self, sha256_hex: &str) -> PathBuf {
+        self.blobs_dir.join(format!("{sha256_hex}{BLOB_EXTENSION}"))
+    }
+
+    /// Ensures `.stratomicon/`, `.stratomicon/sync/`, and `.stratomicon/sync/blobs/` exist without symlinks.
+    fn ensure_sync_directories(&self) -> Result<(), SyncError> {
+        ensure_dir_exists_not_symlinked(&self.metadata_dir)?;
+        ensure_dir_exists_not_symlinked(&self.sync_dir)?;
+        ensure_dir_exists_not_symlinked(&self.blobs_dir)?;
+        Ok(())
+    }
+
+    /// Removes `.blob` files in `.stratomicon/sync/blobs/` no longer referenced by `state`.
+    fn gc_unreferenced_blobs(&self, state: &PersistentBaselineState) -> Result<(), SyncError> {
+        if !path_exists_via_lstat(&self.blobs_dir)? {
+            return Ok(());
+        }
+        let referenced: BTreeSet<&str> = state
+            .entries
+            .values()
+            .filter_map(|entry| extract_revision_hex(entry.source_digest.as_str()))
+            .collect();
+        for dir_entry in fs::read_dir(&self.blobs_dir)? {
+            let dir_entry = dir_entry?;
+            let path = dir_entry.path();
+            let file_type = dir_entry.file_type()?;
+            if file_type.is_symlink() || !file_type.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(hex_stem) = file_name.strip_suffix(BLOB_EXTENSION) else {
+                continue;
+            };
+            if is_valid_sha256_hex(hex_stem) && !referenced.contains(hex_stem) {
+                remove_file_if_exists(&path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Serializes [`PersistentBaselineState`] into deterministic JSON schema v1.
+fn baseline_state_to_json(state: &PersistentBaselineState) -> JsonValue {
+    let mut root = JsonMap::new();
+    root.insert(
+        "schema_version".to_owned(),
+        JsonValue::from(SYNC_STORE_SCHEMA_VERSION),
+    );
+    root.insert(
+        "last_sync_generation".to_owned(),
+        JsonValue::from(state.last_sync_generation),
+    );
+    root.insert(
+        "last_synced_at".to_owned(),
+        match state.last_synced_at {
+            Some(timestamp) => JsonValue::String(timestamp.to_string()),
+            None => JsonValue::Null,
+        },
+    );
+    let mut entries_map = JsonMap::new();
+    for (path, entry) in &state.entries {
+        entries_map.insert(path.clone(), baseline_entry_to_json(entry));
+    }
+    root.insert("entries".to_owned(), JsonValue::Object(entries_map));
+    JsonValue::Object(root)
+}
+
+/// Serializes one [`PersistentBaselineEntry`] into JSON.
+fn baseline_entry_to_json(entry: &PersistentBaselineEntry) -> JsonValue {
+    let mut object = JsonMap::new();
+    object.insert("byte_size".to_owned(), JsonValue::from(entry.byte_size));
+    object.insert(
+        "entity_id".to_owned(),
+        optional_string_to_json(entry.entity_id.as_deref()),
+    );
+    object.insert(
+        "entity_modified".to_owned(),
+        optional_timestamp_to_json(entry.entity_modified),
+    );
+    object.insert(
+        "max_block_modified".to_owned(),
+        optional_timestamp_to_json(entry.max_block_modified),
+    );
+    object.insert(
+        "previous_remote_etags".to_owned(),
+        JsonValue::Array(
+            entry
+                .previous_remote_etags
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    object.insert(
+        "relative_path".to_owned(),
+        JsonValue::String(entry.relative_path.clone()),
+    );
+    object.insert(
+        "remote_etag".to_owned(),
+        JsonValue::String(entry.remote_etag.as_str().to_owned()),
+    );
+    object.insert(
+        "source_digest".to_owned(),
+        JsonValue::String(entry.source_digest.as_str().to_owned()),
+    );
+    object.insert(
+        "sync_generation".to_owned(),
+        JsonValue::from(entry.sync_generation),
+    );
+    object.insert(
+        "synced_at".to_owned(),
+        JsonValue::String(entry.synced_at.to_string()),
+    );
+    JsonValue::Object(object)
+}
+
+/// Deserializes and validates [`PersistentBaselineState`] from `baseline.json`.
+fn baseline_state_from_json(value: &JsonValue) -> Result<PersistentBaselineState, SyncError> {
+    let root = value
+        .as_object()
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: "baseline.json root must be a JSON object.".to_owned(),
+        })?;
+    let schema_version = root
+        .get("schema_version")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: "baseline.json missing schema_version.".to_owned(),
+        })?;
+    if schema_version != SYNC_STORE_SCHEMA_VERSION {
+        return Err(SyncError::InvalidStoreData {
+            detail: format!("Unsupported baseline.json schema_version {schema_version}."),
+        });
+    }
+    let last_sync_generation = root
+        .get("last_sync_generation")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let last_synced_at = parse_optional_timestamp(root.get("last_synced_at"))?;
+    let entries_obj = root
+        .get("entries")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: "baseline.json entries must be a JSON object.".to_owned(),
+        })?;
+    if entries_obj.len() > MAX_SYNC_BASELINE_ENTRIES {
+        return Err(SyncError::StoreLimitExceeded {
+            limit: MAX_SYNC_BASELINE_ENTRIES,
+            target: BASELINE_FILE_NAME.to_owned(),
+        });
+    }
+    let mut entries = BTreeMap::new();
+    for (key, entry_val) in entries_obj {
+        let entry = baseline_entry_from_json(key, entry_val)?;
+        entries.insert(entry.relative_path.clone(), entry);
+    }
+    Ok(PersistentBaselineState {
+        entries,
+        last_sync_generation,
+        last_synced_at,
+    })
+}
+
+/// Deserializes one [`PersistentBaselineEntry`] from JSON.
+fn baseline_entry_from_json(
+    key: &str,
+    value: &JsonValue,
+) -> Result<PersistentBaselineEntry, SyncError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: format!("Baseline entry '{key}' must be a JSON object."),
+        })?;
+    let byte_size = object
+        .get("byte_size")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: format!("Baseline entry '{key}' missing byte_size."),
+        })?;
+    let relative_path = object
+        .get("relative_path")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(key)
+        .to_owned();
+    let remote_etag_raw = object
+        .get("remote_etag")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: format!("Baseline entry '{key}' missing remote_etag."),
+        })?;
+    let remote_etag =
+        RemoteEtag::new(remote_etag_raw).ok_or_else(|| SyncError::InvalidStoreData {
+            detail: format!("Baseline entry '{key}' has invalid remote_etag."),
+        })?;
+    let source_digest_raw = object
+        .get("source_digest")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: format!("Baseline entry '{key}' missing source_digest."),
+        })?;
+    let source_digest =
+        Revision::parse(source_digest_raw).map_err(|_| SyncError::InvalidStoreData {
+            detail: format!("Baseline entry '{key}' has invalid source_digest."),
+        })?;
+    let synced_at_raw = object
+        .get("synced_at")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: format!("Baseline entry '{key}' missing synced_at."),
+        })?;
+    let synced_at = NomUtcTimestamp::parse_strict(synced_at_raw).ok_or_else(|| {
+        SyncError::InvalidStoreData {
+            detail: format!("Baseline entry '{key}' has invalid synced_at timestamp."),
+        }
+    })?;
+    let sync_generation = object
+        .get("sync_generation")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let entity_id = parse_optional_string(object.get("entity_id"))?;
+    let entity_modified = parse_optional_timestamp(object.get("entity_modified"))?;
+    let max_block_modified = parse_optional_timestamp(object.get("max_block_modified"))?;
+    let mut previous_remote_etags = Vec::new();
+    if let Some(array) = object
+        .get("previous_remote_etags")
+        .and_then(JsonValue::as_array)
+    {
+        for item in array.iter().take(MAX_PREVIOUS_REMOTE_ETAGS) {
+            if let Some(text) = item.as_str() {
+                previous_remote_etags.push(text.to_owned());
+            }
+        }
+    }
+    Ok(PersistentBaselineEntry {
+        byte_size,
+        entity_id,
+        entity_modified,
+        max_block_modified,
+        previous_remote_etags,
+        relative_path,
+        remote_etag,
+        source_digest,
+        sync_generation,
+        synced_at,
+    })
+}
+
+/// Serializes the unresolved conflict map into `conflicts.json` schema v1.
+fn conflicts_map_to_json(conflicts: &BTreeMap<String, SyncConflictReport>) -> JsonValue {
+    let mut root = JsonMap::new();
+    root.insert(
+        "schema_version".to_owned(),
+        JsonValue::from(SYNC_STORE_SCHEMA_VERSION),
+    );
+    let mut list = Vec::with_capacity(conflicts.len());
+    for report in conflicts.values() {
+        list.push(conflict_report_to_json(report));
+    }
+    root.insert("conflicts".to_owned(), JsonValue::Array(list));
+    JsonValue::Object(root)
+}
+
+/// Serializes one [`SyncConflictReport`] into JSON.
+fn conflict_report_to_json(report: &SyncConflictReport) -> JsonValue {
+    let mut object = JsonMap::new();
+    object.insert(
+        "base_excerpt".to_owned(),
+        optional_string_to_json(report.base_excerpt.as_deref()),
+    );
+    object.insert(
+        "base_revision".to_owned(),
+        optional_string_to_json(report.base_revision.as_deref()),
+    );
+    object.insert(
+        "block_ids".to_owned(),
+        JsonValue::Array(
+            report
+                .block_ids
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    object.insert(
+        "conflict_copy_path".to_owned(),
+        optional_string_to_json(report.conflict_copy_path.as_deref()),
+    );
+    object.insert(
+        "conflict_id".to_owned(),
+        JsonValue::String(report.conflict_id.clone()),
+    );
+    object.insert(
+        "detected_at".to_owned(),
+        JsonValue::String(report.detected_at.to_string()),
+    );
+    object.insert(
+        "detail".to_owned(),
+        JsonValue::String(report.detail.clone()),
+    );
+    object.insert(
+        "entity_id".to_owned(),
+        optional_string_to_json(report.entity_id.as_deref()),
+    );
+    object.insert(
+        "handler_id".to_owned(),
+        JsonValue::String(report.handler_id.clone()),
+    );
+    object.insert(
+        "kind".to_owned(),
+        JsonValue::String(report.kind.as_str().to_owned()),
+    );
+    object.insert(
+        "local_excerpt".to_owned(),
+        optional_string_to_json(report.local_excerpt.as_deref()),
+    );
+    object.insert(
+        "local_path".to_owned(),
+        optional_string_to_json(report.local_path.as_deref()),
+    );
+    object.insert(
+        "local_revision".to_owned(),
+        optional_string_to_json(report.local_revision.as_deref()),
+    );
+    object.insert(
+        "relative_path".to_owned(),
+        JsonValue::String(report.relative_path.clone()),
+    );
+    object.insert(
+        "remote_etag".to_owned(),
+        optional_string_to_json(report.remote_etag.as_deref()),
+    );
+    object.insert(
+        "remote_excerpt".to_owned(),
+        optional_string_to_json(report.remote_excerpt.as_deref()),
+    );
+    object.insert(
+        "remote_path".to_owned(),
+        optional_string_to_json(report.remote_path.as_deref()),
+    );
+    object.insert(
+        "remote_revision".to_owned(),
+        optional_string_to_json(report.remote_revision.as_deref()),
+    );
+    JsonValue::Object(object)
+}
+
+/// Deserializes `conflicts.json` into a validated map keyed by `conflict_id`.
+fn conflicts_map_from_json(
+    value: &JsonValue,
+) -> Result<BTreeMap<String, SyncConflictReport>, SyncError> {
+    let root = value
+        .as_object()
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: "conflicts.json root must be a JSON object.".to_owned(),
+        })?;
+    let schema_version = root
+        .get("schema_version")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: "conflicts.json missing schema_version.".to_owned(),
+        })?;
+    if schema_version != SYNC_STORE_SCHEMA_VERSION {
+        return Err(SyncError::InvalidStoreData {
+            detail: format!("Unsupported conflicts.json schema_version {schema_version}."),
+        });
+    }
+    let array = root
+        .get("conflicts")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: "conflicts.json conflicts field must be an array.".to_owned(),
+        })?;
+    if array.len() > MAX_STORED_SYNC_CONFLICTS {
+        return Err(SyncError::StoreLimitExceeded {
+            limit: MAX_STORED_SYNC_CONFLICTS,
+            target: CONFLICTS_FILE_NAME.to_owned(),
+        });
+    }
+    let mut map = BTreeMap::new();
+    for item in array {
+        let report = conflict_report_from_json(item)?;
+        map.insert(report.conflict_id.clone(), report);
+    }
+    Ok(map)
+}
+
+/// Deserializes one [`SyncConflictReport`] from JSON.
+fn conflict_report_from_json(value: &JsonValue) -> Result<SyncConflictReport, SyncError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: "Conflict entry must be a JSON object.".to_owned(),
+        })?;
+    let conflict_id = required_string_field(object, "conflict_id")?;
+    let detail = required_string_field(object, "detail")?;
+    let handler_id = required_string_field(object, "handler_id")?;
+    let kind_raw = required_string_field(object, "kind")?;
+    let kind =
+        ConflictKind::from_str_name(&kind_raw).ok_or_else(|| SyncError::InvalidStoreData {
+            detail: format!("Unknown conflict kind '{kind_raw}'."),
+        })?;
+    let relative_path = required_string_field(object, "relative_path")?;
+    let detected_at_raw = required_string_field(object, "detected_at")?;
+    let detected_at = NomUtcTimestamp::parse_strict(&detected_at_raw).ok_or_else(|| {
+        SyncError::InvalidStoreData {
+            detail: "Conflict detected_at timestamp is invalid.".to_owned(),
+        }
+    })?;
+    let mut block_ids = Vec::new();
+    if let Some(array) = object.get("block_ids").and_then(JsonValue::as_array) {
+        for item in array {
+            if let Some(text) = item.as_str() {
+                block_ids.push(text.to_owned());
+            }
+        }
+    }
+    Ok(SyncConflictReport {
+        base_excerpt: parse_optional_string(object.get("base_excerpt"))?,
+        base_revision: parse_optional_string(object.get("base_revision"))?,
+        block_ids,
+        conflict_copy_path: parse_optional_string(object.get("conflict_copy_path"))?,
+        conflict_id,
+        detected_at,
+        detail,
+        entity_id: parse_optional_string(object.get("entity_id"))?,
+        handler_id,
+        kind,
+        local_excerpt: parse_optional_string(object.get("local_excerpt"))?,
+        local_path: parse_optional_string(object.get("local_path"))?,
+        local_revision: parse_optional_string(object.get("local_revision"))?,
+        relative_path,
+        remote_etag: parse_optional_string(object.get("remote_etag"))?,
+        remote_excerpt: parse_optional_string(object.get("remote_excerpt"))?,
+        remote_path: parse_optional_string(object.get("remote_path"))?,
+        remote_revision: parse_optional_string(object.get("remote_revision"))?,
+    })
+}
+
+/// Extracts the 64-character lowercase SHA-256 hex digest from a canonical `sha256:<hex>` revision.
+fn extract_revision_hex(revision: &str) -> Option<&str> {
+    let hex = revision.strip_prefix(CONTENT_REVISION_PREFIX)?;
+    is_valid_sha256_hex(hex).then_some(hex)
+}
+
+/// Converts an optional string into `JsonValue::String` or `JsonValue::Null`.
+fn optional_string_to_json(value: Option<&str>) -> JsonValue {
+    match value {
+        Some(text) => JsonValue::String(text.to_owned()),
+        None => JsonValue::Null,
+    }
+}
+
+/// Converts an optional [`NomUtcTimestamp`] into ISO-8601 UTC JSON string or `JsonValue::Null`.
+fn optional_timestamp_to_json(value: Option<NomUtcTimestamp>) -> JsonValue {
+    match value {
+        Some(timestamp) => JsonValue::String(timestamp.to_string()),
+        None => JsonValue::Null,
+    }
+}
+
+/// Parses an optional JSON string field (`Null` or absent yields `None`).
+fn parse_optional_string(value: Option<&JsonValue>) -> Result<Option<String>, SyncError> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(SyncError::InvalidStoreData {
+            detail: "Expected JSON string or null field.".to_owned(),
+        }),
+    }
+}
+
+/// Parses an optional JSON ISO-8601 UTC timestamp field.
+fn parse_optional_timestamp(
+    value: Option<&JsonValue>,
+) -> Result<Option<NomUtcTimestamp>, SyncError> {
+    match parse_optional_string(value)? {
+        None => Ok(None),
+        Some(text) => {
+            let parsed = NomUtcTimestamp::parse_strict(&text).ok_or_else(|| {
+                SyncError::InvalidStoreData {
+                    detail: format!("Invalid UTC timestamp '{text}' in sync store."),
+                }
+            })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
+/// Reads a required JSON string field from `object`.
+fn required_string_field(
+    object: &JsonMap<String, JsonValue>,
+    field: &str,
+) -> Result<String, SyncError> {
+    object
+        .get(field)
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| SyncError::InvalidStoreData {
+            detail: format!("Missing required string field '{field}' in sync store."),
+        })
+}
+
+/// Verifies `path` does not exist as a symlink or non-directory when present.
+fn ensure_dir_not_symlinked(path: &Path) -> Result<(), SyncError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(SyncError::Io(IoError::new(
+                    ErrorKind::InvalidInput,
+                    "Sync metadata directory must be a non-symlink directory.",
+                )));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(SyncError::Io(error)),
+    }
+}
+
+/// Creates `path` if missing and verifies it is a non-symlink directory.
+fn ensure_dir_exists_not_symlinked(path: &Path) -> Result<(), SyncError> {
+    ensure_dir_not_symlinked(path)?;
+    fs::create_dir_all(path)?;
+    ensure_dir_not_symlinked(path)
+}
+
+/// Checks whether `path` exists without following symlinks.
+fn path_exists_via_lstat(path: &Path) -> Result<bool, SyncError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(SyncError::Io(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::sync::conflict::SyncConflictBuilder;
+
+    use super::*;
+
+    fn unique_temp_vault(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "stratomicon-sync-store-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn utc(raw: &str) -> NomUtcTimestamp {
+        NomUtcTimestamp::parse_strict(raw).expect("valid utc")
+    }
+
+    #[test]
+    fn baseline_and_conflict_roundtrip_and_gc_orphaned_blobs() {
+        let vault_root = unique_temp_vault("roundtrip");
+        let store = SyncLocalStore::new(&vault_root);
+
+        assert!(store
+            .load_baseline_state()
+            .expect("empty baseline")
+            .entries
+            .is_empty());
+        assert!(store.list_conflicts().expect("empty conflicts").is_empty());
+
+        let bytes_v1 = b"NOM 1.0.0\n\ndocument 1aBcDeFgHi 2026-06-01T10:00:00Z {\n}\n";
+        let rev_v1 = store.write_baseline_blob(bytes_v1).expect("write v1 blob");
+        let etag_v1 = RemoteEtag::new("etag-1").expect("etag 1");
+
+        let mut state = PersistentBaselineState {
+            entries: BTreeMap::new(),
+            last_sync_generation: 3,
+            last_synced_at: Some(utc("2026-06-01T10:00:00Z")),
+        };
+        let entry_v1 = PersistentBaselineEntry {
+            byte_size: bytes_v1.len() as u64,
+            entity_id: Some("1aBcDeFgHi".to_owned()),
+            entity_modified: Some(utc("2026-06-01T10:00:00Z")),
+            max_block_modified: Some(utc("2026-06-01T10:00:00Z")),
+            previous_remote_etags: Vec::new(),
+            relative_path: "Note.nom".to_owned(),
+            remote_etag: etag_v1.clone(),
+            source_digest: rev_v1,
+            sync_generation: 3,
+            synced_at: utc("2026-06-01T10:00:00Z"),
+        };
+        state
+            .entries
+            .insert("Note.nom".to_owned(), entry_v1.clone());
+        store.save_baseline_state(&state).expect("save v1");
+
+        let reloaded = store.load_baseline_state().expect("reload v1");
+        assert_eq!(reloaded, state);
+        let blob = store
+            .read_baseline_bytes(&reloaded.entries["Note.nom"])
+            .expect("read blob")
+            .expect("blob present");
+        assert_eq!(blob, bytes_v1);
+
+        // Advance to v2, verify prior ETag inheritance and orphan GC of v1 blob.
+        let bytes_v2 = b"NOM 1.0.0\n\ndocument 1aBcDeFgHi 2026-06-01T11:00:00Z {\n}\n";
+        let rev_v2 = store.write_baseline_blob(bytes_v2).expect("write v2 blob");
+        let etag_v2 = RemoteEtag::new("etag-2").expect("etag 2");
+        let mut entry_v2 = PersistentBaselineEntry {
+            byte_size: bytes_v2.len() as u64,
+            entity_id: Some("1aBcDeFgHi".to_owned()),
+            entity_modified: Some(utc("2026-06-01T11:00:00Z")),
+            max_block_modified: Some(utc("2026-06-01T11:00:00Z")),
+            previous_remote_etags: Vec::new(),
+            relative_path: "Note.nom".to_owned(),
+            remote_etag: etag_v2,
+            source_digest: rev_v2,
+            sync_generation: 4,
+            synced_at: utc("2026-06-01T11:00:00Z"),
+        };
+        entry_v2.inherit_prior_etags(&entry_v1);
+        assert!(entry_v2.has_prior_etag(&etag_v1));
+        state.entries.insert("Note.nom".to_owned(), entry_v2);
+        state.record_sync_generation(4);
+        store.save_baseline_state(&state).expect("save v2");
+
+        let v1_blob_count = fs::read_dir(vault_root.join(".stratomicon/sync/blobs"))
+            .expect("read blobs dir")
+            .count();
+        assert_eq!(
+            v1_blob_count, 1,
+            "orphaned v1 blob must be garbage-collected"
+        );
+
+        // Persist and clear a conflict report.
+        let report = SyncConflictReport::build(SyncConflictBuilder {
+            base_bytes: Some(bytes_v1),
+            block_ids: vec!["b1".to_owned()],
+            conflict_copy_path: None,
+            detected_at: utc("2026-06-01T12:00:00Z"),
+            detail: "Concurrent deletion conflict.",
+            entity_id: Some("1aBcDeFgHi".to_owned()),
+            handler_id: "nom-sync-1.0.0",
+            kind: ConflictKind::DeletionConflict,
+            local_bytes: Some(bytes_v2),
+            local_path: None,
+            relative_path: "Note.nom",
+            remote_bytes: Some(bytes_v1),
+            remote_etag: Some("etag-2".to_owned()),
+            remote_path: None,
+        });
+        let mut conflicts = BTreeMap::new();
+        conflicts.insert(report.conflict_id.clone(), report.clone());
+        store.save_conflict_map(&conflicts).expect("save conflicts");
+
+        let listed = store.list_conflicts().expect("list conflicts");
+        assert_eq!(listed, vec![report.clone()]);
+        let status = store.status_snapshot().expect("status");
+        assert_eq!(status.baseline_entry_count, 1);
+        assert_eq!(status.last_sync_generation, 4);
+        assert_eq!(status.unresolved_conflict_count, 1);
+
+        let (removed, remaining) = store
+            .clear_conflict(&report.conflict_id)
+            .expect("clear conflict");
+        assert!(removed);
+        assert!(remaining.is_empty());
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+}

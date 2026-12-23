@@ -34,6 +34,8 @@ pub(crate) enum MutationKind {
     StructuralPathOperation,
     /// Canonical structured `.nom` entity create or save (Layer 1 + `NOM Sync 1.0.0` + Layer 2 write gate).
     StructuredNom,
+    /// OCC-protected synchronization engine write (`MutationOrigin::Sync`, Layer 1 + non-blocking Layer 2).
+    SyncWrite,
 }
 
 /// Identifies the initiating caller category entering [`super::coordinator::MutationCoordinator`].
@@ -267,7 +269,7 @@ const fn is_allowed_revision_check(kind: MutationKind, check: &RevisionCheck) ->
         MutationKind::ExternalReconciliation => {
             matches!(check, RevisionCheck::ExternalReconciliation)
         }
-        MutationKind::HistoryRestore => {
+        MutationKind::HistoryRestore | MutationKind::SyncWrite => {
             matches!(check, RevisionCheck::ExactOrMustNotExist(_))
         }
     }

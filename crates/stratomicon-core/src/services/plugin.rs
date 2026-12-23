@@ -12,7 +12,8 @@ use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseError};
 use stratomicon_plugin::{
     ActiveCoreVaultSeed, ActivePluginRuleset, ConfigTierPolicy, CorePluginLoadReport,
     CorePluginWhitelist, PluginDescriptor, PluginOrigin, PluginPermission, PluginRegistry,
-    PluginTrustPolicy, ResolvedSyncRules, RulesetDeclSpec,
+    PluginSyncReconcileRequest, PluginTrustPolicy, ResolvedSyncRules, RulesetDeclSpec,
+    SyncDecision, WasmEngine,
 };
 use stratomicon_ruleset::{
     check_ruleset, compile, validate, CompileError, CompileErrorCode, CompiledRegistry,
@@ -58,6 +59,21 @@ impl PluginService {
         Self {
             read_handle,
             registry: PluginRegistry::new(PluginTrustPolicy::new()),
+            rulesets,
+        }
+    }
+
+    /// Creates an empty plugin service backed by an explicit [`WasmEngine`] implementation.
+    #[must_use]
+    pub(crate) fn with_wasm_engine(
+        read_handle: CoreReadHandle,
+        wasm_engine: Arc<dyn WasmEngine>,
+    ) -> Self {
+        let rulesets = Arc::new(CompiledRegistry::empty());
+        read_handle.publish_rulesets(Arc::clone(&rulesets));
+        Self {
+            read_handle,
+            registry: PluginRegistry::with_engine(PluginTrustPolicy::new(), wasm_engine),
             rulesets,
         }
     }
@@ -240,6 +256,20 @@ impl PluginService {
     #[must_use]
     pub(crate) const fn registry(&self) -> &PluginRegistry {
         &self.registry
+    }
+
+    /// Invokes a plugin's byte-based `on_sync_conflict` hook under active trust and WASM policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Plugin`] when the plugin is inactive, lacks `sync:rules`, WASM is
+    /// disallowed, or execution fails.
+    pub(crate) fn reconcile_via_plugin(
+        &self,
+        plugin_id: &str,
+        request: PluginSyncReconcileRequest<'_>,
+    ) -> Result<SyncDecision, CoreError> {
+        Ok(self.registry.reconcile_via_plugin(plugin_id, request)?)
     }
 
     /// Enforces that `plugin_id` is active and declares `permission`.

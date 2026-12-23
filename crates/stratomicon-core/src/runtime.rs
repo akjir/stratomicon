@@ -29,6 +29,9 @@ pub const MAX_VAULT_PATH_BYTES: usize = 4096;
 /// Required file extension for canonical Stratomicon documents.
 pub const NOM_EXTENSION: &str = ".nom";
 
+/// Subdirectory inside `.stratomicon/` storing local synchronization baseline and conflict state.
+pub const SYNC_SUBDIRECTORY: &str = "sync";
+
 /// Pure in-memory session state machine coordinating Stratomicon core metadata and single-vault lifecycle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CoreSession {

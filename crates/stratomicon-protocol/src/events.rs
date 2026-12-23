@@ -165,6 +165,14 @@ pub enum CoreEventDto {
         /// Machine-readable reason code.
         reason: String,
     },
+    /// Unresolved synchronization conflicts in `.stratomicon/sync/conflicts.json` changed.
+    #[serde(rename_all = "camelCase")]
+    SyncConflictsChanged {
+        /// Sorted deterministic conflict identifiers (`sc-<16-hex>`) currently unresolved.
+        conflict_ids: Vec<String>,
+        /// Total count of unresolved synchronization conflicts currently persisted.
+        unresolved_count: usize,
+    },
     /// A watched desktop OS directory reported a filesystem change.
     #[serde(rename_all = "camelCase")]
     SystemFsChanged {
@@ -254,6 +262,7 @@ impl From<CoreEvent> for CoreEventDto {
                 FolderRenamed { new_relative_path, old_relative_path },
                 LogsUpdated { error_count, revision, total_entries, warning_count },
                 ResyncRequired { reason },
+                SyncConflictsChanged { conflict_ids, unresolved_count },
                 SystemFsChanged { change_kind, path, watch_id },
                 VaultClosed { previous_vault_path },
                 VaultClosing { vault_path },

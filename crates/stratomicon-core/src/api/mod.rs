@@ -17,12 +17,14 @@ mod logging;
 mod plugin_wasm;
 mod plugins;
 mod ruleset;
+mod sync;
 mod vault;
 mod workspace_state;
 
 use std::sync::Arc;
 
 use stratomicon_library::NomUtcTimestamp;
+use stratomicon_plugin::WasmEngine;
 
 use crate::clock::{SyncClock, SystemClock};
 use crate::error::CoreError;
@@ -75,6 +77,28 @@ impl CoreApi {
             events: EventBus::new(),
             logging: LogService::new(),
             plugins: PluginService::new(read_handle.clone()),
+            vault_session: VaultSession::new(mode, read_handle.clone()),
+            read_handle,
+            workspace: WorkspaceService::new(),
+        }
+    }
+
+    /// Creates a new isolated core API instance backed by explicit injectable [`SyncClock`] and [`WasmEngine`].
+    #[must_use]
+    pub fn with_clock_and_wasm_engine(
+        mode: RuntimeMode,
+        clock: Arc<dyn SyncClock>,
+        wasm_engine: Arc<dyn WasmEngine>,
+    ) -> Self {
+        let read_handle = CoreReadHandle::new();
+        Self {
+            active_source: MutationSource::Core,
+            change_groups: ChangeGroupService::new(),
+            clock,
+            config: ConfigService::new(),
+            events: EventBus::new(),
+            logging: LogService::new(),
+            plugins: PluginService::with_wasm_engine(read_handle.clone(), wasm_engine),
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
             workspace: WorkspaceService::new(),

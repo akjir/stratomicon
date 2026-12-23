@@ -169,6 +169,11 @@ impl SyncRemote for SimulatedDeviceRemote {
         self.remote
             .delete_object_for(Some(self.device_id.as_str()), path, expected_etag)
     }
+
+    fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+        self.remote
+            .sync_generation_for(Some(self.device_id.as_str()))
+    }
 }
 
 /// Deterministic, thread-safe in-memory [`SyncRemote`] implementation with fault injection and
@@ -408,6 +413,13 @@ impl SimulatedRemote {
     pub fn write_sequence(&self) -> Result<u64, RemoteError> {
         let state = self.lock_state()?;
         Ok(state.write_sequence)
+    }
+
+    /// Returns the remote write sequence generation after enforcing device online status.
+    fn sync_generation_for(&self, device_id: Option<&str>) -> Result<Option<u64>, RemoteError> {
+        let state = self.lock_state()?;
+        check_device_online(&state, device_id)?;
+        Ok(Some(state.write_sequence))
     }
 
     /// Executes CAS-protected deletion on behalf of an optional `device_id`.
@@ -776,6 +788,10 @@ impl SyncRemote for SimulatedRemote {
 
     fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
         self.delete_object_for(None, path, expected_etag)
+    }
+
+    fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
+        self.sync_generation_for(None)
     }
 }
 

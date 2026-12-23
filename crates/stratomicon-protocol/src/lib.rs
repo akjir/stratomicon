@@ -22,6 +22,7 @@ mod plugins;
 mod query;
 mod ruleset_schema;
 mod ruleset_validation;
+mod sync;
 mod telemetry;
 mod vault;
 mod workspace_state;
@@ -82,6 +83,10 @@ pub use crate::ruleset_schema::{
 };
 pub use crate::ruleset_validation::{
     CompileErrorDto, EntityValidationStatusDto, ValidationDiagnosticDto, ValidationReportDto,
+};
+pub use crate::sync::{
+    ConflictKindDto, DeletionResolutionDto, SyncConflictReportDto, SyncCycleSummaryDto,
+    SyncStatusDto,
 };
 pub use crate::telemetry::{
     LockAccessKind, LockOperationStatsDto, LockStatsDto, LockTelemetryRecorder,

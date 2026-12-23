@@ -23,6 +23,7 @@
 //!    prompting (`SyncDecision::DeferToUser`) or `KeepBoth`.
 
 use serde::{Deserialize, Serialize};
+use stratomicon_library::sha256_hex;
 
 /// Policy governing how synchronization conflicts between local and remote revisions are resolved.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -136,6 +137,21 @@ impl MemoryAuthority {
     }
 }
 
+/// Byte-based 3-way reconciliation request routed to a plugin's `on_sync_conflict` hook.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginSyncReconcileRequest<'a> {
+    /// Common ancestor baseline bytes `B`, when previously synchronized.
+    pub baseline: Option<&'a [u8]>,
+    /// Exact local file bytes `L`.
+    pub local: &'a [u8],
+    /// Explicit deterministic UTC instant in signed seconds since `1970-01-01T00:00:00Z`.
+    pub now_utc_seconds: i64,
+    /// Normalized vault-relative path of the file being reconciled.
+    pub relative_path: &'a str,
+    /// Exact remote file bytes `R`.
+    pub remote: &'a [u8],
+}
+
 /// Effective sync rules resolved for a specific vault file path.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -179,20 +195,55 @@ pub struct SyncFileState {
     pub size_bytes: Option<u64>,
 }
 
+impl SyncFileState {
+    /// Builds a content-hashed [`SyncFileState`] from exact raw bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            content_bytes: Some(bytes.to_vec()),
+            content_hash: Some(format!("sha256:{}", sha256_hex(bytes))),
+            modified_unix_ms: None,
+            size_bytes: Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
 /// Serializable input passed to a plugin's programmatic sync or file-read hook.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncHookContext {
+    /// Optional common ancestor baseline state `B` for 3-way plugin reconciliation.
+    #[serde(default)]
+    pub baseline_state: Option<SyncFileState>,
     /// Current on-disk file state when present.
     pub disk_state: Option<SyncFileState>,
     /// Lifecycle event triggering this hook call.
     pub hook: SyncHookKind,
     /// Current in-memory buffer state when present.
     pub local_memory_state: Option<SyncFileState>,
+    /// Optional explicit deterministic UTC instant in signed seconds since `1970-01-01T00:00:00Z`.
+    #[serde(default)]
+    pub now_utc_seconds: Option<i64>,
     /// Normalized relative path of the vault file.
     pub relative_path: String,
     /// Optional remote synchronization state when syncing against a server.
     pub remote_state: Option<SyncFileState>,
+}
+
+impl SyncHookContext {
+    /// Constructs a deterministic 3-way [`SyncHookKind::OnSyncConflict`] context from raw bytes.
+    #[must_use]
+    pub fn for_reconcile(request: PluginSyncReconcileRequest<'_>) -> Self {
+        Self {
+            baseline_state: request.baseline.map(SyncFileState::from_bytes),
+            disk_state: Some(SyncFileState::from_bytes(request.local)),
+            hook: SyncHookKind::OnSyncConflict,
+            local_memory_state: None,
+            now_utc_seconds: Some(request.now_utc_seconds),
+            relative_path: request.relative_path.to_owned(),
+            remote_state: Some(SyncFileState::from_bytes(request.remote)),
+        }
+    }
 }
 
 /// Lifecycle hook event kinds that a plugin WASM module can implement.
@@ -375,6 +426,7 @@ mod tests {
         }
 
         let context = SyncHookContext {
+            baseline_state: Some(SyncFileState::from_bytes(b"base")),
             disk_state: Some(SyncFileState {
                 content_bytes: Some(b"disk".to_vec()),
                 content_hash: Some("sha256:disk".into()),
@@ -383,6 +435,7 @@ mod tests {
             }),
             hook: SyncHookKind::OnSyncConflict,
             local_memory_state: None,
+            now_utc_seconds: Some(1_700_000_002),
             relative_path: "tasks/board.json".into(),
             remote_state: Some(SyncFileState {
                 content_bytes: Some(b"remote".to_vec()),
@@ -396,6 +449,23 @@ mod tests {
         let decoded_context: SyncHookContext =
             serde_json::from_str(&encoded_context).expect("SyncHookContext must deserialize");
         assert_eq!(decoded_context, context);
+
+        let from_req = SyncHookContext::for_reconcile(PluginSyncReconcileRequest {
+            baseline: Some(b"base"),
+            local: b"local",
+            now_utc_seconds: 1_700_000_002,
+            relative_path: "plans/sprint.tdf",
+            remote: b"remote",
+        });
+        assert_eq!(from_req.hook, SyncHookKind::OnSyncConflict);
+        assert_eq!(from_req.now_utc_seconds, Some(1_700_000_002));
+        assert_eq!(
+            from_req
+                .baseline_state
+                .as_ref()
+                .and_then(|state| state.content_bytes.as_deref()),
+            Some(b"base".as_slice())
+        );
 
         let decisions = [
             SyncDecision::AcceptLocal,
