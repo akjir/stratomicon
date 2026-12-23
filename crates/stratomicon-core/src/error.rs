@@ -166,6 +166,12 @@ pub enum CoreError {
     FolderNotEmpty,
     /// Requested vault folder does not exist on disk.
     FolderNotFound,
+    /// Requested local history snapshot entry identifier was not found.
+    HistoryEntryNotFound,
+    /// History query, restore, or purge arguments were invalid or exceeded bounds.
+    HistoryInvalidInput,
+    /// Stored local history snapshot blob was missing, unreadable, or failed SHA-256 verification.
+    HistorySnapshotCorrupt,
     /// `SQLite` index is degraded and cannot serve index-dependent queries until repaired or rebuilt.
     IndexDegraded,
     /// `SQLite` index operation failed with a wrapped cause.
@@ -511,6 +517,18 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::FieldNotFound => {
             ErrorPresentation::new("field_not_found", "Target entity field was not found.")
         }
+        CoreError::HistoryEntryNotFound => ErrorPresentation::new(
+            "history_entry_not_found",
+            "Requested local history entry was not found.",
+        ),
+        CoreError::HistoryInvalidInput => ErrorPresentation::new(
+            "history_invalid_input",
+            "History request parameters are invalid or exceed allowed bounds.",
+        ),
+        CoreError::HistorySnapshotCorrupt => ErrorPresentation::new(
+            "history_snapshot_corrupt",
+            "Stored local history snapshot is missing or failed integrity verification.",
+        ),
         CoreError::IndexDegraded => ErrorPresentation::new(
             "index_degraded",
             "SQLite index is degraded and requires repair or rebuild.",
@@ -781,6 +799,9 @@ mod tests {
             CoreError::FolderMoveIntoSelf => "folder_move_into_self",
             CoreError::FolderNotEmpty => "folder_not_empty",
             CoreError::FolderNotFound => "folder_not_found",
+            CoreError::HistoryEntryNotFound => "history_entry_not_found",
+            CoreError::HistoryInvalidInput => "history_invalid_input",
+            CoreError::HistorySnapshotCorrupt => "history_snapshot_corrupt",
             CoreError::IndexDegraded => "index_degraded",
             CoreError::IndexFailure(_) => "index_failure",
             CoreError::InvalidBlockPatch => "invalid_block_patch",
@@ -865,6 +886,13 @@ mod tests {
             CoreError::FolderMoveIntoSelf => "Folder cannot be moved inside itself.",
             CoreError::FolderNotEmpty => "Folder is not empty.",
             CoreError::FolderNotFound => "Requested vault folder was not found.",
+            CoreError::HistoryEntryNotFound => "Requested local history entry was not found.",
+            CoreError::HistoryInvalidInput => {
+                "History request parameters are invalid or exceed allowed bounds."
+            }
+            CoreError::HistorySnapshotCorrupt => {
+                "Stored local history snapshot is missing or failed integrity verification."
+            }
             CoreError::IndexDegraded => "SQLite index is degraded and requires repair or rebuild.",
             CoreError::IndexFailure(_) => "SQLite index operation failed.",
             CoreError::InvalidBlockPatch => {
@@ -962,6 +990,9 @@ mod tests {
             CoreError::FolderMoveIntoSelf,
             CoreError::FolderNotEmpty,
             CoreError::FolderNotFound,
+            CoreError::HistoryEntryNotFound,
+            CoreError::HistoryInvalidInput,
+            CoreError::HistorySnapshotCorrupt,
             CoreError::IndexDegraded,
             CoreError::IndexFailure(Box::new(IoError::other("raw sql text"))),
             CoreError::InvalidBlockPatch,

@@ -202,6 +202,7 @@ Every Core module scope (and, where specified, individual security-critical fiel
 | `core` | `portable` | None (host Core only) | Forbidden | All platforms |
 | `editor` | `portable` | `app-base` | **Allowed (public)** | All platforms |
 | `file-handling` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
+| `history` | `local_only` | None (host Shell/Core only) | Forbidden | All platforms |
 | `logging` | `device_only` | `app-log` | Forbidden | All platforms |
 | `plugins` | `local_only` *(except `wasm_enabled`: `device_only`)* | None (host Shell/Core only) | Forbidden | All platforms |
 | `server` | `device_only` | None (host Shell/Core only) | Forbidden | Desktop (Windows, Linux) and Standalone CLI; unavailable on Android |
@@ -249,7 +250,17 @@ Local per-device non-`.nom` file open overrides, strictly separate from vault We
   - `plugin_id` (`ident`, `length 1 32`, matching `[a-z][a-z0-9-]{0,31}`): REQUIRED when `action == plugin` and FORBIDDEN when `action` is `external` or `none` (`ConfigValidationFailed`).
   - Removing `handler <extension_key>` restores automatic precedence routing (highest-priority active plugin handler, or built-in fallback).
 
-#### 6. `logging` (`device_only`; writable by Core plugin `app-log`)
+#### 6. `history` (`local_only`)
+
+Controls optional device-local document version history stored exclusively under `<vault_root>/.stratomicon/history/` (never synced, never indexed, never written inside `.nom` files; configurable per vault in `tier vault_local` with device defaults in `tier device`, forbidden in `tier vault_shared`):
+
+- `enabled` (`bool`, default `true`): Enables automatic pre-write snapshot capture inside `MutationCoordinator` before content overwrites and deletions. Setting `false` stops capturing new snapshots immediately without creating `.stratomicon/history/`.
+- `max_entries_per_document` (`int`, `range 1 1000`, default `50`): Maximum retained snapshot entries per individual document (`entity_id`, or `path` when non-`.nom`); oldest entries and unreferenced blobs are pruned deterministically on capture.
+- `max_age_days` (`int`, `range 1 3650`, default `30`): Maximum retention age in days before expired entries and unreferenced blobs are pruned deterministically on capture.
+- `max_total_bytes` (`int`, `range 1 10737418240`, default `67108864` / `64 MiB`): Maximum total unique snapshot blob bytes retained across the vault; oldest entries across all documents are evicted first until usage stays within budget.
+- `excluded_paths` (Optional list of `1..=64` `QuotedString` patterns, default empty / omitted): Exact relative paths, directory prefixes (`"private/"`), or deterministic globs (`*`, `**`, `?`) excluded from history capture to protect sensitive files. Rejects empty entries, NUL/newlines, and `.`/`..` traversal segments.
+
+#### 7. `logging` (`device_only`; writable by Core plugin `app-log`)
 
 Controls unified diagnostic logging (see [`docs/specs/strat-logging-spec-0.1.0.md`](strat-logging-spec-0.1.0.md)); mutations synchronize the live logger immediately:
 

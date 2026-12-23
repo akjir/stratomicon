@@ -223,7 +223,7 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(tool_names.len(), 35);
+        assert_eq!(tool_names.len(), 38);
         let mut sorted_names = tool_names.clone();
         sorted_names.sort_unstable();
         assert_eq!(
@@ -236,8 +236,10 @@ mod tests {
                 && !tool_names.contains(&"set_plugin_host_permissions")
                 && !tool_names.contains(&"reveal_file_in_explorer")
                 && !tool_names.contains(&"plugin_move_vault_file")
-                && !tool_names.contains(&"plugin_rename_folder"),
-            "privileged trust toggles and desktop explorer commands must not be exposed to MCP agents"
+                && !tool_names.contains(&"plugin_rename_folder")
+                && !tool_names.contains(&"purge_document_history")
+                && !tool_names.contains(&"purge_vault_history"),
+            "privileged trust toggles, desktop explorer commands, and destructive history purges must not be exposed to MCP agents"
         );
     }
 

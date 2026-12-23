@@ -15,6 +15,7 @@ mod entities;
 mod entity_patches;
 mod events;
 mod files;
+mod history;
 mod logging;
 mod nom_ast;
 mod plugins;
@@ -56,6 +57,11 @@ pub use crate::files::{
     ConditionalBinaryResponse, DeletedFolderDto, FileHandlerPluginOptionDto,
     FileHandlerPreferenceDto, MovedVaultFileDto, OpenedVaultFileDto, RawTextFileDetailDto,
     RenamedFolderDto, VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto,
+};
+pub use crate::history::{
+    DocumentHistoryListDto, HistoryEntryMetaDto, HistorySnapshotDto, ListDocumentHistoryRequestDto,
+    PurgeDocumentHistoryRequestDto, PurgeHistoryResultDto, RestoreDocumentVersionRequestDto,
+    RestoreDocumentVersionResultDto,
 };
 pub use crate::logging::{LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto};
 pub use crate::nom_ast::{

@@ -21,6 +21,14 @@ const VALID_CHANGE_GROUP_STATUSES = new Set([
     "completed",
     "partially_failed",
 ]);
+const VALID_HISTORY_ORIGINS = new Set([
+    "external_reconciliation",
+    "mcp",
+    "plugin",
+    "restore",
+    "sync",
+    "user",
+]);
 const VALID_INDEX_HEALTH_STATUSES = new Set(["current", "degraded", "dirty", "rebuilding"]);
 const VALID_INDEX_REPAIR_ACTIONS = new Set(["full_rebuild", "none", "single_file_repair"]);
 
@@ -158,6 +166,147 @@ export function normalizeEntityMutationResult(payload, transportKind) {
         relativePath: /** @type {string} */ (record.relativePath),
         revision: /** @type {string} */ (record.revision),
         validation: normalizeValidationReport(record.validation, transportKind),
+    };
+}
+
+/**
+ * Validates one local version history metadata entry DTO.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {HistoryEntryMeta}
+ */
+export function normalizeHistoryEntryMeta(payload, transportKind) {
+    const message = "Backend returned an invalid history entry metadata payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.entryId === "string" &&
+        record.entryId.length > 0 &&
+        typeof record.path === "string" &&
+        typeof record.capturedAt === "string" &&
+        typeof record.operation === "string" &&
+        typeof record.origin === "string" &&
+        VALID_HISTORY_ORIGINS.has(record.origin) &&
+        typeof record.previousRevision === "string" &&
+        Number.isFinite(record.byteSize);
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        byteSize: /** @type {number} */ (record.byteSize),
+        capturedAt: /** @type {string} */ (record.capturedAt),
+        changeGroupId: typeof record.changeGroupId === "string" ? record.changeGroupId : null,
+        entityId: typeof record.entityId === "string" ? record.entityId : null,
+        entryId: /** @type {string} */ (record.entryId),
+        operation: /** @type {string} */ (record.operation),
+        origin: /** @type {HistoryOrigin} */ (record.origin),
+        path: /** @type {string} */ (record.path),
+        previousRevision: /** @type {string} */ (record.previousRevision),
+        resultingRevision:
+            typeof record.resultingRevision === "string" ? record.resultingRevision : null,
+    };
+}
+
+/**
+ * Validates a bounded local version history listing returned by `listDocumentHistory`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {DocumentHistoryList}
+ */
+export function normalizeDocumentHistoryList(payload, transportKind) {
+    const message = "Backend returned an invalid document history list payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.enabled === "boolean" &&
+        Array.isArray(record.entries) &&
+        Number.isFinite(record.totalBytes) &&
+        Number.isFinite(record.totalCount) &&
+        typeof record.truncated === "boolean";
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        enabled: /** @type {boolean} */ (record.enabled),
+        entries: /** @type {Array<unknown>} */ (record.entries).map((entry) =>
+            normalizeHistoryEntryMeta(entry, transportKind)
+        ),
+        totalBytes: /** @type {number} */ (record.totalBytes),
+        totalCount: /** @type {number} */ (record.totalCount),
+        truncated: /** @type {boolean} */ (record.truncated),
+    };
+}
+
+/**
+ * Validates a verified historical snapshot payload returned by `getHistorySnapshot`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {HistorySnapshot}
+ */
+export function normalizeHistorySnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid history snapshot payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.bytesBase64 === "string" &&
+        typeof record.isUtf8 === "boolean" &&
+        (record.content === null || typeof record.content === "string");
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        bytesBase64: /** @type {string} */ (record.bytesBase64),
+        content: typeof record.content === "string" ? record.content : null,
+        entry: normalizeHistoryEntryMeta(record.entry, transportKind),
+        isUtf8: /** @type {boolean} */ (record.isUtf8),
+    };
+}
+
+/**
+ * Validates a local version history purge summary returned by `purgeDocumentHistory` or `purgeVaultHistory`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {PurgeHistoryResult}
+ */
+export function normalizePurgeHistoryResult(payload, transportKind) {
+    const message = "Backend returned an invalid history purge result payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        Number.isFinite(record.deletedBlobs) &&
+        Number.isFinite(record.deletedEntries) &&
+        Number.isFinite(record.reclaimedBytes);
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        deletedBlobs: /** @type {number} */ (record.deletedBlobs),
+        deletedEntries: /** @type {number} */ (record.deletedEntries),
+        reclaimedBytes: /** @type {number} */ (record.reclaimedBytes),
+    };
+}
+
+/**
+ * Validates a local version restore result returned by `restoreDocumentVersion`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {RestoreDocumentVersionResult}
+ */
+export function normalizeRestoreDocumentVersionResult(payload, transportKind) {
+    const message = "Backend returned an invalid history restore result payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const valid =
+        typeof record.relativePath === "string" &&
+        typeof record.restoredFromEntryId === "string" &&
+        typeof record.revision === "string";
+    if (!valid) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        backupEntryId: typeof record.backupEntryId === "string" ? record.backupEntryId : null,
+        entityId: typeof record.entityId === "string" ? record.entityId : null,
+        indexStatus: normalizeIndexStatus(record.indexStatus, transportKind),
+        previousRevision:
+            typeof record.previousRevision === "string" ? record.previousRevision : null,
+        relativePath: /** @type {string} */ (record.relativePath),
+        restoredFromEntryId: /** @type {string} */ (record.restoredFromEntryId),
+        revision: /** @type {string} */ (record.revision),
     };
 }
 

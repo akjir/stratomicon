@@ -24,6 +24,7 @@ use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus};
+use crate::history::{HistoryCaptureInput, HistoryRetentionPolicy, HistoryStore};
 use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus};
 use crate::logging::{LogLevel, LogSource, LogStore, LogSubsystem};
 use crate::services::telemetry::EventLogSink;
@@ -46,6 +47,8 @@ pub(crate) struct MutationCoordinator<
 > {
     events: &'a mut EventBus,
     files: &'a FileStore,
+    history: &'a mut HistoryStore,
+    history_policy: HistoryRetentionPolicy,
     index: &'a mut IndexService,
     index_observer: H,
     logger: &'a mut LogStore,
@@ -67,10 +70,12 @@ impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, VaultIndexHealthObserv
         vault_epoch: u64,
         origin: MutationOrigin,
     ) -> Self {
-        let (files, index) = open_vault.parts_mut();
+        let (files, index, history) = open_vault.parts_mut();
         Self {
             events,
             files,
+            history,
+            history_policy: HistoryRetentionPolicy::default(),
             index,
             index_observer: VaultIndexHealthObserver,
             logger,
@@ -79,6 +84,13 @@ impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, VaultIndexHealthObserv
             rulesets,
             vault_epoch,
         }
+    }
+
+    /// Attaches the active vault's resolved [`HistoryRetentionPolicy`] to this coordinator.
+    #[must_use]
+    pub(crate) fn with_history_policy(mut self, policy: HistoryRetentionPolicy) -> Self {
+        self.history_policy = policy;
+        self
     }
 
     /// Installs explicit Stage 2 [`RevisionGuard`] and Stage 3/4 [`IndexHealthObserver`] hooks.
@@ -92,6 +104,8 @@ impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, VaultIndexHealthObserv
         MutationCoordinator {
             events: self.events,
             files: self.files,
+            history: self.history,
+            history_policy: self.history_policy,
             index: self.index,
             index_observer,
             logger: self.logger,
@@ -104,6 +118,18 @@ impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, VaultIndexHealthObserv
 }
 
 impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
+    /// Borrows the encapsulated [`HistoryStore`] for read-only snapshot lookup before restore.
+    #[must_use]
+    pub(super) const fn history(&self) -> &HistoryStore {
+        self.history
+    }
+
+    /// Borrows the active [`HistoryRetentionPolicy`] configured for this coordinator.
+    #[must_use]
+    pub(super) const fn history_policy(&self) -> &HistoryRetentionPolicy {
+        &self.history_policy
+    }
+
     /// Borrows the read-only [`IndexService`] for routing lookups prior to pipeline dispatch.
     #[must_use]
     pub(super) const fn index(&self) -> &IndexService {
@@ -114,6 +140,12 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     #[must_use]
     pub(super) const fn origin(&self) -> MutationOrigin {
         self.origin
+    }
+
+    /// Returns true when local version history capture is enabled and `relative_path` is not excluded.
+    #[must_use]
+    pub(super) fn should_capture_history(&self, relative_path: &str) -> bool {
+        self.history_policy.enabled && !self.history_policy.is_path_excluded(relative_path)
     }
 
     /// Executes Stages 1 and 2 only (Prepare/Validate -> Revision Check) without invoking Stage 3
@@ -229,6 +261,34 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 .on_disk_committed(kind, &prepared.target_path);
         }
 
+        // Post-Stage-3 local version history capture (strictly fault-isolated from disk commit).
+        let (captured_history_entry_id, history_capture_error) = if persisted.committed_to_disk {
+            if let Some(capture) = prepared.history_capture {
+                let capture_input = HistoryCaptureInput {
+                    bytes: capture.bytes,
+                    change_group_id: capture.change_group_id,
+                    entity_id: capture.entity_id,
+                    operation: capture.operation,
+                    origin: self.origin.history_origin(),
+                    path: capture.path,
+                    previous_revision: capture.previous_revision,
+                    resulting_revision: persisted.resulting_revision,
+                };
+                match self
+                    .history
+                    .record_snapshot(capture_input, &self.history_policy)
+                {
+                    Ok(Some(meta)) => (Some(meta.entry_id), None),
+                    Ok(None) => (None, None),
+                    Err(error) => (None, Some(error)),
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         // Stage 4: Update SQLite via IndexService (never masks a committed Stage 3 disk write).
         let (mut output, health_change, stage4_error) =
             match update_index(self.files, self.index, self.rulesets, persisted.payload) {
@@ -297,6 +357,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 }
             };
 
+        output.set_history_entry_id(captured_history_entry_id);
         output.set_index_status(self.index.health_status());
 
         // Stage 5: Publish structured logs, domain events, and any index-health transition.
@@ -306,6 +367,9 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             self.vault_epoch,
             self.origin.event_source(),
         );
+        if let Some(error) = history_capture_error.as_ref() {
+            log_history_capture_failure(&mut sink, &prepared.target_path, error);
+        }
         if let Some(error) = stage4_error.as_ref() {
             let snapshot = self.index.health_snapshot();
             log_stage4_index_failure(&mut sink, &prepared.target_path, error, &snapshot);
@@ -316,6 +380,20 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         }
         Ok(output)
     }
+}
+
+/// Logs a sanitized warning when local version history capture or pruning fails after Stage 3 commit.
+fn log_history_capture_failure(sink: &mut EventLogSink<'_>, target_path: &str, error: &CoreError) {
+    sink.record_log_lazy(
+        LogLevel::Warn,
+        &LogSource::CoreSubsystem(LogSubsystem::Core),
+        "history.capture_failed",
+        Some(error.public_message()),
+        |fields| {
+            fields.insert("target".to_owned(), target_path.to_owned());
+            fields.insert("code".to_owned(), error.code().to_owned());
+        },
+    );
 }
 
 /// Logs a sanitized structured error entry when Stage 4 `SQLite` indexing fails after Stage 3 commit.

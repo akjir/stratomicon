@@ -521,3 +521,81 @@ interface ChangeGroupSummary {
     title: string;
     vaultEpoch: number;
 }
+
+/** Classified mutation origin recorded on a local version history snapshot. */
+type HistoryOrigin =
+    | "external_reconciliation"
+    | "mcp"
+    | "plugin"
+    | "restore"
+    | "sync"
+    | "user";
+
+/** Metadata describing one captured pre-write snapshot in `.stratomicon/history/`. */
+interface HistoryEntryMeta {
+    byteSize: number;
+    capturedAt: string;
+    changeGroupId: string | null;
+    entityId: string | null;
+    entryId: string;
+    operation: string;
+    origin: HistoryOrigin;
+    path: string;
+    previousRevision: string;
+    resultingRevision: string | null;
+}
+
+/** Request payload for `listDocumentHistory`. */
+interface ListDocumentHistoryRequest {
+    changeGroupId?: string | null;
+    entityId?: string | null;
+    limit?: number | null;
+    relativePath?: string | null;
+}
+
+/** Bounded response payload returned by `listDocumentHistory`. */
+interface DocumentHistoryList {
+    enabled: boolean;
+    entries: HistoryEntryMeta[];
+    totalBytes: number;
+    totalCount: number;
+    truncated: boolean;
+}
+
+/** Verified snapshot response payload returned by `getHistorySnapshot`. */
+interface HistorySnapshot {
+    bytesBase64: string;
+    content: string | null;
+    entry: HistoryEntryMeta;
+    isUtf8: boolean;
+}
+
+/** Request payload for `restoreDocumentVersion`. */
+interface RestoreDocumentVersionRequest {
+    entryId: string;
+    expectedRevision?: string | null;
+}
+
+/** Response payload returned by OCC-protected `restoreDocumentVersion`. */
+interface RestoreDocumentVersionResult {
+    backupEntryId: string | null;
+    entityId: string | null;
+    indexStatus: IndexHealthStatus;
+    previousRevision: string | null;
+    relativePath: string;
+    restoredFromEntryId: string;
+    revision: string;
+}
+
+/** Request payload for `purgeDocumentHistory`. */
+interface PurgeDocumentHistoryRequest {
+    entityId?: string | null;
+    relativePath?: string | null;
+}
+
+/** Response payload returned by `purgeDocumentHistory` and `purgeVaultHistory`. */
+interface PurgeHistoryResult {
+    deletedBlobs: number;
+    deletedEntries: number;
+    reclaimedBytes: number;
+}

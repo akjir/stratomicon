@@ -9,6 +9,12 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::{is_valid_entity_id, is_valid_identifier, NomUtcTimestamp};
 
 use crate::error::CoreError;
+use crate::history::{
+    HistoryRetentionPolicy, DEFAULT_HISTORY_MAX_AGE_DAYS, DEFAULT_HISTORY_MAX_ENTRIES_PER_DOCUMENT,
+    DEFAULT_HISTORY_MAX_TOTAL_BYTES, MAX_HISTORY_AGE_DAYS, MAX_HISTORY_ENTRIES_PER_DOCUMENT,
+    MAX_HISTORY_TOTAL_BYTES, MIN_HISTORY_AGE_DAYS, MIN_HISTORY_ENTRIES_PER_DOCUMENT,
+    MIN_HISTORY_TOTAL_BYTES,
+};
 
 /// Canonical filename for Stratomicon's plain-text configuration file.
 pub const CONFIG_FILE_NAME: &str = "config.nom";
@@ -83,6 +89,30 @@ impl ConfigDocument {
             ConfigValue::Integer(i64::try_from(DEFAULT_EDITOR_TAB_WIDTH).unwrap_or(4)),
         );
         sections.insert(ConfigScope::Module("editor".to_owned()), editor);
+
+        let mut history = BTreeMap::new();
+        history.insert("enabled".to_owned(), ConfigValue::Bool(true));
+        history.insert(
+            "excluded_paths".to_owned(),
+            ConfigValue::StringList(Vec::new()),
+        );
+        history.insert(
+            "max_age_days".to_owned(),
+            ConfigValue::Integer(i64::from(DEFAULT_HISTORY_MAX_AGE_DAYS)),
+        );
+        history.insert(
+            "max_entries_per_document".to_owned(),
+            ConfigValue::Integer(
+                i64::try_from(DEFAULT_HISTORY_MAX_ENTRIES_PER_DOCUMENT).unwrap_or(50),
+            ),
+        );
+        history.insert(
+            "max_total_bytes".to_owned(),
+            ConfigValue::Integer(
+                i64::try_from(DEFAULT_HISTORY_MAX_TOTAL_BYTES).unwrap_or(67_108_864),
+            ),
+        );
+        sections.insert(ConfigScope::Module("history".to_owned()), history);
 
         let mut logging = BTreeMap::new();
         logging.insert("enabled".to_owned(), ConfigValue::Bool(false));
@@ -356,6 +386,49 @@ impl ConfigDocument {
         NomFormatOptions {
             auto_format,
             tab_width,
+        }
+    }
+
+    /// Resolves effective local version history retention and privacy policy from `history`.
+    #[must_use]
+    pub(crate) fn history_retention_policy(&self) -> HistoryRetentionPolicy {
+        let enabled = self.get_module_bool("history", "enabled").unwrap_or(true);
+        let max_entries_per_document =
+            match self.get_module_i64("history", "max_entries_per_document") {
+                Some(value) if value >= 1 => usize::try_from(value)
+                    .unwrap_or(MAX_HISTORY_ENTRIES_PER_DOCUMENT)
+                    .clamp(
+                        MIN_HISTORY_ENTRIES_PER_DOCUMENT,
+                        MAX_HISTORY_ENTRIES_PER_DOCUMENT,
+                    ),
+                _ => DEFAULT_HISTORY_MAX_ENTRIES_PER_DOCUMENT,
+            };
+        let max_age_days = match self.get_module_i64("history", "max_age_days") {
+            Some(value) if value >= 1 => u32::try_from(value)
+                .unwrap_or(MAX_HISTORY_AGE_DAYS)
+                .clamp(MIN_HISTORY_AGE_DAYS, MAX_HISTORY_AGE_DAYS),
+            _ => DEFAULT_HISTORY_MAX_AGE_DAYS,
+        };
+        let max_total_bytes = match self.get_module_i64("history", "max_total_bytes") {
+            Some(value) if value >= 1 => u64::try_from(value)
+                .unwrap_or(MAX_HISTORY_TOTAL_BYTES)
+                .clamp(MIN_HISTORY_TOTAL_BYTES, MAX_HISTORY_TOTAL_BYTES),
+            _ => DEFAULT_HISTORY_MAX_TOTAL_BYTES,
+        };
+        let excluded_paths = match self
+            .get_module_section("history")
+            .and_then(|map| map.get("excluded_paths"))
+        {
+            Some(ConfigValue::StringList(items)) => items.clone(),
+            Some(ConfigValue::String(single)) if !single.trim().is_empty() => vec![single.clone()],
+            _ => Vec::new(),
+        };
+        HistoryRetentionPolicy {
+            enabled,
+            excluded_paths,
+            max_age_days,
+            max_entries_per_document,
+            max_total_bytes,
         }
     }
 

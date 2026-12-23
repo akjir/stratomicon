@@ -34,6 +34,8 @@ pub enum ApiCategory {
     Files,
     /// Vault folder lifecycle operations.
     Folders,
+    /// Local device-only document version history inspection, restore, and purge commands.
+    History,
     /// Disposable `SQLite` index health, repair, and rebuild commands.
     Index,
     /// Diagnostic logging read, write, and clear commands.

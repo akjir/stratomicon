@@ -34,6 +34,7 @@ mod config;
 mod error;
 mod events;
 mod fs_util;
+mod history;
 mod index_health;
 mod logging;
 mod mutation;
@@ -93,6 +94,16 @@ pub use crate::events::{
     CoreEvent, CoreEventEnvelope, EventCallback, EventReplay, EventSubscriptionId,
     ExternalFileReconcileOutcome, MutationSource, VaultFileChangeKind, MAX_EVENT_SUBSCRIBERS,
     MAX_RETAINED_EVENTS,
+};
+pub use crate::history::{
+    is_history_path_excluded, HistoryDocumentTarget, HistoryEntryMeta, HistoryListRequest,
+    HistoryListResult, HistoryOrigin, HistoryPurgeResult, HistoryRestoreRequest,
+    HistoryRestoreResult, HistoryRetentionPolicy, HistorySnapshot, DEFAULT_HISTORY_LIST_LIMIT,
+    DEFAULT_HISTORY_MAX_AGE_DAYS, DEFAULT_HISTORY_MAX_ENTRIES_PER_DOCUMENT,
+    DEFAULT_HISTORY_MAX_TOTAL_BYTES, HISTORY_MANIFEST_SCHEMA_VERSION, MAX_HISTORY_AGE_DAYS,
+    MAX_HISTORY_ENTRIES_PER_DOCUMENT, MAX_HISTORY_ENTRY_ID_BYTES, MAX_HISTORY_LIST_LIMIT,
+    MAX_HISTORY_MANIFEST_BYTES, MAX_HISTORY_SNAPSHOT_BYTES, MAX_HISTORY_TOTAL_BYTES,
+    MIN_HISTORY_AGE_DAYS, MIN_HISTORY_ENTRIES_PER_DOCUMENT, MIN_HISTORY_TOTAL_BYTES,
 };
 pub use crate::index_health::{
     IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction, INDEX_RECOVERY_LEDGER_FILE_NAME,

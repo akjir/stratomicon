@@ -189,6 +189,7 @@ function createHttpCoreExecutors(sendJson) {
         getConfig: () => sendJson("GET", "/api/config"),
         getEntity: (args) =>
             sendJson("GET", `/api/entities/${encodeURIComponent(String(args.entityId ?? ""))}`),
+        getHistorySnapshot: (args) => sendJson("POST", "/api/history/snapshot", args),
         getIndexHealth: () => sendJson("GET", "/api/index/health"),
         getLockTelemetry: () => sendJson("GET", "/api/diagnostics/lock-telemetry"),
         getLogs: () => sendJson("GET", "/api/logs"),
@@ -198,6 +199,7 @@ function createHttpCoreExecutors(sendJson) {
         getWorkspaceState: () => sendJson("GET", "/api/workspace-state"),
         insertBlockAfter: (args) => sendJson("POST", "/api/entities/blocks/insert-after", args),
         invokePluginCommand: (args) => sendJson("POST", "/api/plugins/invoke", args),
+        listDocumentHistory: (args) => sendJson("POST", "/api/history/list", args),
         listEntities: (args) => sendJson("POST", "/api/entities/list", args),
         listEntitiesPage: (args) => sendJson("POST", "/api/entities/page", args),
         listFileHandlers: () => sendJson("GET", "/api/file-handlers"),
@@ -238,6 +240,8 @@ function createHttpCoreExecutors(sendJson) {
         pluginSaveWorkspaceState: (args, requestOptions) =>
             sendJson("POST", "/api/plugins/workspace-state/save", args, requestOptions),
         pluginSetConfigOption: (args) => sendJson("POST", "/api/plugins/config/set", args),
+        purgeDocumentHistory: (args) => sendJson("POST", "/api/history/purge-document", args),
+        purgeVaultHistory: () => sendJson("POST", "/api/history/purge-vault", {}),
         readVaultFileBase64: (args) => sendJson("POST", "/api/files/read-base64", args),
         rebuildIndex: () => sendJson("POST", "/api/index/rebuild", {}),
         removeConfigOption: (args) => sendJson("POST", "/api/config/remove", args),
@@ -247,6 +251,7 @@ function createHttpCoreExecutors(sendJson) {
         renameVault: (args) => sendJson("POST", "/api/vaults/rename", args),
         repairIndex: (args) => sendJson("POST", "/api/index/repair", args),
         resetLockTelemetry: () => sendJson("POST", "/api/diagnostics/lock-telemetry/reset", {}),
+        restoreDocumentVersion: (args) => sendJson("POST", "/api/history/restore", args),
         revealFileInExplorer: (args) => sendJson("POST", "/api/files/reveal", args),
         revealVaultInExplorer: (args) => sendJson("POST", "/api/vaults/reveal", args),
         saveEntity: (args) => sendJson("POST", "/api/entities/save", args),

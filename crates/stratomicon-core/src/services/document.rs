@@ -16,6 +16,7 @@ use crate::config::NomFormatOptions;
 use crate::error::CoreError;
 use crate::events::{EventBus, ExternalFileReconcileOutcome};
 use crate::fs_util::{read_regular_file_range, stat_regular_file_etag};
+use crate::history::{HistoryRestoreRequest, HistoryRestoreResult};
 use crate::logging::LogStore;
 use crate::mutation::{
     assemble_entity_detail, assemble_entity_detail_degraded, collect_ruleset_authoring_errors,
@@ -333,6 +334,18 @@ impl DocumentService {
         retention_days: i64,
     ) -> Result<EntityDetail, CoreError> {
         coordinator.create_entity(request, indent_width, retention_days)
+    }
+
+    /// Restores a previously captured local version history snapshot through [`MutationCoordinator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on missing/corrupt snapshot, stale `expected_revision`, validation, or I/O failure.
+    pub(crate) fn restore_document_version(
+        coordinator: &mut MutationCoordinator<'_>,
+        request: &HistoryRestoreRequest,
+    ) -> Result<HistoryRestoreResult, CoreError> {
+        coordinator.restore_document_version(request)
     }
 
     /// Saves a structured [`FileNode`] through [`MutationCoordinator`].

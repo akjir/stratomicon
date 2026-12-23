@@ -323,6 +323,7 @@ const fn core_error_access_or_resource_status(error: &CoreError) -> Option<Statu
         | CoreError::FieldNotFound
         | CoreError::FileNotFound
         | CoreError::FolderNotFound
+        | CoreError::HistoryEntryNotFound
         | CoreError::VaultNotFound => Some(StatusCode::NOT_FOUND),
         CoreError::ChangeGroupAlreadyFinished
         | CoreError::ChangeGroupCancelled
@@ -351,7 +352,9 @@ const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusC
         CoreError::ChangeGroupLimitExceeded { .. }
         | CoreError::EventSubscriberLimitExceeded { .. }
         | CoreError::IndexDegraded => Some(StatusCode::SERVICE_UNAVAILABLE),
-        CoreError::IndexFailure(_) | CoreError::Io(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
+        CoreError::HistorySnapshotCorrupt | CoreError::IndexFailure(_) | CoreError::Io(_) => {
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        }
         CoreError::Plugin(plugin_error) => Some(status_code_for_plugin_error(plugin_error)),
         _ => None,
     }
@@ -433,6 +436,7 @@ mod tests {
             | CoreError::FieldNotFound
             | CoreError::FileNotFound
             | CoreError::FolderNotFound
+            | CoreError::HistoryEntryNotFound
             | CoreError::VaultNotFound => StatusCode::NOT_FOUND,
             CoreError::ChangeGroupAlreadyFinished
             | CoreError::ChangeGroupCancelled
@@ -454,7 +458,9 @@ mod tests {
             CoreError::ChangeGroupLimitExceeded { .. }
             | CoreError::EventSubscriberLimitExceeded { .. }
             | CoreError::IndexDegraded => StatusCode::SERVICE_UNAVAILABLE,
-            CoreError::IndexFailure(_) | CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            CoreError::HistorySnapshotCorrupt | CoreError::IndexFailure(_) | CoreError::Io(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             CoreError::Plugin(plugin_error) => {
                 assert_plugin_error_variants_classified(plugin_error)
             }
@@ -472,6 +478,7 @@ mod tests {
             | CoreError::EntityDirectiveMismatch
             | CoreError::EntityIdMismatch
             | CoreError::FolderMoveIntoSelf
+            | CoreError::HistoryInvalidInput
             | CoreError::InvalidBlockPatch
             | CoreError::InvalidBlockPosition
             | CoreError::InvalidFileHandlerSelection

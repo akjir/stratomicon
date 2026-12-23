@@ -8,6 +8,7 @@
 
 use crate::error::CoreError;
 use crate::events::MutationSource;
+use crate::history::{HistoryOrigin, HistoryRestoreResult};
 use crate::index_health::{DirtyLedgerScope, IndexHealthSnapshot, IndexHealthStatus};
 use crate::nom::{EntityDetail, EntityMutationResult, IndexStats, RawNomSaveResult};
 use crate::revision::Revision;
@@ -23,6 +24,8 @@ use crate::storage::index::{
 pub(crate) enum MutationKind {
     /// External filesystem or sync change reconciled into `SQLite` and `EventBus` without rewriting disk.
     ExternalReconciliation,
+    /// OCC-protected restoration of a captured local version history snapshot.
+    HistoryRestore,
     /// Deliberate raw `.nom` edit preserving raw-editor rules (Layer-1-gated or syntax-tolerant, non-blocking Layer 2).
     RawNomEdit,
     /// Deliberate raw non-`.nom` UTF-8 text edit persisted verbatim without reformatting.
@@ -51,6 +54,8 @@ pub(crate) enum MutationOrigin {
         /// Underlying transport source that initiated the plugin request.
         source: MutationSource,
     },
+    /// Explicit local version history restore operation preserving the initiating transport source.
+    Restore(MutationSource),
     /// Synchronization engine mutation.
     Sync,
 }
@@ -81,15 +86,35 @@ impl MutationOrigin {
         Self::Plugin { source }
     }
 
+    /// Constructs a history-restore [`MutationOrigin`] preserving the active transport source.
+    #[must_use]
+    pub(crate) const fn restore(source: MutationSource) -> Self {
+        Self::Restore(source)
+    }
+
     /// Returns the public wire [`MutationSource`] stamped on emitted [`crate::events::CoreEventEnvelope`]s.
     #[must_use]
     pub(crate) const fn event_source(self) -> MutationSource {
         match self {
             Self::ExternalReconciliation(source)
             | Self::InternalApi(source)
-            | Self::Plugin { source } => source,
+            | Self::Plugin { source }
+            | Self::Restore(source) => source,
             Self::Mcp => MutationSource::Mcp,
             Self::Sync => MutationSource::Sync,
+        }
+    }
+
+    /// Maps this mutation origin into the canonical [`HistoryOrigin`] recorded on local snapshots.
+    #[must_use]
+    pub(crate) const fn history_origin(self) -> HistoryOrigin {
+        match self {
+            Self::ExternalReconciliation(_) => HistoryOrigin::ExternalReconciliation,
+            Self::InternalApi(_) => HistoryOrigin::User,
+            Self::Mcp => HistoryOrigin::Mcp,
+            Self::Plugin { .. } => HistoryOrigin::Plugin,
+            Self::Restore(_) => HistoryOrigin::Restore,
+            Self::Sync => HistoryOrigin::Sync,
         }
     }
 }
@@ -141,6 +166,9 @@ pub(crate) enum RevisionCheck {
     /// Mandatory exact SHA-256 revision match for all content-overwriting writes
     /// (`save_entity`, `save_raw_nom`, `save_raw_nom_file`, `save_raw_text_file`).
     Exact(Revision),
+    /// Requires exact SHA-256 match when the target exists on disk, or requires `None` when
+    /// recreating a previously deleted file (`restore_document_version`).
+    ExactOrMustNotExist(Option<Revision>),
     /// Explicit reconciliation pass for externally modified files (Stage 3 never rewrites disk).
     ExternalReconciliation,
     /// Explicit structural directory mutation (`rename_folder`, `move_folder`, `delete_folder`).
@@ -188,9 +216,26 @@ impl RevisionGuard for OptimisticRevisionGuard {
         }
 
         match check {
-            RevisionCheck::Exact(expected) | RevisionCheck::OptionalExact(Some(expected)) => {
+            RevisionCheck::Exact(expected)
+            | RevisionCheck::OptionalExact(Some(expected))
+            | RevisionCheck::ExactOrMustNotExist(Some(expected)) => {
                 verify_exact_revision(target_path, expected, observed)
             }
+            RevisionCheck::ExactOrMustNotExist(None) => match observed {
+                ObservedRevision::Absent => Ok(()),
+                ObservedRevision::Present(current) => Err(CoreError::RevisionConflict {
+                    current_revision: Some(current.as_str().to_owned()),
+                    expected_revision: String::new(),
+                    target: target_path.to_owned(),
+                }),
+                ObservedRevision::ExistingNonRegular | ObservedRevision::UncheckedExisting => {
+                    Err(CoreError::RevisionConflict {
+                        current_revision: None,
+                        expected_revision: String::new(),
+                        target: target_path.to_owned(),
+                    })
+                }
+            },
             RevisionCheck::MustNotExist => match observed {
                 ObservedRevision::Absent => Ok(()),
                 ObservedRevision::ExistingNonRegular
@@ -221,6 +266,9 @@ const fn is_allowed_revision_check(kind: MutationKind, check: &RevisionCheck) ->
         ),
         MutationKind::ExternalReconciliation => {
             matches!(check, RevisionCheck::ExternalReconciliation)
+        }
+        MutationKind::HistoryRestore => {
+            matches!(check, RevisionCheck::ExactOrMustNotExist(_))
         }
     }
 }
@@ -339,11 +387,30 @@ impl IndexHealthObserver for VaultIndexHealthObserver {
     }
 }
 
+/// Pre-write snapshot data prepared during Stage 1 and committed to [`crate::history::HistoryStore`]
+/// only after Stage 3 (`FileStore`) commits to disk.
+pub(crate) struct PreparedHistoryCapture {
+    /// Raw pre-write bytes read from disk during Stage 1.
+    pub(crate) bytes: Vec<u8>,
+    /// Optional active change group identifier (`cg-<10-base62>`).
+    pub(crate) change_group_id: Option<String>,
+    /// Stable 10-character Base62 `.nom` entity identifier when known.
+    pub(crate) entity_id: Option<String>,
+    /// Canonical mutation operation name (`save_entity`, `delete_entity`, etc.).
+    pub(crate) operation: String,
+    /// Normalized vault-relative path of the target file.
+    pub(crate) path: String,
+    /// Canonical `sha256:<64-lowercase-hex>` content revision of `bytes`.
+    pub(crate) previous_revision: String,
+}
+
 /// Output produced by Stage 1 (Prepare & Validate) carrying the validated plan, revision snapshot,
-/// and recovery-ledger scope.
+/// optional local version history pre-write capture, and recovery-ledger scope.
 pub(crate) struct PreparedStage<T> {
     /// Vault-relative `.nom` file path(s) or folder prefix(es) tracked across the Stage 3->4 bracket.
     pub(crate) dirty_scope: DirtyLedgerScope,
+    /// Optional pre-write file bytes to record into local version history after Stage 3 commits.
+    pub(crate) history_capture: Option<PreparedHistoryCapture>,
     /// Observed target revision captured before persistence for Stage 2 verification.
     pub(crate) observed_revision: ObservedRevision,
     /// Validated Stage 1 payload passed into Stage 3 (`FileStore`).
@@ -362,6 +429,7 @@ impl<T> PreparedStage<T> {
     ) -> Self {
         Self {
             dirty_scope: DirtyLedgerScope::None,
+            history_capture: None,
             observed_revision,
             payload,
             target_path,
@@ -374,6 +442,16 @@ impl<T> PreparedStage<T> {
         self.dirty_scope = dirty_scope;
         self
     }
+
+    /// Attaches an optional pre-write [`PreparedHistoryCapture`] recorded only if Stage 3 commits.
+    #[must_use]
+    pub(crate) fn with_history_capture(
+        mut self,
+        history_capture: Option<PreparedHistoryCapture>,
+    ) -> Self {
+        self.history_capture = history_capture;
+        self
+    }
 }
 
 /// Output produced by Stage 3 (`FileStore`) indicating whether a physical disk commit occurred.
@@ -382,6 +460,8 @@ pub(crate) struct PersistedStage<T> {
     pub(crate) committed_to_disk: bool,
     /// Stage 3 result passed into Stage 4 (`IndexService`).
     pub(crate) payload: T,
+    /// Canonical `sha256:<64-lowercase-hex>` revision written to disk (`None` for deletions or folder ops).
+    pub(crate) resulting_revision: Option<String>,
 }
 
 impl<T> PersistedStage<T> {
@@ -391,6 +471,7 @@ impl<T> PersistedStage<T> {
         Self {
             committed_to_disk: true,
             payload,
+            resulting_revision: None,
         }
     }
 
@@ -400,7 +481,15 @@ impl<T> PersistedStage<T> {
         Self {
             committed_to_disk: false,
             payload,
+            resulting_revision: None,
         }
+    }
+
+    /// Stamps the resulting post-write content revision for local version history metadata.
+    #[must_use]
+    pub(crate) fn with_resulting_revision(mut self, revision: Option<String>) -> Self {
+        self.resulting_revision = revision;
+        self
     }
 }
 
@@ -420,10 +509,24 @@ pub(crate) enum Stage4Outcome<Output> {
     Synced(Output),
 }
 
-/// Stamps the post-Stage-4 [`IndexHealthStatus`] onto mutation outputs that surface index consistency.
+/// Stamps the post-Stage-4 [`IndexHealthStatus`] (and optional captured history entry ID) onto
+/// mutation outputs that surface index consistency or backup snapshots.
 pub(crate) trait WithIndexStatus {
+    /// Records the captured backup history `entry_id` when applicable (no-op by default).
+    fn set_history_entry_id(&mut self, _entry_id: Option<String>) {}
+
     /// Applies `status` to the mutation output before Stage 5 event publication and return.
     fn set_index_status(&mut self, status: IndexHealthStatus);
+}
+
+impl WithIndexStatus for HistoryRestoreResult {
+    fn set_history_entry_id(&mut self, entry_id: Option<String>) {
+        self.backup_entry_id = entry_id;
+    }
+
+    fn set_index_status(&mut self, status: IndexHealthStatus) {
+        self.index_status = status;
+    }
 }
 
 impl WithIndexStatus for EntityDetail {

@@ -12,6 +12,7 @@ mod entities;
 mod events;
 mod file_handlers;
 mod files;
+mod history;
 mod logging;
 mod plugin_wasm;
 mod plugins;
@@ -85,6 +86,7 @@ impl CoreApi {
         origin: MutationOrigin,
     ) -> Result<MutationCoordinator<'_>, CoreError> {
         let vault_epoch = self.vault_session.vault_epoch();
+        let history_policy = self.config.history_retention_policy();
         let open_vault = self.vault_session.open_vault_mut()?;
         Ok(MutationCoordinator::new(
             open_vault,
@@ -93,7 +95,8 @@ impl CoreApi {
             self.logging.store_mut(),
             vault_epoch,
             origin,
-        ))
+        )
+        .with_history_policy(history_policy))
     }
 
     /// Runs a [`VaultSession`] lifecycle transition with disjoint mutable subsystem references.

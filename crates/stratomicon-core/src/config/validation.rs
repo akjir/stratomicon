@@ -9,6 +9,11 @@ use stratomicon_library::is_valid_entity_id;
 use stratomicon_library::nom_base::{ArgumentToken, BlockMember, BlockNode, FieldNode, FileNode};
 
 use crate::error::CoreError;
+use crate::history::{
+    is_valid_history_exclusion_pattern, MAX_HISTORY_AGE_DAYS, MAX_HISTORY_ENTRIES_PER_DOCUMENT,
+    MAX_HISTORY_TOTAL_BYTES, MIN_HISTORY_AGE_DAYS, MIN_HISTORY_ENTRIES_PER_DOCUMENT,
+    MIN_HISTORY_TOTAL_BYTES,
+};
 
 use super::types::{
     ConfigScope, ConfigTier, ConfigValue, MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_SCOPES,
@@ -97,7 +102,9 @@ pub(super) fn ensure_tier_allows_option(
 pub(super) fn is_tier_allowed_for_directive(tier: ConfigTier, directive: &str) -> bool {
     match directive {
         "file-handling" | "logging" | "server" | "vaults" => tier == ConfigTier::Device,
-        "app" | "plugins" => matches!(tier, ConfigTier::Device | ConfigTier::VaultLocal),
+        "app" | "history" | "plugins" => {
+            matches!(tier, ConfigTier::Device | ConfigTier::VaultLocal)
+        }
         _ => true,
     }
 }
@@ -346,10 +353,46 @@ pub(super) fn validate_core_option_value(
         ("app", "left_panel_open" | "right_panel_open" | "restore_workspace_state")
         | ("core", "seed_starter_vault")
         | ("editor", "auto_format" | "auto_indent")
+        | ("history", "enabled")
         | ("logging", "enabled" | "include_plugins")
         | ("plugins", "allow_external" | "wasm_enabled")
         | ("server", "allow_remote_vault_switch" | "auto_start" | "mcp_enabled") => match value {
             ConfigValue::Bool(_) => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("history", "max_entries_per_document") => {
+            let min_val = i64::try_from(MIN_HISTORY_ENTRIES_PER_DOCUMENT).unwrap_or(1);
+            let max_val = i64::try_from(MAX_HISTORY_ENTRIES_PER_DOCUMENT).unwrap_or(1_000);
+            match value {
+                ConfigValue::Integer(count) if (min_val..=max_val).contains(count) => Ok(()),
+                _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+            }
+        }
+        ("history", "max_age_days") => {
+            let min_val = i64::from(MIN_HISTORY_AGE_DAYS);
+            let max_val = i64::from(MAX_HISTORY_AGE_DAYS);
+            match value {
+                ConfigValue::Integer(days) if (min_val..=max_val).contains(days) => Ok(()),
+                _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+            }
+        }
+        ("history", "max_total_bytes") => {
+            let min_val = i64::try_from(MIN_HISTORY_TOTAL_BYTES).unwrap_or(1);
+            let max_val = i64::try_from(MAX_HISTORY_TOTAL_BYTES).unwrap_or(i64::MAX);
+            match value {
+                ConfigValue::Integer(bytes) if (min_val..=max_val).contains(bytes) => Ok(()),
+                _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+            }
+        }
+        ("history", "excluded_paths") => match value {
+            ConfigValue::String(single) if is_valid_history_exclusion_pattern(single) => Ok(()),
+            ConfigValue::StringList(items)
+                if items
+                    .iter()
+                    .all(|item| is_valid_history_exclusion_pattern(item)) =>
+            {
+                Ok(())
+            }
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
         ("app", "window_frame") => match value {

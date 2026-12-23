@@ -10,8 +10,9 @@ use stratomicon_core::{CoreError, MAX_SEARCH_RESULTS};
 use stratomicon_protocol::{
     AppendBlockRequestDto, BeginChangeGroupRequestDto, CreateEntityRequestDto,
     DeleteBlockRequestDto, EntityFilterDto, ErrorEnvelopeDto, InsertBlockAfterRequestDto,
-    MoveBlockRequestDto, NomFileDto, RemoveEntityFieldRequestDto, SetEntityFieldRequestDto,
-    UpdateBlockRequestDto, VaultFileFilterDto,
+    ListDocumentHistoryRequestDto, MoveBlockRequestDto, NomFileDto, RemoveEntityFieldRequestDto,
+    RestoreDocumentVersionRequestDto, SetEntityFieldRequestDto, UpdateBlockRequestDto,
+    VaultFileFilterDto,
 };
 
 use crate::error::ServerError;
@@ -48,6 +49,13 @@ struct DeleteEntityArguments {
 #[serde(rename_all = "camelCase")]
 struct EntityIdArguments {
     entity_id: String,
+}
+
+/// Arguments for `get_history_snapshot`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryEntryIdArguments {
+    entry_id: String,
 }
 
 /// Arguments for `invoke_plugin_command`.
@@ -225,6 +233,33 @@ pub(super) fn execute_finish_change_group(
 ) -> Result<JsonValue, ServerError> {
     let parsed: ChangeGroupIdArguments = decode_tool_arguments(arguments)?;
     to_json_value(state.core().finish_change_group(&parsed.change_group_id)?)
+}
+
+/// Executes `get_history_snapshot`.
+pub(super) fn execute_get_history_snapshot(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: HistoryEntryIdArguments = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().get_history_snapshot(&parsed.entry_id)?)
+}
+
+/// Executes `list_document_history`.
+pub(super) fn execute_list_document_history(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: ListDocumentHistoryRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().list_document_history(request)?)
+}
+
+/// Executes `restore_document_version`.
+pub(super) fn execute_restore_version(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let request: RestoreDocumentVersionRequestDto = decode_tool_arguments(arguments)?;
+    to_json_value(state.core().restore_document_version(request)?)
 }
 
 /// Executes `get_active_schema`.

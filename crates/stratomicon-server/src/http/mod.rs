@@ -9,6 +9,7 @@ mod config_logs;
 mod entities;
 mod entity_patches;
 mod files;
+mod history;
 mod mcp_http;
 mod middleware;
 mod plugins;
@@ -125,6 +126,7 @@ pub fn build_router(state: ServerState) -> Router {
         .merge(entities::router())
         .merge(entity_patches::router())
         .merge(files::router())
+        .merge(history::router())
         .merge(plugins::router())
         .merge(workspace_state::router())
         .route(

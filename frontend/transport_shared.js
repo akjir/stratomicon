@@ -15,15 +15,19 @@ import {
 import {
     normalizeActiveSchema,
     normalizeChangeGroupSummary,
+    normalizeDocumentHistoryList,
     normalizeEntityDetail,
     normalizeEntityList,
     normalizeEntityMutationResult,
     normalizeEntityPage,
+    normalizeHistorySnapshot,
     normalizeIndexHealthSnapshot,
     normalizeIndexRepairReport,
     normalizeIndexStats,
+    normalizePurgeHistoryResult,
     normalizeRawNomSaveResult,
     normalizeRawNomValidation,
+    normalizeRestoreDocumentVersionResult,
 } from "./transport_norm_nom.js";
 import {
     normalizeConfigSnapshot,
@@ -140,6 +144,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (entityId) => ({ entityId }),
         normalize: normalizeEntityDetail,
     },
+    getHistorySnapshot: {
+        buildArgs: (entryId) => ({ entryId }),
+        normalize: normalizeHistorySnapshot,
+    },
     getIndexHealth: { normalize: normalizeIndexHealthSnapshot },
     getLockTelemetry: { normalize: normalizeLockTelemetrySnapshot },
     getLogs: { normalize: normalizeLogSnapshot },
@@ -156,6 +164,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     },
     invokePluginCommand: {
         buildArgs: (pluginId, command, payload = {}) => ({ command, payload, pluginId }),
+    },
+    listDocumentHistory: {
+        buildArgs: (request = {}) => ({ request }),
+        normalize: normalizeDocumentHistoryList,
     },
     listEntities: {
         buildArgs: (filter = {}) => ({ filter }),
@@ -345,6 +357,11 @@ const SHARED_RPC_SPECS = Object.freeze({
     pluginSetConfigOption: {
         buildArgs: (pluginId, key, value, scope = null) => ({ key, pluginId, scope, value }),
     },
+    purgeDocumentHistory: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizePurgeHistoryResult,
+    },
+    purgeVaultHistory: { normalize: normalizePurgeHistoryResult },
     readVaultFileBase64: {
         buildArgs: (relativePath) => ({ relativePath }),
         normalize: normalizeVaultBinaryFile,
@@ -375,6 +392,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeIndexRepairReport,
     },
     resetLockTelemetry: { normalize: normalizeLockTelemetrySnapshot },
+    restoreDocumentVersion: {
+        buildArgs: (request) => ({ request }),
+        normalize: normalizeRestoreDocumentVersionResult,
+    },
     revealFileInExplorer: {
         buildArgs: (relativePath) => ({ relativePath }),
         normalize: NORMALIZE_NULL,

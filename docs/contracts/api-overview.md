@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0-draft` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `130` |
-| Tauri IPC commands (`tauri.enabled`) | `130` |
-| HTTP RPC commands (`http.enabled`) | `95` |
-| MCP tools (`mcp.enabled`, strict opt-in) | `35` |
+| Total public RPC commands | `135` |
+| Tauri IPC commands (`tauri.enabled`) | `135` |
+| HTTP RPC commands (`http.enabled`) | `100` |
+| MCP tools (`mcp.enabled`, strict opt-in) | `38` |
 | Auxiliary HTTP/streaming endpoints | `5` |
-| OCC preconditions (`required` / `optional`) | `12` / `6` |
-| Registered wire error codes | `158` |
+| OCC preconditions (`required` / `optional`) | `12` / `7` |
+| Registered wire error codes | `161` |
 
 ## 2. Auxiliary Endpoints
 
@@ -53,6 +53,7 @@
 | `get_change_group` | `change_groups` | `read` | `none` | `get_change_group` | `POST /api/change-groups/get` | `get_change_group` | `getChangeGroup` | `ChangeGroupSummaryDto` | `core_read` |
 | `get_config` | `config` | `read` | `none` | `get_config` | `GET /api/config` | `get_config` | `getConfig` | `ConfigSnapshotDto` | `core_read` |
 | `get_entity` | `entities` | `read` | `none` | `get_entity` | `GET /api/entities/{entity_id}` | `get_entity` | `getEntity` | `EntityDetailDto` | `core_read` |
+| `get_history_snapshot` | `history` | `read` | `none` | `get_history_snapshot` | `POST /api/history/snapshot` | `get_history_snapshot` | `getHistorySnapshot` | `HistorySnapshotDto` | `core_read` |
 | `get_index_health` | `index` | `read` | `none` | `get_index_health` | `GET /api/index/health` | `get_index_health` | `getIndexHealth` | `IndexHealthSnapshotDto` | `core_read` |
 | `get_lock_telemetry` | `diagnostics` | `read` | `none` | `get_lock_telemetry` | `GET /api/diagnostics/lock-telemetry` | off | `getLockTelemetry` | `LockTelemetrySnapshotDto` | `diagnostics_only` |
 | `get_logs` | `logging` | `read` | `none` | `get_logs` | `GET /api/logs` | off | `getLogs` | `LogSnapshotDto` | `diagnostics_only` |
@@ -63,6 +64,7 @@
 | `get_workspace_state` | `workspace` | `read` | `none` | `get_workspace_state` | `GET /api/workspace-state` | off | `getWorkspaceState` | `WorkspaceStateSnapshotDto` | `workspace_session_only` |
 | `insert_block_after` | `entities` | `write` | `required` | `insert_block_after` | `POST /api/entities/blocks/insert-after` | `insert_block_after` | `insertBlockAfter` | `EntityMutationResultDto` | `core_write` |
 | `invoke_plugin_command` | `plugins` | `write` | `none` | `invoke_plugin_command` | `POST /api/plugins/invoke` | `invoke_plugin_command` | `invokePluginCommand` | `JsonValue` | `sandboxed_plugin_exec` |
+| `list_document_history` | `history` | `read` | `none` | `list_document_history` | `POST /api/history/list` | `list_document_history` | `listDocumentHistory` | `DocumentHistoryListDto` | `core_read` |
 | `list_entities` | `entities` | `read` | `none` | `list_entities` | `POST /api/entities/list` | `list_entities` | `listEntities` | `Vec<EntitySummaryDto>` | `core_read` |
 | `list_entities_page` | `entities` | `read` | `none` | `list_entities_page` | `POST /api/entities/page` | off | `listEntitiesPage` | `EntityPageDto` | `core_read` |
 | `list_file_handlers` | `files` | `read` | `none` | `list_file_handlers` | `GET /api/file-handlers` | off | `listFileHandlers` | `Vec<FileHandlerPreferenceDto>` | `core_read` |
@@ -125,6 +127,8 @@
 | `plugin_system_fs_trash_entries` | `system_fs` | `write` | `none` | `plugin_system_fs_trash_entries` | off | off | `pluginSystemFsTrashEntries` | `null` | `desktop_host_only` |
 | `plugin_system_fs_unwatch_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_unwatch_directory` | off | off | `pluginSystemFsUnwatchDirectory` | `boolean` | `desktop_host_only` |
 | `plugin_system_fs_watch_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_watch_directory` | off | off | `pluginSystemFsWatchDirectory` | `string` | `desktop_host_only` |
+| `purge_document_history` | `history` | `write` | `none` | `purge_document_history` | `POST /api/history/purge-document` | off | `purgeDocumentHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
+| `purge_vault_history` | `history` | `write` | `none` | `purge_vault_history` | `POST /api/history/purge-vault` | off | `purgeVaultHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
 | `read_vault_file_base64` | `files` | `read` | `none` | `read_vault_file_base64` | `POST /api/files/read-base64` | off | `readVaultFileBase64` | `VaultBinaryFileDto` | `core_read` |
 | `rebuild_index` | `index` | `write` | `none` | `rebuild_index` | `POST /api/index/rebuild` | `rebuild_index` | `rebuildIndex` | `IndexStatsDto` | `core_write` |
 | `remove_config_option` | `config` | `write` | `none` | `remove_config_option` | `POST /api/config/remove` | off | `removeConfigOption` | `ConfigSnapshotDto` | `privileged_config_mutation` |
@@ -134,6 +138,7 @@
 | `rename_vault` | `vault` | `write` | `none` | `rename_vault` | `POST /api/vaults/rename` | off | `renameVault` | `VaultMutationResultDto` | `vault_lifecycle` |
 | `repair_index` | `index` | `write` | `none` | `repair_index` | `POST /api/index/repair` | `repair_index` | `repairIndex` | `IndexRepairReportDto` | `core_write` |
 | `reset_lock_telemetry` | `diagnostics` | `write` | `none` | `reset_lock_telemetry` | `POST /api/diagnostics/lock-telemetry/reset` | off | `resetLockTelemetry` | `LockTelemetrySnapshotDto` | `diagnostics_only` |
+| `restore_document_version` | `history` | `write` | `optional` | `restore_document_version` | `POST /api/history/restore` | `restore_document_version` | `restoreDocumentVersion` | `RestoreDocumentVersionResultDto` | `core_write` |
 | `reveal_file_in_explorer` | `platform` | `read` | `none` | `reveal_file_in_explorer` | `POST /api/files/reveal` | off | `revealFileInExplorer` | `null` | `native_platform_ui` |
 | `reveal_vault_in_explorer` | `platform` | `read` | `none` | `reveal_vault_in_explorer` | `POST /api/vaults/reveal` | off | `revealVaultInExplorer` | `null` | `native_platform_ui` |
 | `save_entity` | `entities` | `write` | `required` | `save_entity` | `POST /api/entities/save` | `save_entity` | `saveEntity` | `EntityDetailDto` | `core_write` |

@@ -8,6 +8,7 @@ pub(crate) mod config_logs;
 pub(crate) mod entities;
 pub(crate) mod entity_patches;
 pub(crate) mod files;
+pub(crate) mod history;
 pub(crate) mod platform_window;
 pub(crate) mod plugins;
 pub(crate) mod system_fs;
@@ -95,6 +96,11 @@ macro_rules! build_tauri_invoke_handler {
             files::read_vault_file_base64,
             files::save_raw_text_file,
             files::set_file_handler,
+            history::get_history_snapshot,
+            history::list_document_history,
+            history::purge_document_history,
+            history::purge_vault_history,
+            history::restore_document_version,
             platform_window::get_platform_capabilities,
             platform_window::open_file_externally,
             platform_window::pick_file,

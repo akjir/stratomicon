@@ -377,11 +377,11 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "create_entity",
           "requiredArgs": [
             "directive",
             "title"
-          ]
+          ],
+          "toolName": "create_entity"
         },
         "tauri": {
           "command": "create_entity",
@@ -423,10 +423,10 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "create_folder",
           "requiredArgs": [
             "relativePath"
-          ]
+          ],
+          "toolName": "create_folder"
         },
         "tauri": {
           "command": "create_folder",
@@ -572,10 +572,10 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "delete_entity",
           "requiredArgs": [
             "entityId"
-          ]
+          ],
+          "toolName": "delete_entity"
         },
         "tauri": {
           "command": "delete_entity",
@@ -859,13 +859,58 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "get_entity",
           "requiredArgs": [
             "entityId"
-          ]
+          ],
+          "toolName": "get_entity"
         },
         "tauri": {
           "command": "get_entity",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "history",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_history_snapshot"
+      },
+      "errorCodes": [
+        "history_entry_not_found",
+        "history_invalid_input",
+        "history_snapshot_corrupt",
+        "invalid_tool_arguments",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getHistorySnapshot",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_history_snapshot",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ entryId: string }",
+      "responseType": "HistorySnapshotDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/history/snapshot"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "entryId"
+          ],
+          "toolName": "get_history_snapshot"
+        },
+        "tauri": {
+          "command": "get_history_snapshot",
           "enabled": true
         }
       }
@@ -1118,10 +1163,10 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "get_sync_rules_for",
           "requiredArgs": [
             "relativePath"
-          ]
+          ],
+          "toolName": "get_sync_rules_for"
         },
         "tauri": {
           "command": "get_sync_rules_for",
@@ -1266,14 +1311,55 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "invoke_plugin_command",
           "requiredArgs": [
             "pluginId",
             "command"
-          ]
+          ],
+          "toolName": "invoke_plugin_command"
         },
         "tauri": {
           "command": "invoke_plugin_command",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "history",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_document_history"
+      },
+      "errorCodes": [
+        "history_invalid_input",
+        "invalid_relative_vault_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "listDocumentHistory",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "list_document_history",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "ListDocumentHistoryRequestDto",
+      "responseType": "DocumentHistoryListDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/history/list"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "list_document_history"
+        },
+        "tauri": {
+          "command": "list_document_history",
           "enabled": true
         }
       }
@@ -1722,11 +1808,11 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "move_entity",
           "requiredArgs": [
             "entityId",
             "newRelativePath"
-          ]
+          ],
+          "toolName": "move_entity"
         },
         "tauri": {
           "command": "move_entity",
@@ -1858,11 +1944,11 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "move_vault_file",
           "requiredArgs": [
             "oldRelativePath",
             "newRelativePath"
-          ]
+          ],
+          "toolName": "move_vault_file"
         },
         "tauri": {
           "command": "move_vault_file",
@@ -1992,10 +2078,10 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "open_vault_file",
           "requiredArgs": [
             "relativePath"
-          ]
+          ],
+          "toolName": "open_vault_file"
         },
         "tauri": {
           "command": "open_vault_file",
@@ -3941,6 +4027,84 @@
       }
     },
     {
+      "category": "history",
+      "coreBridge": {
+        "exposed": true,
+        "method": "purge_document_history"
+      },
+      "errorCodes": [
+        "history_invalid_input",
+        "invalid_relative_vault_path",
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "purgeDocumentHistory",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "purge_document_history",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "PurgeDocumentHistoryRequestDto",
+      "responseType": "PurgeHistoryResultDto",
+      "securityBoundary": "privileged_history_purge",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/history/purge-document"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "purge_document_history",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "history",
+      "coreBridge": {
+        "exposed": true,
+        "method": "purge_vault_history"
+      },
+      "errorCodes": [
+        "io_error",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "purgeVaultHistory",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "purge_vault_history",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "void",
+      "responseType": "PurgeHistoryResultDto",
+      "securityBoundary": "privileged_history_purge",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/history/purge-vault"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "purge_vault_history",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,
@@ -4193,11 +4357,11 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "rename_folder",
           "requiredArgs": [
             "oldRelativePath",
             "newName"
-          ]
+          ],
+          "toolName": "rename_folder"
         },
         "tauri": {
           "command": "rename_folder",
@@ -4319,6 +4483,58 @@
         },
         "tauri": {
           "command": "reset_lock_telemetry",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "history",
+      "coreBridge": {
+        "exposed": true,
+        "method": "restore_document_version"
+      },
+      "errorCodes": [
+        "duplicate_entity_id",
+        "history_entry_not_found",
+        "history_invalid_input",
+        "history_snapshot_corrupt",
+        "invalid_relative_nom_path",
+        "invalid_relative_vault_path",
+        "invalid_revision",
+        "invalid_tool_arguments",
+        "io_error",
+        "nom_file_too_large",
+        "revision_conflict",
+        "schema_validation_failed",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "restoreDocumentVersion",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "restore_document_version",
+      "mutating": true,
+      "occPolicy": "optional",
+      "requestType": "RestoreDocumentVersionRequestDto",
+      "responseType": "RestoreDocumentVersionResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/history/restore"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "entryId"
+          ],
+          "toolName": "restore_document_version"
+        },
+        "tauri": {
+          "command": "restore_document_version",
           "enabled": true
         }
       }
@@ -4447,11 +4663,11 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "save_entity",
           "requiredArgs": [
             "file",
             "expectedRevision"
-          ]
+          ],
+          "toolName": "save_entity"
         },
         "tauri": {
           "command": "save_entity",
@@ -4596,12 +4812,12 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "save_raw_nom",
           "requiredArgs": [
             "entityId",
             "rawSource",
             "expectedRevision"
-          ]
+          ],
+          "toolName": "save_raw_nom"
         },
         "tauri": {
           "command": "save_raw_nom",
@@ -4691,12 +4907,12 @@
         },
         "mcp": {
           "enabled": true,
-          "toolName": "save_raw_text_file",
           "requiredArgs": [
             "relativePath",
             "content",
             "expectedRevision"
-          ]
+          ],
+          "toolName": "save_raw_text_file"
         },
         "tauri": {
           "command": "save_raw_text_file",
@@ -5833,6 +6049,24 @@
       "description": "Incoming Origin header failed local loopback CORS policy.",
       "httpStatus": 403,
       "source": "server"
+    },
+    {
+      "code": "history_entry_not_found",
+      "description": "Requested local history snapshot entry identifier was not found.",
+      "httpStatus": 404,
+      "source": "core"
+    },
+    {
+      "code": "history_invalid_input",
+      "description": "History query, restore, or purge arguments were invalid or exceeded bounds.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "history_snapshot_corrupt",
+      "description": "Stored local history snapshot blob was missing, unreadable, or failed SHA-256 verification.",
+      "httpStatus": 500,
+      "source": "core"
     },
     {
       "code": "host_permission_approval_required",

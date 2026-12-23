@@ -18,6 +18,7 @@ use crate::config::{
 };
 use crate::error::CoreError;
 use crate::events::CoreEvent;
+use crate::history::HistoryRetentionPolicy;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::storage::files::{FileHandlerPluginOption, FileHandlerPreferenceEntry};
 
@@ -192,6 +193,12 @@ impl ConfigService {
             return Err(CoreError::ConfigInvalidKey);
         }
         Ok(self.store.document().get(scope, key).cloned())
+    }
+
+    /// Returns effective local version history retention and privacy policy for the active vault.
+    #[must_use]
+    pub(crate) fn history_retention_policy(&self) -> HistoryRetentionPolicy {
+        self.store.document().history_retention_policy()
     }
 
     /// Returns whether per-vault workspace state persistence is enabled (default `true`).
@@ -371,7 +378,9 @@ impl ConfigService {
     ) -> Result<ConfigSnapshot, CoreError> {
         let is_vault_local_restore = matches!(scope, ConfigScope::Module(name) if name == "app")
             && key == "restore_workspace_state";
-        if is_vault_local_restore {
+        let is_vault_local_history = matches!(scope, ConfigScope::Module(name) if name == "history")
+            && self.store.vault_local_id().is_some();
+        if is_vault_local_restore || is_vault_local_history {
             self.store.remove_vault_local_option(scope, key)
         } else {
             self.store.remove_option(scope, key)
@@ -464,7 +473,9 @@ impl ConfigService {
     ) -> Result<ConfigSnapshot, CoreError> {
         let is_vault_local_restore = matches!(scope, ConfigScope::Module(name) if name == "app")
             && key == "restore_workspace_state";
-        if is_vault_local_restore {
+        let is_vault_local_history = matches!(scope, ConfigScope::Module(name) if name == "history")
+            && self.store.vault_local_id().is_some();
+        if is_vault_local_restore || is_vault_local_history {
             self.store.set_vault_local_option(scope, key, value)
         } else {
             self.store.set_option(scope, key, value)

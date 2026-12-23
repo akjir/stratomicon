@@ -632,7 +632,7 @@ impl PluginService {
         let Some(vault) = open_vault else {
             return;
         };
-        let (files, index) = vault.parts_mut();
+        let (files, index, _history) = vault.parts_mut();
         if let Err(error) =
             index.rebuild_from_vault_directory(files.root_directory(), self.rulesets.as_ref())
         {

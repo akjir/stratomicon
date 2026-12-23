@@ -9,6 +9,7 @@ mod coordinator;
 mod entity_ops;
 mod file_ops;
 mod helpers;
+mod history_ops;
 mod patch_ops;
 mod reconcile;
 mod types;

@@ -199,7 +199,7 @@ impl VaultSession {
         let content_changed = events.content_revision() != built.content_revision();
         let commit_result = {
             let vault = self.active.as_mut().ok_or(CoreError::VaultNotOpen)?;
-            let (files, index) = vault.parts_mut();
+            let (files, index, _history) = vault.parts_mut();
             let swap_result = index
                 .swap_built_staging_index(built.database_path(), built.staging_path())
                 .and_then(|()| {

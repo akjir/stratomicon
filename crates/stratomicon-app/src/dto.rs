@@ -9,17 +9,19 @@ use serde::{Deserialize, Serialize};
 pub use stratomicon_protocol::{
     ActiveSchemaDto, AppendBlockRequestDto, BeginChangeGroupRequestDto, ChangeGroupSummaryDto,
     ConfigScopeDto, ConfigSnapshotDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
-    DeleteBlockRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto,
-    EntityMutationResultDto, EntityPageDto, EntitySummaryDto, FileHandlerPreferenceDto,
-    IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, InsertBlockAfterRequestDto,
+    DeleteBlockRequestDto, DeletedFolderDto, DocumentHistoryListDto, EntityDetailDto,
+    EntityFilterDto, EntityMutationResultDto, EntityPageDto, EntitySummaryDto,
+    FileHandlerPreferenceDto, HistorySnapshotDto, IndexHealthSnapshotDto, IndexRepairReportDto,
+    IndexStatsDto, InsertBlockAfterRequestDto, ListDocumentHistoryRequestDto,
     LockTelemetrySnapshotDto, LogRecordResponseDto, LogSnapshotDto, MemoryTrimReportDto,
     MoveBlockRequestDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
-    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RemoveEntityFieldRequestDto,
-    RenamedFolderDto, RuntimeStatusDto, ServerStatusDto, SetEntityFieldRequestDto,
-    UpdateBlockRequestDto, VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto,
-    VaultFilePageDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
-    WorkspaceStateBatchUpdateDto, WorkspaceStateEntryDto, WorkspaceStateMutationDto,
-    WorkspaceStateSnapshotDto,
+    PurgeDocumentHistoryRequestDto, PurgeHistoryResultDto, RawNomSaveResultDto,
+    RawNomValidationDto, RawTextFileDetailDto, RemoveEntityFieldRequestDto, RenamedFolderDto,
+    RestoreDocumentVersionRequestDto, RestoreDocumentVersionResultDto, RuntimeStatusDto,
+    ServerStatusDto, SetEntityFieldRequestDto, UpdateBlockRequestDto, VaultBinaryFileDto,
+    VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto, VaultMutationResultDto,
+    VaultRegistrySnapshotDto, VaultSnapshotDto, WorkspaceStateBatchUpdateDto,
+    WorkspaceStateEntryDto, WorkspaceStateMutationDto, WorkspaceStateSnapshotDto,
 };
 
 pub use crate::system_fs::dto::{

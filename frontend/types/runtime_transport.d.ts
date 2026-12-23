@@ -265,6 +265,7 @@ interface StratomiconTransport {
     getChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getConfig: () => Promise<ConfigSnapshot>;
     getEntity: (entityId: string) => Promise<EntityDetail>;
+    getHistorySnapshot?: (entryId: string) => Promise<HistorySnapshot>;
     getIndexHealth?: () => Promise<IndexHealthSnapshot>;
     getLockTelemetry?: () => Promise<LockTelemetrySnapshot>;
     getLogs: () => Promise<LogSnapshot>;
@@ -281,6 +282,7 @@ interface StratomiconTransport {
         payload?: Record<string, unknown>
     ) => Promise<unknown>;
     kind: "http" | "tauri" | string;
+    listDocumentHistory?: (request?: ListDocumentHistoryRequest) => Promise<DocumentHistoryList>;
     listEntities: (filter?: EntityFilter) => Promise<EntitySummary[]>;
     listEntitiesPage?: (filter?: EntityFilter) => Promise<EntityPage>;
     listFileHandlers: () => Promise<FileHandlerPreference[]>;
@@ -470,6 +472,8 @@ interface StratomiconTransport {
     pluginSystemFsTrashEntries?: (pluginId: string, paths: string[]) => Promise<null>;
     pluginSystemFsUnwatchDirectory?: (pluginId: string, watchId: string) => Promise<boolean>;
     pluginSystemFsWatchDirectory?: (pluginId: string, path: string) => Promise<string | null>;
+    purgeDocumentHistory?: (request: PurgeDocumentHistoryRequest) => Promise<PurgeHistoryResult>;
+    purgeVaultHistory?: () => Promise<PurgeHistoryResult>;
     readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
     rebuildIndex: () => Promise<IndexStats>;
     removeConfigOption: (scope: ConfigScope, key: string) => Promise<ConfigSnapshot>;
@@ -479,6 +483,9 @@ interface StratomiconTransport {
     renameVault: (vaultId: string, newName: string) => Promise<VaultMutationResult>;
     repairIndex?: (forceRebuild?: boolean) => Promise<IndexRepairReport>;
     resetLockTelemetry?: () => Promise<LockTelemetrySnapshot>;
+    restoreDocumentVersion?: (
+        request: RestoreDocumentVersionRequest
+    ) => Promise<RestoreDocumentVersionResult>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveVaultFileUrl: (relativePath: string) => string | null;
     revealFileInExplorer: (relativePath: string) => Promise<null>;

@@ -14,6 +14,9 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Subdirectory inside `.stratomicon/` storing vault-local external plugins.
 pub const EXTERNAL_PLUGINS_SUBDIRECTORY: &str = "plugins";
 
+/// Subdirectory inside `.stratomicon/` storing local device-only document version history.
+pub const HISTORY_SUBDIRECTORY: &str = "history";
+
 /// Reserved vault-local metadata directory storing the disposable `SQLite` index.
 pub const INTERNAL_METADATA_DIRECTORY: &str = ".stratomicon";
 

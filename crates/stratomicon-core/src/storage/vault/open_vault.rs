@@ -10,6 +10,7 @@ use stratomicon_plugin::ActiveCoreVaultSeed;
 use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
+use crate::history::HistoryStore;
 use crate::index_health::IndexHealthSnapshot;
 use crate::nom::{EntitySummary, IndexStats};
 use crate::storage::files::{FileStore, VaultFileEntry};
@@ -38,6 +39,7 @@ pub struct VaultSnapshot {
 /// `MutationCoordinator`, and `VaultSession` operate without interior locking or circular imports.
 pub(crate) struct OpenVault {
     files: Arc<FileStore>,
+    history: HistoryStore,
     index: IndexService,
 }
 
@@ -55,8 +57,16 @@ impl OpenVault {
         registry: &CompiledRegistry,
     ) -> Result<(Self, StartupRecoveryOutcome), CoreError> {
         let files = Arc::new(FileStore::open(raw_vault_path, core_seeds)?);
+        let history = HistoryStore::new(files.root_directory());
         let (index, recovery) = IndexService::open_with_recovery(files.root_directory(), registry);
-        Ok((Self { files, index }, recovery))
+        Ok((
+            Self {
+                files,
+                history,
+                index,
+            },
+            recovery,
+        ))
     }
 
     /// Borrows the encapsulated [`FileStore`] for physical vault operations.
@@ -71,6 +81,18 @@ impl OpenVault {
         Arc::clone(&self.files)
     }
 
+    /// Borrows the encapsulated [`HistoryStore`] for read-only history queries.
+    #[must_use]
+    pub(crate) const fn history(&self) -> &HistoryStore {
+        &self.history
+    }
+
+    /// Mutably borrows the encapsulated [`HistoryStore`] for snapshot capture or purge mutations.
+    #[must_use]
+    pub(crate) fn history_mut(&mut self) -> &mut HistoryStore {
+        &mut self.history
+    }
+
     /// Borrows the encapsulated [`IndexService`] for read-only `SQLite` queries.
     #[must_use]
     pub(crate) const fn index(&self) -> &IndexService {
@@ -83,9 +105,9 @@ impl OpenVault {
         &mut self.index
     }
 
-    /// Returns disjoint references to `(&FileStore, &mut IndexService)` for [`crate::mutation::MutationCoordinator`].
+    /// Returns disjoint references to `(&FileStore, &mut IndexService, &mut HistoryStore)` for [`crate::mutation::MutationCoordinator`].
     #[must_use]
-    pub(crate) fn parts_mut(&mut self) -> (&FileStore, &mut IndexService) {
-        (self.files.as_ref(), &mut self.index)
+    pub(crate) fn parts_mut(&mut self) -> (&FileStore, &mut IndexService, &mut HistoryStore) {
+        (self.files.as_ref(), &mut self.index, &mut self.history)
     }
 }

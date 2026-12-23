@@ -25,16 +25,21 @@ export {
 } from "./transport_errors.js";
 export {
     normalizeActiveSchema,
+    normalizeDocumentHistoryList,
     normalizeEntityDetail,
     normalizeEntityList,
+    normalizeHistoryEntryMeta,
+    normalizeHistorySnapshot,
     normalizeIndexHealthSnapshot,
     normalizeIndexRepairReport,
     normalizeIndexStats,
     normalizeIndexStatus,
     normalizeNomDiagnostic,
     normalizeNomFile,
+    normalizePurgeHistoryResult,
     normalizeRawNomSaveResult,
     normalizeRawNomValidation,
+    normalizeRestoreDocumentVersionResult,
     normalizeValidationReport,
 } from "./transport_norm_nom.js";
 export {

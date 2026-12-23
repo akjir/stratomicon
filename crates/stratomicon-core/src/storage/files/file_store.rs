@@ -657,6 +657,33 @@ impl FileStore {
         )
     }
 
+    /// Atomically overwrites an existing vault file with raw `bytes` after pre-commit SHA-256
+    /// revision verification against `expected`, returning its updated [`FileStatSignature`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::RevisionConflict`] if the file changed or vanished before commit, or
+    /// containment/I/O errors.
+    pub(crate) fn write_bytes_atomically_checked(
+        &self,
+        target_absolute: &Path,
+        target_relative: &str,
+        bytes: &[u8],
+        expected: &Revision,
+    ) -> Result<FileStatSignature, CoreError> {
+        self.ensure_within_vault_root(target_absolute)?;
+        crate::fs_util::write_bytes_atomically_checked(
+            target_absolute,
+            "stratomicon-restore-tmp",
+            ".tmp",
+            bytes,
+            false,
+            CoreError::InvalidRelativeVaultPath,
+            |path| verify_expected_file_revision(path, target_relative, expected),
+        )?;
+        Ok(FileStatSignature::from_path(target_absolute))
+    }
+
     /// Atomically writes copied binary bytes to a new `target_absolute` enforcing `MustNotExist`.
     ///
     /// # Errors

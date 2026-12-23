@@ -15,6 +15,7 @@ use stratomicon_plugin::{has_nom_extension, ResolvedSyncRules, MAX_RAW_TEXT_FILE
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::fs_util::FileStatSignature;
+use crate::history::MAX_HISTORY_SNAPSHOT_BYTES;
 use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::IndexStats;
@@ -27,8 +28,8 @@ use crate::storage::files::{
 
 use super::coordinator::MutationCoordinator;
 use super::types::{
-    IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedStage,
-    RevisionCheck, RevisionGuard, Stage4Outcome, WithIndexStatus,
+    IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedHistoryCapture,
+    PreparedStage, RevisionCheck, RevisionGuard, Stage4Outcome, WithIndexStatus,
 };
 
 /// Validated Stage 1 payload for copying a `.nom` or non-`.nom` vault file.
@@ -523,6 +524,12 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             }
         }
         let target_path = validated.as_str().to_owned();
+        let history_policy = self.history_policy().clone();
+        let max_capture_bytes = usize::try_from(history_policy.max_total_bytes)
+            .unwrap_or(MAX_HISTORY_SNAPSHOT_BYTES)
+            .min(MAX_HISTORY_SNAPSHOT_BYTES);
+        let should_capture =
+            history_policy.enabled && !history_policy.is_path_excluded(&target_path);
         let dirty_scope = if is_nom {
             DirtyLedgerScope::SinglePath(target_path.clone())
         } else {
@@ -533,25 +540,52 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             MutationKind::StructuralPathOperation,
             &check,
             |files, _index, _rulesets| {
-                let observed = match files.resolve_contained_file(&validated) {
+                let (observed, history_capture) = match files.resolve_contained_file(&validated) {
                     Ok(absolute) => {
-                        if expected_revision.is_some() {
+                        if should_capture {
+                            if let Ok(existing_bytes) =
+                                FileStore::read_bounded_bytes(&absolute, max_capture_bytes)
+                            {
+                                let current_rev = Revision::from_bytes(&existing_bytes);
+                                let rev_str = current_rev.as_str().to_owned();
+                                let capture = PreparedHistoryCapture {
+                                    bytes: existing_bytes,
+                                    change_group_id: None,
+                                    entity_id: None,
+                                    operation: "delete_vault_file".to_owned(),
+                                    path: target_path.clone(),
+                                    previous_revision: rev_str,
+                                };
+                                (ObservedRevision::present(current_rev), Some(capture))
+                            } else {
+                                let observed = if expected_revision.is_some() {
+                                    match FileStore::hash_regular_file_at(&absolute)? {
+                                        Some(revision) => ObservedRevision::present(revision),
+                                        None => ObservedRevision::absent(),
+                                    }
+                                } else {
+                                    ObservedRevision::UncheckedExisting
+                                };
+                                (observed, None)
+                            }
+                        } else if expected_revision.is_some() {
                             match FileStore::hash_regular_file_at(&absolute)? {
-                                Some(revision) => ObservedRevision::present(revision),
-                                None => ObservedRevision::absent(),
+                                Some(revision) => (ObservedRevision::present(revision), None),
+                                None => (ObservedRevision::absent(), None),
                             }
                         } else {
-                            ObservedRevision::UncheckedExisting
+                            (ObservedRevision::UncheckedExisting, None)
                         }
                     }
                     Err(CoreError::FileNotFound) if expected_revision.is_some() => {
-                        ObservedRevision::absent()
+                        (ObservedRevision::absent(), None)
                     }
                     Err(error) => return Err(error),
                 };
                 Ok(
                     PreparedStage::new(target_path.clone(), observed, validated.clone())
-                        .with_dirty_scope(dirty_scope.clone()),
+                        .with_dirty_scope(dirty_scope.clone())
+                        .with_history_capture(history_capture),
                 )
             },
             |files, target| {
@@ -837,6 +871,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         expected_revision: &Revision,
         sync_rules: ResolvedSyncRules,
     ) -> Result<RawTextFileDetail, CoreError> {
+        let history_policy = self.history_policy().clone();
         let check = RevisionCheck::Exact(expected_revision.clone());
         self.run_five_stage_pipeline(
             MutationKind::RawTextEdit,
@@ -868,14 +903,45 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     }
                     Err(error) => return Err(error),
                 };
-                let observed = match FileStore::hash_regular_file_at(&target_absolute)? {
-                    Some(revision) => ObservedRevision::present(revision),
-                    None => {
-                        return Ok(PreparedStage::new(
-                            target_path,
-                            ObservedRevision::absent(),
-                            PreparedRawTextSave::MissingOnDisk,
-                        ));
+                let should_capture =
+                    history_policy.enabled && !history_policy.is_path_excluded(&target_path);
+                let (observed, history_capture) = if should_capture {
+                    if let Ok(existing_bytes) =
+                        FileStore::read_bounded_bytes(&target_absolute, max_bytes)
+                    {
+                        let rev = Revision::from_bytes(&existing_bytes);
+                        let rev_str = rev.as_str().to_owned();
+                        let capture = PreparedHistoryCapture {
+                            bytes: existing_bytes,
+                            change_group_id: None,
+                            entity_id: None,
+                            operation: "save_raw_text_file".to_owned(),
+                            path: target_path.clone(),
+                            previous_revision: rev_str,
+                        };
+                        (ObservedRevision::present(rev), Some(capture))
+                    } else {
+                        match FileStore::hash_regular_file_at(&target_absolute)? {
+                            Some(revision) => (ObservedRevision::present(revision), None),
+                            None => {
+                                return Ok(PreparedStage::new(
+                                    target_path,
+                                    ObservedRevision::absent(),
+                                    PreparedRawTextSave::MissingOnDisk,
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    match FileStore::hash_regular_file_at(&target_absolute)? {
+                        Some(revision) => (ObservedRevision::present(revision), None),
+                        None => {
+                            return Ok(PreparedStage::new(
+                                target_path,
+                                ObservedRevision::absent(),
+                                PreparedRawTextSave::MissingOnDisk,
+                            ));
+                        }
                     }
                 };
                 Ok(PreparedStage::new(
@@ -885,7 +951,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         target_absolute,
                         validated,
                     },
-                ))
+                )
+                .with_history_capture(history_capture))
             },
             |files, prepared| match prepared {
                 PreparedRawTextSave::MissingOnDisk => Err(CoreError::FileNotFound),
@@ -904,10 +971,11 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         content: content.to_owned(),
                         file_name: extract_file_name(validated.as_str()),
                         relative_path: validated.as_str().to_owned(),
-                        revision,
+                        revision: revision.clone(),
                         size_bytes: u64::try_from(content.len()).unwrap_or(u64::MAX),
                         sync_rules,
-                    }))
+                    })
+                    .with_resulting_revision(Some(revision)))
                 }
             },
             |_files, _index, _rulesets, detail| Stage4Outcome::Synced(detail),

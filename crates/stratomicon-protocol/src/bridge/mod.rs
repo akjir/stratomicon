@@ -8,6 +8,7 @@ mod change_groups;
 mod config_logs;
 mod entities;
 mod files;
+mod history;
 mod plugins;
 mod vault;
 mod workspace_state;

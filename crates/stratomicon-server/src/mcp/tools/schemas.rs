@@ -16,14 +16,15 @@ pub(crate) fn list_tool_definitions() -> &'static [JsonValue] {
     TOOL_DEFINITIONS.get_or_init(build_tool_definitions)
 }
 
-/// Builds the complete static list of 35 MCP tool schema definitions sorted ascending by `name`.
+/// Builds the complete static list of 38 MCP tool schema definitions sorted ascending by `name`.
 fn build_tool_definitions() -> Vec<JsonValue> {
-    let mut definitions = Vec::with_capacity(35);
+    let mut definitions = Vec::with_capacity(38);
     definitions.extend(change_group_tool_definitions());
     definitions.extend(entity_patch_tool_definitions());
     definitions.extend(entity_read_tool_definitions());
     definitions.extend(entity_write_tool_definitions());
     definitions.extend(entity_mutation_tool_definitions());
+    definitions.extend(history_tool_definitions());
     definitions.extend(vault_and_folder_tool_definitions());
     definitions.extend(vault_file_tool_definitions());
     definitions.extend(plugin_and_sync_tool_definitions());
@@ -33,6 +34,80 @@ fn build_tool_definitions() -> Vec<JsonValue> {
         left_name.cmp(right_name)
     });
     definitions
+}
+
+/// Tool schema definitions covering local version history inspection and OCC-protected restore.
+///
+/// Destructive history purge commands (`purge_document_history`, `purge_vault_history`) are
+/// intentionally omitted from the MCP tool surface.
+fn history_tool_definitions() -> Vec<JsonValue> {
+    vec![
+        json!({
+            "name": "get_history_snapshot",
+            "title": "Get history snapshot",
+            "description": "Load the verified historical metadata and exact pre-write file snapshot content (UTF-8 text and Base64 bytes) for one local version history entryId.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["entryId"],
+                "properties": {
+                    "entryId": {
+                        "type": "string",
+                        "description": "Sortable history entry identifier returned by list_document_history (for example 'hv-20261223T160000Z-000001-Ab12Cd')."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "list_document_history",
+            "title": "List document history",
+            "description": "List local pre-write version history snapshots stored under .stratomicon/history/, optionally filtered by entityId, relativePath, or changeGroupId, sorted newest-first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "changeGroupId": {
+                        "type": ["string", "null"],
+                        "description": "Optional change group identifier (cg-...) to inspect snapshots captured before steps in that change group."
+                    },
+                    "entityId": {
+                        "type": ["string", "null"],
+                        "description": "Optional 10-character Base62 .nom entity identifier."
+                    },
+                    "limit": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Optional maximum entries returned (default 100, max 1000)."
+                    },
+                    "relativePath": {
+                        "type": ["string", "null"],
+                        "description": "Optional normalized vault-relative file path."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "restore_document_version",
+            "title": "Restore document version",
+            "description": "Restore a previously captured local version history snapshot through MutationCoordinator. Requires expectedRevision whenever the target file currently exists on disk (returns revision_conflict if omitted or stale); pass expectedRevision=null only when recreating a previously deleted file. Captures the pre-restore state as a new 'restore' history entry before overwriting.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["entryId"],
+                "properties": {
+                    "entryId": {
+                        "type": "string",
+                        "description": "History entry identifier returned by list_document_history."
+                    },
+                    "expectedRevision": {
+                        "type": ["string", "null"],
+                        "description": "Canonical sha256:<64-lowercase-hex> revision currently on disk (required when target exists; null when recreating a deleted file)."
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        }),
+    ]
 }
 
 /// Tool schema definitions covering bounded change group lifecycle, dry-run preview, progress,
@@ -698,9 +773,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_is_sorted_has_35_entries_and_declares_strict_zero_param_schemas() {
+    fn tool_catalog_is_sorted_has_38_entries_and_declares_strict_zero_param_schemas() {
         let definitions = list_tool_definitions();
-        assert_eq!(definitions.len(), 35);
+        assert_eq!(definitions.len(), 38);
         let names: Vec<&str> = definitions
             .iter()
             .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))

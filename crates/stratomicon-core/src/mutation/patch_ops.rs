@@ -16,6 +16,7 @@ use stratomicon_ruleset::ValidationReport;
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::fs_util::FileStatSignature;
+use crate::history::HistoryRetentionPolicy;
 use crate::index_health::DirtyLedgerScope;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::{
@@ -29,8 +30,8 @@ use crate::storage::files::FileStore;
 use super::coordinator::MutationCoordinator;
 use super::helpers::enforce_structured_ruleset_validation;
 use super::types::{
-    IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedStage,
-    RevisionCheck, RevisionGuard, Stage4Outcome,
+    IndexHealthObserver, MutationKind, ObservedRevision, PersistedStage, PreparedHistoryCapture,
+    PreparedStage, RevisionCheck, RevisionGuard, Stage4Outcome,
 };
 
 /// Execution configuration passed into [`MutationCoordinator::apply_entity_patch`].
@@ -40,6 +41,15 @@ pub(crate) struct PatchExecutionOptions<'a> {
     pub(crate) dry_run: bool,
     pub(crate) indent_width: usize,
     pub(crate) retention_days: i64,
+}
+
+/// Borrowed target and policy inputs for [`prepare_entity_patch`].
+struct PatchPrepareRequest<'a> {
+    entity_id: &'a str,
+    expected_revision: &'a Revision,
+    history_policy: Option<&'a HistoryRetentionPolicy>,
+    options: PatchExecutionOptions<'a>,
+    patch: &'a EntityPatchKind,
 }
 
 /// Validated Stage 1 ready state for [`MutationCoordinator::apply_entity_patch`].
@@ -109,6 +119,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         let operation_name = patch.operation_name();
         let change_group_owned = options.change_group_id.map(str::to_owned);
         let source_label = self.origin().event_source().as_str();
+        let history_policy = self.history_policy().clone();
         let check = RevisionCheck::Exact(expected_revision.clone());
 
         if options.dry_run {
@@ -120,10 +131,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         files,
                         index,
                         rulesets,
-                        entity_id,
-                        patch,
-                        expected_revision,
-                        options,
+                        &PatchPrepareRequest {
+                            entity_id,
+                            expected_revision,
+                            history_policy: None,
+                            options,
+                            patch,
+                        },
                     )
                 },
                 |index, _rulesets, prepared| match prepared {
@@ -150,10 +164,13 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     files,
                     index,
                     rulesets,
-                    entity_id,
-                    patch,
-                    expected_revision,
-                    options,
+                    &PatchPrepareRequest {
+                        entity_id,
+                        expected_revision,
+                        history_policy: Some(&history_policy),
+                        options,
+                        patch,
+                    },
                 )
             },
             |files, prepared| match prepared {
@@ -178,6 +195,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         &output_source,
                         expected_revision,
                     )?;
+                    let resulting_revision =
+                        Revision::from_bytes(output_source.as_bytes()).into_string();
                     Ok(PersistedStage::committed(PersistedEntityPatch {
                         affected_block_id,
                         affected_field_name,
@@ -187,7 +206,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         relative_path,
                         stat,
                         validation,
-                    }))
+                    })
+                    .with_resulting_revision(Some(resulting_revision)))
                 }
             },
             |_files, index, rulesets, persisted| {
@@ -267,11 +287,13 @@ fn prepare_entity_patch(
     files: &FileStore,
     index: &crate::storage::index::IndexService,
     rulesets: &stratomicon_ruleset::CompiledRegistry,
-    entity_id: &str,
-    patch: &EntityPatchKind,
-    expected_revision: &Revision,
-    options: PatchExecutionOptions<'_>,
+    request: &PatchPrepareRequest<'_>,
 ) -> Result<PreparedStage<PreparedEntityPatch>, CoreError> {
+    let entity_id = request.entity_id;
+    let patch = request.patch;
+    let expected_revision = request.expected_revision;
+    let options = request.options;
+    let history_policy = request.history_policy;
     validate_patch_input(patch)?;
     let relative_path = index.require_relative_path(entity_id)?;
     let target_path = relative_path.as_str().to_owned();
@@ -333,6 +355,17 @@ fn prepare_entity_patch(
     )?;
     let output_source = serialize_nom_base_with_indent(&reconciled, options.indent_width)?;
     let validation = enforce_structured_ruleset_validation(&reconciled, rulesets)?;
+    let previous_revision = current_rev.into_string();
+    let history_capture = history_policy
+        .filter(|policy| policy.enabled && !policy.is_path_excluded(&target_path))
+        .map(|_| PreparedHistoryCapture {
+            bytes: existing_raw.into_bytes(),
+            change_group_id: options.change_group_id.map(str::to_owned),
+            entity_id: Some(reconciled.entity.id.clone()),
+            operation: patch.operation_name().to_owned(),
+            path: target_path.clone(),
+            previous_revision: previous_revision.clone(),
+        });
 
     Ok(PreparedStage::new(
         target_path.clone(),
@@ -342,13 +375,14 @@ fn prepare_entity_patch(
             affected_block_id: applied.affected_block_id,
             affected_field_name: applied.affected_field_name,
             output_source,
-            previous_revision: current_rev.into_string(),
+            previous_revision,
             reconciled,
             relative_path,
             validation,
         })),
     )
-    .with_dirty_scope(DirtyLedgerScope::SinglePath(target_path)))
+    .with_dirty_scope(DirtyLedgerScope::SinglePath(target_path))
+    .with_history_capture(history_capture))
 }
 
 /// Builds an [`EntityMutationResult`] from a dry-run [`ReadyEntityPatch`].
