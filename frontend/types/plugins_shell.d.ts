@@ -35,6 +35,90 @@ interface RulesetDeclSpec {
     path: string;
 }
 
+/** Declarative zero-code `.nom` view file reference from `plugin.nom` (`STRAT-PLUGIN 0.4.0-draft`). */
+interface ViewDeclSpec {
+    path: string;
+}
+
+/** Layer 1 argument token preserved for declarative `set_entity_field` actions. */
+interface DeclarativeFieldToken {
+    kind: "bare" | "quoted";
+    value: string;
+}
+
+/** Declarative base filter predicate inside a zero-code `.nom` view source. */
+interface DeclarativeViewFilterSpec {
+    blockDirective?: string | null;
+    caseSensitive: boolean;
+    field: string;
+    op: string;
+    value?: boolean | number | string | null;
+    values: Array<boolean | number | string>;
+}
+
+/** Declarative default sort clause inside a zero-code `.nom` view source. */
+interface DeclarativeViewSortSpec {
+    blockDirective?: string | null;
+    by: string;
+    direction: "asc" | "desc";
+    field?: string | null;
+}
+
+/** Declarative query source specification compiled into a Step 14 `VaultQuery`. */
+interface DeclarativeViewSourceSpec {
+    blockType?: string | null;
+    entityType?: string | null;
+    filters: DeclarativeViewFilterSpec[];
+    pathPrefix?: string | null;
+    sorts: DeclarativeViewSortSpec[];
+    target: "entities" | "blocks";
+}
+
+/** Declarative column or card field projection specification. */
+interface DeclarativeViewColumnSpec {
+    field: string;
+    label: string;
+    renderer: "text" | "badge" | "date" | "link" | "boolean" | "number";
+    sortable: boolean;
+}
+
+/** Allowlisted declarative action (`open_entity`, `create_entity`, or `set_entity_field`). */
+interface DeclarativeViewActionSpec {
+    entityType?: string | null;
+    field?: string | null;
+    kind: "open_entity" | "create_entity" | "set_entity_field";
+    label: string;
+    targetFolder?: string | null;
+    template?: string | null;
+    value?: DeclarativeFieldToken | null;
+}
+
+/** Non-crashing validation diagnostic recorded when a packaged `view_file` fails validation. */
+interface DeclarativeViewDiagnostic {
+    code: string;
+    line?: number | null;
+    message: string;
+    path: string;
+}
+
+/** Validated parsed representation of a declarative `NOM Base 1.0.0` `view` entity file. */
+interface DeclarativeViewSpec {
+    actions: DeclarativeViewActionSpec[];
+    columns: DeclarativeViewColumnSpec[];
+    description: string;
+    entityId: string;
+    groupBy?: string | null;
+    groupOrder: string[];
+    icon?: string | null;
+    id: string;
+    order: number;
+    pageSize: number;
+    source: DeclarativeViewSourceSpec;
+    title: string;
+    viewSpec: string;
+    viewType: "table" | "list" | "board";
+}
+
 /** Declarative App Shell UI slot contribution from `plugin.nom`. */
 interface UiSlotSpec {
     align: string | null;
@@ -111,6 +195,8 @@ interface PluginDescriptor {
     blockHandlers?: BlockHandlerSpec[];
     codeAuditability?: PluginCodeAuditability | string;
     configSections?: ConfigSectionSpec[];
+    declarativeViewDiagnostics?: DeclarativeViewDiagnostic[];
+    declarativeViews?: DeclarativeViewSpec[];
     description?: string;
     enabled: boolean;
     entityHandlers?: EntityHandlerSpec[];
@@ -136,6 +222,7 @@ interface PluginDescriptor {
     uiSlots: UiSlotSpec[];
     vaultSeeds?: VaultSeedSpec[];
     version?: string;
+    views?: ViewDeclSpec[];
     wasmApproved?: boolean;
     wasmArtifactAvailable?: boolean;
     wasmCommands?: string[];

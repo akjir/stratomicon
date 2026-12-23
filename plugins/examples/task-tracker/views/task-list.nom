@@ -1,0 +1,51 @@
+NOM 1.0.0
+
+view 7vIwTskLs1 2026-12-23T00:00:00Z {
+    view_spec 0.1.0
+    id tasks-list
+    title "Task list"
+    view_type list
+    icon list
+    order 30
+    page_size 50
+    description "Compact list of open tasks ordered by modification time."
+
+    source src001 2026-12-23T00:00:00Z {
+        target entities
+        entity_type task-tracker_task
+
+        filter flt001 {
+            field status
+            op in
+            values todo in_progress review
+        }
+
+        sort srt001 {
+            by modified
+            direction desc
+        }
+    }
+
+    column col001 2026-12-23T00:00:00Z {
+        field title
+        label "Task"
+        renderer text
+    }
+
+    column col002 2026-12-23T00:00:00Z {
+        field status
+        label "Status"
+        renderer badge
+    }
+
+    column col003 2026-12-23T00:00:00Z {
+        field due_date
+        label "Due"
+        renderer date
+    }
+
+    action act001 2026-12-23T00:00:00Z {
+        kind open_entity
+        label "Open task"
+    }
+}

@@ -78,6 +78,8 @@ pub(crate) fn load_core_plugins_dir_verified(
                 winner.package_source,
                 Some(digest),
                 None,
+                winner.declarative_views,
+                winner.declarative_view_diagnostics,
             ),
         );
     }
@@ -115,6 +117,8 @@ pub(crate) fn load_plugins_from_dir(
                 winner.package_source,
                 package_sha256,
                 None,
+                winner.declarative_views,
+                winner.declarative_view_diagnostics,
             ),
         );
     }
@@ -159,6 +163,8 @@ pub(crate) fn prepare_external_plugins_reload(
             winner.package_source,
             package_sha256,
             None,
+            winner.declarative_views,
+            winner.declarative_view_diagnostics,
         ));
     }
     Ok(StagedExternalPlugins { entries })
@@ -187,14 +193,15 @@ pub(crate) fn register_plugin(
         });
     }
 
-    let package_source = match root_directory {
+    let (package_source, declarative_views, declarative_view_diagnostics) = match root_directory {
         Some(path) => {
             let source = PluginPackageSource::Directory(fs::canonicalize(path)?);
             assets::verify_package_rulesets(&manifest, &source)?;
             assets::verify_package_vault_seeds(&manifest, &source)?;
-            source
+            let (views, diagnostics) = assets::verify_and_load_package_views(&manifest, &source)?;
+            (source, views, diagnostics)
         }
-        None => PluginPackageSource::Inline,
+        None => (PluginPackageSource::Inline, Vec::new(), Vec::new()),
     };
     let package_sha256 = package_source.compute_sha256_hex()?;
     let plugin_id = manifest.id.clone();
@@ -206,6 +213,8 @@ pub(crate) fn register_plugin(
             package_source,
             package_sha256,
             inline_wasm_bytes,
+            declarative_views,
+            declarative_view_diagnostics,
         ),
     );
     Ok(())
@@ -436,7 +445,11 @@ fn parse_discovered_manifest(
     }
     assets::verify_package_rulesets(&manifest, &package_source)?;
     assets::verify_package_vault_seeds(&manifest, &package_source)?;
+    let (declarative_views, declarative_view_diagnostics) =
+        assets::verify_and_load_package_views(&manifest, &package_source)?;
     Ok(Some(DiscoveredPlugin {
+        declarative_view_diagnostics,
+        declarative_views,
         manifest,
         package_source,
         version,

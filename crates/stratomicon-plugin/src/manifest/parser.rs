@@ -10,11 +10,12 @@ use crate::error::PluginError;
 use crate::manifest::blocks;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
-    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec, WasmSpec,
-    MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES, MAX_MANIFEST_CONFIG_SECTIONS,
-    MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
-    MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS,
-    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, PLUGIN_SPEC_VERSION,
+    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
+    ViewDeclSpec, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS,
+    MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
+    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
+    PLUGIN_SPEC_VERSION,
 };
 use crate::manifest::validate;
 use crate::sync_contract::SyncRuleSpec;
@@ -53,6 +54,7 @@ struct ManifestBuilder {
     ui_slots: Vec<UiSlotSpec>,
     vault_seeds: Vec<VaultSeedSpec>,
     version: Option<String>,
+    views: Vec<ViewDeclSpec>,
     wasm: Option<WasmSpec>,
 }
 
@@ -80,6 +82,7 @@ impl ManifestBuilder {
             ui_slots: Vec::new(),
             vault_seeds: Vec::new(),
             version: None,
+            views: Vec::new(),
             wasm: None,
         }
     }
@@ -225,6 +228,9 @@ impl ManifestBuilder {
                     blocks::parse_vault_seed_block(block)
                 })
             }
+            "view_file" => push_bounded_block(&mut self.views, MAX_MANIFEST_VIEWS, || {
+                blocks::parse_view_file_block(block)
+            }),
             other => Err(PluginError::ManifestUnexpectedDirective {
                 directive: other.to_owned(),
                 line,
@@ -272,6 +278,7 @@ impl ManifestBuilder {
             ui_slots: self.ui_slots,
             vault_seeds: self.vault_seeds,
             version,
+            views: self.views,
             wasm: self.wasm,
         };
         manifest.validate_with_parsed_version()?;

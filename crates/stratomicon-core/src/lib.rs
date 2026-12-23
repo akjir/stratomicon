@@ -52,18 +52,28 @@ pub use stratomicon_library::{
     NomBaseErrorCode, NomUtcTimestamp, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 pub use stratomicon_plugin::{
-    ActiveCoreVaultSeed, ActivePluginRuleset, BlockHandlerSpec, ConfigSectionSpec,
-    ConfigTierPolicy, ConflictResolutionPolicy, CorePluginLoadReport, CorePluginWhitelist,
-    CorePluginWhitelistEntry, EntityHandlerSpec, ExternalChangePolicy, FileDispatchResult,
-    FileHandlerMode, FileHandlerSpec, MemoryAuthority, PluginCodeAuditability, PluginDescriptor,
-    PluginError, PluginExecutionModel, PluginIsolationLevel, PluginOrigin, PluginPackageFormat,
-    PluginPermission, PluginStatus, PluginTrustProfile, PluginTrustRequirement, RejectedCorePlugin,
-    ResolvedBlockHandler, ResolvedEntityHandler, ResolvedPluginAsset, ResolvedSyncRules, RiskLevel,
-    RulesetDeclSpec, SyncRuleSpec, SyncStrategy, UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec,
-    VaultSeedSpec, WasmDependencyMode, WasmMode, MAX_MANIFEST_BLOCK_HANDLERS,
-    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_RULESETS,
-    MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
-    PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION, WASM_ABI_VERSION,
+    is_builtin_view_field, parse_declarative_view, ActiveCoreVaultSeed, ActivePluginRuleset,
+    BlockHandlerSpec, ConfigSectionSpec, ConfigTierPolicy, ConflictResolutionPolicy,
+    CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry, DeclarativeActionKind,
+    DeclarativeFieldRenderer, DeclarativeFieldToken, DeclarativeFilterOp, DeclarativeFilterValue,
+    DeclarativeFloat, DeclarativeSortBy, DeclarativeSortDirection, DeclarativeTokenKind,
+    DeclarativeViewActionSpec, DeclarativeViewColumnSpec, DeclarativeViewDiagnostic,
+    DeclarativeViewFilterSpec, DeclarativeViewSortSpec, DeclarativeViewSourceSpec,
+    DeclarativeViewSpec, DeclarativeViewTarget, DeclarativeViewType, EntityHandlerSpec,
+    ExternalChangePolicy, FileDispatchResult, FileHandlerMode, FileHandlerSpec, MemoryAuthority,
+    PluginCodeAuditability, PluginDescriptor, PluginError, PluginExecutionModel,
+    PluginIsolationLevel, PluginOrigin, PluginPackageFormat, PluginPermission, PluginStatus,
+    PluginTrustProfile, PluginTrustRequirement, RejectedCorePlugin, ResolvedBlockHandler,
+    ResolvedEntityHandler, ResolvedPluginAsset, ResolvedSyncRules, RiskLevel, RulesetDeclSpec,
+    SyncRuleSpec, SyncStrategy, UiRegion, UiSlotAlignment, UiSlotSpec, UiSpec, VaultSeedSpec,
+    ViewDeclSpec, WasmDependencyMode, WasmMode, DEFAULT_VIEW_ORDER, DEFAULT_VIEW_PAGE_SIZE,
+    MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_ENTITY_HANDLERS,
+    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
+    MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES, MAX_VIEW_ACTIONS, MAX_VIEW_COLUMNS,
+    MAX_VIEW_DEPTH, MAX_VIEW_DESCRIPTION_SCALARS, MAX_VIEW_FILE_BYTES, MAX_VIEW_FILTERS,
+    MAX_VIEW_FILTER_IN_VALUES, MAX_VIEW_GROUP_ORDER, MAX_VIEW_LABEL_SCALARS, MAX_VIEW_PAGE_SIZE,
+    MAX_VIEW_PATH_BYTES, MAX_VIEW_SORTS, MAX_VIEW_TITLE_SCALARS, MAX_VIEW_VALUE_BYTES,
+    PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION, VIEW_SPEC_VERSION, WASM_ABI_VERSION,
 };
 pub use stratomicon_ruleset::{
     ArgSlotKind, ArgSlotRule, BlockRefBound, BlockRule, BlocksMode, CompileError, CompileErrorCode,
@@ -124,11 +134,12 @@ pub use crate::nom::{
     MAX_TOMBSTONE_RETENTION_DAYS,
 };
 pub use crate::query_engine::{
-    BlockQueryHit, EntityQueryHit, FieldFilterOp, QueryComparisonOp, QueryFilter, QueryPagination,
-    QueryResult, QueryResultItem, QuerySort, QuerySortBy, QuerySortDirection, QueryTarget,
-    QueryValue, VaultQuery, DEFAULT_QUERY_LIMIT, MAX_QUERY_COMPILED_PARAMS, MAX_QUERY_FILTER_DEPTH,
-    MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES,
-    MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
+    compile_declarative_view_query, BlockQueryHit, DeclarativeViewQueryOverrides, EntityQueryHit,
+    FieldFilterOp, QueryComparisonOp, QueryFilter, QueryPagination, QueryResult, QueryResultItem,
+    QuerySort, QuerySortBy, QuerySortDirection, QueryTarget, QueryValue, VaultQuery,
+    DEFAULT_QUERY_LIMIT, MAX_QUERY_COMPILED_PARAMS, MAX_QUERY_FILTER_DEPTH, MAX_QUERY_IN_VALUES,
+    MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES, MAX_QUERY_SELECT_FIELDS,
+    MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
 };
 pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFIX};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode};

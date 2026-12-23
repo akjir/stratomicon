@@ -312,6 +312,10 @@ export function normalizePluginDescriptor(payload, transportKind) {
             : [],
         blockHandlers: Array.isArray(record.blockHandlers) ? record.blockHandlers : [],
         codeAuditability: trustProfile.codeAuditability,
+        declarativeViewDiagnostics: Array.isArray(record.declarativeViewDiagnostics)
+            ? record.declarativeViewDiagnostics
+            : [],
+        declarativeViews: Array.isArray(record.declarativeViews) ? record.declarativeViews : [],
         enabled,
         entityHandlers: Array.isArray(record.entityHandlers) ? record.entityHandlers : [],
         executionModel: trustProfile.executionModel,
@@ -321,6 +325,7 @@ export function normalizePluginDescriptor(payload, transportKind) {
         trustRequirement: trustProfile.trustRequirement,
         uiSlots: Array.isArray(record.uiSlots) ? record.uiSlots : [],
         vaultSeeds: Array.isArray(record.vaultSeeds) ? record.vaultSeeds : [],
+        views: Array.isArray(record.views) ? record.views : [],
         wasmApproved,
         wasmMode,
     });

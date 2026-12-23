@@ -14,7 +14,8 @@ use stratomicon_library::{sha256_bytes, SHA256_DIGEST_BYTES};
 use crate::error::PluginError;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
-    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec, WasmMode,
+    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
+    ViewDeclSpec, WasmMode,
 };
 use crate::package::directory::{PluginPackageFormat, PluginPackageSource};
 use crate::security::{
@@ -22,6 +23,7 @@ use crate::security::{
     PluginTrustRequirement, RiskLevel, WasmSandboxLimits,
 };
 use crate::sync_contract::SyncRuleSpec;
+use crate::views::{DeclarativeViewDiagnostic, DeclarativeViewSpec};
 use crate::wasm_runtime::{WasmEngine, WasmFileInput, WasmModuleCacheKey};
 
 /// Maximum number of plugins loaded into a single registry.
@@ -70,6 +72,10 @@ pub struct PluginDescriptor {
     pub code_auditability: PluginCodeAuditability,
     /// Declared `STRAT-CONFIG 0.8.0` configuration section and tier policy overrides.
     pub config_sections: Vec<ConfigSectionSpec>,
+    /// Non-crashing diagnostics recorded for any packaged `view_file` that failed validation.
+    pub declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
+    /// Validated zero-code declarative `.nom` views ready for host rendering.
+    pub declarative_views: Vec<DeclarativeViewSpec>,
     /// Human-readable description from `plugin.nom`.
     pub description: String,
     /// Persisted user enablement preference (`true` for mandatory Core plugins).
@@ -120,6 +126,8 @@ pub struct PluginDescriptor {
     pub vault_seeds: Vec<VaultSeedSpec>,
     /// Semantic version string.
     pub version: String,
+    /// Declared zero-code `.nom` view file references from `plugin.nom`.
+    pub views: Vec<ViewDeclSpec>,
     /// True when WASM is approved for this plugin (explicit opt-in for external plugins, implicit for Core WASM).
     pub wasm_approved: bool,
     /// True when the `.wasm` artifact is present in the package or loaded in memory.
@@ -262,6 +270,10 @@ pub struct StagedExternalPlugins {
 
 /// Candidate package discovered during a single directory scan prior to version resolution.
 pub(crate) struct DiscoveredPlugin {
+    /// Non-crashing validation diagnostics for any malformed `view_file` definitions.
+    pub(crate) declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
+    /// Validated declarative `.nom` views loaded from the candidate package.
+    pub(crate) declarative_views: Vec<DeclarativeViewSpec>,
     /// Validated `plugin.nom` manifest decoded from the candidate package.
     pub(crate) manifest: PluginManifest,
     /// Unified read-only directory or `.nomp` archive backend.
@@ -272,6 +284,10 @@ pub(crate) struct DiscoveredPlugin {
 
 /// Internal registry record pairing a validated manifest with provenance and package backend.
 pub(crate) struct RegisteredPlugin {
+    /// Non-crashing validation diagnostics for any malformed `view_file` definitions.
+    pub(crate) declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
+    /// Validated declarative `.nom` views loaded from disk, archive, or inline registration.
+    pub(crate) declarative_views: Vec<DeclarativeViewSpec>,
     /// In-memory `STRAT-RULESET 0.5.0` sources registered for synthetic inline plugins.
     pub(crate) inline_rulesets: BTreeMap<String, String>,
     /// In-memory starter vault seed sources registered for synthetic inline Core plugins.
@@ -302,12 +318,16 @@ impl RegisteredPlugin {
         package_source: PluginPackageSource,
         package_sha256: Option<String>,
         inline_wasm_bytes: Option<Vec<u8>>,
+        declarative_views: Vec<DeclarativeViewSpec>,
+        declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
     ) -> Self {
         let inline_wasm_sha256 = inline_wasm_bytes.as_deref().map(sha256_bytes);
         let wasm_artifact_available = manifest.wasm.as_ref().is_some_and(|wasm_spec| {
             inline_wasm_bytes.is_some() || package_source.has_file(&wasm_spec.path)
         });
         Self {
+            declarative_view_diagnostics,
+            declarative_views,
             inline_rulesets: BTreeMap::new(),
             inline_vault_seeds: BTreeMap::new(),
             inline_wasm_bytes,

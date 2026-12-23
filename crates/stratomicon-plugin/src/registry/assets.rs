@@ -3,7 +3,7 @@
 
 //! Bounded ruleset, vault-seed, and inline-asset verification and reading helpers for registered plugins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::PluginError;
 use crate::manifest::paths;
@@ -16,6 +16,9 @@ use crate::registry::types::{
     ActiveCoreVaultSeed, ActivePluginRuleset, RegisteredPlugin, ResolvedPluginAsset,
 };
 use crate::security::PluginTrustPolicy;
+use crate::views::{
+    parse_declarative_view, DeclarativeViewDiagnostic, DeclarativeViewSpec, MAX_VIEW_FILE_BYTES,
+};
 
 /// Reads all starter vault seed `.nom` files declared by active [`PluginOrigin::Core`] plugins.
 pub(crate) fn read_active_core_vault_seeds(
@@ -185,6 +188,44 @@ pub(crate) fn register_inline_vault_seed(
     Ok(())
 }
 
+/// Attaches and validates an in-memory declarative `.nom` view definition for an inline plugin.
+pub(crate) fn register_inline_view(
+    plugins: &mut BTreeMap<String, RegisteredPlugin>,
+    plugin_id: &str,
+    path: &str,
+    raw_nom: &str,
+) -> Result<DeclarativeViewSpec, PluginError> {
+    let normalized = paths::validate_manifest_runtime_path(path)?;
+    if raw_nom.len() > MAX_VIEW_FILE_BYTES {
+        return Err(PluginError::ViewFileTooLarge {
+            length: raw_nom.len(),
+            max_length: MAX_VIEW_FILE_BYTES,
+        });
+    }
+    let entry = plugins
+        .get_mut(plugin_id)
+        .ok_or(PluginError::PluginNotFound)?;
+    if !entry
+        .manifest
+        .views
+        .iter()
+        .any(|spec| spec.path == normalized)
+    {
+        return Err(PluginError::ViewFileNotFound { path: normalized });
+    }
+    let parsed = parse_declarative_view(raw_nom)?;
+    if entry
+        .declarative_views
+        .iter()
+        .any(|existing| existing.id == parsed.id)
+    {
+        return Err(PluginError::ViewInvalidValue { line: 1 });
+    }
+    entry.declarative_views.push(parsed.clone());
+    sort_declarative_views(&mut entry.declarative_views);
+    Ok(parsed)
+}
+
 /// Verifies every declared `ruleset_file` exists, fits within size caps, and decodes as UTF-8.
 pub(crate) fn verify_package_rulesets(
     manifest: &PluginManifest,
@@ -194,6 +235,55 @@ pub(crate) fn verify_package_rulesets(
         let _ = read_package_ruleset(package_source, &ruleset.path)?;
     }
     Ok(())
+}
+
+/// Verifies every declared `view_file` exists, fits within size caps, decodes as UTF-8, and parses
+/// valid declarative views while recording non-crashing diagnostics for invalid view schemas.
+pub(crate) fn verify_and_load_package_views(
+    manifest: &PluginManifest,
+    package_source: &PluginPackageSource,
+) -> Result<(Vec<DeclarativeViewSpec>, Vec<DeclarativeViewDiagnostic>), PluginError> {
+    let mut views = Vec::with_capacity(manifest.views.len());
+    let mut diagnostics = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut paths: Vec<&str> = manifest
+        .views
+        .iter()
+        .map(|spec| spec.path.as_str())
+        .collect();
+    paths.sort_unstable();
+
+    for path in paths {
+        let raw_nom = read_package_view(package_source, path)?;
+        match parse_declarative_view(&raw_nom) {
+            Ok(parsed) => {
+                if seen_ids.insert(parsed.id.clone()) {
+                    views.push(parsed);
+                } else {
+                    diagnostics.push(DeclarativeViewDiagnostic {
+                        code: "view_duplicate_id".to_owned(),
+                        line: None,
+                        message: format!(
+                            "Declarative view ID `{}` is already declared in this plugin.",
+                            parsed.id
+                        ),
+                        path: path.to_owned(),
+                    });
+                }
+            }
+            Err(error) => {
+                diagnostics.push(DeclarativeViewDiagnostic {
+                    code: error.code().to_owned(),
+                    line: error.line(),
+                    message: error.to_string(),
+                    path: path.to_owned(),
+                });
+            }
+        }
+    }
+
+    sort_declarative_views(&mut views);
+    Ok((views, diagnostics))
 }
 
 /// Verifies every declared `vault_seed` exists, fits within size caps, and decodes as UTF-8.
@@ -263,4 +353,34 @@ fn read_package_vault_seed(
     String::from_utf8(bytes).map_err(|_| PluginError::SeedInvalidUtf8 {
         path: path.to_owned(),
     })
+}
+
+/// Reads and UTF-8-validates one declared view file from `package_source` within `MAX_VIEW_FILE_BYTES`.
+fn read_package_view(
+    package_source: &PluginPackageSource,
+    path: &str,
+) -> Result<String, PluginError> {
+    let bytes = package_source
+        .read_file(path, MAX_VIEW_FILE_BYTES)
+        .map_err(|error| match error {
+            PluginError::AssetNotFound => PluginError::ViewFileNotFound {
+                path: path.to_owned(),
+            },
+            PluginError::AssetTooLarge { length, max_length } => {
+                PluginError::ViewFileTooLarge { length, max_length }
+            }
+            other => other,
+        })?;
+    String::from_utf8(bytes).map_err(|_| PluginError::ViewInvalidUtf8 {
+        path: path.to_owned(),
+    })
+}
+
+/// Sorts declarative views deterministically by ascending `(order, id)`.
+fn sort_declarative_views(views: &mut [DeclarativeViewSpec]) {
+    views.sort_unstable_by(|left, right| {
+        left.order
+            .cmp(&right.order)
+            .then_with(|| left.id.cmp(&right.id))
+    });
 }

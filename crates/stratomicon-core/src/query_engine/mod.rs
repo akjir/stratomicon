@@ -7,6 +7,7 @@
 mod compiler;
 mod model;
 mod validate;
+mod view_compiler;
 
 pub use self::model::{
     BlockQueryHit, EntityQueryHit, FieldFilterOp, QueryComparisonOp, QueryFilter, QueryPagination,
@@ -15,6 +16,7 @@ pub use self::model::{
     MAX_QUERY_IN_VALUES, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, MAX_QUERY_PREDICATES,
     MAX_QUERY_SELECT_FIELDS, MAX_QUERY_SORT_TERMS, MAX_QUERY_VALUE_BYTES,
 };
+pub use self::view_compiler::{compile_declarative_view_query, DeclarativeViewQueryOverrides};
 
 pub(crate) use self::compiler::{compile_query, CompiledSqlQuery};
 pub(crate) use self::validate::validate_query;

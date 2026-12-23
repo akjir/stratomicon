@@ -168,6 +168,76 @@ pub enum PluginError {
         /// One-based line number of the manifest entity or `plugin_spec` statement.
         line: usize,
     },
+    /// Missing, wrong-form, or unsupported `view_spec` Field in a declarative `.nom` view file.
+    UnsupportedViewSpec {
+        /// One-based line number of the view entity or `view_spec` statement.
+        line: usize,
+    },
+    /// Singleton Top-Level Block (`source`) appeared more than once in a declarative view file.
+    ViewDuplicateBlock {
+        /// Duplicated singleton block directive name.
+        directive: String,
+        /// One-based line number of the duplicate block header.
+        line: usize,
+    },
+    /// Direct Field appeared more than once inside a declarative view entity or block.
+    ViewDuplicateField {
+        /// Duplicated field name.
+        field: String,
+        /// One-based line number of the duplicate field statement.
+        line: usize,
+    },
+    /// Declared `view_file.path` was missing from the plugin package.
+    ViewFileNotFound {
+        /// Normalized relative path of the missing declarative view file.
+        path: String,
+    },
+    /// Declared `view_file` exceeded `MAX_VIEW_FILE_BYTES`.
+    ViewFileTooLarge {
+        /// Byte length of the rejected declarative view file.
+        length: usize,
+        /// Maximum allowed byte length.
+        max_length: usize,
+    },
+    /// Root Entity directive of a declarative view file was not exact `"view"`.
+    ViewInvalidEntity {
+        /// One-based line number of the root entity header.
+        line: usize,
+    },
+    /// Declared `view_file` did not decode as valid UTF-8.
+    ViewInvalidUtf8 {
+        /// Normalized relative path of the invalid declarative view file.
+        path: String,
+    },
+    /// Directive argument in a declarative view file failed allowlist, syntax, or cross-field checks.
+    ViewInvalidValue {
+        /// One-based line number where the invalid value appeared.
+        line: usize,
+    },
+    /// Declarative view block count, option count, or scalar length exceeded schema bounds.
+    ViewLimitExceeded {
+        /// Maximum permitted count or scalar length.
+        limit: usize,
+    },
+    /// Nested Sub-Block exceeded `MAX_VIEW_DEPTH` inside a declarative view file.
+    ViewMaxDepthExceeded {
+        /// Maximum permitted nesting depth.
+        max_depth: usize,
+    },
+    /// Required declarative view field or block was omitted.
+    ViewMissingField {
+        /// Static name of the missing required field or block.
+        field: &'static str,
+    },
+    /// Layer 1 `NOM Base 1.0.0` decoding error inside a declarative view file.
+    ViewNomBase(NomBaseError),
+    /// Unrecognized Field or Block directive appeared in a declarative view file.
+    ViewUnexpectedDirective {
+        /// Unrecognized directive name.
+        directive: String,
+        /// One-based line number where the unrecognized directive appeared.
+        line: usize,
+    },
     /// External plugin requires explicit hash-pinned user approval before executing WASM.
     WasmApprovalRequired,
     /// Plugin declares a WASM module whose compiled `.wasm` artifact is missing.
@@ -241,6 +311,19 @@ impl PluginError {
             Self::SeedFileTooLarge { .. } => "plugin_seed_too_large",
             Self::SeedInvalidUtf8 { .. } => "plugin_seed_invalid_utf8",
             Self::UnsupportedPluginSpec { .. } => "unsupported_plugin_spec",
+            Self::UnsupportedViewSpec { .. } => "unsupported_view_spec",
+            Self::ViewDuplicateBlock { .. } => "view_duplicate_block",
+            Self::ViewDuplicateField { .. } => "view_duplicate_field",
+            Self::ViewFileNotFound { .. } => "plugin_view_not_found",
+            Self::ViewFileTooLarge { .. } => "plugin_view_too_large",
+            Self::ViewInvalidEntity { .. } => "view_invalid_entity",
+            Self::ViewInvalidUtf8 { .. } => "plugin_view_invalid_utf8",
+            Self::ViewInvalidValue { .. } => "view_invalid_value",
+            Self::ViewLimitExceeded { .. } => "view_limit_exceeded",
+            Self::ViewMaxDepthExceeded { .. } => "view_max_depth_exceeded",
+            Self::ViewMissingField { .. } => "view_missing_field",
+            Self::ViewNomBase(_) => "view_nom_base_error",
+            Self::ViewUnexpectedDirective { .. } => "view_unexpected_directive",
             Self::WasmApprovalRequired => "wasm_approval_required",
             Self::WasmArtifactMissing => "wasm_artifact_missing",
             Self::WasmDisabled => "wasm_disabled",
@@ -341,6 +424,37 @@ impl PluginError {
             Self::UnsupportedPluginSpec { .. } => {
                 "Plugin manifest must declare supported plugin_spec 0.3.0."
             }
+            Self::UnsupportedViewSpec { .. } => {
+                "Declarative view must declare supported view_spec 0.1.0."
+            }
+            Self::ViewDuplicateBlock { .. } => {
+                "Declarative view contains a duplicate singleton block."
+            }
+            Self::ViewDuplicateField { .. } => {
+                "Declarative view contains a duplicate directive field."
+            }
+            Self::ViewFileNotFound { .. } => {
+                "Declared plugin view file was not found in the package."
+            }
+            Self::ViewFileTooLarge { .. } => {
+                "Declared plugin view file exceeds the maximum allowed size."
+            }
+            Self::ViewInvalidEntity { .. } => "Declarative view root entity directive must be view.",
+            Self::ViewInvalidUtf8 { .. } => "Declared plugin view file must be valid UTF-8.",
+            Self::ViewInvalidValue { .. } => {
+                "Declarative view contains an invalid directive value."
+            }
+            Self::ViewLimitExceeded { .. } => {
+                "Declarative view exceeds the maximum allowed count or length."
+            }
+            Self::ViewMaxDepthExceeded { .. } => {
+                "Declarative view exceeds the maximum block nesting depth."
+            }
+            Self::ViewMissingField { .. } => "Declarative view is missing a required field.",
+            Self::ViewNomBase(_) => "Declarative view failed NOM Base 1.0.0 parsing.",
+            Self::ViewUnexpectedDirective { .. } => {
+                "Declarative view contains an unrecognized directive."
+            }
             Self::WasmApprovalRequired => {
                 "External WASM plugin requires explicit approval before execution."
             }
@@ -355,6 +469,70 @@ impl PluginError {
             Self::WasmRuntimeUnavailable => "WASM runtime is not enabled in this build.",
         }
     }
+
+    /// Returns the 1-based source line number associated with this error when available.
+    #[must_use]
+    pub const fn line(&self) -> Option<usize> {
+        match self {
+            Self::ManifestDuplicateBlock { line, .. }
+            | Self::ManifestDuplicateField { line, .. }
+            | Self::ManifestInvalidEntity { line }
+            | Self::ManifestInvalidValue { line }
+            | Self::ManifestUnexpectedDirective { line, .. }
+            | Self::UnsupportedPluginSpec { line }
+            | Self::UnsupportedViewSpec { line }
+            | Self::ViewDuplicateBlock { line, .. }
+            | Self::ViewDuplicateField { line, .. }
+            | Self::ViewInvalidEntity { line }
+            | Self::ViewInvalidValue { line }
+            | Self::ViewUnexpectedDirective { line, .. } => Some(*line),
+            Self::ManifestNomBase(error) | Self::ViewNomBase(error) => Some(error.line),
+            Self::ArchiveTooLarge { .. }
+            | Self::AssetNotFound
+            | Self::AssetTooLarge { .. }
+            | Self::CorePluginHashMismatch
+            | Self::CorePluginNotWhitelisted
+            | Self::DuplicatePluginId
+            | Self::HostPermissionApprovalRequired { .. }
+            | Self::InvalidArchive { .. }
+            | Self::InvalidCommandName
+            | Self::InvalidDirectiveNamespace
+            | Self::InvalidIdentifier
+            | Self::InvalidRelativePath
+            | Self::InvalidVersion
+            | Self::Io(_)
+            | Self::ManifestFileTooLarge { .. }
+            | Self::ManifestLimitExceeded { .. }
+            | Self::ManifestMaxDepthExceeded { .. }
+            | Self::ManifestMissingField { .. }
+            | Self::OriginMismatch
+            | Self::PermissionDenied { .. }
+            | Self::PluginDisabled
+            | Self::PluginNotFound
+            | Self::RegistryLimitExceeded { .. }
+            | Self::RequiredPluginCannotBeDisabled
+            | Self::RulesetFileNotFound { .. }
+            | Self::RulesetFileTooLarge { .. }
+            | Self::RulesetInvalidUtf8 { .. }
+            | Self::SeedFileNotFound { .. }
+            | Self::SeedFileTooLarge { .. }
+            | Self::SeedInvalidUtf8 { .. }
+            | Self::ViewFileNotFound { .. }
+            | Self::ViewFileTooLarge { .. }
+            | Self::ViewInvalidUtf8 { .. }
+            | Self::ViewLimitExceeded { .. }
+            | Self::ViewMaxDepthExceeded { .. }
+            | Self::ViewMissingField { .. }
+            | Self::WasmApprovalRequired
+            | Self::WasmArtifactMissing
+            | Self::WasmDisabled
+            | Self::WasmExecutionFailed { .. }
+            | Self::WasmModuleTooLarge { .. }
+            | Self::WasmNotDeclared
+            | Self::WasmPayloadTooLarge { .. }
+            | Self::WasmRuntimeUnavailable => None,
+        }
+    }
 }
 
 impl Display for PluginError {
@@ -365,6 +543,7 @@ impl Display for PluginError {
             | Self::ManifestFileTooLarge { length, max_length }
             | Self::RulesetFileTooLarge { length, max_length }
             | Self::SeedFileTooLarge { length, max_length }
+            | Self::ViewFileTooLarge { length, max_length }
             | Self::WasmModuleTooLarge { length, max_length }
             | Self::WasmPayloadTooLarge { length, max_length } => {
                 write!(
@@ -400,14 +579,17 @@ impl Display for PluginError {
                 write!(formatter, "{} ({reason})", self.public_message())
             }
             Self::ManifestDuplicateBlock { directive, line }
-            | Self::ManifestUnexpectedDirective { directive, line } => {
+            | Self::ManifestUnexpectedDirective { directive, line }
+            | Self::ViewDuplicateBlock { directive, line }
+            | Self::ViewUnexpectedDirective { directive, line } => {
                 write!(
                     formatter,
                     "{} ({directive}, line {line})",
                     self.public_message()
                 )
             }
-            Self::ManifestDuplicateField { field, line } => {
+            Self::ManifestDuplicateField { field, line }
+            | Self::ViewDuplicateField { field, line } => {
                 write!(
                     formatter,
                     "{} ({field}, line {line})",
@@ -416,19 +598,23 @@ impl Display for PluginError {
             }
             Self::ManifestInvalidEntity { line }
             | Self::ManifestInvalidValue { line }
-            | Self::UnsupportedPluginSpec { line } => {
+            | Self::UnsupportedPluginSpec { line }
+            | Self::UnsupportedViewSpec { line }
+            | Self::ViewInvalidEntity { line }
+            | Self::ViewInvalidValue { line } => {
                 write!(formatter, "{} (line {line})", self.public_message())
             }
-            Self::ManifestLimitExceeded { limit } => {
+            Self::ManifestLimitExceeded { limit } | Self::ViewLimitExceeded { limit } => {
                 write!(formatter, "{} (max {limit})", self.public_message())
             }
-            Self::ManifestMaxDepthExceeded { max_depth } => {
+            Self::ManifestMaxDepthExceeded { max_depth }
+            | Self::ViewMaxDepthExceeded { max_depth } => {
                 write!(formatter, "{} (max {max_depth})", self.public_message())
             }
-            Self::ManifestMissingField { field } => {
+            Self::ManifestMissingField { field } | Self::ViewMissingField { field } => {
                 write!(formatter, "{} ({field})", self.public_message())
             }
-            Self::ManifestNomBase(error) => {
+            Self::ManifestNomBase(error) | Self::ViewNomBase(error) => {
                 write!(formatter, "{} ({error})", self.public_message())
             }
             Self::RegistryLimitExceeded { max_plugins } => {
@@ -437,7 +623,9 @@ impl Display for PluginError {
             Self::RulesetFileNotFound { path }
             | Self::RulesetInvalidUtf8 { path }
             | Self::SeedFileNotFound { path }
-            | Self::SeedInvalidUtf8 { path } => {
+            | Self::SeedInvalidUtf8 { path }
+            | Self::ViewFileNotFound { path }
+            | Self::ViewInvalidUtf8 { path } => {
                 write!(formatter, "{} ({path})", self.public_message())
             }
         }
@@ -482,6 +670,18 @@ impl Error for PluginError {
             | Self::SeedFileTooLarge { .. }
             | Self::SeedInvalidUtf8 { .. }
             | Self::UnsupportedPluginSpec { .. }
+            | Self::UnsupportedViewSpec { .. }
+            | Self::ViewDuplicateBlock { .. }
+            | Self::ViewDuplicateField { .. }
+            | Self::ViewFileNotFound { .. }
+            | Self::ViewFileTooLarge { .. }
+            | Self::ViewInvalidEntity { .. }
+            | Self::ViewInvalidUtf8 { .. }
+            | Self::ViewInvalidValue { .. }
+            | Self::ViewLimitExceeded { .. }
+            | Self::ViewMaxDepthExceeded { .. }
+            | Self::ViewMissingField { .. }
+            | Self::ViewUnexpectedDirective { .. }
             | Self::WasmApprovalRequired
             | Self::WasmArtifactMissing
             | Self::WasmDisabled
@@ -491,7 +691,7 @@ impl Error for PluginError {
             | Self::WasmPayloadTooLarge { .. }
             | Self::WasmRuntimeUnavailable => None,
             Self::Io(source) => Some(source),
-            Self::ManifestNomBase(source) => Some(source),
+            Self::ManifestNomBase(source) | Self::ViewNomBase(source) => Some(source),
         }
     }
 }

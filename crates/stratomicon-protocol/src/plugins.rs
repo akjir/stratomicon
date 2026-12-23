@@ -5,8 +5,9 @@
 
 use serde::Serialize;
 use stratomicon_core::{
-    BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginDescriptor,
-    PluginPermission, RulesetDeclSpec, SyncRuleSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
+    BlockHandlerSpec, ConfigSectionSpec, DeclarativeViewDiagnostic, DeclarativeViewSpec,
+    EntityHandlerSpec, FileHandlerSpec, PluginDescriptor, PluginPermission, RulesetDeclSpec,
+    SyncRuleSpec, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec,
 };
 
 /// Serializable plugin metadata DTO returned by `list_plugins` and policy mutations.
@@ -23,6 +24,10 @@ pub struct PluginDescriptorDto {
     pub code_auditability: &'static str,
     /// Declared `STRAT-CONFIG 0.8.0` configuration sections and tier policies.
     pub config_sections: Vec<ConfigSectionSpec>,
+    /// Non-crashing validation diagnostics for any malformed packaged `view_file` entries.
+    pub declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
+    /// Validated zero-code declarative `.nom` views ready for host rendering.
+    pub declarative_views: Vec<DeclarativeViewSpec>,
     /// Plugin description from `plugin.nom`.
     pub description: String,
     /// Persisted user enablement preference (`true` for mandatory Core plugins).
@@ -73,6 +78,8 @@ pub struct PluginDescriptorDto {
     pub vault_seeds: Vec<VaultSeedSpec>,
     /// Semantic version string.
     pub version: String,
+    /// Declared zero-code `.nom` view file references from `plugin.nom`.
+    pub views: Vec<ViewDeclSpec>,
     /// True when WASM is approved for this plugin (explicit opt-in for external plugins, implicit for Core WASM).
     pub wasm_approved: bool,
     /// True when the compiled `.wasm` file is available on disk or in memory.
@@ -99,6 +106,8 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
             block_handlers: descriptor.block_handlers,
             code_auditability: descriptor.code_auditability.as_str(),
             config_sections: descriptor.config_sections,
+            declarative_view_diagnostics: descriptor.declarative_view_diagnostics,
+            declarative_views: descriptor.declarative_views,
             description: descriptor.description,
             enabled: descriptor.enabled,
             entity_handlers: descriptor.entity_handlers,
@@ -132,6 +141,7 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
             ui_slots: descriptor.ui_slots,
             vault_seeds: descriptor.vault_seeds,
             version: descriptor.version,
+            views: descriptor.views,
             wasm_approved: descriptor.wasm_approved,
             wasm_artifact_available: descriptor.wasm_artifact_available,
             wasm_commands: descriptor.wasm_commands,

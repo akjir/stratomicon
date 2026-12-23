@@ -18,6 +18,6 @@ pub(crate) use self::handler_blocks::{
 };
 pub(crate) use self::runtime_blocks::{
     parse_config_section_block, parse_ruleset_file_block, parse_sync_block, parse_vault_seed_block,
-    parse_wasm_block,
+    parse_view_file_block, parse_wasm_block,
 };
 pub(crate) use self::ui_blocks::{parse_ui_block, parse_ui_slot_block};

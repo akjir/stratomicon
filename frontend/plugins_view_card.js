@@ -508,7 +508,7 @@ function buildPluginTrustNotice(documentObject, plugin, trustProfile) {
     if (trustProfile.executionModel === "declarative_only") {
         notice.className = "plugin-trust-notice plugin-trust-notice-safe";
         notice.textContent =
-            "Declarative data, rulesets, and schemas only. No executable script or binary code runs.";
+            "Declarative data, rulesets, schemas, and views only. No executable script or binary code runs.";
         return notice;
     }
     notice.className = "plugin-trust-notice plugin-trust-notice-core";
@@ -588,6 +588,34 @@ function buildPluginDetailGrid(
         : [];
     if (rulesets.length > 0) {
         appendDetailRow(documentObject, detailGrid, "Rulesets", rulesets.join(", "), true);
+    }
+    const declarativeViews = Array.isArray(plugin.declarativeViews)
+        ? plugin.declarativeViews
+              .map((entry) =>
+                  typeof entry?.title === "string" && entry.title.length > 0
+                      ? `${entry.title} (${entry.viewType})`
+                      : ""
+              )
+              .filter((label) => label.length > 0)
+        : [];
+    if (declarativeViews.length > 0) {
+        appendDetailRow(
+            documentObject,
+            detailGrid,
+            "Declarative views",
+            declarativeViews.join(", ")
+        );
+    }
+    const viewDiagnostics = Array.isArray(plugin.declarativeViewDiagnostics)
+        ? plugin.declarativeViewDiagnostics
+        : [];
+    if (viewDiagnostics.length > 0) {
+        appendDetailRow(
+            documentObject,
+            detailGrid,
+            "View diagnostics",
+            `${viewDiagnostics.length} invalid view definition(s)`
+        );
     }
     return detailGrid;
 }

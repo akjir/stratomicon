@@ -396,3 +396,94 @@ Manual verification:
 3. Click **Allow external plugins**, verify the warning modal shows `<vault>/.stratomicon/plugins` and distinguishes declarative-only plugins, shared-context JS UI plugins (not technically isolated), and isolated WASM modules, test **Cancel** (stays off), then confirm **Allow external plugins**.
 4. Expand **Mock external plugin** and verify **Execution model** (`Shared frontend context`), **Technical isolation** (`Low (Shared UI context, not isolated)`), **Code auditability** (`Plain-text script`), and **Trust requirement** (`Explicit user trust required`) appear accurately, then verify **Plugin options -> Mock external** appears and **Record test ping** persists to `mock-external_config` in `config.nom` and logs under `PLUGIN:mock-external`.
 5. Toggle **Allow external plugins** off and confirm immediate clean unmount back to `External off`.
+
+## 7. Zero-Code Declarative Views Example: `task-tracker` (`plugins/examples/task-tracker/`)
+
+Plugins that ship only `plugin.nom`, `STRAT-RULESET 0.5.0` schemas (`ruleset_file`), and `NOM Base 1.0.0` declarative views (`view_file`) require **zero JavaScript and zero WASM** and remain classified as `DeclarativeOnly` (`Low` risk, `DataModelOnly` isolation, `DeclarativeData` auditability):
+
+```text
+plugins/examples/task-tracker/
+├── plugin.nom              # Declares ruleset_file + three view_file entries (no ui, no wasm)
+├── README.md
+├── rulesets/tasks.nom      # STRAT-RULESET 0.5.0 schema for task-tracker_task
+└── views/
+    ├── task-board.nom      # Kanban board grouped by status (todo, in_progress, review, done)
+    ├── task-table.nom      # Sortable table using all 6 safe-DOM cell renderers
+    └── task-list.nom       # Compact open-task list ordered by modified timestamp
+```
+
+Minimal declarative board view (`views/task-board.nom`, strictly `NOM Base 1.0.0`):
+
+```text
+NOM 1.0.0
+
+view 7vIwTskBd1 2026-12-23T00:00:00Z {
+    view_spec 0.1.0
+    id tasks-board
+    title "Task board"
+    view_type board
+    icon columns
+    order 10
+    page_size 100
+    group_by status
+    group_order todo in_progress review done
+
+    source src001 2026-12-23T00:00:00Z {
+        target entities
+        entity_type task-tracker_task
+
+        filter flt001 {
+            field archived
+            op neq
+            value true
+        }
+
+        sort srt001 {
+            by field
+            field due_date
+            direction asc
+        }
+    }
+
+    column col001 2026-12-23T00:00:00Z {
+        field title
+        label "Task"
+        renderer text
+    }
+
+    column col002 2026-12-23T00:00:00Z {
+        field priority
+        label "Priority"
+        renderer badge
+    }
+
+    action act001 2026-12-23T00:00:00Z {
+        kind open_entity
+        label "Open task"
+    }
+
+    action act002 2026-12-23T00:00:00Z {
+        kind create_entity
+        label "New task"
+        entity_type task-tracker_task
+        target_folder "tasks"
+    }
+
+    action act003 2026-12-23T00:00:00Z {
+        kind set_entity_field
+        label "Mark done"
+        field status
+        value done
+    }
+}
+```
+
+Install into a vault to try it:
+
+```bash
+cp -r plugins/examples/task-tracker "<vault>/.stratomicon/plugins/task-tracker"
+# Or package as a .nomp archive:
+./scripts/pack-plugin.sh plugins/examples/task-tracker "<vault>/.stratomicon/plugins/task-tracker-0.1.0.nomp"
+```
+
+When external plugins are enabled, the App Shell automatically mounts **Task board**, **Task table**, and **Task list** in the ribbon using the built-in `stratomicon-ui` renderer and Step 14 Query Engine without executing external plugin code.

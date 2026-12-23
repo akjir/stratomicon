@@ -140,6 +140,8 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 | `createToggle` | `{ button, isChecked, root, setChecked, setDisabled }` | Accessible `role="switch"` toggle (`.skit-toggle`) synchronizing `disabled` and `aria-disabled="true"` with optional `label`, `description`, `checked`, `disabled`, `onChange`, and `signal`. |
 | `createToolbar` | `HTMLElement` | `role="toolbar"` strip (`.skit-toolbar`) with `left`, `center`, and `right` child slot groups. |
 
+Built-in host surfaces, including the zero-code declarative `.nom` view renderer (`frontend/declarative_view_*.js`), consume these exact safe-DOM components (`createBadge`, `createBanner`, `createButton`, `createCard`, `createEmptyState`, `createInput`, `createListRow`, `createToolbar`, and `dom.replaceChildrenSafe`) so declarative tables, lists, and boards inherit dark/light token fidelity and XSS guarantees without introducing any framework or duplicate primitives.
+
 ### 3.4 Overlays (`context.ui.overlays`, `STRAT-UIKIT-008`)
 
 `context.ui.overlays.createOverlayService(options)` accepts `{ documentObject, globalObject?, shell? }`:

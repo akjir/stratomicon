@@ -6566,6 +6566,24 @@
       "source": "plugin"
     },
     {
+      "code": "plugin_view_invalid_utf8",
+      "description": "Declared plugin view file is not valid UTF-8.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_view_not_found",
+      "description": "Declared plugin view file was not found in the package.",
+      "httpStatus": 404,
+      "source": "plugin"
+    },
+    {
+      "code": "plugin_view_too_large",
+      "description": "Declared plugin view file exceeded the maximum byte limit.",
+      "httpStatus": 413,
+      "source": "plugin"
+    },
+    {
       "code": "raw_text_file_too_large",
       "description": "Raw text file exceeded the maximum editable byte limit.",
       "httpStatus": 413,
@@ -6716,6 +6734,12 @@
       "source": "plugin"
     },
     {
+      "code": "unsupported_view_spec",
+      "description": "Declarative view declared an unsupported view_spec version.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
       "code": "vault_file_limit_exceeded",
       "description": "Vault exceeded the maximum supported file count.",
       "httpStatus": 413,
@@ -6756,6 +6780,60 @@
       "description": "Remote vault switching or switch-lock config mutation is blocked while embedded in desktop app.",
       "httpStatus": 409,
       "source": "server"
+    },
+    {
+      "code": "view_duplicate_block",
+      "description": "Declarative view contains a duplicate singleton block.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "view_duplicate_field",
+      "description": "Declarative view contains a duplicate directive field.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "view_invalid_entity",
+      "description": "Declarative view root entity directive must be view.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "view_invalid_value",
+      "description": "Declarative view contains an invalid directive value.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "view_limit_exceeded",
+      "description": "Declarative view exceeded maximum allowed count or length bounds.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "view_max_depth_exceeded",
+      "description": "Declarative view exceeded the maximum block nesting depth.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "view_missing_field",
+      "description": "Declarative view is missing a required field or block.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "view_nom_base_error",
+      "description": "Declarative view failed NOM Base 1.0.0 parsing.",
+      "httpStatus": 400,
+      "source": "plugin"
+    },
+    {
+      "code": "view_unexpected_directive",
+      "description": "Declarative view contains an unrecognized directive.",
+      "httpStatus": 400,
+      "source": "plugin"
     },
     {
       "code": "wasm_approval_required",

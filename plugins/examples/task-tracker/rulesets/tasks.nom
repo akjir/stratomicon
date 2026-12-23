@@ -1,0 +1,88 @@
+NOM 1.0.0
+
+ruleset 7rLsTskEx1 2026-12-23T00:00:00Z {
+    ruleset_spec 0.5.0
+    version 0.1.0
+    namespace task-tracker
+    description "Declarative task entity schema for the zero-code task-tracker example plugin."
+
+    entity_rule ent-task 2026-12-23T00:00:00Z {
+        directive task-tracker_task
+        description "Actionable task item rendered by declarative table, list, and board views."
+        blocks open
+        unknown_blocks preserve
+        unknown_fields preserve
+
+        field status {
+            name status
+            cardinality 1 1
+            description "Workflow column status for board grouping."
+            arg 1 {
+                type enum
+                values todo in_progress review done
+                default todo
+            }
+        }
+
+        field priority {
+            name priority
+            cardinality 0 1
+            description "Task priority level."
+            arg 1 {
+                type enum
+                values low medium high urgent
+                default medium
+            }
+        }
+
+        field due-date {
+            name due_date
+            cardinality 0 1
+            description "Optional calendar target date."
+            arg 1 {
+                type date
+            }
+        }
+
+        field project-ref {
+            name project_ref
+            cardinality 0 1
+            description "Optional interlink pointing to a related project entity."
+            arg 1 {
+                type string
+                length 1 128
+            }
+        }
+
+        field urgent {
+            name urgent
+            cardinality 0 1
+            description "Urgent escalation flag."
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+
+        field points {
+            name points
+            cardinality 0 1
+            description "Optional effort estimate."
+            arg 1 {
+                type int
+                range 0 100
+                default 1
+            }
+        }
+
+        field archived {
+            name archived
+            cardinality 0 1
+            description "When true, hides completed tasks from active views."
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+    }
+}

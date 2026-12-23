@@ -69,6 +69,8 @@ pub(crate) fn describe_plugin(
         block_handlers: entry.manifest.block_handlers.clone(),
         code_auditability: profile.code_auditability,
         config_sections: entry.manifest.config_sections.clone(),
+        declarative_view_diagnostics: entry.declarative_view_diagnostics.clone(),
+        declarative_views: entry.declarative_views.clone(),
         description: entry.manifest.description.clone(),
         enabled: lifecycle.enabled,
         entity_handlers: entry.manifest.entity_handlers.clone(),
@@ -94,6 +96,7 @@ pub(crate) fn describe_plugin(
         ui_slots: entry.manifest.ui_slots.clone(),
         vault_seeds: entry.manifest.vault_seeds.clone(),
         version: entry.manifest.version.clone(),
+        views: entry.manifest.views.clone(),
         wasm_approved: entry.manifest.wasm.is_some()
             && (entry.origin == PluginOrigin::Core
                 || policy.is_external_wasm_approved(&entry.manifest.id)),

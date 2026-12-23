@@ -1,0 +1,68 @@
+NOM 1.0.0
+
+view 7vIwTskBd1 2026-12-23T00:00:00Z {
+    view_spec 0.1.0
+    id tasks-board
+    title "Task board"
+    view_type board
+    icon columns
+    order 10
+    page_size 100
+    group_by status
+    group_order todo in_progress review done
+    description "Kanban board grouping active tasks by status."
+
+    source src001 2026-12-23T00:00:00Z {
+        target entities
+        entity_type task-tracker_task
+
+        filter flt001 {
+            field archived
+            op neq
+            value true
+        }
+
+        sort srt001 {
+            by field
+            field due_date
+            direction asc
+        }
+    }
+
+    column col001 2026-12-23T00:00:00Z {
+        field title
+        label "Task"
+        renderer text
+    }
+
+    column col002 2026-12-23T00:00:00Z {
+        field priority
+        label "Priority"
+        renderer badge
+    }
+
+    column col003 2026-12-23T00:00:00Z {
+        field due_date
+        label "Due"
+        renderer date
+    }
+
+    action act001 2026-12-23T00:00:00Z {
+        kind open_entity
+        label "Open task"
+    }
+
+    action act002 2026-12-23T00:00:00Z {
+        kind create_entity
+        label "New task"
+        entity_type task-tracker_task
+        target_folder "tasks"
+    }
+
+    action act003 2026-12-23T00:00:00Z {
+        kind set_entity_field
+        label "Mark done"
+        field status
+        value done
+    }
+}

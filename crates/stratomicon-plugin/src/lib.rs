@@ -16,6 +16,7 @@ mod registry;
 mod routing;
 mod security;
 mod sync_contract;
+mod views;
 mod wasm_runtime;
 
 pub use crate::error::PluginError;
@@ -24,12 +25,12 @@ pub use crate::manifest::{
     parse_plugin_manifest, validate_manifest_runtime_path, validate_vault_seed_target_path,
     BlockHandlerSpec, ConfigSectionSpec, ConfigTierPolicy, EntityHandlerSpec, FileHandlerMode,
     FileHandlerSpec, PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, UiRegion,
-    UiSlotAlignment, UiSlotSpec, UiSpec, VaultSeedSpec, WasmDependencyMode, WasmMode, WasmSpec,
-    DEFAULT_HANDLER_PRIORITY, DEFAULT_UI_SLOT_ORDER, MAX_MANIFEST_BLOCK_HANDLERS,
+    UiSlotAlignment, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec, WasmDependencyMode, WasmMode,
+    WasmSpec, DEFAULT_HANDLER_PRIORITY, DEFAULT_UI_SLOT_ORDER, MAX_MANIFEST_BLOCK_HANDLERS,
     MAX_MANIFEST_BYTES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPTH,
     MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_HANDLER_TARGETS,
-    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_RULESET_FILE_BYTES,
-    MAX_SEED_FILE_BYTES, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
+    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
+    MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
 };
 pub use crate::package::{
     compute_directory_package_sha256, has_nomp_extension, CorePluginLoadReport,
@@ -59,6 +60,18 @@ pub use crate::security::{
 pub use crate::sync_contract::{
     ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, ResolvedSyncRules,
     SyncDecision, SyncFileState, SyncHookContext, SyncHookKind, SyncRuleSpec, SyncStrategy,
+};
+pub use crate::views::{
+    is_builtin_view_field, parse_declarative_view, DeclarativeActionKind, DeclarativeFieldRenderer,
+    DeclarativeFieldToken, DeclarativeFilterOp, DeclarativeFilterValue, DeclarativeFloat,
+    DeclarativeSortBy, DeclarativeSortDirection, DeclarativeTokenKind, DeclarativeViewActionSpec,
+    DeclarativeViewColumnSpec, DeclarativeViewDiagnostic, DeclarativeViewFilterSpec,
+    DeclarativeViewSortSpec, DeclarativeViewSourceSpec, DeclarativeViewSpec, DeclarativeViewTarget,
+    DeclarativeViewType, DEFAULT_VIEW_ORDER, DEFAULT_VIEW_PAGE_SIZE, MAX_VIEW_ACTIONS,
+    MAX_VIEW_COLUMNS, MAX_VIEW_DEPTH, MAX_VIEW_DESCRIPTION_SCALARS, MAX_VIEW_FILE_BYTES,
+    MAX_VIEW_FILTERS, MAX_VIEW_FILTER_IN_VALUES, MAX_VIEW_GROUP_ORDER, MAX_VIEW_LABEL_SCALARS,
+    MAX_VIEW_PAGE_SIZE, MAX_VIEW_PATH_BYTES, MAX_VIEW_SORTS, MAX_VIEW_TITLE_SCALARS,
+    MAX_VIEW_VALUE_BYTES, VIEW_SPEC_VERSION,
 };
 pub use crate::wasm_runtime::{
     default_wasm_engine, NoopWasmEngine, WasmEngine, WasmFileInput, WasmInvocationRequest,

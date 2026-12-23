@@ -366,7 +366,8 @@ const fn plugin_error_access_or_not_found_status(error: &PluginError) -> Option<
         PluginError::AssetNotFound
         | PluginError::PluginNotFound
         | PluginError::RulesetFileNotFound { .. }
-        | PluginError::SeedFileNotFound { .. } => Some(StatusCode::NOT_FOUND),
+        | PluginError::SeedFileNotFound { .. }
+        | PluginError::ViewFileNotFound { .. } => Some(StatusCode::NOT_FOUND),
         PluginError::DuplicatePluginId => Some(StatusCode::CONFLICT),
         PluginError::CorePluginHashMismatch
         | PluginError::CorePluginNotWhitelisted
@@ -388,6 +389,7 @@ const fn plugin_error_limit_or_runtime_status(error: &PluginError) -> Option<Sta
         | PluginError::ManifestFileTooLarge { .. }
         | PluginError::RulesetFileTooLarge { .. }
         | PluginError::SeedFileTooLarge { .. }
+        | PluginError::ViewFileTooLarge { .. }
         | PluginError::WasmModuleTooLarge { .. }
         | PluginError::WasmPayloadTooLarge { .. } => Some(StatusCode::PAYLOAD_TOO_LARGE),
         PluginError::Io(_)
@@ -510,7 +512,8 @@ mod tests {
             PluginError::AssetNotFound
             | PluginError::PluginNotFound
             | PluginError::RulesetFileNotFound { .. }
-            | PluginError::SeedFileNotFound { .. } => StatusCode::NOT_FOUND,
+            | PluginError::SeedFileNotFound { .. }
+            | PluginError::ViewFileNotFound { .. } => StatusCode::NOT_FOUND,
             PluginError::DuplicatePluginId => StatusCode::CONFLICT,
             PluginError::CorePluginHashMismatch
             | PluginError::CorePluginNotWhitelisted
@@ -525,6 +528,7 @@ mod tests {
             | PluginError::ManifestFileTooLarge { .. }
             | PluginError::RulesetFileTooLarge { .. }
             | PluginError::SeedFileTooLarge { .. }
+            | PluginError::ViewFileTooLarge { .. }
             | PluginError::WasmModuleTooLarge { .. }
             | PluginError::WasmPayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             PluginError::Io(_)
@@ -550,6 +554,17 @@ mod tests {
             | PluginError::RulesetInvalidUtf8 { .. }
             | PluginError::SeedInvalidUtf8 { .. }
             | PluginError::UnsupportedPluginSpec { .. }
+            | PluginError::UnsupportedViewSpec { .. }
+            | PluginError::ViewDuplicateBlock { .. }
+            | PluginError::ViewDuplicateField { .. }
+            | PluginError::ViewInvalidEntity { .. }
+            | PluginError::ViewInvalidUtf8 { .. }
+            | PluginError::ViewInvalidValue { .. }
+            | PluginError::ViewLimitExceeded { .. }
+            | PluginError::ViewMaxDepthExceeded { .. }
+            | PluginError::ViewMissingField { .. }
+            | PluginError::ViewNomBase(_)
+            | PluginError::ViewUnexpectedDirective { .. }
             | PluginError::WasmArtifactMissing
             | PluginError::WasmNotDeclared => StatusCode::BAD_REQUEST,
         }

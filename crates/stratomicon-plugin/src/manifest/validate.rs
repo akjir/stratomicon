@@ -16,11 +16,11 @@ use crate::error::PluginError;
 use crate::manifest::paths;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, PluginManifest,
-    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec, WasmMode,
-    WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS,
+    PluginOrigin, PluginPermission, RulesetDeclSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
+    ViewDeclSpec, WasmMode, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS,
     MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
     MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS,
-    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
+    MAX_MANIFEST_RULESETS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS,
     PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
 };
 
@@ -86,6 +86,7 @@ impl PluginManifest {
         )?;
         validate_optional_wasm(self.wasm.as_ref())?;
         validate_rulesets(&self.rulesets)?;
+        validate_views(&self.views)?;
         validate_config_sections(&self.config_sections)?;
         validate_vault_seeds(&self.vault_seeds)?;
         if self.required && self.wasm_mode() == WasmMode::Required {
@@ -554,6 +555,28 @@ fn validate_ui_slots(ui_slots: &[UiSlotSpec]) -> Result<(), PluginError> {
     let mut seen_ids = HashSet::with_capacity(ui_slots.len());
     for slot in ui_slots {
         validate_single_ui_slot(slot, &mut seen_ids)?;
+    }
+    Ok(())
+}
+
+/// Validates declared `view_file` entries for bounds, `.nom` suffix, non-`plugin.nom`, and uniqueness.
+fn validate_views(views: &[ViewDeclSpec]) -> Result<(), PluginError> {
+    if views.len() > MAX_MANIFEST_VIEWS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_VIEWS,
+        });
+    }
+    let mut seen_paths = HashSet::with_capacity(views.len());
+    for view_spec in views {
+        let normalized = paths::validate_manifest_runtime_path_str(&view_spec.path)?;
+        if !paths::has_non_empty_extension(normalized, ".nom")
+            || normalized.eq_ignore_ascii_case(PLUGIN_MANIFEST_FILE_NAME)
+        {
+            return Err(PluginError::InvalidRelativePath);
+        }
+        if !seen_paths.insert(normalized) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
     }
     Ok(())
 }

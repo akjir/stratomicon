@@ -15,8 +15,8 @@ use crate::error::PluginError;
 use crate::manifest::blocks::args::{self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SEEN_BIT_3};
 use crate::manifest::paths;
 use crate::manifest::types::{
-    ConfigSectionSpec, ConfigTierPolicy, RulesetDeclSpec, VaultSeedSpec, WasmDependencyMode,
-    WasmSpec, MAX_MANIFEST_DESCRIPTION_SCALARS,
+    ConfigSectionSpec, ConfigTierPolicy, RulesetDeclSpec, VaultSeedSpec, ViewDeclSpec,
+    WasmDependencyMode, WasmSpec, MAX_MANIFEST_DESCRIPTION_SCALARS,
 };
 use crate::manifest::validate;
 use crate::sync_contract::{
@@ -155,6 +155,32 @@ pub(crate) fn parse_vault_seed_block(block: &BlockNode) -> Result<VaultSeedSpec,
         .target
         .ok_or(PluginError::ManifestMissingField { field: "target" })?;
     Ok(VaultSeedSpec { source, target })
+}
+
+/// Parses a `view_file` Top-Level Block (`STRAT-PLUGIN 0.4.0-draft`).
+pub(crate) fn parse_view_file_block(block: &BlockNode) -> Result<ViewDeclSpec, PluginError> {
+    let fields = args::collect_block_fields(block)?;
+    let mut seen_mask: u16 = 0;
+    let mut path: Option<String> = None;
+
+    for field in fields {
+        let line = field.location().line;
+        if field.name != "path" {
+            return Err(PluginError::ManifestUnexpectedDirective {
+                directive: field.name.clone(),
+                line,
+            });
+        }
+        args::mark_unique_field(&mut seen_mask, SEEN_BIT_0, "path", line)?;
+        path = Some(paths::validate_manifest_runtime_path(
+            args::single_quoted_argument(field)?,
+        )?);
+    }
+
+    let resolved_path = path.ok_or(PluginError::ManifestMissingField { field: "path" })?;
+    Ok(ViewDeclSpec {
+        path: resolved_path,
+    })
 }
 
 /// Parses a `wasm` Top-Level Block (`STRAT-PLUGIN-005`).

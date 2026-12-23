@@ -19,6 +19,7 @@ import {
     createScopedPluginTransport,
 } from "./plugin_sandbox.js";
 import { purgePluginStylesheets } from "./plugin_style_registry.js";
+import { createShellDeclarativeViewsManager } from "./shell_declarative_views.js";
 import {
     appendPackageVersionQuery,
     createPluginLogApi,
@@ -58,6 +59,7 @@ export function createShellPluginManager(context) {
         syncActivePluginSurfaces,
     } = context;
     const runtimeState = /** @type {PluginSessionHostState} */ (state);
+    const declarativeViews = createShellDeclarativeViewsManager(context);
 
     const createShellApiForPlugin = (plugin, registrationDisposers = new Set(), signal = null) =>
         buildShellApiForPlugin(context, plugin, registrationDisposers, signal);
@@ -72,9 +74,10 @@ export function createShellPluginManager(context) {
     const unloadPluginById = (pluginId) => {
         const handle = state.loadedPlugins.get(pluginId);
         const disposedLazy = disposeLazyPluginRuntime(pluginId);
+        const disposedDeclarative = declarativeViews.unloadPluginById(pluginId);
         purgePluginStylesheets(documentObject, pluginId);
         if (!handle) {
-            return disposedLazy;
+            return disposedLazy || disposedDeclarative;
         }
         state.loadedPlugins.delete(pluginId);
         state.activeLeftViewsByPlugin.delete(pluginId);
@@ -104,7 +107,7 @@ export function createShellPluginManager(context) {
                 state.pluginDescriptors.delete(pluginId);
             }
         }
-        let removedAny = false;
+        let removedAny = declarativeViews.unloadExternal();
         for (const [pluginId, handle] of [...state.loadedPlugins.entries()]) {
             if (handle.origin !== "core") {
                 removedAny = unloadPluginById(pluginId) || removedAny;
@@ -123,6 +126,7 @@ export function createShellPluginManager(context) {
         runtimeState.pluginSessionGeneration = (runtimeState.pluginSessionGeneration ?? 0) + 1;
         runtimeState.externalPluginSessionGeneration =
             (runtimeState.externalPluginSessionGeneration ?? 0) + 1;
+        declarativeViews.unloadAll();
         for (const pluginId of [...state.loadedPlugins.keys()]) {
             unloadPluginById(pluginId);
         }
@@ -144,6 +148,7 @@ export function createShellPluginManager(context) {
             return;
         }
         syncPluginDescriptors(state, plugins);
+        declarativeViews.reconcile(plugins);
         const candidates = sortPluginsForLoad(plugins);
         for (const plugin of candidates) {
             if (runtimeState.disposed) {
@@ -170,7 +175,7 @@ export function createShellPluginManager(context) {
             packageShaById,
         } = collectActivePluginMetadata(documentObject, pluginList);
 
-        let removedAny = false;
+        let removedAny = declarativeViews.unloadExternal();
         for (const [pluginId, handle] of [...state.loadedPlugins.entries()]) {
             const nextPermKey = hostPermKeysById.get(pluginId) ?? null;
             const permissionsChanged =

@@ -24,6 +24,7 @@ use crate::routing::file::{FileHandlerCandidate, ResolvedFileHandler};
 use crate::routing::nom::{ResolvedBlockHandler, ResolvedEntityHandler};
 use crate::security::PluginTrustPolicy;
 use crate::sync_contract::{ResolvedSyncRules, SyncDecision, SyncHookContext};
+use crate::views::DeclarativeViewSpec;
 use crate::wasm_runtime::{self, WasmEngine, WasmFileInput, WasmPluginInfo};
 
 /// Central registry managing Core and External runtime plugins, trust policy, assets, and WASM calls.
@@ -453,6 +454,22 @@ impl PluginRegistry {
         raw_nom: String,
     ) -> Result<(), PluginError> {
         assets::register_inline_vault_seed(&mut self.plugins, plugin_id, source, raw_nom)
+    }
+
+    /// Attaches and validates an in-memory declarative `.nom` view definition for an inline plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when `plugin_id` is absent, `path` is not declared in its manifest,
+    /// `raw_nom` exceeds [`crate::views::MAX_VIEW_FILE_BYTES`], view parsing/validation fails, or
+    /// the parsed view ID duplicates another view in the same plugin.
+    pub fn register_inline_view(
+        &mut self,
+        plugin_id: &str,
+        path: &str,
+        raw_nom: &str,
+    ) -> Result<DeclarativeViewSpec, PluginError> {
+        assets::register_inline_view(&mut self.plugins, plugin_id, path, raw_nom)
     }
 
     /// Registers a parsed [`PluginManifest`] with an optional root directory and optional in-memory WASM bytes.

@@ -1,0 +1,102 @@
+NOM 1.0.0
+
+view 7vIwTskTb1 2026-12-23T00:00:00Z {
+    view_spec 0.1.0
+    id tasks-table
+    title "Task table"
+    view_type table
+    icon grid
+    order 20
+    page_size 50
+    description "Sortable tabular overview of active tasks."
+
+    source src001 2026-12-23T00:00:00Z {
+        target entities
+        entity_type task-tracker_task
+
+        filter flt001 {
+            field archived
+            op neq
+            value true
+        }
+
+        sort srt001 {
+            by field
+            field due_date
+            direction asc
+        }
+
+        sort srt002 {
+            by title
+            direction asc
+        }
+    }
+
+    column col001 2026-12-23T00:00:00Z {
+        field title
+        label "Task"
+        renderer text
+        sortable true
+    }
+
+    column col002 2026-12-23T00:00:00Z {
+        field status
+        label "Status"
+        renderer badge
+        sortable true
+    }
+
+    column col003 2026-12-23T00:00:00Z {
+        field priority
+        label "Priority"
+        renderer badge
+        sortable true
+    }
+
+    column col004 2026-12-23T00:00:00Z {
+        field due_date
+        label "Due date"
+        renderer date
+        sortable true
+    }
+
+    column col005 2026-12-23T00:00:00Z {
+        field project_ref
+        label "Project"
+        renderer link
+        sortable false
+    }
+
+    column col006 2026-12-23T00:00:00Z {
+        field urgent
+        label "Urgent"
+        renderer boolean
+        sortable true
+    }
+
+    column col007 2026-12-23T00:00:00Z {
+        field points
+        label "Points"
+        renderer number
+        sortable true
+    }
+
+    action act001 2026-12-23T00:00:00Z {
+        kind open_entity
+        label "Open task"
+    }
+
+    action act002 2026-12-23T00:00:00Z {
+        kind create_entity
+        label "New task"
+        entity_type task-tracker_task
+        target_folder "tasks"
+    }
+
+    action act003 2026-12-23T00:00:00Z {
+        kind set_entity_field
+        label "Mark done"
+        field status
+        value done
+    }
+}

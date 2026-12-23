@@ -1,0 +1,26 @@
+NOM 1.0.0
+
+plugin 7pLgTskEx1 2026-12-23T00:00:00Z {
+    plugin_spec 0.3.0
+    id task-tracker
+    name "Task tracker (Declarative)"
+    version 0.1.0
+    origin external
+    description "Zero-code declarative task tracker providing ruleset validation plus table, board, and list views without JavaScript or WASM."
+
+    ruleset_file rs-tasks 2026-12-23T00:00:00Z {
+        path "rulesets/tasks.nom"
+    }
+
+    view_file vw-board 2026-12-23T00:00:00Z {
+        path "views/task-board.nom"
+    }
+
+    view_file vw-table 2026-12-23T00:00:00Z {
+        path "views/task-table.nom"
+    }
+
+    view_file vw-list 2026-12-23T00:00:00Z {
+        path "views/task-list.nom"
+    }
+}

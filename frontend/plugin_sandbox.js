@@ -89,6 +89,7 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "plugins:changed",
     "session-state:changed",
     "shell:external-file-drop",
+    "shell:open-entity",
     "theme:changed",
     "vault:opened",
     "viewport:changed",

@@ -71,6 +71,14 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
             handleIndexRebuiltEvent(runtime, controllers, payload)
         ),
         shell.on("plugins:changed", () => handlePluginsChangedEvent(runtime, controllers)),
+        shell.on("shell:open-entity", (payload) => {
+            if (typeof payload?.entityId === "string" && payload.entityId.length > 0) {
+                void controllers.navigation.openEntityById(
+                    payload.entityId,
+                    typeof payload.blockId === "string" ? payload.blockId : null
+                );
+            }
+        }),
         shell.on("theme:changed", (payload) => handleThemeChangedEvent(runtime, controllers, payload)),
         shell.on("viewport:split-ratio-changed", (payload) => {
             if (payload?.viewportId === "nom-workspace" && Number.isFinite(payload?.ratio)) {

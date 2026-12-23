@@ -4,7 +4,7 @@
 //! Thin [`CoreApi`] facade delegating `.nom` entity, folder, and index operations to
 //! [`DocumentService`], [`QueryService`], and [`crate::services::VaultSession`].
 
-use stratomicon_plugin::PluginPermission;
+use stratomicon_plugin::{DeclarativeViewSpec, PluginPermission};
 
 use crate::api::CoreApi;
 use crate::change_group::ChangeGroupStepOutcome;
@@ -17,7 +17,9 @@ use crate::nom::{
     InsertBlockAfterRequest, MoveBlockRequest, RawNomSaveResult, RawNomValidation,
     RemoveEntityFieldRequest, SetEntityFieldRequest, UpdateBlockRequest,
 };
-use crate::query_engine::{QueryResult, VaultQuery};
+use crate::query_engine::{
+    compile_declarative_view_query, DeclarativeViewQueryOverrides, QueryResult, VaultQuery,
+};
 use crate::revision::Revision;
 use crate::services::{DocumentService, EventLogSink, QueryService, RecordedChangeGroupStep};
 use crate::storage::files::{DeletedFolder, RenamedFolder};
@@ -386,6 +388,22 @@ impl CoreApi {
     pub fn prepare_index_rebuild(&self) -> Result<PreparedIndexRebuild, CoreError> {
         self.vault_session
             .prepare_index_rebuild(self.events.content_revision(), &self.plugins)
+    }
+
+    /// Compiles a validated declarative view and optional runtime overrides into a Step 14
+    /// [`VaultQuery`] and executes it against the active vault's disposable `SQLite` index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when view validation, query compilation, vault state, or index
+    /// execution fails (including [`CoreError::IndexDegraded`] when the index is degraded).
+    pub fn query_declarative_view(
+        &self,
+        view: &DeclarativeViewSpec,
+        overrides: &DeclarativeViewQueryOverrides,
+    ) -> Result<QueryResult, CoreError> {
+        let query = compile_declarative_view_query(view, overrides)?;
+        self.query_vault(&query)
     }
 
     /// Executes a structured, schema-aware [`VaultQuery`] over the active vault's disposable

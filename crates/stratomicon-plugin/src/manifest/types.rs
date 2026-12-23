@@ -52,6 +52,9 @@ pub const MAX_MANIFEST_UI_SLOTS: usize = 32;
 /// Maximum permitted `vault_seed` blocks inside a single Core plugin manifest (`STRAT-PLUGIN-006`).
 pub const MAX_MANIFEST_VAULT_SEEDS: usize = 32;
 
+/// Maximum permitted `view_file` blocks inside a single plugin manifest (`STRAT-PLUGIN 0.4.0-draft`).
+pub const MAX_MANIFEST_VIEWS: usize = 32;
+
 /// Maximum permitted byte length of a relative plugin asset path (`STRAT-PLUGIN-007`).
 pub const MAX_PLUGIN_ASSET_PATH_BYTES: usize = 256;
 
@@ -227,6 +230,8 @@ pub struct PluginManifest {
     pub vault_seeds: Vec<VaultSeedSpec>,
     /// Strict Semantic Versioning 2.0.0 version string.
     pub version: String,
+    /// Declared zero-code `.nom` declarative view files bundled with this plugin.
+    pub views: Vec<ViewDeclSpec>,
     /// Optional compiled WebAssembly module specification.
     pub wasm: Option<WasmSpec>,
 }
@@ -419,6 +424,14 @@ impl PluginPermission {
 #[serde(rename_all = "camelCase")]
 pub struct RulesetDeclSpec {
     /// Normalized relative `.nom` path inside the plugin package (for example `rulesets/board.nom`).
+    pub path: String,
+}
+
+/// Declarative zero-code `.nom` view file entry declared inside `plugin.nom` (`STRAT-PLUGIN 0.4.0-draft`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewDeclSpec {
+    /// Normalized relative `.nom` path inside the plugin package (for example `views/tasks-board.nom`).
     pub path: String,
 }
 

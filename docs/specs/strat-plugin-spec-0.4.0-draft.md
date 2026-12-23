@@ -225,6 +225,12 @@ Declares a canonical `NOM 1.0.0` starter file packaged inside a Core plugin for 
 - `source "<relative_path>"` *(Required, `1..=1`, 1 `QuotedString`)*: Valid relative plugin package path (`STRAT-PLUGIN-007`) ending in `.nom` (ASCII case-insensitive), NOT equal to `plugin.nom`, outside excluded development directories, and unique across `vault_seed` blocks (`InvalidRelativePath` or `ManifestInvalidValue`). Recommended location: `assets/starter/<path>.nom`.
 - `target "<relative_vault_path>"` *(Required, `1..=1`, 1 `QuotedString`)*: Valid vault-relative `.nom` path (`1..=256` UTF-8 bytes, no traversal, hidden segments, control/BiDi scalars, or reserved Windows filenames, ending in `.nom` with non-empty stem), unique after ASCII lowercase folding across `vault_seed` blocks (`InvalidRelativePath` or `ManifestInvalidValue`).
 
+#### 11. `view_file <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=32`)*
+
+Declares a zero-code `NOM Base 1.0.0` declarative view file packaged inside the plugin (`MAX_MANIFEST_VIEWS = 32`, `ManifestLimitExceeded` if exceeded). Does NOT require a `ui` block and does NOT change `PluginExecutionModel::DeclarativeOnly` classification (`STRAT-PLUGIN-011`, `STRAT-PLUGIN-021`):
+
+- `path "<relative_path>"` *(Required, `1..=1`, 1 `QuotedString`)*: Valid relative plugin package path (`STRAT-PLUGIN-007`) ending in `.nom` (ASCII case-insensitive), NOT equal to `plugin.nom`, outside excluded development directories, and unique across `view_file` blocks (`InvalidRelativePath` or `ManifestInvalidValue`). Recommended location: `views/<name>.nom`.
+
 ### 2.3 Normative Manifest Schema Reference and Bounds (`STRAT-PLUGIN-006`)
 
 The table below summarizes the legal containment tree of `plugin.nom` (maximum `depth == 2`, zero nested Sub-Blocks):
@@ -242,6 +248,7 @@ The table below summarizes the legal containment tree of `plugin.nom` (maximum `
 | `2` | `ruleset_file` | `0..=16` | `path` | None |
 | `2` | `config_section` | `0..=8` | `section` | `tier_policy`, `description` |
 | `2` | `vault_seed` *(Core-only)* | `0..=32` | `source`, `target` | None |
+| `2` | `view_file` | `0..=32` | `path` | None |
 
 Conforming implementations MUST enforce every manifest and registry resource bound below before allocating element `N + 1`:
 
@@ -262,9 +269,11 @@ Conforming implementations MUST enforce every manifest and registry resource bou
 | `MAX_MANIFEST_RULESETS` | `16` | Maximum `ruleset_file` blocks per manifest. | `ManifestLimitExceeded` |
 | `MAX_MANIFEST_CONFIG_SECTIONS` | `8` | Maximum `config_section` blocks per manifest (`== MAX_BLOCKS_PER_PLUGIN`). | `ManifestLimitExceeded` |
 | `MAX_MANIFEST_VAULT_SEEDS` | `32` | Maximum `vault_seed` blocks per Core manifest. | `ManifestLimitExceeded` |
+| `MAX_MANIFEST_VIEWS` | `32` | Maximum `view_file` blocks per manifest. | `ManifestLimitExceeded` |
 | `MAX_PLUGIN_ASSET_PATH_BYTES` | `256` | Maximum UTF-8 byte length of any relative manifest or asset path. | `InvalidRelativePath` |
 | `MAX_RULESET_FILE_BYTES` | `262_144` (`256 KiB`) | Maximum UTF-8 byte length of one packaged `ruleset_file` `.nom` file. | `RulesetFileTooLarge` |
 | `MAX_SEED_FILE_BYTES` | `262_144` (`256 KiB`) | Maximum UTF-8 byte length of one packaged `vault_seed` `.nom` file. | `SeedFileTooLarge` |
+| `MAX_VIEW_FILE_BYTES` | `262_144` (`256 KiB`) | Maximum UTF-8 byte length of one packaged `view_file` `.nom` file. | `ViewFileTooLarge` |
 | `MAX_PLUGIN_ASSET_BYTES` | `4_194_304` (`4 MiB`) | Maximum byte length of one served UI or static plugin asset. | `AssetTooLarge` |
 | `MAX_REGISTERED_PLUGINS` | `128` | Maximum total plugins registered in one `PluginRegistry`. | `RegistryLimitExceeded` |
 | `MAX_DISCOVERED_PACKAGES` | `512` | Maximum direct child entries scanned in one plugin directory (`4 * MAX_REGISTERED_PLUGINS`). | `RegistryLimitExceeded` |
@@ -279,6 +288,8 @@ Both unpacked directories and `.nomp` archive roots share one canonical runtime 
 <package-root>/
 ├── plugin.nom              # Required: NOM Base 1.0.0 `plugin` entity (`plugin_spec 0.3.0`) at exact root
 ├── rulesets/               # Optional: STRAT-RULESET 0.5.0 `.nom` files declared by `ruleset_file` blocks
+│   └── <name>.nom
+├── views/                  # Optional: zero-code declarative `.nom` views declared by `view_file` blocks
 │   └── <name>.nom
 ├── ui/                     # Optional: vanilla ES-module JS/CSS/HTML/media referenced by `ui` block
 │   ├── <entry>.js
@@ -531,6 +542,18 @@ Active UI plugins MAY persist disposable, non-synced per-vault UI session state 
 2. **Quota Isolation and Payload Bounds:** Each plugin owns exclusively its own `plugins.<plugin_id>` JSON slice (`version >= 1`, JSON nesting depth `<= 16`, zero NUL bytes). Per-entry serialized UTF-8 byte caps are `MAX_CORE_PLUGIN_STATE_BYTES` (`256 KiB`) for verified Core plugins and `MAX_EXTERNAL_PLUGIN_STATE_BYTES` (`64 KiB`) for External plugins, within `MAX_WORKSPACE_STATE_PLUGINS` (`128`) entries and `MAX_WORKSPACE_STATE_FILE_BYTES` (`1 MiB`) total per vault. Oversized writes fail with `CoreError::WorkspaceStateTooLarge`; malformed payloads fail with `CoreError::WorkspaceStateInvalidPayload`.
 3. **Non-Destructive Lifecycle and Fault Tolerance:** Disabling or uninstalling a plugin MUST NOT erase its saved slice on disk so re-enabling the plugin can restore state cleanly, while the App Shell falls back deterministically when that plugin's viewport is unavailable. If a plugin's `restore()` handler throws, rejects, returns `false`, or encounters an unsupported schema version, the Shell invokes its `resetToDefault()` hook, clears only that plugin's broken slice, and isolates sibling plugins. Plugins MUST NEVER store secrets, tokens, passwords, or unsaved document contents in disposable session state (`STRAT-CONFIG-013`).
 
+### 5.8 Zero-Code Declarative `.nom` Views (`STRAT-PLUGIN-021`)
+
+Plugins MAY bundle pure declarative `.nom` view files via `view_file` blocks without shipping JavaScript or WebAssembly. Declarative views conform strictly to `NOM Base 1.0.0` (no grammar extensions) and execute exclusively through the trusted built-in frontend renderer and Step 14 Query Engine:
+
+1. **Trust Preservation (`DeclarativeOnly`):** Declaring `view_file` blocks alongside `ruleset_file` blocks (without `ui`, `ui_slot`, `entity_handler`, `block_handler`, `wasm`, or desktop host permissions) MUST keep the plugin classified as `PluginExecutionModel::DeclarativeOnly`, `RiskLevel::Low`, `PluginIsolationLevel::DataModelOnly`, `PluginCodeAuditability::DeclarativeData`, and `PluginTrustRequirement::MinimalDataOnly`.
+2. **Closed `NOM Base 1.0.0` `view` Entity Schema (`view_spec 0.1.0`, `MAX_VIEW_DEPTH = 3`):**
+   - **Root Entity (`depth 1`):** Exact `view <entity_id> <modified_utc>` with required fields `view_spec 0.1.0`, `id <lowercase_ident>` (unique within the owning plugin), `title "<label>"` (`<= 128` scalars), `view_type table | list | board`, plus optional `icon <lowercase_ident>`, `order <u32>` (default `100`), `page_size <u32>` (`1..=200`, default `50`), `description "<text>"` (`<= 512` scalars), and board-only `group_by <field>` (required for `board`, forbidden for `table`/`list`) and `group_order <val1> [<val2> ...]` (`1..=32` unique non-blank tokens).
+   - **Singleton `source` Block (`depth 2`, required):** Optional `target entities | blocks` (default `entities`), `entity_type <directive>`, `block_type <directive>`, `path_prefix "<relative_folder>"` (traversal-rejected), up to `MAX_VIEW_FILTERS = 16` nested `filter` sub-blocks (`depth 3`: `field`, `op` in `eq|neq|gt|gte|lt|lte|contains|in|exists|missing`, `value` or `values` `<= 64`, optional `block_directive` for `entities`, optional `case_sensitive`), and up to `MAX_VIEW_SORTS = 4` nested `sort` sub-blocks (`depth 3`: `by` in `field|title|modified|path|position|incoming_link_count`, `field` when `by field`, optional `block_directive`, `direction asc | desc`).
+   - **Repeatable `column` Blocks (`depth 2`, `1..=32` unique `field` names):** `field` (built-in metadata key or `.nom` directive), `label "<text>"`, allowlisted `renderer` (`text | badge | date | link | boolean | number`), optional `sortable <bool>` (default `true`).
+   - **Repeatable `action` Blocks (`depth 2`, `0..=16`):** Strict allowlist `kind` (`open_entity`, `create_entity` with `label` + `template` and/or `entity_type` + optional `target_folder`, or `set_entity_field` with `label`, `field`, and fixed Layer 1 `value` token executed via OCC-protected `set_entity_field`). Expressions, inline scripts, and arbitrary code are strictly forbidden.
+3. **Deterministic Query Compilation and Non-Crashing Diagnostics:** `compile_declarative_view_query` translates every validated `DeclarativeViewSpec` (plus optional runtime sort/filter/pagination overrides) deterministically into a validated Step 14 `VaultQuery`, projecting custom column fields and `group_by` into `select_fields` while excluding built-in metadata keys (`title`, `modified`, `path`, `directive`, `entity_id`, `incoming_link_count`, `outgoing_link_count`, `validation_status`, `plain_text`). During directory or `.nomp` discovery, missing/oversized/non-UTF-8 `view_file` entries fail package verification (`ViewFileNotFound` / `ViewFileTooLarge` / `ViewInvalidUtf8`), whereas schema validation failures or duplicate `view.id` collisions record non-crashing `DeclarativeViewDiagnostic` entries on `PluginDescriptor.declarative_view_diagnostics` while valid sibling views remain available on `PluginDescriptor.declarative_views` sorted by `(order, id)`.
+
 ## Appendix A: Error Codes and Normative Rule ID Index
 
 ### A.1 Plugin Runtime Error Codes (`STRAT-PLUGIN-ERR-001`)
@@ -576,6 +599,19 @@ Layer 1 `plugin.nom` decoding errors preserve underlying [NOM Base Appendix A.1 
 | `SeedFileTooLarge` | `plugin_seed_too_large` | Declared `vault_seed` exceeds `MAX_SEED_FILE_BYTES` (`256 KiB`). | `STRAT-PLUGIN-006`, `STRAT-PLUGIN-009`, `STRAT-PLUGIN-019` |
 | `SeedInvalidUtf8` | `plugin_seed_invalid_utf8` | Declared `vault_seed` does not decode as valid UTF-8. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-019` |
 | `UnsupportedPluginSpec` | `unsupported_plugin_spec` | Missing, wrong-form, or non-`0.3.0` `plugin_spec` Field in `plugin.nom`. | `STRAT-PLUGIN-004` |
+| `UnsupportedViewSpec` | `unsupported_view_spec` | Missing, wrong-form, or non-`0.1.0` `view_spec` Field in a declarative view `.nom` file. | `STRAT-PLUGIN-021` |
+| `ViewDuplicateBlock` | `view_duplicate_block` | Duplicate singleton `source` block inside a declarative view `.nom` file. | `STRAT-PLUGIN-021` |
+| `ViewDuplicateField` | `view_duplicate_field` | Duplicate direct field inside a declarative view entity or block. | `STRAT-PLUGIN-021` |
+| `ViewFileNotFound` | `plugin_view_not_found` | Declared `view_file.path` is missing from the plugin package. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-021` |
+| `ViewFileTooLarge` | `plugin_view_too_large` | Declared `view_file` exceeds `MAX_VIEW_FILE_BYTES` (`256 KiB`). | `STRAT-PLUGIN-006`, `STRAT-PLUGIN-021` |
+| `ViewInvalidEntity` | `view_invalid_entity` | Root entity directive of a declarative view file is not exact `"view"`. | `STRAT-PLUGIN-021` |
+| `ViewInvalidUtf8` | `plugin_view_invalid_utf8` | Declared `view_file` does not decode as valid UTF-8. | `STRAT-PLUGIN-009`, `STRAT-PLUGIN-021` |
+| `ViewInvalidValue` | `view_invalid_value` | Declarative view field failed allowlist (`view_type`, `renderer`, `action`), path, or cross-field checks. | `STRAT-PLUGIN-021` |
+| `ViewLimitExceeded` | `view_limit_exceeded` | Declarative view columns, filters, sorts, actions, group order, or scalar lengths exceeded bounds. | `STRAT-PLUGIN-021` |
+| `ViewMaxDepthExceeded` | `view_max_depth_exceeded` | Nested sub-block exceeded `MAX_VIEW_DEPTH` (`3`) inside a declarative view file. | `STRAT-PLUGIN-021` |
+| `ViewMissingField` | `view_missing_field` | Required declarative view field or block (`id`, `title`, `view_type`, `source`, `column`, `group_by`) was omitted. | `STRAT-PLUGIN-021` |
+| `ViewNomBase` | `view_nom_base_error` | Layer 1 `NOM Base 1.0.0` lexical, structural, ID, timestamp, or bound error in a declarative view file. | `STRAT-PLUGIN-021` |
+| `ViewUnexpectedDirective` | `view_unexpected_directive` | Unrecognized directive appeared in a declarative view file. | `STRAT-PLUGIN-021` |
 | `WasmApprovalRequired` | `wasm_approval_required` | External WASM plugin lacks hash-pinned user approval. | `STRAT-PLUGIN-012`, `STRAT-PLUGIN-018` |
 | `WasmArtifactMissing` | `wasm_artifact_missing` | Declared `.wasm` binary is missing from the plugin package. | `STRAT-PLUGIN-011`, `STRAT-PLUGIN-018` |
 | `WasmDisabled` | `wasm_disabled` | Global WASM execution kill-switch (`plugins.wasm_enabled`) is off. | `STRAT-PLUGIN-012`, `STRAT-PLUGIN-018` |
@@ -609,6 +645,7 @@ Layer 1 `plugin.nom` decoding errors preserve underlying [NOM Base Appendix A.1 
 | `STRAT-PLUGIN-018` | Sandboxed WASM Runtime and Host-Guest ABI v2 | [Section 5.5](#55-sandboxed-wasm-runtime-and-host-guest-abi-v2-strat-plugin-018) |
 | `STRAT-PLUGIN-019` | `.nom` Entity/Block Handlers and Core Vault Seeds | [Section 5.6](#56-nom-entityblock-handlers-and-core-vault-seeds-strat-plugin-019) |
 | `STRAT-PLUGIN-020` | Disposable Per-Vault Plugin Session State | [Section 5.7](#57-disposable-per-vault-plugin-session-state-strat-plugin-020) |
+| `STRAT-PLUGIN-021` | Zero-Code Declarative `.nom` Views | [Section 5.8](#58-zero-code-declarative-nom-views-strat-plugin-021) |
 | `STRAT-PLUGIN-ERR-001` | Plugin Runtime Error Codes | [Appendix A.1](#a1-plugin-runtime-error-codes-strat-plugin-err-001) |
 | `STRAT-PLUGIN-TRACE-001` | Normative Rule ID Index | [Appendix A.2](#a2-normative-rule-id-index-strat-plugin-trace-001) |
 
@@ -799,6 +836,7 @@ ruleset 5pLgNmRs03 2026-12-06T00:00:00Z {
         allow_block ui 0 1
         allow_block ui_slot 0 32
         allow_block vault_seed 0 32
+        allow_block view_file 0 32
         allow_block wasm 0 1
         unknown_fields reject
         max_blocks 256
