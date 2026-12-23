@@ -86,6 +86,7 @@
  *   entityId?: string | null,
  *   message?: string,
  *   relativePath?: string,
+ *   revisionConflict?: boolean,
  * }} AppBaseExternalConflict
  */
 

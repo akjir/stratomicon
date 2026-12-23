@@ -334,3 +334,225 @@ test("mounted app-base shell passes and chains expectedRevision on real inline b
         app.dispose();
     }
 });
+
+test("autosave against stale revision stops without retry loop and keeps conflict visible until explicit reload", async () => {
+    const transport = createFakeTransport({ enforceOcc: true });
+    const initialDetail = await transport.getEntity(WELCOME_ENTITY_ID);
+    const rev1 = initialDetail.revision;
+    const { banners, controllers, leftPane, runtime } = createTestRuntime(transport, initialDetail);
+
+    // Concurrent MCP update advances backend from rev1 to rev2.
+    const mcpFile = JSON.parse(JSON.stringify(initialDetail.file));
+    mcpFile.entity.blocks[1].children[0].arguments[0].value = "Committed by MCP agent";
+    const mcpSaved = await transport.saveEntity(mcpFile, rev1);
+    const rev2 = mcpSaved.revision;
+    assert.notEqual(rev2, rev1);
+    const callsBeforeAutoSave = transport.calls.saveEntity.length;
+
+    // Editor modifies inline draft locally while still holding rev1.
+    leftPane.inlineTarget = { blockId: initialDetail.file.entity.blocks[1].id, kind: "block" };
+    leftPane.draftFile.entity.blocks[1].children[0].arguments[0].value =
+        "Local inline autosave draft";
+
+    // First autosave hits revision_conflict -> surfaces banner, preserves local draft, does not overwrite backend.
+    await controllers.save.flushPendingAutoSave("left");
+    assert.equal(
+        transport.calls.saveEntity.length,
+        callsBeforeAutoSave + 1,
+        "autosave must attempt exactly one save before halting on revision_conflict"
+    );
+    assert.equal(banners.length, 1);
+    assert.ok(leftPane.externalChangeConflict !== null, "conflict metadata must stay active");
+    assert.equal(leftPane.viewport.externalChangeBanner.hidden, false);
+    assert.equal(leftPane.autoSaveTimerId, null, "no background retry timer may remain scheduled");
+    assert.equal(
+        leftPane.draftFile.entity.blocks[1].children[0].arguments[0].value,
+        "Local inline autosave draft"
+    );
+
+    // Further typing or autosave flushes while conflicted must NOT trigger a retry loop.
+    leftPane.draftFile.entity.blocks[1].children[0].arguments[0].value =
+        "Further typing while conflicted";
+    controllers.save.scheduleAutoSave("left");
+    assert.equal(
+        leftPane.autoSaveTimerId,
+        null,
+        "scheduleAutoSave must pause while an unresolved external conflict banner is active"
+    );
+    await controllers.save.flushPendingAutoSave("left");
+    assert.equal(
+        transport.calls.saveEntity.length,
+        callsBeforeAutoSave + 1,
+        "no retry RPCs may fire while external conflict remains unresolved"
+    );
+    assert.equal(leftPane.viewport.externalChangeBanner.hidden, false);
+
+    const backendStillMcp = await transport.getEntity(WELCOME_ENTITY_ID);
+    assert.equal(backendStillMcp.revision, rev2);
+    assert.equal(
+        backendStillMcp.file.entity.blocks[1].children[0].arguments[0].value,
+        "Committed by MCP agent"
+    );
+
+    // Explicit user action: reload rev2, clear conflict banner, then edit and save cleanly.
+    leftPane.activeDetail = backendStillMcp;
+    runtime.state.entityRevisions.set(WELCOME_ENTITY_ID, rev2);
+    leftPane.draftFile = JSON.parse(JSON.stringify(backendStillMcp.file));
+    controllers.reactive.hideExternalChangeBanner("left");
+    assert.equal(leftPane.externalChangeConflict, null);
+    assert.equal(leftPane.viewport.externalChangeBanner.hidden, true);
+
+    leftPane.draftFile.entity.blocks[1].children[0].arguments[0].value =
+        "Edit after explicit reload";
+    const savedAfterReload = await controllers.save.saveStructuredEntity(
+        leftPane.draftFile,
+        "Saved after reload",
+        null,
+        "left"
+    );
+    assert.equal(savedAfterReload, true);
+    assert.equal(transport.calls.saveEntityRevisions.at(-1), rev2);
+});
+
+test("successful save under dirty or degraded index status chains fresh revision without false conflict", async () => {
+    const transport = createFakeTransport({ enforceOcc: true });
+    const initialDetail = await transport.getEntity(WELCOME_ENTITY_ID);
+    const rev1 = initialDetail.revision;
+    const { banners, controllers, leftPane, runtime } = createTestRuntime(transport, initialDetail);
+
+    const originalSaveEntity = transport.saveEntity.bind(transport);
+    const originalListEntities = transport.listEntities.bind(transport);
+    let nextIndexStatus = "dirty";
+    let failCatalogList = false;
+
+    transport.saveEntity = async (file, expectedRevision) => {
+        const saved = await originalSaveEntity(file, expectedRevision);
+        return {
+            ...saved,
+            indexStatus: nextIndexStatus,
+            stats: { ...saved.stats, indexStatus: nextIndexStatus },
+        };
+    };
+    transport.listEntities = async (filter) => {
+        if (failCatalogList) {
+            throw new TransportError(
+                "index_degraded",
+                "SQLite index is degraded; repair required.",
+                "tauri"
+            );
+        }
+        return originalListEntities(filter);
+    };
+
+    // Save 1 succeeds on disk with IndexHealthStatus::Dirty -> must record rev2 cleanly.
+    const editOne = JSON.parse(JSON.stringify(initialDetail.file));
+    editOne.entity.blocks[1].children[0].arguments[0].value = "Committed while index is dirty";
+    const okDirty = await controllers.save.saveStructuredEntity(editOne, "Saved dirty", null, "left");
+    assert.equal(okDirty, true, "save committed with Dirty index status must succeed");
+    assert.equal(transport.calls.saveEntityRevisions[0], rev1);
+    const rev2 = leftPane.activeDetail.revision;
+    assert.notEqual(rev2, rev1, "new revision must be adopted despite Dirty index status");
+    assert.equal(runtime.state.entityRevisions.get(WELCOME_ENTITY_ID), rev2);
+    assert.equal(banners.length, 0);
+
+    // Save 2 chains rev2 while index is Degraded and post-save listEntities fails with index_degraded.
+    nextIndexStatus = "degraded";
+    failCatalogList = true;
+    const editTwo = JSON.parse(JSON.stringify(leftPane.activeDetail.file));
+    editTwo.entity.blocks[1].children[0].arguments[0].value = "Committed while index is degraded";
+    const okDegraded = await controllers.save.saveStructuredEntity(
+        editTwo,
+        "Saved degraded",
+        null,
+        "left"
+    );
+    assert.equal(
+        okDegraded,
+        true,
+        "committed save must stay successful even if post-save catalog refresh fails with index_degraded"
+    );
+    assert.equal(
+        transport.calls.saveEntityRevisions[1],
+        rev2,
+        "save 2 must chain rev2 rather than hitting a stale revision_conflict"
+    );
+    const rev3 = leftPane.activeDetail.revision;
+    assert.notEqual(rev3, rev2);
+    assert.equal(runtime.state.entityRevisions.get(WELCOME_ENTITY_ID), rev3);
+
+    // Save 3 after index recovery chains rev3 cleanly with zero conflict banners.
+    nextIndexStatus = "current";
+    failCatalogList = false;
+    const editThree = JSON.parse(JSON.stringify(leftPane.activeDetail.file));
+    editThree.entity.blocks[1].children[0].arguments[0].value = "Committed after recovery";
+    const okRecovered = await controllers.save.saveStructuredEntity(
+        editThree,
+        "Saved recovered",
+        null,
+        "left"
+    );
+    assert.equal(okRecovered, true);
+    assert.equal(transport.calls.saveEntityRevisions[2], rev3);
+    assert.equal(banners.length, 0);
+});
+
+test("split-pane concurrent edits on same entity reject stale sibling save without overwriting", async () => {
+    const transport = createFakeTransport({ enforceOcc: true });
+    const initialDetail = await transport.getEntity(WELCOME_ENTITY_ID);
+    const rev1 = initialDetail.revision;
+    const { banners, controllers, leftPane, runtime } = createTestRuntime(transport, initialDetail);
+
+    // Configure split workspace with rightPane also editing WELCOME_ENTITY_ID from rev1.
+    const rightContainer = runtime.documentObject.createElement("div");
+    runtime.documentObject.body.appendChild(rightContainer);
+    const rightPane = runtime.panes.right;
+    rightPane.viewport = buildViewportDom(
+        runtime.documentObject,
+        rightContainer,
+        () => runtime.documentObject.createElement("span"),
+        "right"
+    );
+    rightPane.activeDetail = JSON.parse(JSON.stringify(initialDetail));
+    rightPane.draftFile = JSON.parse(JSON.stringify(initialDetail.file));
+    rightPane.editMode = true;
+    rightPane.lastSavedRawSource = initialDetail.rawNom;
+    runtime.state.workspace.split = true;
+    runtime.getVisiblePanes = () => [leftPane, rightPane];
+    runtime.getMountedPanes = () => [leftPane, rightPane];
+
+    // Both panes hold divergent unsaved drafts based on rev1.
+    leftPane.draftFile.entity.blocks[1].children[0].arguments[0].value = "Left pane edit";
+    rightPane.draftFile.entity.blocks[1].children[0].arguments[0].value = "Right pane stale edit";
+
+    // Left pane saves first -> rev2; right pane receives conflict banner and keeps rev1 + its draft.
+    const leftOk = await controllers.save.saveStructuredEntity(
+        leftPane.draftFile,
+        "Saved left",
+        null,
+        "left"
+    );
+    assert.equal(leftOk, true);
+    const rev2 = leftPane.activeDetail.revision;
+    assert.notEqual(rev2, rev1);
+    assert.equal(rightPane.activeDetail.revision, rev1, "dirty sibling pane must keep its base rev1");
+    assert.equal(rightPane.viewport.externalChangeBanner.hidden, false);
+    assert.equal(
+        rightPane.draftFile.entity.blocks[1].children[0].arguments[0].value,
+        "Right pane stale edit"
+    );
+
+    // Right pane attempts to save its stale draft -> rejected with revision_conflict, preserving left's rev2.
+    const rightOk = await controllers.save.saveStructuredEntity(
+        rightPane.draftFile,
+        "Saved right",
+        null,
+        "right"
+    );
+    assert.equal(rightOk, false, "stale sibling save must fail with revision_conflict");
+    assert.equal(transport.calls.saveEntityRevisions.at(-1), rev1);
+    assert.ok(banners.some((entry) => entry.paneId === "right"));
+
+    const backend = await transport.getEntity(WELCOME_ENTITY_ID);
+    assert.equal(backend.revision, rev2, "left pane committed revision must remain intact");
+    assert.equal(backend.file.entity.blocks[1].children[0].arguments[0].value, "Left pane edit");
+});

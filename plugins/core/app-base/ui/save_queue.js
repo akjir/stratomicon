@@ -248,6 +248,7 @@ export function reportRevisionConflict(runtime, controllers, pane, error, target
         deleted,
         entityId: targetInfo.entityId ?? null,
         relativePath: targetInfo.relativePath ?? undefined,
+        revisionConflict: true,
     });
     setNotice(runtime, controllers, message, "error");
     return message;

@@ -68,7 +68,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `storage/index/{mod,store,schema,fingerprint,extract,sync,query,rebuild,ledger,service}.rs`: Encapsulated `IndexService` with durable recovery ledger (`index-recovery.json` / `IndexHealthTracker`), targeted single-file/prefix repair, startup crash recovery, and read/write/rebuild/trim mutations over chunked `rayon` `SQLite` v5 `FTS5` trigram cache (`VaultIndex`).
 - `storage/vault/{mod,open_vault,registry}.rs`: Active `OpenVault` pairing (`FileStore` + `IndexService`), `VaultSnapshot`, and Base62 vault registry.
 - `workspace_state/{mod,types,store}.rs`: Schema-v1 validation and atomic per-vault `workspace_state.json` store.
-- `tests/{common/mod,api_vault,api_entities,api_files,api_plugins,api_config_logs,api_workspace_state,entity_conformance,index_consistency,mutation_pipeline,occ_revisions,ruleset_conformance,state_events}.rs`: Core integration, commit-point/crash-recovery, mutation-pipeline, OCC, and conformance suites.
+- `tests/{common/mod,api_vault,api_entities,api_files,api_plugins,api_config_logs,api_workspace_state,concurrency_conflicts,crash_recovery,entity_conformance,index_consistency,mutation_pipeline,occ_revisions,ruleset_conformance,state_events}.rs`: Core integration, multi-actor/barrier concurrency conflict, crash-recovery, commit-point, mutation-pipeline, OCC, and conformance suites.
 
 ### `crates/stratomicon-protocol/src/` (Rank 3, entity-blind wire DTOs & `CoreBridge`)
 - `lib.rs`, `config.rs`, `nom_ast.rs`, `entities.rs`, `events.rs`, `files.rs`, `logging.rs`, `plugins.rs`, `ruleset_schema.rs`, `ruleset_validation.rs`, `vault.rs`, `workspace_state.rs`: Shared wire DTOs and `ErrorEnvelopeDto`.
@@ -78,7 +78,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `main.rs`, `lib.rs`, `config.rs`, `security.rs`, `error.rs`, `state.rs`, `events.rs`, `stdio.rs`: CLI entry, loopback bind validation, DNS-rebinding/auth/config-lock security, `ServerError`, `ServerState`, bounded SSE stream, bounded stdio loop.
 - `http/{mod,middleware,mcp_http,binary,vaults,entities,files,plugins,config_logs,workspace_state}.rs`: Router, `BoundedJson<T>` & security middleware, Streamable HTTP `/mcp`, binary/Range responses, REST domain routes.
 - `mcp/{mod,protocol,resources}.rs` + `mcp/tools/{mod,schemas,executors}.rs`: Stateless MCP `2026-07-28` dispatcher, `_meta`/`CacheableResult` helpers, resources/prompts, 24 tool schemas & executors.
-- `tests/{http_api,mcp_protocol,mcp_conformance_2026_07_28,reactive_events}.rs`: HTTP/security, MCP, conformance, and SSE tests.
+- `tests/{concurrency_conflicts,http_api,mcp_protocol,mcp_conformance_2026_07_28,reactive_events}.rs`: Cross-transport HTTP/MCP/`CoreBridge` conflict, HTTP/security, MCP, conformance, and SSE tests.
 
 ### `crates/stratomicon-app/src/` (Rank 5, Tauri v2 shell for Windows, Linux, Android)
 - Crate root `build.rs` + `src/core_plugins/{mod,bundle,whitelist}.rs`: Compile-time Core SHA-256 whitelist and embedded bundle materialization.

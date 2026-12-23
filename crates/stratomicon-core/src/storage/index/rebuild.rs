@@ -5,6 +5,7 @@
 //! staging database handle ([`BuiltIndexRebuild`]).
 
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +20,14 @@ use crate::runtime::INTERNAL_METADATA_DIRECTORY;
 
 use super::store::VaultIndex;
 
+/// Filename prefix used for off-lock `SQLite` staging rebuild databases in `.stratomicon/`.
+const REBUILD_STAGING_PREFIX: &str = "rebuild-staging-";
+
 /// Monotonic sequence counter disambiguating staging `SQLite` rebuild filenames within a process.
 static REBUILD_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Filename prefix used for transient live-database swap backups in `.stratomicon/`.
+pub(super) const SWAP_BACKUP_PREFIX: &str = ".index-swap-backup-";
 
 /// Completed off-lock staging `SQLite` database ready for atomic commit onto [`crate::CoreApi`].
 ///
@@ -141,7 +148,7 @@ impl PreparedIndexRebuild {
         let staging_path = root_directory
             .join(INTERNAL_METADATA_DIRECTORY)
             .join(format!(
-                "rebuild-staging-{}-{sequence}.sqlite3",
+                "{REBUILD_STAGING_PREFIX}{}-{sequence}.sqlite3",
                 process::id()
             ));
         Self {
@@ -151,6 +158,33 @@ impl PreparedIndexRebuild {
             rulesets,
             staging_path,
             vault_epoch,
+        }
+    }
+}
+
+/// Best-effort removes orphaned `rebuild-staging-*.sqlite3*` and `.index-swap-backup-*.sqlite3*`
+/// regular files left inside `<vault_root>/.stratomicon/` by an interrupted rebuild process.
+pub(super) fn cleanup_orphaned_staging_files(vault_root: &Path) {
+    let metadata_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
+    let Ok(entries) = fs::read_dir(&metadata_dir) else {
+        return;
+    };
+    for entry_result in entries {
+        let Ok(entry) = entry_result else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if is_orphaned_staging_sqlite_name(name_str) {
+            let _ = remove_file_if_exists(&entry.path());
         }
     }
 }
@@ -174,4 +208,16 @@ pub(super) fn remove_sqlite_sidecar_files(database_path: &Path) -> Result<(), Co
         remove_file_if_exists(Path::new(&sidecar))?;
     }
     Ok(())
+}
+
+/// Returns true when `file_name` matches a transient rebuild staging or swap backup `SQLite` file.
+fn is_orphaned_staging_sqlite_name(file_name: &str) -> bool {
+    let matches_prefix =
+        file_name.starts_with(REBUILD_STAGING_PREFIX) || file_name.starts_with(SWAP_BACKUP_PREFIX);
+    if !matches_prefix {
+        return false;
+    }
+    file_name.ends_with(".sqlite3")
+        || file_name.ends_with(".sqlite3-wal")
+        || file_name.ends_with(".sqlite3-shm")
 }

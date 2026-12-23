@@ -28,7 +28,8 @@ use super::ledger::{
     RecoveryLedgerState,
 };
 use super::rebuild::{
-    cleanup_sqlite_files, next_staging_sequence, remove_sqlite_sidecar_files, PreparedIndexRebuild,
+    cleanup_orphaned_staging_files, cleanup_sqlite_files, next_staging_sequence,
+    remove_sqlite_sidecar_files, PreparedIndexRebuild, SWAP_BACKUP_PREFIX,
 };
 use super::schema::{discover_nom_files_under, EntityFilter, EntityPathMetadata, INDEX_FILE_NAME};
 use super::store::VaultIndex;
@@ -98,6 +99,7 @@ impl IndexService {
         vault_root: &Path,
         registry: &CompiledRegistry,
     ) -> (Self, StartupRecoveryOutcome) {
+        cleanup_orphaned_staging_files(vault_root);
         let database_path = vault_root
             .join(INTERNAL_METADATA_DIRECTORY)
             .join(INDEX_FILE_NAME);
@@ -474,7 +476,7 @@ impl IndexService {
 
         let sequence = next_staging_sequence();
         let backup_path = database_path.with_file_name(format!(
-            ".index-swap-backup-{}-{sequence}.sqlite3",
+            "{SWAP_BACKUP_PREFIX}{}-{sequence}.sqlite3",
             process::id()
         ));
         let had_live_db = match fs::rename(database_path, &backup_path) {

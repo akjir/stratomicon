@@ -4,9 +4,13 @@
 //! Shared integration test helpers for `CoreApi` test suites.
 
 use std::path::PathBuf;
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{CoreApi, RuntimeMode};
+
+static TEMP_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Returns a `CoreApi` instance preconfigured with bundled Core plugins.
 ///
@@ -40,5 +44,9 @@ pub fn unique_temp_vault(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    std::env::temp_dir().join(format!("stratomicon-core-api-{label}-{nanos}"))
+    let sequence = TEMP_VAULT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "stratomicon-core-api-{label}-{}-{nanos}-{sequence}",
+        process::id()
+    ))
 }

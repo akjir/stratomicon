@@ -14,7 +14,7 @@ import {
     validateEntityFilenameTitle,
 } from "./editor_model.js";
 import {
-    refreshCatalogAndStats,
+    refreshCatalogAndStatsBestEffort,
     syncSiblingPaneAfterEntitySave,
 } from "./save_entity_lifecycle.js";
 import {
@@ -218,6 +218,9 @@ export async function saveStructuredEntity(
 export function scheduleAutoSave(runtime, controllers, paneId) {
     const pane = runtime.getPane(paneId);
     clearAutoSaveTimer(runtime, pane.paneId);
+    if (pane.externalChangeConflict?.revisionConflict) {
+        return;
+    }
     pane.autoSaveTimerId = setTimeout(() => {
         pane.autoSaveTimerId = null;
         void flushPaneAutoSave(runtime, controllers, pane);
@@ -233,6 +236,7 @@ export function scheduleAutoSave(runtime, controllers, paneId) {
  */
 async function autoSaveInlineDraft(runtime, controllers, pane) {
     if (
+        pane.externalChangeConflict?.revisionConflict ||
         pane.activeDetail === null ||
         pane.draftFile === null ||
         !pane.editMode ||
@@ -295,6 +299,9 @@ async function ensureRawChangesSaved(runtime, controllers, pane) {
  */
 async function flushPaneAutoSave(runtime, controllers, pane) {
     clearAutoSaveTimer(runtime, pane.paneId);
+    if (pane.externalChangeConflict?.revisionConflict) {
+        return;
+    }
     if (pane.activeVaultFile?.kind === "raw_text") {
         if (pane.rawTextEditor?.isDirty()) {
             await saveActiveRawTextFile(
@@ -379,7 +386,7 @@ async function persistInlineAutoSave(
         if (originInlineTarget !== null && pane.inlineTarget === originInlineTarget) {
             pane.inlineAutoSaved = true;
         }
-        await refreshCatalogAndStats(runtime, controllers);
+        await refreshCatalogAndStatsBestEffort(runtime, controllers);
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return false;
         }
@@ -462,7 +469,7 @@ async function persistStructuredSnapshot(
             pane.inlineAutoSaved = false;
             controllers.reactive.hideExternalChangeBanner(pane.paneId);
         }
-        await refreshCatalogAndStats(runtime, controllers);
+        await refreshCatalogAndStatsBestEffort(runtime, controllers);
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return false;
         }
@@ -558,7 +565,7 @@ async function persistTitleRename(
         pane.inlineAutoSaved = false;
         controllers.reactive.hideExternalChangeBanner(pane.paneId);
         uncollapseAncestorFolders(state.collapsedFolders, moved.relativePath);
-        await refreshCatalogAndStats(runtime, controllers);
+        await refreshCatalogAndStatsBestEffort(runtime, controllers);
         if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
             return false;
         }

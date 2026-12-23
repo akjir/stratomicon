@@ -10,7 +10,7 @@ import { cloneNomFile } from "./editor_model.js";
 import { parseFallbackDiagnosticFromError } from "./raw_editor.js";
 import { resolvePreservedCursorOffset } from "./raw_editor_editing.js";
 import {
-    refreshCatalogAndStats,
+    refreshCatalogAndStatsBestEffort,
     syncSiblingPaneAfterEntitySave,
     syncSiblingPaneAfterInvalidNomSave,
     syncSiblingPaneAfterRawTextSave,
@@ -163,7 +163,7 @@ async function applyInvalidRawSave(
         activeTab.highlightedBlockId = null;
     }
     controllers.reactive.hideExternalChangeBanner(pane.paneId);
-    await refreshCatalogAndStats(runtime, controllers);
+    await refreshCatalogAndStatsBestEffort(runtime, controllers);
     if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
         return false;
     }
@@ -242,7 +242,7 @@ async function applyValidRawSave(
     }
     clearRawError(runtime, pane.paneId);
     controllers.reactive.hideExternalChangeBanner(pane.paneId);
-    await refreshCatalogAndStats(runtime, controllers);
+    await refreshCatalogAndStatsBestEffort(runtime, controllers);
     if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
         return false;
     }

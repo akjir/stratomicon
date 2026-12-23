@@ -99,6 +99,21 @@ export async function refreshCatalogAndStats(runtime, controllers) {
 }
 
 /**
+ * Reloads entity, folder, and file catalogs after a committed disk save without failing the save
+ * if the disposable index is currently degraded or unavailable.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {Promise<void>}
+ */
+export async function refreshCatalogAndStatsBestEffort(runtime, controllers) {
+    try {
+        await refreshCatalogAndStats(runtime, controllers);
+    } catch {
+        // Disk commit already succeeded and updated active revision; index health events surface index faults.
+    }
+}
+
+/**
  * Loads `section "editor"` from `config.nom` via plugin config API and applies it.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
