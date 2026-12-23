@@ -9,7 +9,10 @@ use serde_json::Value as JsonValue;
 use tauri::{AppHandle, State};
 
 use crate::commands::{self, platform_window};
-use crate::dto::{ConfigScopeDto, ConfigSnapshotDto, LogRecordResponseDto, LogSnapshotDto};
+use crate::dto::{
+    ConfigScopeDto, ConfigSnapshotDto, LockTelemetrySnapshotDto, LogRecordResponseDto,
+    LogSnapshotDto,
+};
 use crate::ipc::{AppState, IpcError};
 
 /// Handles the `clear_logs` IPC command.
@@ -36,6 +39,14 @@ pub(crate) async fn get_config(state: State<'_, AppState>) -> Result<ConfigSnaps
     .await
 }
 
+/// Handles the `get_lock_telemetry` IPC command without locking `CoreApi`.
+#[tauri::command]
+pub(crate) async fn get_lock_telemetry(
+    state: State<'_, AppState>,
+) -> Result<LockTelemetrySnapshotDto, IpcError> {
+    Ok(state.inner().core().lock_telemetry_snapshot())
+}
+
 /// Handles the `get_logs` IPC command.
 #[tauri::command]
 pub(crate) async fn get_logs(state: State<'_, AppState>) -> Result<LogSnapshotDto, IpcError> {
@@ -46,6 +57,14 @@ pub(crate) async fn get_logs(state: State<'_, AppState>) -> Result<LogSnapshotDt
         |app_state| app_state.core().get_logs(),
     )
     .await
+}
+
+/// Handles the `reset_lock_telemetry` IPC command without locking `CoreApi`.
+#[tauri::command]
+pub(crate) async fn reset_lock_telemetry(
+    state: State<'_, AppState>,
+) -> Result<LockTelemetrySnapshotDto, IpcError> {
+    Ok(state.inner().core().reset_lock_telemetry())
 }
 
 /// Handles the `log_event` IPC command for shell and UI diagnostic events.

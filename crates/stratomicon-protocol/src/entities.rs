@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
-    BacklinkEntry, CoreError, CreateEntityRequest, EntityDetail, EntityFilter, EntitySummary,
-    IndexHealthSnapshot, IndexRepairReport, IndexStats, NomDiagnostic, OutgoingLinkEntry,
-    RawNomSaveResult, RawNomValidation,
+    BacklinkEntry, CoreError, CreateEntityRequest, EntityDetail, EntityFilter, EntityPage,
+    EntitySummary, IndexHealthSnapshot, IndexRepairReport, IndexStats, NomDiagnostic,
+    OutgoingLinkEntry, RawNomSaveResult, RawNomValidation,
 };
 
 use crate::nom_ast::{self, NomBlockDto, NomFieldDto, NomFileDto};
@@ -159,6 +159,9 @@ pub struct EntityFilterDto {
     /// Optional block field plain-text value filter paired with `block_field_name`.
     #[serde(default)]
     pub block_field_value: Option<String>,
+    /// Optional opaque pagination cursor (`"offset:<N>"`) taking precedence over `offset`.
+    #[serde(default)]
+    pub cursor: Option<String>,
     /// Optional exact root `<entity_directive>` filter.
     #[serde(default)]
     pub directive: Option<String>,
@@ -171,6 +174,9 @@ pub struct EntityFilterDto {
     /// Optional maximum number of entities to return.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Optional zero-based result offset applied after deterministic ordering.
+    #[serde(default)]
+    pub offset: Option<usize>,
     /// Optional case-insensitive substring query across titles, paths, fields, and block text.
     #[serde(default)]
     pub search_query: Option<String>,
@@ -182,11 +188,47 @@ impl From<EntityFilterDto> for EntityFilter {
             block_directive: dto.block_directive,
             block_field_name: dto.block_field_name,
             block_field_value: dto.block_field_value,
+            cursor: dto.cursor,
             directive: dto.directive,
             entity_field_name: dto.entity_field_name,
             entity_field_value: dto.entity_field_value,
             limit: dto.limit,
+            offset: dto.offset,
             search_query: dto.search_query,
+        }
+    }
+}
+
+/// Paginated `.nom` entity listing DTO with deterministic continuation metadata.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityPageDto {
+    /// True when additional matching entities exist beyond this page.
+    pub has_more: bool,
+    /// Ordered entity summaries belonging to this page.
+    pub items: Vec<EntitySummaryDto>,
+    /// Effective clamped page size applied to this query.
+    pub limit: usize,
+    /// Opaque continuation cursor for the next page (`None` when `has_more` is false).
+    pub next_cursor: Option<String>,
+    /// Zero-based offset of the next page (`None` when `has_more` is false).
+    pub next_offset: Option<usize>,
+    /// Zero-based offset applied to this page.
+    pub offset: usize,
+    /// Total number of matching entities across all pages.
+    pub total_count: usize,
+}
+
+impl From<EntityPage> for EntityPageDto {
+    fn from(page: EntityPage) -> Self {
+        Self {
+            has_more: page.has_more,
+            items: page.items.into_iter().map(EntitySummaryDto::from).collect(),
+            limit: page.limit,
+            next_cursor: page.next_cursor,
+            next_offset: page.next_offset,
+            offset: page.offset,
+            total_count: page.total_count,
         }
     }
 }

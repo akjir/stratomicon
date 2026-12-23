@@ -20,14 +20,15 @@ use crate::runtime::RelativeNomPath;
 use super::extract::prepare_entity_rows;
 use super::fingerprint::compute_ruleset_fingerprint;
 use super::query::{
-    attach_fields_to_summaries, build_list_entities_query, collect_rows, folder_prefix_bounds,
-    map_backlink_row, map_entity_summary_row, map_outgoing_link_row, query_count,
-    query_directive_counts,
+    attach_fields_to_summaries, build_count_entities_query, build_list_entities_query,
+    collect_rows, folder_prefix_bounds, map_backlink_row, map_entity_summary_row,
+    map_outgoing_link_row, query_count, query_directive_counts,
 };
 use super::schema::{
-    wrap_sqlite_error, EntityFilter, EntityPathMetadata, InsertStatements,
-    INDEX_CONNECTION_PRAGMAS_SQL, INDEX_RESET_SQL, INDEX_SCHEMA_SQL, INDEX_SCHEMA_VERSION,
-    MAX_VAULT_FILES, RULESET_FINGERPRINT_META_KEY,
+    encode_offset_cursor, resolve_pagination_offset, wrap_sqlite_error, EntityFilter, EntityPage,
+    EntityPathMetadata, InsertStatements, INDEX_CONNECTION_PRAGMAS_SQL, INDEX_RESET_SQL,
+    INDEX_SCHEMA_SQL, INDEX_SCHEMA_VERSION, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
+    RULESET_FINGERPRINT_META_KEY,
 };
 use super::sync::{rebuild_connection_from_vault_directory, sync_connection_from_vault_directory};
 
@@ -316,7 +317,7 @@ impl VaultIndex {
     ///
     /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
     pub fn list_all_entities(&self) -> Result<Vec<EntitySummary>, CoreError> {
-        let limit_i64 = i64::try_from(MAX_VAULT_FILES).unwrap_or(10_000);
+        let limit_i64 = i64::try_from(MAX_VAULT_FILES).unwrap_or(250_000);
         let mut statement = self
             .connection
             .prepare(
@@ -338,9 +339,16 @@ impl VaultIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    /// Returns [`CoreError::InvalidIdentifier`] on malformed pagination cursor or
+    /// [`CoreError::IndexFailure`] if the `SQLite` query fails.
     pub fn list_entities(&self, filter: &EntityFilter) -> Result<Vec<EntitySummary>, CoreError> {
-        let (sql_query, parameters) = build_list_entities_query(filter);
+        let effective_limit = filter
+            .limit
+            .unwrap_or(MAX_SEARCH_RESULTS)
+            .clamp(1, MAX_SEARCH_RESULTS);
+        let effective_offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
+        let (sql_query, parameters) =
+            build_list_entities_query(filter, effective_limit, effective_offset);
         let mut statement = self
             .connection
             .prepare(&sql_query)
@@ -352,6 +360,69 @@ impl VaultIndex {
         let mut summaries = collect_rows(rows)?;
         attach_fields_to_summaries(&self.connection, &mut summaries)?;
         Ok(summaries)
+    }
+
+    /// Lists or searches indexed entities matching `filter` with deterministic pagination metadata
+    /// (`total_count`, `has_more`, `next_offset`, `next_cursor`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidIdentifier`] on malformed pagination cursor or
+    /// [`CoreError::IndexFailure`] if the `SQLite` query fails.
+    pub fn list_entities_page(&self, filter: &EntityFilter) -> Result<EntityPage, CoreError> {
+        let effective_limit = filter
+            .limit
+            .unwrap_or(MAX_SEARCH_RESULTS)
+            .clamp(1, MAX_SEARCH_RESULTS);
+        let effective_offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
+
+        let (count_sql, count_params) = build_count_entities_query(filter);
+        let mut count_statement = self
+            .connection
+            .prepare(&count_sql)
+            .map_err(wrap_sqlite_error)?;
+        let total_i64: i64 = count_statement
+            .query_row(params_from_iter(count_params), |row| row.get(0))
+            .map_err(wrap_sqlite_error)?;
+        let total_count = usize::try_from(total_i64).unwrap_or(0);
+
+        if effective_offset >= total_count {
+            return Ok(EntityPage {
+                has_more: false,
+                items: Vec::new(),
+                limit: effective_limit,
+                next_cursor: None,
+                next_offset: None,
+                offset: effective_offset,
+                total_count,
+            });
+        }
+
+        let (sql_query, parameters) =
+            build_list_entities_query(filter, effective_limit, effective_offset);
+        let mut statement = self
+            .connection
+            .prepare(&sql_query)
+            .map_err(wrap_sqlite_error)?;
+        let rows = statement
+            .query_map(params_from_iter(parameters), map_entity_summary_row)
+            .map_err(wrap_sqlite_error)?;
+        let mut items = collect_rows(rows)?;
+        attach_fields_to_summaries(&self.connection, &mut items)?;
+
+        let end_offset = effective_offset.saturating_add(items.len());
+        let has_more = end_offset < total_count;
+        let next_offset = has_more.then_some(end_offset);
+        let next_cursor = next_offset.map(encode_offset_cursor);
+        Ok(EntityPage {
+            has_more,
+            items,
+            limit: effective_limit,
+            next_cursor,
+            next_offset,
+            offset: effective_offset,
+            total_count,
+        })
     }
 
     /// Lists lightweight `(relative_path, id, directive)` metadata for every indexed `.nom` entity

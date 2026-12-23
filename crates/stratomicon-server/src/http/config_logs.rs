@@ -111,6 +111,14 @@ pub(super) fn router() -> Router<ServerState> {
         .route("/api/logs", get(handle_get_logs))
         .route("/api/logs/clear", post(handle_clear_logs))
         .route("/api/logs/event", post(handle_log_event))
+        .route(
+            "/api/diagnostics/lock-telemetry",
+            get(handle_get_lock_telemetry),
+        )
+        .route(
+            "/api/diagnostics/lock-telemetry/reset",
+            post(handle_reset_lock_telemetry),
+        )
         .route("/api/plugins/config/get", post(handle_plugin_get_config))
         .route(
             "/api/plugins/config/set",
@@ -144,6 +152,23 @@ async fn handle_get_logs(State(state): State<ServerState>) -> Result<Response, S
     let snapshot = run_blocking(move || Ok(state.core().get_logs()?)).await?;
     middleware::log_debug("core", "Handled GET /api/logs.");
     Ok(Json(snapshot).into_response())
+}
+
+/// Handles `GET /api/diagnostics/lock-telemetry` without locking `CoreApi`.
+async fn handle_get_lock_telemetry(State(state): State<ServerState>) -> Response {
+    let snapshot = state.core().lock_telemetry_snapshot();
+    middleware::log_debug("core", "Handled GET /api/diagnostics/lock-telemetry.");
+    Json(snapshot).into_response()
+}
+
+/// Handles `POST /api/diagnostics/lock-telemetry/reset` without locking `CoreApi`.
+async fn handle_reset_lock_telemetry(State(state): State<ServerState>) -> Response {
+    let snapshot = state.core().reset_lock_telemetry();
+    middleware::log_debug(
+        "core",
+        "Handled POST /api/diagnostics/lock-telemetry/reset.",
+    );
+    Json(snapshot).into_response()
 }
 
 /// Handles `POST /api/logs/event`.

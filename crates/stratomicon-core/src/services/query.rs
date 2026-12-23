@@ -9,8 +9,13 @@ use std::collections::HashMap;
 use crate::error::CoreError;
 use crate::index_health::IndexHealthStatus;
 use crate::nom::{EntitySummary, IndexStats};
-use crate::storage::files::{FileStore, VaultFileEntry};
-use crate::storage::index::{EntityFilter, IndexService};
+use crate::storage::files::{
+    FileStore, VaultFileEntry, VaultFileFilter, VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT,
+    MAX_VAULT_FILES_PAGE_LIMIT,
+};
+use crate::storage::index::{
+    encode_offset_cursor, resolve_pagination_offset, EntityFilter, EntityPage, IndexService,
+};
 use crate::storage::vault::{OpenVault, VaultSnapshot};
 
 /// Read-only query facade operating strictly on shared references to [`FileStore`] and [`IndexService`].
@@ -44,6 +49,18 @@ impl<'a> QueryService<'a> {
         self.index.list_entities(filter)
     }
 
+    /// Lists or searches indexed `.nom` entities matching `filter` with pagination metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the cursor is malformed or the `SQLite` query fails.
+    pub(crate) fn list_entities_page(
+        &self,
+        filter: &EntityFilter,
+    ) -> Result<EntityPage, CoreError> {
+        self.index.list_entities_page(filter)
+    }
+
     /// Lists all non-hidden relative folder paths currently present in the open vault.
     ///
     /// # Errors
@@ -74,6 +91,70 @@ impl<'a> QueryService<'a> {
             );
         }
         self.files.discover_files(&entity_meta_by_path)
+    }
+
+    /// Lists a paginated, optionally folder-scoped slice of non-hidden regular vault files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when cursor or folder validation fails, index lookup errors, or I/O fails.
+    pub(crate) fn list_vault_files_page(
+        &self,
+        filter: &VaultFileFilter,
+    ) -> Result<VaultFilePage, CoreError> {
+        let effective_limit = filter
+            .limit
+            .unwrap_or(DEFAULT_VAULT_FILES_PAGE_LIMIT)
+            .clamp(1, MAX_VAULT_FILES_PAGE_LIMIT);
+        let effective_offset = resolve_pagination_offset(filter.cursor.as_deref(), filter.offset)?;
+        let recursive = filter.recursive.unwrap_or(true);
+
+        let metadata = match self.index.list_entity_path_metadata() {
+            Ok(entries) => entries,
+            Err(CoreError::IndexDegraded) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let mut entity_meta_by_path = HashMap::with_capacity(metadata.len());
+        for entry in &metadata {
+            entity_meta_by_path.insert(
+                entry.relative_path.as_str(),
+                (entry.id.as_str(), entry.directive.as_str()),
+            );
+        }
+
+        let mut all_entries = self.files.discover_files_scoped(
+            filter.folder_prefix.as_deref(),
+            recursive,
+            &entity_meta_by_path,
+        )?;
+        let total_count = all_entries.len();
+        if effective_offset >= total_count {
+            return Ok(VaultFilePage {
+                has_more: false,
+                items: Vec::new(),
+                limit: effective_limit,
+                next_cursor: None,
+                next_offset: None,
+                offset: effective_offset,
+                total_count,
+            });
+        }
+        let end_offset = effective_offset
+            .saturating_add(effective_limit)
+            .min(total_count);
+        let items: Vec<VaultFileEntry> = all_entries.drain(effective_offset..end_offset).collect();
+        let has_more = end_offset < total_count;
+        let next_offset = has_more.then_some(end_offset);
+        let next_cursor = next_offset.map(encode_offset_cursor);
+        Ok(VaultFilePage {
+            has_more,
+            items,
+            limit: effective_limit,
+            next_cursor,
+            next_offset,
+            offset: effective_offset,
+            total_count,
+        })
     }
 
     /// Builds a complete untruncated [`VaultSnapshot`] using a single directory walk for files and folders.

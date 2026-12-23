@@ -80,11 +80,24 @@ interface EntityFilter {
     blockDirective?: string | null;
     blockFieldName?: string | null;
     blockFieldValue?: string | null;
+    cursor?: string | null;
     directive?: string | null;
     entityFieldName?: string | null;
     entityFieldValue?: string | null;
     limit?: number | null;
+    offset?: number | null;
     searchQuery?: string | null;
+}
+
+/** Paginated slice of indexed `.nom` entity summaries with deterministic continuation metadata. */
+interface EntityPage {
+    hasMore: boolean;
+    items: EntitySummary[];
+    limit: number;
+    nextCursor: string | null;
+    nextOffset: number | null;
+    offset: number;
+    totalCount: number;
 }
 
 /** Request payload for creating any Layer-1-valid `.nom` entity. */

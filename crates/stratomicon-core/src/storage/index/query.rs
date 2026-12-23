@@ -42,13 +42,42 @@ pub(super) fn attach_fields_to_summaries(
     Ok(())
 }
 
-/// Builds the parameterized `SELECT` statement for entity listing and search queries.
-pub(super) fn build_list_entities_query(filter: &EntityFilter) -> (String, Vec<SqlValue>) {
+/// Builds the parameterized `SELECT COUNT(*)` statement matching `filter` for pagination totals.
+pub(super) fn build_count_entities_query(filter: &EntityFilter) -> (String, Vec<SqlValue>) {
+    let mut query = String::from("SELECT COUNT(*) FROM entities e WHERE 1 = 1");
+    let mut parameters: Vec<SqlValue> = Vec::new();
+    append_entity_filter_predicates(filter, &mut query, &mut parameters);
+    (query, parameters)
+}
+
+/// Builds the parameterized `SELECT` statement for entity listing and search queries with `LIMIT` and `OFFSET`.
+pub(super) fn build_list_entities_query(
+    filter: &EntityFilter,
+    effective_limit: usize,
+    effective_offset: usize,
+) -> (String, Vec<SqlValue>) {
     let mut query = String::from(
         "SELECT id, relative_path, directive, title_plain, modified, block_count FROM entities e WHERE 1 = 1",
     );
     let mut parameters: Vec<SqlValue> = Vec::new();
+    append_entity_filter_predicates(filter, &mut query, &mut parameters);
 
+    query.push_str(
+        " ORDER BY e.title_plain COLLATE NOCASE ASC, e.relative_path ASC LIMIT ? OFFSET ?",
+    );
+    let limit_i64 = i64::try_from(effective_limit.clamp(1, MAX_SEARCH_RESULTS)).unwrap_or(200);
+    let offset_i64 = i64::try_from(effective_offset).unwrap_or(i64::MAX);
+    parameters.push(SqlValue::Integer(limit_i64));
+    parameters.push(SqlValue::Integer(offset_i64));
+    (query, parameters)
+}
+
+/// Appends all shared `WHERE` filter predicates from `filter` onto `query` and `parameters`.
+fn append_entity_filter_predicates(
+    filter: &EntityFilter,
+    query: &mut String,
+    parameters: &mut Vec<SqlValue>,
+) {
     if let Some(directive) = filter
         .directive
         .as_deref()
@@ -59,18 +88,9 @@ pub(super) fn build_list_entities_query(filter: &EntityFilter) -> (String, Vec<S
         parameters.push(SqlValue::Text(directive.to_owned()));
     }
 
-    append_entity_field_filter(filter, &mut query, &mut parameters);
-    append_block_filter(filter, &mut query, &mut parameters);
-    append_search_query_filter(filter, &mut query, &mut parameters);
-
-    query.push_str(" ORDER BY e.title_plain COLLATE NOCASE ASC, e.relative_path ASC LIMIT ?");
-    let effective_limit = filter
-        .limit
-        .unwrap_or(MAX_SEARCH_RESULTS)
-        .clamp(1, MAX_SEARCH_RESULTS);
-    let limit_i64 = i64::try_from(effective_limit).unwrap_or(200);
-    parameters.push(SqlValue::Integer(limit_i64));
-    (query, parameters)
+    append_entity_field_filter(filter, query, parameters);
+    append_block_filter(filter, query, parameters);
+    append_search_query_filter(filter, query, parameters);
 }
 
 /// Collects mapped `rusqlite` rows into a `Vec`, translating `SQLite` failures into [`CoreError::IndexFailure`].

@@ -7,7 +7,7 @@ use stratomicon_core::{CoreApi, EntityFilter};
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::entities::{
-    CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
+    CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntityPageDto, EntitySummaryDto,
     IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, RawNomSaveResultDto,
     RawNomValidationDto,
 };
@@ -26,7 +26,7 @@ impl CoreBridge {
         request_dto: CreateEntityRequestDto,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
         let request = request_dto.try_into_core()?;
-        self.mutate_core(|api| api.create_entity(&request))
+        self.mutate_core("create_entity", |api| api.create_entity(&request))
             .map(EntityDetailDto::from)
     }
 
@@ -36,7 +36,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, the folder path is unsafe, or creation fails.
     pub fn create_folder(&self, relative_path: &str) -> Result<Vec<String>, CoreBridgeError> {
-        self.mutate_core(|api| api.create_folder(relative_path))
+        self.mutate_core("create_folder", |api| api.create_folder(relative_path))
     }
 
     /// Deletes a `.nom` entity from disk and returns refreshed index statistics.
@@ -50,8 +50,10 @@ impl CoreBridge {
         entity_id: &str,
         expected_revision: Option<&str>,
     ) -> Result<IndexStatsDto, CoreBridgeError> {
-        self.mutate_core(|api| api.delete_entity(entity_id, expected_revision))
-            .map(IndexStatsDto::from)
+        self.mutate_core("delete_entity", |api| {
+            api.delete_entity(entity_id, expected_revision)
+        })
+        .map(IndexStatsDto::from)
     }
 
     /// Deletes a folder inside the active vault (`recursive = false` requires empty).
@@ -64,8 +66,10 @@ impl CoreBridge {
         relative_path: &str,
         recursive: bool,
     ) -> Result<DeletedFolderDto, CoreBridgeError> {
-        self.mutate_core(|api| api.delete_folder(relative_path, recursive))
-            .map(DeletedFolderDto::from)
+        self.mutate_core("delete_folder", |api| {
+            api.delete_folder(relative_path, recursive)
+        })
+        .map(DeletedFolderDto::from)
     }
 
     /// Returns the read-only active `STRAT-RULESET 0.5.0` schema across all active plugin rulesets.
@@ -74,7 +78,9 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn get_active_schema(&self) -> Result<ActiveSchemaDto, CoreBridgeError> {
-        self.read_core(|core| Ok(ActiveSchemaDto::from(core.ruleset_registry())))
+        self.read_core("get_active_schema", |core| {
+            Ok(ActiveSchemaDto::from(core.ruleset_registry()))
+        })
     }
 
     /// Loads one `.nom` entity together with live backlinks, outgoing links, and Layer 2 validation.
@@ -83,7 +89,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or the entity cannot be loaded.
     pub fn get_entity(&self, entity_id: &str) -> Result<EntityDetailDto, CoreBridgeError> {
-        self.read_core(|core| core.get_entity(entity_id))
+        self.read_core("get_entity", |core| core.get_entity(entity_id))
             .map(EntityDetailDto::from)
     }
 
@@ -93,7 +99,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or locking fails.
     pub fn get_index_health(&self) -> Result<IndexHealthSnapshotDto, CoreBridgeError> {
-        self.read_core(CoreApi::get_index_health)
+        self.read_core("get_index_health", CoreApi::get_index_health)
             .map(IndexHealthSnapshotDto::from)
     }
 
@@ -107,8 +113,24 @@ impl CoreBridge {
         filter_dto: EntityFilterDto,
     ) -> Result<Vec<EntitySummaryDto>, CoreBridgeError> {
         let filter = EntityFilter::from(filter_dto);
-        let summaries = self.read_core(|core| core.list_entities(&filter))?;
+        let summaries = self.read_core("list_entities", |core| core.list_entities(&filter))?;
         Ok(summaries.into_iter().map(EntitySummaryDto::from).collect())
+    }
+
+    /// Lists or searches indexed `.nom` entities matching `filter_dto` with pagination metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the cursor is invalid, or filtering fails.
+    pub fn list_entities_page(
+        &self,
+        filter_dto: EntityFilterDto,
+    ) -> Result<EntityPageDto, CoreBridgeError> {
+        let filter = EntityFilter::from(filter_dto);
+        self.read_core("list_entities_page", |core| {
+            core.list_entities_page(&filter)
+        })
+        .map(EntityPageDto::from)
     }
 
     /// Lists all non-hidden relative folder paths currently present in the open vault.
@@ -117,7 +139,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open or folder listing fails.
     pub fn list_folders(&self) -> Result<Vec<String>, CoreBridgeError> {
-        self.read_core(CoreApi::list_folders)
+        self.read_core("list_folders", CoreApi::list_folders)
     }
 
     /// Moves or renames a `.nom` file on disk while preserving its stable Base62 entity ID.
@@ -132,8 +154,10 @@ impl CoreBridge {
         new_relative_path: &str,
         expected_revision: Option<&str>,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
-        self.mutate_core(|api| api.move_entity(entity_id, new_relative_path, expected_revision))
-            .map(EntityDetailDto::from)
+        self.mutate_core("move_entity", |api| {
+            api.move_entity(entity_id, new_relative_path, expected_revision)
+        })
+        .map(EntityDetailDto::from)
     }
 
     /// Moves a folder inside the active vault to `new_relative_path`, updating nested `.nom` index paths.
@@ -146,8 +170,10 @@ impl CoreBridge {
         old_relative_path: &str,
         new_relative_path: &str,
     ) -> Result<RenamedFolderDto, CoreBridgeError> {
-        self.mutate_core(|api| api.move_folder(old_relative_path, new_relative_path))
-            .map(RenamedFolderDto::from)
+        self.mutate_core("move_folder", |api| {
+            api.move_folder(old_relative_path, new_relative_path)
+        })
+        .map(RenamedFolderDto::from)
     }
 
     /// Deletes a vault folder on behalf of an active plugin holding `file:write`.
@@ -161,8 +187,10 @@ impl CoreBridge {
         relative_path: &str,
         recursive: bool,
     ) -> Result<DeletedFolderDto, CoreBridgeError> {
-        self.mutate_core(|api| api.plugin_delete_folder(plugin_id, relative_path, recursive))
-            .map(DeletedFolderDto::from)
+        self.mutate_core("plugin_delete_folder", |api| {
+            api.plugin_delete_folder(plugin_id, relative_path, recursive)
+        })
+        .map(DeletedFolderDto::from)
     }
 
     /// Moves a folder inside the active vault on behalf of an active plugin holding `file:write`.
@@ -176,7 +204,7 @@ impl CoreBridge {
         old_relative_path: &str,
         new_relative_path: &str,
     ) -> Result<RenamedFolderDto, CoreBridgeError> {
-        self.mutate_core(|api| {
+        self.mutate_core("plugin_move_folder", |api| {
             api.plugin_move_folder(plugin_id, old_relative_path, new_relative_path)
         })
         .map(RenamedFolderDto::from)
@@ -193,8 +221,10 @@ impl CoreBridge {
         old_relative_path: &str,
         new_name: &str,
     ) -> Result<RenamedFolderDto, CoreBridgeError> {
-        self.mutate_core(|api| api.plugin_rename_folder(plugin_id, old_relative_path, new_name))
-            .map(RenamedFolderDto::from)
+        self.mutate_core("plugin_rename_folder", |api| {
+            api.plugin_rename_folder(plugin_id, old_relative_path, new_name)
+        })
+        .map(RenamedFolderDto::from)
     }
 
     /// Rebuilds the disposable `SQLite` index in a staging database off-lock and commits it atomically.
@@ -203,20 +233,22 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when no vault is open, the vault switches mid-flight, or rebuilding fails.
     pub fn rebuild_index(&self) -> Result<IndexStatsDto, CoreBridgeError> {
-        let prepared = self.mutate_core(CoreApi::begin_index_rebuild)?;
+        let prepared = self.mutate_core("begin_index_rebuild", CoreApi::begin_index_rebuild)?;
         let vault_epoch = prepared.vault_epoch();
         let built = match prepared.build_staging() {
             Ok(built) => built,
             Err(error) => {
-                let _ = self.mutate_core(|api| {
+                let _ = self.mutate_core("fail_index_rebuild", |api| {
                     api.fail_index_rebuild(vault_epoch, &error);
                     Ok(())
                 });
                 return Err(CoreBridgeError::Core(error));
             }
         };
-        self.mutate_core(|api| api.commit_index_rebuild(built))
-            .map(IndexStatsDto::from)
+        self.mutate_core("commit_index_rebuild", |api| {
+            api.commit_index_rebuild(built)
+        })
+        .map(IndexStatsDto::from)
     }
 
     /// Repairs pending dirty `SQLite` index paths (single-file/prefix repair) or escalates to a full
@@ -229,7 +261,7 @@ impl CoreBridge {
         &self,
         force_rebuild: bool,
     ) -> Result<IndexRepairReportDto, CoreBridgeError> {
-        self.mutate_core(|api| api.repair_index(force_rebuild))
+        self.mutate_core("repair_index", |api| api.repair_index(force_rebuild))
             .map(IndexRepairReportDto::from)
     }
 
@@ -243,8 +275,10 @@ impl CoreBridge {
         old_relative_path: &str,
         new_name: &str,
     ) -> Result<RenamedFolderDto, CoreBridgeError> {
-        self.mutate_core(|api| api.rename_folder(old_relative_path, new_name))
-            .map(RenamedFolderDto::from)
+        self.mutate_core("rename_folder", |api| {
+            api.rename_folder(old_relative_path, new_name)
+        })
+        .map(RenamedFolderDto::from)
     }
 
     /// Saves a structured `.nom` entity AST to disk after verifying `expected_revision` and updates
@@ -260,8 +294,10 @@ impl CoreBridge {
         expected_revision: &str,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
         let file = file_dto.try_into_core()?;
-        self.mutate_core(|api| api.save_entity(&file, expected_revision))
-            .map(EntityDetailDto::from)
+        self.mutate_core("save_entity", |api| {
+            api.save_entity(&file, expected_revision)
+        })
+        .map(EntityDetailDto::from)
     }
 
     /// Parses and saves raw `.nom` text directly, preserving entity identity and enforcing
@@ -277,8 +313,10 @@ impl CoreBridge {
         raw_source: &str,
         expected_revision: &str,
     ) -> Result<EntityDetailDto, CoreBridgeError> {
-        self.mutate_core(|api| api.save_raw_nom(entity_id, raw_source, expected_revision))
-            .map(EntityDetailDto::from)
+        self.mutate_core("save_raw_nom", |api| {
+            api.save_raw_nom(entity_id, raw_source, expected_revision)
+        })
+        .map(EntityDetailDto::from)
     }
 
     /// Saves raw `.nom` text to an existing vault `.nom` file even when syntax or validation fails,
@@ -294,8 +332,10 @@ impl CoreBridge {
         raw_source: &str,
         expected_revision: &str,
     ) -> Result<RawNomSaveResultDto, CoreBridgeError> {
-        self.mutate_core(|api| api.save_raw_nom_file(relative_path, raw_source, expected_revision))
-            .map(RawNomSaveResultDto::from)
+        self.mutate_core("save_raw_nom_file", |api| {
+            api.save_raw_nom_file(relative_path, raw_source, expected_revision)
+        })
+        .map(RawNomSaveResultDto::from)
     }
 
     /// Validates raw `.nom` text against grammar, bounds, and vault ID uniqueness without disk writes.
@@ -308,7 +348,9 @@ impl CoreBridge {
         relative_path: Option<&str>,
         raw_source: &str,
     ) -> Result<RawNomValidationDto, CoreBridgeError> {
-        self.read_core(|core| core.validate_raw_nom(relative_path, raw_source))
-            .map(RawNomValidationDto::from)
+        self.read_core("validate_raw_nom", |core| {
+            core.validate_raw_nom(relative_path, raw_source)
+        })
+        .map(RawNomValidationDto::from)
     }
 }

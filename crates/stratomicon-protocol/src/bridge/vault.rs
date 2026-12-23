@@ -27,7 +27,7 @@ impl CoreBridge {
         mode: &'static str,
         supported: bool,
     ) -> Result<ServerStatusDto, CoreBridgeError> {
-        self.read_core(|core| {
+        self.read_core("build_server_status", |core| {
             Ok(build_server_status(
                 core.config_document(),
                 listen_address,
@@ -43,7 +43,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] when the state lock is poisoned.
     pub fn close_vault(&self) -> Result<RuntimeStatusDto, CoreBridgeError> {
-        self.mutate_core(|api| {
+        self.mutate_core("close_vault", |api| {
             let _ = api.close_vault();
             Ok(api.get_runtime_status())
         })
@@ -61,8 +61,10 @@ impl CoreBridge {
         vault_name: &str,
         seed_if_empty: bool,
     ) -> Result<VaultMutationResultDto, CoreBridgeError> {
-        self.mutate_core(|api| api.create_vault(parent_path, vault_name, seed_if_empty))
-            .map(VaultMutationResultDto::from)
+        self.mutate_core("create_vault", |api| {
+            api.create_vault(parent_path, vault_name, seed_if_empty)
+        })
+        .map(VaultMutationResultDto::from)
     }
 
     /// Returns a snapshot of core runtime metadata, health, and active vault configuration.
@@ -71,7 +73,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn get_runtime_status(&self) -> Result<RuntimeStatusDto, CoreBridgeError> {
-        self.read_core(|core| Ok(core.get_runtime_status()))
+        self.read_core("get_runtime_status", |core| Ok(core.get_runtime_status()))
             .map(RuntimeStatusDto::from)
     }
 
@@ -81,7 +83,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn list_vaults(&self) -> Result<VaultRegistrySnapshotDto, CoreBridgeError> {
-        self.read_core(|core| Ok(core.list_vaults()))
+        self.read_core("list_vaults", |core| Ok(core.list_vaults()))
             .map(VaultRegistrySnapshotDto::from)
     }
 
@@ -95,8 +97,10 @@ impl CoreBridge {
         vault_id: &str,
         new_parent_path: &str,
     ) -> Result<VaultMutationResultDto, CoreBridgeError> {
-        self.mutate_core(|api| api.move_vault(vault_id, new_parent_path))
-            .map(VaultMutationResultDto::from)
+        self.mutate_core("move_vault", |api| {
+            api.move_vault(vault_id, new_parent_path)
+        })
+        .map(VaultMutationResultDto::from)
     }
 
     /// Opens an existing local directory as a vault without creating missing folders or seeding.
@@ -105,8 +109,10 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when the directory is missing, invalid, or indexing fails.
     pub fn open_existing_vault(&self, raw_path: &str) -> Result<VaultSnapshotDto, CoreBridgeError> {
-        self.mutate_core(|api| api.open_existing_vault(raw_path))
-            .map(VaultSnapshotDto::from)
+        self.mutate_core("open_existing_vault", |api| {
+            api.open_existing_vault(raw_path)
+        })
+        .map(VaultSnapshotDto::from)
     }
 
     /// Opens a local vault directory, optionally seeding starter `.nom` files when empty.
@@ -119,7 +125,7 @@ impl CoreBridge {
         raw_path: &str,
         seed_if_empty: bool,
     ) -> Result<VaultSnapshotDto, CoreBridgeError> {
-        self.mutate_core(|api| api.open_vault(raw_path, seed_if_empty))
+        self.mutate_core("open_vault", |api| api.open_vault(raw_path, seed_if_empty))
             .map(VaultSnapshotDto::from)
     }
 
@@ -129,7 +135,9 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn preferred_startup_vault_path(&self) -> Result<Option<String>, CoreBridgeError> {
-        self.read_core(|core| Ok(core.preferred_startup_vault_path()))
+        self.read_core("preferred_startup_vault_path", |core| {
+            Ok(core.preferred_startup_vault_path())
+        })
     }
 
     /// Removes a vault entry from the saved vault list without deleting files on disk.
@@ -141,8 +149,10 @@ impl CoreBridge {
         &self,
         vault_id: &str,
     ) -> Result<VaultRegistrySnapshotDto, CoreBridgeError> {
-        self.mutate_core(|api| api.remove_vault_from_list(vault_id))
-            .map(VaultRegistrySnapshotDto::from)
+        self.mutate_core("remove_vault_from_list", |api| {
+            api.remove_vault_from_list(vault_id)
+        })
+        .map(VaultRegistrySnapshotDto::from)
     }
 
     /// Renames a registered vault folder on disk while preserving its stable vault ID.
@@ -155,7 +165,7 @@ impl CoreBridge {
         vault_id: &str,
         new_name: &str,
     ) -> Result<VaultMutationResultDto, CoreBridgeError> {
-        self.mutate_core(|api| api.rename_vault(vault_id, new_name))
+        self.mutate_core("rename_vault", |api| api.rename_vault(vault_id, new_name))
             .map(VaultMutationResultDto::from)
     }
 
@@ -165,7 +175,9 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when the vault ID or directory does not exist.
     pub fn resolve_vault_directory_path(&self, vault_id: &str) -> Result<PathBuf, CoreBridgeError> {
-        self.read_core(|core| core.resolve_vault_directory_path(vault_id))
+        self.read_core("resolve_vault_directory_path", |core| {
+            core.resolve_vault_directory_path(vault_id)
+        })
     }
 
     /// Validates and updates the configured vault path without opening files on disk.
@@ -174,7 +186,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] for invalid paths or mutex poisoning.
     pub fn set_vault_path(&self, raw_path: &str) -> Result<RuntimeStatusDto, CoreBridgeError> {
-        self.mutate_core(|api| api.set_vault_path(raw_path))
+        self.mutate_core("set_vault_path", |api| api.set_vault_path(raw_path))
             .map(RuntimeStatusDto::from)
     }
 
@@ -184,7 +196,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when locking fails or `SQLite` memory trim pragmas fail.
     pub fn trim_memory(&self) -> Result<MemoryTrimReportDto, CoreBridgeError> {
-        self.mutate_core(CoreApi::trim_memory)
+        self.mutate_core("trim_memory", CoreApi::trim_memory)
             .map(MemoryTrimReportDto::from)
     }
 }

@@ -9,7 +9,8 @@ use tauri::State;
 use crate::commands;
 use crate::dto::{
     FileHandlerPreferenceDto, IndexStatsDto, MovedVaultFileDto, OpenedVaultFileDto,
-    RawTextFileDetailDto, VaultBinaryFileDto, VaultFileEntryDto,
+    RawTextFileDetailDto, VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto,
+    VaultFilePageDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -92,6 +93,25 @@ pub(crate) async fn list_vault_files(
         "vault",
         "Handled list_vault_files IPC request.",
         |app_state| app_state.core().list_vault_files(),
+    )
+    .await
+}
+
+/// Handles the `list_vault_files_page` IPC command returning paginated vault files and metadata.
+#[tauri::command]
+pub(crate) async fn list_vault_files_page(
+    filter: Option<VaultFileFilterDto>,
+    state: State<'_, AppState>,
+) -> Result<VaultFilePageDto, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled list_vault_files_page IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .list_vault_files_page(filter.unwrap_or_default())
+        },
     )
     .await
 }

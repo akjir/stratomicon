@@ -8,12 +8,13 @@ use serde::{Deserialize, Serialize};
 
 pub use stratomicon_protocol::{
     ActiveSchemaDto, ConfigScopeDto, ConfigSnapshotDto, CoreEventEnvelopeDto,
-    CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
-    FileHandlerPreferenceDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto,
-    LogRecordResponseDto, LogSnapshotDto, MemoryTrimReportDto, MovedVaultFileDto, NomFileDto,
-    OpenedVaultFileDto, PluginDescriptorDto, RawNomSaveResultDto, RawNomValidationDto,
-    RawTextFileDetailDto, RenamedFolderDto, RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto,
-    VaultFileEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+    CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto, EntityPageDto,
+    EntitySummaryDto, FileHandlerPreferenceDto, IndexHealthSnapshotDto, IndexRepairReportDto,
+    IndexStatsDto, LockTelemetrySnapshotDto, LogRecordResponseDto, LogSnapshotDto,
+    MemoryTrimReportDto, MovedVaultFileDto, NomFileDto, OpenedVaultFileDto, PluginDescriptorDto,
+    RawNomSaveResultDto, RawNomValidationDto, RawTextFileDetailDto, RenamedFolderDto,
+    RuntimeStatusDto, ServerStatusDto, VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto,
+    VaultFilePageDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
     WorkspaceStateBatchUpdateDto, WorkspaceStateEntryDto, WorkspaceStateMutationDto,
     WorkspaceStateSnapshotDto,
 };

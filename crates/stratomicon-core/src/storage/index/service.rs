@@ -31,7 +31,9 @@ use super::rebuild::{
     cleanup_orphaned_staging_files, cleanup_sqlite_files, next_staging_sequence,
     remove_sqlite_sidecar_files, PreparedIndexRebuild, SWAP_BACKUP_PREFIX,
 };
-use super::schema::{discover_nom_files_under, EntityFilter, EntityPathMetadata, INDEX_FILE_NAME};
+use super::schema::{
+    discover_nom_files_under, EntityFilter, EntityPage, EntityPathMetadata, INDEX_FILE_NAME,
+};
 use super::store::VaultIndex;
 
 /// Structured report returned by [`crate::CoreApi::repair_index`] describing the recovery strategy
@@ -238,12 +240,24 @@ impl IndexService {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    /// Returns [`CoreError::IndexDegraded`], [`CoreError::InvalidIdentifier`], or [`CoreError::IndexFailure`].
     pub(crate) fn list_entities(
         &self,
         filter: &EntityFilter,
     ) -> Result<Vec<EntitySummary>, CoreError> {
         self.require_index()?.list_entities(filter)
+    }
+
+    /// Lists or searches indexed entities matching `filter` with deterministic pagination metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`], [`CoreError::InvalidIdentifier`], or [`CoreError::IndexFailure`].
+    pub(crate) fn list_entities_page(
+        &self,
+        filter: &EntityFilter,
+    ) -> Result<EntityPage, CoreError> {
+        self.require_index()?.list_entities_page(filter)
     }
 
     /// Lists lightweight `(relative_path, id, directive)` metadata for every indexed `.nom` entity.

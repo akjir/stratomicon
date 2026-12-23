@@ -41,7 +41,7 @@ pub(crate) fn call_tool(
         "list_entities" => executors::execute_list_entities(&mcp_state, arguments),
         "list_folders" => executors::execute_list_folders(&mcp_state, &arguments),
         "list_plugins" => executors::execute_list_plugins(&mcp_state, &arguments),
-        "list_vault_files" => executors::execute_list_vault_files(&mcp_state, &arguments),
+        "list_vault_files" => executors::execute_list_vault_files(&mcp_state, arguments),
         "move_entity" => executors::execute_move_entity(&mcp_state, arguments),
         "move_vault_file" => executors::execute_move_vault_file(&mcp_state, arguments),
         "open_vault" => executors::execute_open_vault(&mcp_state, arguments),

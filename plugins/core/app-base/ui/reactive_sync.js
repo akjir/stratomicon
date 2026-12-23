@@ -110,7 +110,14 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.collapsedFolders.clear();
     state.entityRevisions.clear();
     state.filterDirective = "all";
+    state.searchHasMore = false;
+    state.searchLoading = false;
+    state.searchNextCursor = null;
+    state.searchNextOffset = null;
     state.searchQuery = "";
+    state.searchRequestSeq += 1;
+    state.searchResults = [];
+    state.searchTotalCount = 0;
     state.backlinksFilter = "";
     state.outgoingFilter = "";
     state.outlineFilter = "";
@@ -149,7 +156,14 @@ async function openDefaultInitialTab(runtime, controllers) {
     }
     state.collapsedFolders.clear();
     state.filterDirective = "all";
+    state.searchHasMore = false;
+    state.searchLoading = false;
+    state.searchNextCursor = null;
+    state.searchNextOffset = null;
     state.searchQuery = "";
+    state.searchRequestSeq += 1;
+    state.searchResults = [];
+    state.searchTotalCount = 0;
     state.backlinksFilter = "";
     state.outgoingFilter = "";
     state.outlineFilter = "";

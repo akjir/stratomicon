@@ -10,14 +10,20 @@ use stratomicon_plugin::{FileDispatchResult, PluginOrigin, ResolvedSyncRules};
 use crate::index_health::IndexHealthStatus;
 use crate::nom::{EntityDetail, NomDiagnostic};
 
+/// Default page size applied by paginated vault file listing when `limit` is omitted.
+pub const DEFAULT_VAULT_FILES_PAGE_LIMIT: usize = 200;
+
 /// Maximum permitted plugin asset file size served through host protocols (4 MiB).
 pub const MAX_PLUGIN_ASSET_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum permitted non-`.nom` binary vault file size read into memory (32 MiB).
 pub const MAX_VAULT_BINARY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Maximum number of vault file entries returned in one paginated `list_vault_files_page` response.
+pub const MAX_VAULT_FILES_PAGE_LIMIT: usize = 1_000;
+
 /// Maximum number of vault files returned in a single directory discovery scan.
-pub const MAX_VAULT_LISTED_FILES: usize = 20_000;
+pub const MAX_VAULT_LISTED_FILES: usize = 250_000;
 
 /// Outcome returned after deleting a folder inside the open vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -248,6 +254,40 @@ pub struct VaultFileEntry {
     pub relative_path: String,
     /// File size in bytes on disk.
     pub size_bytes: u64,
+}
+
+/// Filter and pagination parameters accepted by [`crate::CoreApi::list_vault_files_page`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VaultFileFilter {
+    /// Optional opaque pagination cursor (`"offset:<N>"`) taking precedence over `offset` when present.
+    pub cursor: Option<String>,
+    /// Optional normalized relative folder prefix scoping discovery (empty or `None` targets vault root).
+    pub folder_prefix: Option<String>,
+    /// Optional maximum entries per page (clamped to `1..=MAX_VAULT_FILES_PAGE_LIMIT`).
+    pub limit: Option<usize>,
+    /// Optional zero-based offset into the sorted matching file list.
+    pub offset: Option<usize>,
+    /// When `Some(false)`, scans only direct children of `folder_prefix` (or vault root) without descending.
+    pub recursive: Option<bool>,
+}
+
+/// Paginated slice of non-hidden regular vault files with deterministic continuation metadata.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VaultFilePage {
+    /// True when additional matching vault files exist beyond this page.
+    pub has_more: bool,
+    /// Ordered vault file entries belonging to this page.
+    pub items: Vec<VaultFileEntry>,
+    /// Effective clamped page size applied to this query.
+    pub limit: usize,
+    /// Opaque continuation cursor for the next page (`None` when `has_more` is false).
+    pub next_cursor: Option<String>,
+    /// Zero-based offset of the next page (`None` when `has_more` is false).
+    pub next_offset: Option<usize>,
+    /// Zero-based offset applied to this page.
+    pub offset: usize,
+    /// Total number of matching vault files across all pages.
+    pub total_count: usize,
 }
 
 /// Verified filesystem paths prepared for an in-place folder rename inside a vault.

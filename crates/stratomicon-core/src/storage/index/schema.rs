@@ -11,7 +11,7 @@ use rusqlite::{params, Statement, Transaction};
 
 use crate::error::CoreError;
 use crate::fs_util::FileStatSignature;
-use crate::nom::EntityLink;
+use crate::nom::{EntityLink, EntitySummary};
 use crate::runtime::{strip_nom_extension, RelativeNomPath};
 
 /// Canonical filename of the disposable `SQLite` database inside `.stratomicon/`.
@@ -33,7 +33,7 @@ pub const MAX_INDEXED_VALUE_BYTES: usize = 1_024;
 pub const MAX_SEARCH_RESULTS: usize = 200;
 
 /// Maximum number of `.nom` files indexed in a single vault.
-pub const MAX_VAULT_FILES: usize = 10_000;
+pub const MAX_VAULT_FILES: usize = 250_000;
 
 /// Maximum number of `.nom` files parsed in one parallel indexing batch to bound peak heap usage.
 #[cfg(target_os = "android")]
@@ -168,13 +168,16 @@ END;
 
 CREATE INDEX IF NOT EXISTS idx_entities_directive ON entities(directive);
 CREATE INDEX IF NOT EXISTS idx_entities_title_nocase ON entities(title_plain COLLATE NOCASE, relative_path);
+CREATE INDEX IF NOT EXISTS idx_entities_directive_title_nocase ON entities(directive, title_plain COLLATE NOCASE, relative_path);
 CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup ON entity_fields(field_name, value_plain);
 CREATE INDEX IF NOT EXISTS idx_entity_fields_lookup_nocase ON entity_fields(field_name, value_plain COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_entity_fields_entity ON entity_fields(entity_id, field_index, arg_index);
 CREATE INDEX IF NOT EXISTS idx_blocks_directive ON blocks(directive);
+CREATE INDEX IF NOT EXISTS idx_blocks_entity_directive ON blocks(entity_id, directive);
 CREATE INDEX IF NOT EXISTS idx_block_fields_entity ON block_fields(entity_id);
 CREATE INDEX IF NOT EXISTS idx_block_fields_lookup ON block_fields(block_directive, field_name, value_plain);
 CREATE INDEX IF NOT EXISTS idx_block_fields_name_nocase ON block_fields(field_name, value_plain COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_block_fields_entity_lookup ON block_fields(entity_id, field_name, block_directive, value_plain COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_entity_id);
 CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_entity_id);
 ";
@@ -194,6 +197,8 @@ pub struct EntityFilter {
     pub block_field_name: Option<String>,
     /// Optional block field plain-text value filter paired with `block_field_name`.
     pub block_field_value: Option<String>,
+    /// Optional opaque pagination cursor (`"offset:<N>"`) taking precedence over `offset` when present.
+    pub cursor: Option<String>,
     /// Optional exact root `<entity_directive>` filter.
     pub directive: Option<String>,
     /// Optional direct Entity field name filter (optionally paired with `entity_field_value`).
@@ -202,8 +207,58 @@ pub struct EntityFilter {
     pub entity_field_value: Option<String>,
     /// Maximum number of entities to return (capped at [`MAX_SEARCH_RESULTS`]).
     pub limit: Option<usize>,
+    /// Optional zero-based result offset applied after deterministic ordering.
+    pub offset: Option<usize>,
     /// Optional case-insensitive substring query across titles, paths, entity fields, blocks, and block fields.
     pub search_query: Option<String>,
+}
+
+/// Paginated slice of indexed `.nom` entity summaries with deterministic continuation metadata.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EntityPage {
+    /// True when additional matching entities exist beyond this page.
+    pub has_more: bool,
+    /// Ordered entity summaries belonging to this page.
+    pub items: Vec<EntitySummary>,
+    /// Effective clamped page size applied to this query.
+    pub limit: usize,
+    /// Opaque continuation cursor for the next page (`None` when `has_more` is false).
+    pub next_cursor: Option<String>,
+    /// Zero-based offset of the next page (`None` when `has_more` is false).
+    pub next_offset: Option<usize>,
+    /// Zero-based offset applied to this page.
+    pub offset: usize,
+    /// Total number of matching entities across all pages.
+    pub total_count: usize,
+}
+
+/// Encodes a deterministic zero-based pagination offset into an opaque cursor token (`"offset:<N>"`).
+#[must_use]
+pub(crate) fn encode_offset_cursor(offset: usize) -> String {
+    format!("offset:{offset}")
+}
+
+/// Resolves an effective pagination offset from optional `cursor` (taking precedence) or `offset`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidIdentifier`] when a non-empty `cursor` is malformed.
+pub(crate) fn resolve_pagination_offset(
+    cursor: Option<&str>,
+    offset: Option<usize>,
+) -> Result<usize, CoreError> {
+    if let Some(raw_cursor) = cursor.map(str::trim).filter(|value| !value.is_empty()) {
+        let Some(digits) = raw_cursor.strip_prefix("offset:") else {
+            return Err(CoreError::InvalidIdentifier);
+        };
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(CoreError::InvalidIdentifier);
+        }
+        return digits
+            .parse::<usize>()
+            .map_err(|_| CoreError::InvalidIdentifier);
+    }
+    Ok(offset.unwrap_or(0))
 }
 
 /// Lightweight indexed `.nom` path, entity ID, and directive projection without field rows.

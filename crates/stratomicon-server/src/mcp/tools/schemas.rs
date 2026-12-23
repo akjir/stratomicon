@@ -105,17 +105,19 @@ fn entity_read_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "list_entities",
             "title": "List entities",
-            "description": "Search and filter indexed .nom entities by directive, entity field, block directive, block field, or full-text search query.",
+            "description": "Search and filter indexed .nom entities by directive, entity field, block directive, block field, or full-text search query with optional pagination (limit, offset, or opaque cursor).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "blockDirective": { "type": "string" },
                     "blockFieldName": { "type": "string" },
                     "blockFieldValue": { "type": "string" },
+                    "cursor": { "type": "string" },
                     "directive": { "type": "string" },
                     "entityFieldName": { "type": "string" },
                     "entityFieldValue": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "offset": { "type": "integer", "minimum": 0 },
                     "searchQuery": { "type": "string" }
                 }
             },
@@ -353,8 +355,17 @@ fn vault_file_tool_definitions() -> Vec<JsonValue> {
         json!({
             "name": "list_vault_files",
             "title": "List vault files",
-            "description": "List all non-hidden regular files (.nom and non-.nom) in the open vault.",
-            "inputSchema": { "type": "object", "additionalProperties": false },
+            "description": "List non-hidden regular files (.nom and non-.nom) in the open vault with optional folder scoping and pagination (limit, offset, cursor, folderPrefix, recursive). Omitting all arguments returns all files for compatibility.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cursor": { "type": "string" },
+                    "folderPrefix": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "recursive": { "type": "boolean" }
+                }
+            },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
@@ -433,7 +444,6 @@ mod tests {
             "get_runtime_status",
             "list_folders",
             "list_plugins",
-            "list_vault_files",
             "rebuild_index",
         ];
         for tool in definitions {

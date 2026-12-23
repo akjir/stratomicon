@@ -118,6 +118,43 @@ export function normalizeEntityList(payload, transportKind) {
 }
 
 /**
+ * Validates a paginated indexed `.nom` entity response returned by `listEntitiesPage`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {EntityPage}
+ */
+export function normalizeEntityPage(payload, transportKind) {
+    const message = "Backend returned an invalid paginated entity response.";
+    const record = requireRecord(payload, message, transportKind);
+    const hasValidMeta =
+        typeof record.hasMore === "boolean" &&
+        Number.isFinite(record.limit) &&
+        Number.isFinite(record.offset) &&
+        Number.isFinite(record.totalCount) &&
+        (record.nextCursor === null ||
+            record.nextCursor === undefined ||
+            typeof record.nextCursor === "string") &&
+        (record.nextOffset === null ||
+            record.nextOffset === undefined ||
+            Number.isFinite(record.nextOffset));
+    if (!hasValidMeta) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        hasMore: /** @type {boolean} */ (record.hasMore),
+        items: normalizeEntityList(record.items, transportKind),
+        limit: /** @type {number} */ (record.limit),
+        nextCursor: /** @type {string | null} */ (record.nextCursor ?? null),
+        nextOffset:
+            record.nextOffset === null || record.nextOffset === undefined
+                ? null
+                : /** @type {number} */ (record.nextOffset),
+        offset: /** @type {number} */ (record.offset),
+        totalCount: /** @type {number} */ (record.totalCount),
+    };
+}
+
+/**
  * Validates an observable SQLite index consistency snapshot returned by `getIndexHealth`.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.

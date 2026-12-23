@@ -106,12 +106,10 @@ impl ServerState {
         Self::from_shared_core_with_mode(core, ServerHostMode::Embedded)
     }
 
-    /// Creates a server state sharing `core` with an explicit [`ServerHostMode`] policy.
+    /// Creates a server state sharing an existing [`CoreBridge`] (preserving shared lock telemetry).
     #[must_use]
-    pub fn from_shared_core_with_mode(
-        core: Arc<Mutex<CoreApi>>,
-        host_mode: ServerHostMode,
-    ) -> Self {
+    pub fn from_shared_bridge(bridge: &CoreBridge, host_mode: ServerHostMode) -> Self {
+        let core = bridge.shared_core();
         let (event_broadcast, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (shutdown_sender, _) = watch::channel(false);
         let latest_event_sequence = Arc::new(AtomicU64::new(0));
@@ -123,10 +121,9 @@ impl ServerState {
             &latest_vault_epoch,
         );
 
-        let bridge = CoreBridge::from_shared(Arc::clone(&core), MutationSource::Api);
         Self {
             auth_token: None,
-            bridge,
+            bridge: bridge.with_source(MutationSource::Api),
             canonical_frontend_dir: None,
             default_vault_path: None,
             frontend_dir: None,
@@ -142,6 +139,16 @@ impl ServerState {
                 shutdown_sender,
             }),
         }
+    }
+
+    /// Creates a server state sharing `core` with an explicit [`ServerHostMode`] policy.
+    #[must_use]
+    pub fn from_shared_core_with_mode(
+        core: Arc<Mutex<CoreApi>>,
+        host_mode: ServerHostMode,
+    ) -> Self {
+        let bridge = CoreBridge::from_shared(core, MutationSource::Api);
+        Self::from_shared_bridge(&bridge, host_mode)
     }
 
     /// Cleanly unloads the currently active vault when permitted by host mode policy.

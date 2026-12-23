@@ -8,8 +8,8 @@ use tauri::State;
 use crate::commands;
 use crate::dto::{
     ActiveSchemaDto, CreateEntityRequestDto, DeletedFolderDto, EntityDetailDto, EntityFilterDto,
-    EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, NomFileDto,
-    RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
+    EntityPageDto, EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto,
+    NomFileDto, RawNomSaveResultDto, RawNomValidationDto, RenamedFolderDto,
 };
 use crate::ipc::{AppState, IpcError};
 
@@ -133,6 +133,25 @@ pub(crate) async fn list_entities(
         "index",
         "Handled list_entities IPC request.",
         move |app_state| app_state.core().list_entities(filter.unwrap_or_default()),
+    )
+    .await
+}
+
+/// Handles the `list_entities_page` IPC command returning paginated entities and metadata.
+#[tauri::command]
+pub(crate) async fn list_entities_page(
+    filter: Option<EntityFilterDto>,
+    state: State<'_, AppState>,
+) -> Result<EntityPageDto, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "index",
+        "Handled list_entities_page IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .list_entities_page(filter.unwrap_or_default())
+        },
     )
     .await
 }

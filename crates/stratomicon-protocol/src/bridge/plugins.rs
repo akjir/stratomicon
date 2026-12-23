@@ -39,7 +39,9 @@ impl CoreBridge {
         directory: &Path,
         excluded_ids: &[&str],
     ) -> Result<usize, CoreBridgeError> {
-        self.mutate_core(|api| api.configure_core_plugins_dir_excluding(directory, excluded_ids))
+        self.mutate_core("configure_core_plugins", |api| {
+            api.configure_core_plugins_dir_excluding(directory, excluded_ids)
+        })
     }
 
     /// Loads bundled Core plugins from `directory` verifying every candidate against `whitelist`.
@@ -53,7 +55,7 @@ impl CoreBridge {
         whitelist: &CorePluginWhitelist,
         excluded_ids: &[&str],
     ) -> Result<CorePluginLoadReport, CoreBridgeError> {
-        self.mutate_core(|api| {
+        self.mutate_core("configure_core_plugins_verified", |api| {
             api.configure_core_plugins_dir_verified(directory, whitelist, excluded_ids)
         })
     }
@@ -70,10 +72,13 @@ impl CoreBridge {
         command: &str,
         payload: &JsonValue,
     ) -> Result<JsonValue, CoreBridgeError> {
-        let prepared =
-            self.read_core(|core| core.prepare_plugin_command(plugin_id, command, payload))?;
+        let prepared = self.read_core("prepare_plugin_command", |core| {
+            core.prepare_plugin_command(plugin_id, command, payload)
+        })?;
         let response = prepared.execute()?;
-        self.mutate_core(|api| api.commit_plugin_command(&prepared, &response))?;
+        self.mutate_core("commit_plugin_command", |api| {
+            api.commit_plugin_command(&prepared, &response)
+        })?;
         Ok(response)
     }
 
@@ -83,7 +88,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn list_plugins(&self) -> Result<Vec<PluginDescriptorDto>, CoreBridgeError> {
-        let descriptors = self.read_core(|core| Ok(core.list_plugins()))?;
+        let descriptors = self.read_core("list_plugins", |core| Ok(core.list_plugins()))?;
         Ok(descriptors
             .into_iter()
             .map(PluginDescriptorDto::from)
@@ -101,8 +106,9 @@ impl CoreBridge {
         plugin_id: &str,
         asset_path: &str,
     ) -> Result<(Vec<u8>, &'static str), CoreBridgeError> {
-        let (resolved, mime_type) =
-            self.read_core(|core| core.resolve_plugin_asset(plugin_id, asset_path))?;
+        let (resolved, mime_type) = self.read_core("resolve_plugin_asset", |core| {
+            core.resolve_plugin_asset(plugin_id, asset_path)
+        })?;
         let bytes = resolved
             .read_bytes(MAX_PLUGIN_ASSET_BYTES)
             .map_err(CoreError::from)?;
@@ -138,8 +144,9 @@ impl CoreBridge {
         if_none_match: Option<&str>,
         range_header: Option<&str>,
     ) -> Result<ConditionalBinaryResponse, CoreBridgeError> {
-        let (resolved, content_type) =
-            self.read_core(|core| core.resolve_plugin_asset(plugin_id, asset_path))?;
+        let (resolved, content_type) = self.read_core("resolve_plugin_asset", |core| {
+            core.resolve_plugin_asset(plugin_id, asset_path)
+        })?;
         let etag = resolved
             .compute_etag(MAX_PLUGIN_ASSET_BYTES)
             .map_err(CoreError::from)?;
@@ -167,7 +174,9 @@ impl CoreBridge {
         plugin_id: &str,
         permission: PluginPermission,
     ) -> Result<(), CoreBridgeError> {
-        self.read_core(|core| core.require_plugin_host_permission(plugin_id, permission))
+        self.read_core("require_plugin_host_permission", |core| {
+            core.require_plugin_host_permission(plugin_id, permission)
+        })
     }
 
     /// Enables or disables external plugin activation globally and returns the refreshed plugin list.
@@ -179,7 +188,9 @@ impl CoreBridge {
         &self,
         allowed: bool,
     ) -> Result<Vec<PluginDescriptorDto>, CoreBridgeError> {
-        let descriptors = self.mutate_core(|api| api.set_allow_external_plugins(allowed))?;
+        let descriptors = self.mutate_core("set_allow_external_plugins", |api| {
+            api.set_allow_external_plugins(allowed)
+        })?;
         Ok(descriptors
             .into_iter()
             .map(PluginDescriptorDto::from)
@@ -195,7 +206,9 @@ impl CoreBridge {
         &self,
         enabled: bool,
     ) -> Result<Vec<PluginDescriptorDto>, CoreBridgeError> {
-        let descriptors = self.mutate_core(|api| api.set_global_wasm_enabled(enabled))?;
+        let descriptors = self.mutate_core("set_global_wasm_enabled", |api| {
+            api.set_global_wasm_enabled(enabled)
+        })?;
         Ok(descriptors
             .into_iter()
             .map(PluginDescriptorDto::from)
@@ -212,8 +225,10 @@ impl CoreBridge {
         plugin_id: &str,
         enabled: bool,
     ) -> Result<PluginDescriptorDto, CoreBridgeError> {
-        self.mutate_core(|api| api.set_plugin_enabled(plugin_id, enabled))
-            .map(PluginDescriptorDto::from)
+        self.mutate_core("set_plugin_enabled", |api| {
+            api.set_plugin_enabled(plugin_id, enabled)
+        })
+        .map(PluginDescriptorDto::from)
     }
 
     /// Grants or revokes hash-pinned desktop host permissions (`system_fs:*`, `os:launch`) for a plugin.
@@ -229,8 +244,10 @@ impl CoreBridge {
         permission_names: &[String],
     ) -> Result<PluginDescriptorDto, CoreBridgeError> {
         let parsed = parse_host_permissions(permission_names)?;
-        self.mutate_core(|api| api.set_plugin_host_permissions(plugin_id, &parsed))
-            .map(PluginDescriptorDto::from)
+        self.mutate_core("set_plugin_host_permissions", |api| {
+            api.set_plugin_host_permissions(plugin_id, &parsed)
+        })
+        .map(PluginDescriptorDto::from)
     }
 
     /// Grants or revokes explicit WASM execution approval for an external plugin.
@@ -243,8 +260,10 @@ impl CoreBridge {
         plugin_id: &str,
         approved: bool,
     ) -> Result<PluginDescriptorDto, CoreBridgeError> {
-        self.mutate_core(|api| api.set_plugin_wasm_approval(plugin_id, approved))
-            .map(PluginDescriptorDto::from)
+        self.mutate_core("set_plugin_wasm_approval", |api| {
+            api.set_plugin_wasm_approval(plugin_id, approved)
+        })
+        .map(PluginDescriptorDto::from)
     }
 }
 

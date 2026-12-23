@@ -16,6 +16,7 @@ import {
     normalizeActiveSchema,
     normalizeEntityDetail,
     normalizeEntityList,
+    normalizeEntityPage,
     normalizeIndexHealthSnapshot,
     normalizeIndexRepairReport,
     normalizeIndexStats,
@@ -24,6 +25,7 @@ import {
 } from "./transport_norm_nom.js";
 import {
     normalizeConfigSnapshot,
+    normalizeLockTelemetrySnapshot,
     normalizeLogRecordResponse,
     normalizeLogSnapshot,
     normalizeMemoryTrimReport,
@@ -47,6 +49,7 @@ import {
     normalizeVaultBinaryFile,
     normalizeVaultFileEntry,
     normalizeVaultFileList,
+    normalizeVaultFilePage,
     normalizeVaultMutationResult,
     normalizeVaultRegistrySnapshot,
     normalizeVaultSnapshot,
@@ -112,6 +115,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeEntityDetail,
     },
     getIndexHealth: { normalize: normalizeIndexHealthSnapshot },
+    getLockTelemetry: { normalize: normalizeLockTelemetrySnapshot },
     getLogs: { normalize: normalizeLogSnapshot },
     getRuntimeStatus: { normalize: normalizeRuntimeStatus },
     getServerStatus: { normalize: normalizeServerStatus },
@@ -127,10 +131,18 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (filter = {}) => ({ filter }),
         normalize: normalizeEntityList,
     },
+    listEntitiesPage: {
+        buildArgs: (filter = {}) => ({ filter }),
+        normalize: normalizeEntityPage,
+    },
     listFileHandlers: { normalize: normalizeFileHandlerList },
     listFolders: { normalize: normalizeFolderList },
     listPlugins: { normalize: normalizePluginList },
     listVaultFiles: { normalize: normalizeVaultFileList },
+    listVaultFilesPage: {
+        buildArgs: (filter = {}) => ({ filter }),
+        normalize: normalizeVaultFilePage,
+    },
     listVaults: { normalize: normalizeVaultRegistrySnapshot },
     logEvent: {
         buildArgs: (level, subsystem, event, fields = {}, message = null) => ({
@@ -324,6 +336,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (forceRebuild = false) => ({ forceRebuild: Boolean(forceRebuild) }),
         normalize: normalizeIndexRepairReport,
     },
+    resetLockTelemetry: { normalize: normalizeLockTelemetrySnapshot },
     revealFileInExplorer: {
         buildArgs: (relativePath) => ({ relativePath }),
         normalize: NORMALIZE_NULL,

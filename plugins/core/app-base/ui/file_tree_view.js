@@ -20,24 +20,34 @@ import { resolveEntityDirectiveBadge } from "./block_ui_helpers.js";
  * @property {boolean} delegatedBound
  * @property {Map<string, HTMLElement>} entityRowsById
  * @property {Map<string, HTMLElement>} fileRowsByPath
+ * @property {boolean} hasTruncatedFolders
+ * @property {Record<string, any> | null} lastViewState
+ * @property {number} renderedLimitsVersion
  * @property {string | null} renamingFilePath
  * @property {string | null} renamingFolderPath
  * @property {VaultTreeRoot | null} treeRef
+ * @property {Map<string, number>} visibleFileLimits
+ * @property {number} visibleLimitsVersion
  */
+
+/** Default maximum leaf file buttons rendered per expanded folder before showing a "Show more" control. */
+export const DEFAULT_TREE_FOLDER_FILE_PAGE_SIZE = 100;
 
 /** @type {WeakMap<HTMLElement, VaultFileTreeDomCache>} */
 const VAULT_TREE_DOM_CACHE = new WeakMap();
 
 /**
- * Renders an Obsidian-style hierarchical folder/file tree with delegated interaction listeners and
- * an `O(1)` active-row update fast path when only the active selection changes.
+ * Renders an Obsidian-style hierarchical folder/file tree with delegated interaction listeners,
+ * windowed per-folder leaf rendering for large vaults, and an `O(1)` active-row update fast path
+ * when only the active selection changes.
  * @param {HTMLElement} container File tree container element.
  * @param {VaultTreeRoot} tree Root vault file tree.
- * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
+ * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, maxVisibleFilesPerFolder?: number, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
  * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  */
 export function renderVaultFileTree(container, tree, viewState, callbacks) {
     const cache = acquireVaultTreeCache(container, callbacks);
+    cache.lastViewState = viewState;
     const documentObject = container.ownerDocument;
     const hasEntries = (tree.folders?.length ?? 0) > 0 || (tree.files?.length ?? 0) > 0;
     if (!hasEntries) {
@@ -57,7 +67,9 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
         cache.collapsedKey === collapsedKey &&
         cache.renamingFilePath === renamingFilePath &&
         cache.renamingFolderPath === renamingFolderPath &&
-        container.childNodes.length > 0;
+        cache.renderedLimitsVersion === cache.visibleLimitsVersion &&
+        container.childNodes.length > 0 &&
+        !isActiveTargetHiddenInTruncatedFolder(cache, viewState);
     if (structureUnchanged) {
         syncVaultTreeActiveRow(cache, viewState);
         return;
@@ -66,14 +78,16 @@ export function renderVaultFileTree(container, tree, viewState, callbacks) {
     cache.entityRowsById.clear();
     cache.fileRowsByPath.clear();
     cache.activeElement = null;
+    cache.hasTruncatedFolders = false;
     const fragment = documentObject.createDocumentFragment();
-    appendTreeChildren(documentObject, fragment, tree, viewState, callbacks, cache);
+    appendTreeChildren(documentObject, fragment, tree, viewState, callbacks, cache, "");
     container.replaceChildren(fragment);
 
     cache.treeRef = tree;
     cache.collapsedKey = collapsedKey;
     cache.renamingFilePath = renamingFilePath;
     cache.renamingFolderPath = renamingFolderPath;
+    cache.renderedLimitsVersion = cache.visibleLimitsVersion;
     syncVaultTreeActiveRow(cache, viewState);
 }
 
@@ -93,9 +107,14 @@ function acquireVaultTreeCache(container, callbacks) {
             delegatedBound: false,
             entityRowsById: new Map(),
             fileRowsByPath: new Map(),
+            hasTruncatedFolders: false,
+            lastViewState: null,
+            renderedLimitsVersion: 0,
             renamingFilePath: null,
             renamingFolderPath: null,
             treeRef: null,
+            visibleFileLimits: new Map(),
+            visibleLimitsVersion: 0,
         };
         VAULT_TREE_DOM_CACHE.set(container, cache);
     } else {
@@ -109,13 +128,14 @@ function acquireVaultTreeCache(container, callbacks) {
 }
 
 /**
- * Appends folder branches and file leaves for one tree node into `targetContainer`.
+ * Appends folder branches and a bounded slice of file leaves for one tree node into `targetContainer`.
  * @param {Document} documentObject DOM document factory.
  * @param {Node} targetContainer Destination DOM node or fragment.
  * @param {VaultTreeRoot | VaultTreeFolder} treeNode Current folder or root node.
- * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
+ * @param {{ activeEntityId: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, collapsedFolders: Set<string>, maxVisibleFilesPerFolder?: number, renamingFilePath?: string | null, renamingFolderPath?: string | null }} viewState Tree visual state.
  * @param {{ onCancelFolderRename?: () => void, onCancelRename?: () => void, onCommitFolderRename?: (folderPath: string, nextFolderName: string, options?: { fromBlur?: boolean }) => void, onCommitRename?: (relativePath: string, nextDisplayName: string, options?: { fromBlur?: boolean }) => void, onSelectEntity: (entityId: string, openInNewTab: boolean) => void, onSelectVaultFile?: (relativePath: string, openInNewTab: boolean) => void, onStartFileDrag?: (event: PointerEvent, itemElement: HTMLElement, fileDescriptor: { displayName: string, relativePath: string }) => void, onStartFolderRename?: (folderPath: string) => void, onStartRename?: (relativePath: string) => void, onToggleFolder: (folderPath: string) => void, shouldSuppressClick?: () => boolean }} callbacks Interaction callbacks.
  * @param {VaultFileTreeDomCache} cache Tree DOM cache indexing rendered leaf rows for O(1) active updates.
+ * @param {string} folderPath Relative folder path (`""` for vault root).
  */
 function appendTreeChildren(
     documentObject,
@@ -123,14 +143,27 @@ function appendTreeChildren(
     treeNode,
     viewState,
     callbacks,
-    cache
+    cache,
+    folderPath
 ) {
     for (const folder of treeNode.folders ?? []) {
         targetContainer.appendChild(
             buildTreeFolderElement(documentObject, folder, viewState, callbacks, cache)
         );
     }
-    for (const entry of treeNode.files ?? []) {
+    const files = treeNode.files ?? [];
+    const pageSize = resolveTreeFolderFilePageSize(viewState);
+    let visibleLimit = cache.visibleFileLimits.get(folderPath) ?? pageSize;
+    if (files.length > visibleLimit) {
+        const revealedIndex = findRevealedFileIndex(files, viewState);
+        if (revealedIndex >= visibleLimit) {
+            visibleLimit = Math.ceil((revealedIndex + 1) / pageSize) * pageSize;
+            cache.visibleFileLimits.set(folderPath, visibleLimit);
+        }
+    }
+    const renderCount = Math.min(files.length, visibleLimit);
+    for (let index = 0; index < renderCount; index += 1) {
+        const entry = files[index];
         if ("isVaultFile" in entry && entry.isVaultFile) {
             targetContainer.appendChild(
                 buildTreeVaultFileElement(documentObject, entry, viewState, callbacks, cache)
@@ -147,6 +180,17 @@ function appendTreeChildren(
             )
         );
     }
+    if (files.length > renderCount) {
+        cache.hasTruncatedFolders = true;
+        const remaining = files.length - renderCount;
+        const nextChunk = Math.min(pageSize, remaining);
+        const showMoreButton = documentObject.createElement("button");
+        showMoreButton.type = "button";
+        showMoreButton.className = "tree-show-more-btn";
+        showMoreButton.setAttribute("data-show-more-folder", folderPath);
+        showMoreButton.textContent = `Show ${nextChunk} more (${remaining} remaining)`;
+        targetContainer.appendChild(showMoreButton);
+    }
 }
 
 /**
@@ -158,6 +202,11 @@ function bindDelegatedTreeListeners(container, cache) {
     container.addEventListener("click", (event) => {
         const targetButton = findTreeActionButton(event.target, container);
         if (targetButton === null) {
+            return;
+        }
+        const showMoreFolder = targetButton.getAttribute("data-show-more-folder");
+        if (showMoreFolder !== null) {
+            expandFolderFileWindow(container, cache, showMoreFolder);
             return;
         }
         const folderPath = targetButton.getAttribute("data-folder-path");
@@ -343,7 +392,15 @@ function buildTreeFolderElement(documentObject, folder, viewState, callbacks, ca
         const childrenContainer = documentObject.createElement("div");
         childrenContainer.className = "tree-folder-children";
         childrenContainer.setAttribute("role", "group");
-        appendTreeChildren(documentObject, childrenContainer, folder, viewState, callbacks, cache);
+        appendTreeChildren(
+            documentObject,
+            childrenContainer,
+            folder,
+            viewState,
+            callbacks,
+            cache,
+            folder.path
+        );
         wrapper.appendChild(childrenContainer);
     }
 
@@ -535,7 +592,8 @@ function findTreeActionButton(rawTarget, boundary) {
             const element = /** @type {HTMLElement} */ (current);
             if (
                 element.tagName === "BUTTON" &&
-                (element.getAttribute("data-folder-path") !== null ||
+                (element.getAttribute("data-show-more-folder") !== null ||
+                    element.getAttribute("data-folder-path") !== null ||
                     element.getAttribute("data-entity-id") !== null ||
                     element.getAttribute("data-vault-file-path") !== null)
             ) {
@@ -556,9 +614,116 @@ function resetVaultTreeCacheStructure(cache) {
     cache.collapsedKey = "";
     cache.entityRowsById.clear();
     cache.fileRowsByPath.clear();
+    cache.hasTruncatedFolders = false;
+    cache.lastViewState = null;
+    cache.renderedLimitsVersion = 0;
     cache.renamingFilePath = null;
     cache.renamingFolderPath = null;
     cache.treeRef = null;
+    cache.visibleFileLimits.clear();
+    cache.visibleLimitsVersion = 0;
+}
+
+/**
+ * Expands the visible leaf-file window for `folderPath` by one chunk and re-renders the tree.
+ * @param {HTMLElement} container File tree root container.
+ * @param {VaultFileTreeDomCache} cache Container tree DOM cache.
+ * @param {string} folderPath Relative folder path (`""` for vault root).
+ */
+function expandFolderFileWindow(container, cache, folderPath) {
+    if (!cache.treeRef || !cache.lastViewState) {
+        return;
+    }
+    const pageSize = resolveTreeFolderFilePageSize(cache.lastViewState);
+    const currentLimit = cache.visibleFileLimits.get(folderPath) ?? pageSize;
+    cache.visibleFileLimits.set(folderPath, currentLimit + pageSize);
+    cache.visibleLimitsVersion += 1;
+    renderVaultFileTree(
+        container,
+        cache.treeRef,
+        /** @type {any} */ (cache.lastViewState),
+        /** @type {any} */ (cache.callbacks)
+    );
+}
+
+/**
+ * Returns the index of the active or inline-renaming file inside `files`, or `-1` when absent.
+ * @param {Array<import("./workspace_types.js").VaultTreeFileEntry>} files Folder leaf file entries.
+ * @param {{ activeEntityId?: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null, renamingFilePath?: string | null }} viewState Tree visual state.
+ * @returns {number}
+ */
+function findRevealedFileIndex(files, viewState) {
+    const activeEntityId = viewState.activeEntityId ?? null;
+    const activeVaultFilePath = viewState.activeVaultFilePath ?? null;
+    const activeInvalidNomPath = viewState.activeInvalidNomPath ?? null;
+    const renamingFilePath = viewState.renamingFilePath ?? null;
+    if (
+        activeEntityId === null &&
+        activeVaultFilePath === null &&
+        activeInvalidNomPath === null &&
+        renamingFilePath === null
+    ) {
+        return -1;
+    }
+    for (let index = 0; index < files.length; index += 1) {
+        const entry = files[index];
+        if (renamingFilePath !== null && entry.relativePath === renamingFilePath) {
+            return index;
+        }
+        if ("isVaultFile" in entry && entry.isVaultFile) {
+            if (
+                entry.relativePath === activeVaultFilePath ||
+                entry.relativePath === activeInvalidNomPath
+            ) {
+                return index;
+            }
+            continue;
+        }
+        if (activeEntityId !== null && /** @type {EntitySummary} */ (entry).id === activeEntityId) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Returns true when the active selection is not currently mounted while one or more folders are truncated.
+ * @param {VaultFileTreeDomCache} cache Container tree DOM cache.
+ * @param {{ activeEntityId?: string | null, activeInvalidNomPath?: string | null, activeVaultFilePath?: string | null }} viewState Active selection state.
+ * @returns {boolean}
+ */
+function isActiveTargetHiddenInTruncatedFolder(cache, viewState) {
+    if (!cache.hasTruncatedFolders) {
+        return false;
+    }
+    if (viewState.activeEntityId && !cache.entityRowsById.has(viewState.activeEntityId)) {
+        return true;
+    }
+    if (
+        viewState.activeVaultFilePath &&
+        !cache.fileRowsByPath.has(viewState.activeVaultFilePath)
+    ) {
+        return true;
+    }
+    if (
+        viewState.activeInvalidNomPath &&
+        !cache.fileRowsByPath.has(viewState.activeInvalidNomPath)
+    ) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Resolves the effective leaf-file page size per expanded folder.
+ * @param {{ maxVisibleFilesPerFolder?: number } | null | undefined} viewState Tree visual state.
+ * @returns {number}
+ */
+function resolveTreeFolderFilePageSize(viewState) {
+    const requested = viewState?.maxVisibleFilesPerFolder;
+    return Number.isSafeInteger(requested) && requested > 0
+        ? requested
+        : DEFAULT_TREE_FOLDER_FILE_PAGE_SIZE;
 }
 
 /**

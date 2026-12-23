@@ -68,17 +68,18 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `storage/index/{mod,store,schema,fingerprint,extract,sync,query,rebuild,ledger,service}.rs`: Encapsulated `IndexService` with durable recovery ledger (`index-recovery.json` / `IndexHealthTracker`), targeted single-file/prefix repair, startup crash recovery, and read/write/rebuild/trim mutations over chunked `rayon` `SQLite` v5 `FTS5` trigram cache (`VaultIndex`).
 - `storage/vault/{mod,open_vault,registry}.rs`: Active `OpenVault` pairing (`FileStore` + `IndexService`), `VaultSnapshot`, and Base62 vault registry.
 - `workspace_state/{mod,types,store}.rs`: Schema-v1 validation and atomic per-vault `workspace_state.json` store.
-- `tests/{common/mod,api_vault,api_entities,api_files,api_plugins,api_config_logs,api_workspace_state,concurrency_conflicts,crash_recovery,entity_conformance,index_consistency,mutation_pipeline,occ_revisions,ruleset_conformance,state_events}.rs`: Core integration, multi-actor/barrier concurrency conflict, crash-recovery, commit-point, mutation-pipeline, OCC, and conformance suites.
+- `tests/{common/mod,api_vault,api_entities,api_files,api_pagination,api_plugins,api_config_logs,api_workspace_state,concurrency_conflicts,crash_recovery,entity_conformance,index_consistency,mutation_pipeline,occ_revisions,ruleset_conformance,scale_benchmarks,state_events}.rs`: Core integration, pagination, deterministic scale benchmark (`1k` CI + `#[ignore]` `10k`/`50k`/`100k`/large-doc/attachments), multi-actor/barrier concurrency conflict, crash-recovery, commit-point, mutation-pipeline, OCC, and conformance suites.
 
 ### `crates/stratomicon-protocol/src/` (Rank 3, entity-blind wire DTOs & `CoreBridge`)
-- `lib.rs`, `config.rs`, `nom_ast.rs`, `entities.rs`, `events.rs`, `files.rs`, `logging.rs`, `plugins.rs`, `ruleset_schema.rs`, `ruleset_validation.rs`, `vault.rs`, `workspace_state.rs`: Shared wire DTOs and `ErrorEnvelopeDto`.
-- `bridge/{mod,vault,entities,files,plugins,config_logs,workspace_state}.rs`: Thread-safe `CoreBridge` (`read_core`/`mutate_core`, `MutationSource` attribution, lazy `LogFilterGate`, off-lock WASM/index/file/Range reads).
+- `lib.rs`, `config.rs`, `nom_ast.rs`, `entities.rs`, `events.rs`, `files.rs`, `logging.rs`, `plugins.rs`, `ruleset_schema.rs`, `ruleset_validation.rs`, `telemetry.rs`, `vault.rs`, `workspace_state.rs`: Shared wire DTOs, `ErrorEnvelopeDto`, pagination DTOs (`EntityPageDto`, `VaultFilePageDto`), and bounded-window `CoreBridge` lock telemetry recorder (`LockTelemetryRecorder`, `LockTelemetrySnapshotDto`).
+- `bridge/{mod,vault,entities,files,plugins,config_logs,workspace_state}.rs`: Thread-safe `CoreBridge` (`read_core`/`mutate_core` with wait/hold lock telemetry, `MutationSource` attribution, lazy `LogFilterGate`, off-lock WASM/index/file/Range reads).
+- `tests/lock_contention_benchmarks.rs`: Concurrent MCP/UI reader+writer contention benchmark suite (`1k` CI + `#[ignore]` `10k` contention and concurrent rebuild profiles).
 
 ### `crates/stratomicon-server/src/` (Rank 4, `axum` HTTP/SSE + MCP `2026-07-28`)
 - `main.rs`, `lib.rs`, `config.rs`, `security.rs`, `error.rs`, `state.rs`, `events.rs`, `stdio.rs`: CLI entry, loopback bind validation, DNS-rebinding/auth/config-lock security, `ServerError`, `ServerState`, bounded SSE stream, bounded stdio loop.
 - `http/{mod,middleware,mcp_http,binary,vaults,entities,files,plugins,config_logs,workspace_state}.rs`: Router, `BoundedJson<T>` & security middleware, Streamable HTTP `/mcp`, binary/Range responses, REST domain routes.
 - `mcp/{mod,protocol,resources}.rs` + `mcp/tools/{mod,schemas,executors}.rs`: Stateless MCP `2026-07-28` dispatcher, `_meta`/`CacheableResult` helpers, resources/prompts, 24 tool schemas & executors.
-- `tests/{concurrency_conflicts,http_api,mcp_protocol,mcp_conformance_2026_07_28,reactive_events}.rs`: Cross-transport HTTP/MCP/`CoreBridge` conflict, HTTP/security, MCP, conformance, and SSE tests.
+- `tests/{concurrency_conflicts,http_api,mcp_protocol,mcp_conformance_2026_07_28,pagination_telemetry,reactive_events}.rs`: Cross-transport HTTP/MCP/`CoreBridge` conflict, HTTP/security, MCP, conformance, pagination/lock-telemetry, and SSE tests.
 
 ### `crates/stratomicon-app/src/` (Rank 5, Tauri v2 shell for Windows, Linux, Android)
 - Crate root `build.rs` + `src/core_plugins/{mod,bundle,whitelist}.rs`: Compile-time Core SHA-256 whitelist and embedded bundle materialization.
@@ -112,8 +113,8 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `platforms/android/`: Tracked Android overlay (`AndroidManifest.xml`, `MainActivity.kt`, `res/xml/file_paths.xml`, `res/values*/{colors,themes}.xml`).
 - `.cargo/config.toml`, `build/`, `dist/`: Intermediate Cargo builds (`build/cargo/`), WASM (`build/wasm/`), packaged outputs (`dist/<platform>/`).
 - `stratomicon.code-workspace`: VS Code settings, `rust-analyzer` linked projects/exclusions, tasks, and debug launches (checked by `scripts/check-rules.py`).
-- `tests/frontend/helpers/{mock_dom,shell_harness,app_base_harness,shell_styles}.mjs` + `tests/frontend/*.test.mjs` (including `document_state_machine.test.mjs` and `document_split_sync.test.mjs`): Frontend unit and integration suites (`node --test tests/frontend/*.test.mjs`).
-- `scripts/verify.sh` (default, `--fast`, `--full`, `--cross`, `--require-tsc`), `scripts/check-rules.py` (hygiene, `P-SPEC-DRAFT`, `vendor/` SHA-256/SPDX, Rust & ES-module DAG cycles, forbidden sinks/macros/`#[allow]`, `AGENTS.md` cap, Tauri command & `.code-workspace` parity), `scripts/{install-linux,build-android-apk,build-plugin-wasm,pack-plugin}.sh`.
+- `tests/frontend/helpers/{mock_dom,shell_harness,app_base_harness,shell_styles}.mjs` + `tests/frontend/*.test.mjs` (including `document_state_machine.test.mjs`, `document_split_sync.test.mjs`, and `pagination_lazy_ui.test.mjs`): Frontend unit and integration suites (`node --test tests/frontend/*.test.mjs`).
+- `scripts/verify.sh` (default, `--fast`, `--full`, `--cross`, `--require-tsc`), `scripts/check-rules.py` (hygiene, `P-SPEC-DRAFT`, `vendor/` SHA-256/SPDX, Rust & ES-module DAG cycles, forbidden sinks/macros/`#[allow]`, `AGENTS.md` cap, Tauri command & `.code-workspace` parity), `scripts/run-scale-benchmarks.sh` (`--profile ci|standard|full`), `scripts/{install-linux,build-android-apk,build-plugin-wasm,pack-plugin}.sh`.
 
 ## 6. Vertical-Slice Change Checklists
 

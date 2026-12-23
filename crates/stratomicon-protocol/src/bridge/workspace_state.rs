@@ -19,7 +19,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when locking fails, no vault is open, or deletion fails.
     pub fn clear_workspace_state(&self) -> Result<WorkspaceStateMutationDto, CoreBridgeError> {
-        let saved = self.mutate_core(CoreApi::clear_workspace_state)?;
+        let saved = self.mutate_core("clear_workspace_state", CoreApi::clear_workspace_state)?;
         Ok(WorkspaceStateMutationDto { saved })
     }
 
@@ -29,7 +29,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] when the internal state lock is poisoned.
     pub fn get_workspace_state(&self) -> Result<WorkspaceStateSnapshotDto, CoreBridgeError> {
-        self.read_core(|core| Ok(core.get_workspace_state()))
+        self.read_core("get_workspace_state", |core| Ok(core.get_workspace_state()))
             .map(WorkspaceStateSnapshotDto::from)
     }
 
@@ -43,8 +43,9 @@ impl CoreBridge {
         plugin_id: &str,
         expected_vault_epoch: Option<u64>,
     ) -> Result<WorkspaceStateMutationDto, CoreBridgeError> {
-        let saved = self
-            .mutate_core(|api| api.plugin_clear_workspace_state(plugin_id, expected_vault_epoch))?;
+        let saved = self.mutate_core("plugin_clear_workspace_state", |api| {
+            api.plugin_clear_workspace_state(plugin_id, expected_vault_epoch)
+        })?;
         Ok(WorkspaceStateMutationDto { saved })
     }
 
@@ -57,7 +58,9 @@ impl CoreBridge {
         &self,
         plugin_id: &str,
     ) -> Result<Option<WorkspaceStateEntryDto>, CoreBridgeError> {
-        let entry = self.read_core(|core| core.plugin_get_workspace_state(plugin_id))?;
+        let entry = self.read_core("plugin_get_workspace_state", |core| {
+            core.plugin_get_workspace_state(plugin_id)
+        })?;
         Ok(entry.map(WorkspaceStateEntryDto::from))
     }
 
@@ -73,7 +76,7 @@ impl CoreBridge {
         data: JsonValue,
         expected_vault_epoch: Option<u64>,
     ) -> Result<WorkspaceStateMutationDto, CoreBridgeError> {
-        let saved = self.mutate_core(|api| {
+        let saved = self.mutate_core("plugin_save_workspace_state", |api| {
             api.plugin_save_workspace_state(plugin_id, version, data, expected_vault_epoch)
         })?;
         Ok(WorkspaceStateMutationDto { saved })
@@ -90,7 +93,7 @@ impl CoreBridge {
         data: JsonValue,
         expected_vault_epoch: Option<u64>,
     ) -> Result<WorkspaceStateMutationDto, CoreBridgeError> {
-        let saved = self.mutate_core(|api| {
+        let saved = self.mutate_core("save_shell_workspace_state", |api| {
             api.save_shell_workspace_state(version, data, expected_vault_epoch)
         })?;
         Ok(WorkspaceStateMutationDto { saved })
@@ -106,7 +109,9 @@ impl CoreBridge {
         update: WorkspaceStateBatchUpdateDto,
     ) -> Result<WorkspaceStateMutationDto, CoreBridgeError> {
         let domain_update = WorkspaceStateBatchUpdate::from(update);
-        let saved = self.mutate_core(|api| api.save_workspace_state_batch(&domain_update))?;
+        let saved = self.mutate_core("save_workspace_state_batch", |api| {
+            api.save_workspace_state_batch(&domain_update)
+        })?;
         Ok(WorkspaceStateMutationDto { saved })
     }
 }

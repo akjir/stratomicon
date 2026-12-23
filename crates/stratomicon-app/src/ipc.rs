@@ -268,7 +268,7 @@ impl AppState {
         };
         let listen_address = self
             .lock_server()?
-            .start(self.bridge.shared_core(), &bind_address)?;
+            .start_with_bridge(&self.bridge, &bind_address)?;
         Ok(self.bridge.build_server_status_from_core(
             Some(listen_address),
             "embedded",

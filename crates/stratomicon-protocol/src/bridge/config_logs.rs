@@ -23,7 +23,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when locking or disk reinitialization fails.
     pub fn clear_logs(&self) -> Result<LogSnapshotDto, CoreBridgeError> {
-        self.mutate_core(CoreApi::clear_logs)
+        self.mutate_core("clear_logs", CoreApi::clear_logs)
             .map(LogSnapshotDto::from)
     }
 
@@ -33,8 +33,10 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when locking, path validation, parsing, or disk persistence fails.
     pub fn configure_config_path(&self, path: &Path) -> Result<ConfigSnapshotDto, CoreBridgeError> {
-        self.mutate_core(|api| api.configure_config_path(path))
-            .map(ConfigSnapshotDto::from)
+        self.mutate_core("configure_config_path", |api| {
+            api.configure_config_path(path)
+        })
+        .map(ConfigSnapshotDto::from)
     }
 
     /// Returns the complete active `config.nom` snapshot across module and plugin scopes.
@@ -43,7 +45,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn get_config(&self) -> Result<ConfigSnapshotDto, CoreBridgeError> {
-        self.read_core(|core| Ok(core.get_config()))
+        self.read_core("get_config", |core| Ok(core.get_config()))
             .map(ConfigSnapshotDto::from)
     }
 
@@ -57,7 +59,9 @@ impl CoreBridge {
         scope: &ConfigScope,
         key: &str,
     ) -> Result<Option<ConfigValue>, CoreBridgeError> {
-        self.read_core(|core| core.get_config_option(scope, key))
+        self.read_core("get_config_option", |core| {
+            core.get_config_option(scope, key)
+        })
     }
 
     /// Returns the complete diagnostic log snapshot for host UI consumers.
@@ -66,7 +70,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
     pub fn get_logs(&self) -> Result<LogSnapshotDto, CoreBridgeError> {
-        self.read_core(|core| Ok(core.get_log_snapshot()))
+        self.read_core("get_logs", |core| Ok(core.get_log_snapshot()))
             .map(LogSnapshotDto::from)
     }
 
@@ -86,8 +90,9 @@ impl CoreBridge {
         let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
         let subsystem =
             LogSubsystem::from_str_name(subsystem_raw).ok_or(CoreError::InvalidLogSubsystem)?;
-        let recorded =
-            self.mutate_core(|api| Ok(api.log_event(level, subsystem, event, fields, message)))?;
+        let recorded = self.mutate_core("log_event", |api| {
+            Ok(api.log_event(level, subsystem, event, fields, message))
+        })?;
         Ok(LogRecordResponseDto { recorded })
     }
 
@@ -120,7 +125,9 @@ impl CoreBridge {
         }
         let mut fields = BTreeMap::new();
         build_fields(&mut fields);
-        self.mutate_core(|api| Ok(api.log_event(level, subsystem, event, &fields, message)))
+        self.mutate_core("log_event_lazy", |api| {
+            Ok(api.log_event(level, subsystem, event, &fields, message))
+        })
     }
 
     /// Clears diagnostic logs on behalf of a verified Core plugin holding `log:manage`.
@@ -129,7 +136,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when the plugin is missing, non-Core, lacks `log:manage`, or I/O fails.
     pub fn plugin_clear_logs(&self, plugin_id: &str) -> Result<LogSnapshotDto, CoreBridgeError> {
-        self.mutate_core(|api| api.plugin_clear_logs(plugin_id))
+        self.mutate_core("plugin_clear_logs", |api| api.plugin_clear_logs(plugin_id))
             .map(LogSnapshotDto::from)
     }
 
@@ -146,12 +153,14 @@ impl CoreBridge {
     ) -> Result<JsonValue, CoreBridgeError> {
         let scope = ConfigScope::try_from(scope_dto)?;
         if let Some(option_key) = key {
-            let value = self
-                .read_core(|core| core.plugin_get_config_option(plugin_id, &scope, option_key))?;
+            let value = self.read_core("plugin_get_config_option", |core| {
+                core.plugin_get_config_option(plugin_id, &scope, option_key)
+            })?;
             Ok(value.as_ref().map_or(JsonValue::Null, config_value_to_json))
         } else {
-            let section =
-                self.read_core(|core| core.plugin_get_config_section(plugin_id, &scope))?;
+            let section = self.read_core("plugin_get_config_section", |core| {
+                core.plugin_get_config_section(plugin_id, &scope)
+            })?;
             Ok(config_section_to_json(&section))
         }
     }
@@ -162,7 +171,7 @@ impl CoreBridge {
     ///
     /// Returns [`CoreBridgeError`] when the plugin is missing, non-Core, or lacks `log:read`.
     pub fn plugin_get_logs(&self, plugin_id: &str) -> Result<LogSnapshotDto, CoreBridgeError> {
-        self.read_core(|core| core.plugin_get_logs(plugin_id))
+        self.read_core("plugin_get_logs", |core| core.plugin_get_logs(plugin_id))
             .map(LogSnapshotDto::from)
     }
 
@@ -180,8 +189,9 @@ impl CoreBridge {
         message: Option<&str>,
     ) -> Result<LogRecordResponseDto, CoreBridgeError> {
         let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
-        let recorded =
-            self.mutate_core(|api| api.plugin_log_event(plugin_id, level, event, fields, message))?;
+        let recorded = self.mutate_core("plugin_log_event", |api| {
+            api.plugin_log_event(plugin_id, level, event, fields, message)
+        })?;
         Ok(LogRecordResponseDto { recorded })
     }
 
@@ -200,8 +210,9 @@ impl CoreBridge {
             Some(explicit) => ConfigScope::try_from(explicit)?,
             None => ConfigScope::plugin(plugin_id)?,
         };
-        let section =
-            self.mutate_core(|api| api.plugin_remove_config_option(plugin_id, &scope, key))?;
+        let section = self.mutate_core("plugin_remove_config_option", |api| {
+            api.plugin_remove_config_option(plugin_id, &scope, key)
+        })?;
         Ok(config_section_to_json(&section))
     }
 
@@ -222,8 +233,9 @@ impl CoreBridge {
             None => ConfigScope::plugin(plugin_id)?,
         };
         let typed_value = json_to_config_value(value)?;
-        let section = self
-            .mutate_core(|api| api.plugin_set_config_option(plugin_id, &scope, key, typed_value))?;
+        let section = self.mutate_core("plugin_set_config_option", |api| {
+            api.plugin_set_config_option(plugin_id, &scope, key, typed_value)
+        })?;
         Ok(config_section_to_json(&section))
     }
 
@@ -238,8 +250,10 @@ impl CoreBridge {
         key: &str,
     ) -> Result<ConfigSnapshotDto, CoreBridgeError> {
         let scope = ConfigScope::try_from(scope_dto)?;
-        self.mutate_core(|api| api.remove_config_option(&scope, key))
-            .map(ConfigSnapshotDto::from)
+        self.mutate_core("remove_config_option", |api| {
+            api.remove_config_option(&scope, key)
+        })
+        .map(ConfigSnapshotDto::from)
     }
 
     /// Parses and atomically persists raw `config.nom` text.
@@ -251,8 +265,10 @@ impl CoreBridge {
         &self,
         raw_source: &str,
     ) -> Result<ConfigSnapshotDto, CoreBridgeError> {
-        self.mutate_core(|api| api.save_raw_config_nom(raw_source))
-            .map(ConfigSnapshotDto::from)
+        self.mutate_core("save_raw_config_nom", |api| {
+            api.save_raw_config_nom(raw_source)
+        })
+        .map(ConfigSnapshotDto::from)
     }
 
     /// Sets one typed configuration option inside `scope_dto` and atomically persists `config.nom`.
@@ -268,8 +284,10 @@ impl CoreBridge {
     ) -> Result<ConfigSnapshotDto, CoreBridgeError> {
         let scope = ConfigScope::try_from(scope_dto)?;
         let typed_value = json_to_config_value(value)?;
-        self.mutate_core(|api| api.set_config_option(scope, key, typed_value))
-            .map(ConfigSnapshotDto::from)
+        self.mutate_core("set_config_option", |api| {
+            api.set_config_option(scope, key, typed_value)
+        })
+        .map(ConfigSnapshotDto::from)
     }
 }
 

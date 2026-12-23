@@ -3,11 +3,11 @@
 
 //! Shared wire DTOs for vault files, file handler preferences, and opened file dispatch.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use stratomicon_core::{
     DeletedFolder, FileDispatchResult, FileHandlerPluginOption, FileHandlerPreferenceEntry,
     FileHandlerSpec, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
-    ResolvedSyncRules, VaultBinaryFile, VaultFileEntry,
+    ResolvedSyncRules, VaultBinaryFile, VaultFileEntry, VaultFileFilter, VaultFilePage,
 };
 
 use crate::entities::{EntityDetailDto, NomDiagnosticDto};
@@ -474,6 +474,77 @@ impl From<VaultFileEntry> for VaultFileEntryDto {
             modified_at_ms: entry.modified_at_ms,
             relative_path: entry.relative_path,
             size_bytes: entry.size_bytes,
+        }
+    }
+}
+
+/// Filter and pagination request DTO for `list_vault_files_page`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFileFilterDto {
+    /// Optional opaque pagination cursor (`"offset:<N>"`) taking precedence over `offset`.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Optional relative folder prefix scoping discovery.
+    #[serde(default)]
+    pub folder_prefix: Option<String>,
+    /// Optional maximum entries per page.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Optional zero-based offset into the sorted matching file list.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// When `Some(false)`, scans only direct children of `folder_prefix` (or vault root).
+    #[serde(default)]
+    pub recursive: Option<bool>,
+}
+
+impl From<VaultFileFilterDto> for VaultFileFilter {
+    fn from(dto: VaultFileFilterDto) -> Self {
+        Self {
+            cursor: dto.cursor,
+            folder_prefix: dto.folder_prefix,
+            limit: dto.limit,
+            offset: dto.offset,
+            recursive: dto.recursive,
+        }
+    }
+}
+
+/// Paginated vault file listing DTO with deterministic continuation metadata.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFilePageDto {
+    /// True when additional matching vault files exist beyond this page.
+    pub has_more: bool,
+    /// Ordered vault file entries belonging to this page.
+    pub items: Vec<VaultFileEntryDto>,
+    /// Effective clamped page size applied to this query.
+    pub limit: usize,
+    /// Opaque continuation cursor for the next page (`None` when `has_more` is false).
+    pub next_cursor: Option<String>,
+    /// Zero-based offset of the next page (`None` when `has_more` is false).
+    pub next_offset: Option<usize>,
+    /// Zero-based offset applied to this page.
+    pub offset: usize,
+    /// Total number of matching vault files across all pages.
+    pub total_count: usize,
+}
+
+impl From<VaultFilePage> for VaultFilePageDto {
+    fn from(page: VaultFilePage) -> Self {
+        Self {
+            has_more: page.has_more,
+            items: page
+                .items
+                .into_iter()
+                .map(VaultFileEntryDto::from)
+                .collect(),
+            limit: page.limit,
+            next_cursor: page.next_cursor,
+            next_offset: page.next_offset,
+            offset: page.offset,
+            total_count: page.total_count,
         }
     }
 }

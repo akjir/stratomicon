@@ -25,8 +25,10 @@ const CORE_OWNED_CONFIG_MODULES = new Map([
 const OPTIONAL_FILE_READ_METHODS = Object.freeze([
     ["getEntity", (rawTransport, entityId) => rawTransport.getEntity(entityId)],
     ["listEntities", (rawTransport, filter = {}) => rawTransport.listEntities(filter)],
+    ["listEntitiesPage", (rawTransport, filter = {}) => rawTransport.listEntitiesPage(filter)],
     ["listFolders", (rawTransport) => rawTransport.listFolders()],
     ["listVaultFiles", (rawTransport) => rawTransport.listVaultFiles()],
+    ["listVaultFilesPage", (rawTransport, filter = {}) => rawTransport.listVaultFilesPage(filter)],
     [
         "openVaultFile",
         (rawTransport, relativePath, mimeType = null) =>

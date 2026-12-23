@@ -239,13 +239,50 @@ export function renderBlockOutline(
 }
 
 /**
+ * Appends a subsequent page of search results to `container`, replacing only the pagination footer.
+ * @param {HTMLElement} container List container element.
+ * @param {Array<EntitySummary>} entities Newly loaded entity summaries.
+ * @param {string | null} activeEntityId Currently selected entity ID.
+ * @param {(entityId: string, openInNewTab: boolean) => void} onSelectEntity Click handler.
+ * @param {{ hasMore?: boolean, loadedCount?: number, loadingMore?: boolean, onLoadMore?: () => void, totalCount?: number } | null} [pagination] Optional pagination footer state.
+ */
+export function appendEntityListPage(
+    container,
+    entities,
+    activeEntityId,
+    onSelectEntity,
+    pagination = null
+) {
+    const documentObject = container.ownerDocument;
+    removeSearchPaginationFooter(container);
+    const fragment = documentObject.createDocumentFragment();
+    for (const summary of entities) {
+        fragment.appendChild(
+            buildEntityListItem(documentObject, summary, activeEntityId, onSelectEntity)
+        );
+    }
+    const footer = buildSearchPaginationFooter(documentObject, entities.length, pagination);
+    if (footer !== null) {
+        fragment.appendChild(footer);
+    }
+    container.appendChild(fragment);
+}
+
+/**
  * Renders flat search results into `container` for the Search sidebar tab.
  * @param {HTMLElement} container List container element.
  * @param {Array<EntitySummary>} entities Indexed entity summaries.
  * @param {string | null} activeEntityId Currently selected entity ID.
  * @param {(entityId: string, openInNewTab: boolean) => void} onSelectEntity Click handler.
+ * @param {{ hasMore?: boolean, loadedCount?: number, loadingMore?: boolean, onLoadMore?: () => void, totalCount?: number } | null} [pagination] Optional pagination footer state.
  */
-export function renderEntityList(container, entities, activeEntityId, onSelectEntity) {
+export function renderEntityList(
+    container,
+    entities,
+    activeEntityId,
+    onSelectEntity,
+    pagination = null
+) {
     const documentObject = container.ownerDocument;
     if (entities.length === 0) {
         const empty = documentObject.createElement("p");
@@ -260,6 +297,10 @@ export function renderEntityList(container, entities, activeEntityId, onSelectEn
         fragment.appendChild(
             buildEntityListItem(documentObject, summary, activeEntityId, onSelectEntity)
         );
+    }
+    const footer = buildSearchPaginationFooter(documentObject, entities.length, pagination);
+    if (footer !== null) {
+        fragment.appendChild(footer);
     }
     container.replaceChildren(fragment);
 }
@@ -383,6 +424,71 @@ function buildEntityListItem(documentObject, summary, activeEntityId, onSelectEn
         onSelectEntity(summary.id, Boolean(event.ctrlKey || event.metaKey))
     );
     return button;
+}
+
+/**
+ * Builds an optional pagination summary and Load more footer for the Search sidebar list.
+ * @param {Document} documentObject DOM document factory.
+ * @param {number} fallbackLoadedCount Number of rows in the current batch when `loadedCount` is omitted.
+ * @param {{ hasMore?: boolean, loadedCount?: number, loadingMore?: boolean, onLoadMore?: () => void, totalCount?: number } | null} pagination Optional pagination state.
+ * @returns {HTMLDivElement | null}
+ */
+function buildSearchPaginationFooter(documentObject, fallbackLoadedCount, pagination) {
+    if (!pagination) {
+        return null;
+    }
+    const loadedCount = Number.isSafeInteger(pagination.loadedCount)
+        ? pagination.loadedCount
+        : fallbackLoadedCount;
+    const totalCount = Number.isSafeInteger(pagination.totalCount)
+        ? pagination.totalCount
+        : loadedCount;
+    const hasMore = Boolean(pagination.hasMore);
+    if (!hasMore && totalCount <= loadedCount) {
+        return null;
+    }
+
+    const footer = documentObject.createElement("div");
+    footer.className = "search-pagination-footer";
+    footer.setAttribute("data-search-pagination-footer", "true");
+
+    const status = documentObject.createElement("span");
+    status.className = "muted-note";
+    status.textContent = `Showing ${loadedCount} of ${totalCount}`;
+    footer.appendChild(status);
+
+    if (hasMore && typeof pagination.onLoadMore === "function") {
+        const remaining = Math.max(0, totalCount - loadedCount);
+        const loadMoreButton = documentObject.createElement("button");
+        loadMoreButton.type = "button";
+        loadMoreButton.className = "btn btn-subtle btn-xs search-load-more-btn";
+        loadMoreButton.setAttribute("data-search-load-more", "true");
+        loadMoreButton.disabled = Boolean(pagination.loadingMore);
+        loadMoreButton.textContent = pagination.loadingMore
+            ? "Loading..."
+            : remaining > 0
+              ? `Load more (${remaining} remaining)`
+              : "Load more";
+        loadMoreButton.addEventListener("click", () => {
+            pagination.onLoadMore?.();
+        });
+        footer.appendChild(loadMoreButton);
+    }
+    return footer;
+}
+
+/**
+ * Removes any existing pagination footer from a Search results container before appending a page.
+ * @param {HTMLElement} container List container element.
+ */
+function removeSearchPaginationFooter(container) {
+    const existing =
+        typeof container.querySelector === "function"
+            ? container.querySelector('[data-search-pagination-footer="true"]')
+            : null;
+    if (existing && existing.parentNode === container) {
+        container.removeChild(existing);
+    }
 }
 
 /**

@@ -12,7 +12,8 @@ mod types;
 pub use self::types::{
     DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
     OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
-    MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
+    VaultFileFilter, VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT, MAX_PLUGIN_ASSET_BYTES,
+    MAX_VAULT_BINARY_BYTES, MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES,
 };
 
 pub(crate) use self::file_store::{ensure_vault_directories, FileStore};

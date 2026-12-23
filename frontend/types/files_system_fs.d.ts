@@ -20,6 +20,26 @@ interface VaultFileEntry {
     sizeBytes: number;
 }
 
+/** Filter and pagination parameters accepted by `listVaultFilesPage`. */
+interface VaultFileFilter {
+    cursor?: string | null;
+    folderPrefix?: string | null;
+    limit?: number | null;
+    offset?: number | null;
+    recursive?: boolean | null;
+}
+
+/** Paginated vault file listing DTO with deterministic continuation metadata. */
+interface VaultFilePage {
+    hasMore: boolean;
+    items: VaultFileEntry[];
+    limit: number;
+    nextCursor: string | null;
+    nextOffset: number | null;
+    offset: number;
+    totalCount: number;
+}
+
 /** Outcome DTO returned after deleting a folder inside the open vault. */
 interface DeletedFolder {
     deletedEntityCount: number;

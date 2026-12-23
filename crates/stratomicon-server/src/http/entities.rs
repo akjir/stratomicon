@@ -153,6 +153,7 @@ pub(super) fn router() -> Router<ServerState> {
     Router::new()
         .route("/api/schema", get(handle_get_active_schema))
         .route("/api/entities/list", post(handle_list_entities))
+        .route("/api/entities/page", post(handle_list_entities_page))
         .route("/api/entities/create", post(handle_create_entity))
         .route("/api/entities/save", post(handle_save_entity))
         .route("/api/entities/save-raw", post(handle_save_raw_nom))
@@ -276,6 +277,17 @@ async fn handle_list_entities(
     let entities = run_blocking(move || Ok(state.core().list_entities(filter)?)).await?;
     middleware::log_debug("index", "Handled POST /api/entities/list.");
     Ok(Json(entities).into_response())
+}
+
+/// Handles `POST /api/entities/page`, returning paginated entity summaries and continuation metadata.
+async fn handle_list_entities_page(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(payload): BoundedOptionalJson<ListEntitiesBody>,
+) -> Result<Response, ServerError> {
+    let filter = payload.filter.unwrap_or_default();
+    let page = run_blocking(move || Ok(state.core().list_entities_page(filter)?)).await?;
+    middleware::log_debug("index", "Handled POST /api/entities/page.");
+    Ok(Json(page).into_response())
 }
 
 /// Handles `GET /api/folders`.

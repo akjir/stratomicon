@@ -10,13 +10,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use stratomicon_protocol::VaultFileFilterDto;
 
 use crate::error::ServerError;
 use crate::security;
 use crate::state::{run_blocking, ServerState};
 
 use super::binary;
-use super::middleware::{self, BoundedJson, RelativePathBody};
+use super::middleware::{self, BoundedJson, BoundedOptionalJson, RelativePathBody};
 
 /// Request wrapper for `POST /api/files/copy`.
 #[derive(Deserialize)]
@@ -33,6 +34,14 @@ struct DeleteVaultFileBody {
     #[serde(default)]
     expected_revision: Option<String>,
     relative_path: String,
+}
+
+/// Request wrapper for `POST /api/files/page`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListVaultFilesBody {
+    #[serde(default)]
+    filter: Option<VaultFileFilterDto>,
 }
 
 /// Request wrapper for `POST /api/files/move`.
@@ -130,6 +139,7 @@ struct SyncRulesBody {
 pub(super) fn router() -> Router<ServerState> {
     Router::new()
         .route("/api/files", get(handle_list_vault_files))
+        .route("/api/files/page", post(handle_list_vault_files_page))
         .route("/api/file-handlers", get(handle_list_file_handlers))
         .route("/api/file-handlers/set", post(handle_set_file_handler))
         .route("/api/files/copy", post(handle_copy_vault_file))
@@ -235,6 +245,17 @@ async fn handle_list_vault_files(
     let files = run_blocking(move || Ok(state.core().list_vault_files()?)).await?;
     middleware::log_debug("transport", "Handled GET /api/files.");
     Ok(Json(files).into_response())
+}
+
+/// Handles `POST /api/files/page`, returning paginated vault files and continuation metadata.
+async fn handle_list_vault_files_page(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(payload): BoundedOptionalJson<ListVaultFilesBody>,
+) -> Result<Response, ServerError> {
+    let filter = payload.filter.unwrap_or_default();
+    let page = run_blocking(move || Ok(state.core().list_vault_files_page(filter)?)).await?;
+    middleware::log_debug("transport", "Handled POST /api/files/page.");
+    Ok(Json(page).into_response())
 }
 
 /// Handles `POST /api/files/move`.

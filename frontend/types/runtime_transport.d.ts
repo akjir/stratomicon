@@ -99,6 +99,44 @@ interface MemoryTrimReport {
     trimmedIndex: boolean;
 }
 
+/** Aggregated lock wait/hold latency statistics DTO. */
+interface LockStats {
+    avgHoldMs: number;
+    avgWaitMs: number;
+    count: number;
+    maxHoldMs: number;
+    maxWaitMs: number;
+    p50HoldMs: number;
+    p50WaitMs: number;
+    p95HoldMs: number;
+    p95WaitMs: number;
+    p99HoldMs: number;
+    p99WaitMs: number;
+    sampleCount: number;
+    totalHoldMs: number;
+    totalWaitMs: number;
+    waitOver20msCount: number;
+    waitOver20msRatio: number;
+    waitOver5msCount: number;
+    waitOver5msRatio: number;
+}
+
+/** Per-operation lock wait/hold latency summary DTO. */
+interface LockOperationStats extends LockStats {
+    accessKind: "read" | "write" | string;
+    operation: string;
+}
+
+/** Point-in-time `CoreBridge` lock telemetry snapshot DTO. */
+interface LockTelemetrySnapshot {
+    operationWindowCapacity: number;
+    operations: LockOperationStats[];
+    overall: LockStats;
+    reads: LockStats;
+    windowCapacity: number;
+    writes: LockStats;
+}
+
 /** Runtime status snapshot DTO returned across Tauri IPC and HTTP. */
 interface RuntimeStatus {
     applicationName: string;
@@ -219,6 +257,7 @@ interface StratomiconTransport {
     getConfig: () => Promise<ConfigSnapshot>;
     getEntity: (entityId: string) => Promise<EntityDetail>;
     getIndexHealth?: () => Promise<IndexHealthSnapshot>;
+    getLockTelemetry?: () => Promise<LockTelemetrySnapshot>;
     getLogs: () => Promise<LogSnapshot>;
     getPlatformCapabilities: () => Promise<PlatformCapabilities>;
     getRuntimeStatus: () => Promise<RuntimeStatus>;
@@ -233,10 +272,12 @@ interface StratomiconTransport {
     ) => Promise<unknown>;
     kind: "http" | "tauri" | string;
     listEntities: (filter?: EntityFilter) => Promise<EntitySummary[]>;
+    listEntitiesPage?: (filter?: EntityFilter) => Promise<EntityPage>;
     listFileHandlers: () => Promise<FileHandlerPreference[]>;
     listFolders: () => Promise<string[]>;
     listPlugins: () => Promise<PluginDescriptor[]>;
     listVaultFiles: () => Promise<VaultFileEntry[]>;
+    listVaultFilesPage?: (filter?: VaultFileFilter) => Promise<VaultFilePage>;
     listVaults: () => Promise<VaultRegistrySnapshot>;
     logEvent: (
         level: string,
@@ -425,6 +466,7 @@ interface StratomiconTransport {
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
     renameVault: (vaultId: string, newName: string) => Promise<VaultMutationResult>;
     repairIndex?: (forceRebuild?: boolean) => Promise<IndexRepairReport>;
+    resetLockTelemetry?: () => Promise<LockTelemetrySnapshot>;
     resolvePluginAssetUrl: (pluginId: string, assetPath: string) => string | null;
     resolveVaultFileUrl: (relativePath: string) => string | null;
     revealFileInExplorer: (relativePath: string) => Promise<null>;
@@ -510,9 +552,11 @@ interface ScopedPluginTransport {
     ) => Promise<unknown>;
     kind: "http" | "tauri" | string;
     listEntities?: (filter?: EntityFilter) => Promise<EntitySummary[]>;
+    listEntitiesPage?: (filter?: EntityFilter) => Promise<EntityPage>;
     listFolders?: () => Promise<string[]>;
     listPlugins?: () => Promise<PluginDescriptor[]>;
     listVaultFiles?: () => Promise<VaultFileEntry[]>;
+    listVaultFilesPage?: (filter?: VaultFileFilter) => Promise<VaultFilePage>;
     moveEntity?: (
         entityId: string,
         newRelativePath: string,

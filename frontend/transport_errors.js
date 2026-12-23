@@ -21,8 +21,13 @@ const TRANSPORT_CALL_HANDLERS = new Map([
         (adapter, parameters) =>
             adapter.invokePluginCommand(parameters.pluginId, parameters.command, parameters.payload),
     ],
+    ["list_entities_page", (adapter, parameters) => adapter.listEntitiesPage(parameters.filter ?? {})],
     ["list_plugins", (adapter) => adapter.listPlugins()],
     ["list_vault_files", (adapter) => adapter.listVaultFiles()],
+    [
+        "list_vault_files_page",
+        (adapter, parameters) => adapter.listVaultFilesPage(parameters.filter ?? {}),
+    ],
     [
         "open_file_externally",
         (adapter, parameters) => adapter.openFileExternally(parameters.relativePath),

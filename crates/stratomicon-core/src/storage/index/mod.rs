@@ -17,11 +17,12 @@ mod sync;
 
 pub use self::rebuild::{BuiltIndexRebuild, PreparedIndexRebuild};
 pub use self::schema::{
-    EntityFilter, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
+    EntityFilter, EntityPage, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
     MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
 };
 pub use self::service::IndexRepairReport;
 
 pub(crate) use self::ledger::{sanitize_index_error, IndexHealthTracker, PendingCommitToken};
+pub(crate) use self::schema::{encode_offset_cursor, resolve_pagination_offset};
 pub(crate) use self::service::{IndexService, StartupRecoveryOutcome};
 pub(crate) use self::store::is_structural_sqlite_error;

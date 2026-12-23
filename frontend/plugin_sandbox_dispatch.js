@@ -24,6 +24,16 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
             scoped.invokePluginCommand(null, parameters.command, parameters.payload),
     ],
     [
+        "list_entities_page",
+        (scoped, parameters, transportKind) =>
+            invokeOptionalScoped(
+                scoped,
+                "listEntitiesPage",
+                [parameters.filter ?? {}],
+                transportKind
+            ),
+    ],
+    [
         "list_plugins",
         (scoped, _parameters, transportKind) =>
             invokeOptionalScoped(scoped, "listPlugins", [], transportKind),
@@ -32,6 +42,16 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map([
         "list_vault_files",
         (scoped, _parameters, transportKind) =>
             invokeOptionalScoped(scoped, "listVaultFiles", [], transportKind),
+    ],
+    [
+        "list_vault_files_page",
+        (scoped, parameters, transportKind) =>
+            invokeOptionalScoped(
+                scoped,
+                "listVaultFilesPage",
+                [parameters.filter ?? {}],
+                transportKind
+            ),
     ],
     [
         "open_file_externally",

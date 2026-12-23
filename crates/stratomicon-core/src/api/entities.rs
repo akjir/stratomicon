@@ -18,7 +18,7 @@ use crate::revision::Revision;
 use crate::services::{DocumentService, QueryService};
 use crate::storage::files::{DeletedFolder, RenamedFolder};
 use crate::storage::index::{
-    BuiltIndexRebuild, EntityFilter, IndexRepairReport, PreparedIndexRebuild,
+    BuiltIndexRebuild, EntityFilter, EntityPage, IndexRepairReport, PreparedIndexRebuild,
 };
 
 impl CoreApi {
@@ -162,6 +162,16 @@ impl CoreApi {
     pub fn list_entities(&self, filter: &EntityFilter) -> Result<Vec<EntitySummary>, CoreError> {
         let open_vault = self.vault_session.open_vault_ref()?;
         QueryService::new(open_vault).list_entities(filter)
+    }
+
+    /// Lists or searches indexed entities matching `filter` with pagination metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the cursor is malformed, or the index query fails.
+    pub fn list_entities_page(&self, filter: &EntityFilter) -> Result<EntityPage, CoreError> {
+        let open_vault = self.vault_session.open_vault_ref()?;
+        QueryService::new(open_vault).list_entities_page(filter)
     }
 
     /// Lists all non-hidden relative folder paths currently present in the open vault.

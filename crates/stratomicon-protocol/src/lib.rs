@@ -17,6 +17,7 @@ mod nom_ast;
 mod plugins;
 mod ruleset_schema;
 mod ruleset_validation;
+mod telemetry;
 mod vault;
 mod workspace_state;
 
@@ -29,15 +30,15 @@ pub use crate::config::{
     ConfigSnapshotDto,
 };
 pub use crate::entities::{
-    BacklinkEntryDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntitySummaryDto,
-    IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto, NomDiagnosticDto,
-    OutgoingLinkEntryDto, RawNomSaveResultDto, RawNomValidationDto,
+    BacklinkEntryDto, CreateEntityRequestDto, EntityDetailDto, EntityFilterDto, EntityPageDto,
+    EntitySummaryDto, IndexHealthSnapshotDto, IndexRepairReportDto, IndexStatsDto,
+    NomDiagnosticDto, OutgoingLinkEntryDto, RawNomSaveResultDto, RawNomValidationDto,
 };
 pub use crate::events::{CoreEventDto, CoreEventEnvelopeDto};
 pub use crate::files::{
     ConditionalBinaryResponse, DeletedFolderDto, FileHandlerPluginOptionDto,
     FileHandlerPreferenceDto, MovedVaultFileDto, OpenedVaultFileDto, RawTextFileDetailDto,
-    RenamedFolderDto, VaultBinaryFileDto, VaultFileEntryDto,
+    RenamedFolderDto, VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto,
 };
 pub use crate::logging::{LogLineEntryDto, LogMetadataDto, LogRecordResponseDto, LogSnapshotDto};
 pub use crate::nom_ast::{
@@ -52,6 +53,11 @@ pub use crate::ruleset_schema::{
 };
 pub use crate::ruleset_validation::{
     CompileErrorDto, EntityValidationStatusDto, ValidationDiagnosticDto, ValidationReportDto,
+};
+pub use crate::telemetry::{
+    LockAccessKind, LockOperationStatsDto, LockStatsDto, LockTelemetryRecorder,
+    LockTelemetrySnapshotDto, CONTENTION_THRESHOLD_20MS_NS, CONTENTION_THRESHOLD_5MS_NS,
+    LOCK_TELEMETRY_WINDOW_CAPACITY, OPERATION_TELEMETRY_WINDOW_CAPACITY,
 };
 pub use crate::vault::{
     build_server_status, MemoryTrimReportDto, RuntimeStatusDto, ServerStatusDto, VaultEntryDto,

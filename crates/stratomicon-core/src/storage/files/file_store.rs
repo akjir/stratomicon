@@ -37,15 +37,15 @@ use super::folders::{
 };
 use super::ops::{
     build_vault_file_entry, discover_vault_files, discover_vault_files_and_folders,
-    ensure_contained_target_parent, ensure_safe_create_target_with_root,
-    ensure_safe_move_target_with_root, read_bounded_bytes, read_bounded_raw_text,
-    read_classification_sample, resolve_contained_vault_file_with_root,
+    discover_vault_files_scoped, ensure_contained_target_parent,
+    ensure_safe_create_target_with_root, ensure_safe_move_target_with_root, read_bounded_bytes,
+    read_bounded_raw_text, read_classification_sample, resolve_contained_vault_file_with_root,
     verify_contained_target_parent_readonly, verify_move_target_without_mkdir,
 };
 use super::types::{ResolvedFolderRename, VaultFileEntry};
 
 /// Maximum number of non-hidden directories scanned inside a single vault.
-pub(crate) const MAX_VAULT_FOLDERS: usize = 5_000;
+pub(crate) const MAX_VAULT_FOLDERS: usize = 50_000;
 
 /// Fallback filename stem used when creating an entity with an empty or unsanitizable title.
 const DEFAULT_UNTITLED_STEM: &str = "Untitled";
@@ -128,6 +128,51 @@ impl FileStore {
         entity_meta_by_path: &HashMap<&str, (&str, &str)>,
     ) -> Result<Vec<VaultFileEntry>, CoreError> {
         discover_vault_files(&self.root_directory, entity_meta_by_path)
+    }
+
+    /// Discovers non-hidden regular files under an optional validated `folder_prefix` (or vault root),
+    /// scanning only direct children when `recursive` is false.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `folder_prefix` is invalid, symlinked, escapes containment, or I/O fails.
+    pub(crate) fn discover_files_scoped(
+        &self,
+        folder_prefix: Option<&str>,
+        recursive: bool,
+        entity_meta_by_path: &HashMap<&str, (&str, &str)>,
+    ) -> Result<Vec<VaultFileEntry>, CoreError> {
+        let Some(raw_prefix) = folder_prefix
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return discover_vault_files_scoped(
+                &self.root_directory,
+                &self.root_directory,
+                recursive,
+                entity_meta_by_path,
+            );
+        };
+        let validated = RelativeFolderPath::parse(raw_prefix)?;
+        let candidate = self.root_directory.join(validated.as_str());
+        let metadata = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(CoreError::InvalidRelativeFolderPath);
+        }
+        let canonical_dir = fs::canonicalize(&candidate)?;
+        if !canonical_dir.starts_with(&self.canonical_root) || !canonical_dir.is_dir() {
+            return Err(CoreError::InvalidRelativeFolderPath);
+        }
+        discover_vault_files_scoped(
+            &self.root_directory,
+            &candidate,
+            recursive,
+            entity_meta_by_path,
+        )
     }
 
     /// Discovers all non-hidden regular files and folders in one unified directory walk.

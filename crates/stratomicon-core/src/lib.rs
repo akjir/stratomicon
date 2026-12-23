@@ -107,11 +107,13 @@ pub use crate::services::{MemoryTrimReport, PreparedCorePluginCommand, ResolvedV
 pub use crate::storage::files::{
     DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry, MovedVaultFile,
     OpenedVaultFile, RawTextFileDetail, RenamedFolder, VaultBinaryFile, VaultFileEntry,
-    MAX_PLUGIN_ASSET_BYTES, MAX_VAULT_BINARY_BYTES,
+    VaultFileFilter, VaultFilePage, DEFAULT_VAULT_FILES_PAGE_LIMIT, MAX_PLUGIN_ASSET_BYTES,
+    MAX_VAULT_BINARY_BYTES, MAX_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_LISTED_FILES,
 };
 pub use crate::storage::index::{
-    EntityFilter, IndexRepairReport, MAX_INDEXED_BLOCK_FIELDS_PER_FILE, MAX_INDEXED_ENTITY_FIELDS,
-    MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES, MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
+    EntityFilter, EntityPage, IndexRepairReport, MAX_INDEXED_BLOCK_FIELDS_PER_FILE,
+    MAX_INDEXED_ENTITY_FIELDS, MAX_INDEXED_LINKS_PER_FILE, MAX_INDEXED_VALUE_BYTES,
+    MAX_SEARCH_RESULTS, MAX_VAULT_FILES,
 };
 pub use crate::storage::vault::{
     BuiltIndexRebuild, PreparedIndexRebuild, VaultEntry, VaultMutationResult,

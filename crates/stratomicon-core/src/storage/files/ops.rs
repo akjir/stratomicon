@@ -49,17 +49,36 @@ pub(crate) fn discover_vault_files(
     vault_root: &Path,
     entity_meta_by_path: &HashMap<&str, (&str, &str)>,
 ) -> Result<Vec<VaultFileEntry>, CoreError> {
-    let mut pending = vec![vault_root.to_path_buf()];
+    discover_vault_files_scoped(vault_root, vault_root, true, entity_meta_by_path)
+}
+
+/// Discovers non-hidden regular files starting at `start_directory` inside `vault_root`,
+/// optionally scanning only direct children when `recursive` is false.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when directory traversal or path validation fails.
+pub(crate) fn discover_vault_files_scoped(
+    vault_root: &Path,
+    start_directory: &Path,
+    recursive: bool,
+    entity_meta_by_path: &HashMap<&str, (&str, &str)>,
+) -> Result<Vec<VaultFileEntry>, CoreError> {
+    let mut pending = vec![start_directory.to_path_buf()];
     let mut discovered = Vec::new();
     while let Some(directory) = pending.pop() {
+        let mut child_dirs = Vec::new();
         scan_dir_for_entries(
             vault_root,
             &directory,
             entity_meta_by_path,
             None,
-            &mut pending,
+            &mut child_dirs,
             &mut discovered,
         )?;
+        if recursive {
+            pending.extend(child_dirs);
+        }
     }
 
     discovered.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));

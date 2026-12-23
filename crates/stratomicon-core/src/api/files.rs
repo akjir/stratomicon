@@ -17,6 +17,7 @@ use crate::runtime::RelativeVaultPath;
 use crate::services::{DocumentService, QueryService, ResolvedVaultFileHandle};
 use crate::storage::files::{
     MovedVaultFile, OpenedVaultFile, RawTextFileDetail, VaultBinaryFile, VaultFileEntry,
+    VaultFileFilter, VaultFilePage,
 };
 
 impl CoreApi {
@@ -86,6 +87,19 @@ impl CoreApi {
     pub fn list_vault_files(&self) -> Result<Vec<VaultFileEntry>, CoreError> {
         let open_vault = self.vault_session.open_vault_ref()?;
         QueryService::new(open_vault).list_vault_files()
+    }
+
+    /// Lists a paginated, optionally folder-scoped slice of non-hidden regular vault files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, `filter` is invalid, or file discovery fails.
+    pub fn list_vault_files_page(
+        &self,
+        filter: &VaultFileFilter,
+    ) -> Result<VaultFilePage, CoreError> {
+        let open_vault = self.vault_session.open_vault_ref()?;
+        QueryService::new(open_vault).list_vault_files_page(filter)
     }
 
     /// Moves or renames any `.nom` or non-`.nom` vault file inside the open vault.

@@ -6,9 +6,10 @@
  * inline toolbar, and auto-sizing textarea view helpers.
  */
 
-export { renderVaultFileTree } from "./file_tree_view.js";
+export { DEFAULT_TREE_FOLDER_FILE_PAGE_SIZE, renderVaultFileTree } from "./file_tree_view.js";
 export {
     BLOCK_TYPE_LABELS,
+    appendEntityListPage,
     autoSizeTextarea,
     createFormattingToolbar,
     formatBlockTypeLabel,

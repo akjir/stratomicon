@@ -112,6 +112,43 @@ export function normalizeCoreEventEnvelope(payload, transportKind) {
 }
 
 /**
+ * Validates a `CoreBridge` lock telemetry snapshot returned by diagnostic endpoints.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LockTelemetrySnapshot}
+ */
+export function normalizeLockTelemetrySnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid lock telemetry snapshot.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        !Number.isFinite(record.windowCapacity) ||
+        !Number.isFinite(record.operationWindowCapacity) ||
+        !Array.isArray(record.operations)
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    const operations = record.operations.map((entry) => {
+        const opRecord = requireRecord(entry, message, transportKind);
+        if (typeof opRecord.operation !== "string" || typeof opRecord.accessKind !== "string") {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        return {
+            ...normalizeLockStats(opRecord, message, transportKind),
+            accessKind: opRecord.accessKind,
+            operation: opRecord.operation,
+        };
+    });
+    return {
+        operationWindowCapacity: /** @type {number} */ (record.operationWindowCapacity),
+        operations,
+        overall: normalizeLockStats(record.overall, message, transportKind),
+        reads: normalizeLockStats(record.reads, message, transportKind),
+        windowCapacity: /** @type {number} */ (record.windowCapacity),
+        writes: normalizeLockStats(record.writes, message, transportKind),
+    };
+}
+
+/**
  * Validates a diagnostic log emission outcome payload.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
@@ -506,6 +543,62 @@ export function normalizeWorkspaceStateSnapshot(payload, transportKind) {
         shell: normalizeWorkspaceStateEntry(record.shell, transportKind),
         vaultEpoch: /** @type {number} */ (record.vaultEpoch),
         vaultId: /** @type {string | null} */ (record.vaultId ?? null),
+    };
+}
+
+/**
+ * Validates one lock latency aggregate stats record inside a telemetry snapshot.
+ * @param {unknown} payload Raw stats object.
+ * @param {string} message Failure message.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {LockStats}
+ */
+function normalizeLockStats(payload, message, transportKind) {
+    const record = requireRecord(payload, message, transportKind);
+    const numericFields = [
+        "avgHoldMs",
+        "avgWaitMs",
+        "count",
+        "maxHoldMs",
+        "maxWaitMs",
+        "p50HoldMs",
+        "p50WaitMs",
+        "p95HoldMs",
+        "p95WaitMs",
+        "p99HoldMs",
+        "p99WaitMs",
+        "sampleCount",
+        "totalHoldMs",
+        "totalWaitMs",
+        "waitOver20msCount",
+        "waitOver20msRatio",
+        "waitOver5msCount",
+        "waitOver5msRatio",
+    ];
+    for (const fieldName of numericFields) {
+        if (!Number.isFinite(record[fieldName])) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+    }
+    return {
+        avgHoldMs: /** @type {number} */ (record.avgHoldMs),
+        avgWaitMs: /** @type {number} */ (record.avgWaitMs),
+        count: /** @type {number} */ (record.count),
+        maxHoldMs: /** @type {number} */ (record.maxHoldMs),
+        maxWaitMs: /** @type {number} */ (record.maxWaitMs),
+        p50HoldMs: /** @type {number} */ (record.p50HoldMs),
+        p50WaitMs: /** @type {number} */ (record.p50WaitMs),
+        p95HoldMs: /** @type {number} */ (record.p95HoldMs),
+        p95WaitMs: /** @type {number} */ (record.p95WaitMs),
+        p99HoldMs: /** @type {number} */ (record.p99HoldMs),
+        p99WaitMs: /** @type {number} */ (record.p99WaitMs),
+        sampleCount: /** @type {number} */ (record.sampleCount),
+        totalHoldMs: /** @type {number} */ (record.totalHoldMs),
+        totalWaitMs: /** @type {number} */ (record.totalWaitMs),
+        waitOver20msCount: /** @type {number} */ (record.waitOver20msCount),
+        waitOver20msRatio: /** @type {number} */ (record.waitOver20msRatio),
+        waitOver5msCount: /** @type {number} */ (record.waitOver5msCount),
+        waitOver5msRatio: /** @type {number} */ (record.waitOver5msRatio),
     };
 }
 

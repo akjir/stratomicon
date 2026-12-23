@@ -14,10 +14,15 @@ mod workspace_state;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use stratomicon_core::{
     CoreApi, CoreError, EventCallback, EventSubscriptionId, LogFilterGate, LogLevel,
     MutationSource, RuntimeMode,
+};
+
+use crate::telemetry::{
+    duration_to_ns, LockAccessKind, LockTelemetryRecorder, LockTelemetrySnapshotDto,
 };
 
 /// Shared transport-agnostic adapter delegating synchronized DTO operations to [`CoreApi`].
@@ -26,6 +31,7 @@ pub struct CoreBridge {
     core: Arc<Mutex<CoreApi>>,
     log_filter_gate: Arc<OnceLock<LogFilterGate>>,
     source: MutationSource,
+    telemetry: Arc<LockTelemetryRecorder>,
 }
 
 impl CoreBridge {
@@ -45,6 +51,7 @@ impl CoreBridge {
             core,
             log_filter_gate: Arc::new(OnceLock::new()),
             source,
+            telemetry: Arc::new(LockTelemetryRecorder::new()),
         }
     }
 
@@ -62,6 +69,7 @@ impl CoreBridge {
             core,
             log_filter_gate: gate_cell,
             source,
+            telemetry: Arc::new(LockTelemetryRecorder::new()),
         }
     }
 
@@ -79,6 +87,18 @@ impl CoreBridge {
             let _ = self.log_filter_gate.set(guard.log_filter_gate());
         }
         Ok(guard)
+    }
+
+    /// Returns a point-in-time snapshot of [`CoreBridge`] mutex wait/hold telemetry without locking [`CoreApi`].
+    #[must_use]
+    pub fn lock_telemetry_snapshot(&self) -> LockTelemetrySnapshotDto {
+        self.telemetry.snapshot()
+    }
+
+    /// Clears all [`CoreBridge`] lock telemetry counters and rolling windows and returns the fresh snapshot.
+    #[must_use]
+    pub fn reset_lock_telemetry(&self) -> LockTelemetrySnapshotDto {
+        self.telemetry.reset()
     }
 
     /// Returns a cloned handle to the underlying shared [`Arc<Mutex<CoreApi>>`].
@@ -113,16 +133,18 @@ impl CoreBridge {
         &self,
         callback: EventCallback,
     ) -> Result<EventSubscriptionId, CoreBridgeError> {
-        self.mutate_core(|api| api.subscribe_events(callback))
+        self.mutate_core("subscribe_events", |api| api.subscribe_events(callback))
     }
 
-    /// Returns a lightweight clone attributing mutations to `source` while sharing the same [`CoreApi`].
+    /// Returns a lightweight clone attributing mutations to `source` while sharing the same [`CoreApi`]
+    /// and lock telemetry recorder.
     #[must_use]
     pub fn with_source(&self, source: MutationSource) -> Self {
         Self {
             core: Arc::clone(&self.core),
             log_filter_gate: Arc::clone(&self.log_filter_gate),
             source,
+            telemetry: Arc::clone(&self.telemetry),
         }
     }
 
@@ -138,24 +160,42 @@ impl CoreBridge {
         self.log_filter_gate.get()
     }
 
-    /// Executes a mutating [`CoreApi`] operation stamped with `self.source`, releasing the mutex
-    /// before returning so DTO projection runs off-lock.
+    /// Executes a mutating [`CoreApi`] operation stamped with `self.source`, recording mutex wait
+    /// and hold durations off-lock after releasing the guard.
     pub(super) fn mutate_core<T>(
         &self,
+        operation_name: &'static str,
         operation: impl FnOnce(&mut CoreApi) -> Result<T, CoreError>,
     ) -> Result<T, CoreBridgeError> {
+        let wait_started = Instant::now();
         let mut core = self.lock_core()?;
-        Ok(core.with_mutation_source(self.source, operation)?)
+        let acquired = Instant::now();
+        let wait_ns = duration_to_ns(acquired.saturating_duration_since(wait_started));
+        let outcome = core.with_mutation_source(self.source, operation);
+        drop(core);
+        let hold_ns = duration_to_ns(acquired.elapsed());
+        self.telemetry
+            .record(operation_name, LockAccessKind::Write, wait_ns, hold_ns);
+        Ok(outcome?)
     }
 
-    /// Executes a read-only [`CoreApi`] operation, releasing the mutex before returning so DTO
-    /// projection runs off-lock.
+    /// Executes a read-only [`CoreApi`] operation, recording mutex wait and hold durations
+    /// off-lock after releasing the guard so DTO projection runs off-lock.
     pub(super) fn read_core<T>(
         &self,
+        operation_name: &'static str,
         operation: impl FnOnce(&CoreApi) -> Result<T, CoreError>,
     ) -> Result<T, CoreBridgeError> {
+        let wait_started = Instant::now();
         let core = self.lock_core()?;
-        Ok(operation(&core)?)
+        let acquired = Instant::now();
+        let wait_ns = duration_to_ns(acquired.saturating_duration_since(wait_started));
+        let outcome = operation(&core);
+        drop(core);
+        let hold_ns = duration_to_ns(acquired.elapsed());
+        self.telemetry
+            .record(operation_name, LockAccessKind::Read, wait_ns, hold_ns);
+        Ok(outcome?)
     }
 }
 
@@ -281,5 +321,49 @@ mod tests {
         assert!(!same_thread_bridge.should_log_core(LogLevel::Info));
         let _held_again = shared.lock().expect("re-lock CoreApi mutex");
         assert!(!same_thread_bridge.should_log_core(LogLevel::Info));
+    }
+
+    #[test]
+    fn core_bridge_records_concurrent_lock_wait_hold_and_resets_cleanly() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let mcp_bridge = bridge.with_source(MutationSource::Mcp);
+        let _ = bridge.get_runtime_status().expect("initial status");
+        let _ = mcp_bridge.clear_logs().expect("write op");
+
+        let held_guard = bridge.lock_core().expect("hold mutex to induce contention");
+        let contender = mcp_bridge.clone();
+        let worker = thread::spawn(move || {
+            let _ = contender
+                .get_runtime_status()
+                .expect("contended status read");
+        });
+        thread::sleep(Duration::from_millis(12));
+        drop(held_guard);
+        worker.join().expect("join contender");
+
+        let snapshot = bridge.lock_telemetry_snapshot();
+        assert_eq!(snapshot.overall.count, 3);
+        assert_eq!(snapshot.reads.count, 2);
+        assert_eq!(snapshot.writes.count, 1);
+        assert!(
+            snapshot.reads.wait_over_5ms_count >= 1,
+            "contended read must trip the >5ms contention counter: {snapshot:?}"
+        );
+        assert!(
+            snapshot.reads.max_wait_ms >= 5.0,
+            "contended read max_wait_ms must reflect lock hold delay"
+        );
+        assert!(snapshot
+            .operations
+            .iter()
+            .any(|entry| entry.operation == "get_runtime_status" && entry.access_kind == "read"));
+        assert!(snapshot
+            .operations
+            .iter()
+            .any(|entry| entry.operation == "clear_logs" && entry.access_kind == "write"));
+
+        let reset_snapshot = bridge.reset_lock_telemetry();
+        assert_eq!(reset_snapshot.overall.count, 0);
+        assert!(reset_snapshot.operations.is_empty());
     }
 }

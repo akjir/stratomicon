@@ -10,6 +10,7 @@ import { computeHeadingNumbers } from "./editor_model.js";
 import { inlineToPlainText } from "./inline.js";
 import { getBlockFieldString } from "./nom_ast_helpers.js";
 import {
+    appendEntityListPage,
     formatBlockTypeLabel,
     renderBacklinks,
     renderBlockOutline,
@@ -27,6 +28,7 @@ import { getActiveTab } from "./workspace_model.js";
 
 const MAX_CLIPBOARD_NOTICE_LABEL_LENGTH = 64;
 const QUICK_SWITCHER_LIMIT = 14;
+export const SEARCH_PAGE_SIZE = 50;
 
 /**
  * @typedef {import("./workspace_types.js").AppBaseControllers} AppBaseControllers
@@ -35,7 +37,7 @@ const QUICK_SWITCHER_LIMIT = 14;
  */
 
 /**
- * Queries the backend entity list using the active Search panel input and directive filter.
+ * Queries the first page of the backend entity list using the active Search panel input and directive filter.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
@@ -45,34 +47,179 @@ export async function applySearchAndFilter(runtime, controllers) {
     if (!searchElements) {
         return;
     }
-    const capturedGeneration = runtime.state.vaultGeneration;
+    const { state } = runtime;
+    const capturedGeneration = state.vaultGeneration;
+    state.searchRequestSeq = (state.searchRequestSeq ?? 0) + 1;
+    const capturedRequestSeq = state.searchRequestSeq;
+    state.searchLoading = true;
     try {
         const searchQuery = searchElements.searchInput.value.trim();
-        const filter = {
-            directive:
-                runtime.state.filterDirective === "all" ? null : runtime.state.filterDirective,
+        const baseFilter = {
+            directive: state.filterDirective === "all" ? null : state.filterDirective,
             searchQuery: searchQuery.length > 0 ? searchQuery : null,
         };
-        const filtered = await runtime.transport.listEntities(filter);
-        if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+        const page = await fetchSearchEntitiesPage(runtime, baseFilter, {
+            cursor: null,
+            offset: 0,
+        });
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== capturedGeneration ||
+            state.searchRequestSeq !== capturedRequestSeq
+        ) {
             return;
         }
+        state.searchResults = page.items;
+        state.searchTotalCount = page.totalCount;
+        state.searchHasMore = page.hasMore;
+        state.searchNextCursor = page.nextCursor;
+        state.searchNextOffset = page.nextOffset;
+        state.searchLoading = false;
+
         const focusedPane = runtime.getFocusedPane();
         renderEntityList(
             searchElements.searchResultsList,
-            filtered,
+            state.searchResults,
             focusedPane.activeDetail?.file.entity.id ?? null,
             (entityId, openInNewTab) => {
                 void controllers.navigation.openEntityById(entityId, null, {
                     inNewTab: openInNewTab,
                 });
-            }
+            },
+            buildSearchPaginationConfig(runtime, controllers)
         );
     } catch (error) {
-        if (!runtime.disposed && runtime.state.vaultGeneration === capturedGeneration) {
+        if (
+            !runtime.disposed &&
+            state.vaultGeneration === capturedGeneration &&
+            state.searchRequestSeq === capturedRequestSeq
+        ) {
+            state.searchLoading = false;
             controllers.save.setNotice(formatErrorMessage(error), "error");
         }
     }
+}
+
+/**
+ * Loads the next page of Search panel results and appends only newly fetched rows to the list.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {Promise<void>}
+ */
+export async function loadMoreSearchResults(runtime, controllers) {
+    const searchElements = runtime.elements.search;
+    const { state } = runtime;
+    if (!searchElements || !state.searchHasMore || state.searchLoading) {
+        return;
+    }
+    const capturedGeneration = state.vaultGeneration;
+    const capturedRequestSeq = state.searchRequestSeq ?? 0;
+    state.searchLoading = true;
+    try {
+        const searchQuery = searchElements.searchInput.value.trim();
+        const baseFilter = {
+            directive: state.filterDirective === "all" ? null : state.filterDirective,
+            searchQuery: searchQuery.length > 0 ? searchQuery : null,
+        };
+        const page = await fetchSearchEntitiesPage(runtime, baseFilter, {
+            cursor: state.searchNextCursor ?? null,
+            offset:
+                state.searchNextCursor === null || state.searchNextCursor === undefined
+                    ? (state.searchNextOffset ?? state.searchResults.length)
+                    : null,
+        });
+        if (
+            runtime.disposed ||
+            state.vaultGeneration !== capturedGeneration ||
+            state.searchRequestSeq !== capturedRequestSeq
+        ) {
+            return;
+        }
+        const existingIds = new Set(state.searchResults.map((entry) => entry.id));
+        const newlyLoaded = page.items.filter((entry) => !existingIds.has(entry.id));
+        state.searchResults = [...state.searchResults, ...newlyLoaded];
+        state.searchTotalCount = page.totalCount;
+        state.searchHasMore = page.hasMore;
+        state.searchNextCursor = page.nextCursor;
+        state.searchNextOffset = page.nextOffset;
+        state.searchLoading = false;
+
+        const focusedPane = runtime.getFocusedPane();
+        appendEntityListPage(
+            searchElements.searchResultsList,
+            newlyLoaded,
+            focusedPane.activeDetail?.file.entity.id ?? null,
+            (entityId, openInNewTab) => {
+                void controllers.navigation.openEntityById(entityId, null, {
+                    inNewTab: openInNewTab,
+                });
+            },
+            buildSearchPaginationConfig(runtime, controllers)
+        );
+    } catch (error) {
+        if (
+            !runtime.disposed &&
+            state.vaultGeneration === capturedGeneration &&
+            state.searchRequestSeq === capturedRequestSeq
+        ) {
+            state.searchLoading = false;
+            controllers.save.setNotice(formatErrorMessage(error), "error");
+        }
+    }
+}
+
+/**
+ * Builds the pagination footer callback configuration for the Search results renderer.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @returns {{ hasMore: boolean, loadedCount: number, loadingMore: boolean, onLoadMore: () => void, totalCount: number }}
+ */
+function buildSearchPaginationConfig(runtime, controllers) {
+    const { state } = runtime;
+    return {
+        hasMore: Boolean(state.searchHasMore),
+        loadedCount: state.searchResults.length,
+        loadingMore: Boolean(state.searchLoading),
+        onLoadMore: () => {
+            void loadMoreSearchResults(runtime, controllers);
+        },
+        totalCount: state.searchTotalCount,
+    };
+}
+
+/**
+ * Fetches one paginated page of entities via `listEntitiesPage`, falling back to `listEntities`
+ * for minimal test transports that only implement the legacy list method.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {{ directive: string | null, searchQuery: string | null }} baseFilter Active filter fields.
+ * @param {{ cursor: string | null, offset: number | null }} pageWindow Requested page cursor or offset.
+ * @returns {Promise<EntityPage>}
+ */
+async function fetchSearchEntitiesPage(runtime, baseFilter, pageWindow) {
+    if (typeof runtime.transport.listEntitiesPage === "function") {
+        /** @type {EntityFilter} */
+        const filter = {
+            directive: baseFilter.directive,
+            limit: SEARCH_PAGE_SIZE,
+            searchQuery: baseFilter.searchQuery,
+        };
+        if (typeof pageWindow.cursor === "string" && pageWindow.cursor.length > 0) {
+            filter.cursor = pageWindow.cursor;
+        } else if (Number.isSafeInteger(pageWindow.offset) && pageWindow.offset > 0) {
+            filter.offset = pageWindow.offset;
+        }
+        return runtime.transport.listEntitiesPage(filter);
+    }
+    const entities = await runtime.transport.listEntities(baseFilter);
+    return {
+        hasMore: false,
+        items: entities,
+        limit: entities.length,
+        nextCursor: null,
+        nextOffset: null,
+        offset: 0,
+        totalCount: entities.length,
+    };
 }
 
 /**

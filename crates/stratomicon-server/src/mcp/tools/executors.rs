@@ -7,7 +7,9 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use stratomicon_core::{CoreError, MAX_SEARCH_RESULTS};
-use stratomicon_protocol::{CreateEntityRequestDto, EntityFilterDto, ErrorEnvelopeDto, NomFileDto};
+use stratomicon_protocol::{
+    CreateEntityRequestDto, EntityFilterDto, ErrorEnvelopeDto, NomFileDto, VaultFileFilterDto,
+};
 
 use crate::error::ServerError;
 use crate::mcp::protocol::build_complete_result;
@@ -243,7 +245,8 @@ pub(super) fn execute_invoke_plugin_command(
     Ok(normalize_plugin_command_output(raw_output))
 }
 
-/// Executes `list_entities`, clamping `limit` to `1..=MAX_SEARCH_RESULTS` per schema bounds.
+/// Executes `list_entities`, clamping `limit` to `1..=MAX_SEARCH_RESULTS` and returning
+/// backward-compatible `entities` alongside pagination metadata.
 pub(super) fn execute_list_entities(
     state: &ServerState,
     arguments: JsonValue,
@@ -255,9 +258,15 @@ pub(super) fn execute_list_entities(
             .unwrap_or(MAX_SEARCH_RESULTS)
             .clamp(1, MAX_SEARCH_RESULTS),
     );
-    let entities = state.core().list_entities(filter)?;
-    let mut payload = JsonMap::with_capacity(1);
-    payload.insert("entities".to_owned(), to_json_value(entities)?);
+    let page = state.core().list_entities_page(filter)?;
+    let mut payload = JsonMap::with_capacity(7);
+    payload.insert("entities".to_owned(), to_json_value(page.items)?);
+    payload.insert("totalCount".to_owned(), json!(page.total_count));
+    payload.insert("limit".to_owned(), json!(page.limit));
+    payload.insert("offset".to_owned(), json!(page.offset));
+    payload.insert("hasMore".to_owned(), json!(page.has_more));
+    payload.insert("nextOffset".to_owned(), json!(page.next_offset));
+    payload.insert("nextCursor".to_owned(), json!(page.next_cursor));
     Ok(JsonValue::Object(payload))
 }
 
@@ -283,15 +292,39 @@ pub(super) fn execute_list_plugins(
     Ok(JsonValue::Object(payload))
 }
 
-/// Executes `list_vault_files`.
+/// Executes `list_vault_files`, returning full compatibility mode when no pagination or folder
+/// filter parameters are supplied, or a paginated slice with continuation metadata otherwise.
 pub(super) fn execute_list_vault_files(
     state: &ServerState,
-    arguments: &JsonValue,
+    arguments: JsonValue,
 ) -> Result<JsonValue, ServerError> {
-    ensure_empty_arguments(arguments)?;
-    let files = state.core().list_vault_files()?;
-    let mut payload = JsonMap::with_capacity(1);
-    payload.insert("files".to_owned(), to_json_value(files)?);
+    let filter: VaultFileFilterDto = decode_tool_arguments(arguments)?;
+    let has_pagination_or_scope = filter.limit.is_some()
+        || filter.offset.is_some()
+        || filter.cursor.is_some()
+        || filter.folder_prefix.is_some()
+        || filter.recursive.is_some();
+    if !has_pagination_or_scope {
+        let files = state.core().list_vault_files()?;
+        let total_count = files.len();
+        let mut payload = JsonMap::with_capacity(5);
+        payload.insert("files".to_owned(), to_json_value(files)?);
+        payload.insert("totalCount".to_owned(), json!(total_count));
+        payload.insert("hasMore".to_owned(), json!(false));
+        payload.insert("nextOffset".to_owned(), JsonValue::Null);
+        payload.insert("nextCursor".to_owned(), JsonValue::Null);
+        return Ok(JsonValue::Object(payload));
+    }
+
+    let page = state.core().list_vault_files_page(filter)?;
+    let mut payload = JsonMap::with_capacity(7);
+    payload.insert("files".to_owned(), to_json_value(page.items)?);
+    payload.insert("totalCount".to_owned(), json!(page.total_count));
+    payload.insert("limit".to_owned(), json!(page.limit));
+    payload.insert("offset".to_owned(), json!(page.offset));
+    payload.insert("hasMore".to_owned(), json!(page.has_more));
+    payload.insert("nextOffset".to_owned(), json!(page.next_offset));
+    payload.insert("nextCursor".to_owned(), json!(page.next_cursor));
     Ok(JsonValue::Object(payload))
 }
 

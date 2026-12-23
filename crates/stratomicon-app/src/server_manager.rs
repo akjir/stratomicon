@@ -7,17 +7,20 @@
 //! all lifecycle operations cleanly report mobile unavailability.
 
 use std::net::SocketAddr;
+#[cfg(test)]
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_os = "android"))]
 use std::thread;
 #[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
-use stratomicon_core::CoreApi;
+#[cfg(test)]
+use stratomicon_core::{CoreApi, MutationSource};
+use stratomicon_protocol::CoreBridge;
 #[cfg(not(target_os = "android"))]
 use stratomicon_server::{
     api_token_from_env, parse_loopback_bind_address, spawn_http_server, validate_auth_token,
-    RunningServerHandle, ServerState,
+    RunningServerHandle, ServerHostMode, ServerState,
 };
 #[cfg(not(target_os = "android"))]
 use tokio::runtime::{
@@ -79,21 +82,38 @@ impl EmbeddedServerManager {
     /// Returns [`IpcError::ServerUnavailableOnMobile`] on Android,
     /// [`IpcError::InvalidServerBindAddress`] for malformed, non-loopback, or port-0 addresses, or
     /// [`IpcError::ServerStartFailed`] when socket binding fails.
-    pub fn start(
+    #[cfg(test)]
+    pub(crate) fn start(
         &mut self,
         core: Arc<Mutex<CoreApi>>,
         raw_bind_address: &str,
     ) -> Result<SocketAddr, IpcError> {
+        let bridge = CoreBridge::from_shared(core, MutationSource::Api);
+        self.start_with_bridge(&bridge, raw_bind_address)
+    }
+
+    /// Starts the embedded HTTP/MCP server sharing `bridge` (including lock telemetry) on desktop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::ServerUnavailableOnMobile`] on Android,
+    /// [`IpcError::InvalidServerBindAddress`] for malformed, non-loopback, or port-0 addresses, or
+    /// [`IpcError::ServerStartFailed`] when socket binding fails.
+    pub fn start_with_bridge(
+        &mut self,
+        bridge: &CoreBridge,
+        raw_bind_address: &str,
+    ) -> Result<SocketAddr, IpcError> {
         #[cfg(target_os = "android")]
         {
-            let _ = (core, raw_bind_address);
+            let _ = (bridge, raw_bind_address);
             Err(IpcError::ServerUnavailableOnMobile)
         }
 
         #[cfg(not(target_os = "android"))]
         {
             let auth_token = api_token_from_env().map_err(|_| IpcError::ServerStartFailed)?;
-            self.start_with_token(core, raw_bind_address, auth_token.as_deref())
+            self.start_bridge_with_token(bridge, raw_bind_address, auth_token.as_deref())
         }
     }
 
@@ -105,9 +125,22 @@ impl EmbeddedServerManager {
     /// bind addresses, or [`IpcError::ServerStartFailed`] when the bearer token is invalid or
     /// socket binding fails.
     #[cfg(not(target_os = "android"))]
+    #[cfg(test)]
     pub(crate) fn start_with_token(
         &mut self,
         core: Arc<Mutex<CoreApi>>,
+        raw_bind_address: &str,
+        raw_auth_token: Option<&str>,
+    ) -> Result<SocketAddr, IpcError> {
+        let bridge = CoreBridge::from_shared(core, MutationSource::Api);
+        self.start_bridge_with_token(&bridge, raw_bind_address, raw_auth_token)
+    }
+
+    /// Starts the embedded HTTP/MCP server from a shared [`CoreBridge`] and optional bearer token.
+    #[cfg(not(target_os = "android"))]
+    fn start_bridge_with_token(
+        &mut self,
+        bridge: &CoreBridge,
         raw_bind_address: &str,
         raw_auth_token: Option<&str>,
     ) -> Result<SocketAddr, IpcError> {
@@ -124,7 +157,8 @@ impl EmbeddedServerManager {
         };
 
         let runtime = self.ensure_runtime()?;
-        let server_state = ServerState::from_shared_core(core).with_auth_token(auth_token);
+        let server_state = ServerState::from_shared_bridge(bridge, ServerHostMode::Embedded)
+            .with_auth_token(auth_token);
         let handle = runtime
             .block_on(spawn_http_server(bind_address, server_state))
             .map_err(|_| IpcError::ServerStartFailed)?;
